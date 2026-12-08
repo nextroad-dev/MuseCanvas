@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
 
 import {
@@ -239,28 +241,20 @@ test('loader normalizes line endings before hashing so platforms agree', () => {
   assert.throws(() => parseMigration('notes.md', 'x'), /unrecognized migration filename/)
 })
 
-test('loader rejects a duplicated version or name', () => {
-  assert.throws(
-    () => loadMigrationsFrom([parseMigration('0001_a.sql', 'SELECT 1;'), parseMigration('0001_b.sql', 'SELECT 2;')]),
-    /duplicate migration version 0001/,
-  )
-  assert.throws(
-    () => loadMigrationsFrom([parseMigration('0001_a.sql', 'SELECT 1;'), parseMigration('0002_a.sql', 'SELECT 2;')]),
-    /duplicate migration name a/,
-  )
-})
-
-/** Same validation loadMigrations applies after reading the directory. */
-function loadMigrationsFrom(migrations: MigrationFile[]): MigrationFile[] {
-  for (const migration of migrations) {
-    for (const other of migrations) {
-      if (migration === other) continue
-      if (migration.version === other.version) throw new Error(`duplicate migration version ${migration.version}: ${migration.filename} and ${other.filename}`)
-      if (migration.name === other.name) throw new Error(`duplicate migration name ${migration.name}: ${migration.filename} and ${other.filename}`)
+test('loader rejects a duplicated version or name from the real filesystem', () => {
+  for (const [filenames, expected] of [
+    [['0001_a.sql', '0001_b.sql'], /duplicate migration version 0001/],
+    [['0001_a.sql', '0002_a.sql'], /duplicate migration name a/],
+  ] as const) {
+    const dir = mkdtempSync(join(tmpdir(), 'muse-migration-'))
+    try {
+      for (const filename of filenames) writeFileSync(join(dir, filename), 'SELECT 1;')
+      assert.throws(() => loadMigrations(dir), expected)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
     }
   }
-  return [...migrations].sort((a, b) => a.version.localeCompare(b.version))
-}
+})
 
 test('splitStatements survives dollar-quoted bodies and escaped quotes', () => {
   const sql = [

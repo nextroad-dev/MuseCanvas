@@ -168,7 +168,7 @@ function setupConfig(): SetupConfigDto {
   }
 }
 
-const DEMO_ICON = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="16" fill="#E8F0E6"/><path d="M14 44V20h7l11 14 11-14h7v24h-6V30l-9 11h-6l-9-11v14z" fill="#2F5D3A"/></svg>')}`
+const DEMO_ICON = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" style="color-scheme:light dark"><rect width="64" height="64" rx="16" fill="Canvas"/><path d="M14 44V20h7l11 14 11-14h7v24h-6V30l-9 11h-6l-9-11v14z" fill="CanvasText"/></svg>')}`
 export function mockPluginIconUrl(): string { return DEMO_ICON }
 
 export function mockPromptExportUrl(): string {

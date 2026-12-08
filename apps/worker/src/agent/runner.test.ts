@@ -296,3 +296,96 @@ test('runner: an approved-but-expired approval expires nothing new and never exe
   assert.equal(f.state.items.filter(item=>item.type==='tool_result').length,1)
   assert.equal(f.state.turn.status,'completed')
 })
+
+test('runner: sandbox HTTP runs outside transactions, binds the durable id and publishes one paired result', async () => {
+  const f = fixture()
+  const tool: AgentTool = { name: 'sandbox_run', schemaVersion: 1, description: 'Markdown only', parameters: { type:'object' }, permissions: ['sandbox:run'],
+    execution: 'sandbox_remote', approval: 'never', budget:{maxMediaJobs:0,maxMediaOutputs:0,maxEstimatedCost:null}, async execute(){throw new Error('NEVER_RUN_WITH_SQL')} }
+  const args = {filename:'notes.md',content:'# Notes'}
+  let attempts = 0
+  Object.assign(f.dependencies, { registry:{get:()=>tool,list:()=>[tool]}, sandbox:{async run(input) {
+    attempts++
+    assert.equal(f.state.tools[0]!.status, 'executing')
+    assert.equal(input.runId, f.state.tools[0]!.id)
+    assert.deepEqual(input.args,args)
+    const fences = f.audit.fences
+    await Promise.resolve()
+    assert.equal(f.audit.fences, fences, 'no nested fence for remote execution')
+    assert.equal(f.calls.at(-1),'commit','intent committed before HTTP dispatch')
+    assert.equal(input.signal.aborted,false)
+    return {kind:'completed',result:{filename:'notes.md',content:'# Notes\n'}} as const
+  }} } satisfies Partial<AgentRunnerDependencies>)
+  f.state.config.toolAllowlist=['sandbox_run@v1']
+  f.respond(async()=>f.modelCalls===1?result([{id:'sandbox',name:'sandbox_run__v1',arguments:args}]):result())
+  await f.run()
+  await f.run()
+  assert.equal(attempts,1)
+  assert.equal(f.effects,0)
+  assert.equal(f.state.turn.status,'completed')
+  assert.deepEqual(f.state.tools[0]!.result,{filename:'notes.md',content:'# Notes\n'})
+  assert.equal(f.state.items.filter(row=>row.type==='tool_result').length,1)
+})
+
+test('runner: sandbox Worker interruption leaves durable call and reuses its id; stale completion cannot publish', async () => {
+  const f = fixture()
+  const shutdown = new AbortController()
+  const tool: AgentTool = { name: 'sandbox_run', schemaVersion: 1, description: 'Markdown only', parameters: { type:'object' }, permissions: ['sandbox:run'],
+    execution: 'sandbox_remote', approval: 'never', budget:{maxMediaJobs:0,maxMediaOutputs:0,maxEstimatedCost:null}, async execute(){throw new Error('NEVER_RUN_WITH_SQL')} }
+  const args = {filename:'notes.md',content:'# Notes'}
+  const ids: string[] = []
+  Object.assign(f.dependencies, { signal:shutdown.signal,registry:{get:()=>tool,list:()=>[tool]}, sandbox:{async run(input) {
+    ids.push(input.runId)
+    if (ids.length===1) {
+      shutdown.abort()
+      assert.equal(input.signal.aborted,true)
+    }
+    return {kind:'completed',result:{filename:'notes.md',content:'# Notes\n'}} as const
+  }} } satisfies Partial<AgentRunnerDependencies>)
+  f.state.config.toolAllowlist=['sandbox_run@v1']
+  f.respond(async()=>f.modelCalls===1?result([{id:'sandbox',name:'sandbox_run__v1',arguments:args}]):result())
+  await assert.rejects(f.run(),/AGENT_SANDBOX_INTERRUPTED/)
+  assert.equal(f.state.tools[0]!.status,'executing')
+  assert.equal(f.state.items.filter(row=>row.type==='tool_result').length,0)
+  Object.assign(f.dependencies, {signal:undefined})
+  await f.run()
+  assert.equal(ids.length,2)
+  assert.equal(ids[0],ids[1])
+  assert.equal(f.state.items.filter(row=>row.type==='tool_result').length,1)
+})
+
+test('runner: turn cancellation after sandbox admission rejects a completion at the final fence', async () => {
+  const f = fixture()
+  const tool: AgentTool = { name: 'sandbox_run', schemaVersion: 1, description: 'Markdown only', parameters: { type:'object' }, permissions: ['sandbox:run'],
+    execution: 'sandbox_remote', approval: 'never', budget:{maxMediaJobs:0,maxMediaOutputs:0,maxEstimatedCost:null}, async execute(){throw new Error('NEVER_RUN_WITH_SQL')} }
+  const args = {filename:'notes.md',content:'# Notes'}
+  Object.assign(f.dependencies, { registry:{get:()=>tool,list:()=>[tool]}, sandbox:{async run() {
+    f.state.turn.cancelRequestedAt=new Date().toISOString()
+    return {kind:'completed',result:{filename:'notes.md',content:'# Notes\n'}} as const
+  }} } satisfies Partial<AgentRunnerDependencies>)
+  f.state.config.toolAllowlist=['sandbox_run@v1']
+  f.respond(async()=>result([{id:'sandbox',name:'sandbox_run__v1',arguments:args}]))
+  await f.run()
+  assert.equal(f.state.tools[0]!.status,'executing')
+  assert.equal(f.state.items.filter(row=>row.type==='tool_result').length,0)
+})
+
+test('runner: reclaimed stale sandbox from before steering is paired without contacting executor', async () => {
+  const f = fixture()
+  const tool: AgentTool = { name: 'sandbox_run', schemaVersion: 1, description: 'Markdown only', parameters: { type:'object' }, permissions: ['sandbox:run'],
+    execution: 'sandbox_remote', approval: 'never', budget:{maxMediaJobs:0,maxMediaOutputs:0,maxEstimatedCost:null}, async execute(){throw new Error('NEVER_RUN_WITH_SQL')} }
+  const args = {filename:'notes.md',content:'# Notes'}
+  let dispatches = 0
+  Object.assign(f.dependencies, { registry:{get:()=>tool,list:()=>[tool]}, sandbox:{async run() {
+    dispatches++
+    throw new Error('SHOULD_NOT_RUN_STALE_SANDBOX')
+  }} } satisfies Partial<AgentRunnerDependencies>)
+  f.state.config.toolAllowlist=['sandbox_run@v1']
+  f.state.turn.inputRevision='2'
+  f.state.tools.push({ ...mediaToolRow('stale','executing',args), toolName:'sandbox_run' })
+  await f.run()
+  assert.equal(dispatches,0)
+  assert.equal(f.state.turn.status,'completed')
+  assert.equal(f.state.tools[0]!.status,'failed')
+  assert.match(f.state.tools[0]!.error?.message ?? '', /superseded/)
+  assert.equal(f.state.items.filter(row=>row.type==='tool_result').length,1)
+})

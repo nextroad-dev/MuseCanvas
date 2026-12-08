@@ -9,6 +9,7 @@ import { createAgentRunner, type AgentMediaProposalRunnerPort, type AgentRunnerD
 import { createAgentToolExecutor } from './agent/tools/executor'
 import { createReadonlyAgentTools } from './agent/tools/readonly'
 import { createAgentToolRegistry } from './agent/tools/registry'
+import { SANDBOX_TOOL_KEY, sandboxToolDefinition, type AgentSandboxPort } from './agent/tools/sandbox'
 import type { JsonObject } from '@musecanvas/contracts'
 import type { AgentMediaEventHandler, AgentTransaction, AgentTool, AgentToolContext } from './agent/ports'
 
@@ -19,6 +20,7 @@ export interface AgentCompositionDependencies {
   readonly modelQuery: AgentModelQuery
   readonly mediaEvents: AgentMediaEventHandler
   readonly media?: AgentMediaProposalRunnerPort
+  readonly sandbox?: AgentSandboxPort
   readonly additionalTools?: readonly AgentTool[]
   /**
    * Required: the executor must be told whether it is a proposal producer or an
@@ -42,7 +44,7 @@ export function createAgentRuntimeComposition(dependencies: AgentCompositionDepe
   const execution = createAgentExecutionRepository()
   const budget = createAgentExecutionBudgetRepository()
   const context = createAgentContext({ transaction: dependencies.contextTransaction })
-  const tools = [...createReadonlyAgentTools(), ...(dependencies.additionalTools ?? [])]
+  const tools = [...createReadonlyAgentTools(), ...(dependencies.additionalTools ?? []), ...(dependencies.sandbox ? [sandboxToolDefinition()] : [])]
   return {
     mediaEvents: dependencies.mediaEvents,
     createRunner(signal) {
@@ -68,7 +70,7 @@ export function createAgentRuntimeComposition(dependencies: AgentCompositionDepe
           const deadline = row.deadline_at instanceof Date ? row.deadline_at.toISOString() : row.deadline_at
           if (typeof deadline !== 'string' || !Number.isFinite(Date.parse(deadline))) throw new Error('AGENT_CONFIG_UNAVAILABLE')
           const scope = { ownerId: row.owner_id, sessionId: wake.sessionId, turnId: wake.turnId }
-          const registry = createAgentToolRegistry({ tools, allowlist })
+          const registry = createAgentToolRegistry({ tools, allowlist: dependencies.sandbox ? allowlist : allowlist.filter(key => key !== SANDBOX_TOOL_KEY) })
           const validateArguments = (tool: AgentTool, args: JsonObject) => {
             try { registry.validate(tool.name, tool.schemaVersion, args); return true }
             catch { return false }
@@ -88,6 +90,7 @@ export function createAgentRuntimeComposition(dependencies: AgentCompositionDepe
           const runner: AgentRunnerDependencies = {
             runtime, rounds, execution, budget, context, registry, executor, model, read: dependencies.read, signal,
             ...(dependencies.media ? { media: dependencies.media } : {}),
+            ...(dependencies.sandbox ? { sandbox: dependencies.sandbox } : {}),
           }
           await (dependencies.runnerFactory ?? createAgentRunner)(runner).runTurn(wake)
         },

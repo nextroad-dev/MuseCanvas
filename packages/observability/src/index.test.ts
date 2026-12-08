@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { once } from 'node:events'
+import { createServer } from 'node:http'
 import test from 'node:test'
 import { initializeObservability, normalizeOtlpTraceEndpoint, shutdownObservability, withSpan } from './index'
 
@@ -34,4 +36,47 @@ test('runs callback transparently when telemetry is disabled', async () => {
 
 test('shutdown is a no-op when telemetry is disabled', async () => {
   await shutdownObservability()
+})
+
+test('an invalid collector warns without disclosing its URL', async t => {
+  const warning = t.mock.method(console, 'warn', () => {})
+  assert.equal(await initializeObservability('test-service', 'http://fixture-secret@127.0.0.1'), false)
+  assert.equal(warning.mock.calls.length, 1)
+  assert.match(String(warning.mock.calls[0]?.arguments[0]), /continuing without telemetry/)
+  assert.doesNotMatch(String(warning.mock.calls[0]?.arguments[0]), /fixture-secret/)
+})
+
+test('parallel initialization starts one exporter and shutdown flushes spans to the configured collector', async t => {
+  const collected: Array<{ url: string | undefined; method: string | undefined; body: Buffer }> = []
+  const collector = createServer((request, response) => {
+    const chunks: Buffer[] = []
+    request.on('data', (chunk: Buffer) => chunks.push(chunk))
+    request.once('end', () => {
+      collected.push({ url: request.url, method: request.method, body: Buffer.concat(chunks) })
+      response.writeHead(200, { 'content-type': 'application/json' }).end('{}')
+    })
+  })
+  t.after(async () => {
+    await shutdownObservability()
+    if (collector.listening) await new Promise<void>((resolve, reject) => collector.close(error => error ? reject(error) : resolve()))
+  })
+  collector.listen(0, '127.0.0.1')
+  await once(collector, 'listening')
+  const address = collector.address()
+  assert.ok(address && typeof address === 'object')
+  const endpoint = `http://127.0.0.1:${address.port}/otel/`
+  assert.deepEqual(await Promise.all([
+    initializeObservability('coverage-fixture', endpoint),
+    initializeObservability('coverage-fixture', endpoint),
+  ]), [true, true])
+  assert.equal(await initializeObservability('coverage-fixture', endpoint), true)
+  assert.equal(await withSpan('fixture-work', { handled: true, size: 3 }, async () => 3), 3)
+  const expected = new RangeError('fixture failure')
+  await assert.rejects(withSpan('fixture-error', {}, async () => { throw expected }), (error: unknown) => error === expected)
+  await shutdownObservability()
+  assert.equal(collected.length, 1)
+  assert.deepEqual(collected.map(item => [item.method, item.url]), [['POST', '/otel/v1/traces']])
+  assert.ok(collected[0]?.body.includes('fixture-work'))
+  assert.ok(collected[0]?.body.includes('fixture-error'))
+  assert.ok(collected[0]?.body.includes('RangeError'))
 })

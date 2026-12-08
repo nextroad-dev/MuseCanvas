@@ -19,6 +19,11 @@ for (const file of ['compose.yaml', 'compose.dev.yaml', 'compose.prod.yaml', 'co
       assert.equal([...source.matchAll(new RegExp(`^\\s+${key}:`, 'gm'))].length, 1, `${key} must have a single shared definition`)
     }
     const worker = source.match(/^  worker:\r?\n([\s\S]*?)(?=^  \S|$(?![\s\S]))/m)?.[1]
-    assert.match(worker ?? '', /^    environment: \*backend-env\s*$/m)
+    assert.match(worker ?? '', /^    environment:\r?\n      <<: \*backend-env$/m)
+    for (const key of ['AGENT_SANDBOX_URL', 'AGENT_SANDBOX_TOKEN']) {
+      const definition = `      ${key}: \${${key}:-}`
+      assert.ok(worker?.split(/\r?\n/).includes(definition), `${key} must default off on the worker`)
+      assert.equal([...source.matchAll(new RegExp(`^\\s+${key}:`, 'gm'))].length, 1, `${key} must not leak to another service`)
+    }
   })
 }

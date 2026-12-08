@@ -17,8 +17,10 @@ export function createAgentRedisQueue(kind: 'turn'|'media'): AgentConsumerQueue 
       try { await redisCommand(redis.xGroupCreate(stream,group,'0',{MKSTREAM:true})) }
       catch (error) { if (!(error instanceof Error) || !error.message.includes('BUSYGROUP')) throw error }
     },
-    async read(count) {
-      const reply=await redisCommand(blocking.xReadGroup(group,consumer,{key:stream,id:'>'},{COUNT:count,BLOCK:CONSUMER_BLOCK_MS}),CONSUMER_BLOCK_MS+10_000)
+    async read(count, block = true) {
+      const read = blocking.xReadGroup(group,consumer,{key:stream,id:'>'},
+        {COUNT:count,...(block ? { BLOCK: CONSUMER_BLOCK_MS } : {})})
+      const reply = await redisCommand(read, block ? CONSUMER_BLOCK_MS + 10_000 : undefined)
       const streams=reply as unknown as Array<{messages:AgentStreamMessage[]}> | null
       return (streams ?? []).flatMap(entry=>entry.messages)
     },

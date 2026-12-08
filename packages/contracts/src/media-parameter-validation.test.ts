@@ -8,7 +8,9 @@ import {
   enumOptionValues,
   evaluateCrossFieldConstraints,
   imageConstraintViolations,
+  imageSizeToPixels,
   isAdvancedParameter,
+  isLegalValue,
   isParameterVisible,
   normalizeParameterOptions,
   parseImageSize,
@@ -438,4 +440,68 @@ test('validateModelCapabilities accepts the existing inpaint mode without accept
   assert.equal(validateModelCapabilities({ ...capabilities, modes: ['invented_mode'] }).ok, false)
   assert.equal(validateModelCapabilities({ ...capabilities, inputSlots: [{ role: 'mask', minCount: 2, maxCount: 1 }] }).ok, false)
   assert.equal(validateModelCapabilities({ ...capabilities, modes: ['inpaint', 'image_to_image'], flags: { imageToImage: false } }).ok, false)
+})
+
+test('malformed manifests produce specific findings before the UI consumes them', () => {
+  assert.deepEqual(capabilityFindings(null), ['INVALID_MODEL_CAPABILITIES'])
+  const cases: Array<[Record<string, unknown>, RegExp]> = [
+    [{ parameters: [null] }, /every parameter must be an object/],
+    [{ parameters: [{ type: 'number', name: ' ' }] }, /non-empty name/],
+    [{ parameters: [{ type: 'number', name: 'n', dependsOn: 'quality' }] }, /malformed dependsOn/],
+    [{ parameters: [{ type: 'number', name: 'n', dependsOn: { parameter: 'missing', values: [true] } }] }, /depends on undeclared/],
+    [{ parameters: [{ type: 'enum', name: 'n', options: [] }] }, /non-empty options/],
+    [{ parameters: [{ type: 'enum', name: 'n', options: ['same', { value: 'same', label: 'Same' }] }] }, /duplicate options/],
+    [{ parameters: [{ type: 'enum', name: 'n', options: Array.from({ length: MEDIA_PARAMETER_LIMITS.options + 1 }, (_, i) => `option-${i}`) }] }, /exceeds the option limit/],
+    [{ parameters: [{ type: 'number', name: 'n', min: 4, max: 3 }] }, /min > max/],
+    [{ inputSlots: [null] }, /non-empty role/],
+    [{ inputSlots: Array.from({ length: MEDIA_PARAMETER_LIMITS.inputSlots + 1 }, (_, i) => ({ role: `ref-${i}` })) }, /inputSlots exceeds/],
+    [{ flags: [] }, /flags must be an object/],
+    [{ flags: { textToImage: 'yes' } }, /must be a boolean/],
+    [{ modes: ['image_to_image'], flags: { textToImage: true } }, /requires mode 'text_to_image'/],
+    [{ flags: { textToImage: false } }, /but flags.textToImage is false/],
+    [{ crossFieldConstraints: {} }, /must be an array/],
+    [{ crossFieldConstraints: Array.from({ length: MEDIA_PARAMETER_LIMITS.crossFieldConstraints + 1 }, () => null) }, /exceeds the limit/],
+    [{ crossFieldConstraints: [null] }, /object with a type/],
+    [{ crossFieldConstraints: [{ type: 'unrecognized' }] }, /unknown cross-field constraint/],
+    [{ crossFieldConstraints: [{ type: 'requires', parameter: 'quality' }] }, /requires a targetParameter/],
+    [{ crossFieldConstraints: [{ type: 'max_product' }] }, /requires a parameters pair/],
+    [{ defaults: [] }, /defaults must be an object/],
+  ]
+  for (const [input, expected] of cases) {
+    const result = validateModelCapabilities({ ...MINIMAL, ...input })
+    assert.equal(result.ok, false, String(expected))
+    assert.equal(result.capabilities, null)
+    assert.ok(result.findings.some(f => expected.test(f.message)), JSON.stringify(result.findings))
+  }
+})
+
+test('size contracts reject overflow, contradictory geometry and malformed presets', () => {
+  assert.equal(imageConstraintViolations({}, Number.MAX_SAFE_INTEGER, 2, "size")[0]?.constraint, 'maxPixels')
+  assert.deepEqual(imageSizeToPixels(sizeDescriptor(), '1536x1024'), { width: 1536, height: 1024 })
+  assert.deepEqual(imageSizeToPixels({ presets: [{ value: 'square', label: 'Square', width: 32, height: 32 }] }, 'square'), { width: 32, height: 32 })
+  assert.equal(imageSizeToPixels(sizeDescriptor(), 'auto'), null)
+  const broken = sizeDescriptor({
+    constraints: { minWidth: 32, maxWidth: 16, minHeight: 32, maxHeight: 16, minPixels: 32, maxPixels: 16 },
+    presets: [
+      { value: 'square', label: 'Square' },
+      { value: '16x16', label: 'Square', width: 32, height: 32 },
+      { value: '16x16', label: 'Duplicate' },
+      ...Array.from({ length: MEDIA_PARAMETER_LIMITS.presets }, (_, index) => ({ value: `16x${index + 1}`, label: 'Sample' })),
+    ],
+  })
+  assert.equal(validateImageSizeValue(broken, 'square')[0]?.code, GenerationErrorCode.UNSUPPORTED_MEDIA_PARAMETER)
+  const result = validateModelCapabilities({ ...MINIMAL, parameters: [broken] })
+  for (const expected of [/preset limit/, /minWidth > maxWidth/, /minHeight > maxHeight/, /minPixels > maxPixels/, /neither 'auto' nor WIDTHxHEIGHT/, /geometry that disagrees/, /duplicate presets/]) {
+    assert.ok(result.findings.some(f => expected.test(f.message)), String(expected))
+  }
+})
+
+test('broken regex declarations fail closed and unconditional dependencies trigger only when present', () => {
+  const broken = { type: 'text' as const, name: 'caption', pattern: '[' }
+  assert.equal(isLegalValue(broken, 'valid-looking text'), false)
+  assert.match(validateParameterValue(broken, 'valid-looking text')[0]?.message ?? '', /校验表达式无效/)
+  assert.equal(isLegalValue({ type: 'integer', name: 'count', min: 1 }, 2), true)
+  const requires = [{ type: 'requires' as const, parameter: 'quality', targetParameter: 'format' }]
+  assert.deepEqual(evaluateCrossFieldConstraints(requires, {}), [])
+  assert.equal(evaluateCrossFieldConstraints(requires, { quality: 'high' })[0]?.parameter, 'format')
 })

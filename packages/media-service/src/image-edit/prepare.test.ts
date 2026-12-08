@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createHash } from 'node:crypto'
 import { createEditMask } from '@musecanvas/providers'
-import type { ModelCapabilities } from '@musecanvas/contracts'
+import { MAX_MASK_BYTES, type ModelCapabilities } from '@musecanvas/contracts'
 import { prepareImageEditCommand, createStableUploadIds } from './prepare'
 import { storeReadyInputImage, claimKeyedInputRow, promoteKeyedInputRow, type ReadyInputWrite } from './input-rows'
 import type { ImageEditStoragePorts, SqlClient } from '../ports'
@@ -24,11 +24,15 @@ const bytes = await createEditMask({ imageWidth: 1024, imageHeight: 1024, select
 function fixture(owned = true, expiredPreparation = false, ownerActive = true) {
   const queries: Array<{ sql: string; params: unknown[] }> = []
   const puts: string[] = []
+  const deletes: string[] = []
   let inTransaction = false
   let preparation: Record<string, unknown> | undefined
   let keyedRow: Record<string, unknown> | undefined
+  let queryOverride: ((sql: string, params: unknown[]) => Awaited<ReturnType<SqlClient['query']>> | undefined) | undefined
   const client: SqlClient = { query: async (sql, params = []) => {
     queries.push({ sql, params })
+    const override = queryOverride?.(sql, params)
+    if (override) return override
     if (sql.startsWith('SELECT id FROM users')) return { rows: ownerActive ? [{ id: ownerId }] : [] }
     if (sql.includes('FROM model_configs')) return { rows: [{ id: modelId, model_kind: 'image', capabilities }] }
     if (sql.includes('FROM assets')) return { rows: owned ? [{ id: assetId, object_key: 'source.png', mime_type: 'image/png' }] : [] }
@@ -46,10 +50,11 @@ function fixture(owned = true, expiredPreparation = false, ownerActive = true) {
     readObjectBytes: async () => { assert.equal(inTransaction, false); return bytes },
     putObjectBytes: async key => { assert.equal(inTransaction, false); puts.push(key) },
     putReservedMask: async key => { assert.equal(inTransaction, false); puts.push(key) },
-    deleteObject: async () => { assert.equal(inTransaction, false) },
+    deleteObject: async key => { assert.equal(inTransaction, false); deletes.push(key) },
     uploadLimits: async () => ({ maxImageBytes: 10_000_000, uploadTtlSeconds: 3600 }),
   }
-  return { ports, queries, puts, deactivateOwner: () => { ownerActive = false } }
+  return { ports, queries, puts, deletes, setQueryOverride: (fn: typeof queryOverride) => { queryOverride = fn },
+    deactivateOwner: () => { ownerActive = false }, reclaimInput: () => { assert.ok(keyedRow); keyedRow.status = 'deleted' } }
 }
 const input = () => ({ ownerId, modelId, prompt: 'Replace the selection', assetId, selection: { x: 32, y: 32, width: 64, height: 64 }, stableUploadIds: createStableUploadIds('owner:key') })
 
@@ -174,4 +179,218 @@ test('Agent preparation refuses ordinary RGB PNG before provenance, and manual p
   } })
   assert.equal(prepared.success, true)
   assert.ok(!manual.queries.some(call => call.sql.includes('agent_media_mask_preparations')))
+})
+
+test('image edit validates exclusive inputs before touching dependencies', async () => {
+  const variants = [
+    { imageBytes: bytes },
+    { assetId: undefined },
+    { maskBytes: bytes },
+    { selection: undefined },
+    { assetId: 'not-an-id' },
+  ]
+  for (const variant of variants) {
+    const f = fixture()
+    const result = await prepareImageEditCommand({ ...input(), ...variant, ports: f.ports })
+    assert.equal(result.success, false)
+    if (!result.success) assert.equal(result.error.code, 'INVALID_INPUT')
+    assert.deepEqual(f.queries, [])
+    assert.deepEqual(f.puts, [])
+  }
+})
+
+test('image edit refuses disabled and incompatible models without touching object storage', async () => {
+  const variants = [
+    { row: undefined, code: 'MODEL_NOT_AVAILABLE', status: 404 },
+    { row: { model_kind: 'video' }, code: 'MODEL_NOT_AVAILABLE', status: 400 },
+    { row: { model_kind: 'image', capabilities: { ...capabilities, inputSlots: [] } }, code: 'MODEL_MASK_NOT_SUPPORTED', status: 409 },
+  ]
+  for (const { row, code, status } of variants) {
+    const f = fixture()
+    f.setQueryOverride(sql => sql.includes('FROM model_configs') ? { rows: row ? [row] : [] } : undefined)
+    f.ports.readObjectBytes = async () => assert.fail('invalid model must not read objects')
+    const result = await prepareImageEditCommand({ ...input(), ports: f.ports })
+    assert.equal(result.success, false)
+    if (!result.success) {
+      assert.equal(result.error.code, code)
+      assert.equal(result.error.status, status)
+    }
+    assert.equal(f.queries.length, 1)
+  }
+})
+
+test('image edit distinguishes unavailable, corrupt, oversized, and mistyped gallery images', async () => {
+  const variants = [
+    { mime: 'image/webp', payload: bytes, code: 'INVALID_INPUT_IMAGE' },
+    { mime: 'image/jpeg', payload: bytes, code: 'INVALID_INPUT_IMAGE' },
+    { mime: 'image/png', payload: Buffer.from('corrupt fixture'), code: 'INVALID_INPUT_IMAGE' },
+    { mime: 'image/png', payload: undefined, code: 'INPUT_IMAGE_UNAVAILABLE' },
+    { mime: 'image/png', payload: bytes, max: 2, code: 'INVALID_INPUT_IMAGE_SIZE' },
+  ]
+  for (const { mime, payload, max, code } of variants) {
+    const f = fixture()
+    f.setQueryOverride(sql => sql.includes('FROM assets') ? { rows: [{ id: assetId, object_key: 'src', mime_type: mime }] } : undefined)
+    if (max) f.ports.uploadLimits = async () => ({ maxImageBytes: max, uploadTtlSeconds: 3600 })
+    f.ports.readObjectBytes = async () => { if (!payload) throw new Error('object unavailable'); return payload }
+    const result = await prepareImageEditCommand({ ...input(), ports: f.ports })
+    assert.equal(result.success, false)
+    if (!result.success) assert.equal(result.error.code, code)
+    assert.deepEqual(f.puts, [])
+  }
+})
+
+test('uploaded edit stages measured PNG bytes and an independent mask before returning job inputs', async () => {
+  for (const keyed of [false, true]) {
+    const f = fixture()
+    f.ports.readObjectBytes = async () => assert.fail('uploaded images do not read the gallery')
+    const result = await prepareImageEditCommand({
+      ...input(), assetId: undefined, imageBytes: bytes, ports: f.ports,
+      stableUploadIds: keyed ? input().stableUploadIds : undefined,
+      quality: 'high', parameters: { count: 3, size: '768x768', style: 'natural' },
+    })
+    assert.equal(result.success, true)
+    if (!result.success) continue
+    const [source, mask] = result.data.inputs
+    assert.ok(source.uploadId && mask.uploadId)
+    assert.notEqual(source.uploadId, mask.uploadId)
+    assert.deepEqual(f.puts, [source.uploadId, mask.uploadId].map(id => `inputs/${ownerId}/${id}.png`))
+    assert.deepEqual(f.deletes, [])
+    assert.deepEqual(result.data.parameters, { count: 1, size: '1024x1024', style: 'natural', quality: 'high' })
+    assert.deepEqual(result.data.artifacts.source, { checksum: createHash('sha256').update(bytes).digest('hex'), width: 1024, height: 1024, sizeBytes: bytes.length })
+    assert.equal(f.queries.filter(q => q.sql.startsWith('INSERT INTO media_uploads')).length, 2)
+    if (keyed) assert.equal(source.uploadId, input().stableUploadIds.derive('source', result.data.sourceChecksum))
+  }
+})
+
+test('empty, oversized and malformed uploaded sources never stage data', async () => {
+  for (const [imageBytes, max, code] of [
+    [Buffer.alloc(0), 10_000, 'INVALID_INPUT_IMAGE'],
+    [bytes, 1, 'INVALID_INPUT_IMAGE_SIZE'],
+    [Buffer.from('not an image'), 10_000, 'INVALID_INPUT_IMAGE'],
+  ] as const) {
+    const f = fixture()
+    f.ports.uploadLimits = async () => ({ maxImageBytes: max, uploadTtlSeconds: 3600 })
+    const result = await prepareImageEditCommand({ ...input(), assetId: undefined, imageBytes, ports: f.ports })
+    assert.equal(result.success, false)
+    if (!result.success) assert.equal(result.error.code, code)
+    assert.deepEqual(f.puts, [])
+  }
+})
+
+test('rectangle JSON is parsed and clamped; invalid rectangles never stage a mask', async () => {
+  const regionText = JSON.stringify({ x: 1000, y: 1000, width: 200, height: 200 })
+  const f = fixture()
+  const selected = await prepareImageEditCommand({ ...input(), selection: undefined, regionText, ports: f.ports, dryRun: true })
+  assert.equal(selected.success, true)
+  if (selected.success) assert.deepEqual(selected.data.selection, { x: 1000, y: 1000, width: 24, height: 24 })
+  for (const invalid of ['{', '[]', '{"x":4096,"y":0,"width":64,"height":64}']) {
+    const result = await prepareImageEditCommand({ ...input(), selection: undefined, regionText: invalid, ports: f.ports })
+    assert.equal(result.success, false)
+    if (!result.success) assert.equal(result.error.code, 'INVALID_INPUT')
+  }
+  assert.deepEqual(f.puts, [])
+})
+
+test('a valid uploaded alpha mask is measured without generating a rectangle', async () => {
+  const f = fixture()
+  const result = await prepareImageEditCommand({ ...input(), selection: undefined, maskBytes: bytes, ports: f.ports, dryRun: true })
+  assert.equal(result.success, true)
+  if (result.success) {
+    assert.equal(result.data.selection, undefined)
+    assert.equal(result.data.artifacts.mask.width, 1024)
+    assert.equal(result.data.artifacts.mask.height, 1024)
+    assert.match(result.data.artifacts.mask.checksum, /^[0-9a-f]{64}$/)
+  }
+  assert.deepEqual(f.puts, [])
+})
+
+test('unkeyed storage failures compensate only the attempted upload or mask', async () => {
+  for (const upload of [false, true]) {
+    const f = fixture()
+    const put = f.ports.putObjectBytes
+    f.ports.putObjectBytes = async (...args) => { await put(...args); throw new Error('object store failed after PUT') }
+    const result = await prepareImageEditCommand({
+      ...input(), ports: f.ports, stableUploadIds: undefined,
+      ...(upload ? { assetId: undefined, imageBytes: bytes } : {}),
+    })
+    assert.equal(result.success, false)
+    if (!result.success) assert.equal(result.error.status, 503)
+    assert.equal(f.puts.length, 1)
+    assert.deepEqual(f.deletes, f.puts)
+    assert.ok(f.queries.every(q => !q.sql.startsWith('INSERT INTO media_uploads')))
+  }
+})
+
+test('late keyed PUT cleanup keeps attached bytes and fences successful orphan deletion', async () => {
+  const fence = '2099-01-01 01:02:03.123456+00'
+  for (const upload of [false, true]) for (const disposition of ['referenced', 'orphan', 'delete-fails', 'marker-fails'] as const) {
+    const f = fixture()
+    f.setQueryOverride((sql, params) => {
+      if (sql.startsWith('SELECT id FROM generation_input_images WHERE id=$1 FOR UPDATE')) return { rows: [] }
+      if (sql.startsWith('SELECT 1 FROM generation_job_inputs')) return { rows: disposition === 'referenced' ? [{ '1': 1 }] : [] }
+      if (sql.includes("SET status='deleted'")) return { rows: sql.includes('RETURNING') ? [{ updated_at: fence }] : [] }
+      if (sql.includes('SET object_deleted_at=now()')) {
+        assert.equal(params[1], fence)
+        if (disposition === 'marker-fails') throw new Error('db unavailable after object deletion')
+        return { rows: [] }
+      }
+      return undefined
+    })
+    const put = f.ports.putObjectBytes
+    const del = f.ports.deleteObject
+    f.ports.putObjectBytes = async (...args) => { await put(...args); f.reclaimInput() }
+    f.ports.deleteObject = async key => { await del(key); if (disposition === 'delete-fails') throw new Error('store unavailable') }
+    const result = await prepareImageEditCommand({
+      ...input(), ports: f.ports, ...(upload ? { assetId: undefined, imageBytes: bytes } : {}),
+    })
+    assert.equal(result.success, false)
+    if (!result.success) assert.equal(result.error.code, 'IDEMPOTENCY_CONFLICT')
+    assert.deepEqual(f.deletes, disposition === 'referenced' ? [] : f.puts)
+    assert.equal(f.queries.filter(q => q.sql.includes('SET object_deleted_at=now()')).length,
+      disposition === 'orphan' ? 2 : disposition === 'marker-fails' ? 1 : 0)
+    const locks = f.queries.filter(q => /^SELECT id FROM .*FOR UPDATE/.test(q.sql))
+    assert.match(locks[0].sql, /FROM media_uploads/)
+    assert.match(locks[1].sql, /FROM generation_input_images/)
+  }
+})
+
+test('mask bytes rejected by the decoder never create a pending upload', async () => {
+  for (const [maskBytes, code] of [
+    [Buffer.alloc(MAX_MASK_BYTES + 1), 'INVALID_INPUT_IMAGE_SIZE'],
+    [Buffer.alloc(0), 'INVALID_INPUT_IMAGE'],
+  ] as const) {
+    const f = fixture()
+    const result = await prepareImageEditCommand({ ...input(), selection: undefined, maskBytes, ports: f.ports })
+    assert.equal(result.success, false)
+    if (!result.success) assert.equal(result.error.code, code)
+    assert.deepEqual(f.puts, [])
+    assert.ok(!f.queries.some(q => q.sql.startsWith('INSERT INTO media_uploads')))
+  }
+})
+
+test('a mask-capable model without a valid output size fails before staging a mask', async () => {
+  const f = fixture()
+  f.setQueryOverride(sql => sql.includes('FROM model_configs') ?
+    { rows: [{ id: modelId, model_kind: 'image', capabilities: { ...capabilities, parameters: [] } }] } : undefined)
+  const result = await prepareImageEditCommand({ ...input(), ports: f.ports })
+  assert.equal(result.success, false)
+  if (!result.success) assert.match(result.error.message, /未声明可用的输出尺寸/)
+  assert.deepEqual(f.puts, [])
+})
+
+test('agent provenance does not acknowledge a mismatched stored preparation version', async () => {
+  const f = fixture()
+  const base = input()
+  f.setQueryOverride(sql => {
+    if (!sql.startsWith('SELECT owner_id,source_checksum,mask_checksum')) return undefined
+    const claimed = f.queries.find(q => q.sql.startsWith('INSERT INTO agent_media_mask_preparations'))
+    assert.ok(claimed)
+    const [, owner_id, source_checksum, mask_checksum, width, height] = claimed.params
+    return { rows: [{ owner_id, source_checksum, mask_checksum, width, height, preparation_live: true, preparation_version: 2 }] }
+  })
+  const result = await prepareImageEditCommand({ ...base, ports: f.ports, agentPreparation: true })
+  assert.equal(result.success, false)
+  if (!result.success) assert.equal(result.error.status, 503)
+  assert.equal(f.puts.length, 1)
+  assert.deepEqual(f.deletes, [], 'a keyed mask must not be deleted by a provenance writer')
 })

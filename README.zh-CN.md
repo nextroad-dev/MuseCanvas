@@ -234,10 +234,13 @@ pnpm build                # 递归构建
 pnpm lint                 # 递归运行 lint
 pnpm typecheck            # 递归类型检查
 pnpm test                 # 递归运行测试
+pnpm test:coverage        # 统计工作区源码行覆盖率，未加载的源码也计入
 pnpm test:e2e:admin       # 管理后台端到端验证脚本
 pnpm compose:up
 pnpm compose:down
 ```
+
+`pnpm test:coverage` 将按原始源码位置合并各测试进程的 V8 行覆盖率，输出模块摘要及 `coverage/lcov.info`。未加载的源码按未覆盖计入。可以用 `pnpm test:coverage --lines 100` 运行全仓测试并强制检查门槛；真实浏览器和部署验收单独执行。
 
 > `scripts/prepare-prompt-templates.mjs`（`pnpm prepare:prompt-templates`）仅为仍在直接挂载外部模板目录的旧部署保留的手动兼容入口，不再被 `compose:up` 或任何 Compose 文件自动执行；模板的运行时来源是引导页写入数据库的版本化模板集。
 

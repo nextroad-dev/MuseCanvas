@@ -4,8 +4,8 @@ name: Web Checks CI
 #
 # `media-quality.yml` already runs `pnpm -r --if-present typecheck` and
 # `pnpm -r --if-present build` for every workspace on the same PRs, so the
-# workspace-wide checks are NOT duplicated here. What this workflow adds is the one
-# rule that had no enforcement anywhere: `scripts/check-web-tokens.mjs`, which fails
+# workspace-wide checks are NOT duplicated here. This workflow adds Web tests, a
+# hermetic browser smoke test, and `scripts/check-web-tokens.mjs`, which fails
 # on a raw colour, an undefined token, an off-scale transition or a hand-written
 # `h-[var(--icon-x)] w-[var(--icon-x)]` pair. Its step runs first and is unscoped, so
 # a token regression is reported as a token failure rather than as a build error
@@ -18,18 +18,22 @@ name: Web Checks CI
 
 on:
   push:
-    branches: ["main"]
+    branches: ["main", "dev"]
     paths:
       - "apps/web/**"
+      - "packages/contracts/**"
+      - "tests/e2e/**"
       - "scripts/check-web-tokens.mjs"
       - "package.json"
       - "pnpm-lock.yaml"
       - "pnpm-workspace.yaml"
       - ".github/workflows/web-checks.yml"
   pull_request:
-    branches: ["main"]
+    branches: ["main", "dev"]
     paths:
       - "apps/web/**"
+      - "packages/contracts/**"
+      - "tests/e2e/**"
       - "scripts/check-web-tokens.mjs"
       - "package.json"
       - "pnpm-lock.yaml"
@@ -46,7 +50,7 @@ concurrency:
 
 jobs:
   web-checks:
-    name: Web token guard and typecheck (no external services)
+    name: Web tokens, typecheck, unit tests and mock E2E
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -73,3 +77,21 @@ jobs:
 
       - name: Typecheck the web app (no external services)
         run: pnpm --filter @musecanvas/web typecheck
+
+      - name: Run the web test suite
+        run: pnpm --filter @musecanvas/web test
+
+      - name: Install Playwright Chromium and system dependencies
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Run the isolated mock browser smoke test
+        run: pnpm test:e2e:web
+
+      - name: Upload browser diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-e2e-failure
+          path: test-results/
+          if-no-files-found: ignore
+          retention-days: 7

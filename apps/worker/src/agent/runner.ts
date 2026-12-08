@@ -11,6 +11,7 @@ import type {
   AgentRunner, AgentRunnerWake, AgentSqlClient, AgentToolContext, AgentToolRegistry,
 } from './ports'
 import type { AgentToolExecutor } from './tools/executor'
+import { SANDBOX_TOOL_KEY, type AgentSandboxPort } from './tools/sandbox'
 
 export interface AgentRunnerRuntime {
   claimTurnLease(input: AgentTurnScope & { leaseOwner: string; leaseDurationMs: number }): Promise<AgentTurnLease | null>
@@ -33,6 +34,7 @@ export interface AgentRunnerDependencies {
   readonly read: AgentCoreTransaction
   /** Media policy seam. Absence leaves raw media calls failed-closed and approval rows inert. */
   readonly media?: AgentMediaProposalRunnerPort
+  readonly sandbox?: AgentSandboxPort
   readonly now?: () => number
   readonly leaseOwner?: string
   readonly leaseDurationMs?: number
@@ -115,11 +117,12 @@ export function createAgentRunner(dependencies: AgentRunnerDependencies): AgentR
       dependencies.signal?.addEventListener('abort', stop, { once: true })
       if (dependencies.signal?.aborted) abort.abort()
       let renewing = false
+      let remoteSandboxInFlight = false
       const heartbeat = setInterval(() => {
         if (renewing || abort.signal.aborted) return
         renewing = true
         void dependencies.runtime.renewTurnLease({ ...fence, leaseDurationMs })
-          .then(value => { if (!value) abort.abort() })
+          .then(value => { if (!value || (remoteSandboxInFlight && value.inputRevision !== fence.expectedInputRevision)) abort.abort() })
           .catch(() => abort.abort())
           .finally(() => { renewing = false })
       }, Math.max(20, Math.floor(leaseDurationMs / 3)))
@@ -191,18 +194,67 @@ export function createAgentRunner(dependencies: AgentRunnerDependencies): AgentR
           }
           // Effects, status and results commit together. Executing rows left by
           // a different implementation are uncertain and need M5 recovery.
-          if (!from.includes(tool.status)) return true
+          const sandboxCall = `${tool.toolName}@v${tool.toolSchemaVersion}` === SANDBOX_TOOL_KEY && tool.status !== 'waiting_approval'
+          if (!from.includes(tool.status) && !(sandboxCall && tool.status === 'executing')) return true
           const round = (await dependencies.read(client => client.query(`SELECT position,input_revision::text FROM agent_model_rounds WHERE id=$1 AND turn_id=$2 AND session_id=$3 AND status='completed'`, [tool.roundId, scope.turnId, scope.sessionId]))).rows[0]
           if (!round) throw new Error('AGENT_TOOL_ROUND_MISSING')
           if (round.input_revision !== fence.expectedInputRevision) {
             // Steering superseded the reviewed arguments. A raw row keeps
             // waiting for its original input revision, but an approved
             // proposal can never execute and must fail instead of hanging.
+            if (sandboxCall) {
+              await dependencies.runtime.withTurnLease(fence, async client => {
+                await dependencies.execution.recordToolResult(client, {
+                  sessionId: scope.sessionId, turnId: scope.turnId, toolCallId: tool.id, idempotencyKey: `tool:${tool.id}`,
+                  status: 'failed', result: null, error: failure('TOOL_FAILED', 'Sandbox request was superseded by steering'),
+                })
+              })
+              continue
+            }
             if (tool.status !== 'waiting_approval') return true
             const error: AgentError = { code: 'APPROVAL_CONFLICT', message: 'Approved proposal was superseded by a new input revision', retryable: false }
             await dependencies.runtime.withTurnLease(fence, client => dependencies.execution.recordToolResult(client, {
               sessionId: scope.sessionId, turnId: scope.turnId, toolCallId: tool.id, idempotencyKey: `tool:${tool.id}`,
               status: 'failed', result: null, error }).then(() => undefined))
+            continue
+          }
+          if (sandboxCall) {
+            const definition = dependencies.registry.get(tool.toolName, tool.toolSchemaVersion)
+            const finish = async (result: Extract<ToolExecutionResult, { kind: 'completed' | 'failed' }>) => {
+              await dependencies.runtime.withTurnLease(fence, async client => {
+                await dependencies.execution.recordToolResult(client, {
+                  sessionId: scope.sessionId, turnId: scope.turnId, toolCallId: tool.id, idempotencyKey: `tool:${tool.id}`,
+                  status: result.kind, result: result.kind === 'completed' ? result.result : null,
+                  error: result.kind === 'failed' ? result.error : null,
+                })
+              })
+            }
+            const rejected = (message: string): Extract<ToolExecutionResult, { kind: 'failed' }> => ({ kind: 'failed', error: failure('TOOL_FAILED', message) })
+            if (!dependencies.sandbox || definition?.execution !== 'sandbox_remote' || definition.approval !== 'never'
+              || !Array.isArray(state.config.toolAllowlist) || !state.config.toolAllowlist.includes(SANDBOX_TOOL_KEY)) {
+              await finish(rejected('Sandbox tool is unavailable'))
+              continue
+            }
+            // Durable admission under the existing fence. No HTTP runs while
+            // holding the turn transaction. A reclaimed wake uses the same DB
+            // tool id as the remote run id, including after a Worker crash.
+            await dependencies.runtime.withTurnLease(fence, async client => {
+              if (tool.status !== 'executing') {
+                const changed = await dependencies.rounds.markToolCallStatus(client, { scope, toolCallId: tool.id, from, to: 'executing' })
+                if (!changed) throw new AgentRuntimeError('TRANSITION_REJECTED')
+              }
+            })
+            if (abort.signal.aborted) throw new Error('AGENT_SANDBOX_INTERRUPTED')
+            const timeoutMs = Date.parse(state.turn.deadlineAt) - now()
+            let result: ToolExecutionResult
+            remoteSandboxInFlight = true
+            try {
+              result = await dependencies.sandbox.run({ runId: tool.id, args: tool.arguments, signal: abort.signal, timeoutMs })
+            } finally { remoteSandboxInFlight = false }
+            // Keep the wake pending if the Worker shuts down mid-effect; next
+            // claimant can replay the stable, side-effect-free sandbox request.
+            if (abort.signal.aborted) throw new Error('AGENT_SANDBOX_INTERRUPTED')
+            await finish(result.kind === 'pending' ? rejected('Unsupported sandbox result') : result)
             continue
           }
           try {

@@ -1,4 +1,5 @@
 import type pg from 'pg'
+import { withPoolTransaction } from '../pool-transaction'
 
 /**
  * Row access for `provider_credentials`. Ciphertext columns are returned as-is:
@@ -61,9 +62,12 @@ export async function requestProviderCredentialTest(
   const result = await client.query<{ test_requested_at: Date }>(
     `UPDATE provider_credentials
         SET last_test_status='pending',last_test_error_code=NULL,
-            -- Millisecond precision: the timestamp round-trips through a JS Date as
-            -- the request identity, so it must compare equal when it comes back.
-            test_requested_at=date_trunc('milliseconds', clock_timestamp()),test_requested_by=$2,test_claimed_at=NULL
+            -- Retain millisecond precision for the JS Date, but make the
+            -- identity advance even with rapid supersedes or clock rollback.
+            test_requested_at=GREATEST(date_trunc('milliseconds',clock_timestamp()),
+              date_trunc('milliseconds',test_requested_at)+interval '1 millisecond',
+              date_trunc('milliseconds',last_tested_at)+interval '1 millisecond'),
+            test_requested_by=$2,test_claimed_at=NULL
       WHERE id=$1 AND deleted_at IS NULL
       RETURNING test_requested_at`,
     [id, actorId],
@@ -71,7 +75,11 @@ export async function requestProviderCredentialTest(
   return result.rows[0]?.test_requested_at ?? null
 }
 
-export type ClaimedCredentialTest = { id: string; requestedAt: Date; requestedBy: string | null }
+export type ClaimedCredentialTest = { id: string; requestedAt: Date; requestedBy: string | null; claimToken: string }
+
+// Preserve the request, claim and version at full SQL precision across pg/JS boundaries.
+// A reclaimed worker or changed credential can no longer settle old work.
+const claimTokenSql = `jsonb_build_array(extract(epoch FROM test_requested_at),extract(epoch FROM test_claimed_at),extract(epoch FROM updated_at))::text`
 
 /**
  * Claims up to `limit` open requests for this worker. A claim older than
@@ -82,7 +90,7 @@ export async function claimProviderCredentialTests(
   limit: number,
   staleAfterMs: number,
 ): Promise<ClaimedCredentialTest[]> {
-  const result = await client.query<{ id: string; test_requested_at: Date; test_requested_by: string | null }>(
+  const result = await client.query<{ id: string; test_requested_at: Date; test_requested_by: string | null; claim_token: string }>(
     `UPDATE provider_credentials SET test_claimed_at=clock_timestamp()
       WHERE id IN (
         SELECT id FROM provider_credentials
@@ -91,36 +99,31 @@ export async function claimProviderCredentialTests(
          ORDER BY test_requested_at
          LIMIT $1
          FOR UPDATE SKIP LOCKED)
-      RETURNING id,test_requested_at,test_requested_by`,
+      RETURNING id,test_requested_at,test_requested_by,${claimTokenSql} AS claim_token`,
     [limit, staleAfterMs],
   )
-  return result.rows.map(row => ({ id: row.id, requestedAt: row.test_requested_at, requestedBy: row.test_requested_by }))
+  return result.rows.map(row => ({ id: row.id, requestedAt: row.test_requested_at, requestedBy: row.test_requested_by, claimToken: row.claim_token }))
 }
 
 /**
- * Stamps a test outcome and audits it in one transaction. With `requestedAt`,
- * only that exact request is settled (and closed); a newer request opened in the
- * meantime is left pending for its own probe. Returns whether anything was stamped.
+ * Stamps an outcome only for the exact request, current claim and unchanged
+ * credential. The audit entry commits atomically with the outcome.
  */
 export async function recordProviderCredentialTest(
   client: pg.Pool,
   id: string,
   result: ProviderCredentialTestResult,
-  options: { actorId?: string | null; requestedAt?: Date } = {},
+  options: { actorId?: string | null; requestedAt: Date; claimToken: string },
 ): Promise<boolean> {
-  const conn = await client.connect()
-  try {
-    await conn.query('BEGIN')
+  return withPoolTransaction(client, async conn => {
     const errorCode = result.status === 'failed' ? result.errorCode : null
     const updated = await conn.query(
       `UPDATE provider_credentials
-          SET last_test_status=$2,last_test_error_code=$3,last_tested_at=now(),
-              test_requested_at=CASE WHEN $4::timestamptz IS NULL THEN test_requested_at ELSE NULL END,
-              test_requested_by=CASE WHEN $4::timestamptz IS NULL THEN test_requested_by ELSE NULL END,
-              test_claimed_at=CASE WHEN $4::timestamptz IS NULL THEN test_claimed_at ELSE NULL END
-        WHERE id=$1 AND deleted_at IS NULL
-          AND ($4::timestamptz IS NULL OR test_requested_at = $4::timestamptz)`,
-      [id, result.status, errorCode, options.requestedAt ?? null],
+          SET last_test_status=$2,last_test_error_code=$3,last_tested_at=GREATEST(clock_timestamp(),test_requested_at),
+              test_requested_at=NULL,test_requested_by=NULL,test_claimed_at=NULL
+        WHERE id=$1 AND deleted_at IS NULL AND date_trunc('milliseconds',test_requested_at)=$4::timestamptz
+          AND test_claimed_at IS NOT NULL AND ${claimTokenSql}=$5::text`,
+      [id, result.status, errorCode, options.requestedAt, options.claimToken],
     )
     if (updated.rowCount === 1) {
       await conn.query(
@@ -129,12 +132,6 @@ export async function recordProviderCredentialTest(
           errorCode === null ? { status: result.status } : { status: result.status, errorCode }],
       )
     }
-    await conn.query('COMMIT')
     return updated.rowCount === 1
-  } catch (error) {
-    await conn.query('ROLLBACK').catch(() => {})
-    throw error
-  } finally {
-    conn.release()
-  }
+  })
 }

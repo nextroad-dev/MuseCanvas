@@ -11,13 +11,17 @@
     "check:docker-manifests": "node scripts/check-docker-workspace-manifests.mjs",
     "test:tooling": "node --test \"scripts/*.test.mjs\"",
     "test": "pnpm -r --if-present test",
+    "test:coverage": "node scripts/test-coverage.mjs",
     "test:e2e:admin": "node tests/e2e/admin-panel.mjs",
+    "test:e2e:web": "playwright test --config tests/e2e/playwright.config.mjs",
     "prepare:prompt-templates": "node scripts/prepare-prompt-templates.mjs",
     "compose:up": "node scripts/generate-env.mjs && docker compose --project-directory . --env-file .env -f deploy/compose.yaml up --build -d",
     "compose:down": "docker compose --project-directory . --env-file .env -f deploy/compose.yaml down"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
+    "@playwright/test": "1.65.2",
+    "c8": "10.1.3",
     "eslint": "^10.12.0",
     "eslint-plugin-react-hooks": "^5.2.0",
     "globals": "^17.13.0",

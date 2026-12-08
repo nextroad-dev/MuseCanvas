@@ -7,6 +7,10 @@ import { cleanupClaimedJobs } from './claimed-cleanup'
 const DUE_POLL_LIMIT = 50
 const CANCEL_SCAN_LIMIT = 50
 const STUCK_JOB_LIMIT = 20
+// Older terminal runs from a previous manual-retry cycle do not own the job.
+// Any unresolved run or a run from this retry cycle still belongs to recovery.
+const PRE_RUN_UNOWNED = `NOT EXISTS (SELECT 1 FROM provider_runs r WHERE r.job_id=j.id AND
+  (r.created_at >= j.started_at OR r.operation_state NOT IN ('succeeded','failed','canceled')))`
 /** Longer than any plausible claim -> capacity -> submit window; a run created in that window protects the job. */
 export const STUCK_JOB_MIN_AGE_MS = 5 * 60_000
 
@@ -61,21 +65,25 @@ export async function recoverStuckJobs(): Promise<number> {
     `SELECT j.id FROM generation_jobs j
      WHERE j.status='running' AND j.deleted_at IS NULL AND j.cancel_requested_at IS NULL
        AND j.started_at IS NOT NULL
-       AND j.started_at < now() - ($1::int * interval '1 millisecond')
-       AND NOT EXISTS (SELECT 1 FROM provider_runs r WHERE r.job_id=j.id)
-     ORDER BY j.started_at
+       AND j.updated_at < now() - ($1::int * interval '1 millisecond')
+       AND ${PRE_RUN_UNOWNED}
+     ORDER BY j.updated_at
      LIMIT ${STUCK_JOB_LIMIT}`,
     [STUCK_JOB_MIN_AGE_MS],
   )
   let recovered = 0
   for (const row of candidates.rows) {
     const changed = await transaction(async client => {
+      // Admission locks the same Job row before creating its ProviderRun. Use
+      // a separate statement so the NOT EXISTS recheck sees committed runs.
+      const lock = await client.query("SELECT id FROM generation_jobs WHERE id=$1 FOR UPDATE SKIP LOCKED", [row.id])
+      if (!lock.rows.length) return false
       const updated = await client.query(
-        `UPDATE generation_jobs SET status='retry_wait',phase='queued_retry',updated_at=now()
-         WHERE id=$1 AND status='running' AND deleted_at IS NULL AND cancel_requested_at IS NULL
-           AND started_at IS NOT NULL AND started_at < now() - ($2::int * interval '1 millisecond')
-           AND NOT EXISTS (SELECT 1 FROM provider_runs WHERE job_id=$1)
-         RETURNING attempt,started_at::text AS retry_cycle`,
+        `UPDATE generation_jobs j SET status='retry_wait',phase='queued_retry',updated_at=now()
+         WHERE j.id=$1 AND j.status='running' AND j.deleted_at IS NULL AND j.cancel_requested_at IS NULL
+           AND j.started_at IS NOT NULL AND j.updated_at < now() - ($2::int * interval '1 millisecond')
+           AND ${PRE_RUN_UNOWNED}
+         RETURNING j.attempt,j.started_at::text AS retry_cycle`,
         [row.id, STUCK_JOB_MIN_AGE_MS],
       )
       const claimed = updated.rows[0] as { attempt: number; retry_cycle: string } | undefined

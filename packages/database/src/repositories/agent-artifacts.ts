@@ -2,6 +2,7 @@ import type {
   AgentArtifactDTO, AgentArtifactPageDTO, AgentArtifactThreadDTO, AgentArtifactThreadsPageDTO,
   CreateAgentArtifactReplyRequest, CreateAgentArtifactThreadRequest, JsonValue, ResolveAgentArtifactThreadRequest,
 } from '@musecanvas/contracts'
+import { isAgentSandboxFileContent, isAgentSandboxMarkdownFilename } from '@musecanvas/contracts'
 import { canonicalJsonDigest } from '../canonical-json-digest'
 import { AgentCoreError, type AgentCoreClient, type AgentCoreTransaction } from './agent-core'
 import { agentArtifactProjection } from './agent-artifact-projection'
@@ -27,6 +28,10 @@ const duration = (value: unknown): number | null => {
 export function agentArtifactDTO(row: Row): AgentArtifactDTO {
   const base = { sessionId: String(row.session_id), turnId: String(row.turn_id), sourceItemId: String(row.source_item_id), version: 1 as const, createdAt: iso(row.source_created_at) }
   if (row.kind === 'text') return { ...base, id: artifactIdentity(row.artifact_id) as `text:${string}`, kind: 'text', content: String(row.content) }
+  if (row.kind === 'file') {
+    if (!isAgentSandboxMarkdownFilename(row.filename) || !isAgentSandboxFileContent(row.content)) throw new AgentCoreError('UNAVAILABLE')
+    return { ...base, id: artifactIdentity(row.artifact_id) as `file:${string}`, kind: 'file', filename: row.filename, mimeType: 'text/markdown', content: row.content }
+  }
   if (row.kind !== 'image' && row.kind !== 'video') throw new AgentCoreError('UNAVAILABLE')
   return { ...base, id: artifactIdentity(row.artifact_id) as `media:${string}`, kind: row.kind, assetId: String(row.asset_id),
     available: row.available === true, width: positive(row.width), height: positive(row.height), durationMs: duration(row.duration_ms) }
@@ -63,11 +68,13 @@ async function saveReceipt(c: AgentCoreClient, owner: string, key: string, hash:
 }
 async function saveSnapshot(c: AgentCoreClient, owner: string, row: Row) {
   const dto = agentArtifactDTO(row)
-  await c.query(`INSERT INTO agent_artifact_snapshots(session_id,owner_id,artifact_id,turn_id,source_item_id,source_sequence,source_created_at,kind,content,asset_id,width,height,duration_ms)
-    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT(session_id,artifact_id) DO NOTHING`,
+  await c.query(`INSERT INTO agent_artifact_snapshots(session_id,owner_id,artifact_id,turn_id,source_item_id,source_sequence,source_created_at,kind,content,asset_id,width,height,duration_ms,filename)
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT(session_id,artifact_id) DO NOTHING`,
   [dto.sessionId, owner, dto.id, dto.turnId, dto.sourceItemId, row.source_sequence, dto.createdAt, dto.kind,
-    dto.kind === 'text' ? dto.content : null, dto.kind === 'text' ? null : dto.assetId,
-    dto.kind === 'text' ? null : dto.width, dto.kind === 'text' ? null : dto.height, dto.kind === 'text' ? null : dto.durationMs])
+    dto.kind === 'text' || dto.kind === 'file' ? dto.content : null,
+    'assetId' in dto ? dto.assetId : null, 'width' in dto ? dto.width : null,
+    'height' in dto ? dto.height : null, 'durationMs' in dto ? dto.durationMs : null,
+    dto.kind === 'file' ? dto.filename : null])
 }
 /** Owner-only annotations never append Agent items, events, or model context. */
 export class AgentArtifactsRepository {

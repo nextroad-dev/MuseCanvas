@@ -9,11 +9,13 @@ import { createAgentMediaEventHandler } from './agent/media-events'
 import { createAgentToolSettlement } from './agent/settlement'
 import { createAgentMediaRuntime } from './agent/media-runtime'
 import { createAgentMediaTools, type AgentMediaToolPorts } from './agent/tools/media'
+import { createAgentSandboxPort } from './agent/tools/sandbox'
 import { resolveRuntimeSettings } from './shared/runtime'
 
 /** Construct only after bootstrap/schema preflight. No services start here. */
 export function createProductionAgentComposition(pool: AgentDatabasePool = db()) {
   const database = createAgentDatabasePorts(pool)
+  const sandbox = createAgentSandboxPort(process.env)
   const execution = createAgentExecutionRepository()
   const budget = createAgentExecutionBudgetRepository()
   const mediaPorts: AgentMediaToolPorts = {
@@ -47,6 +49,7 @@ export function createProductionAgentComposition(pool: AgentDatabasePool = db())
     modelQuery: database.modelQuery,
     mediaEvents,
     media,
+    ...(sandbox ? { sandbox } : {}),
     additionalTools: createAgentMediaTools(mediaPorts),
     // Raw media calls stay inert proposals; the approved executor enforces the
     // durable approval binding itself (mediaPorts.assertEffectAllowed above).

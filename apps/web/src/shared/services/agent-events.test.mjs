@@ -325,3 +325,51 @@ test('subscribeAgentEvents sends only ?cursor, handles HTTP errors vs clean EOF 
   })
   assert.equal(abortedResult.outcome, 'aborted')
 })
+
+test('resync stops a still-open stream immediately and discards subsequent frames', { timeout: 1000 }, async () => {
+  const encoder = new TextEncoder()
+  const frames = [
+    `id: ${SESSION_ID}:0\nevent: resync.required\ndata: ${JSON.stringify({ type: 'resync.required', sessionId: SESSION_ID, reason: 'retention' })}\n\n`,
+    `id: ${SESSION_ID}:2\nevent: item.created\ndata: ${JSON.stringify(makeItemEvent('2'))}\n\n`,
+  ]
+  let cancelled = 0
+  const stream = new ReadableStream({
+    start(controller) { controller.enqueue(encoder.encode(frames.join(''))) },
+    cancel() { cancelled += 1 },
+  })
+  const result = await subscribeAgentEvents({
+    sessionId: SESSION_ID,
+    cursor: '1',
+    source: async () => new Response(stream),
+    onEvent: () => assert.fail('do not apply events after resync'),
+  })
+  assert.equal(result.outcome, 'resync_required')
+  assert.equal(result.lastCursor, '1')
+  assert.equal(result.resyncReason, 'retention')
+  assert.equal(cancelled, 1)
+  assert.equal(stream.locked, false)
+})
+
+test('aborting a stalled stream releases the reader without waiting for another chunk', { timeout: 1000 }, async () => {
+  const controller = new AbortController()
+  let cancelled = 0
+  let started
+  const reading = new Promise((resolve) => { started = resolve })
+  const stream = new ReadableStream({
+    pull() { started() },
+    cancel() { cancelled += 1 },
+  })
+  const resultPromise = subscribeAgentEvents({
+    sessionId: SESSION_ID,
+    cursor: '4',
+    source: async () => new Response(stream),
+    signal: controller.signal,
+  })
+  await reading
+  controller.abort()
+  const result = await resultPromise
+  assert.equal(result.outcome, 'aborted')
+  assert.equal(result.lastCursor, '4')
+  assert.equal(cancelled, 1)
+  assert.equal(stream.locked, false)
+})

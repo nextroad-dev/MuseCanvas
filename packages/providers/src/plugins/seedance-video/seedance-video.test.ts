@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { NormalizedProviderError } from '../../core/errors'
 import {
   seedanceVideoPlugin,
   seedanceVideoManifest,
@@ -348,4 +349,82 @@ test('submit keeps explicit provider keys winning over normalized aliases', asyn
   const body = JSON.parse(calls[0].body ?? '{}') as Record<string, unknown>
   assert.equal(body['ratio'], '16:9')
   assert.equal(body['generate_audio'], false)
+})
+
+test('model probe checks only configured metadata and treats an unavailable service as unhealthy', async () => {
+  for (const status of [200, 503]) {
+    const { context, calls } = createContext(() => jsonResponse(status, {}))
+    const health = await seedanceVideoPlugin.probe(baseConfig, context)
+    assert.equal(health.healthy, status === 200)
+    assert.ok(typeof health.latencyMs === 'number' && health.latencyMs >= 0)
+    assert.deepEqual(calls.map(({ method, url }) => ({ method, url })), [{ method: 'GET', url: `${SEEDANCE_CN_BASE_URL}/models` }])
+  }
+  const { context, calls } = createContext(() => { throw new Error('upstream temporarily unreachable') })
+  const down = await seedanceVideoPlugin.probe(baseConfig, context)
+  assert.equal(down.healthy, false)
+  assert.match(down.message ?? '', /temporarily unreachable/)
+  assert.equal(calls.length, 1)
+})
+
+test('a successful submission without a durable ID is not retried as an ordinary failure', async () => {
+  const { context, calls } = createContext(() => jsonResponse(200, { status: 'queued' }, { 'x-tt-logid': 'request-fixture' }))
+  const result = await seedanceVideoPlugin.submit(baseRequest, baseConfig, context)
+  assert.equal(result.status, 'submission_unknown')
+  assert.equal(result.remoteId, undefined)
+  assert.equal(result.error?.code, 'PROVIDER_EMPTY_RESULT')
+  assert.equal(result.error?.providerReferenceId, 'request-fixture')
+  assert.equal(calls.length, 1)
+})
+
+test('poll interprets nested results, clamps progress and keeps an unknown status pending', async () => {
+  const videoUrl = `${SEEDANCE_CN_BASE_URL}/fixture.mp4`
+  const cases = [
+    { body: { data: { status: 'processing' }, progress: 120 }, headers: { 'retry-after': '0' }, timing: 1000 },
+    { body: { status: 'new-upstream-stage' }, headers: { 'retry-after': 'not numeric' } },
+    { body: { data: { status: 'completed', content: { video_url: videoUrl } } }, headers: {} },
+  ]
+  const mockResponses = cases.map(({ body, headers }) => jsonResponse(200, body, headers as Record<string, string>))
+  const { context, readCalls } = createContext(() => mockResponses.shift()!)
+  const first = await seedanceVideoPlugin.poll('task-1', undefined, baseConfig, context)
+  assert.equal(first.status, 'waiting')
+  assert.equal(first.progress, 100)
+  assert.equal(first.retryAfterMs, cases[0].timing)
+  const unknown = await seedanceVideoPlugin.poll('task-1', undefined, baseConfig, context)
+  assert.equal(unknown.status, 'waiting')
+  assert.ok(typeof unknown.retryAfterMs === 'number' && unknown.retryAfterMs > 1000)
+  const done = await seedanceVideoPlugin.poll('task-1', { durationSeconds: 5 }, baseConfig, context)
+  assert.equal(done.status, 'succeeded')
+  assert.equal(done.outputs?.[0].url, videoUrl)
+  assert.equal(done.outputs?.[0].durationSeconds, 5)
+  assert.deepEqual(readCalls, [], 'poll only returns descriptors; it does not download bytes')
+})
+
+test('poll rejects successful statuses with missing or unusable output metadata', async () => {
+  for (const [content, code] of [
+    [{}, 'PROVIDER_EMPTY_RESULT'],
+    [{ video_url: 'not a URL' }, 'PROVIDER_REJECTED'],
+  ] as const) {
+    const { context, readCalls } = createContext(() => jsonResponse(200, { status: 'completed', content }, { 'x-request-id': 'fixture-request' }))
+    const result = await seedanceVideoPlugin.poll('task-1', undefined, baseConfig, context)
+    assert.equal(result.status, 'failed')
+    assert.equal(result.error?.code, code)
+    assert.deepEqual(readCalls, [])
+  }
+  const { context } = createContext(() => jsonResponse(401, { error: 'credential not accepted' }))
+  const result = await seedanceVideoPlugin.poll('task-1', undefined, baseConfig, context)
+  assert.equal(result.status, 'failed')
+  assert.ok(result.error)
+})
+
+test('task operations reject absent identifiers rather than calling a collection endpoint', async () => {
+  const { context, calls } = createContext(() => assert.fail('must not call the provider without a task id'))
+  for (const operation of ['poll', 'cancel'] as const) {
+    await assert.rejects(seedanceVideoPlugin[operation]('', undefined, baseConfig, context), (error: unknown) => {
+      assert.ok(error instanceof NormalizedProviderError)
+      assert.equal(error.diagnostic.code, 'INVALID_REQUEST')
+      assert.equal(error.diagnostic.detail, `remoteId is required for ${operation}`)
+      return true
+    })
+  }
+  assert.deepEqual(calls, [])
 })

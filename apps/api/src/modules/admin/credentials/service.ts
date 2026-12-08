@@ -1,4 +1,4 @@
-import { db, findProviderCredential, transaction } from '@musecanvas/database'
+import { db, transaction, type ProviderCredentialRow } from '@musecanvas/database'
 import { isUuid } from '@musecanvas/contracts'
 import { decodeCredential, urlHostOf } from '@musecanvas/providers'
 import { encryptProviderCredential, fingerprintApiKey } from '../../../auth/security'
@@ -108,7 +108,13 @@ export function credentialRedirected(
 
 export async function updateProviderCredential(actor: { id: string }, id: string, body: Record<string, unknown>) {
   if (!isUuid(id)) return fail('INVALID_INPUT', '凭据 ID 无效', 400)
-  const row = await findProviderCredential(db(), id)
+  // Date is only millisecond-precise; the DB revision must survive a round
+  // trip at full precision even while plugin validation yields to another edit.
+  const snapshot = await db().query<ProviderCredentialRow & { write_version: string }>(
+    'SELECT *,extract(epoch FROM updated_at)::text AS write_version FROM provider_credentials WHERE id=$1 AND deleted_at IS NULL',
+    [id],
+  )
+  const row = snapshot.rows[0]
   if (!row) return fail('NOT_FOUND', '供应商凭据不存在', 404)
   const parsed = parseCredentialInput(body)
   if (!parsed.ok) return fail(parsed.code, parsed.message)
@@ -150,6 +156,8 @@ export async function updateProviderCredential(actor: { id: string }, id: string
     if (!sealed) return ENCRYPT_FAILED()
   }
 
+  const schemaVersion = target?.schemaVersion ?? input.schemaVersion ?? null
+  const materialChange = Boolean(target) || (schemaVersion !== null && schemaVersion !== row.schema_version)
   const updated = await transaction(async (client) => {
     const r = await client.query(
       `UPDATE provider_credentials SET
@@ -162,13 +170,24 @@ export async function updateProviderCredential(actor: { id: string }, id: string
          payload_encrypted=CASE WHEN $5::boolean THEN $9 ELSE payload_encrypted END,
          encryption_key_id=CASE WHEN $5::boolean THEN $10 ELSE encryption_key_id END,
          configured_fields=CASE WHEN $5::boolean THEN $11::jsonb ELSE configured_fields END,
-         updated_at=now(),updated_by=$12
-       WHERE id=$1 AND deleted_at IS NULL RETURNING *`,
+         last_test_status=CASE WHEN $14::boolean THEN
+           CASE WHEN test_requested_at IS NULL THEN 'not_tested' ELSE 'pending' END ELSE last_test_status END,
+         last_test_error_code=CASE WHEN $14::boolean THEN NULL ELSE last_test_error_code END,
+         last_tested_at=CASE WHEN $14::boolean THEN NULL ELSE last_tested_at END,
+         -- Claim tokens include updated_at. An in-flight test can retry immediately
+         -- against the new version; preserve its request identity and actor.
+         test_claimed_at=CASE WHEN test_requested_at IS NOT NULL THEN NULL ELSE test_claimed_at END,
+         updated_at=GREATEST(clock_timestamp(),updated_at+interval '1 microsecond'),updated_by=$12
+       WHERE id=$1 AND deleted_at IS NULL AND extract(epoch FROM updated_at)::text=$13
+         AND payload_encrypted IS NOT DISTINCT FROM $15
+         AND encryption_key_id IS NOT DISTINCT FROM $16
+         AND api_key_encrypted IS NOT DISTINCT FROM $17
+       RETURNING *`,
       [
         id,
         input.displayName ?? null,
         input.enabled ?? null,
-        target ? target.schemaVersion : (input.schemaVersion ?? null),
+        schemaVersion,
         Boolean(target),
         target?.providerId ?? null,
         target?.schemaId ?? null,
@@ -177,17 +196,26 @@ export async function updateProviderCredential(actor: { id: string }, id: string
         sealed?.keyId ?? null,
         sealed ? JSON.stringify(sealed.configured) : null,
         actor.id,
+        row.write_version,
+        materialChange,
+        row.payload_encrypted,
+        row.encryption_key_id,
+        row.api_key_encrypted,
       ],
     )
-    if (!r.rows[0]) return null
+    if (!r.rows[0]) {
+      const current = await client.query('SELECT 1 FROM provider_credentials WHERE id=$1 AND deleted_at IS NULL', [id])
+      return current.rows.length ? { kind: 'conflict' as const } : { kind: 'missing' as const }
+    }
     await writeAudit(client, actor.id, 'provider_credential.update', 'provider_credential', id, {
       secretRotated: Boolean(target),
       targetChanged: redirected,
     })
-    return r.rows[0]
+    return { kind: 'updated' as const, row: r.rows[0] }
   })
-  if (!updated) return fail('NOT_FOUND', '供应商凭据不存在', 404)
-  return ok(providerCredentialDto(updated))
+  if (updated.kind === 'missing') return fail('NOT_FOUND', '供应商凭据不存在', 404)
+  if (updated.kind === 'conflict') return fail('CONFLICT', '供应商凭据已被更新，请刷新后重试', 409)
+  return ok(providerCredentialDto(updated.row))
 }
 
 export async function deleteProviderCredential(actor: { id: string }, id: string) {

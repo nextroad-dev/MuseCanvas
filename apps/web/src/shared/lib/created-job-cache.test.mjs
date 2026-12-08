@@ -1,24 +1,8 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
-import { runInThisContext } from 'node:vm'
 import { QueryClient, QueryObserver } from '@tanstack/react-query'
-import ts from 'typescript'
-import * as jobStatus from './job-status.ts'
+import { cacheCreatedJob } from './created-job-cache.ts'
 import { queryKeys } from '../hooks/query-keys.ts'
-
-// Compile the actual module; only resolve its extensionless TS imports for Node.
-const source = readFileSync(new URL('./created-job-cache.ts', import.meta.url), 'utf8')
-const { outputText } = ts.transpileModule(source, {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-})
-const exports = {}
-runInThisContext(`(function(require, exports) { ${outputText}\n})`)((name) => {
-  if (name === './job-status') return jobStatus
-  if (name === '../hooks/query-keys') return { queryKeys }
-  throw new Error(`Unexpected import: ${name}`)
-}, exports)
-const { cacheCreatedJob } = exports
 
 test('created job updates DTO items, preserves metadata and seeds only its detail', async () => {
   const client = new QueryClient()

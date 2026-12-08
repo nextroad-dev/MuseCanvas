@@ -552,6 +552,113 @@ test('isolated PostgreSQL: migrations, leases, rollback, microseconds and index 
       assert.equal((await pool.query("SELECT count(*)::int n FROM generation_jobs WHERE idempotency_key LIKE 'p4-%'")).rows[0].n, 0)
     })
 
+    await t.test('credential probes fence rapid supersedes, reclaimed workers and configuration changes', async () => {
+      const { claimProviderCredentialTests, requestProviderCredentialTest, recordProviderCredentialTest } =
+        await import('../../packages/database/src/repositories/provider-credentials')
+      const { id } = (await pool.query("INSERT INTO provider_credentials(display_name,adapter,provider_id,schema_id,created_by) VALUES('probe-only-fixture','openai','openai','legacy-api-key-v1',$1) RETURNING id", [actor])).rows[0]
+      const initial = await requestProviderCredentialTest(pool, id, actor)
+      assert.ok(initial)
+      // Seed the maximum possible prior identity regardless of scheduler timing,
+      // then prove a supersede can't reuse it or move backwards.
+      const ahead = new Date(initial.valueOf() + 60_000)
+      await pool.query('UPDATE provider_credentials SET test_requested_at=$2 WHERE id=$1', [id, ahead])
+      const [superseded] = await claimProviderCredentialTests(pool, 1, 1000)
+      assert.equal(superseded?.id, id)
+      const replacement = await requestProviderCredentialTest(pool, id, actor)
+      assert.ok(replacement && replacement.valueOf() > ahead.valueOf())
+      const simultaneous = await Promise.all([claimProviderCredentialTests(pool, 1, 1000), claimProviderCredentialTests(pool, 1, 1000)])
+      const [originalClaim] = simultaneous.flat()
+      assert.equal(simultaneous.flat().length, 1)
+      assert.ok(originalClaim)
+      assert.equal(originalClaim.requestedAt.toISOString(), replacement.toISOString())
+      assert.equal(await recordProviderCredentialTest(pool, id, { status: 'success' }, superseded!), false)
+
+      const expire = () => pool.query("UPDATE provider_credentials SET test_claimed_at=clock_timestamp()-interval '30 seconds' WHERE id=$1", [id])
+      await expire()
+      const [reclaimed] = await claimProviderCredentialTests(pool, 1, 1000)
+      assert.ok(reclaimed)
+      assert.notEqual(reclaimed.claimToken, originalClaim.claimToken)
+      assert.equal(await recordProviderCredentialTest(pool, id, { status: 'success' }, originalClaim), false)
+
+      await pool.query("UPDATE provider_credentials SET base_url='https://changed.example.invalid',updated_at=updated_at+interval '1 microsecond' WHERE id=$1", [id])
+      assert.equal(await recordProviderCredentialTest(pool, id, { status: 'success' }, reclaimed), false)
+      await expire()
+      const [currentClaim] = await claimProviderCredentialTests(pool, 1, 1000)
+      assert.ok(currentClaim)
+      const result = { status: 'failed', errorCode: 'SYNTHETIC_PROBE_REJECTED' } as const
+      assert.equal(await recordProviderCredentialTest(pool, id, result, { ...currentClaim, actorId: actor }), true)
+      assert.equal(await recordProviderCredentialTest(pool, id, { status: 'success' }, currentClaim), false)
+      assert.deepEqual((await pool.query('SELECT last_test_status,last_test_error_code,test_requested_at,test_claimed_at FROM provider_credentials WHERE id=$1', [id])).rows[0],
+        { last_test_status: 'failed', last_test_error_code: result.errorCode, test_requested_at: null, test_claimed_at: null })
+      assert.equal((await pool.query("SELECT count(*)::int n FROM audit_logs WHERE action='provider_credential.test' AND target_id=$1 AND actor_id=$2", [id, actor])).rows[0].n, 1)
+      const afterSettlement = await requestProviderCredentialTest(pool, id, actor)
+      assert.ok(afterSettlement && afterSettlement.valueOf() > replacement.valueOf())
+      // A legacy pending timestamp can include sub-millisecond precision, which
+      // node-postgres Date truncates. The opaque token still proves exact identity.
+      await pool.query("UPDATE provider_credentials SET test_requested_at=test_requested_at+interval '1 microsecond' WHERE id=$1", [id])
+      const [legacy] = await claimProviderCredentialTests(pool, 1, 1000)
+      assert.ok(legacy)
+      assert.equal(legacy.requestedAt.toISOString(), afterSettlement.toISOString())
+      assert.equal(await recordProviderCredentialTest(pool, id, { status: 'success' }, legacy), true)
+    })
+
+    await t.test('sandbox Markdown is projected only for completed, owner-scoped results and supports private annotations', async () => {
+      const { AgentArtifactsRepository } = await import('../../packages/database/src/repositories/agent-artifacts')
+      // Legacy migration startup replays SQL for databases without a history
+      // table; 0048 must be safe against an already prepared artifact schema.
+      await pool.query(await readFile(new URL('../../packages/database/migrations/0048_agent_sandbox_file_artifacts.sql', import.meta.url), 'utf8'))
+      const artifacts = new AgentArtifactsRepository(async (work, readOnly = false) => {
+        const client = await pool.connect()
+        try {
+          await client.query(readOnly ? 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY' : 'BEGIN')
+          const result = await work(client)
+          await client.query('COMMIT')
+          return result
+        } catch (error) {
+          await client.query('ROLLBACK')
+          throw error
+        } finally { client.release() }
+      })
+      const digest = 'a'.repeat(64)
+      const definition = (await pool.query("INSERT INTO agent_definitions(name,version,model_policy,instructions,tool_allowlist,budget_policy) VALUES('sandbox-file-fixture',1,'{}','fixture','[]','{}') RETURNING id")).rows[0].id
+      const session = (await pool.query('INSERT INTO agent_sessions(owner_id,agent_definition_id,definition_version) VALUES($1,$2,1) RETURNING id', [actor, definition])).rows[0].id
+      const output = { filename: 'release-notes.md', content: '# 只有本人可见 😀\n' }
+      async function result(sequence: number, turnStatus: string, toolStatus: string, name = 'sandbox_run', payload = output, proof = payload) {
+        const turn = (await pool.query(`INSERT INTO agent_turns(session_id,client_idempotency_key,request_digest,status,config_snapshot,budget_snapshot,engine_version,deadline_at,terminal_at)
+          VALUES($1,$2,$3,$4,'{}','{}','agent-core-v1',now()+interval '1 hour',now()) RETURNING id`, [session, randomUUID(), digest, turnStatus])).rows[0].id
+        const round = (await pool.query("INSERT INTO agent_model_rounds(session_id,turn_id,position,request_digest,input_revision,status,model_reference_id) VALUES($1,$2,1,$3,0,'recorded','fixture') RETURNING id", [session, turn, digest])).rows[0].id
+        const tool = (await pool.query(`INSERT INTO agent_tool_calls(session_id,turn_id,round_id,position,provider_call_id,tool_name,tool_schema_version,arguments,arguments_hash,status,idempotency_key,result)
+          VALUES($1,$2,$3,0,$4,$5,1,'{}',$6,$7,$4,$8::jsonb) RETURNING id`, [session, turn, round, randomUUID(), name, digest, toolStatus, payload])).rows[0].id
+        const item = (await pool.query(`INSERT INTO agent_items(session_id,turn_id,sequence,item_type,tool_call_id,payload,content_digest)
+          VALUES($1,$2,$3,'tool_result',$4,$5::jsonb,$6) RETURNING id`, [session, turn, sequence, tool, { status: toolStatus, result: proof }, digest])).rows[0].id
+        return `file:${String(item)}`
+      }
+      try {
+        const file = await result(1, 'completed', 'completed')
+        const hidden = await Promise.all([
+          result(2, 'cancelled', 'completed'), result(3, 'failed', 'completed'), result(4, 'completed', 'failed'),
+          result(5, 'completed', 'completed', 'list_models'),
+          result(6, 'completed', 'completed', 'sandbox_run', output, { ...output, content: 'different payload' }),
+          result(7, 'completed', 'completed', 'sandbox_run', { ...output, filename: 'unsafe.html' }),
+          result(8, 'completed', 'completed', 'sandbox_run', { ...output, content: '你'.repeat(4097) }),
+        ])
+        const page = await artifacts.list(actor, session)
+        assert.deepEqual(page.items.map(item => item.id), [file])
+        const visible = await artifacts.detail(actor, session, file)
+        assert.equal(visible.kind, 'file')
+        assert.deepEqual({ filename: visible.filename, content: visible.content, mimeType: visible.mimeType }, { ...output, mimeType: 'text/markdown' })
+        await assert.rejects(artifacts.detail(owners[1]!, session, file), { code: 'NOT_FOUND' })
+        for (const id of hidden) await assert.rejects(artifacts.detail(actor, session, id), { code: 'NOT_FOUND' })
+        const thread = await artifacts.createThread(actor, session, file, { clientRequestId: randomUUID(), version: 1, anchor: { kind: 'whole' }, body: 'review' })
+        assert.equal(thread.artifactId, file)
+        assert.deepEqual((await artifacts.threads(actor, session, file)).items.map(item => item.id), [thread.id])
+        assert.deepEqual(await artifacts.detail(actor, session, file), visible)
+      } finally {
+        // Remove only this generated session's annotation snapshot before the dedicated rollback exercise.
+        await pool.query("DELETE FROM agent_artifact_snapshots WHERE session_id=$1 AND owner_id=$2 AND kind='file'", [session, actor])
+      }
+    })
+
     await t.test('every migration paired with a reverse script rolls back and replays forward', async () => {
       const rollbackDir = new URL('../../packages/database/rollback/', import.meta.url)
       const rollbackFiles = new Set(readdirSync(rollbackDir))
@@ -579,7 +686,17 @@ test('isolated PostgreSQL: migrations, leases, rollback, microseconds and index 
     await businessPool?.end()
     try {
       // The validated generated name is the only allowed destructive target.
-      if (created) await admin.query(`DROP DATABASE "${name}" WITH (FORCE)`)
+      if (created) {
+        // Pool.end() removes clients before their TCP sockets have closed.
+        // As in media-commands-pg, wait for these fixture connections to leave
+        // before dropping normally, avoiding late FATAL errors in node:test.
+        for (let attempt = 0; attempt < 200; attempt++) {
+          const active = (await admin.query("SELECT count(*)::text AS count FROM pg_stat_activity WHERE datname=$1", [name])).rows[0]
+          if (active?.count === '0') break
+          await new Promise(resolve => setTimeout(resolve, 25))
+        }
+        await admin.query(`DROP DATABASE "${name}"`)
+      }
     } finally {
       await admin.end()
       if (previousDb === undefined) delete process.env.DATABASE_URL

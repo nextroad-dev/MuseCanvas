@@ -1,0 +1,97 @@
+import { test, expect } from '@playwright/test'
+
+test('mock agent approves a local generation and retains its artifact across reload', async ({ page, request, baseURL }, testInfo) => {
+  const forbiddenRequests = []
+  const pageErrors = []
+  page.on('pageerror', error => pageErrors.push(error.message))
+  await page.route('**/*', async route => {
+    const url = new URL(route.request().url())
+    if (['data:', 'blob:'].includes(url.protocol) || (url.origin === baseURL && url.pathname !== '/api' && !url.pathname.startsWith('/api/'))) {
+      return route.continue()
+    }
+    forbiddenRequests.push({ method: route.request().method(), url: url.href })
+    return route.abort()
+  })
+
+  const prompt = 'Playwright 测试：做一张坐在窗边的橘猫图'
+  await page.goto('/generate')
+  await page.getByRole('textbox', { name: '输入 Agent 指令' }).fill(prompt)
+  await page.getByRole('button', { name: '发送', exact: true }).click()
+  await expect(page.getByText(prompt, { exact: true }).first()).toBeVisible()
+
+  const approve = page.getByRole('button', { name: '批准执行', exact: true }).first()
+  await expect(approve).toBeEnabled()
+  await approve.click()
+  const artifact = page.getByRole('img', { name: `【本地样片 · 非真实生成】${prompt}`, exact: true })
+  await expect(artifact).toBeVisible()
+  await expect.poll(() => artifact.evaluate(image => image.complete && image.naturalWidth > 0)).toBe(true)
+
+  await page.reload()
+  await expect(artifact).toBeVisible()
+  expect(pageErrors).toEqual([])
+  expect(forbiddenRequests).toEqual([])
+  const sink = await request.get(`${testInfo.config.metadata.sinkOrigin}/__muse_e2e_calls`)
+  expect(sink.ok()).toBe(true)
+  expect(await sink.json()).toEqual([])
+})
+
+test('mobile public navigation restores focus and follows the privacy link', async ({ page }) => {
+  await page.setViewportSize({ width: 400, height: 800 })
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await page.goto('/')
+  const menu = page.getByRole('button', { name: '打开导航菜单' })
+  await menu.click()
+  const panel = page.getByRole('dialog', { name: '菜单' })
+  await expect(panel).toBeVisible()
+  await expect(panel.getByRole('button', { name: '关闭导航菜单' })).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(panel).toBeHidden()
+  await expect(menu).toBeFocused()
+  await menu.click()
+  await panel.getByRole('link', { name: '隐私政策', exact: true }).click()
+  await expect(page).toHaveURL(/\/privacy$/)
+  await expect(page.getByRole('heading', { level: 1, name: '隐私政策' })).toBeVisible()
+  await expect(panel).toBeHidden()
+})
+
+test('a keyboard user can change the gallery asset type and recover from an empty search', async ({ page }) => {
+  await page.goto('/library')
+  await expect(page.getByRole('main').getByRole('heading', { level: 1, name: '作品图库' })).toBeVisible()
+  const filters = page.getByRole('radiogroup', { name: '作品类型筛选' })
+  const all = filters.getByRole('radio', { name: '全部', exact: true })
+  await expect(all).toHaveAttribute('aria-checked', 'true')
+  await all.focus()
+  await all.press('End')
+  const video = filters.getByRole('radio', { name: '视频', exact: true })
+  await expect(video).toBeFocused()
+  await expect(video).toHaveAttribute('aria-checked', 'true')
+  await expect(page.getByText('本地演示暂不提供视频样片', { exact: true })).toBeVisible()
+  await video.press('Home')
+  await expect(all).toBeFocused()
+  await expect(all).toHaveAttribute('aria-checked', 'true')
+  const search = page.getByRole('searchbox', { name: '搜索作品提示词' })
+  await search.fill('no-match-test-cc1f771')
+  await expect(page.getByText('没有找到匹配的作品', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: '清除搜索', exact: true }).click()
+  await expect(search).toHaveValue('')
+  await expect(page.getByText('没有找到匹配的作品', { exact: true })).toBeHidden()
+})
+
+test('administrator settings panels support keyboard navigation and proper panel labelling', async ({ page }) => {
+  await page.goto('/admin/settings')
+  await expect(page.getByRole('heading', { level: 1, name: '系统配置' })).toBeVisible()
+  const tabs = page.getByRole('tablist', { name: '系统配置分区' })
+  const site = tabs.getByRole('tab', { name: '站点与注册' })
+  const storage = tabs.getByRole('tab', { name: '对象存储' })
+  const runtime = tabs.getByRole('tab', { name: '运行时限制' })
+  await expect(site).toHaveAttribute('aria-selected', 'true')
+  await site.focus()
+  await site.press('End')
+  await expect(runtime).toBeFocused()
+  await expect(runtime).toHaveAttribute('aria-selected', 'true')
+  await expect(page.getByRole('tabpanel', { name: '运行时限制' })).toBeVisible()
+  await runtime.press('ArrowLeft')
+  await expect(storage).toBeFocused()
+  await expect(page.getByRole('tabpanel', { name: '对象存储' })).toBeVisible()
+  await expect(page.getByRole('button', { name: '保存存储设置' })).toBeVisible()
+})

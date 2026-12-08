@@ -150,11 +150,13 @@ test('DefaultSafeHttpClient enforces HTTPS and allowed hosts without global fetc
   // Allow explicit host
   const res1 = await client.get('https://api.openai.com/v1/models')
   assert.equal(res1.ok, true)
+  assert.deepEqual(await res1.json(), { success: true })
   assert.equal(fetchedUrl, 'https://api.openai.com/v1/models')
 
   // Allow wildcard host
   const res2 = await client.post('https://ark.cn-beijing.volces.com/api/v3/images', '{"hello":"world"}')
   assert.equal(res2.ok, true)
+  assert.deepEqual(await res2.json(), { success: true })
   assert.equal(fetchedUrl, 'https://ark.cn-beijing.volces.com/api/v3/images')
   assert.equal(fetchedOptions.method, 'POST')
 })
@@ -171,6 +173,7 @@ test('DefaultSafeHttpClient matches *- prefixes on a single DNS label only', asy
   // Single-label prefix (us-central1) passes.
   const res = await client.get('https://us-central1-aiplatform.googleapis.com/v1/projects/x')
   assert.equal(res.ok, true)
+  assert.deepEqual(await res.json(), {})
 
   // Multi-label prefix (dot inside the '*' portion) must not match the wildcard.
   await assert.rejects(
@@ -212,6 +215,7 @@ test('DefaultSafeHttpClient rejects http unless allowInsecureProtocol is explici
 
   const res = await client.get('http://api.openai.com/v1/models', { allowInsecureProtocol: true })
   assert.equal(res.ok, true)
+  assert.deepEqual(await res.json(), {})
 })
 
 test('DefaultSafeHttpClient honors per-request allowedHosts overrides and rejects others', async () => {
@@ -227,6 +231,7 @@ test('DefaultSafeHttpClient honors per-request allowedHosts overrides and reject
     allowedHosts: ['custom.provider.example.com'],
   })
   assert.equal(res.ok, true)
+  assert.deepEqual(await res.json(), {})
 
   await assert.rejects(
     () => client.get('https://malicious.example.com/v1/models', { allowedHosts: ['custom.provider.example.com'] }),

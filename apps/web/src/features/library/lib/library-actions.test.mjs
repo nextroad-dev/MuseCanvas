@@ -1,15 +1,7 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
-import { runInThisContext } from 'node:vm'
-import ts from 'typescript'
 
-const source = readFileSync(new URL('./library-actions.ts', import.meta.url), 'utf8')
-const { outputText } = ts.transpileModule(source, {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-})
-const actions = {}
-runInThisContext(`(function(exports) { ${outputText}\n})`)(actions)
+import * as actions from './library-actions.ts'
 
 test('reuse chooses original user input and never exposes the final prompt', () => {
   assert.equal(actions.reusablePrompt({ inputPrompt: '  original  ', prompt: 'rendered', finalPrompt: 'private' }), 'original')

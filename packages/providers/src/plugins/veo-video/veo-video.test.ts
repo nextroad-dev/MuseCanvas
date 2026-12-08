@@ -535,3 +535,63 @@ test('Veo maps extra.audio alias to generateAudio with explicit key winning', as
   assert.equal(legacy, true)
 
 })
+
+test('Veo reports submit acknowledgement failure without losing the distinction from retryable polling', async () => {
+  const config = makeConfig()
+  let calls = 0
+  const transportDown = makeContext(async () => { calls++; throw new Error('the upstream fixture is offline') })
+  const submit = await veoVideoPlugin.submit(mockRequest(), config, transportDown)
+  assert.equal(submit.status, 'failed')
+  assert.equal(submit.error?.code, 'PROVIDER_TEMPORARY_ERROR')
+  const pending = await veoVideoPlugin.poll(OPERATION, undefined, config, transportDown)
+  assert.equal(pending.status, 'waiting')
+  assert.equal(pending.remoteId, OPERATION)
+  assert.equal(pending.error?.code, 'PROVIDER_TEMPORARY_ERROR')
+  const canceled = await veoVideoPlugin.cancel(OPERATION, undefined, config, transportDown)
+  assert.equal(canceled.status, 'waiting')
+  assert.equal(calls, 3)
+})
+
+test('Veo reads normalized Google failure detail and does not equate a rejected cancel with success', async () => {
+  const config = makeConfig()
+  const service = makeContext(async () => Response.json({ error: { code: 503, status: 'UNAVAILABLE', message: 'Please retry later' } }, { status: 503 }))
+  const submit = await veoVideoPlugin.submit(mockRequest(), config, service)
+  assert.equal(submit.status, 'failed')
+  assert.equal(submit.error?.code, 'PROVIDER_TEMPORARY_ERROR')
+  assert.match(submit.error?.detail ?? '', /UNAVAILABLE: Please retry later: code=503/)
+  for (const operation of ['poll', 'cancel'] as const) {
+    const result = await veoVideoPlugin[operation](OPERATION, undefined, config, service)
+    assert.equal(result.status, 'waiting')
+    assert.equal(result.remoteId, OPERATION)
+    assert.match(result.error?.detail ?? '', /UNAVAILABLE: Please retry later: code=503/)
+  }
+  const upstream = makeContext(async () => new Response('provider maintenance', { status: 503 }))
+  assert.match((await veoVideoPlugin.poll(OPERATION, undefined, config, upstream)).error?.detail ?? '', /provider maintenance/)
+})
+
+test('Veo distinguishes missing acknowledgement and empty completion from successful work', async () => {
+  const config = makeConfig()
+  const noAcknowledgement = makeContext(async () => Response.json({}))
+  const submit = await veoVideoPlugin.submit(mockRequest(), config, noAcknowledgement)
+  assert.equal(submit.status, 'failed')
+  assert.equal(submit.error?.code, 'PROVIDER_EMPTY_RESULT')
+  const noOutput = makeContext(async () => Response.json({ done: true, response: { videos: [] } }))
+  const poll = await veoVideoPlugin.poll(OPERATION, undefined, config, noOutput)
+  assert.equal(poll.status, 'failed')
+  assert.equal(poll.error?.code, 'PROVIDER_EMPTY_RESULT')
+  assert.equal(poll.remoteId, OPERATION)
+  assert.equal(poll.outputs, undefined)
+})
+
+test('Veo opens GCS assets through the operator-configured HTTPS mapping', async () => {
+  const config = makeConfig({ gcsDownloadBaseUrl: 'https://example.com/download/' })
+  const calls: string[] = []
+  const context = makeContext(async url => {
+    calls.push(String(url))
+    return new Response(Buffer.from('fixture-video-data'), { headers: { 'content-type': 'video/mp4' } })
+  })
+  const result = await veoVideoPlugin.openOutput({ index: 0, mimeType: 'video/mp4', url: 'gs://fixture/clip.mp4' }, config, context)
+  assert.deepEqual(calls, ['https://example.com/download/fixture/clip.mp4'])
+  assert.equal(result.data.toString(), 'fixture-video-data')
+  assert.equal(result.mimeType, 'video/mp4')
+})

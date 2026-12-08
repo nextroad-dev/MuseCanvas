@@ -9,6 +9,10 @@
 - `docker/`：`api`、`worker`、`web`、`nginx` 四个镜像定义（Compose 构建上下文均为仓库根目录 `.`，Nginx 配置从 `deploy/nginx` 复制；`api` 镜像包含 `scripts/`，供 `db-migrate` 调用迁移与种子脚本）。
 - `nginx/`：Web 静态资源及 `/api` 反向代理配置。
 
+本地和生产 Compose 的 Nginx 健康检查会实际通过网关访问 Web 首页和 API 的 `/api/health/ready`。用 `up -d --wait --wait-timeout 300` 可等待依赖和网关健康；如失败，用 `docker compose ps --all` 和 `docker compose logs nginx api web` 定位。Worker 仍由自己的健康检查验证。健康状态用于就绪和诊断，不会单独触发 Compose 的进程重启策略。
+
+内嵌 MinIO 的 `minio-init` 会反复确认连接并创建 bucket，最多尝试 30 次；设置错误时会以非零退出，不再永远等待。修好内嵌 MinIO 的配置后重新运行 `up`，不需要执行 `down -v`、也不要删除已有数据卷。
+
 可选服务端遥测：设置 `OTEL_EXPORTER_OTLP_ENDPOINT` 为 OTLP/HTTP Collector 地址（如 `http://otel-collector:4318`），API 与 Worker 会分别以 `musecanvas-api` / `musecanvas-worker` 导出 traces；留空时不启动遥测 SDK，不影响服务启动。遥测不记录请求/响应正文、提示词、凭据或原始异常消息。请限制 Collector 网络访问并按组织的数据保留策略处理 traces。
 
 图库缩略图（派生预览对象）：`apps/worker` 在产物上传成功后生成一张 512px 长边的预览图（图像用 sharp 转 WebP，视频用 ffmpeg 抽一帧转 JPEG），对象键由源键纯函数派生（`<source>.thumb-512.webp|.jpg`，同目录同前缀），视频那一帧同时写入 `assets.poster_object_key` 与 `thumbnail_object_key`。ffmpeg 由 `deploy/docker/worker.Dockerfile` 的 `apk add --no-cache ffmpeg` 提供（Alpine musl 原生包；`ffmpeg-static` 的 glibc 二进制在本镜像内无法执行）。任何预览生成失败都只把 `thumbnail_state` 记为 `failed`，绝不影响任务结果，图库格子自动回退到原图。

@@ -26,24 +26,46 @@ test('http: caller cancellation covers fetch and pre-aborted signals without ret
   await assert.rejects(client(async () => { assert.fail('must not fetch') }).get(url, { signal: AbortSignal.abort() }), canceled)
 })
 
-test('http: one deadline covers fetch, redirect hops and body (never resets at headers)', async () => {
+test('http: one deadline covers fetch, redirect hops and body (never resets at headers)', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
   const http = client(async (_url, init) => new Promise((_resolve, reject) => {
     init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true })
   }))
-  await assert.rejects(http.get(url, { timeoutMs: 10 }), timeout)
+  const stoppedFetch = assert.rejects(http.get(url, { timeoutMs: 10 }), timeout)
+  t.mock.timers.tick(10)
+  await stoppedFetch
   await assert.rejects(client(async () => { throw new DOMException('transport abort', 'AbortError') }).get(url), timeout)
+
   let bodyCanceled = false
-  const response = await client(async () => { await delay(15); return new Response(new ReadableStream({ cancel() { bodyCanceled = true } })) }).get(url, { timeoutMs: 30 })
-  await assert.rejects(response.text(), timeout)
+  const headers = client(async () => {
+    await delay(15)
+    return new Response(new ReadableStream({ cancel() { bodyCanceled = true } }))
+  }).get(url, { timeoutMs: 30 })
+  t.mock.timers.tick(15)
+  const response = await headers
+  const stoppedRead = assert.rejects(response.text(), timeout)
+  t.mock.timers.tick(14)
+  assert.equal(bodyCanceled, false)
+  t.mock.timers.tick(1)
+  await stoppedRead
   assert.equal(bodyCanceled, true)
+
   let hop = 0
+  let reachSecondHop!: () => void
+  const secondHop = new Promise<void>(resolve => { reachSecondHop = resolve })
   const redirects = client(async () => {
+    if (++hop === 2) reachSecondHop()
     await delay(12)
-    hop++
     return new Response(new ReadableStream(), { status: 302, headers: { location: '/next' } })
   })
-  await assert.rejects(redirects.get(url, { timeoutMs: 20 }), timeout)
+  const stoppedRedirect = assert.rejects(redirects.get(url, { timeoutMs: 20 }), timeout)
+  t.mock.timers.tick(12)
+  await secondHop
+  t.mock.timers.tick(8)
+  await stoppedRedirect
   assert.equal(hop, 2)
+  // Release the second mock adapter and let the HTTP wrapper discard its late body.
+  t.mock.timers.tick(4)
 })
 
 test('http: cancellation and timeout wake pending bounded and streaming reads and cancel source', async () => {
@@ -84,6 +106,55 @@ test('http: all redirect bodies discarded before next hop or unsafe redirect rej
     assert.equal(discarded, 1)
     assert.equal(getEventListeners(abort.signal, 'abort').length, 0)
   }
+})
+
+test('http: downloads can follow allowlisted storage redirects without forwarding origin headers', async () => {
+  const requests: RequestInit[] = []
+  const locations = ['/same-origin', 'https://objects.example.com/file', '/final']
+  const http = new DefaultSafeHttpClient({
+    pluginId: 'test', version: '1', allowedHosts: ['api.example.com', 'objects.example.com'],
+    fetchImpl: async (_url, init) => {
+      requests.push(init ?? {})
+      const location = locations.shift()
+      return location ? new Response(null, { status: 302, headers: { location } }) : new Response('ok')
+    },
+  })
+  const response = await http.get(url, { headers: { 'x-provider-region': 'fixture' } })
+  assert.equal(await response.text(), 'ok')
+  assert.equal(new Headers(requests[1]!.headers).get('x-provider-region'), 'fixture')
+  assert.deepEqual([requests[2]!.headers, requests[3]!.headers], [undefined, undefined])
+})
+
+test('http: a provider write is attempted once and a 304 stays a normal response', async () => {
+  let calls = 0
+  const write = client(async () => {
+    calls++
+    return new Response(null, { status: 307, headers: { location: '/canonical' } })
+  })
+  await assert.rejects(write.post(url, '{}'), (error: unknown) =>
+    error instanceof NormalizedProviderError && error.diagnostic.code === 'UNSAFE_URL')
+  assert.equal(calls, 1)
+  const cached = await client(async () => new Response(null, { status: 304 })).get(url)
+  assert.equal(cached.status, 304)
+  assert.equal(await cached.text(), '')
+})
+
+test('http: TLS is preserved on redirects even when direct HTTP is enabled for local providers', async () => {
+  const http = client(async () => new Response(null, {
+    status: 302, headers: { location: 'http://api.example.com/cache' },
+  }))
+  await assert.rejects(http.get(url, { allowInsecureProtocol: true }), (error: unknown) =>
+    error instanceof NormalizedProviderError && error.diagnostic.code === 'UNSAFE_URL')
+})
+
+test('http: an adapter that ignores its signal cannot hold our deadline open; late bodies are closed', async () => {
+  let complete!: (response: Response) => void
+  let canceledBody = false
+  const http = client(() => new Promise(resolve => { complete = resolve }))
+  await assert.rejects(http.get(url, { timeoutMs: 15 }), timeout)
+  complete(new Response(new ReadableStream({ cancel() { canceledBody = true } })))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(canceledBody, true)
 })
 
 test('http: bounded/streaming body limits discard sources and clean listeners', async () => {

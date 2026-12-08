@@ -1,14 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { loadTs } from '../../../shared/services/mock-workspace-test-loader.mjs'
-
-const artifactContracts = loadTs(new URL('../../../../../../packages/contracts/src/agent/artifacts.ts', import.meta.url))
-const agentContracts = loadTs(new URL('../../../../../../packages/contracts/src/agent/index.ts', import.meta.url), {
-  './artifacts': artifactContracts,
-})
-const { toAgentMessageAttachments } = loadTs(new URL('./attachment-references.ts', import.meta.url), {
-  '@musecanvas/contracts': agentContracts,
-})
+import { toAgentMessageAttachments } from './attachment-references.ts'
 
 /**
  * 草稿附件 → 消息附件的形状契约。

@@ -1,4 +1,7 @@
 import { createHash } from 'node:crypto'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import assert from 'node:assert/strict'
 import test, { type TestContext } from 'node:test'
 import { inspectInputImage, validateInputImages } from '@musecanvas/providers/core/image-input'
@@ -13,6 +16,8 @@ import { persistJobSuccess, persistJobFailure, persistPreRunFailure, pollProvide
 import { LifecyclePersistenceError, MAX_PRE_RUN_ATTEMPTS, reconcileCancellation, reconcileUnknownSubmission, unknownSubmissionExpired } from './lifecycle'
 import { ProviderLeaseLostError } from './lease'
 import { scheduleMaintenance } from '../maintenance'
+import { LocalWorkerStorage } from '../shared/storage'
+import { invalidateRuntimeSettings } from '../shared/runtime'
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -21,38 +26,78 @@ function deferred<T>() {
 }
 
 /** Exercises real processJob/poll/lease code without provider HTTP or live SQL. */
-function workerFixture(t: TestContext, options: { historicalRun?: Record<string, unknown> } = {}) {
+function workerFixture(t: TestContext, options: { historicalRun?: Record<string, unknown>; synchronous?: boolean } = {}) {
   process.env.APP_MASTER_KEY ||= '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
   process.env.PROVIDER_CREDENTIALS_ENCRYPTION_KEY ||= 'test-worker-encryption-key'
   const credential = encryptApiKey('worker-lifecycle-test-placeholder')
   const cycle = '2026-10-25 00:00:00.123456+00'
+  const [pluginId, pluginVersion] = options.synchronous ? ['openai-image', '1.1.0'] : ['seedance-video', '1.0.0']
   const job: Record<string, unknown> = { id: 'job', status: 'queued', attempt: 0, prompt: 'draw', count: 1,
     optimization_mode: 'disabled', model_id: 'model', model_revision_id: 'revision', retry_cycle: cycle, created_by: 'actor' }
   let run = options.historicalRun ? structuredClone(options.historicalRun) : undefined
   let createdRun = false
+  let ingestion: Record<string, unknown> | undefined
+  const assets = new Map<string, unknown[]>()
+  const ingestionChanges: string[] = []
   const controls = {
     failWaitingWrite: false,
     capacityFull: false,
+    beforeAdmission: (): void => {},
+    beforeAssetCommit: (): void => {},
+    validate: async (): Promise<void> => {},
     preprocess: async (): Promise<void> => { /* Most tests use disabled preprocessing. */ },
     submit: async (): Promise<OperationResult> => ({ status: 'waiting', remoteId: 'remote' }),
     poll: async (): Promise<OperationResult> => ({ status: 'waiting', remoteId: 'remote' }),
     cancel: async (): Promise<OperationResult> => ({ status: 'waiting', remoteId: 'remote' }),
   }
   const statements: string[] = []
+  const outbox: unknown[][] = []
   const query = async (sql: string, values: unknown[] = []) => {
     statements.push(sql)
     const rows = (result: Record<string, unknown>[] = []) => ({ rows: structuredClone(result), rowCount: result.length })
     if (['BEGIN', 'COMMIT', 'ROLLBACK'].includes(sql)) return rows()
     if (sql.startsWith('SELECT *') && sql.includes('FROM generation_jobs')) return rows([job])
     if (sql.startsWith('SELECT prompt FROM generation_jobs')) return rows([job])
-    if (sql.startsWith('SELECT status,deleted_at,cancel_requested_at')) return rows([job])
-    if (sql.startsWith('SELECT id FROM generation_jobs')) return rows(job.status === 'running' && values[1] === job.attempt && values[2] === cycle ? [{ id: 'job' }] : [])
+    if (sql.startsWith('SELECT status,deleted_at,cancel_requested_at')) {
+      if (sql.endsWith('FOR UPDATE')) controls.beforeAssetCommit()
+      return rows([job])
+    }
+    if (sql.startsWith('SELECT id FROM generation_jobs')) {
+      const admission = sql.includes('cancel_requested_at IS NULL')
+      if (admission) controls.beforeAdmission()
+      return rows(job.status === 'running' && values[1] === job.attempt && values[2] === cycle
+        && (!admission || (!job.cancel_requested_at && !job.deleted_at)) ? [{ id: 'job' }] : [])
+    }
     if (sql.startsWith('SELECT po.*')) { await controls.preprocess(); throw new Error('PROMPT_OPTIMIZATION_TEMPORARY_ERROR') }
-    if (sql.includes('FROM model_config_revisions')) return rows([{ id: 'revision', model_id: 'model', provider_id: 'provider', plugin_id: 'seedance-video', plugin_version: '1.0.0', credential_id: 'credential', normalized_config: { timeoutMs: 300_000, maxBytes: 100_000 }, created_at: new Date() }])
+    if (sql.includes('FROM model_config_revisions')) return rows([{ id: 'revision', model_id: 'model', provider_id: 'provider', plugin_id: pluginId, plugin_version: pluginVersion, credential_id: 'credential', normalized_config: { timeoutMs: 300_000, maxBytes: 100_000 }, created_at: new Date() }])
     if (sql.includes('FROM provider_credentials')) return rows([{ id: 'credential', enabled: true, api_key_encrypted: credential }])
     if (sql.startsWith('SELECT id, concurrency_limit')) return rows([{ id: 'model', concurrency_limit: 1 }])
     if (sql.includes('SELECT count(*)::int AS count')) return rows([{ count: controls.capacityFull ? 1 : 0 }])
     if (sql.startsWith('SELECT * FROM provider_runs')) return rows(run ? [run] : [])
+    if (sql.startsWith('SELECT * FROM output_ingestions')) return rows(ingestion ? [ingestion] : [])
+    if (sql.startsWith('INSERT INTO output_ingestions')) {
+      ingestion = { id: 'ingestion', run_id: values[1], output_index: values[2], storage_object_key: values[4], ingestion_state: 'pending' }
+      return rows([ingestion])
+    }
+    if (sql.trim().startsWith('UPDATE output_ingestions')) {
+      assert.ok(ingestion)
+      if (sql.includes('asset_id=$1')) {
+        ingestion.asset_id = values[0]
+      } else {
+        ingestion.ingestion_state = values[1]
+        ingestionChanges.push(String(values[1]))
+        if (sql.includes('error =')) ingestion.error = JSON.parse(String(values.at(-1)))
+      }
+      return rows([ingestion])
+    }
+    if (sql.startsWith('SELECT id FROM output_ingestions')) return rows(ingestion ? [ingestion] : [])
+    if (sql.startsWith('INSERT INTO assets')) {
+      assets.set(String(values[3]), values)
+      return rows([{ id: 'asset' }])
+    }
+    if (sql.startsWith('SELECT id FROM assets')) return rows(assets.has(String(values[1])) ? [{ id: 'asset' }] : [])
+    if (sql.startsWith('INSERT INTO generation_outputs') || sql.startsWith('UPDATE assets')) return rows()
+    if (sql.startsWith('SELECT config_revision') || sql.includes('FROM storage_settings') || sql.includes('FROM runtime_settings') || sql.includes('FROM prompt_template_sets')) return rows()
     if (sql.includes('INSERT INTO provider_runs')) {
       assert.equal(createdRun, false, 'a claim must create at most one provider run')
       createdRun = true
@@ -90,26 +135,173 @@ function workerFixture(t: TestContext, options: { historicalRun?: Record<string,
       }
       if (sql.includes('attempt=attempt+1')) { job.status = 'running'; job.attempt = Number(job.attempt) + 1 }
       else if (sql.includes("status='canceled'")) job.status = 'canceled'
-      else if (sql.includes('status=$2')) job.status = values[1]
+      else if (sql.includes('status=$2')) { job.status = values[1]; job.error_code = values[3] }
       else if (sql.includes("status='succeeded'")) job.status = 'succeeded'
       return rows([{ id: 'job' }])
     }
-    if (sql.startsWith('UPDATE prompt_optimizations') || sql.startsWith('INSERT INTO outbox_events')) return rows()
+    if (sql.startsWith('INSERT INTO outbox_events')) { outbox.push(values); return rows() }
+    if (sql.startsWith('UPDATE prompt_optimizations')) return rows()
     if (sql.includes('FROM generation_job_inputs') || sql.includes('FROM (')) return rows()
     assert.fail(`Unexpected lifecycle SQL: ${sql}`)
   }
   t.mock.method(db(), 'query', query)
   t.mock.method(db(), 'connect', async () => ({ query, release() { /* Mock connection owns no external resources. */ } }))
-  const plugin = resolveMediaPlugin('seedance-video', '1.0.0')
+  const plugin = resolveMediaPlugin(pluginId, pluginVersion)
   const submit = t.mock.method(plugin, 'submit', () => controls.submit())
-  assert.ok(plugin.poll, 'the fixture requires an asynchronous plugin')
-  const poll = t.mock.method(plugin as typeof plugin & { poll: NonNullable<typeof plugin.poll> }, 'poll', () => controls.poll())
+  const asyncPlugin = options.synchronous ? resolveMediaPlugin('seedance-video', '1.0.0') : plugin
+  assert.ok(asyncPlugin.poll, 'the async fixture requires a poll implementation')
+  const poll = t.mock.method(asyncPlugin as typeof asyncPlugin & { poll: NonNullable<typeof asyncPlugin.poll> }, 'poll', () => controls.poll())
   const cancel = plugin.cancel
     ? t.mock.method(plugin as typeof plugin & { cancel: NonNullable<typeof plugin.cancel> }, 'cancel', () => controls.cancel())
     : null
-  t.mock.method(plugin, 'validateRequest', async () => { /* Request validity is unrelated to lifecycle races. */ })
-  return { job, controls, statements, submit, poll, cancel, run: () => run }
+  t.mock.method(plugin, 'validateRequest', () => controls.validate())
+  return { job, controls, statements, outbox, submit, poll, cancel, plugin, assets, ingestionChanges, ingestion: () => ingestion, run: () => run }
 }
+
+test('a synchronous HTTP 429 closes the failed run and emits one deduplicated retry', async t => {
+  const fixture = workerFixture(t, { synchronous: true })
+  fixture.controls.submit = async () => { throw NormalizedProviderError.create('openai-image', '1.1.0', 'PROVIDER_TEMPORARY_ERROR', 'rate limited', { status: 429 }) }
+  assert.equal(await processJob('job'), true)
+  assert.equal(fixture.job.status, 'retry_wait')
+  assert.equal(fixture.run()?.operation_state, 'failed')
+  assert.equal(fixture.run()?.capacity_state, 'released')
+  assert.deepEqual(fixture.outbox, [['generation.retry', 'job', { jobId: 'job' }, 'generation.retry:run']])
+  assert.equal(fixture.submit.mock.callCount(), 1)
+})
+
+test('a synchronous HTTP 429 at the retry allowance is terminal', async t => {
+  const fixture = workerFixture(t, { synchronous: true })
+  fixture.job.attempt = 2
+  fixture.controls.submit = async () => { throw NormalizedProviderError.create('openai-image', '1.1.0', 'PROVIDER_TEMPORARY_ERROR', 'rate limited', { status: 429 }) }
+  assert.equal(await processJob('job'), true)
+  assert.equal(fixture.job.status, 'failed')
+  assert.equal(fixture.run()?.capacity_state, 'released')
+  assert.deepEqual(fixture.outbox, [['job']])
+  assert.equal(fixture.submit.mock.callCount(), 1)
+})
+
+test('an ambiguous asynchronous submit error retains capacity and avoids blind resubmission', async t => {
+  const fixture = workerFixture(t)
+  fixture.controls.submit = async () => { throw new Error('PROVIDER_TIMEOUT') }
+  assert.equal(await processJob('job'), true)
+  assert.equal(fixture.job.status, 'running')
+  assert.equal(fixture.run()?.operation_state, 'submission_unknown')
+  assert.equal(fixture.run()?.capacity_state, 'reserved')
+  assert.equal(fixture.outbox.length, 0)
+  assert.equal(fixture.submit.mock.callCount(), 1)
+})
+
+const providerImage = { index: 0, mimeType: 'image/png', url: 'https://example.invalid/output' } as const
+const providerImageBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4pWEJAAN7AVx1vVfXAAAAAElFTkSuQmCC', 'base64')
+
+async function localOutputFixture(t: TestContext) {
+  const directory = await mkdtemp(join(tmpdir(), 'muse-worker-output-'))
+  const saved = [process.env.STORAGE_DRIVER, process.env.STORAGE_LOCAL_ROOT]
+  process.env.STORAGE_DRIVER = 'local'
+  process.env.STORAGE_LOCAL_ROOT = directory
+  invalidateRuntimeSettings()
+  t.after(async () => {
+    for (const [index, key] of ['STORAGE_DRIVER', 'STORAGE_LOCAL_ROOT'].entries()) {
+      if (saved[index] === undefined) delete process.env[key]
+      else process.env[key] = saved[index]
+    }
+    invalidateRuntimeSettings()
+    await rm(directory, { recursive: true, force: true })
+  })
+  return directory
+}
+
+test('completed provider output is written to local storage, attached, and announced after persistence', async t => {
+  const directory = await localOutputFixture(t)
+  const fixture = workerFixture(t)
+  assert.ok(fixture.plugin.openOutput)
+  const open = t.mock.method(fixture.plugin as typeof fixture.plugin & { openOutput: NonNullable<typeof fixture.plugin.openOutput> }, 'openOutput', async () => (
+    { data: providerImageBytes, width: 1, height: 1, mimeType: 'image/png' }
+  ))
+  fixture.controls.submit = async () => ({ status: 'succeeded', outputs: [providerImage] })
+
+  assert.equal(await processJob('job'), true)
+  assert.equal(open.mock.callCount(), 1)
+  assert.equal(fixture.job.status, 'succeeded')
+  assert.equal(fixture.run()?.operation_state, 'succeeded')
+  assert.equal(fixture.run()?.capacity_state, 'released')
+  assert.equal(fixture.ingestion()?.asset_id, 'asset')
+  assert.deepEqual(fixture.ingestionChanges, ['downloading', 'uploading', 'verifying', 'persisted'])
+  const entry = [...fixture.assets.entries()]
+  assert.equal(entry.length, 1)
+  const [key, asset] = entry[0]
+  assert.deepEqual(await readFile(join(directory, key)), providerImageBytes)
+  assert.deepEqual(asset.slice(4, 10), ['image/png', 1, 1, providerImageBytes.byteLength,
+    createHash('sha256').update(providerImageBytes).digest('hex'), 'image'])
+  const completion = fixture.statements.findIndex(sql => sql.includes("SELECT 'media.job.completed'"))
+  assert.ok(completion > fixture.statements.findIndex(sql => sql.startsWith('INSERT INTO generation_outputs')))
+  const preview = fixture.statements.findIndex(sql => sql.includes("thumbnail_state='ready'"))
+  assert.ok(preview > completion, 'previews must be attached after the main asset commit')
+})
+
+test('an insufficient provider output count fails before opening, importing, or publishing any asset', async t => {
+  const fixture = workerFixture(t)
+  fixture.job.count = 2
+  fixture.controls.submit = async () => ({ status: 'succeeded', outputs: [providerImage] })
+  assert.equal(await processJob('job'), true)
+  assert.equal(fixture.job.status, 'failed')
+  assert.equal(fixture.job.error_code, 'PROVIDER_IMAGE_COUNT_MISMATCH')
+  assert.equal(fixture.run()?.capacity_state, 'released')
+  assert.equal(fixture.ingestion(), undefined)
+  assert.equal(fixture.assets.size, 0)
+})
+
+test('a download error records the ingestion failure and preserves provider acceptance for recovery', async t => {
+  const fixture = workerFixture(t)
+  assert.ok(fixture.plugin.openOutput)
+  t.mock.method(fixture.plugin as typeof fixture.plugin & { openOutput: NonNullable<typeof fixture.plugin.openOutput> }, 'openOutput', async () => {
+    throw new Error('mock download error')
+  })
+  fixture.controls.submit = async () => ({ status: 'succeeded', outputs: [providerImage] })
+  await assert.rejects(processJob('job'), LifecyclePersistenceError)
+  assert.equal(fixture.run()?.operation_state, 'importing')
+  assert.equal(fixture.run()?.capacity_state, 'reserved')
+  assert.deepEqual(fixture.ingestionChanges, ['downloading', 'failed'])
+  assert.deepEqual(fixture.ingestion()?.error, { code: 'PROVIDER_DOWNLOAD_FAILED', message: 'PROVIDER_DOWNLOAD_FAILED' })
+  assert.equal(fixture.assets.size, 0)
+})
+
+test('a storage write failure records the failed ingestion without attaching an asset', async t => {
+  await localOutputFixture(t)
+  const fixture = workerFixture(t)
+  assert.ok(fixture.plugin.openOutput)
+  t.mock.method(fixture.plugin as typeof fixture.plugin & { openOutput: NonNullable<typeof fixture.plugin.openOutput> }, 'openOutput', async () => (
+    { data: providerImageBytes, width: 1, height: 1, mimeType: 'image/png' }
+  ))
+  const upload = t.mock.method(LocalWorkerStorage.prototype, 'putLarge', async () => {
+    throw new Error('mock storage unavailable')
+  })
+  fixture.controls.submit = async () => ({ status: 'succeeded', outputs: [providerImage] })
+  await assert.rejects(processJob('job'), LifecyclePersistenceError)
+  assert.equal(upload.mock.callCount(), 1)
+  assert.deepEqual(fixture.ingestionChanges, ['downloading', 'uploading', 'failed'])
+  assert.deepEqual(fixture.ingestion()?.error, { code: 'STORAGE_TEMPORARY_ERROR', message: 'STORAGE_TEMPORARY_ERROR' })
+  assert.equal(fixture.assets.size, 0)
+})
+
+test('cancellation after the output upload removes the unpublished local object', async t => {
+  const directory = await localOutputFixture(t)
+  const fixture = workerFixture(t)
+  assert.ok(fixture.plugin.openOutput)
+  t.mock.method(fixture.plugin as typeof fixture.plugin & { openOutput: NonNullable<typeof fixture.plugin.openOutput> }, 'openOutput', async () => (
+    { data: providerImageBytes, width: 1, height: 1, mimeType: 'image/png' }
+  ))
+  fixture.controls.submit = async () => ({ status: 'succeeded', outputs: [providerImage] })
+  fixture.controls.beforeAssetCommit = () => { fixture.job.cancel_requested_at = new Date() }
+  assert.equal(await processJob('job'), true)
+  assert.equal(fixture.job.status, 'canceled')
+  assert.equal(fixture.assets.size, 0)
+  assert.equal(fixture.run()?.capacity_state, 'released')
+  const key = fixture.ingestion()?.storage_object_key
+  assert.equal(typeof key, 'string')
+  assert.ok(fixture.ingestionChanges.includes('verifying'), 'the object must have actually reached the upload stage')
+  await assert.rejects(readFile(join(directory, String(key))), { code: 'ENOENT' })
+})
 
 test('a duplicate delivery cannot preprocess an actively owned running job without a provider run', async t => {
   const fixture = workerFixture(t)
@@ -420,11 +612,11 @@ test('capacity requeue rolls back the transition when its delivery write fails',
   }
   t.mock.method(db(), 'connect', async () => client)
 
-  await assert.rejects(transaction(c => requeueCapacityWait(c, 'job', 'cycle')), /OUTBOX_UNAVAILABLE/)
+  await assert.rejects(transaction(c => requeueCapacityWait(c, 'job', 'cycle', 1)), /OUTBOX_UNAVAILABLE/)
   assert.deepEqual(committed, { status: 'running', attempt: 1, outbox: [] })
 
   fail = false
-  await transaction(c => requeueCapacityWait(c, 'job', 'cycle'))
+  await transaction(c => requeueCapacityWait(c, 'job', 'cycle', 1))
   assert.equal(committed.status, 'queued')
   assert.equal(committed.attempt, 0)
   assert.deepEqual(committed.outbox, ['generation.retry:capacity:job:cycle-1'])
@@ -878,4 +1070,35 @@ test('post-preprocess cancel completion failure rejects delivery without failed 
   assert.equal(committed.status, 'canceled')
   assert.deepEqual(committed.events, ['canceled'])
   assert.ok(!statements.some(sql => sql.includes('INSERT INTO provider_runs')))
+})
+
+test('generation Worker does not create a provider run once the current pre-run claim was replaced', async t => {
+  const f = workerFixture(t)
+  f.controls.beforeAdmission = () => { f.job.attempt = 2 }
+  assert.equal(await processJob('job'), true)
+  assert.equal(f.submit.mock.callCount(), 0)
+  assert.equal(f.run(), undefined)
+  assert.equal(f.job.status, 'running')
+  assert.ok(f.statements.some(sql => sql.includes('attempt=$2') && sql.includes('FOR UPDATE')))
+})
+
+test('a cancellation during validation is observed before the paid provider submit', async t => {
+  const f = workerFixture(t)
+  f.controls.validate = async () => { f.job.cancel_requested_at = new Date() }
+  assert.equal(await processJob('job'), true)
+  assert.equal(f.submit.mock.callCount(), 0)
+  assert.equal(f.run()?.operation_state, 'canceled')
+  assert.equal(f.run()?.capacity_state, 'released')
+  assert.equal(f.job.status, 'canceled')
+})
+
+test('capacity requeue that lost ownership or was cancelled produces no delivery', async () => {
+  const client = { async query(sql: string, values: unknown[]) {
+    assert.match(sql, /attempt=\$3/)
+    assert.match(sql, /cancel_requested_at IS NULL/)
+    assert.match(sql, /deleted_at IS NULL/)
+    assert.deepEqual(values, ['job', 'cycle', 2])
+    return { rows: [] }
+  } } as unknown as Pick<pg.PoolClient, 'query'>
+  assert.equal(await requeueCapacityWait(client,'job','cycle',2),false)
 })

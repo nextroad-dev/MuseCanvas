@@ -456,3 +456,18 @@ test('agent-budget: unknown model fee keeps a known media fee from being reporte
     created_at: new Date(now) })
   assert.equal((await f.repo.usage(scope)).estimatedCost, null)
 })
+
+test('agent-budget: media job, output and concurrency usages contribute independently', async () => {
+  const f = fixture()
+  for (const [quota, amount] of [['media_jobs', '1'], ['media_outputs', '2'], ['concurrent_media_jobs', '3']]) {
+    f.state.usage.push({
+      id: `media-${quota}`, session_id: scope.sessionId, turn_id: scope.turnId, reservation_id: null,
+      settlement_key: `fixture:${quota}`, usage_kind: 'actual', amount, currency: null, details: { quota },
+      created_at: new Date(now),
+    })
+  }
+  const used = await f.repo.usage(scope)
+  assert.equal(used.mediaJobs, 1)
+  assert.equal(used.mediaOutputs, 2)
+  assert.equal(used.concurrentMediaJobs, 3)
+})

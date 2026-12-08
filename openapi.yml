@@ -3,7 +3,7 @@
   "info": {
     "title": "MuseCanvas REST API",
     "version": "1.0.0",
-    "description": "Complete REST API inventory for MuseCanvas, covering health, setup onboarding, authentication & account OAuth, media models, jobs, library, generation uploads, signed media transport, administration, Agent Core V1, and Agent image edit preparation. Pretty JSON serialization in openapi.yml is intentional: it keeps diffs reviewable."
+    "description": "Complete REST API inventory for MuseCanvas, covering health, setup onboarding, authentication & account OAuth, media models, jobs, library, generation uploads, signed media transport, administration, Agent Core V1, and Agent image edit preparation. Pretty JSON serialization in openapi.yml is intentional: it keeps diffs reviewable. Standard JSON request bodies are limited to 2097152 bytes and a 15-second read deadline; other body parsers, including Agent Core, have their own limits. The 413 JSON envelope documented here describes direct application responses."
   },
   "tags": [
     {
@@ -155,7 +155,8 @@
                 }
               }
             }
-          }
+          },
+          "x-maxBodyBytes": 2097152
         },
         "responses": {
           "200": {
@@ -250,6 +251,9 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/JsonPayloadTooLarge"
           },
           "503": {
             "description": "SETTINGS_UPDATE_FAILED",
@@ -1290,7 +1294,7 @@
             "$ref": "#/components/responses/AgentCoreUnavailable"
           }
         },
-        "description": "Feature-disabled namespace returns 404 before authentication, DB or rate Redis. Enabled requires an active authenticated owner using the muse_session cookie; missing and cross-owner resources return the same 404. Private annotations never append Agent items or events, enter model context, or start Runner/tool/provider execution. No admission-ready gate is required. Any Idempotency-Key or Last-Event-ID header is rejected (400). Shared per-owner read rate limit: 90 requests per 60 seconds. No query parameters are accepted. Returns the immutable artifact with safe metadata only.",
+        "description": "Feature-disabled namespace returns 404 before authentication, DB or rate Redis. Enabled requires an active authenticated owner using the muse_session cookie; missing and cross-owner resources return the same 404. Private annotations never append Agent items or events, enter model context, or start Runner/tool/provider execution. No admission-ready gate is required. Any Idempotency-Key or Last-Event-ID header is rejected (400). Shared per-owner read rate limit: 90 requests per 60 seconds. No query parameters are accepted. Returns the immutable artifact. Text and bounded Markdown file content are returned inline as inert text; media returns authorized asset metadata. This endpoint does not execute sandbox commands.",
         "x-access": "public"
       }
     },
@@ -1782,7 +1786,7 @@
       "get": {
         "operationId": "serveMediaObject",
         "summary": "Fetch HMAC-signed media object",
-        "description": "Streams a private media object authorized by query-string HMAC signature and expiry.",
+        "description": "Streams a private media object authorized by query-string HMAC signature and expiry. The response uses the stored Content-Type and supports single byte ranges.",
         "tags": [
           "Public"
         ],
@@ -1795,20 +1799,33 @@
             "required": true,
             "schema": {
               "type": "string"
-            }
+            },
+            "description": "Object key from the server-issued URL; do not change it."
           },
           {
             "name": "exp",
             "in": "query",
             "required": true,
             "schema": {
-              "type": "string"
-            }
+              "type": "string",
+              "pattern": "^\\d{1,12}$"
+            },
+            "description": "Signed expiration as a Unix timestamp in seconds."
           },
           {
             "name": "sig",
             "in": "query",
             "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Opaque signature; use the URL exactly as issued."
+          },
+          {
+            "name": "Range",
+            "in": "header",
+            "required": false,
+            "description": "Optional single byte range. A satisfiable range returns 206; an unsatisfiable range returns 416.",
             "schema": {
               "type": "string"
             }
@@ -1818,7 +1835,40 @@
           "200": {
             "description": "Binary media stream",
             "content": {
-              "application/octet-stream": {
+              "*/*": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            },
+            "headers": {
+              "Accept-Ranges": {
+                "description": "The value is bytes.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "206": {
+            "description": "Partial content for a satisfiable range",
+            "headers": {
+              "Content-Range": {
+                "description": "Returned byte interval and complete object size.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Accept-Ranges": {
+                "description": "The value is bytes.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "*/*": {
                 "schema": {
                   "type": "string",
                   "format": "binary"
@@ -1855,6 +1905,27 @@
                 }
               }
             }
+          },
+          "416": {
+            "description": "Unsatisfiable range; empty response body.",
+            "headers": {
+              "Content-Range": {
+                "description": "The value is bytes */{objectSize}.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Local media storage is unavailable (MEDIA_UNAVAILABLE).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
           }
         }
       }
@@ -1863,7 +1934,7 @@
       "post": {
         "operationId": "receiveMediaUpload",
         "summary": "Upload binary payload to HMAC-signed media URL",
-        "description": "Receives raw upload bytes authorized by server-issued HMAC query signature.",
+        "description": "Uploads to a server-issued signed URL when local storage is enabled. A raw request must use the signed media type (ct); multipart/form-data must include a file part of that type. File size must be at least 1 byte and at most the signed max. Multipart framing has up to 65536 extra bytes. An interrupted upload does not publish partial data. The Origin check still applies.",
         "tags": [
           "Public"
         ],
@@ -1872,7 +1943,7 @@
         "requestBody": {
           "required": true,
           "content": {
-            "application/octet-stream": {
+            "*/*": {
               "schema": {
                 "type": "string",
                 "format": "binary"
@@ -1880,17 +1951,26 @@
             },
             "multipart/form-data": {
               "schema": {
-                "type": "object"
+                "type": "object",
+                "properties": {
+                  "file": {
+                    "type": "string",
+                    "format": "binary"
+                  }
+                },
+                "required": [
+                  "file"
+                ]
               }
             }
           }
         },
         "responses": {
-          "200": {
-            "description": "Upload accepted"
+          "204": {
+            "description": "Upload accepted; empty response body."
           },
           "400": {
-            "description": "Invalid input",
+            "description": "Invalid input, missing or empty file, or interrupted upload (MEDIA_UPLOAD_INVALID or STORAGE_KEY_INVALID).",
             "content": {
               "application/json": {
                 "schema": {
@@ -1900,7 +1980,47 @@
             }
           },
           "403": {
-            "description": "Invalid or expired upload signature",
+            "description": "Invalid or expired upload signature, or invalid Origin.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The local storage driver or target is unavailable (MEDIA_NOT_FOUND / STORAGE_OBJECT_NOT_FOUND).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Upload exceeds the signed size limit (STORAGE_OBJECT_TOO_LARGE). A gateway may impose its own limit.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "The upload media type does not match ct (MEDIA_CONTENT_TYPE_MISMATCH).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Could not write the media object (MEDIA_UPLOAD_FAILED or STORAGE_LOCAL_UNWRITABLE).",
             "content": {
               "application/json": {
                 "schema": {
@@ -1909,7 +2029,57 @@
               }
             }
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "key",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Object key from the server-issued URL; do not change it."
+          },
+          {
+            "name": "exp",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^\\d{1,12}$"
+            },
+            "description": "Signed expiration as a Unix timestamp in seconds."
+          },
+          {
+            "name": "sig",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Opaque signature; use the URL exactly as issued."
+          },
+          {
+            "name": "ct",
+            "in": "query",
+            "required": true,
+            "description": "Signed media Content-Type.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "max",
+            "in": "query",
+            "required": true,
+            "description": "Signed maximum file size in bytes.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 999999999999
+            }
+          }
+        ]
       }
     },
     "/api/setup/status": {
@@ -2073,16 +2243,6 @@
         ],
         "x-access": "public",
         "security": [],
-        "requestBody": {
-          "required": false,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object"
-              }
-            }
-          }
-        },
         "responses": {
           "200": {
             "description": "Success",
@@ -2146,7 +2306,8 @@
                 }
               }
             }
-          }
+          },
+          "x-maxBodyBytes": 2097152
         },
         "responses": {
           "200": {
@@ -2181,6 +2342,9 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/JsonPayloadTooLarge"
           }
         }
       }
@@ -2203,7 +2367,8 @@
                 "type": "object"
               }
             }
-          }
+          },
+          "x-maxBodyBytes": 2097152
         },
         "responses": {
           "200": {
@@ -2238,6 +2403,9 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/JsonPayloadTooLarge"
           }
         }
       }
@@ -2260,7 +2428,8 @@
                 "type": "object"
               }
             }
-          }
+          },
+          "x-maxBodyBytes": 2097152
         },
         "responses": {
           "200": {
@@ -2295,6 +2464,9 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/JsonPayloadTooLarge"
           }
         }
       }
@@ -2317,7 +2489,8 @@
                 "type": "object"
               }
             }
-          }
+          },
+          "x-maxBodyBytes": 2097152
         },
         "responses": {
           "200": {
@@ -2352,6 +2525,9 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/JsonPayloadTooLarge"
           }
         }
       }
@@ -2374,7 +2550,8 @@
                 "type": "object"
               }
             }
-          }
+          },
+          "x-maxBodyBytes": 2097152
         },
         "responses": {
           "200": {
@@ -2409,6 +2586,9 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/JsonPayloadTooLarge"
           }
         }
       }
@@ -2431,7 +2611,8 @@
                 "type": "object"
               }
             }
-          }
+          },
+          "x-maxBodyBytes": 2097152
         },
         "responses": {
           "200": {
@@ -2466,6 +2647,9 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/JsonPayloadTooLarge"
           }
         }
       }
@@ -2488,7 +2672,8 @@
                 "type": "object"
               }
             }
-          }
+          },
+          "x-maxBodyBytes": 2097152
         },
         "responses": {
           "200": {
@@ -2523,6 +2708,9 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/JsonPayloadTooLarge"
           }
         }
       }
@@ -2545,7 +2733,8 @@
                 "type": "object"
               }
             }
-          }
+          },
+          "x-maxBodyBytes": 2097152
         },
         "responses": {
           "200": {
@@ -2580,6 +2769,9 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/JsonPayloadTooLarge"
           }
         }
       }
@@ -2611,7 +2803,8 @@
                 }
               }
             }
-          }
+          },
+          "x-maxBodyBytes": 2097152
         },
         "responses": {
           "200": {
@@ -2654,6 +2847,9 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/JsonPayloadTooLarge"
           }
         }
       }
@@ -2676,7 +2872,8 @@
                 "$ref": "#/components/schemas/OtpVerifyInput"
               }
             }
-          }
+          },
+          "x-maxBodyBytes": 2097152
         },
         "responses": {
           "200": {
@@ -2711,6 +2908,9 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/JsonPayloadTooLarge"
           }
         }
       }
@@ -2725,16 +2925,6 @@
         ],
         "x-access": "public",
         "security": [],
-        "requestBody": {
-          "required": false,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object"
-              }
-            }
-          }
-        },
         "responses": {
           "200": {
             "description": "Success",
@@ -2851,7 +3041,8 @@
                 "$ref": "#/components/schemas/OtpRequestInput"
               }
             }
-          }
+          },
+          "x-maxBodyBytes": 2097152
         },
         "responses": {
           "200": {
@@ -2897,6 +3088,9 @@
               }
             }
           },
+          "413": {
+            "$ref": "#/components/responses/JsonPayloadTooLarge"
+          },
           "429": {
             "description": "Rate limited",
             "content": {
@@ -2938,7 +3132,8 @@
                 "$ref": "#/components/schemas/OtpVerifyInput"
               }
             }
-          }
+          },
+          "x-maxBodyBytes": 2097152
         },
         "responses": {
           "200": {
@@ -2983,6 +3178,9 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/JsonPayloadTooLarge"
           },
           "429": {
             "description": "Too many verification attempts",
@@ -3228,7 +3426,8 @@
                 "$ref": "#/components/schemas/OAuthInvitationInput"
               }
             }
-          }
+          },
+          "x-maxBodyBytes": 2097152
         },
         "responses": {
           "200": {
@@ -3263,6 +3462,9 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/JsonPayloadTooLarge"
           }
         }
       }
@@ -4314,7 +4516,8 @@
                 "$ref": "#/components/schemas/CreateGenerationUploadInput"
               }
             }
-          }
+          },
+          "x-maxBodyBytes": 2097152
         },
         "responses": {
           "200": {
@@ -4359,6 +4562,9 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/JsonPayloadTooLarge"
           }
         }
       }
@@ -4689,7 +4895,8 @@
                 "$ref": "#/components/schemas/RegistrationModeDto"
               }
             }
-          }
+          },
+          "x-maxBodyBytes": 2097152
         },
         "responses": {
           "200": {
@@ -4744,6 +4951,9 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/JsonPayloadTooLarge"
           }
         }
       }
@@ -4884,7 +5094,8 @@
                 "$ref": "#/components/schemas/AdminUserStatusInput"
               }
             }
-          }
+          },
+          "x-maxBodyBytes": 2097152
         },
         "responses": {
           "200": {
@@ -4949,6 +5160,9 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/JsonPayloadTooLarge"
           }
         }
       }
@@ -4986,7 +5200,8 @@
                 "$ref": "#/components/schemas/AdminUserStatusInput"
               }
             }
-          }
+          },
+          "x-maxBodyBytes": 2097152
         },
         "responses": {
           "200": {
@@ -5051,6 +5266,9 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/JsonPayloadTooLarge"
           }
         }
       },
@@ -5644,7 +5862,8 @@
                 "$ref": "#/components/schemas/AdminModelInput"
               }
             }
-          }
+          },
+          "x-maxBodyBytes": 2097152
         },
         "responses": {
           "200": {
@@ -5699,6 +5918,9 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/JsonPayloadTooLarge"
           }
         }
       }
@@ -5736,7 +5958,8 @@
                 "$ref": "#/components/schemas/AdminModelInput"
               }
             }
-          }
+          },
+          "x-maxBodyBytes": 2097152
         },
         "responses": {
           "200": {
@@ -5811,6 +6034,9 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/JsonPayloadTooLarge"
           }
         }
       },
@@ -6083,7 +6309,8 @@
                 "$ref": "#/components/schemas/ProviderCredentialInput"
               }
             }
-          }
+          },
+          "x-maxBodyBytes": 2097152
         },
         "responses": {
           "200": {
@@ -6138,6 +6365,9 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/JsonPayloadTooLarge"
           }
         }
       }
@@ -6146,7 +6376,7 @@
       "patch": {
         "operationId": "updateAdminProviderCredential",
         "summary": "Update provider credential",
-        "description": "Updates credential metadata or rotates the secret; redirecting provider/host requires re-submitting secret.",
+        "description": "Updates credential metadata or rotates the secret; redirecting provider/host requires re-submitting secret. A material configuration change invalidates a settled connectivity result; a pending test remains pending and is eligible to be claimed again. Concurrent updates can return CONFLICT; read the latest state before retrying.",
         "tags": [
           "Admin"
         ],
@@ -6175,7 +6405,8 @@
                 "$ref": "#/components/schemas/ProviderCredentialInput"
               }
             }
-          }
+          },
+          "x-maxBodyBytes": 2097152
         },
         "responses": {
           "200": {
@@ -6240,6 +6471,19 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "Credential changed while this update was being validated; refresh and retry",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/JsonPayloadTooLarge"
           },
           "422": {
             "description": "Secret required when redirecting provider, plugin, or host",
@@ -6911,7 +7155,8 @@
                 }
               }
             }
-          }
+          },
+          "x-maxBodyBytes": 2097152
         },
         "responses": {
           "200": {
@@ -6986,6 +7231,9 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/JsonPayloadTooLarge"
           }
         }
       },
@@ -7491,7 +7739,8 @@
                 "$ref": "#/components/schemas/OAuthProviderInput"
               }
             }
-          }
+          },
+          "x-maxBodyBytes": 2097152
         },
         "responses": {
           "200": {
@@ -7546,6 +7795,9 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/JsonPayloadTooLarge"
           }
         }
       }
@@ -8027,7 +8279,8 @@
                 }
               }
             }
-          }
+          },
+          "x-maxBodyBytes": 2097152
         },
         "responses": {
           "200": {
@@ -8082,6 +8335,9 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/JsonPayloadTooLarge"
           }
         }
       }
@@ -8133,7 +8389,8 @@
                 }
               }
             }
-          }
+          },
+          "x-maxBodyBytes": 2097152
         },
         "responses": {
           "200": {
@@ -8198,6 +8455,9 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/JsonPayloadTooLarge"
           }
         }
       },
@@ -8331,7 +8591,8 @@
                 }
               }
             }
-          }
+          },
+          "x-maxBodyBytes": 2097152
         },
         "responses": {
           "200": {
@@ -8386,6 +8647,9 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/JsonPayloadTooLarge"
           }
         }
       }
@@ -8426,7 +8690,8 @@
                 }
               }
             }
-          }
+          },
+          "x-maxBodyBytes": 2097152
         },
         "responses": {
           "200": {
@@ -8481,6 +8746,9 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/JsonPayloadTooLarge"
           }
         }
       }
@@ -8656,7 +8924,8 @@
                 "$ref": "#/components/schemas/PromptOptimizationSettingsInput"
               }
             }
-          }
+          },
+          "x-maxBodyBytes": 2097152
         },
         "responses": {
           "200": {
@@ -8711,6 +8980,9 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/JsonPayloadTooLarge"
           }
         }
       }
@@ -10239,8 +10511,8 @@
         "type": "string",
         "minLength": 41,
         "maxLength": 42,
-        "pattern": "^([Tt][Ee][Xx][Tt]|[Mm][Ee][Dd][Ii][Aa]):[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$",
-        "description": "text:<source item UUID> or media:<asset UUID>. Path values accept either case and normalize to lowercase; URI-encode the complete segment once, including the colon."
+        "pattern": "^([Tt][Ee][Xx][Tt]|[Mm][Ee][Dd][Ii][Aa]|[Ff][Ii][Ll][Ee]):[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$",
+        "description": "text:<source item UUID> or file:<source item UUID> or media:<asset UUID>. Path values accept either case and normalize to lowercase; URI-encode the complete segment once, including the colon."
       },
       "AgentCoreArtifactCursor": {
         "type": "string",
@@ -10256,9 +10528,12 @@
           },
           {
             "$ref": "#/components/schemas/AgentCoreMediaArtifact"
+          },
+          {
+            "$ref": "#/components/schemas/AgentCoreFileArtifact"
           }
         ],
-        "description": "Immutable version-1 text or media artifact. Contains safe metadata only, never a storage URL or authorization to read media bytes."
+        "description": "Immutable version-1 text, media or bounded Markdown file artifact. Never contains a storage URL or authorization to read media bytes."
       },
       "AgentCoreTextArtifact": {
         "type": "object",
@@ -10300,6 +10575,62 @@
           },
           "content": {
             "type": "string"
+          }
+        }
+      },
+      "AgentCoreFileArtifact": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "sessionId",
+          "turnId",
+          "sourceItemId",
+          "version",
+          "createdAt",
+          "id",
+          "kind",
+          "content",
+          "filename",
+          "mimeType"
+        ],
+        "properties": {
+          "sessionId": {
+            "$ref": "#/components/schemas/AgentCoreUuid"
+          },
+          "turnId": {
+            "$ref": "#/components/schemas/AgentCoreUuid"
+          },
+          "sourceItemId": {
+            "$ref": "#/components/schemas/AgentCoreUuid"
+          },
+          "version": {
+            "type": "integer",
+            "const": 1
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string",
+            "pattern": "^file:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "kind": {
+            "const": "file"
+          },
+          "content": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 12288,
+            "x-maxUtf8Bytes": 12288,
+            "description": "Bounded UTF-8 Markdown. Treat as text; raw HTML is not executable."
+          },
+          "filename": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,79}[.]md$"
+          },
+          "mimeType": {
+            "const": "text/markdown"
           }
         }
       },
@@ -12839,6 +13170,16 @@
           "application/json": {
             "schema": {
               "$ref": "#/components/schemas/AgentCoreArtifactThreadsPageEnvelope"
+            }
+          }
+        }
+      },
+      "JsonPayloadTooLarge": {
+        "description": "JSON request body exceeds 2097152 bytes (PAYLOAD_TOO_LARGE). A reverse proxy may return its own 413 response envelope.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorEnvelope"
             }
           }
         }

@@ -20,6 +20,15 @@ const IMAGE = 2048
 /** The user's reference case: a 2048x2048 image rendered at 768x768. */
 const BOX = { left: 0, top: 0, width: 768, height: 768 }
 
+test('a collapsed image viewport cannot paint a stale selection', () => {
+  const collapsed = { left: 16, top: 8, width: 0, height: 768 }
+  assert.deepEqual(imageContentBox(collapsed, 'contain', IMAGE, IMAGE), { ...collapsed, height: 0 })
+  assert.deepEqual(
+    imageSelectionToDisplaySelection({ x: 20, y: 20, width: 8, height: 8 }, collapsed, IMAGE, IMAGE),
+    { x: 16, y: 8, width: 0, height: 0 },
+  )
+})
+
 test('clampEditSelection folds a reversed drag and clips to the image', () => {
   // Bottom-right -> top-left: negative extents describe the same rectangle.
   assert.deepEqual(clampEditSelection({ x: 340, y: 480, width: -20, height: -30 }, 1024, 1024), {

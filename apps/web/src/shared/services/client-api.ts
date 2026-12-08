@@ -416,7 +416,7 @@ function pluginMultipart(path: string, field: 'package' | 'file', file: File, si
 }
 
 /** 本地演示的插件图标与模板导出：直接返回 data URL，不触发任何网络请求。 */
-const MOCK_PLUGIN_ICON = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="16" fill="#E8F0E6"/><path d="M14 44V20h7l11 14 11-14h7v24h-6V30l-9 11h-6l-9-11v14z" fill="#2F5D3A"/></svg>')}`
+const MOCK_PLUGIN_ICON = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" style="color-scheme:light dark"><rect width="64" height="64" rx="16" fill="Canvas"/><path d="M14 44V20h7l11 14 11-14h7v24h-6V30l-9 11h-6l-9-11v14z" fill="CanvasText"/></svg>')}`
 const MOCK_PROMPT_EXPORT = `data:application/json;charset=utf-8,${encodeURIComponent(JSON.stringify({ name: '演示提示词集', version: 3, templates: [{ name: '写实摄影', instruction: '将用户描述扩展为写实摄影提示词。' }] }, null, 2))}`
 
 export const adminApi = {

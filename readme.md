@@ -237,10 +237,13 @@ pnpm build                # Recursive build
 pnpm lint                 # Recursive lint
 pnpm typecheck            # Recursive type check
 pnpm test                 # Recursive tests
+pnpm test:coverage        # Workspace source line coverage, including files never loaded by tests
 pnpm test:e2e:admin       # Admin console end-to-end verification script
 pnpm compose:up
 pnpm compose:down
 ```
+
+`pnpm test:coverage` merges V8 line coverage from the workspace test processes at original source positions and writes the per-package summary and `coverage/lcov.info`. Unloaded source files are counted as uncovered. Run `pnpm test:coverage --lines 100` to run the suite and enforce the threshold; browser and deployment acceptance remain separate.
 
 > `scripts/prepare-prompt-templates.mjs` (`pnpm prepare:prompt-templates`) is a manual compatibility entry kept only for legacy deployments that still mount an external template directory; it is no longer run by `compose:up` or any Compose file. The runtime source of templates is the versioned template set written into the database by the setup wizard.
 

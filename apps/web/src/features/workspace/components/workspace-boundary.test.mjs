@@ -1,18 +1,43 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { APP_ROUTES, isOnGenerate, loginHref } from '../../../shared/lib/app-routes.ts'
+import * as routes from '../../../shared/lib/app-routes.ts'
 import { componentHarness, nodes } from '../../../shared/components/ui/isolated-ui-fixes-test-harness.mjs'
+
+const { APP_ROUTES, isOnGenerate, loginHref } = routes
 
 const layoutUrl = new URL('../../../app/(workspace)/(studio)/layout.tsx', import.meta.url)
 
-function layoutHarness(mode, getSessionUser) {
-  return componentHarness(layoutUrl, 'default', {
+const studioRoot = new URL('../../../app/(workspace)/(studio)/', import.meta.url)
+const studioSessionUrl = new URL('../../../shared/services/studio-session.ts', import.meta.url)
+
+function studioMocks(mode, getSessionUser) {
+  const redirect = (location) => { throw new Error(`REDIRECT:${location}`) }
+  const redirectMock = { redirect, notFound: () => { throw new Error('NOT_FOUND') } }
+  const session = (name) => componentHarness(studioSessionUrl, name, {
+    react: { cache: (fn) => fn },
+    'next/navigation': redirectMock,
+    '@/shared/lib/app-routes': routes,
     '@/shared/lib/workspace-mode': { WORKSPACE_MODE: mode },
-    '@/shared/services/server-api': { getSessionUser },
-    '@/shared/lib/app-routes': { APP_ROUTES, loginHref },
-    '@/features/workspace/components/workspace-shell': { WorkspaceShell: 'WorkspaceShell' },
-    'next/navigation': { redirect: (location) => { throw new Error(`REDIRECT:${location}`) } },
+    './server-api': { getSessionUser },
   })
+  return {
+    '@/shared/lib/workspace-mode': { WORKSPACE_MODE: mode },
+    '@/shared/services/studio-session': {
+      requireStudioSession: (target) => session('requireStudioSession').render(target),
+      getStudioSessionUser: () => session('getStudioSessionUser').render(),
+    },
+    '@/shared/lib/app-routes': routes,
+    '@/features/workspace/components/workspace-shell': { WorkspaceShell: 'WorkspaceShell' },
+    '@/features/workspace/components/studio-workspace': { StudioWorkspace: 'StudioWorkspace' },
+    '@/features/library/components/library-view': { LibraryView: 'LibraryView' },
+    '@/features/agent-console/lib/default-definition': { defaultAgentDefinition: () => null },
+    '@musecanvas/contracts': { isUuid: (value) => /^[a-f0-9-]{36}$/.test(value) },
+    'next/navigation': redirectMock,
+  }
+}
+
+function layoutHarness(mode, getSessionUser) {
+  return componentHarness(layoutUrl, 'default', studioMocks(mode, getSessionUser))
 }
 
 function shellHarness(pathname = APP_ROUTES.library, router = { push() {}, replace() {}, refresh() {} }) {
@@ -37,8 +62,22 @@ test('explicit mock studio does not read or fabricate an authenticated session',
   assert.equal(rendered.props.children, 'studio-content')
 })
 
-test('live studio rejects anonymous users with loginHref(?next=) and preserves authenticated actors', async () => {
-  await assert.rejects(layoutHarness('live', async () => null).render({ children: null }), /REDIRECT:\/login\?next=%2Fgenerate/)
+test('live studio pages send anonymous users to login with the validated return route', async () => {
+  const id = '123e4567-e89b-12d3-a456-426614174000'
+  const cases = [
+    ['generate/page.tsx', { searchParams: Promise.resolve({ panel: 'tools' }) }, '/generate?panel=tools'],
+    ['library/page.tsx', { searchParams: Promise.resolve({ asset: id, ignored: 'untrusted' }) }, `/library?asset=${id}`],
+    ['library/page.tsx', { searchParams: Promise.resolve({ asset: 'invalid' }) }, '/library'],
+    ['agent/sessions/[id]/page.tsx', { params: Promise.resolve({ id: id.toUpperCase() }) }, `/agent/sessions/${id}`],
+  ]
+  for (const [relative, props, route] of cases) {
+    const url = new URL(relative, studioRoot)
+    const live = componentHarness(url, 'default', studioMocks('live', async () => null))
+    await assert.rejects(() => live.render(props), (error) => error.message === `REDIRECT:${loginHref(route)}`)
+    const mock = componentHarness(url, 'default', studioMocks('mock', () => assert.fail('mock must not authenticate')))
+    assert.equal((await mock.render(props)).props.mode, 'mock')
+  }
+
   const user = { id: 'real-session-user', email: 'artist@example.invalid', role: 'user', status: 'active' }
   const rendered = await layoutHarness('live', async () => user).render({ children: null })
   assert.equal(rendered.props.mode, 'live')

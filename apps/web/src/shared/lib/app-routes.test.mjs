@@ -1,8 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { loadTs } from '../services/mock-workspace-test-loader.mjs'
-
-const {
+import {
   APP_ROUTES,
   agentSessionRoute,
   assetDetailHref,
@@ -11,7 +9,7 @@ const {
   isOnGenerate,
   loginHref,
   safeRedirectPath,
-} = loadTs(new URL('./app-routes.ts', import.meta.url))
+} from './app-routes.ts'
 
 const ASSET_ID = '00000000-0000-4000-8000-000000000501'
 

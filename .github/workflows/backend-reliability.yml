@@ -19,6 +19,7 @@ jobs:
           node-version: 22.23.4
       - run: node scripts/check-docker-workspace-manifests.mjs
       - run: node --test "scripts/*.test.mjs"
+      - run: node --test deploy/sandbox/sandbox.test.mjs
   agent-fixtures:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -73,6 +74,10 @@ jobs:
         env:
           MUSECANVAS_AGENT_STREAMS_REDIS_URL: redis://127.0.0.1:6379/15
         run: node scripts/run-agent-fixture.mjs streams
+      - name: API credential edits and probe race guards
+        env:
+          MUSECANVAS_API_CREDENTIAL_PG_URL: postgresql://fixture:fixture-only@127.0.0.1:5432/postgres
+        run: pnpm --filter @musecanvas/api exec node --import tsx --test ../../tests/integration/api-credential-update-pg.test.ts
   fixtures:
     runs-on: ubuntu-latest
     timeout-minutes: 10

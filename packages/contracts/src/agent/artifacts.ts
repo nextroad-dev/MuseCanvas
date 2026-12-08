@@ -6,9 +6,27 @@ interface AgentArtifactBaseDTO {
   createdAt: string
 }
 
-/** Immutable v1 artifacts; ID suffixes are UUIDs identifying their source text or media. */
+export const AGENT_SANDBOX_FILE_MAX_BYTES = 12 * 1024
+export const AGENT_SANDBOX_MARKDOWN_FILENAME_PATTERN = '^[A-Za-z0-9][A-Za-z0-9_-]{0,79}[.]md$'
+const sandboxFilename = new RegExp(AGENT_SANDBOX_MARKDOWN_FILENAME_PATTERN)
+
+/** The initial sandbox emits a bounded Markdown file, not arbitrary paths or executable HTML. */
+export function isAgentSandboxMarkdownFilename(value: unknown): value is string {
+  return typeof value === 'string' && !value.includes('\n') && !value.includes('\r') && sandboxFilename.test(value)
+}
+export function isAgentSandboxFileContent(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length > AGENT_SANDBOX_FILE_MAX_BYTES || !value.trim()) return false
+  for (const char of value) {
+    const cp = char.codePointAt(0)!
+    if ((cp < 32 && cp !== 9 && cp !== 10 && cp !== 13) || cp === 127 || (cp >= 0xd800 && cp <= 0xdfff)) return false
+  }
+  return new TextEncoder().encode(value).byteLength <= AGENT_SANDBOX_FILE_MAX_BYTES
+}
+
+/** Immutable v1 artifacts; ID suffixes are UUIDs identifying their source item or media. */
 export type AgentArtifactDTO = AgentArtifactBaseDTO & (
   | { id: `text:${string}`; kind: 'text'; content: string }
+  | { id: `file:${string}`; kind: 'file'; filename: string; mimeType: 'text/markdown'; content: string }
   | {
     id: `media:${string}`
     kind: 'image' | 'video'

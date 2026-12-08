@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from 'next/server'
 import type { ParameterErrorDetails } from '@musecanvas/contracts'
+import { JsonBodyError, readJsonBody } from './json-body'
 
 export const ok = <T>(data: T, init?: ResponseInit) => NextResponse.json({ success: true, data }, init)
 /**
@@ -28,11 +29,18 @@ export class MalformedBodyError extends Error {
   constructor() { super('请求体格式无效') }
 }
 
+export class BodyTooLargeError extends Error {
+  constructor() { super('请求体过大') }
+}
+
+// Match the normal nginx body limit even when API is accessed directly.
+export const API_JSON_BODY_MAX_BYTES = 2 * 1024 * 1024
 export async function body(request: NextRequest): Promise<Record<string, unknown>> {
   let input: unknown
   try {
-    input = await request.json()
-  } catch {
+    input = await readJsonBody(request, API_JSON_BODY_MAX_BYTES, 15_000)
+  } catch (error) {
+    if (error instanceof JsonBodyError && error.code === 'too_large') throw new BodyTooLargeError()
     throw new MalformedBodyError()
   }
   // Only a real JSON object is a body (an empty one included); null, arrays and

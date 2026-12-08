@@ -5,6 +5,7 @@ import { hostMatchesAllowlist } from './url-guard'
 const DEFAULT_TIMEOUT_MS = 60_000
 const DEFAULT_MAX_BYTES = 50_000_000 // 50 MB
 const MAX_REDIRECTS = 5
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
 
 // Cancellation closes the reader immediately, but its source acknowledgement may never settle.
 function cancelWithoutWaiting(source: { cancel(reason?: unknown): Promise<void> } | null | undefined, reason?: unknown): void {
@@ -42,7 +43,7 @@ export class DefaultSafeHttpClient implements SafeHttpClient {
           this.pluginId,
           this.version,
           'UNSAFE_URL',
-          `Invalid URL: ${rawUrl}`,
+          'Invalid provider URL',
         ).diagnostic,
       )
     }
@@ -80,6 +81,7 @@ export class DefaultSafeHttpClient implements SafeHttpClient {
     const timeoutMs = init.timeoutMs ?? DEFAULT_TIMEOUT_MS
     const maxBytes = init.maxBytes ?? DEFAULT_MAX_BYTES
     const method = init.method ?? 'GET'
+    let headers = init.headers
 
     const controller = new AbortController()
     let timedOut = false
@@ -99,6 +101,25 @@ export class DefaultSafeHttpClient implements SafeHttpClient {
     init.signal?.addEventListener('abort', onExternalAbort, { once: true })
     if (init.signal?.aborted) controller.abort()
     const checkAbort = () => { if (controller.signal.aborted) throw abortError() }
+    // Normal fetch honors AbortSignal. An injected/legacy transport may not;
+    // bound our wait anyway and release any response which arrives after abort.
+    const fetchWithinDeadline = (request: Promise<Response>) => new Promise<Response>((resolve, reject) => {
+      const signal = controller.signal
+      const interrupted = () => {
+        signal.removeEventListener('abort', interrupted)
+        reject(abortError())
+      }
+      signal.addEventListener('abort', interrupted, { once: true })
+      if (signal.aborted) interrupted()
+      void request.then(response => {
+        signal.removeEventListener('abort', interrupted)
+        if (signal.aborted) { cancelWithoutWaiting(response.body); return }
+        resolve(response)
+      }, error => {
+        signal.removeEventListener('abort', interrupted)
+        reject(error)
+      })
+    })
     const unsafeRedirect = (detail: string) => new SafeHttpError(
       NormalizedProviderError.create(this.pluginId, this.version, 'UNSAFE_URL', detail).diagnostic,
     )
@@ -109,24 +130,35 @@ export class DefaultSafeHttpClient implements SafeHttpClient {
       while (true) {
         checkAbort()
         const validatedUrl = this.validateUrl(currentUrl, init)
-        const res = await this.fetchImpl(validatedUrl.toString(), {
+        const res = await fetchWithinDeadline(this.fetchImpl(validatedUrl.toString(), {
           method,
-          headers: init.headers,
+          headers,
           body: init.body as BodyInit | null | undefined,
           redirect: 'manual',
           signal: controller.signal,
-        })
+        }))
         cancelBody = () => cancelWithoutWaiting(res.body)
         if (controller.signal.aborted) { cancelBody(); checkAbort() }
 
         // Every redirect hop is independently allowlisted; discard its body.
-        if (res.status >= 301 && res.status <= 308) {
+        if (REDIRECT_STATUSES.has(res.status)) {
           cancelWithoutWaiting(res.body)
           checkAbort()
+          // Provider writes can create billable work. A redirected write has an
+          // ambiguous outcome and must not be sent a second time automatically.
+          if (method !== 'GET') throw unsafeRedirect('Provider write redirects are not followed; configure the final endpoint')
           const location = res.headers.get('location')
           if (!location) throw unsafeRedirect('Redirect missing Location')
-          try { currentUrl = new URL(location, validatedUrl).toString() }
+          let target: URL
+          try { target = new URL(location, validatedUrl) }
           catch { throw unsafeRedirect('Invalid redirect Location') }
+          if (validatedUrl.protocol === 'https:' && target.protocol !== 'https:') {
+            throw unsafeRedirect('A secure provider request cannot redirect to an insecure protocol')
+          }
+          // A byte-download redirect may go to a separately allowlisted storage
+          // origin. Never forward provider-specific headers to that origin.
+          if (target.origin !== validatedUrl.origin) headers = undefined
+          currentUrl = target.toString()
           if (++redirectsFollowed > MAX_REDIRECTS) throw unsafeRedirect('Exceeded maximum redirect limit')
           continue
         }

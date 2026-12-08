@@ -129,7 +129,6 @@ const posterSuite = isFfmpegAvailable() ? test : test.skip
 
 posterSuite('video poster extraction downsamples to the 512px long edge', async () => {
   const clip = await synthesizeTestClip()
-  if (clip === null) return
   const result = await extractVideoPoster(clip, 'u/r/0-abc.mp4', 'video')
   assert.equal(result.state, 'ready')
   if (result.state !== 'ready') return
@@ -141,8 +140,8 @@ posterSuite('video poster extraction downsamples to the 512px long edge', async 
   assert.ok(result.preview.bytes.length < clip.length, 'poster must weigh less than the clip')
 })
 
-/** A real 1s H.264 clip, or null when the host's ffmpeg cannot build one. */
-async function synthesizeTestClip(): Promise<Buffer | null> {
+/** Build a real clip using FFmpeg's portable MPEG-4 encoder (no external codec). */
+async function synthesizeTestClip(): Promise<Buffer> {
   const { mkdtemp, readFile, rm } = await import('node:fs/promises')
   const { tmpdir } = await import('node:os')
   const { join } = await import('node:path')
@@ -156,7 +155,8 @@ async function synthesizeTestClip(): Promise<Buffer | null> {
         [
           '-y', '-hide_banner', '-loglevel', 'error',
           '-f', 'lavfi', '-i', 'testsrc=size=1280x720:rate=15:duration=1',
-          '-pix_fmt', 'yuv420p', '-movflags', '+faststart', clipPath,
+          '-filter_threads', '1', '-pix_fmt', 'yuv420p', '-threads', '1',
+          '-c:v', 'mpeg4', '-movflags', '+faststart', clipPath,
         ],
         { windowsHide: true },
       )
@@ -164,9 +164,13 @@ async function synthesizeTestClip(): Promise<Buffer | null> {
       child.once('close', (code) => (code === 0 ? resolve() : reject(new Error(`fixture_exit_${String(code)}`))))
     })
     return await readFile(clipPath)
-  } catch {
-    return null
   } finally {
     await rm(directory, { recursive: true, force: true }).catch(() => null)
   }
 }
+
+
+test('oversized video is declined before writing a temporary clip', async () => {
+  const result = await extractVideoPoster(Buffer.alloc(MAX_THUMBNAIL_SOURCE_BYTES + 1), 'u/r/0.mp4')
+  assert.deepEqual(result, { state: 'skipped', reason: 'source_too_large' })
+})

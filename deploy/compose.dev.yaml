@@ -27,14 +27,15 @@ services:
     command: server /data --console-address :9001
     environment:
       MINIO_ROOT_USER: "${MINIO_ROOT_USER:-musecanvas}"
-      MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD}"
+      MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD is required for bundled MinIO}"
       MINIO_API_CORS_ALLOW_ORIGIN: "${MINIO_API_CORS_ALLOW_ORIGIN:-http://localhost:8080,http://127.0.0.1:8080,http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000}"
     volumes: [minio_data:/data]
     ports: ["9000:9000", "9001:9001"]
   minio-init:
     image: minio/mc:RELEASE.2025-04-16T18-13-26Z
     depends_on: { minio: { condition: service_started } }
-    entrypoint: [sh, -c, "until mc alias set local http://minio:9000 $$MINIO_ROOT_USER $$MINIO_ROOT_PASSWORD; do sleep 2; done; mc mb --ignore-existing local/musecanvas"]
+    entrypoint: [sh, /usr/local/bin/muse-minio-init]
+    volumes: [./deploy/minio-init.sh:/usr/local/bin/muse-minio-init:ro]
     environment: { MINIO_ROOT_USER: "${MINIO_ROOT_USER:-musecanvas}", MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD}" }
   mailpit:
     restart: unless-stopped
@@ -119,7 +120,10 @@ services:
     restart: unless-stopped
     build: { context: ., dockerfile: deploy/docker/worker.Dockerfile }
     depends_on: { api: { condition: service_healthy }, db-migrate: { condition: service_completed_successfully } }
-    environment: *backend-env
+    environment:
+      <<: *backend-env
+      AGENT_SANDBOX_URL: ${AGENT_SANDBOX_URL:-}
+      AGENT_SANDBOX_TOKEN: ${AGENT_SANDBOX_TOKEN:-}
     healthcheck:
       test: [CMD, node, -e, "fetch('http://127.0.0.1:3010/health', {signal: AbortSignal.timeout(2000)}).then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
       interval: 10s
@@ -138,4 +142,5 @@ services:
     build: { context: ., dockerfile: deploy/docker/nginx.Dockerfile }
     depends_on: { api: { condition: service_healthy }, web: { condition: service_healthy } }
     ports: ["8080:80"]
+    healthcheck: { test: [CMD-SHELL, "wget -qO /dev/null http://127.0.0.1/ && wget -qO /dev/null http://127.0.0.1/api/health/ready"], interval: 10s, timeout: 5s, retries: 12, start_period: 10s }
 volumes: { postgres_data: {}, postgres_socket: {}, redis_data: {}, minio_data: {} }

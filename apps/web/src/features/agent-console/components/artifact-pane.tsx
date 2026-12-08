@@ -28,6 +28,23 @@ const emptyDraft = (): ArtifactDraft => ({ ...newMessage(), anchor: { kind: 'who
 const errorText = (error: unknown) => error instanceof Error ? error.message : '操作失败，请重试。'
 const unique = <T extends { id: string }>(items: T[]): T[] => [...new Map(items.map((item) => [item.id, item])).values()]
 
+function downloadMarkdown(filename: string, content: string) {
+  const anchor = document.createElement('a')
+  // Never navigate to artifact content or trust a server-supplied URL for this variant.
+  const url = URL.createObjectURL(new Blob([content], { type: 'text/plain;charset=utf-8' }))
+  anchor.href = url
+  anchor.download = /^[a-z0-9][a-z0-9_-]{0,95}\.md$/i.test(filename) ? filename : 'artifact.md'
+  anchor.hidden = true
+  try {
+    document.body.append(anchor)
+    anchor.click()
+  } finally {
+    anchor.remove()
+    // Browsers may start the download after this click handler returns.
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+}
+
 export function ArtifactPane({ console: agentConsole, request, drafts, onJumpToMessage }: {
   console: AgentConsoleController
   request?: ArtifactOpenRequest
@@ -67,8 +84,8 @@ export function ArtifactPane({ console: agentConsole, request, drafts, onJumpToM
     if (firstId) setSelectedId((current) => current ?? firstId)
   }, [firstId])
 
-  const availability = artifacts.find((artifact) => artifact.id === effectiveId && artifact.kind !== 'text')
-  const available = availability && availability.kind !== 'text' ? availability.available : undefined
+  const selected = artifacts.find((artifact) => artifact.id === effectiveId)
+  const available = selected?.kind === 'image' || selected?.kind === 'video' ? selected.available : undefined
   useEffect(() => {
     if (effectiveId && mode === 'live') void queryClient.invalidateQueries({ queryKey: queryKeys.agent.artifact(actorId, sessionId ?? '', effectiveId) })
   }, [actorId, sessionId, effectiveId, available, mode, queryClient])
@@ -106,7 +123,7 @@ export function ArtifactPane({ console: agentConsole, request, drafts, onJumpToM
         <h3 className="text-ui font-medium">Artifact · {artifacts.length}{artifactsQuery.hasNextPage ? '+' : ''}</h3>
         <Button size="sm" variant="ghost" disabled={artifactsQuery.isFetching} onClick={() => void artifactsQuery.refetch()}>刷新产物</Button>
       </div>
-      <p className="text-caption text-muted-foreground">助手正文与生成的图片、视频。评论仅供自己查看，不会发送给 Agent。</p>
+      <p className="text-caption text-muted-foreground">助手正文、文件、图片与视频。评论仅供自己查看，不会发送给 Agent。</p>
       {artifactsQuery.isPending ? <p role="status">正在加载产物…</p> : null}
       {artifactsQuery.isError ? <Alert tone="danger" role="alert">{errorText(artifactsQuery.error)}<Button size="sm" variant="ghost" onClick={() => void artifactsQuery.refetch()}>重试产物</Button></Alert> : null}
       {!artifactsQuery.isPending && !artifactsQuery.isError && artifacts.length === 0 ? <p className="text-caption text-muted-foreground">本会话暂无持久化产物，助手回复与生成结果就绪后会显示在这里。</p> : null}
@@ -119,13 +136,13 @@ export function ArtifactPane({ console: agentConsole, request, drafts, onJumpToM
             setSourceMissing(false)
           }}>
             {selectedId && !artifacts.some((artifact) => artifact.id === selectedId) ? <option value={selectedId}>从消息打开的 Artifact</option> : null}
-            {artifacts.map((artifact, index) => <option key={artifact.id} value={artifact.id}>{index + 1}. {artifact.kind === 'text' ? artifact.content.slice(0, 50).replace(/\s+/g, ' ') : artifact.kind === 'image' ? '生成图片' : '生成视频'}</option>)}
+            {artifacts.map((artifact, index) => <option key={artifact.id} value={artifact.id}>{index + 1}. {artifact.kind === 'text' ? artifact.content.slice(0, 50).replace(/\s+/g, ' ') : artifact.kind === 'file' ? artifact.filename : artifact.kind === 'image' ? '生成图片' : '生成视频'}</option>)}
           </select>
         </label>
       ) : null}
       {artifactsQuery.hasNextPage ? <Button size="sm" variant="secondary" loading={artifactsQuery.isFetchingNextPage} onClick={() => void artifactsQuery.fetchNextPage()}>加载更多产物</Button> : null}
       {locatingSource ? <p role="status">正在定位这条消息的产物…</p> : null}
-      {sourceMissing ? <p role="status" className="text-caption text-muted-foreground">这条工具记录暂无可展示的图片或视频。</p> : null}
+      {sourceMissing ? <p role="status" className="text-caption text-muted-foreground">这条工具记录暂无可展示的产物。</p> : null}
       {effectiveId ? <ArtifactDetail key={effectiveId} actorId={actorId} sessionId={sessionId} artifactId={effectiveId} drafts={drafts} onJumpToMessage={onJumpToMessage} /> : null}
     </div>
   )
@@ -183,8 +200,9 @@ function ArtifactContent({ artifact, actorId, drafts, onJumpToMessage }: {
     retry: false,
   })
   const threads = unique([...(threadsQuery.data?.pages.flatMap((page) => page.items) ?? []), ...recentThreads])
-  const assetId = artifact.kind === 'text' ? null : artifact.assetId
-  const mediaAvailable = artifact.kind !== 'text' && artifact.available
+  const isMedia = artifact.kind === 'image' || artifact.kind === 'video'
+  const assetId = isMedia ? artifact.assetId : null
+  const mediaAvailable = isMedia && artifact.available
   const assetQuery = useQuery({
     queryKey: queryKeys.agent.artifactAsset(actorId, sessionId, assetId ?? ''),
     queryFn: () => libraryApi.detail(assetId!),
@@ -256,7 +274,7 @@ function ArtifactContent({ artifact, actorId, drafts, onJumpToMessage }: {
   return (
     <div className="space-y-3 border-t border-border/70 pt-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h4 className="text-ui font-medium">{artifact.kind === 'text' ? '助手正文' : artifact.kind === 'image' ? '生成图片' : '生成视频'} · v1</h4>
+        <h4 className="min-w-0 break-words text-ui font-medium">{artifact.kind === 'text' ? '助手正文' : artifact.kind === 'file' ? artifact.filename : artifact.kind === 'image' ? '生成图片' : '生成视频'} · v1</h4>
         <Button size="sm" variant="ghost" onClick={() => onJumpToMessage(artifact.sourceItemId)}>跳转来源消息</Button>
       </div>
       {artifact.kind === 'text' ? (
@@ -264,6 +282,14 @@ function ArtifactContent({ artifact, actorId, drafts, onJumpToMessage }: {
           <p className="text-caption text-muted-foreground">选择正文中的文字以精确评论；也可评论整个 Artifact。</p>
           <p ref={textRef} tabIndex={0} aria-label="Artifact 正文，可选择文字评论" onMouseUp={captureSelection} onTouchEnd={captureSelection} onKeyUp={captureSelection} className="max-h-96 select-text overflow-y-auto whitespace-pre-wrap break-words rounded-control bg-tonal/40 p-3 text-ui leading-relaxed">{artifact.content}</p>
           <Button size="sm" variant="secondary" onClick={captureSelection}>使用选中文字</Button>
+        </>
+      ) : artifact.kind === 'file' ? (
+        <>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-caption text-muted-foreground">Markdown 源文件 · 纯文本预览</p>
+            <Button size="sm" variant="secondary" onClick={() => downloadMarkdown(artifact.filename, artifact.content)}>下载 Markdown</Button>
+          </div>
+          <pre tabIndex={0} aria-label="Markdown 文件内容" className="max-h-96 select-text overflow-y-auto whitespace-pre-wrap break-words rounded-control bg-tonal/40 p-3 text-caption leading-relaxed">{artifact.content}</pre>
         </>
       ) : !artifact.available ? <p role="status" className="text-caption text-muted-foreground">媒体已删除或不可用，仍可查看与回复评论。</p> : assetQuery.isPending ? <p role="status">正在授权并加载媒体…</p> : assetQuery.isError || !mediaUrl || mediaFailed ? (
         <Alert tone="warning">媒体暂不可用。<Button size="sm" variant="ghost" onClick={() => { setMediaFailed(false); void assetQuery.refetch() }}>重新加载媒体</Button></Alert>
@@ -308,7 +334,7 @@ function ArtifactContent({ artifact, actorId, drafts, onJumpToMessage }: {
       <div className="flex items-center justify-between gap-2"><h4 className="text-ui font-medium">私密讨论 · {threads.length}{threadsQuery.hasNextPage ? '+' : ''}</h4><Button size="sm" variant="ghost" onClick={() => { setRecentThreads([]); void threadsQuery.refetch() }}>刷新讨论</Button></div>
       {threadsQuery.isPending ? <p role="status">正在加载讨论…</p> : null}
       {threadsQuery.isError ? <Alert tone="danger" role="alert">{errorText(threadsQuery.error)}<Button size="sm" variant="ghost" onClick={() => void threadsQuery.refetch()}>重试讨论</Button></Alert> : null}
-      {!threadsQuery.isPending && !threadsQuery.isError && threads.length === 0 ? <p className="text-caption text-muted-foreground">暂无评论。选中文字、图片位置或视频时间后开始讨论。</p> : null}
+      {!threadsQuery.isPending && !threadsQuery.isError && threads.length === 0 ? <p className="text-caption text-muted-foreground">{artifact.kind === 'file' ? '暂无评论，可对整个文件开始讨论。' : '暂无评论。选中文字、图片位置或视频时间后开始讨论。'}</p> : null}
       <ul className="space-y-3" aria-label="Artifact 私密讨论">
         {threads.map((thread) => {
           const reply = draft.replies[thread.id] ?? { body: '', requestId: '' }

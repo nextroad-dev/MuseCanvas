@@ -5,17 +5,13 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import { APP_ROUTES } from '../../../shared/lib/app-routes.ts'
-import { loadTs } from '../../../shared/services/mock-workspace-test-loader.mjs'
-
-const {
+import {
   ADMIN_NAV_GROUPS,
   adminBreadcrumb,
   adminNavItems,
   adminNavMatch,
   isAdminNavActive,
-} = loadTs(new URL('./admin-layout.ts', import.meta.url), {
-  '@/shared/lib/app-routes': { APP_ROUTES },
-})
+} from './admin-layout.ts'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ADMIN_APP_DIR = path.resolve(HERE, '../../../app/admin')

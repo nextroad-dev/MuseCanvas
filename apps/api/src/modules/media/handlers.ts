@@ -140,9 +140,11 @@ function mapError(error: unknown, fallback: string): Response {
   return mediaError(fallback)
 }
 
-async function* readerChunks(reader: ReadableStreamDefaultReader<Uint8Array>): AsyncGenerator<Uint8Array> {
+async function* readerChunks(reader: ReadableStreamDefaultReader<Uint8Array>, signal: AbortSignal): AsyncGenerator<Uint8Array> {
   for (;;) {
+    if (signal.aborted) throw new Error(MEDIA_UPLOAD_INVALID)
     const { done, value } = await reader.read()
+    if (signal.aborted) throw new Error(MEDIA_UPLOAD_INVALID)
     if (done) return
     yield value
   }
@@ -162,40 +164,54 @@ export async function receiveMediaUpload(request: Request, deps: MediaHandlerDep
     if (nowSeconds(deps) >= claims.exp) return mediaError('MEDIA_URL_EXPIRED')
     const config = await (deps.resolveConfig ?? currentLocalStorageConfig)()
     if (!config) return mediaError('MEDIA_NOT_FOUND')
-    if (!request.body) return mediaError('MEDIA_UPLOAD_INVALID')
+    if (!request.body || request.signal.aborted) return mediaError('MEDIA_UPLOAD_INVALID')
 
+    const contentTypeHeader = request.headers.get('content-type') ?? ''
+    const mediaType = mediaTypeOf(contentTypeHeader)
+    const multipart = mediaType === 'multipart/form-data'
+    const boundary = multipart ? multipartBoundary(contentTypeHeader) : null
+    const expectedType = mediaTypeOf(claims.contentType)
+    if (multipart && !boundary) return mediaError('MEDIA_UPLOAD_INVALID')
+    if (!multipart && mediaType !== expectedType) return mediaError('MEDIA_CONTENT_TYPE_MISMATCH')
+    const totalLimit = claims.maxBytes + (multipart ? FORM_OVERHEAD_BYTES : 0)
     const declared = request.headers.get('content-length')
-    if (declared !== null && Number(declared) > claims.maxBytes + FORM_OVERHEAD_BYTES) return mediaError('STORAGE_OBJECT_TOO_LARGE')
+    if (declared !== null && !/^\d+$/.test(declared)) return mediaError('MEDIA_UPLOAD_INVALID')
+    if (declared !== null && Number(declared) > totalLimit) return mediaError('STORAGE_OBJECT_TOO_LARGE')
 
     const driver = new LocalStorageDriver(config, { now: deps.now })
-    const writer = await driver.beginWrite(claims.key, claims.contentType, claims.maxBytes)
     const reader = request.body.getReader()
+    // A disconnect must release an outstanding read, not be interpreted as a
+    // successful EOF. Do not wait for the transport's promise to clean itself up.
+    const cancelRead = () => { void reader.cancel().catch(() => undefined) }
+    request.signal.addEventListener('abort', cancelRead, { once: true })
     try {
-      const contentTypeHeader = request.headers.get('content-type') ?? ''
-      const mediaType = mediaTypeOf(contentTypeHeader)
-      // Older signed URLs may carry a mixed-case claim; compare on the normalised form.
-      const expectedType = mediaTypeOf(claims.contentType)
-      if (mediaType === 'multipart/form-data') {
-        const boundary = multipartBoundary(contentTypeHeader)
-        if (!boundary) throw new Error(MEDIA_UPLOAD_INVALID)
-        const found = await readMultipartFilePart(readerChunks(reader), boundary, {
-          start: partType => {
-            if (mediaTypeOf(partType) !== expectedType) throw new Error('MEDIA_CONTENT_TYPE_MISMATCH')
-          },
-          data: chunk => writer.write(chunk),
-        }, { maxTotalBytes: claims.maxBytes + FORM_OVERHEAD_BYTES })
-        if (!found) throw new Error(MEDIA_UPLOAD_INVALID)
-      } else {
-        if (mediaType !== expectedType) throw new Error('MEDIA_CONTENT_TYPE_MISMATCH')
-        for await (const chunk of readerChunks(reader)) await writer.write(chunk)
+      if (request.signal.aborted) throw new Error(MEDIA_UPLOAD_INVALID)
+      const writer = await driver.beginWrite(claims.key, claims.contentType, claims.maxBytes)
+      try {
+        const chunks = readerChunks(reader, request.signal)
+        if (boundary) {
+          const found = await readMultipartFilePart(chunks, boundary, {
+            start: partType => {
+              if (mediaTypeOf(partType) !== expectedType) throw new Error('MEDIA_CONTENT_TYPE_MISMATCH')
+            },
+            data: chunk => writer.write(chunk),
+          }, { maxTotalBytes: totalLimit })
+          if (!found) throw new Error(MEDIA_UPLOAD_INVALID)
+        } else {
+          for await (const chunk of chunks) await writer.write(chunk)
+        }
+        // Match S3's minimum of one byte; never publish an empty or aborted upload.
+        if (request.signal.aborted || writer.size === 0) throw new Error(MEDIA_UPLOAD_INVALID)
+        await writer.commit('replace')
+        return new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store' } })
+      } catch (error) {
+        await writer.abort()
+        throw error
       }
-      await writer.commit('replace')
-      return new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store' } })
-    } catch (error) {
-      await writer.abort()
-      throw error
     } finally {
-      await reader.cancel().catch(() => undefined)
+      request.signal.removeEventListener('abort', cancelRead)
+      cancelRead()
+      reader.releaseLock()
     }
   } catch (error) {
     return mapError(error, 'MEDIA_UPLOAD_FAILED')

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
-import { fileURLToPath } from 'node:url'
 import { runInThisContext } from 'node:vm'
 import ts from 'typescript'
+import { virtualSource } from '../../../test-support/virtual-source.mjs'
 
 export function loadTs(url, imports = {}, globals = {}) {
   const source = readFileSync(url, 'utf8')
@@ -9,9 +9,7 @@ export function loadTs(url, imports = {}, globals = {}) {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   })
   const exports = {}
-  runInThisContext(`(function(require, exports, process) { ${outputText}\n})`, {
-    filename: url instanceof URL ? fileURLToPath(url) : String(url),
-  })((name) => {
+  runInThisContext(`(function(require, exports, process) { ${outputText}\n})`, virtualSource(url))((name) => {
     if (name in imports) return imports[name]
     throw new Error(`Unexpected runtime import: ${name}`)
   }, exports, globals.process ?? process)

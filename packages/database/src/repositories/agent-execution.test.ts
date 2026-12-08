@@ -89,10 +89,21 @@ function fixture(seed = initial()) {
       }
       if (sql.startsWith('SELECT t.* FROM agent_turns t')) {
         const t = state.turn
+        if (values.length === 3) return { rows: state.session.owner_id === values[0] && state.session.id === values[1] && t.id === values[2]
+          ? [{ ...structuredClone(t), config_snapshot: { language: 'fixture' }, budget_snapshot: { maxToolCalls: 2 } }] : [] }
         return { rows: state.session.owner_id === values[0] && state.session.id === values[1] && t.id === values[2]
           && state.session.active_turn_id === t.id && state.session.archived_at === null && state.actor.active
           && t.status === 'running' && t.lease_owner === values[3] && t.fencing_token === values[4]
           && leaseLive() && executable() && t.input_revision === values[5] ? [structuredClone(t)] : [] }
+      }
+      if (sql.startsWith('SELECT * FROM agent_items WHERE session_id=$1 AND turn_id=$2 ORDER BY sequence')) {
+        return { rows: structuredClone(state.items.filter(row => row.session_id === values[0] && row.turn_id === values[1])) }
+      }
+      if (sql.startsWith('SELECT x.* FROM agent_tool_calls x JOIN agent_model_rounds r')) {
+        return { rows: structuredClone(state.tools.filter(row => row.session_id === values[0] && row.turn_id === values[1] && !final(row.status))) }
+      }
+      if (sql.startsWith('SELECT COUNT(*)::int AS total,COUNT(*) FILTER')) {
+        return { rows: [{ total: state.rounds.length, running: state.rounds.filter(row => ['running', 'recorded'].includes(row.status)).length }] }
       }
       if (sql.startsWith('SELECT x.id,x.status,')) {
         return { rows: state.tools.filter(row => row.turn_id === values[0] && row.session_id === values[1])
@@ -366,4 +377,38 @@ test('agent-execution: a settled zero-priced estimated_cost reservation blocks n
   assert.equal(f.state.turn.status, 'completed')
   assert.equal(f.state.turn.revision, '7')
   assert.equal(f.state.session.active_turn_id, null)
+})
+
+test('agent-execution: restoring a turn returns pending tools and the next durable round position', async () => {
+  const f = fixture()
+  f.state.rounds.push({ status: 'completed' }, { status: 'recorded' })
+  f.state.tools[0].status = 'completed'
+  const repo = createAgentExecutionRepository()
+  const scope = { ownerId, sessionId, turnId }
+  const loaded = await repo.loadExecutionState(f.client, scope)
+  assert.equal(loaded.turn.id, turnId)
+  assert.equal(loaded.nextRoundPosition, 3)
+  assert.equal(loaded.runningRounds, 1)
+  assert.deepEqual(loaded.config, { language: 'fixture' })
+  assert.deepEqual(loaded.budget, { maxToolCalls: 2 })
+  assert.deepEqual(loaded.pendingToolCalls.map(tool => tool.id), [proposalToolId])
+})
+
+test('agent-execution: unpaired final work projects stored truth before the public queue method wakes', async () => {
+  const f = fixture()
+  const ordinary = f.state.tools[0]
+  f.state.tools = [ordinary]
+  ordinary.status = 'completed'
+  ordinary.result = { content: 'durable prior result' }
+  assert.deepEqual(await record(f, rawToolId, 'failed', null), { recorded: true, finalResult: true })
+  assert.equal(ordinary.status, 'completed')
+  assert.deepEqual(JSON.parse(String(paired(f, rawToolId)[0]?.payload.content)), { content: 'durable prior result' })
+  const repo = createAgentExecutionRepository()
+  const scope = { ownerId, sessionId, turnId }
+  const wake = await repo.queueIfDependenciesTerminal(f.client, scope)
+  assert.equal(wake?.revision, '5')
+  assert.equal(f.state.outbox.length, 1)
+  assert.equal(f.state.turn.status, 'queued')
+  assert.equal(await repo.queueIfDependenciesTerminal(f.client, scope), null)
+  assertNoTransactionControl(f)
 })

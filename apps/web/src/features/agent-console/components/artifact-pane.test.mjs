@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { runInThisContext } from 'node:vm'
 import { test } from 'node:test'
 import ts from 'typescript'
+import { virtualSource } from '../../../../test-support/virtual-source.mjs'
 import * as jsxRuntime from 'react/jsx-runtime'
 import { loadTs } from '../../../shared/services/mock-workspace-test-loader.mjs'
 
@@ -59,10 +60,11 @@ function setup({ mode = 'live', fixture = artifact } = {}) {
     '../lib/agent-status': status,
     '../lib/artifact-anchors': anchors,
   }
-  const source = readFileSync(new URL('./artifact-pane.tsx', import.meta.url), 'utf8')
+  const url = new URL('./artifact-pane.tsx', import.meta.url)
+  const source = readFileSync(url, 'utf8')
   const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } })
   const exports = {}
-  runInThisContext(`(function(require, exports) { ${outputText}\n})`)((name) => {
+  runInThisContext(`(function(require, exports) { ${outputText}\n})`, virtualSource(url))((name) => {
     if (name in imports) return imports[name]
     throw new Error(`Unexpected import: ${name}`)
   }, exports)
@@ -202,6 +204,84 @@ test('media rendering obtains URLs only through owner-scoped library detail, and
     assert.equal(stale.queries.find((options) => options.queryKey[1] === 'artifact-asset').enabled, false)
     assert.deepEqual(stale.calls, [])
   }
+})
+
+test('file artifacts preview text literally, avoid the media endpoint and download unchanged text', async () => {
+  const fixture = {
+    ...artifact,
+    id: 'file:00000000-0000-4000-8000-000000000002',
+    kind: 'file',
+    filename: 'release-notes.md',
+    mimeType: 'text/markdown',
+    content: '# 标题\n<img src="https://outside.invalid/test">\n<script>literal</script>\n',
+  }
+  const app = setup({ fixture })
+  const pane = app.pane.render()
+  assert.match(text(find(pane, (node) => node.type === 'select')), /release-notes\.md/)
+  const tree = app.content().render()
+  assert.equal(text(find(tree, (node) => node.type === 'pre')), fixture.content)
+  assert.equal(all(tree, (node) => node.props?.dangerouslySetInnerHTML || ['img', 'video', 'iframe'].includes(node.type)).length, 0)
+  assert.equal(app.queries.find((query) => query.queryKey[1] === 'artifact-asset').enabled, false)
+  assert.ok(app.queries.some((query) => query.queryKey[1] === 'artifact' && query.queryKey.includes('owner-a')))
+  assert.equal(button(tree, '使用选中文字'), undefined)
+
+  const saved = { document: globalThis.document, window: globalThis.window, create: URL.createObjectURL, revoke: URL.revokeObjectURL }
+  const actions = []
+  const anchor = { click() { actions.push('click') }, remove() { actions.push('remove') } }
+  let blob
+  let revoke
+  try {
+    globalThis.document = {
+      createElement(tag) { assert.equal(tag, 'a'); return anchor },
+      body: { append(node) { assert.equal(node, anchor); actions.push('append') } },
+    }
+    globalThis.window = { setTimeout(callback) { revoke = callback } }
+    URL.createObjectURL = (value) => { blob = value; return 'blob:fixture' }
+    URL.revokeObjectURL = (url) => actions.push(`revoke:${url}`)
+    button(tree, '下载 Markdown').props.onClick()
+    assert.equal(anchor.download, fixture.filename)
+    assert.equal(anchor.href, 'blob:fixture')
+    assert.equal(blob.type, 'text/plain;charset=utf-8')
+    assert.equal(await blob.text(), fixture.content)
+    assert.deepEqual(actions, ['append', 'click', 'remove'])
+    revoke()
+    assert.equal(actions.at(-1), 'revoke:blob:fixture')
+    const unsafe = setup({ fixture: { ...fixture, filename: '../page.html' } })
+    button(unsafe.content().render(), '下载 Markdown').props.onClick()
+    assert.equal(anchor.download, 'artifact.md')
+  } finally {
+    if (saved.document === undefined) delete globalThis.document
+    else globalThis.document = saved.document
+    if (saved.window === undefined) delete globalThis.window
+    else globalThis.window = saved.window
+    URL.createObjectURL = saved.create
+    URL.revokeObjectURL = saved.revoke
+  }
+})
+
+test('file detail survives a pane remount and supports owner-scoped whole-file comments', async () => {
+  const fixture = {
+    ...artifact,
+    id: 'file:00000000-0000-4000-8000-000000000002',
+    kind: 'file',
+    filename: 'notes.md',
+    mimeType: 'text/markdown',
+  }
+  const app = setup({ fixture })
+  let content = app.content()
+  const form = (tree) => find(tree, (node) => node.type === 'form' && node.props['aria-label'] === '新建私密评论')
+  find(form(content.render()), (node) => node.type === 'textarea').props.onChange({ target: { value: 'private note' } })
+  content = app.content()
+  const tree = content.render()
+  assert.equal(find(form(tree), (node) => node.type === 'textarea').props.value, 'private note')
+  assert.equal(text(find(tree, (node) => node.type === 'pre')), fixture.content)
+  const detail = app.queries.find((query) => query.queryKey[1] === 'artifact')
+  await detail.queryFn()
+  assert.deepEqual(app.calls.at(-1), ['detail', fixture.sessionId, fixture.id])
+  form(tree).props.onSubmit({ preventDefault() {} })
+  await Promise.all(app.mutations)
+  assert.deepEqual(app.calls.at(-1).slice(0, 3), ['create', fixture.sessionId, fixture.id])
+  assert.deepEqual(app.calls.at(-1)[3].anchor, { kind: 'whole' })
 })
 
 test('private thread pagination keeps its independent cursor and provides a load-more action', async () => {

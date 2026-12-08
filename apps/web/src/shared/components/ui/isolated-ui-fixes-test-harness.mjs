@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
+import { virtualSource } from '../../../../test-support/virtual-source.mjs'
 
 // Execute the real TSX handlers with controlled hooks, without adding a DOM dependency.
 // This harness does not simulate browser layout, event propagation, or modal effects.
@@ -54,7 +55,7 @@ export function componentHarness(url, name, mocks = {}) {
       if (id === 'react-dom') return { createPortal: (node) => node }
       return fallback
     },
-  })
+  }, virtualSource(url))
   return {
     document,
     render(props) {

@@ -38,6 +38,11 @@ export function bytesToMbText(bytes: number | null | undefined): string {
   return Number.isInteger(mb) ? String(mb) : String(Math.round(mb * 100) / 100)
 }
 
+/** Editable limits must round-trip integer bytes; two decimal places are presentation only. */
+function bytesToRuntimeInput(bytes: number): string {
+  return (bytes / MB).toFixed(7).replace(/\.?0+$/, '')
+}
+
 export function mbTextToBytes(text: string): number | null {
   const mb = readNumber(text)
   if (mb === null) return null
@@ -314,12 +319,12 @@ export function runtimeDraftFromDto(dto: {
   return {
     uploadTtlSeconds: String(dto.uploadTtlSeconds),
     signedUrlTtlSeconds: String(dto.signedUrlTtlSeconds),
-    maxImageBytes: bytesToMbText(dto.maxImageBytes),
-    maxTotalBytes: bytesToMbText(dto.maxTotalBytes),
+    maxImageBytes: bytesToRuntimeInput(dto.maxImageBytes),
+    maxTotalBytes: bytesToRuntimeInput(dto.maxTotalBytes),
     maxInputs: String(dto.maxInputs),
-    providerTimeoutMs: msToSecondsText(dto.providerTimeoutMs),
-    maxOutputBytes: bytesToMbText(dto.maxOutputBytes),
-    jobLeaseMs: msToSecondsText(dto.jobLeaseMs),
+    providerTimeoutMs: String(dto.providerTimeoutMs / 1000),
+    maxOutputBytes: bytesToRuntimeInput(dto.maxOutputBytes),
+    jobLeaseMs: String(dto.jobLeaseMs / 1000),
   }
 }
 
@@ -347,7 +352,7 @@ export function runtimeRangeLabel(meta: RuntimeFieldMeta): string {
     case 'milliseconds':
       return `${meta.min / 1000} - ${meta.max / 1000} 秒`
     case 'bytes':
-      return `${bytesToMbText(meta.min)} - ${bytesToMbText(meta.max)} MB`
+      return `${bytesToRuntimeInput(meta.min)} - ${bytesToRuntimeInput(meta.max)} MB`
     case 'count':
       return `${meta.min} - ${meta.max}`
   }

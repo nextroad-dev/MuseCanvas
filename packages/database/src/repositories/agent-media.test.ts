@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { appendMediaJobCompleted, assertAgentMediaApproval, linkAgentMediaJob, mediaCompletionDependencies, type AgentMediaSql } from './agent-media'
+import { appendMediaJobCompleted, assertAgentMediaApproval, linkAgentMediaJob, mediaCompletionDependencies, terminalAgentMediaTool, type AgentMediaSql } from './agent-media'
 import { canonicalJsonDigest } from '../canonical-json-digest'
 
 const scope = { ownerId: 'owner', sessionId: 'session', turnId: 'turn' }
@@ -80,4 +80,48 @@ test('completion verifies Outbox/DB identity, owner link, current terminal statu
   assert.match(sql, /e.payload->>'status'=j.status::text/)
   assert.match(sql, /e.payload->>'jobId'=j.id::text/)
   f.done()
+})
+
+test('media tool settlement waits for all jobs and committed output, then preserves terminal outcomes', async () => {
+  const deps = { ...scope, toolCallId: 'tool' }
+  const valid: Array<[RegExp, Record<string, unknown>[]]> = [
+    [/FROM users.*FOR NO KEY UPDATE/, [{ id: scope.ownerId, status: 'active', deleted_at: null }]],
+    [/FROM agent_sessions.*FOR UPDATE/, [{ active_turn_id: scope.turnId, archived_at: null }]],
+    [/FROM agent_turns.*FOR UPDATE/, [{ status: 'waiting_tools', cancel_requested_at: null }]],
+    [/FROM agent_tool_calls.*FOR UPDATE/, [{ status: 'waiting_external' }]],
+  ]
+  const jobsRead = /FROM agent_tool_job_links l JOIN generation_jobs.*FOR SHARE OF j/
+  const assetRead = /FROM generation_outputs o JOIN assets/
+  const job = { id: 'job', owner_id: scope.ownerId, created_by: scope.ownerId, completed_at: 'recent' }
+  for (const [extra, expected] of [
+    [{ ...job, status: 'running', completed_at: null }, 'ack'],
+    [{ ...job, status: 'succeeded' }, 'wait'],
+    [{ ...job, status: 'failed' }, 'final'],
+    [{ ...job, status: 'canceled' }, 'final'],
+    [{ ...job, status: 'failed', created_by: 'another-fixture-user' }, 'skip'],
+  ] as const) {
+    const steps: Array<[RegExp, Record<string, unknown>[]]> = [...valid, [jobsRead, [extra]]]
+    if (expected === 'wait' || expected === 'final') steps.push([assetRead, []])
+    const f = fixture(steps)
+    const result = await terminalAgentMediaTool(f.client, deps)
+    assert.equal(result.kind, expected)
+    if (result.kind === 'final') {
+      assert.equal(result.status, extra.status === 'failed' ? 'failed' : 'cancelled')
+      assert.deepEqual(result.result.jobs, [{ jobId: job.id, status: extra.status, assetIds: [] }])
+    }
+    f.done()
+  }
+  const completed = fixture([...valid, [jobsRead, [{ ...job, status: 'succeeded' }]], [assetRead, [{ id: 'preview' }]]])
+  assert.deepEqual(await terminalAgentMediaTool(completed.client, deps), {
+    kind: 'final', status: 'completed', result: { content: 'Media generation completed: job',
+      jobs: [{ jobId: job.id, status: 'succeeded', assetIds: ['preview'] }] },
+  })
+  assert.deepEqual(completed.calls.at(-1)?.params, ['job', scope.ownerId])
+  completed.done()
+
+  for (const [status, expected] of [['recorded', 'wait'], ['completed', 'skip']] as const) {
+    const f = fixture([...valid.slice(0, 3), [/FROM agent_tool_calls.*FOR UPDATE/, [{ status }]]])
+    assert.deepEqual(await terminalAgentMediaTool(f.client, deps), { kind: expected })
+    f.done()
+  }
 })

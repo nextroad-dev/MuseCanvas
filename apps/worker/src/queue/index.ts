@@ -74,26 +74,26 @@ function extractMessages(reply: unknown): StreamMessage[] {
   return out
 }
 
-async function claimStalePending(count: number): Promise<StreamMessage[]> {
+async function claimStalePending(cursor: string, count: number): Promise<{ cursor: string; messages: StreamMessage[]; complete: boolean }> {
   try {
-    const client = redis as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>
-    if (typeof client.xAutoClaim !== 'function') return []
-    const reply = await redisCommand(client.xAutoClaim(GENERATION_STREAM, GENERATION_GROUP, consumer, STALE_PENDING_IDLE_MS, '0-0', { COUNT: count }))
-    const normalized = reply as { messages?: StreamMessage[] } | StreamMessage[] | null
-    if (!normalized) return []
-    const claimed = Array.isArray(normalized)
-      ? normalized as StreamMessage[]
-      : Array.isArray((normalized as { messages?: StreamMessage[] }).messages) ? (normalized as { messages: StreamMessage[] }).messages : []
+    const reply = await redisCommand(redis.xAutoClaim(GENERATION_STREAM, GENERATION_GROUP, consumer, STALE_PENDING_IDLE_MS, cursor, { COUNT: count }))
     const claimable: StreamMessage[] = []
-    for (const message of claimed) {
+    for (const message of reply.messages) {
+      // Redis may return a tombstone, e.g. if it was deleted during recovery.
+      if (!message) continue
       // Skipping still counts as a claim (idle reset) and that is acceptable:
       // a live owner acks by message id once done, while a dead owner's key
       // expires (<=90s) and the next idle-threshold pass retries the message.
       if (!await redisCommand(redis.exists(heartbeatKey(message.id)))) claimable.push(message)
     }
-    return claimable
+    // XAUTOCLAIM inspects at most COUNT * 10 pending entries. Preserve the
+    // returned cursor even on empty pages so a busy prefix cannot hide jobs.
+    const next = reply.nextId || '0-0'
+    return { cursor: next, messages: claimable, complete: next === '0-0' }
   } catch {
-    return []
+    // Preserve the scan position. Allow a blocking read after reclaim failure
+    // so a transient Redis failure does not turn into a tight loop.
+    return { cursor, messages: [], complete: true }
   }
 }
 
@@ -103,7 +103,8 @@ export async function consume(processJob: (jobId: string, runId?: string) => Pro
   const concurrency = boundedInteger(process.env.WORKER_CONCURRENCY, 2, 1, 16)
   if (!blockingRedis.isOpen) await redisCommand(blockingRedis.connect())
   try { await redisCommand(redis.xGroupCreate(GENERATION_STREAM, GENERATION_GROUP, '0', { MKSTREAM: true })) } catch (error) { if (!(error instanceof Error) || !error.message.includes('BUSYGROUP')) throw error }
-  const active = new Set<Promise<void>>()
+  const active = new Map<string, Promise<void>>()
+  let cursor = '0-0'
   const run = async (message: StreamMessage, logLabel: string) => {
     const jobId = message.message.jobId
     const runId = message.message.runId || undefined
@@ -129,20 +130,27 @@ export async function consume(processJob: (jobId: string, runId?: string) => Pro
     }
   }
   const start = (message: StreamMessage) => {
-    const task = run(message, 'job processing failed').catch(() => {}).finally(() => { active.delete(task) })
-    active.add(task)
+    if (options.signal?.aborted || active.size >= concurrency || active.has(message.id)) return
+    const task = run(message, 'job processing failed').catch(() => {}).finally(() => { active.delete(message.id) })
+    active.set(message.id, task)
   }
   try {
     while (!options.signal?.aborted) {
-      if (active.size >= concurrency) { await Promise.race(active); continue }
-      for (const message of await claimStalePending(concurrency - active.size)) start(message)
-      if (active.size >= concurrency) continue
-      const reply = await redisCommand(blockingRedis.xReadGroup(GENERATION_GROUP, consumer, { key: GENERATION_STREAM, id: '>' }, { COUNT: concurrency - active.size, BLOCK: CONSUMER_BLOCK_MS }), CONSUMER_BLOCK_MS + 10_000)
+      if (active.size >= concurrency) { await Promise.race(active.values()); continue }
+      const reclaimed = await claimStalePending(cursor, concurrency - active.size)
+      cursor = reclaimed.cursor
+      for (const message of reclaimed.messages) start(message)
+      if (options.signal?.aborted || active.size >= concurrency) continue
+      // Interleave fresh work but only wait for it once the pending scan is
+      // complete. Otherwise a large PEL would cost one BLOCK per empty page.
+      const read = blockingRedis.xReadGroup(GENERATION_GROUP, consumer, { key: GENERATION_STREAM, id: '>' },
+        { COUNT: concurrency - active.size, ...(reclaimed.complete ? { BLOCK: CONSUMER_BLOCK_MS } : {}) })
+      const reply = await redisCommand(read, reclaimed.complete ? CONSUMER_BLOCK_MS + 10_000 : undefined)
       options.onActivity?.()
       for (const message of extractMessages(reply)) start(message)
     }
   } finally {
-    await Promise.allSettled(active)
+    await Promise.allSettled(active.values())
     if (blockingRedis.isOpen) blockingRedis.destroy()
   }
 }

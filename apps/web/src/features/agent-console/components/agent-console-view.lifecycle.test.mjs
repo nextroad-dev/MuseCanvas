@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { runInThisContext } from 'node:vm'
 import ts from 'typescript'
+import { virtualSource } from '../../../../test-support/virtual-source.mjs'
 import * as jsxRuntime from 'react/jsx-runtime'
 import { createStore } from 'zustand/vanilla'
 import * as reuse from '../lib/agent-console-reuse.ts'
@@ -12,7 +13,8 @@ const MOCK_SEED_SESSION_ID = '00000000-0000-4000-8000-000000000401'
 const MOCK_AGENT_DEFINITION_ID = '00000000-0000-4000-8000-000000000201'
 
 function loadModule(file, dependencies) {
-  const source = readFileSync(new URL(file, import.meta.url), 'utf8')
+  const url = new URL(file, import.meta.url)
+  const source = readFileSync(url, 'utf8')
   const { outputText } = ts.transpileModule(source, {
     compilerOptions: {
       module: ts.ModuleKind.CommonJS,
@@ -21,7 +23,7 @@ function loadModule(file, dependencies) {
     },
   })
   const exports = {}
-  runInThisContext(`(function(require, exports) { ${outputText}\n})`)((name) => {
+  runInThisContext(`(function(require, exports) { ${outputText}\n})`, virtualSource(url))((name) => {
     if (name in dependencies) return dependencies[name]
     throw new Error(`Unexpected import: ${name}`)
   }, exports)

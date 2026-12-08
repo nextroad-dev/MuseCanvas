@@ -1,8 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { loadTs } from '../../../shared/services/mock-workspace-test-loader.mjs'
-
-const { textArtifactAnchor, selectedTextAnchor, containedImageBounds, imagePointAnchor, videoTimeAnchor, artifactAnchorLabel, artifactMessageError } = loadTs(new URL('./artifact-anchors.ts', import.meta.url))
+import { textArtifactAnchor, selectedTextAnchor, containedImageBounds, imagePointAnchor, videoTimeAnchor, artifactAnchorLabel, artifactMessageError } from './artifact-anchors.ts'
 
 test('text anchors preserve UTF-16 offsets, repeated quotes, whitespace and literal markup', () => {
   const content = '😀 same\n same <b>&</b>'

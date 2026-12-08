@@ -826,7 +826,7 @@
             "$ref": "#/components/responses/Unavailable"
           }
         },
-        "description": "Feature-disabled namespace returns 404 before authentication, DB or rate Redis. Enabled requires an active authenticated owner using the muse_session cookie; missing and cross-owner resources return the same 404. Private annotations never append Agent items or events, enter model context, or start Runner/tool/provider execution. No admission-ready gate is required. Any Idempotency-Key or Last-Event-ID header is rejected (400). Shared per-owner read rate limit: 90 requests per 60 seconds. No query parameters are accepted. Returns the immutable artifact with safe metadata only."
+        "description": "Feature-disabled namespace returns 404 before authentication, DB or rate Redis. Enabled requires an active authenticated owner using the muse_session cookie; missing and cross-owner resources return the same 404. Private annotations never append Agent items or events, enter model context, or start Runner/tool/provider execution. No admission-ready gate is required. Any Idempotency-Key or Last-Event-ID header is rejected (400). Shared per-owner read rate limit: 90 requests per 60 seconds. No query parameters are accepted. Returns the immutable artifact. Text and bounded Markdown file content are returned inline as inert text; media returns authorized asset metadata. This endpoint does not execute sandbox commands."
       }
     },
     "/api/agent/sessions/{id}/artifacts/{artifactId}/threads": {
@@ -2735,8 +2735,8 @@
         "type": "string",
         "minLength": 41,
         "maxLength": 42,
-        "pattern": "^([Tt][Ee][Xx][Tt]|[Mm][Ee][Dd][Ii][Aa]):[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$",
-        "description": "text:<source item UUID> or media:<asset UUID>. Path values accept either case and normalize to lowercase; URI-encode the complete segment once, including the colon."
+        "pattern": "^([Tt][Ee][Xx][Tt]|[Mm][Ee][Dd][Ii][Aa]|[Ff][Ii][Ll][Ee]):[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$",
+        "description": "text:<source item UUID> or file:<source item UUID> or media:<asset UUID>. Path values accept either case and normalize to lowercase; URI-encode the complete segment once, including the colon."
       },
       "ArtifactCursor": {
         "type": "string",
@@ -2752,9 +2752,12 @@
           },
           {
             "$ref": "#/components/schemas/MediaArtifact"
+          },
+          {
+            "$ref": "#/components/schemas/FileArtifact"
           }
         ],
-        "description": "Immutable version-1 text or media artifact. Contains safe metadata only, never a storage URL or authorization to read media bytes."
+        "description": "Immutable version-1 text, media or bounded Markdown file artifact. Never contains a storage URL or authorization to read media bytes."
       },
       "TextArtifact": {
         "type": "object",
@@ -2796,6 +2799,62 @@
           },
           "content": {
             "type": "string"
+          }
+        }
+      },
+      "FileArtifact": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "sessionId",
+          "turnId",
+          "sourceItemId",
+          "version",
+          "createdAt",
+          "id",
+          "kind",
+          "content",
+          "filename",
+          "mimeType"
+        ],
+        "properties": {
+          "sessionId": {
+            "$ref": "#/components/schemas/Uuid"
+          },
+          "turnId": {
+            "$ref": "#/components/schemas/Uuid"
+          },
+          "sourceItemId": {
+            "$ref": "#/components/schemas/Uuid"
+          },
+          "version": {
+            "type": "integer",
+            "const": 1
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string",
+            "pattern": "^file:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "kind": {
+            "const": "file"
+          },
+          "content": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 12288,
+            "x-maxUtf8Bytes": 12288,
+            "description": "Bounded UTF-8 Markdown. Treat as text; raw HTML is not executable."
+          },
+          "filename": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,79}[.]md$"
+          },
+          "mimeType": {
+            "const": "text/markdown"
           }
         }
       },

@@ -15,9 +15,11 @@ const asset = '50000000-0000-4000-8000-000000000001'
 const requestId = '60000000-0000-4000-8000-000000000001'
 const aid = `text:${iid}`
 const mediaId = `media:${asset}`
+const fileId = `file:${iid}`
 const now = new Date('2026-11-19T11:00:00.123Z')
 const textRow = { artifact_id: aid, session_id: sid, turn_id: tid, source_item_id: iid, source_sequence: '9007199254740993', source_created_at: now, kind: 'text', content: 'A😀 B', available: true }
 const mediaRow = { ...textRow, artifact_id: mediaId, kind: 'video', asset_id: asset, content: null, width: 720, height: 1280, duration_ms: '1250', available: false }
+const fileRow = { ...textRow, artifact_id: fileId, kind: 'file', filename: 'release-notes.md', content: '# 发布说明\n', available: true }
 const thread = { id: tid, ordinal: '9007199254740993', session_id: sid, owner_id: owner, artifact_id: aid, version: 1, anchor: { kind: 'whole' }, resolved: false, resolved_at: null, created_at: now }
 const message = { id: iid, body: 'private comment', created_at: now }
 const create = { clientRequestId: requestId, version: 1 as const, anchor: { kind: 'whole' as const }, body: message.body }
@@ -66,7 +68,7 @@ test('agent-artifacts: static normal/recovery shapes exclude pending/failed-only
   assert.match(sql, /r.job->'assetIds'\) @> jsonb_build_array\(a.id::text\)/)
   assert.match(sql, /OR \(c.status='completed'.*result'->'assetIds'.*result'->'jobIds'/)
   assert.match(sql, /jsonb_typeof\(i.payload->'result'->'jobs'\)='array'/)
-  assert.doesNotMatch(sql, /c.status='completed' AND i.payload/)
+  assert.doesNotMatch(sql.split('), media_candidates AS (')[1]!, /c.status='completed' AND i.payload/)
 })
 test('agent-artifacts: static proposal/repeated-output dedupe uses first proven occurrence before pagination and keeps soft deletions', () => {
   assert.match(agentArtifactProjection, /row_number\(\) OVER \(PARTITION BY a.id ORDER BY i.sequence,i.id\)/)
@@ -124,7 +126,7 @@ test('agent-artifacts: first thread snapshots explicit safe metadata and stores 
   const dto = await f.repo.createThread(owner, sid, aid, create)
   assert.deepEqual(dto.messages, [{ id: iid, body: message.body, createdAt: now.toISOString() }]); f.done()
   assert.equal(dto.version, 1); assert.equal(dto.createdAt, now.toISOString())
-  assert.deepEqual(f.calls.find(x => x.sql.includes('INSERT INTO agent_artifact_snapshots'))!.args, [sid, owner, aid, tid, iid, textRow.source_sequence, now.toISOString(), 'text', textRow.content, null, null, null, null])
+  assert.deepEqual(f.calls.find(x => x.sql.includes('INSERT INTO agent_artifact_snapshots'))!.args, [sid, owner, aid, tid, iid, textRow.source_sequence, now.toISOString(), 'text', textRow.content, null, null, null, null, null])
   assert.doesNotMatch(f.calls.map(x => x.sql).join(' '), /INSERT INTO (agent_items|agent_session_events)|UPDATE agent_sessions/)
 })
 test('agent-artifacts: exact request replay returns the existing thread before looking up mutable media provenance', async () => {
@@ -198,4 +200,33 @@ test('agent-artifacts: UUID/version/body/anchor parsers reject extra data and co
   assert.throws(() => artifactResolveInput({ resolved: true, ownerId: owner }), AgentCoreError)
   assert.equal(artifactIdentity(aid.toUpperCase()), aid)
   for (const value of [iid, `text:${iid}:extra`, 'media:../../assets', `text:${iid}%00`]) assert.throws(() => artifactIdentity(value), AgentCoreError)
+})
+
+test('sandbox file projection requires a successful exact scoped tool result and terminal turn', () => {
+  const sql = agentArtifactProjection.split('file_artifacts AS (')[1]!.split('), media_candidates')[0]!
+  for (const proof of ["s.owner_id=$1", "i.session_id=$2", "t.status='completed'", "c.id=i.tool_call_id AND c.turn_id=i.turn_id AND c.session_id=i.session_id", "i.item_type='tool_result'", "c.tool_name='sandbox_run'", "c.status='completed'", "i.payload->>'status'=c.status", "i.payload->'result'=c.result", "octet_length(c.result->>'content') BETWEEN 1 AND 12288"]) {
+    assert.ok(sql.includes(proof), proof)
+  }
+})
+
+test('sandbox file detail handles bounded Markdown and matches owner before loading bytes', async () => {
+  const dto = { id: fileId, kind: 'file', filename: fileRow.filename, mimeType: 'text/markdown', content: fileRow.content,
+    sessionId: sid, turnId: tid, sourceItemId: iid, version: 1, createdAt: now.toISOString() }
+  const f = fixture([scope, artifact(fileRow)])
+  assert.deepEqual(await f.repo.detail(owner, sid, fileId), dto); f.done()
+  assert.deepEqual(f.calls[1]!.args, [owner, sid, fileId])
+  const g = fixture([[scope[0], []]])
+  await assert.rejects(g.repo.detail(owner, sid, fileId), { code: 'NOT_FOUND' }); g.done()
+  assert.throws(() => agentArtifactDTO({ ...fileRow, filename: '../release-notes.md' }), { code: 'UNAVAILABLE' })
+  assert.throws(() => agentArtifactDTO({ ...fileRow, content: '你'.repeat(4097) }), { code: 'UNAVAILABLE' })
+})
+
+test('sandbox file snapshots retain private annotations but only support whole-file anchors', async () => {
+  const f = fixture([actor, scope, missingReceipt, artifact(fileRow), [/INSERT INTO agent_artifact_snapshots/, []],
+    [/INSERT INTO agent_artifact_threads/, [{ ...thread, artifact_id: fileId }]], [/INSERT INTO agent_artifact_messages/, []],
+    [/INSERT INTO agent_artifact_requests/, []], messages])
+  assert.equal((await f.repo.createThread(owner, sid, fileId, create)).artifactId, fileId); f.done()
+  assert.deepEqual(f.calls.find(x => x.sql.includes('INSERT INTO agent_artifact_snapshots'))!.args,
+    [sid, owner, fileId, tid, iid, textRow.source_sequence, now.toISOString(), 'file', fileRow.content, null, null, null, null, fileRow.filename])
+  assert.throws(() => validateArtifactAnchor(agentArtifactDTO(fileRow), { kind: 'text', start: 0, end: 1, quote: '#' }), { code: 'INVALID_INPUT' })
 })

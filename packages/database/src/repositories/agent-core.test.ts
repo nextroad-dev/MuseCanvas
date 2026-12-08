@@ -294,3 +294,96 @@ test('agent-core: a new message proves the prepared mask identity before writing
   assert.doesNotMatch(f.calls.map(c => c.sql).join('\n'), /INSERT INTO agent_items|UPDATE agent_sessions SET input_revision|INSERT INTO outbox_events/)
   f.done()
 })
+
+test('agent-core: owner pagination uses stable cursor and reflects active dependency summaries', async () => {
+  const { a } = approvalFixture()
+  const second = { ...s, id: '20000000-0000-4000-8000-000000000002' }
+  const f = fixture([
+    [/FROM agent_sessions.*ORDER BY created_at DESC,id DESC LIMIT/, [s, second]],
+    [/FROM agent_sessions WHERE owner_id=\$1 AND id=\$2$/, [s]],
+    [/FROM agent_sessions.*ORDER BY created_at DESC,id DESC LIMIT/, [second]],
+    [/FROM agent_sessions WHERE owner_id=\$1 AND id=\$2$/, [s]],
+    lookupTurn,
+    [/FROM agent_items/, []],
+    [/FROM agent_tool_calls/, [{ id: mid, turn_id: tid, tool_name: 'render', status: 'waiting_approval', revision: '1', arguments: { private: 'fixture-value' } }]],
+    [/FROM agent_approvals/, [{ ...a, revision: '2', decision_revision: '1' }]],
+    [/FROM agent_sessions WHERE owner_id=\$1 AND id=\$2$/, [s]],
+    [/FROM agent_items/, []],
+    [/FROM agent_sessions WHERE owner_id=\$1 AND id=\$2$/, [s]],
+  ])
+  assert.equal((await f.repo.listSessions(owner, 1)).nextCursor, sid)
+  assert.deepEqual((await f.repo.listSessions(owner, 1, sid)).sessions.map(row => row.id), [second.id])
+  const result = await f.repo.snapshot(owner, sid, 10)
+  assert.deepEqual(result.tools, [{ id: mid, turnId: tid, toolName: 'render', status: 'waiting_approval', revision: '1' }])
+  assert.equal(result.approvals[0]?.revision, '1')
+  assert.equal(result.activeTurn?.id, tid)
+  assert.equal((await f.repo.items(owner, sid, '1', 10)).nextCursor, '1')
+  await assert.rejects(f.repo.items(owner, sid, '2', 10), { code: 'CURSOR_AHEAD' })
+  assert.deepEqual(f.modes, [true, true, true, true, true])
+  f.done()
+})
+
+test('agent-core: stored event feed round-trips public turn, tool, item and approval shapes', async () => {
+  const { a } = approvalFixture()
+  const base = { id: mid, session_id: sid, turn_id: tid, created_at: now, item_sequence: null, entity_revision: '1' }
+  const item = { id: mid, sessionId: sid, turnId: tid, sequence: '1', type: 'assistant_message',
+    toolCallId: null, payload: { content: 'hello', raw: 'private-payload' }, createdAt: now.toISOString() }
+  const tool = { id: mid, turnId: tid, toolName: 'render', status: 'waiting_approval', revision: '1' }
+  const approval = {
+    id: a.id, sessionId: sid, turnId: tid, toolCallId: a.tool_call_id, argumentsHash: a.arguments_hash,
+    modelRevision: a.model_revision, pricingRevision: a.pricing_revision, reservationId: a.reservation_id,
+    status: a.status, expiresAt: a.expires_at, resolvedBy: a.resolved_by, resolvedAt: a.resolved_at, revision: '1',
+  }
+  const rows = [
+    { ...base, cursor: '1', item_sequence: '1', event_type: 'item.created', payload: { item } },
+    { ...base, cursor: '2', event_type: 'turn.updated', payload: { turn: { ...accepted.turn, leaseOwner: 'hidden-fixture' } } },
+    { ...base, cursor: '3', event_type: 'tool.updated', payload: { tool: { ...tool, arguments: { hidden: 'fixture-args' } } } },
+    { ...base, cursor: '4', event_type: 'approval.required', payload: { approval } },
+  ]
+  const f = fixture([[/FROM agent_sessions/, [{ ...s, next_event_cursor: '5' }]], [/FROM agent_session_events/, rows]])
+  const feed = await f.repo.events(owner, sid, '0', 4)
+  assert.equal(feed.highWater, '4')
+  assert.equal(feed.resyncRequired, false)
+  assert.deepEqual(feed.events.map(event => event.type), ['item.created', 'turn.updated', 'tool.updated', 'approval.required'])
+  assert.deepEqual(feed.events[0]?.payload, { item: { ...item, payload: { content: 'hello' } } })
+  assert.deepEqual(feed.events[1]?.payload, { turn: accepted.turn })
+  assert.deepEqual(feed.events[2]?.payload, { tool })
+  assert.deepEqual(feed.events[3]?.payload, { approval: { ...approval, expiresAt: new Date(approval.expiresAt).toISOString() } })
+  f.done()
+
+  const unknown = fixture([[/FROM agent_sessions/, [s]], [/FROM agent_session_events/, [{ ...base, cursor: '1', event_type: 'unknown', payload: {} }]]])
+  await assert.rejects(unknown.repo.events(owner, sid, '0', 4), { code: 'UNAVAILABLE' })
+  unknown.done()
+})
+
+test('agent-core: new media references are checked against current owned rows before message receipts', async () => {
+  for (const kind of ['asset', 'upload'] as const) {
+    const proof = kind === 'asset' ? /FROM assets WHERE id=\$1 AND created_by=\$2/ : /FROM media_uploads WHERE id=\$1 AND created_by=\$2/
+    const f = fixture([actor, lockedSession, [/FROM agent_message_receipts/, []], [proof, []]])
+    const input = { clientMessageId: mid, content: 'enhance', attachments: [{ ...sourceAttachment, kind }] }
+    await assert.rejects(f.repo.message(owner, sid, input), { code: 'INVALID_INPUT' })
+    assert.deepEqual(f.calls.at(-1)?.args, [assetRef, owner, sourceChecksum, 640, 480, 'image/png'])
+    f.done()
+  }
+})
+
+test('agent-core: steer resolves the owner-scoped turn and replays by its session', async () => {
+  const input = { clientMessageId: mid, content: 'steer message' }
+  const request_digest = canonicalJsonDigest({ sessionId: sid, content: input.content })
+  const f = fixture([lookupTurn, actor, lockedSession, [/FROM agent_message_receipts/, [{
+    request_digest, turn_id: tid, accepted_response: accepted,
+  }]]])
+  assert.deepEqual(await f.repo.steer(owner, tid, input), accepted)
+  assert.deepEqual(f.modes, [true, false])
+  f.done()
+})
+
+test('agent-core: successful prepared mask proof still checks the source image before admission', async () => {
+  const f = fixture([actor, lockedSession, [/FROM agent_message_receipts/, []],
+    [/FROM agent_media_mask_preparations p/, [{ ready: true }]], [/FROM assets WHERE id=\$1 AND created_by=\$2/, []]])
+  await assert.rejects(f.repo.message(owner, sid, {
+    clientMessageId: mid, content: 'edit the roof', attachments: [sourceAttachment, maskAttachment],
+  }), { code: 'INVALID_INPUT' })
+  assert.deepEqual(f.calls.at(-1)?.args, [assetRef, owner, sourceChecksum, 640, 480, 'image/png'])
+  f.done()
+})

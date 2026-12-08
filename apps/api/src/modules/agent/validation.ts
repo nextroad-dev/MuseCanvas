@@ -1,5 +1,6 @@
 import { AGENT_MESSAGE_MAX_ATTACHMENTS, type AgentMessageAttachment, type AgentBudgetDTO, type AgentDefinitionBudgetPolicy, type CreateAgentMessageRequest, type CreateAgentSessionRequest, type ResolveAgentApprovalRequest } from '@musecanvas/contracts'
 import { AgentCoreError, agentCoreDecimal } from '@musecanvas/database'
+import { readJsonBody } from '../../shared/json-body'
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 export function uuid(value: unknown): string {
@@ -83,26 +84,8 @@ export async function boundedBody(request: Request): Promise<unknown> {
   if (request.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/json') throw new AgentCoreError('INVALID_INPUT')
   const length = request.headers.get('content-length')
   if (length !== null && (!/^(0|[1-9][0-9]{0,5})$/.test(length) || Number(length) > 40000)) throw new AgentCoreError('INVALID_INPUT')
-  if (!request.body) throw new AgentCoreError('INVALID_INPUT')
-  const reader = request.body.getReader()
-  const parts: Uint8Array[] = []; let size = 0
-  let interrupted = false
-  const abort = () => { interrupted = true; void reader.cancel().catch(() => {}) }
-  const timeout = setTimeout(abort, 5000)
-  request.signal.addEventListener('abort', abort, { once: true })
-  try {
-    while (true) {
-      if (request.signal.aborted) throw new AgentCoreError('INVALID_INPUT')
-      const part = await reader.read()
-      if (part.done) break
-      size += part.value.byteLength
-      if (size > 40000) { await reader.cancel(); throw new AgentCoreError('INVALID_INPUT') }
-      parts.push(part.value)
-    }
-    if (interrupted || request.signal.aborted) throw new AgentCoreError('INVALID_INPUT')
-    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(parts))) as unknown
-  } catch { throw new AgentCoreError('INVALID_INPUT') }
-  finally { clearTimeout(timeout); request.signal.removeEventListener('abort', abort); reader.releaseLock() }
+  try { return await readJsonBody(request, 40000, 5000) }
+  catch { throw new AgentCoreError('INVALID_INPUT') }
 }
 export function definitionBudget(value: unknown): AgentDefinitionBudgetPolicy {
   const v = object(value, ['maxModelCalls', 'maxToolCalls', 'maxMediaJobs', 'maxMediaOutputs', 'maxInputTokens', 'maxOutputTokens', 'maxEstimatedCost', 'maxConcurrentMediaJobs', 'timeoutMs'])

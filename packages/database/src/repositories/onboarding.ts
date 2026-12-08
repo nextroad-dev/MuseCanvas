@@ -1,4 +1,5 @@
 import pg from 'pg'
+import { withPoolTransaction } from '../pool-transaction'
 
 // Typed repository for the resumable, secure onboarding foundation.
 //
@@ -55,18 +56,7 @@ async function writeTransaction<T>(
   fn: (client: pg.PoolClient) => Promise<T>,
 ): Promise<T> {
   if (!(client instanceof pg.Pool)) return fn(client)
-  const connection = await client.connect()
-  try {
-    await connection.query('BEGIN')
-    const value = await fn(connection)
-    await connection.query('COMMIT')
-    return value
-  } catch (error) {
-    await connection.query('ROLLBACK')
-    throw error
-  } finally {
-    connection.release()
-  }
+  return withPoolTransaction(client, fn)
 }
 
 // ---------------------------------------------------------------------------

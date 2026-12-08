@@ -63,3 +63,21 @@ test('agent boot supervision: failing media loop aborts turn runner and drains d
   await assert.rejects(running,/media-loop-failed/)
   assert.ok(order.indexOf('abort')>=0);assert.ok(order.indexOf('durable')>order.indexOf('abort'));assert.ok(order.indexOf('ack')>order.indexOf('durable'));assert.ok(order.indexOf('shared-redis-close')>order.indexOf('ack'));assert.ok(order.indexOf('observability-close')>order.indexOf('shared-redis-close'))
 })
+
+test('consumer: an empty pending page advances without blocking on fresh deliveries', async () => {
+  const f=queue()
+  const cursors:string[]=[]
+  const blocking:Array<boolean|undefined>=[]
+  f.port.reclaim=async cursor=>{
+    cursors.push(cursor)
+    return cursors.length===1?{cursor:'10-0',messages:[]}:{cursor:'0-0',messages:[]}
+  }
+  f.port.read=async(_count,block)=>{
+    blocking.push(block)
+    if(block)f.controller.abort()
+    return []
+  }
+  await consumeAgentStream(f.port,async()=>{throw new Error('unexpected delivery')},{signal:f.controller.signal})
+  assert.deepEqual(cursors,['0-0','10-0'])
+  assert.deepEqual(blocking,[false,true])
+})

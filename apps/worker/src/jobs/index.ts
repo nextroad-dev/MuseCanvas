@@ -1125,12 +1125,13 @@ async function reconcileRemoteCancel(run: ProviderRunEntity, job: Record<string,
  * claim increments it before capacity is known, and queueing must not spend the
  * pre-run retry budget.
  */
-export async function requeueCapacityWait(client: Pick<pg.PoolClient, 'query'>, jobId: string, retryCycle: string): Promise<boolean> {
+export async function requeueCapacityWait(client: Pick<pg.PoolClient, 'query'>, jobId: string, retryCycle: string, attempt: number): Promise<boolean> {
   const requeued = await client.query(
     `UPDATE generation_jobs SET status='queued',attempt=GREATEST(attempt-1,0),updated_at=now()
-     WHERE id=$1 AND status='running' AND started_at=$2::timestamptz
+     WHERE id=$1 AND status='running' AND started_at=$2::timestamptz AND attempt=$3
+       AND deleted_at IS NULL AND cancel_requested_at IS NULL
      RETURNING updated_at::text AS requeue_cycle`,
-    [jobId, retryCycle],
+    [jobId, retryCycle, attempt],
   )
   const cycle = (requeued.rows[0] as { requeue_cycle: string } | undefined)?.requeue_cycle
   // A cancelled or re-owned job needs no delivery from this attempt.
@@ -1215,7 +1216,7 @@ export async function processJob(jobId: string, runId?: string): Promise<boolean
     // the retry's first submission collide with the previous cycle's run.
     // Submission numbering therefore continues above every run the job already
     // has, while the budget keeps counting from the cycle's own attempt.
-    const cycleAttempt = Number((current || claimed).attempt || 1)
+    const cycleAttempt = Number(claimed.attempt || 1)
     const runAttempt = existingRun && Number.isSafeInteger(existingRun.attempt)
       ? Math.max(cycleAttempt, existingRun.attempt + 1)
       : cycleAttempt
@@ -1223,6 +1224,14 @@ export async function processJob(jobId: string, runId?: string): Promise<boolean
     const jobRow = (current || claimed) as Record<string, unknown>
     const clientToken = `${String(jobRow.id)}:${String(claimed.retry_cycle)}:a${cycleAttempt}:${String(revision.id).slice(0, 8)}`
     const idempotent = await transaction(async client => {
+      // Snapshot reads above can outlive a short cancellation or a pre-run
+      // reaper. Guard this claim on the same row lock before creating a run.
+      const owner = await client.query(
+        `SELECT id FROM generation_jobs WHERE id=$1 AND status='running' AND attempt=$2 AND started_at=$3::timestamptz
+          AND cancel_requested_at IS NULL AND deleted_at IS NULL FOR UPDATE`,
+        [jobRow.id, cycleAttempt, claimed.retry_cycle],
+      )
+      if (!owner.rows.length) return null
       return acquireModelCapacity(client, {
         modelId: String(jobRow.model_id),
         providerId: revision.providerId,
@@ -1232,6 +1241,7 @@ export async function processJob(jobId: string, runId?: string): Promise<boolean
         attempt: runAttempt,
       })
     })
+    if (!idempotent) return true
     if (!idempotent.acquired) {
       const capacityDecision = decideCapacityDenial(idempotent.reason)
       if (capacityDecision === 'terminal_invalid_config') {
@@ -1244,7 +1254,7 @@ export async function processJob(jobId: string, runId?: string): Promise<boolean
       // commit together (a swallowed outbox failure would strand the job in
       // queued with no reaper), and the claim's attempt increment is undone so
       // queueing can never consume the pre-run retry budget.
-      await transaction(client => requeueCapacityWait(client, String(jobRow.id), String(claimed.retry_cycle)))
+      await transaction(client => requeueCapacityWait(client, String(jobRow.id), String(claimed.retry_cycle), cycleAttempt))
       return true
     }
     providerRunStarted = true
@@ -1267,11 +1277,24 @@ export async function processJob(jobId: string, runId?: string): Promise<boolean
           const code = error instanceof Error && /^[A-Z0-9_]+$/.test(error.message) ? error.message : 'INVALID_REQUEST'
           throw new Error(code)
         }
+        // Input loading and provider validation may have taken appreciable
+        // time. A cancel observed here must not start a paid provider call.
+        try {
+          const fresh = await db().query('SELECT status,deleted_at,cancel_requested_at FROM generation_jobs WHERE id=$1', [jobRow.id])
+          const row = fresh.rows[0] as Record<string, unknown> | undefined
+          if (!row || row.deleted_at || decideClaimedJob(row) === 'cancel' || row.status !== 'running') {
+            await cancelJobWithRun(run, jobRow)
+            return true
+          }
+        } catch (error) {
+          if (error instanceof ProviderLeaseLostError) throw error
+          throw new LifecyclePersistenceError(error)
+        }
         assertProviderLease()
         providerRequestStarted = true
         result = await plugin.submit(request, config, context)
       } catch (error) {
-        if (error instanceof ProviderLeaseLostError) throw error
+        if (error instanceof ProviderLeaseLostError || error instanceof LifecyclePersistenceError) throw error
         assertProviderLease()
         if (error instanceof Error && /^(INVALID_REQUEST|INVALID_CONFIG|INVALID_CREDENTIAL|PROVIDER_REJECTED)$/.test(error.message)) {
           await failRunTerminal(run, jobRow, error.message, null, 'generation_failed')

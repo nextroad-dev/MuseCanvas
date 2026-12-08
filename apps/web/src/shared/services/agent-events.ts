@@ -235,6 +235,15 @@ export async function* parseAgentReplayStream(
   const reader = body.getReader()
   const decoder = new TextDecoder('utf-8')
   let buffer = ''
+  let reachedEof = false
+  let cancelled = false
+  const cancelReader = () => {
+    if (cancelled) return
+    cancelled = true
+    // Cancelling also unblocks an in-flight reader.read() for injected or stalled streams.
+    void reader.cancel().catch(() => {})
+  }
+  options.signal?.addEventListener('abort', cancelReader, { once: true })
 
   try {
     for (;;) {
@@ -249,12 +258,17 @@ export async function* parseAgentReplayStream(
           error instanceof Error && error.message ? error.message : '事件流连接中断',
         )
       }
-      if (chunk.done) break
+      if (options.signal?.aborted) throw abortErrorFromSignal(options.signal)
+      if (chunk.done) {
+        reachedEof = true
+        break
+      }
       buffer += decoder.decode(chunk.value, { stream: true })
       buffer = buffer.replace(/\r\n/g, '\n')
 
       let boundary = buffer.indexOf('\n\n')
       while (boundary >= 0) {
+        if (options.signal?.aborted) throw abortErrorFromSignal(options.signal)
         const frame = buffer.slice(0, boundary)
         buffer = buffer.slice(boundary + 2)
         if (!hasOnlyCommentsOrWhitespace(frame)) {
@@ -276,11 +290,9 @@ export async function* parseAgentReplayStream(
       yield parsed
     }
   } finally {
-    try {
-      if (options.signal?.aborted) await reader.cancel().catch(() => {})
-    } finally {
-      reader.releaseLock()
-    }
+    options.signal?.removeEventListener('abort', cancelReader)
+    if (!reachedEof) cancelReader()
+    reader.releaseLock()
   }
 }
 
@@ -400,7 +412,6 @@ export async function subscribeAgentEvents(
   }
 
   let lastCursor: AgentDecimal = cursor
-  let resyncReason: 'retention' | 'backlog' | 'unavailable' | undefined
 
   try {
     for await (const item of parseAgentReplayStream(response.body, {
@@ -413,7 +424,8 @@ export async function subscribeAgentEvents(
         }
         options.onTransport?.(item.frame)
         if (item.frame.type === 'resync.required') {
-          resyncReason = item.frame.reason
+          if (options.signal?.aborted) return { outcome: 'aborted', lastCursor }
+          return { outcome: 'resync_required', lastCursor, resyncReason: item.frame.reason }
         }
       } else {
         if (BigInt(item.event.cursor) > BigInt(lastCursor)) {
@@ -431,9 +443,6 @@ export async function subscribeAgentEvents(
 
   if (options.signal?.aborted) {
     return { outcome: 'aborted', lastCursor }
-  }
-  if (resyncReason !== undefined) {
-    return { outcome: 'resync_required', lastCursor, resyncReason }
   }
   return { outcome: 'eof', lastCursor }
 }

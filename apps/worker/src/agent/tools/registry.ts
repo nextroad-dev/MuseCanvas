@@ -1,6 +1,6 @@
 import { isUuid, type JsonObject, type ToolExecutionResult } from '@musecanvas/contracts'
 import type { LanguageModelChatTool } from '@musecanvas/providers'
-import type { AgentSqlClient, AgentTool, AgentToolBudgetPolicy, AgentToolContext, AgentToolRegistry } from '../ports'
+import type { AgentSqlClient, AgentTool, AgentToolExecutionKind, AgentToolBudgetPolicy, AgentToolContext, AgentToolRegistry } from '../ports'
 
 if (typeof window !== 'undefined') throw new Error('Agent tools are server-only')
 
@@ -62,7 +62,7 @@ export interface AgentToolDefinition {
   description: string
   parameters: ToolSchema
   permissions: string[]
-  execution: 'sync' | 'media_async'
+  execution: AgentToolExecutionKind
 }
 export interface InstalledTool<Context extends ToolContext = ToolContext> extends AgentToolDefinition {
   execute(context: Context, args: JsonObject): Promise<ToolExecutionResult>
@@ -238,11 +238,14 @@ export function completedOutputBytes(result: JsonObject): number {
 export class ToolRegistry<Context extends ToolContext = ToolContext> {
   readonly #tools = new Map<string, InstalledTool<Context>>()
   readonly #allowed: Set<string>
-  constructor(options: { tools: InstalledTool<Context>[]; allowlist: readonly string[]; mediaTools?: InstalledTool<Context>[] }) {
-    for (const [tools, media] of [[options.tools, false], [options.mediaTools ?? [], true]] as const) {
+  constructor(options: { tools: InstalledTool<Context>[]; allowlist: readonly string[]; mediaTools?: InstalledTool<Context>[]; sandboxTools?: InstalledTool<Context>[] }) {
+    for (const [tools, kind] of [[options.tools, 'sync'], [options.mediaTools ?? [], 'media_async'], [options.sandboxTools ?? [], 'sandbox_remote']] as const) {
       for (const tool of tools) {
         const key = toolVersionKey(tool.name, tool.schemaVersion)
-        if (this.#tools.has(key) || (media ? !mediaNames.has(tool.name) || tool.execution !== 'media_async' : !builtinNames.has(tool.name) || tool.schemaVersion !== 1 || tool.execution !== 'sync')) reject('INVALID_REGISTRATION')
+        const allowedName = kind === 'media_async' ? mediaNames.has(tool.name)
+          : kind === 'sandbox_remote' ? tool.name === 'sandbox_run' : builtinNames.has(tool.name)
+        if (this.#tools.has(key) || !allowedName || tool.execution !== kind
+          || (kind !== 'media_async' && tool.schemaVersion !== 1)) reject('INVALID_REGISTRATION')
         validateToolSchema(tool.parameters)
         if (tool.parameters.type !== 'object' || typeof tool.execute !== 'function' || !tool.description || !Array.isArray(tool.permissions) || tool.permissions.length === 0 || tool.permissions.some(permission => typeof permission !== 'string' || !/^[a-z_]+:[a-z_]+$/.test(permission))) reject('INVALID_REGISTRATION')
         const definition = definitionCopy(tool)
@@ -318,23 +321,26 @@ function budgetCopy(budget: AgentToolBudgetPolicy): AgentToolBudgetPolicy {
 export function createAgentToolRegistry(options: CreateAgentToolRegistryOptions): VersionedAgentToolRegistry {
   const tools: InstalledTool<AgentBridgeContext>[] = []
   const mediaTools: InstalledTool<AgentBridgeContext>[] = []
+  const sandboxTools: InstalledTool<AgentBridgeContext>[] = []
   const policies = new Map<string, { approval: AgentTool['approval']; budget: AgentToolBudgetPolicy }>()
   for (const source of options.tools) {
     if ((source.execution === 'media_async' && source.approval !== 'required')
+      || (source.execution === 'sandbox_remote' && source.approval !== 'never')
       || !['never', 'required'].includes(source.approval)) reject('INVALID_REGISTRATION')
     const schema = source.parameters
     validateToolSchema(schema)
     const parameters = structuredClone(schema)
-    if (source.execution !== 'sync' && source.execution !== 'media_async') reject('INVALID_REGISTRATION')
+    if (!['sync', 'media_async', 'sandbox_remote'].includes(source.execution)) reject('INVALID_REGISTRATION')
     const execute = source.execute.bind(source)
     const installed: InstalledTool<AgentBridgeContext> = { name: source.name, schemaVersion: source.schemaVersion,
       description: source.description, parameters, permissions: [...source.permissions], execution: source.execution,
       execute: (context, args) => execute(context.agent, args) }
     policies.set(toolVersionKey(source.name, source.schemaVersion), { approval: source.approval, budget: budgetCopy(source.budget) })
     if (source.execution === 'media_async') mediaTools.push(installed)
+    else if (source.execution === 'sandbox_remote') sandboxTools.push(installed)
     else tools.push(installed)
   }
-  const registry = new ToolRegistry({ tools, mediaTools, allowlist: options.allowlist })
+  const registry = new ToolRegistry({ tools, mediaTools, sandboxTools, allowlist: options.allowlist })
   const dispatch = (context: AgentToolContext, call: ValidatedToolCall) => registry.dispatch({ ...adaptAgentToolContext(context), agent: context }, call)
   const exposed: readonly AgentTool[] = Object.freeze(registry.listDefinitions().map(definition => {
     const policy = policies.get(toolVersionKey(definition.name, definition.schemaVersion))!

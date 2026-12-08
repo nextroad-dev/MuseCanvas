@@ -26,7 +26,7 @@ import {
 type HistoryRow = { version: string; name: string; checksum: string; kind: string }
 type Call = { sql: string; params?: unknown[] }
 
-function createFakeDb(init: { history?: HistoryRow[]; tables?: string[]; invalidIndex?: string } = {}) {
+function createFakeDb(init: { history?: HistoryRow[]; tables?: string[]; invalidIndex?: string; failCleanup?: boolean; failBody?: string } = {}) {
   const history: HistoryRow[] = (init.history ?? []).map(row => ({ ...row }))
   const tables = new Set<string>(init.tables ?? [])
   const markers: string[] = []
@@ -45,6 +45,8 @@ function createFakeDb(init: { history?: HistoryRow[]; tables?: string[]; invalid
       const text = sql.trim()
       calls.push({ sql: text, params })
 
+      if (init.failBody && text === init.failBody.trim()) throw new Error('first migration failed')
+      if (init.failCleanup && /^(ROLLBACK$|SELECT pg_advisory_unlock)/i.test(text)) throw new Error('fixture cleanup failed')
       if (/^BEGIN$/i.test(text)) { inTx = true; journal = []; return { rows: [] } }
       if (/^COMMIT$/i.test(text)) {
         const pending = journal
@@ -272,4 +274,18 @@ test('dry run reports what it would do and changes nothing', async () => {
   assert.equal(db.sqlOf('CREATE TABLE IF NOT EXISTS users').length, 0)
   assert.ok(db.calls.some(call => /CREATE TABLE IF NOT EXISTS schema_migrations/i.test(call.sql)), 'the history table must still be inspected')
   assert.equal(db.released(), 1)
+})
+
+test('migration cleanup failure does not replace the original failure and still releases the pool connection', async () => {
+  const db = createFakeDb({
+    failCleanup: true,
+    failBody: loadMigrations()[0].sql,
+    history: [{ version: '0000', name: 'old', checksum: 'old', kind: 'baseline' }],
+  })
+  const { events, onEvent } = collect()
+  await assert.rejects(runMigrations({ pool: db.pool, onEvent }), /first migration failed/)
+  assert.equal(db.released(), 1)
+  assert.ok(events.some(e => e.type === 'warn' && e.code === 'ORPHAN_ROW'))
+  assert.ok(db.calls.some(call => call.sql === 'ROLLBACK'))
+  assert.ok(db.calls.some(call => call.sql.startsWith('SELECT pg_advisory_unlock')))
 })

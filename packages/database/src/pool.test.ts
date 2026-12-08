@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { mock, test } from 'node:test'
-import { db, poolConfig } from './index'
+import type pg from 'pg'
+import { db, poolConfig, transaction } from './index'
 
 test('pool config defaults are bounded and positive integer environment overrides are validated', () => {
   const names = ['DATABASE_POOL_MAX', 'DATABASE_CONNECTION_TIMEOUT_MS', 'DATABASE_IDLE_TIMEOUT_MS', 'DATABASE_STATEMENT_TIMEOUT_MS', 'DATABASE_LOCK_TIMEOUT_MS', 'DATABASE_IDLE_TRANSACTION_TIMEOUT_MS']
@@ -38,4 +39,24 @@ test('idle pool error listener logs a fixed code without upstream connection det
     pool.emit('error', new Error('postgresql://private-user:private-password@internal'))
     assert.deepEqual(log.mock.calls[0]!.arguments, ['database idle connection error', { code: 'DATABASE_POOL_ERROR' }])
   } finally { log.mock.restore() }
+})
+
+test('public transaction uses the shared pool and releases its dedicated connection', async () => {
+  const methods: string[] = []
+  const client = {
+    query: async (sql: string) => { methods.push(sql) },
+    release: () => { methods.push('RELEASE') },
+  } as unknown as pg.PoolClient
+  const pool = db()
+  const original = pool.connect
+  pool.connect = (async () => client) as typeof pool.connect
+  try {
+    assert.equal(await transaction(async c => {
+      assert.equal(c, client)
+      return 7
+    }), 7)
+    assert.deepEqual(methods, ['BEGIN', 'COMMIT', 'RELEASE'])
+  } finally {
+    pool.connect = original
+  }
 })

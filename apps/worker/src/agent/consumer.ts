@@ -3,7 +3,7 @@ import type { AgentMediaEventHandler, AgentRunner } from './ports'
 export interface AgentStreamMessage { id: string; message: Record<string, string> }
 export interface AgentConsumerQueue {
   initialize(): Promise<void>
-  read(count: number): Promise<AgentStreamMessage[]>
+  read(count: number, block?: boolean): Promise<AgentStreamMessage[]>
   reclaim(cursor: string, count: number): Promise<{ cursor: string; messages: AgentStreamMessage[] }>
   heartbeatExists(id: string): Promise<boolean>
   heartbeat(id: string): Promise<void>
@@ -82,7 +82,7 @@ export async function consumeAgentStream(queue: AgentConsumerQueue, handler: (fi
         if (!await queue.heartbeatExists(message.id)) start(message)
       }
       if (options.signal.aborted || active.size >= concurrency) continue
-      const fresh = await queue.read(concurrency-active.size)
+      const fresh = await queue.read(concurrency-active.size, cursor === '0-0')
       options.onActivity?.()
       for (const message of fresh) start(message)
     }

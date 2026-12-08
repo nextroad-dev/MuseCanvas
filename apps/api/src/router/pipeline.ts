@@ -1,4 +1,4 @@
-import { body, fail, MalformedBodyError, mutationOriginValid } from '../shared/http'
+import { body, BodyTooLargeError, fail, MalformedBodyError, mutationOriginValid } from '../shared/http'
 import type { NextRequest, NextResponse } from 'next/server'
 import { isResponse, requireActor } from './guard'
 import { matchRoute } from './match'
@@ -30,10 +30,10 @@ type Context = {
 }
 
 function makeContext(request: NextRequest, path: string, params: Record<string, string>): Context {
-  let parsed: Record<string, unknown> | undefined
+  let parsed: Promise<Record<string, unknown>> | undefined
   // Lazy and memoized: `body()` is JSON-only and consumes the stream, so a
   // multipart route must be able to answer without ever triggering it.
-  return { request, path, params, json: async () => (parsed ??= await body(request)) }
+  return { request, path, params, json: () => (parsed ??= body(request)) }
 }
 
 async function answer(route: Route, context: Context): Promise<NextResponse> {
@@ -47,9 +47,9 @@ async function answer(route: Route, context: Context): Promise<NextResponse> {
   } catch (error) {
     // `context.json()` is lazy, so a malformed body throws inside the handler —
     // this is the one choke point every endpoint's answer passes through. Only
-    // that shared rejection becomes the uniform 400; anything else keeps
-    // propagating exactly as before.
+    // body rejections map here; everything else propagates as before.
     if (error instanceof MalformedBodyError) return fail('INVALID_INPUT', '请求体格式无效', 400)
+    if (error instanceof BodyTooLargeError) return fail('PAYLOAD_TOO_LARGE', '请求体过大', 413)
     throw error
   }
 }

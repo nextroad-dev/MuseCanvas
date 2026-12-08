@@ -152,7 +152,10 @@ services:
         condition: service_completed_successfully
     volumes:
       - media_data:/data/media
-    environment: *backend-env
+    environment:
+      <<: *backend-env
+      AGENT_SANDBOX_URL: ${AGENT_SANDBOX_URL:-}
+      AGENT_SANDBOX_TOKEN: ${AGENT_SANDBOX_TOKEN:-}
     healthcheck:
       test: [CMD, node, -e, "fetch('http://127.0.0.1:3010/health', {signal: AbortSignal.timeout(2000)}).then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
       interval: 10s
@@ -188,6 +191,12 @@ services:
         condition: service_healthy
     ports:
       - "${MUSECANVAS_HTTP_PORT:-18080}:80"
+    healthcheck:
+      test: [CMD-SHELL, "wget -qO /dev/null http://127.0.0.1/ && wget -qO /dev/null http://127.0.0.1/api/health/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
 
 volumes:
   postgres_data: {}

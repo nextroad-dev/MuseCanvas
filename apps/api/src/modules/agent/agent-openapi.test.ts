@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import {
-  API_ENDPOINTS, type AgentSessionSnapshotDTO, type AgentToolSummaryDTO, type AgentApprovalSummaryDTO,
+  AGENT_SANDBOX_FILE_MAX_BYTES, AGENT_SANDBOX_MARKDOWN_FILENAME_PATTERN, API_ENDPOINTS, type AgentSessionSnapshotDTO, type AgentToolSummaryDTO, type AgentApprovalSummaryDTO,
   type AgentArtifactDTO, type AgentArtifactPageDTO, type AgentArtifactThreadsPageDTO, type AgentArtifactThreadDTO,
   type AgentArtifactAnchor, type CreateAgentArtifactThreadRequest, type CreateAgentArtifactReplyRequest, type ResolveAgentArtifactThreadRequest,
 } from '@musecanvas/contracts'
@@ -198,6 +198,7 @@ test('agent-openapi: seven Artifact methods declare exact status, scope paramete
 test('agent-openapi: Artifact, thread, page and mutation field sets agree with shared DTOs', () => {
   const base = { sessionId: true, turnId: true, sourceItemId: true, version: true, createdAt: true } as const
   const text = { ...base, id: true, kind: true, content: true } satisfies Record<keyof Extract<AgentArtifactDTO, { kind: 'text' }>, true>
+  const file = { ...base, id: true, kind: true, content: true, filename: true, mimeType: true } satisfies Record<keyof Extract<AgentArtifactDTO, { kind: 'file' }>, true>
   const media = { ...base, id: true, kind: true, assetId: true, available: true, width: true, height: true, durationMs: true } satisfies Record<keyof Extract<AgentArtifactDTO, { kind: 'image' | 'video' }>, true>
   const thread = { id: true, artifactId: true, version: true, anchor: true, resolved: true, resolvedAt: true, messages: true, createdAt: true } satisfies Record<keyof AgentArtifactThreadDTO, true>
   const message = { id: true, body: true, createdAt: true } satisfies Record<keyof AgentArtifactThreadDTO['messages'][number], true>
@@ -205,15 +206,19 @@ test('agent-openapi: Artifact, thread, page and mutation field sets agree with s
   const create = { clientRequestId: true, version: true, anchor: true, body: true } satisfies Record<keyof CreateAgentArtifactThreadRequest, true>
   const reply = { clientRequestId: true, body: true } satisfies Record<keyof CreateAgentArtifactReplyRequest, true>
   const resolveRequest = { resolved: true } satisfies Record<keyof ResolveAgentArtifactThreadRequest, true>
-  for (const [name, expected] of [['TextArtifact', text], ['MediaArtifact', media], ['ArtifactThread', thread], ['ArtifactThreadMessage', message], ['ArtifactPage', page], ['ArtifactThreadsPage', page], ['CreateArtifactThread', create], ['CreateArtifactReply', reply], ['ResolveArtifactThread', resolveRequest]] as const) {
+  for (const [name, expected] of [['TextArtifact', text], ['FileArtifact', file], ['MediaArtifact', media], ['ArtifactThread', thread], ['ArtifactThreadMessage', message], ['ArtifactPage', page], ['ArtifactThreadsPage', page], ['CreateArtifactThread', create], ['CreateArtifactReply', reply], ['ResolveArtifactThread', resolveRequest]] as const) {
     assert.deepEqual(Object.keys(schemas[name].properties).sort(), Object.keys(expected).sort(), name)
     assert.deepEqual([...schemas[name].required].sort(), Object.keys(expected).sort(), name)
     assert.equal(schemas[name].additionalProperties, false, name)
   }
-  assert.deepEqual(schemas.Artifact.oneOf, [{ $ref: '#/components/schemas/TextArtifact' }, { $ref: '#/components/schemas/MediaArtifact' }])
+  assert.deepEqual(schemas.Artifact.oneOf, [{ $ref: '#/components/schemas/TextArtifact' }, { $ref: '#/components/schemas/MediaArtifact' }, { $ref: '#/components/schemas/FileArtifact' }])
   assert.equal(schemas.TextArtifact.properties.kind.const, 'text')
+  assert.equal(schemas.FileArtifact.properties.kind.const, 'file')
+  assert.equal(schemas.FileArtifact.properties.mimeType.const, 'text/markdown')
+  assert.equal(schemas.FileArtifact.properties.filename.pattern, AGENT_SANDBOX_MARKDOWN_FILENAME_PATTERN)
+  assert.equal(schemas.FileArtifact.properties.content['x-maxUtf8Bytes'], AGENT_SANDBOX_FILE_MAX_BYTES)
   assert.deepEqual(schemas.MediaArtifact.properties.kind.enum, ['image', 'video'])
-  for (const name of ['TextArtifact', 'MediaArtifact', 'ArtifactThread', 'CreateArtifactThread']) assert.equal(schemas[name].properties.version.const, 1)
+  for (const name of ['TextArtifact', 'FileArtifact', 'MediaArtifact', 'ArtifactThread', 'CreateArtifactThread']) assert.equal(schemas[name].properties.version.const, 1)
   assert.equal(schemas.ArtifactThread.properties.messages.maxItems, 100)
   assert.deepEqual(schemas.ResolveArtifactThread.properties.resolved, { type: 'boolean' })
 })
@@ -232,7 +237,7 @@ test('agent-openapi: Artifact pagination, identity and mutation byte bounds matc
     assert.throws(() => artifactPageQuery(new URL(`https://example.invalid?${query}`)), AgentCoreError)
   }
   const artifactId = `text:${id}`
-  for (const value of [artifactId, `MEDIA:${id.toUpperCase()}`]) {
+  for (const value of [artifactId, `FILE:${id.toUpperCase()}`, `MEDIA:${id.toUpperCase()}`]) {
     assert.match(value, new RegExp(schemas.ArtifactId.pattern))
     assert.equal(artifactIdentity(value), value.toLowerCase())
   }

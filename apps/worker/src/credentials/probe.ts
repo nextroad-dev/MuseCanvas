@@ -208,12 +208,24 @@ export async function probeCredential(id: string): Promise<ProviderCredentialTes
  * a failing probe records its failure, and an unexpected error leaves the claim
  * to go stale and be retried rather than stalling the others.
  */
-export async function runCredentialTests(): Promise<number> {
-  const claimed = await claimProviderCredentialTests(db(), CLAIM_LIMIT, CREDENTIAL_TEST_STALE_MS)
+type CredentialTestWorkerPorts = {
+  claim(): ReturnType<typeof claimProviderCredentialTests>
+  probe(id: string): ReturnType<typeof probeCredential>
+  record(id: string, result: ProviderCredentialTestResult, claim: Parameters<typeof recordProviderCredentialTest>[3]): ReturnType<typeof recordProviderCredentialTest>
+}
+
+const credentialTestWorkerPorts: CredentialTestWorkerPorts = {
+  claim: () => claimProviderCredentialTests(db(), CLAIM_LIMIT, CREDENTIAL_TEST_STALE_MS),
+  probe: probeCredential,
+  record: (id, result, claim) => recordProviderCredentialTest(db(), id, result, claim),
+}
+
+export async function runCredentialTests(ports = credentialTestWorkerPorts): Promise<number> {
+  const claimed = await ports.claim()
   await Promise.all(claimed.map(async (request) => {
     try {
-      const result = await probeCredential(request.id)
-      if (result) await recordProviderCredentialTest(db(), request.id, result, { actorId: request.requestedBy, requestedAt: request.requestedAt })
+      const result = await ports.probe(request.id)
+      if (result) await ports.record(request.id, result, { actorId: request.requestedBy, requestedAt: request.requestedAt, claimToken: request.claimToken })
     } catch (error) {
       console.error('credential test failed', { code: error instanceof Error ? error.name : 'ERROR' })
     }

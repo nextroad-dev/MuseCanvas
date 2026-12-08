@@ -6,7 +6,7 @@ import { API_ENDPOINTS } from '@musecanvas/contracts'
 import { DELETE_ROUTES, GET_ROUTES, PATCH_ROUTES, POST_ROUTES } from './routes'
 import { dispatchDelete, dispatchGet, dispatchPatch, dispatchPost, dispatchPut } from './pipeline'
 import { matchPath, matchRoute } from './match'
-import { mutationOriginValid } from '../shared/http'
+import { API_JSON_BODY_MAX_BYTES, mutationOriginValid } from '../shared/http'
 import type { Route } from './types'
 
 /**
@@ -286,6 +286,15 @@ test('mutation origin is checked before authentication on every write', async ()
     assert.equal(status, 403, label)
     assert.equal(code, 'CSRF_REJECTED', label)
   }
+})
+
+test('shared JSON limits map to 413 without entering the route handler', async () => {
+  const request = new NextRequest('https://musecanvas.test/api/auth/oauth/invitation', {
+    method: 'POST', body: '{}', headers: {
+      'content-type': 'application/json', 'content-length': String(API_JSON_BODY_MAX_BYTES + 1),
+    },
+  })
+  assert.deepEqual(await statusAndCode(await dispatchPost(request, 'auth/oauth/invitation')), [413, 'PAYLOAD_TOO_LARGE'])
 })
 
 test('GET is never CSRF-gated', async () => {

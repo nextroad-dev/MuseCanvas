@@ -1,6 +1,7 @@
 import type { Metadata } from 'next'
 import { LibraryView } from '@/features/library/components/library-view'
-import { assetIdFromSearch } from '@/shared/lib/app-routes'
+import { APP_ROUTES, assetDetailHref, assetIdFromSearch } from '@/shared/lib/app-routes'
+import { requireStudioSession } from '@/shared/services/studio-session'
 import { WORKSPACE_MODE } from '@/shared/lib/workspace-mode'
 
 export const metadata: Metadata = {
@@ -19,6 +20,7 @@ export default async function LibraryPage({ searchParams }: { searchParams: Libr
   const params = await searchParams
   const rawAsset = firstValue(params.asset)
   const initialAssetId = rawAsset ? assetIdFromSearch(`?asset=${encodeURIComponent(rawAsset)}`) : null
+  await requireStudioSession((initialAssetId && assetDetailHref(initialAssetId)) || APP_ROUTES.library)
 
   return <LibraryView mode={WORKSPACE_MODE} initialAssetId={initialAssetId} />
 }

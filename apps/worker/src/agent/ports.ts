@@ -64,7 +64,7 @@ export interface AgentModelRoundRef {
   readonly inputRevision: AgentDecimal
 }
 
-export type AgentToolExecutionKind = 'sync' | 'media_async'
+export type AgentToolExecutionKind = 'sync' | 'media_async' | 'sandbox_remote'
 
 /**
  * Metadata seam for M5. `required` means the runner must not execute the tool

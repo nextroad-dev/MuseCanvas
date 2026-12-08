@@ -221,6 +221,44 @@ test('a raw body must match the signed content type exactly', async () => {
   })
 })
 
+test('an interrupted local upload cancels its reader and does not replace the existing object', { timeout: 2000 }, async () => {
+  await withRoot(async root => {
+    const driver = driverFor(root)
+    const key = 'u/existing.png'
+    await driver.putBytes(key, Buffer.from('original'), 'image/png')
+    const upload = await driver.signUpload(key, 'image/png', 64, TTL)
+    const before = (await readdir(join(root, 'u'))).sort()
+    const controller = new AbortController()
+    let abortRead = false
+    const stream = new ReadableStream<Uint8Array>({
+      start(body) { body.enqueue(Buffer.from('incomplete')) },
+      pull() { controller.abort() },
+      cancel() { abortRead = true; return new Promise<void>(() => {}) },
+    }, { highWaterMark: 0 })
+    const init: RequestInit & { duplex: 'half' } = {
+      method: 'POST', headers: { 'content-type': 'image/png' }, body: stream,
+      signal: controller.signal, duplex: 'half',
+    }
+    const response = await receiveMediaUpload(new Request(absoluteUrl(upload.url), init), depsFor(root))
+    assert.equal(response.status, 400)
+    assert.equal(await errorCode(response), 'MEDIA_UPLOAD_INVALID')
+    assert.equal(abortRead, true)
+    assert.equal(stream.locked, false)
+    assert.equal((await driver.getBytes(key)).toString(), 'original')
+    assert.deepEqual((await readdir(join(root, 'u'))).sort(), before)
+  })
+})
+
+test('an empty local upload is rejected like the S3 signed POST policy', async () => {
+  await withRoot(async root => {
+    const upload = await driverFor(root).signUpload('u/empty.png', 'image/png', 64, TTL)
+    const response = await receiveMediaUpload(uploadRequest(upload.url, 'image/png', Buffer.alloc(0)), depsFor(root))
+    assert.equal(response.status, 400)
+    assert.equal(await errorCode(response), 'MEDIA_UPLOAD_INVALID')
+    assert.deepEqual(await readdir(join(root, 'u')), [])
+  })
+})
+
 test('content type comparison ignores case and parameters on the media type, and still rejects other types', async () => {
   await withRoot(async root => {
     // Signed as given; the driver normalises the claim to lowercase.

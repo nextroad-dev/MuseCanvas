@@ -1,4 +1,5 @@
 import type pg from 'pg'
+import { withPoolTransaction } from '../pool-transaction'
 
 export type CleanupKind = 'account' | 'asset'
 export interface CleanupClaim {
@@ -67,9 +68,7 @@ export class CleanupJobRepository {
 
   /** Short fenced transaction for progress or completion. A fence lost during work rolls it all back. */
   async withClaim<T>(claim: CleanupClaim, work: (client: pg.PoolClient) => Promise<T>, complete = false): Promise<T> {
-    const client = await this.pool.connect()
-    try {
-      await client.query('BEGIN')
+    return withPoolTransaction(this.pool, async client => {
       const lock = await client.query(`SELECT id FROM ${tables[claim.kind]} WHERE id=$1 AND claim_token=$2
         AND completed_at IS NULL AND lease_expires_at>clock_timestamp() FOR UPDATE`, [claim.id, claim.token])
       if (!lock.rows.length) throw new CleanupLeaseLost()
@@ -79,11 +78,7 @@ export class CleanupJobRepository {
         : 'claim_token=claim_token'}
         WHERE id=$1 AND claim_token=$2 AND completed_at IS NULL AND lease_expires_at>clock_timestamp() RETURNING id`, [claim.id, claim.token])
       if (!fence.rows.length) throw new CleanupLeaseLost()
-      await client.query('COMMIT')
       return value
-    } catch (error) {
-      await client.query('ROLLBACK')
-      throw error
-    } finally { client.release() }
+    })
   }
 }

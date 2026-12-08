@@ -202,3 +202,52 @@ test('stale quarantine cannot clear a newer owner token or mark the event dispat
   assert.equal(fake.rows[0].dispatched, false)
   assert.equal(fake.rows[0].token, 'new-owner')
 })
+
+test('generation reclaim traverses empty cursor pages without blocking on new deliveries or losing tombstones', async t => {
+  const stop = new AbortController()
+  const cursors: string[] = []
+  const reads: Array<number | undefined> = []
+  const acks: string[] = []
+  t.mock.method(blockingRedis, 'connect', async () => {})
+  t.mock.method(redis, 'xGroupCreate', async () => 'OK')
+  t.mock.method(redis, 'xAutoClaim', async (_: unknown, __: unknown, ___: unknown, ____: unknown, cursor: string) => {
+    cursors.push(cursor)
+    if (cursors.length === 1) return { nextId: '20-0', messages: [] }
+    if (cursors.length === 2) return { nextId: '40-0', messages: [null, { id:'39-0',message:{jobId:'heartbeat'} }] }
+    return { nextId: '0-0', messages: [{ id:'42-0',message:{jobId:'old-worker'} }] }
+  })
+  t.mock.method(redis, 'exists', async (key: string) => key.endsWith('39-0') ? 1 : 0)
+  t.mock.method(redis, 'set', async () => 'OK')
+  t.mock.method(redis, 'xAck', async (_: unknown, __: unknown, id: string) => { acks.push(id); return 1 })
+  t.mock.method(blockingRedis, 'xReadGroup', async (_: unknown, __: unknown, ___: unknown, options: { BLOCK?: number }) => {
+    reads.push(options.BLOCK)
+    if (options.BLOCK !== undefined || reads.length > 3) stop.abort()
+    return []
+  })
+  const processed: string[] = []
+  await consume(async id => {
+    processed.push(id)
+    stop.abort()
+    return true
+  }, { signal: stop.signal })
+  assert.deepEqual(cursors.slice(0,3), ['0-0','20-0','40-0'])
+  assert.deepEqual(reads.slice(0,2), [undefined,undefined], 'reclaim pages interleave only nonblocking fresh reads')
+  assert.deepEqual(processed, ['old-worker'])
+  assert.deepEqual(acks, ['42-0'])
+})
+
+test('generation shutdown leaves deliveries returned by an outstanding read unscheduled and pending', async t => {
+  const stop = new AbortController()
+  t.mock.method(blockingRedis, 'connect', async () => {})
+  t.mock.method(redis, 'xGroupCreate', async () => 'OK')
+  t.mock.method(redis, 'xAutoClaim', async () => ({ nextId: '0-0', messages: [] }))
+  const hb = t.mock.method(redis, 'set', async () => 'OK')
+  const ack = t.mock.method(redis, 'xAck', async () => 1)
+  t.mock.method(blockingRedis, 'xReadGroup', async () => {
+    stop.abort()
+    return [{ messages:[{ id:'1-0',message:{jobId:'not-admitted'} }] }]
+  })
+  await consume(async () => { assert.fail('new effects must not start after shutdown') }, { signal:stop.signal })
+  assert.equal(hb.mock.callCount(),0)
+  assert.equal(ack.mock.callCount(),0)
+})

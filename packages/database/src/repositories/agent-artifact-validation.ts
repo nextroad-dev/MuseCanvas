@@ -10,10 +10,10 @@ export function artifactUuid(value: unknown): string {
   return value.toLowerCase()
 }
 export function artifactIdentity(value: unknown): AgentArtifactDTO['id'] {
-  if (typeof value !== 'string' || !/^(text|media):/i.test(value)) return invalid()
+  if (typeof value !== 'string' || !/^(text|media|file):/i.test(value)) return invalid()
   const [kind, id, extra] = value.split(':')
   if (extra !== undefined) return invalid()
-  return `${kind!.toLowerCase() as 'text' | 'media'}:${artifactUuid(id)}`
+  return `${kind!.toLowerCase() as 'text' | 'media' | 'file'}:${artifactUuid(id)}`
 }
 function object(value: unknown, keys: string[]): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(key => !keys.includes(key))) return invalid()

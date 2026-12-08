@@ -203,8 +203,20 @@ test('isolated PostgreSQL: Agent runtime leases and SQL transaction fencing', { 
       assert.equal(await repo.renewTurnLease({ ...lease, leaseDurationMs: 60000 }), null)
     })
   } finally {
-    await pool?.end()
-    try { if (created) await admin.query(`DROP DATABASE "${name}" WITH (FORCE)`) }
-    finally { await admin.end() }
+    try {
+      await pool?.end()
+      if (created) {
+        // pg.Pool.end() can settle before the server sees socket closure.
+        // Wait for the dedicated fixture DB to drain instead of using FORCE,
+        // which can emit a late FATAL into a closing socket (see 7ac4a69).
+        for (let attempt = 0; attempt < 200; attempt += 1) {
+          const { rows } = await admin.query<{ count: string }>(
+            "SELECT count(*)::text AS count FROM pg_stat_activity WHERE datname=$1 AND pid<>pg_backend_pid()", [name])
+          if (rows[0]?.count === '0') break
+          await new Promise(resolve => setTimeout(resolve, 25))
+        }
+        await admin.query(`DROP DATABASE "${name}"`)
+      }
+    } finally { await admin.end() }
   }
 })

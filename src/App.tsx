@@ -4,6 +4,7 @@ import { ArtifactPanel } from '@/features/artifact/artifact-panel'
 import { ChatPane } from '@/features/chat/chat-pane'
 import { SettingsView } from '@/features/settings/settings-view'
 import { Sidebar } from '@/features/sidebar/sidebar'
+import { initAppearance } from '@/lib/appearance'
 import { loadConversations, loadProviders, useStore } from '@/state/store'
 import type { Artifact } from '@/types'
 
@@ -33,6 +34,7 @@ export function App() {
   const mainRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
+    void initAppearance()
     void loadConversations()
     void loadProviders()
   }, [])

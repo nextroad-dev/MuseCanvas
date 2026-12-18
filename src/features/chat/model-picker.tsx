@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { CaretDownIcon, CheckIcon } from '@phosphor-icons/react'
+import { ModelIcon, ProviderIcon } from '@/components/icons/provider-icon'
 import { cn } from '@/lib/cn'
 import { iconSize } from '@/components/ui/size'
 import type { Model, Provider } from '@/lib/contract'
@@ -21,7 +22,14 @@ interface ModelPickerProps {
 export function ModelPicker({ groups, value, onChange }: ModelPickerProps) {
   const [open, setOpen] = useState(false)
   const rootRef = useRef<HTMLDivElement>(null)
-  const current = useMemo(() => groups.flatMap((g) => g.models).find((m) => m.id === value), [groups, value])
+  const currentEntry = useMemo(() => {
+    for (const g of groups) {
+      const model = g.models.find((m) => m.id === value)
+      if (model) return { model, provider: g.provider }
+    }
+    return undefined
+  }, [groups, value])
+  const current = currentEntry?.model
 
   useEffect(() => {
     if (!open) return
@@ -45,8 +53,16 @@ export function ModelPicker({ groups, value, onChange }: ModelPickerProps) {
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-label="选择模型"
-        className="inline-flex h-(--control-sm) max-w-64 items-center gap-1 rounded-control px-2 text-sm text-muted-foreground motion-press hover:bg-tonal-hover hover:text-foreground"
+        className="inline-flex h-(--control-sm) max-w-64 items-center gap-1.5 rounded-control px-2 text-sm text-muted-foreground motion-press hover:bg-tonal-hover hover:text-foreground"
       >
+        {currentEntry && (
+          <ModelIcon
+            remoteId={currentEntry.model.remoteId}
+            presetId={currentEntry.provider.presetId}
+            protocol={currentEntry.provider.protocol}
+            size="sm"
+          />
+        )}
         <span className="truncate">{current?.name ?? '选择模型'}</span>
         <CaretDownIcon className={cn(iconSize.xs, 'shrink-0')} aria-hidden="true" />
       </button>
@@ -58,9 +74,10 @@ export function ModelPicker({ groups, value, onChange }: ModelPickerProps) {
         >
           {groups.map(({ provider, models }) => (
             <div key={provider.id} role="group" aria-label={provider.name} className="py-1">
-              <div className="px-3 py-1 text-overline text-muted-foreground uppercase">
-                {provider.name}
-                <span className="ml-1 normal-case">· {PROTOCOL_LABEL[provider.protocol] ?? provider.protocol}</span>
+              <div className="flex items-center gap-1.5 px-3 py-1 text-overline text-muted-foreground uppercase">
+                <ProviderIcon presetId={provider.presetId} protocol={provider.protocol} size="xs" />
+                <span className="truncate">{provider.name}</span>
+                <span className="normal-case">· {PROTOCOL_LABEL[provider.protocol] ?? provider.protocol}</span>
               </div>
               {models.map((m) => {
                 const selected = m.id === value
@@ -80,6 +97,12 @@ export function ModelPicker({ groups, value, onChange }: ModelPickerProps) {
                     )}
                   >
                     {selected && <span aria-hidden="true" className="absolute inset-y-1.5 left-0 w-[3px] rounded-pill bg-primary" />}
+                    <ModelIcon
+                      remoteId={m.remoteId}
+                      presetId={provider.presetId}
+                      protocol={provider.protocol}
+                      size="sm"
+                    />
                     <span className="min-w-0 flex-1 truncate">{m.name}</span>
                     {m.name !== m.remoteId && <span className="truncate text-xs text-muted-foreground">{m.remoteId}</span>}
                     {selected && <CheckIcon className={cn(iconSize.xs, 'shrink-0')} aria-hidden="true" />}

@@ -6,13 +6,40 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>MuseCanvas</title>
     <script>
-      // Set the theme before first paint so there is no flash.
+      // Apply appearance attributes before first paint so there is no flash.
       try {
-        const stored = localStorage.getItem('muse-theme')
-        const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches
-        document.documentElement.dataset.theme = stored ?? (prefersDark ? 'dark' : 'light')
+        const root = document.documentElement
+        const raw = localStorage.getItem('muse-appearance')
+        let parsed = {}
+        if (raw) {
+          parsed = JSON.parse(raw) || {}
+        } else {
+          const legacyTheme = localStorage.getItem('muse-theme')
+          if (legacyTheme === 'light' || legacyTheme === 'dark') {
+            parsed = { theme: legacyTheme }
+          }
+        }
+        const themeMode = parsed.theme === 'light' || parsed.theme === 'dark' || parsed.theme === 'system' ? parsed.theme : 'system'
+        const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
+        root.dataset.theme = themeMode === 'system' ? (prefersDark ? 'dark' : 'light') : themeMode
+        root.dataset.palette = parsed.palette === 'slate' || parsed.palette === 'warm' || parsed.palette === 'paper' ? parsed.palette : 'paper'
+        root.dataset.fontScale = parsed.fontScale === 'compact' || parsed.fontScale === 'comfortable' || parsed.fontScale === 'default' ? parsed.fontScale : 'default'
+        root.dataset.fontFamily = parsed.fontFamily === 'cjk-serif' || parsed.fontFamily === 'sans' ? parsed.fontFamily : 'sans'
+        root.dataset.density = parsed.density === 'compact' || parsed.density === 'relaxed' || parsed.density === 'default' ? parsed.density : 'default'
+        root.dataset.radius = parsed.radius === 'sharp' || parsed.radius === 'soft' || parsed.radius === 'default' ? parsed.radius : 'default'
+        root.dataset.readingWidth =
+          parsed.readingWidth === 'narrow' || parsed.readingWidth === 'wide' || parsed.readingWidth === 'full' || parsed.readingWidth === 'default'
+            ? parsed.readingWidth
+            : 'default'
       } catch {
-        document.documentElement.dataset.theme = 'light'
+        const root = document.documentElement
+        root.dataset.theme = 'light'
+        root.dataset.palette = 'paper'
+        root.dataset.fontScale = 'default'
+        root.dataset.fontFamily = 'sans'
+        root.dataset.density = 'default'
+        root.dataset.radius = 'default'
+        root.dataset.readingWidth = 'default'
       }
     </script>
   </head>

@@ -98,7 +98,7 @@ function ArtifactPreview({ artifact }: { artifact: Artifact }) {
         title={artifact.title}
         sandbox=""
         srcDoc={artifact.content}
-        className="h-full w-full border-0 bg-white"
+        className="h-full w-full border-0 bg-surface"
       />
     )
   }

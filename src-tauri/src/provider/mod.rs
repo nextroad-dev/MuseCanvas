@@ -6,7 +6,11 @@
 //! `Provider`, transport failures -> `Network`.
 
 pub mod anthropic;
+mod http;
 pub mod openai_chat;
+mod sse;
+#[cfg(test)]
+mod tests;
 
 use crate::contract::{AppError, AppResult, MessageRole, Protocol, RemoteModel, Usage};
 use async_trait::async_trait;

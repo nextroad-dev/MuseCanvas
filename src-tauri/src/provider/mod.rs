@@ -13,7 +13,7 @@ mod sse;
 #[cfg(test)]
 mod tests;
 
-use crate::contract::{AppError, AppResult, MessageRole, Protocol, RemoteModel, Usage};
+use crate::contract::{AppError, AppResult, AuthMode, MessageRole, Protocol, RemoteModel, Usage};
 use async_trait::async_trait;
 use futures_util::stream::BoxStream;
 use tokio_util::sync::CancellationToken;
@@ -41,6 +41,8 @@ pub struct ProviderConfig {
     /// Base URL without trailing slash, e.g. `https://api.openai.com/v1`.
     pub base_url: String,
     pub api_key: String,
+    pub auth_mode: AuthMode,
+    pub account_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -65,6 +67,7 @@ pub trait ProviderAdapter: Send + Sync {
 pub fn adapter_for(cfg: ProviderConfig, http: reqwest::Client) -> AppResult<Box<dyn ProviderAdapter>> {
     match cfg.protocol {
         Protocol::OpenAiChat => Ok(Box::new(openai_chat::OpenAiChatAdapter::new(cfg, http))),
+        Protocol::OpenAiResponses => Ok(Box::new(openai_responses::OpenAiResponsesAdapter::new(cfg, http))),
         Protocol::Anthropic => Ok(Box::new(anthropic::AnthropicAdapter::new(cfg, http))),
         other => Err(AppError::invalid(format!("protocol {} is not supported yet", other.as_str()))),
     }

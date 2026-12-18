@@ -2,7 +2,7 @@
 //! No real keys, no internet.
 
 use super::{adapter_for, ChatMessage, ChatRequest, ProviderAdapter, ProviderConfig, StreamChunk};
-use crate::contract::{AppResult, ErrorKind, MessageRole, Protocol, RemoteModel, Usage};
+use crate::contract::{AppResult, AuthMode, ErrorKind, MessageRole, Protocol, RemoteModel, Usage};
 use axum::body::Body;
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, StatusCode, Uri};
@@ -59,6 +59,23 @@ const ANTHROPIC_MIDFAIL: &[&str] = &[
 
 const ANTHROPIC_SLOW: &[&str] = &[
     "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"first\"}}\n\n",
+];
+
+const RESPONSES_OK: &[&str] = &[
+    "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\n",
+    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Hel",
+    "lo\"}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\" codex\"}\n\n",
+    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"usage\":{\"input_tokens\":18,\"output_tokens\":7}}}\n\n",
+    "data: [DONE]\n\n",
+];
+
+const RESPONSES_MIDFAIL: &[&str] = &[
+    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+    "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"context limit\",\"type\":\"invalid_request_error\"}}}\n\n",
+];
+
+const RESPONSES_SLOW: &[&str] = &[
+    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"first\"}\n\n",
 ];
 
 // ---------------------------------------------------------------- mock server
@@ -146,6 +163,11 @@ async fn handle(
             anthropic_error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", "Number of requests exceeded")
         }
         ("messages", "badreq") => anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", "model: not found"),
+        ("responses", "ok") => sse(RESPONSES_OK, false),
+        ("responses", "midfail") => sse(RESPONSES_MIDFAIL, false),
+        ("responses", "slow") => sse(RESPONSES_SLOW, true),
+        ("responses", "unauth") => openai_error(StatusCode::UNAUTHORIZED, "Invalid token"),
+        ("responses", "ratelimit") => openai_error(StatusCode::TOO_MANY_REQUESTS, "Rate limit reached"),
         ("models", "ok") if anthropic => match query.get("after_id").map(String::as_str) {
             None => json_response(
                 StatusCode::OK,
@@ -193,7 +215,17 @@ fn client() -> reqwest::Client {
 }
 
 fn adapter(protocol: Protocol, base_url: String) -> Box<dyn ProviderAdapter> {
-    adapter_for(ProviderConfig { protocol, base_url, api_key: "sk-test".into() }, client()).unwrap()
+    adapter_for(
+        ProviderConfig {
+            protocol,
+            base_url,
+            api_key: "sk-test".into(),
+            auth_mode: AuthMode::ApiKey,
+            account_id: None,
+        },
+        client(),
+    )
+    .unwrap()
 }
 
 fn request() -> ChatRequest {
@@ -471,8 +503,140 @@ async fn cancel_before_response_yields_empty_stream() {
 
 #[test]
 fn unsupported_protocols_are_rejected() {
-    for protocol in [Protocol::OpenAiResponses, Protocol::Gemini] {
-        let r = adapter_for(ProviderConfig { protocol, base_url: "http://x".into(), api_key: "k".into() }, client());
-        assert_eq!(r.err().map(|e| e.kind), Some(ErrorKind::Invalid));
-    }
+    let r = adapter_for(
+        ProviderConfig {
+            protocol: Protocol::Gemini,
+            base_url: "http://x".into(),
+            api_key: "k".into(),
+            auth_mode: AuthMode::ApiKey,
+            account_id: None,
+        },
+        client(),
+    );
+    assert_eq!(r.err().map(|e| e.kind), Some(ErrorKind::Invalid));
+}
+
+// ---------------------------------------------------------------- OpenAI Responses & Codex
+
+fn codex_adapter(base_url: String) -> Box<dyn ProviderAdapter> {
+    adapter_for(
+        ProviderConfig {
+            protocol: Protocol::OpenAiResponses,
+            base_url,
+            api_key: "codex-access-token".into(),
+            auth_mode: AuthMode::CodexOAuth,
+            account_id: Some("acct_test_123".into()),
+        },
+        client(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn openai_responses_api_key_streams_and_lists_models() {
+    let (base, mock) = spawn_mock().await;
+    let mut req = request();
+    req.temperature = Some(0.5);
+    req.max_tokens = Some(256);
+    let s = adapter(Protocol::OpenAiResponses, format!("{base}/ok/v1"))
+        .stream(req, CancellationToken::new())
+        .await
+        .unwrap();
+    let items = collect(s).await;
+    assert_eq!(
+        items,
+        vec![
+            delta("Hello"),
+            delta(" codex"),
+            Ok(StreamChunk::Usage(Usage { input_tokens: 18, output_tokens: 7 })),
+        ]
+    );
+
+    let cap = mock.last();
+    assert_eq!(cap.path, "/ok/v1/responses");
+    assert_eq!(cap.headers.get("authorization").unwrap(), "Bearer sk-test");
+    assert!(cap.headers.get("originator").is_none());
+    assert_eq!(cap.body["model"], "test-model");
+    assert_eq!(cap.body["instructions"], "Be brief.");
+    assert_eq!(cap.body["stream"], true);
+    assert_eq!(cap.body["temperature"], 0.5);
+    assert_eq!(cap.body["max_output_tokens"], 256);
+    assert_eq!(
+        cap.body["input"],
+        json!([
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "hello"}]},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "again"}]},
+        ])
+    );
+
+    let models = adapter(Protocol::OpenAiResponses, format!("{base}/ok/v1"))
+        .list_models()
+        .await
+        .unwrap();
+    assert_eq!(models.len(), 2);
+    assert_eq!(mock.last().path, "/ok/v1/models");
+}
+
+#[tokio::test]
+async fn codex_oauth_responses_headers_body_and_curated_models() {
+    let (base, mock) = spawn_mock().await;
+    let mut req = request();
+    req.system = None;
+    req.temperature = Some(0.5);
+    req.max_tokens = Some(100);
+    let s = codex_adapter(format!("{base}/ok/v1"))
+        .stream(req, CancellationToken::new())
+        .await
+        .unwrap();
+    let items = collect(s).await;
+    assert_eq!(
+        items,
+        vec![
+            delta("Hello"),
+            delta(" codex"),
+            Ok(StreamChunk::Usage(Usage { input_tokens: 18, output_tokens: 7 })),
+        ]
+    );
+
+    let cap = mock.last();
+    assert_eq!(cap.path, "/ok/v1/responses");
+    assert_eq!(cap.headers.get("authorization").unwrap(), "Bearer codex-access-token");
+    assert_eq!(cap.headers.get("originator").unwrap(), "codex_cli_rs");
+    assert_eq!(cap.headers.get("chatgpt-account-id").unwrap(), "acct_test_123");
+    assert_eq!(cap.body["instructions"], "You are a helpful assistant.");
+    assert_eq!(cap.body["store"], false);
+    assert!(cap.body.get("temperature").is_none());
+    assert!(cap.body.get("max_output_tokens").is_none());
+
+    let req_count_before = mock.requests.lock().unwrap().len();
+    let models = codex_adapter(format!("{base}/ok/v1")).list_models().await.unwrap();
+    let req_count_after = mock.requests.lock().unwrap().len();
+    assert_eq!(req_count_before, req_count_after, "CodexOAuth should not call /models");
+    assert_eq!(
+        models.iter().map(|m| m.remote_id.as_str()).collect::<Vec<_>>(),
+        vec!["gpt-5.4", "gpt-5.3-codex", "gpt-5.2-codex", "gpt-5.1-codex-mini"]
+    );
+}
+
+#[tokio::test]
+async fn responses_errors_and_cancel() {
+    let (base, _mock) = spawn_mock().await;
+    let e = stream_error(Protocol::OpenAiResponses, format!("{base}/unauth/v1")).await;
+    assert_eq!(e.kind, ErrorKind::Auth);
+    let e = stream_error(Protocol::OpenAiResponses, format!("{base}/ratelimit/v1")).await;
+    assert_eq!(e.kind, ErrorKind::RateLimit);
+
+    let s = adapter(Protocol::OpenAiResponses, format!("{base}/midfail/v1"))
+        .stream(request(), CancellationToken::new())
+        .await
+        .unwrap();
+    let items = collect(s).await;
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0], delta("partial"));
+    let err = items[1].clone().unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Provider);
+    assert!(err.message.contains("context limit"), "{}", err.message);
+
+    assert_cancel_ends_stream(Protocol::OpenAiResponses, format!("{base}/slow/v1")).await;
 }

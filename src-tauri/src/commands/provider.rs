@@ -5,8 +5,10 @@
 //! without a Tauri runtime. The DB mutex is held only for the repo call itself.
 
 use super::conversation::lock_db;
+use crate::auth::codex;
 use crate::contract::{
-    AppError, AppResult, Model, NewProvider, Provider, ProviderPatch, ProviderRecord, RemoteModel,
+    AppError, AppResult, AuthMode, Model, NewProvider, Provider, ProviderPatch, ProviderRecord,
+    RemoteModel,
 };
 use crate::provider::{self, ProviderConfig};
 use crate::repo;
@@ -14,7 +16,13 @@ use crate::AppState;
 use tauri::State;
 
 fn with_key(state: &AppState, rec: ProviderRecord) -> AppResult<Provider> {
-    let has_key = state.creds.get(&rec.id)?.is_some();
+    let has_key = match rec.auth_mode {
+        AuthMode::ApiKey => state.creds.get(&rec.id)?.is_some(),
+        AuthMode::CodexOAuth => {
+            state.creds.get(&codex::codex_refresh_key(&rec.id))?.is_some()
+                || state.creds.get(&codex::codex_access_key(&rec.id))?.is_some()
+        }
+    };
     Ok(rec.into_provider(has_key))
 }
 
@@ -68,7 +76,9 @@ pub fn provider_delete(state: State<'_, AppState>, id: String) -> AppResult<()> 
 
 fn delete(state: &AppState, id: &str) -> AppResult<()> {
     repo::provider::delete(&*lock_db(state)?, id)?;
-    state.creds.delete(id)
+    state.creds.delete(id)?;
+    state.creds.delete(&codex::codex_access_key(id))?;
+    state.creds.delete(&codex::codex_refresh_key(id))
 }
 
 #[tauri::command]
@@ -107,8 +117,19 @@ pub async fn provider_fetch_models(state: State<'_, AppState>, id: String) -> Ap
 /// keyless endpoints (e.g. local servers) still work; remote APIs answer `Auth`.
 fn provider_config(state: &AppState, id: &str) -> AppResult<ProviderConfig> {
     let rec = get_record(state, id)?; // guard dropped here
-    let api_key = state.creds.get(id)?.unwrap_or_default();
-    Ok(ProviderConfig { protocol: rec.protocol, base_url: rec.base_url, api_key })
+    let cred_key = match rec.auth_mode {
+        AuthMode::ApiKey => rec.id.clone(),
+        AuthMode::CodexOAuth => codex::codex_access_key(&rec.id),
+    };
+    let api_key = state.creds.get(&cred_key)?.unwrap_or_default();
+    let account_id = rec.account_meta.and_then(|m| m.account_id);
+    Ok(ProviderConfig {
+        protocol: rec.protocol,
+        base_url: rec.base_url,
+        api_key,
+        auth_mode: rec.auth_mode,
+        account_id,
+    })
 }
 
 async fn fetch_models(state: &AppState, id: &str) -> AppResult<Vec<RemoteModel>> {
@@ -143,7 +164,7 @@ pub fn model_delete(state: State<'_, AppState>, id: String) -> AppResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::contract::{CredentialStore, ErrorKind, InMemoryCredentialStore, Protocol};
+    use crate::contract::{AuthMode, CredentialStore, ErrorKind, InMemoryCredentialStore, Protocol};
     use std::sync::Arc;
 
     fn state() -> (AppState, Arc<InMemoryCredentialStore>) {
@@ -210,7 +231,16 @@ mod tests {
         let (state, _) = state();
         let p = create(&state, repo::provider::sample("p")).unwrap();
         let cfg = provider_config(&state, &p.id).unwrap();
-        assert_eq!(cfg, ProviderConfig { protocol: Protocol::OpenAiChat, base_url: p.base_url.clone(), api_key: String::new() });
+        assert_eq!(
+            cfg,
+            ProviderConfig {
+                protocol: Protocol::OpenAiChat,
+                base_url: p.base_url.clone(),
+                api_key: String::new(),
+                auth_mode: AuthMode::ApiKey,
+                account_id: None,
+            }
+        );
         set_key(&state, &p.id, "sk").unwrap();
         assert_eq!(provider_config(&state, &p.id).unwrap().api_key, "sk");
         assert_eq!(provider_config(&state, "missing").unwrap_err().kind, ErrorKind::NotFound);

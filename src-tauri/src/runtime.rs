@@ -13,9 +13,10 @@
 //! `commands::chat` glues these to `AppState` (inflight cancel tokens) and the
 //! per-request `Channel<ChatEvent>`.
 
+use crate::auth::codex::codex_access_key;
 use crate::contract::{
-    AppError, AppResult, ChatEvent, ChatSendResult, CredentialStore, ErrorKind, Message, MessageRole,
-    MessageStatus, Model, Usage,
+    AppError, AppResult, AuthMode, ChatEvent, ChatSendResult, CredentialStore, ErrorKind, Message,
+    MessageRole, MessageStatus, Model, Usage,
 };
 use crate::provider::{ChatMessage, ChatRequest, ProviderAdapter, ProviderConfig, StreamChunk};
 use crate::repo;
@@ -72,11 +73,22 @@ pub fn resolve_target(conn: &Connection, creds: &dyn CredentialStore, model_id: 
     if !provider.enabled {
         return Err(AppError::invalid(format!("provider \"{}\" is disabled", provider.name)));
     }
+    let cred_key = match provider.auth_mode {
+        AuthMode::ApiKey => provider.id.clone(),
+        AuthMode::CodexOAuth => codex_access_key(&provider.id),
+    };
     let api_key = creds
-        .get(&provider.id)?
+        .get(&cred_key)?
         .filter(|k| !k.trim().is_empty())
         .ok_or_else(|| AppError::new(ErrorKind::Auth, format!("no API key set for provider \"{}\"", provider.name)))?;
-    let config = ProviderConfig { protocol: provider.protocol, base_url: provider.base_url, api_key };
+    let account_id = provider.account_meta.and_then(|m| m.account_id);
+    let config = ProviderConfig {
+        protocol: provider.protocol,
+        base_url: provider.base_url,
+        api_key,
+        auth_mode: provider.auth_mode,
+        account_id,
+    };
     Ok(ChatTarget { model, config })
 }
 
@@ -270,17 +282,64 @@ pub async fn run_stream(
     assistant_message_id: &str,
     request: ChatRequest,
     cancel: CancellationToken,
-    mut emit: impl FnMut(ChatEvent) + Send,
+    emit: impl FnMut(ChatEvent) + Send,
 ) -> StreamOutcome {
+    run_stream_with_retry(
+        store,
+        adapter,
+        assistant_message_id,
+        request,
+        cancel,
+        None::<fn() -> std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,
+        emit,
+    )
+    .await
+}
+
+/// Like [`run_stream`], but if `retry_on_auth` is `Some` and the initial `adapter.stream(...)`
+/// fails with [`ErrorKind::Auth`] (401/403) before any delta is emitted, invokes
+/// `retry_on_auth` to obtain a refreshed adapter and retries once.
+pub async fn run_stream_with_retry<F, Fut>(
+    store: &dyn ReplyStore,
+    adapter: &dyn ProviderAdapter,
+    assistant_message_id: &str,
+    request: ChatRequest,
+    cancel: CancellationToken,
+    retry_on_auth: Option<F>,
+    mut emit: impl FnMut(ChatEvent) + Send,
+) -> StreamOutcome
+where
+    F: FnOnce() -> Fut + Send,
+    Fut: std::future::Future<Output = AppResult<Box<dyn ProviderAdapter>>> + Send,
+{
     let mut content = String::new();
     let mut usage = None;
     let mut last_persist = Instant::now();
 
     let result: AppResult<()> = async {
-        let mut stream = tokio::select! {
+        let initial = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(()),
-            s = adapter.stream(request, cancel.clone()) => s?,
+            s = adapter.stream(request.clone(), cancel.clone()) => s,
+        };
+        let mut _refreshed_adapter: Option<Box<dyn ProviderAdapter>> = None;
+        let mut stream = match initial {
+            Ok(s) => s,
+            Err(e) if e.kind == ErrorKind::Auth => {
+                if let Some(refresh_fn) = retry_on_auth {
+                    let new_adapter = refresh_fn().await?;
+                    _refreshed_adapter = Some(new_adapter);
+                    let ref_adapter = _refreshed_adapter.as_deref().expect("just set");
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Ok(()),
+                        s = ref_adapter.stream(request, cancel.clone()) => s?,
+                    }
+                } else {
+                    return Err(e);
+                }
+            }
+            Err(e) => return Err(e),
         };
         loop {
             let next = tokio::select! {

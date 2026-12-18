@@ -1,10 +1,37 @@
-mod db;
+pub mod commands;
+pub mod contract;
+pub mod credential;
+pub mod db;
+pub mod provider;
+pub mod repo;
+pub mod runtime;
 
-use std::sync::Mutex;
+use contract::CredentialStore;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use tauri::Manager;
+use tokio_util::sync::CancellationToken;
+
+/// Service name of the Windows Credential Manager entries holding API keys.
+pub const CREDENTIAL_SERVICE: &str = "MuseCanvas";
 
 pub struct AppState {
     pub db: Mutex<rusqlite::Connection>,
+    pub creds: Arc<dyn CredentialStore>,
+    pub http: reqwest::Client,
+    /// In-flight chat requests: `request_id -> cancel token`.
+    pub inflight: Mutex<HashMap<String, CancellationToken>>,
+}
+
+impl AppState {
+    pub fn new(conn: rusqlite::Connection, creds: Arc<dyn CredentialStore>) -> Self {
+        Self {
+            db: Mutex::new(conn),
+            creds,
+            http: reqwest::Client::new(),
+            inflight: Mutex::new(HashMap::new()),
+        }
+    }
 }
 
 /// Reports the schema version so the frontend can confirm the database is ready.
@@ -20,10 +47,31 @@ pub fn run() {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
             let conn = db::open(&dir.join("musecanvas.db"))?;
-            app.manage(AppState { db: Mutex::new(conn) });
+            let creds = Arc::new(credential::KeyringCredentialStore::new(CREDENTIAL_SERVICE));
+            app.manage(AppState::new(conn, creds));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![db_status])
+        .invoke_handler(tauri::generate_handler![
+            db_status,
+            commands::conversation::conversation_list,
+            commands::conversation::conversation_create,
+            commands::conversation::conversation_rename,
+            commands::conversation::conversation_delete,
+            commands::conversation::message_list,
+            commands::provider::provider_list,
+            commands::provider::provider_create,
+            commands::provider::provider_update,
+            commands::provider::provider_delete,
+            commands::provider::provider_set_key,
+            commands::provider::provider_clear_key,
+            commands::provider::provider_fetch_models,
+            commands::provider::model_list,
+            commands::provider::model_add,
+            commands::provider::model_delete,
+            commands::chat::chat_send,
+            commands::chat::chat_retry,
+            commands::chat::chat_cancel,
+        ])
         .run(tauri::generate_context!())
         .expect("error while running MuseCanvas");
 }

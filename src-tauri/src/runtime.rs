@@ -27,6 +27,12 @@ use tokio_util::sync::CancellationToken;
 
 /// Title given to conversations created without one (see `conversation_create`).
 pub const DEFAULT_TITLE: &str = "New chat";
+/// Localized default title used by the Chinese UI.
+pub const DEFAULT_TITLE_ZH: &str = "新会话";
+
+fn is_default_title(title: &str) -> bool {
+    matches!(title, DEFAULT_TITLE | DEFAULT_TITLE_ZH)
+}
 /// Maximum length (in chars) of a title derived from the first user message.
 pub const AUTO_TITLE_MAX_CHARS: usize = 30;
 /// Minimum interval between streaming writes of the assistant message.
@@ -110,7 +116,7 @@ pub fn begin_send(
         Some(&target.model.id),
     )?;
     repo::conversation::touch(&tx, conversation_id)?;
-    if first_exchange && conversation.title == DEFAULT_TITLE {
+    if first_exchange && is_default_title(&conversation.title) {
         if let Some(title) = auto_title(content) {
             repo::conversation::rename(&tx, conversation_id, &title)?;
         }
@@ -717,6 +723,14 @@ mod tests {
         let conv = repo::conversation::create(&f.db.lock().unwrap(), "My title").unwrap().id;
         f.send(&conv, "hello");
         assert_eq!(repo::conversation::get(&f.db.lock().unwrap(), &conv).unwrap().title, "My title");
+    }
+
+    #[test]
+    fn db_zh_default_title_is_auto_titled() {
+        let f = fixture();
+        let conv = repo::conversation::create(&f.db.lock().unwrap(), DEFAULT_TITLE_ZH).unwrap().id;
+        f.send(&conv, "  你好，MuseCanvas  ");
+        assert_eq!(repo::conversation::get(&f.db.lock().unwrap(), &conv).unwrap().title, "你好，MuseCanvas");
     }
 
     #[test]

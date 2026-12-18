@@ -1,4 +1,4 @@
-// Dev-only in-memory stand-in for `./api`, used when `pnpm dev` runs in a plain
+// Dev-only in-memory stand-in for `./api`, used when `bun run dev` runs in a plain
 // browser. Never imported in production (see ./backend.ts).
 //
 // Handy triggers: a message containing `/error` fails mid-stream with a

@@ -31,6 +31,7 @@ export interface State {
 
 const MODEL_KEY = 'muse-model'
 export const DEFAULT_TITLE = '新会话'
+const isDefaultTitle = (title: string) => title === DEFAULT_TITLE || title === 'New chat'
 
 let state: State = {
   view: 'chat',
@@ -162,7 +163,7 @@ export function selectConversation(id: string) {
   if (!state.messages[id]) void loadMessages(id)
 }
 
-export async function createConversation(title?: string): Promise<Conversation | null> {
+export async function createConversation(title: string = DEFAULT_TITLE): Promise<Conversation | null> {
   try {
     const c = await api.conversationCreate(title)
     set((s) => ({
@@ -182,7 +183,7 @@ export async function createConversation(title?: string): Promise<Conversation |
 export async function newConversation() {
   const s = state
   const active = s.conversations.find((c) => c.id === s.activeId)
-  if (active && (s.messages[active.id]?.length ?? 0) === 0 && active.title === DEFAULT_TITLE) {
+  if (active && (s.messages[active.id]?.length ?? 0) === 0 && isDefaultTitle(active.title)) {
     set({ view: 'chat' })
     return
   }
@@ -336,7 +337,7 @@ export async function send(content: string) {
     conv = (await createConversation(snippet(text))) ?? undefined
     if (!conv) return
     conversationId = conv.id
-  } else if ((state.messages[conv.id]?.length ?? 0) === 0 && conv.title === DEFAULT_TITLE) {
+  } else if ((state.messages[conv.id]?.length ?? 0) === 0 && isDefaultTitle(conv.title)) {
     void renameConversation(conv.id, snippet(text))
   }
   const cid = conversationId!

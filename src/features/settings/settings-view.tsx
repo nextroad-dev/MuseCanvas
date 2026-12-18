@@ -186,6 +186,9 @@ function ProviderForm({ provider, onSaved }: { provider?: Provider; onSaved: (p:
         if (Object.keys(patch).length > 0) p = await api.providerUpdate(provider.id, patch)
         if (key) p = await api.providerSetKey(provider.id, key)
       }
+      setName(p.name)
+      setProtocol(p.protocol)
+      setBaseUrl(p.baseUrl)
       setApiKey('')
       upsertProvider(p)
       setSaved(true)

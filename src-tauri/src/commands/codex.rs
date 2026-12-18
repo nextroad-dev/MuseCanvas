@@ -1,44 +1,57 @@
-//! Codex OAuth Tauri commands (Phase 0 stubs; implemented in Phase 1).
+//! Codex OAuth Tauri commands.
 
-use crate::contract::{AppError, AppResult, CodexAuthStart, CodexAuthStatus, Provider};
+use crate::auth::codex::{self, CodexOAuthConfig};
+use crate::contract::{AppResult, CodexAuthStart, CodexAuthStatus, Provider};
 use crate::AppState;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
+use tauri_plugin_opener::OpenerExt;
 
 #[tauri::command]
 pub async fn codex_login_start(
-    _app: AppHandle,
-    _state: State<'_, AppState>,
-    _provider_id: Option<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    provider_id: Option<String>,
 ) -> AppResult<CodexAuthStart> {
-    Err(AppError::not_implemented())
+    let (started, listener, cancel) =
+        codex::start_login(&state, CodexOAuthConfig::default(), provider_id).await?;
+    if let Some(listener) = listener {
+        let app_handle = app.clone();
+        let login_id = started.login_id.clone();
+        tauri::async_runtime::spawn(async move {
+            let state = app_handle.state::<AppState>();
+            codex::run_loopback_listener(listener, &state, login_id, cancel).await;
+        });
+    }
+    let _ = app.opener().open_url(&started.auth_url, None::<&str>);
+    Ok(started)
 }
 
 #[tauri::command]
 pub fn codex_login_status(
-    _state: State<'_, AppState>,
-    _login_id: String,
+    state: State<'_, AppState>,
+    login_id: String,
 ) -> AppResult<CodexAuthStatus> {
-    Err(AppError::not_implemented())
+    codex::login_status(&state, &login_id)
 }
 
 #[tauri::command]
 pub async fn codex_login_complete_url(
-    _state: State<'_, AppState>,
-    _login_id: String,
-    _callback_url: String,
+    state: State<'_, AppState>,
+    login_id: String,
+    callback_url: String,
 ) -> AppResult<Provider> {
-    Err(AppError::not_implemented())
+    codex::complete_login_url(&state, &login_id, &callback_url).await
 }
 
 #[tauri::command]
-pub fn codex_login_cancel(_state: State<'_, AppState>, _login_id: String) -> AppResult<()> {
-    Err(AppError::not_implemented())
+pub fn codex_login_cancel(state: State<'_, AppState>, login_id: String) -> AppResult<()> {
+    codex::cancel_login(&state, &login_id)
 }
 
 #[tauri::command]
 pub async fn codex_logout(
-    _state: State<'_, AppState>,
-    _provider_id: String,
+    state: State<'_, AppState>,
+    provider_id: String,
 ) -> AppResult<Provider> {
-    Err(AppError::not_implemented())
+    codex::logout(&state, &provider_id)
 }

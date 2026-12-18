@@ -86,9 +86,6 @@ export function SettingsModal() {
                   : 'text-muted-foreground hover:bg-tonal-hover hover:text-foreground',
               )}
             >
-              {current.kind === 'appearance' && (
-                <span aria-hidden="true" className="absolute inset-y-1.5 left-0 w-[3px] rounded-pill bg-primary" />
-              )}
               <PaletteIcon className={iconSize.sm} aria-hidden="true" />
               <span className="min-w-0 flex-1 truncate">外观与阅读</span>
             </button>
@@ -116,9 +113,6 @@ export function SettingsModal() {
                           : 'text-muted-foreground hover:bg-tonal-hover hover:text-foreground',
                       )}
                     >
-                      {active && (
-                        <span aria-hidden="true" className="absolute inset-y-1.5 left-0 w-[3px] rounded-pill bg-primary" />
-                      )}
                       <ProviderIcon presetId={p.presetId} protocol={p.protocol} size="sm" />
                       <span className="min-w-0 flex-1 truncate">{p.name}</span>
                       <span className={cn('shrink-0 text-[11px]', status.active ? 'text-success' : 'text-muted-foreground')}>
@@ -140,9 +134,6 @@ export function SettingsModal() {
                   : 'text-muted-foreground hover:bg-tonal-hover hover:text-foreground',
               )}
             >
-              {current.kind === 'new' && (
-                <span aria-hidden="true" className="absolute inset-y-1.5 left-0 w-[3px] rounded-pill bg-primary" />
-              )}
               <PlusIcon weight="bold" className={iconSize.sm} aria-hidden="true" />
               添加厂商
             </button>

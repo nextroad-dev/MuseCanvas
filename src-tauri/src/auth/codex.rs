@@ -253,26 +253,58 @@ fn persist_codex_login(
         repo::now_ms(),
     );
 
-    let rec = {
+    let (rec, created_new) = {
         let conn = lock_db(state)?;
         let existing = match target_provider_id {
             Some(pid) => Some(repo::provider::get(&conn, pid)?),
             None => repo::provider::find_by_preset(&conn, CODEX_PRESET_ID)?,
         };
-        let rec = match existing {
-            Some(r) => r,
-            None => repo::provider::create(
-                &conn,
-                &NewProvider {
-                    name: CODEX_DEFAULT_NAME.to_owned(),
-                    protocol: Protocol::OpenAiResponses,
-                    base_url: cfg.codex_base_url.clone(),
-                    preset_id: Some(CODEX_PRESET_ID.to_owned()),
-                    api_key: None,
-                    auth_mode: Some(AuthMode::CodexOAuth),
-                },
-            )?,
-        };
+        match existing {
+            Some(r) => (r, false),
+            None => (
+                repo::provider::create(
+                    &conn,
+                    &NewProvider {
+                        name: CODEX_DEFAULT_NAME.to_owned(),
+                        protocol: Protocol::OpenAiResponses,
+                        base_url: cfg.codex_base_url.clone(),
+                        preset_id: Some(CODEX_PRESET_ID.to_owned()),
+                        api_key: None,
+                        auth_mode: Some(AuthMode::CodexOAuth),
+                    },
+                )?,
+                true,
+            ),
+        }
+    };
+
+    if let Err(e) = state
+        .creds
+        .set(&codex_access_key(&rec.id), &tokens.access_token)
+    {
+        if created_new {
+            let _ = state.creds.delete(&codex_access_key(&rec.id));
+            if let Ok(conn) = lock_db(state) {
+                let _ = repo::provider::delete(&conn, &rec.id);
+            }
+        }
+        return Err(e);
+    }
+    if let Some(rt) = tokens.refresh_token.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Err(e) = state.creds.set(&codex_refresh_key(&rec.id), rt) {
+            if created_new {
+                let _ = state.creds.delete(&codex_access_key(&rec.id));
+                let _ = state.creds.delete(&codex_refresh_key(&rec.id));
+                if let Ok(conn) = lock_db(state) {
+                    let _ = repo::provider::delete(&conn, &rec.id);
+                }
+            }
+            return Err(e);
+        }
+    }
+
+    let updated = {
+        let conn = lock_db(state)?;
         let updated = repo::provider::set_account_meta(&conn, &rec.id, Some(&meta))?;
         if repo::model::list_for_provider(&conn, &updated.id)?.is_empty() {
             for &model_id in CODEX_DEFAULT_MODELS {
@@ -282,14 +314,7 @@ fn persist_codex_login(
         updated
     };
 
-    state
-        .creds
-        .set(&codex_access_key(&rec.id), &tokens.access_token)?;
-    if let Some(rt) = tokens.refresh_token.as_deref().filter(|s| !s.trim().is_empty()) {
-        state.creds.set(&codex_refresh_key(&rec.id), rt)?;
-    }
-
-    Ok(rec.into_provider(true))
+    Ok(updated.into_provider(true))
 }
 
 fn parse_callback_query(callback_url: &str) -> AppResult<(Option<String>, Option<String>, Option<String>)> {
@@ -1107,5 +1132,103 @@ mod tests {
         assert_eq!(mock.token_calls.load(Ordering::SeqCst), 1);
         assert!(events.iter().any(|e| matches!(e, ChatEvent::Done)));
         assert!(!events.iter().any(|e| matches!(e, ChatEvent::Error { .. })));
+    }
+
+    #[test]
+    fn persist_codex_login_chunks_large_jwt_under_windows_utf16_limit() {
+        use crate::contract::CredentialStore;
+        use crate::credential::ChunkedStore;
+
+        struct WinLimited(InMemoryCredentialStore);
+        impl CredentialStore for WinLimited {
+            fn set(&self, key: &str, secret: &str) -> AppResult<()> {
+                if secret.encode_utf16().count() * 2 > 2560 {
+                    return Err(AppError::internal("UTF-16 limit exceeded"));
+                }
+                self.0.set(key, secret)
+            }
+            fn get(&self, key: &str) -> AppResult<Option<String>> {
+                self.0.get(key)
+            }
+            fn delete(&self, key: &str) -> AppResult<()> {
+                self.0.delete(key)
+            }
+        }
+
+        let creds = Arc::new(ChunkedStore::new(WinLimited(InMemoryCredentialStore::new())));
+        let state = AppState::new(repo::test_conn(), creds.clone());
+        let access_jwt = format!("eyJ{}", "x".repeat(2397));
+        let refresh_tok = format!("rt_{}", "r".repeat(1797));
+        let id_jwt = fake_jwt(json!({
+            "email": "longjwt@example.com",
+            "https://api.openai.com/auth": {
+                "chatgpt_plan_type": "plus",
+                "chatgpt_account_id": "acct_long"
+            }
+        }));
+
+        let provider = persist_codex_login(
+            &state,
+            &CodexOAuthConfig::default(),
+            None,
+            TokenResponse {
+                access_token: access_jwt.clone(),
+                refresh_token: Some(refresh_tok.clone()),
+                id_token: Some(id_jwt),
+                expires_in: Some(3600),
+            },
+        )
+        .unwrap();
+
+        assert!(provider.has_key);
+        assert_eq!(
+            provider.account_meta.as_ref().and_then(|m| m.email.as_deref()),
+            Some("longjwt@example.com")
+        );
+        assert_eq!(
+            creds.get(&codex_access_key(&provider.id)).unwrap().as_deref(),
+            Some(access_jwt.as_str())
+        );
+        assert_eq!(
+            creds.get(&codex_refresh_key(&provider.id)).unwrap().as_deref(),
+            Some(refresh_tok.as_str())
+        );
+        let models = repo::model::list_for_provider(&lock_db(&state).unwrap(), &provider.id).unwrap();
+        assert_eq!(models.len(), CODEX_DEFAULT_MODELS.len());
+    }
+
+    #[test]
+    fn persist_codex_login_rolls_back_new_provider_on_cred_failure() {
+        use crate::contract::CredentialStore;
+
+        struct FailingStore;
+        impl CredentialStore for FailingStore {
+            fn set(&self, _key: &str, _secret: &str) -> AppResult<()> {
+                Err(AppError::internal("simulated keyring failure"))
+            }
+            fn get(&self, _key: &str) -> AppResult<Option<String>> {
+                Ok(None)
+            }
+            fn delete(&self, _key: &str) -> AppResult<()> {
+                Ok(())
+            }
+        }
+
+        let state = AppState::new(repo::test_conn(), Arc::new(FailingStore));
+        let err = persist_codex_login(
+            &state,
+            &CodexOAuthConfig::default(),
+            None,
+            TokenResponse {
+                access_token: "access".into(),
+                refresh_token: Some("refresh".into()),
+                id_token: None,
+                expires_in: Some(3600),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Internal);
+        let providers = repo::provider::list(&lock_db(&state).unwrap()).unwrap();
+        assert!(providers.is_empty());
     }
 }

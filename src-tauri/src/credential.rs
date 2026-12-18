@@ -2,14 +2,19 @@
 //! Entries: service = [`KeyringCredentialStore::service`], user = key id.
 //! Secrets never appear in error messages.
 //!
-//! Windows `CredWriteW` enforces a ~2560-byte limit per entry, so [`ChunkedStore`]
-//! transparently splits secrets larger than [`CHUNK_LIMIT`] bytes across
-//! `{key}#0`, `{key}#1`, ... with a `"{CHUNK_PREFIX}{N}"` header at `{key}`.
+//! Windows `CredWriteW` enforces a 2560-byte limit per entry on the UTF-16LE
+//! encoded password (`password.encode_utf16().count() * 2 <= 2560`), so
+//! [`ChunkedStore`] transparently splits secrets exceeding [`CHUNK_LIMIT`] bytes
+//! (in either UTF-8 or UTF-16LE) across `{key}#0`, `{key}#1`, ... with a
+//! `"{CHUNK_PREFIX}{N}"` header at `{key}`.
 
 use crate::contract::{AppError, AppResult, CredentialStore};
 use keyring::Entry;
 
-pub const CHUNK_LIMIT: usize = 1800;
+/// Maximum encoded bytes per chunk in *both* UTF-8 and UTF-16LE (512-byte safety
+/// margin below Windows `CRED_MAX_CREDENTIAL_BLOB_SIZE` of 2560 bytes: at most
+/// 1024 ASCII/BMP chars or 512 surrogate-pair characters per chunk).
+pub const CHUNK_LIMIT: usize = 2048;
 const CHUNK_PREFIX: &str = "__mc_chunked__:";
 
 fn chunk_key(key: &str, index: usize) -> String {
@@ -20,17 +25,37 @@ fn parse_chunk_count(header: &str) -> Option<usize> {
     header.strip_prefix(CHUNK_PREFIX)?.parse::<usize>().ok()
 }
 
-/// Splits `s` into slices of at most `max_bytes` bytes on valid UTF-8 char boundaries.
-fn split_utf8_chunks(s: &str, max_bytes: usize) -> Vec<&str> {
+fn utf16_byte_len(s: &str) -> usize {
+    s.encode_utf16().count() * 2
+}
+
+fn fits_single_entry(s: &str) -> bool {
+    s.len() <= CHUNK_LIMIT && utf16_byte_len(s) <= CHUNK_LIMIT
+}
+
+/// Splits `s` into slices on valid char boundaries where each slice fits within
+/// `max_bytes` in both UTF-8 and UTF-16LE byte length.
+fn split_chunks(s: &str, max_bytes: usize) -> Vec<&str> {
     let mut chunks = Vec::new();
     let mut start = 0;
-    while start < s.len() {
-        let mut end = (start + max_bytes).min(s.len());
-        while end > start && !s.is_char_boundary(end) {
-            end -= 1;
+    let mut utf8_bytes = 0usize;
+    let mut utf16_bytes = 0usize;
+
+    for (idx, ch) in s.char_indices() {
+        let c_utf8 = ch.len_utf8();
+        let c_utf16 = ch.len_utf16() * 2;
+        if idx > start && (utf8_bytes + c_utf8 > max_bytes || utf16_bytes + c_utf16 > max_bytes) {
+            chunks.push(&s[start..idx]);
+            start = idx;
+            utf8_bytes = 0;
+            utf16_bytes = 0;
         }
-        chunks.push(&s[start..end]);
-        start = end;
+        utf8_bytes += c_utf8;
+        utf16_bytes += c_utf16;
+    }
+
+    if start < s.len() {
+        chunks.push(&s[start..]);
     }
     chunks
 }
@@ -62,7 +87,7 @@ impl<S: CredentialStore> ChunkedStore<S> {
 impl<S: CredentialStore> CredentialStore for ChunkedStore<S> {
     fn set(&self, key: &str, secret: &str) -> AppResult<()> {
         let prev_chunks = self.prev_chunk_count(key)?;
-        if secret.len() <= CHUNK_LIMIT {
+        if fits_single_entry(secret) {
             self.inner.set(key, secret)?;
             for i in 0..prev_chunks {
                 self.inner.delete(&chunk_key(key, i))?;
@@ -70,7 +95,7 @@ impl<S: CredentialStore> CredentialStore for ChunkedStore<S> {
             return Ok(());
         }
 
-        let chunks = split_utf8_chunks(secret, CHUNK_LIMIT);
+        let chunks = split_chunks(secret, CHUNK_LIMIT);
         for (i, chunk) in chunks.iter().enumerate() {
             self.inner.set(&chunk_key(key, i), chunk)?;
         }
@@ -214,18 +239,21 @@ mod tests {
         store.set("p", &long_a).unwrap();
         assert!(store.inner().get("p#2").unwrap().is_some());
 
-        // Overwrite with shorter chunked secret (2 chunks instead of 3)
+        // Overwrite with shorter chunked secret (2 chunks instead of 4)
         let long_b = "b".repeat(2000);
         store.set("p", &long_b).unwrap();
         assert_eq!(store.get("p").unwrap().as_deref(), Some(long_b.as_str()));
         assert!(store.inner().get("p#1").unwrap().is_some());
         assert_eq!(store.inner().get("p#2").unwrap(), None);
+        assert_eq!(store.inner().get("p#3").unwrap(), None);
 
         // Overwrite with short secret
         store.set("p", "short").unwrap();
         assert_eq!(store.get("p").unwrap().as_deref(), Some("short"));
         assert_eq!(store.inner().get("p#0").unwrap(), None);
         assert_eq!(store.inner().get("p#1").unwrap(), None);
+        assert_eq!(store.inner().get("p#2").unwrap(), None);
+        assert_eq!(store.inner().get("p#3").unwrap(), None);
     }
 
     #[test]
@@ -236,6 +264,7 @@ mod tests {
         assert!(store.inner().get("p#0").unwrap().is_some());
         assert!(store.inner().get("p#1").unwrap().is_some());
         assert!(store.inner().get("p#2").unwrap().is_some());
+        assert!(store.inner().get("p#3").unwrap().is_some());
 
         store.delete("p").unwrap();
         assert_eq!(store.get("p").unwrap(), None);
@@ -243,6 +272,68 @@ mod tests {
         assert_eq!(store.inner().get("p#0").unwrap(), None);
         assert_eq!(store.inner().get("p#1").unwrap(), None);
         assert_eq!(store.inner().get("p#2").unwrap(), None);
+        assert_eq!(store.inner().get("p#3").unwrap(), None);
+    }
+
+    /// Simulates Windows `keyring` `CRED_MAX_CREDENTIAL_BLOB_SIZE` (2560 UTF-16LE bytes).
+    struct WindowsUtf16LimitedStore {
+        inner: InMemoryCredentialStore,
+    }
+
+    impl WindowsUtf16LimitedStore {
+        fn new() -> Self {
+            Self {
+                inner: InMemoryCredentialStore::new(),
+            }
+        }
+    }
+
+    impl CredentialStore for WindowsUtf16LimitedStore {
+        fn set(&self, key: &str, secret: &str) -> AppResult<()> {
+            if secret.encode_utf16().count() * 2 > 2560 {
+                return Err(AppError::internal(
+                    "credential store: Attribute 'password encoded as UTF-16' is longer than platform limit of 2560 chars",
+                ));
+            }
+            self.inner.set(key, secret)
+        }
+
+        fn get(&self, key: &str) -> AppResult<Option<String>> {
+            self.inner.get(key)
+        }
+
+        fn delete(&self, key: &str) -> AppResult<()> {
+            self.inner.delete(key)
+        }
+    }
+
+    #[test]
+    fn chunked_respects_windows_utf16_2560_byte_limit() {
+        let store = ChunkedStore::new(WindowsUtf16LimitedStore::new());
+        let cases = [
+            "a".repeat(1280),
+            "b".repeat(1281),
+            // Exact interval (1281..=1800) that previously bypassed UTF-8-only chunking
+            format!("eyJ{}", "c".repeat(1597)),
+            format!("eyJ{}", "d".repeat(3997)),
+            "笑".repeat(1000),
+            "🔑".repeat(900),
+        ];
+
+        for (idx, secret) in cases.iter().enumerate() {
+            let key = format!("win-{idx}");
+            store.set(&key, secret).unwrap();
+            assert_eq!(store.get(&key).unwrap().as_deref(), Some(secret.as_str()));
+        }
+
+        // Overwrite long secret with a short one and verify cleanup
+        store.set("win-3", "short").unwrap();
+        assert_eq!(store.get("win-3").unwrap().as_deref(), Some("short"));
+        assert_eq!(store.inner().get("win-3#0").unwrap(), None);
+
+        store.delete("win-2").unwrap();
+        assert_eq!(store.get("win-2").unwrap(), None);
+        assert_eq!(store.inner().get("win-2#0").unwrap(), None);
     }
 
     /// Touches the real Windows Credential Manager; run with `cargo test -- --ignored`.
@@ -256,6 +347,11 @@ mod tests {
         assert_eq!(store.get(&id).unwrap().as_deref(), Some("sk-one"));
         store.set(&id, "sk-two").unwrap();
         assert_eq!(store.get(&id).unwrap().as_deref(), Some("sk-two"));
+
+        let long_jwt = format!("eyJ{}", "a".repeat(2997));
+        store.set(&id, &long_jwt).unwrap();
+        assert_eq!(store.get(&id).unwrap().as_deref(), Some(long_jwt.as_str()));
+
         store.delete(&id).unwrap();
         store.delete(&id).unwrap();
         assert_eq!(store.get(&id).unwrap(), None);

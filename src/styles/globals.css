@@ -24,7 +24,7 @@
  *   main action              -> primary (ink solid). NEVER a green solid button:
  *                               brand green is reserved for the logo and for status
  *                               graphics/text, per "不要将绿色提升为默认品牌主色".
- *   selection / current      -> tonal-selected + a 3px primary bar, not brand green
+ *   selection / current      -> tonal-selected + font-medium (no left edge bar), not brand green
  *   neutral hover            -> tonal-hover        pressed -> tonal-active
  *   semantic status          -> success|warning|danger|info (+ -soft + -border)
  *   control outlines         -> border-control (>= 3:1 on surface); focus -> border-focus
@@ -67,7 +67,7 @@
   --color-on-info: #ffffff;
 
   /* --- Lines --- */
-  --color-border: #e5e5dd;
+  --color-border: #dcdcd2;
   --color-border-control: #85857e;
   --color-border-focus: #1a1a18;
   --color-border-strong: #4a4a44;
@@ -204,7 +204,7 @@
   /* `max-w-*` / `w-*` sizes generated from --container-* */
   --container-content: 1200px;
   --container-form: 600px;
-  --container-reading: 72ch;
+  --container-reading: 48rem;
   --container-sidebar: 240px;
   --container-sidebar-collapsed: 52px;
   /* Settings modal left group nav */
@@ -582,7 +582,7 @@ textarea,
     --container-reading: 60ch;
   }
   :root[data-reading-width='default'] {
-    --container-reading: 72ch;
+    --container-reading: 48rem;
   }
   :root[data-reading-width='wide'] {
     --container-reading: 96ch;

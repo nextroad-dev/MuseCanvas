@@ -68,13 +68,9 @@ export function App() {
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-canvas text-foreground select-none">
-      <Titlebar
-        collapsed={collapsed}
-        onToggleSidebar={() => setCollapsed((v) => !v)}
-        onNewConversation={() => void newConversation()}
-      />
+      <Titlebar />
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        <Sidebar collapsed={collapsed} />
+        <Sidebar collapsed={collapsed} onToggleCollapse={() => setCollapsed((v) => !v)} />
         <div ref={mainRef} className="flex min-w-0 flex-1 overflow-hidden">
           <ChatPane />
           {showPanel && (

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { ChatCircleIcon, GearSixIcon, PencilSimpleIcon, PlusIcon, TrashIcon } from '@phosphor-icons/react'
+import { ChatCircleIcon, GearSixIcon, PencilSimpleIcon, PlusIcon, SidebarSimpleIcon, TrashIcon } from '@phosphor-icons/react'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { controlSquare, iconSize } from '@/components/ui/size'
 import { ThemeToggle } from '@/components/ui/theme-toggle'
@@ -17,7 +17,14 @@ import {
 
 interface SidebarProps {
   collapsed: boolean
+  onToggleCollapse: () => void
 }
+
+const sidebarIconButton = cn(
+  'inline-flex items-center justify-center rounded-control text-muted-foreground',
+  'hover:bg-tonal-hover hover:text-foreground active:bg-tonal-active motion-press',
+  controlSquare.sm,
+)
 
 const rowAction = cn(
   'inline-flex items-center justify-center rounded-control text-muted-foreground',
@@ -25,7 +32,7 @@ const rowAction = cn(
   controlSquare.xs,
 )
 
-export function Sidebar({ collapsed }: SidebarProps) {
+export function Sidebar({ collapsed, onToggleCollapse }: SidebarProps) {
   const conversations = useStore((s) => s.conversations)
   const activeId = useStore((s) => s.activeId)
   const settingsOpen = useStore((s) => s.settingsOpen)
@@ -41,6 +48,47 @@ export function Sidebar({ collapsed }: SidebarProps) {
         collapsed ? 'w-(--layout-sidebar-collapsed)' : 'w-(--layout-sidebar)',
       )}
     >
+      {collapsed ? (
+        <div className="flex flex-col items-center gap-1.5 px-2 pt-2.5 pb-1">
+          <img
+            src="/logo-mark.png"
+            alt="MuseCanvas"
+            title="MuseCanvas"
+            className="h-(--icon-lg) w-(--icon-lg) shrink-0 object-contain"
+          />
+          <button
+            type="button"
+            onClick={onToggleCollapse}
+            aria-label="展开边栏"
+            title="展开边栏 (Ctrl+B)"
+            className={sidebarIconButton}
+          >
+            <SidebarSimpleIcon weight="bold" className={iconSize.sm} aria-hidden="true" />
+          </button>
+        </div>
+      ) : (
+        <div className="flex items-center justify-between gap-2 px-3 pt-2.5 pb-1">
+          <div className="flex min-w-0 items-center gap-2">
+            <img
+              src="/logo-mark.png"
+              alt=""
+              aria-hidden="true"
+              className="h-(--icon-lg) w-(--icon-lg) shrink-0 object-contain"
+            />
+            <span className="truncate text-sm font-medium tracking-tight text-foreground">MuseCanvas</span>
+          </div>
+          <button
+            type="button"
+            onClick={onToggleCollapse}
+            aria-label="折叠边栏"
+            title="折叠边栏 (Ctrl+B)"
+            className={sidebarIconButton}
+          >
+            <SidebarSimpleIcon weight="bold" className={iconSize.sm} aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
       <div className={cn('p-2', collapsed && 'flex justify-center')}>
         <button
           type="button"
@@ -155,7 +203,6 @@ function ConversationRow({ conversation: c, active, collapsed, editing, onEdit, 
             collapsed ? 'justify-center px-0' : 'pr-14',
           )}
         >
-          {active && <span aria-hidden="true" className="absolute inset-y-1.5 left-0 w-[3px] rounded-pill bg-primary" />}
           <ChatCircleIcon
             weight={streaming ? 'fill' : 'regular'}
             className={cn(iconSize.sm, 'shrink-0', streaming && 'animate-pulse')}

@@ -1,34 +1,15 @@
 import { useEffect, useState } from 'react'
-import {
-  CopySimpleIcon,
-  MinusIcon,
-  NotePencilIcon,
-  SidebarSimpleIcon,
-  SquareIcon,
-  XIcon,
-} from '@phosphor-icons/react'
+import { CopySimpleIcon, MinusIcon, SquareIcon, XIcon } from '@phosphor-icons/react'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { controlSquare, iconSize } from '@/components/ui/size'
+import { iconSize } from '@/components/ui/size'
 import { cn } from '@/lib/cn'
 import { isTauriDesktop } from '@/lib/desktop'
 import { isStreaming, useStore } from '@/state/store'
 
-interface TitlebarProps {
-  collapsed: boolean
-  onToggleSidebar: () => void
-  onNewConversation: () => void
-}
-
-const barIconButton = cn(
-  'inline-flex items-center justify-center rounded-control text-muted-foreground',
-  'hover:bg-tonal-hover hover:text-foreground active:bg-tonal-active motion-press',
-  controlSquare.sm,
-)
-
 const captionButton =
   'inline-flex h-full w-11 items-center justify-center text-muted-foreground transition-colors'
 
-export function Titlebar({ collapsed, onToggleSidebar, onNewConversation }: TitlebarProps) {
+export function Titlebar() {
   const activeId = useStore((s) => s.activeId)
   const conversation = useStore((s) => s.conversations.find((c) => c.id === s.activeId))
   const streaming = useStore((s) => isStreaming(s, activeId))
@@ -82,40 +63,8 @@ export function Titlebar({ collapsed, onToggleSidebar, onNewConversation }: Titl
       data-tauri-drag-region
       className="flex h-(--layout-titlebar) shrink-0 items-center border-b border-border bg-tonal select-none"
     >
-      {/* Left brand + sidebar/new quick controls */}
-      <div className="flex shrink-0 items-center gap-1.5 pl-3 pr-2">
-        <img
-          src="/favicon.png"
-          alt=""
-          aria-hidden="true"
-          data-tauri-drag-region
-          className="h-(--icon-sm) w-(--icon-sm) shrink-0 rounded-control object-contain"
-        />
-        <span data-tauri-drag-region className="mr-1.5 text-xs font-medium tracking-tight text-foreground">
-          MuseCanvas
-        </span>
-        <button
-          type="button"
-          onClick={onToggleSidebar}
-          aria-label={collapsed ? '展开边栏' : '折叠边栏'}
-          title={collapsed ? '展开边栏 (Ctrl+B)' : '折叠边栏 (Ctrl+B)'}
-          className={barIconButton}
-        >
-          <SidebarSimpleIcon weight="bold" className={iconSize.sm} aria-hidden="true" />
-        </button>
-        <button
-          type="button"
-          onClick={onNewConversation}
-          aria-label="新建会话"
-          title="新建会话 (Ctrl+N)"
-          className={barIconButton}
-        >
-          <NotePencilIcon weight="bold" className={iconSize.sm} aria-hidden="true" />
-        </button>
-      </div>
-
-      {/* Center draggable title region */}
-      <div data-tauri-drag-region className="flex h-full min-w-0 flex-1 items-center gap-2 px-3">
+      {/* Left-aligned draggable title region */}
+      <div data-tauri-drag-region className="flex h-full min-w-0 flex-1 items-center gap-2 pl-4 pr-3">
         <span className="pointer-events-none truncate text-xs font-medium text-foreground">
           {conversation?.title ?? '新会话'}
         </span>

@@ -86,10 +86,10 @@ export function ChatPane() {
         ) : messages.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 px-6 pb-12 text-center">
             <img
-              src="/favicon.png"
+              src="/logo-mark.png"
               alt=""
               aria-hidden="true"
-              className="mb-1 h-(--icon-xl) w-(--icon-xl) rounded-card object-contain opacity-(--opacity-muted)"
+              className="mb-1 h-(--icon-2xl) w-(--icon-2xl) object-contain opacity-(--opacity-muted)"
             />
             <h2 className="text-section">有什么可以帮你？</h2>
             <p className="text-xs text-muted-foreground">在下方输入消息开始对话 · Enter 发送 · Shift + Enter 换行</p>
@@ -130,10 +130,10 @@ function NoModelState() {
   return (
     <div className="flex h-full flex-col items-center justify-center gap-3 px-6 pb-12 text-center">
       <img
-        src="/favicon.png"
+        src="/logo-mark.png"
         alt=""
         aria-hidden="true"
-        className="h-(--icon-xl) w-(--icon-xl) rounded-card object-contain"
+        className="h-(--icon-2xl) w-(--icon-2xl) object-contain"
       />
       <div className="flex max-w-form flex-col items-center gap-1.5">
         <h2 className="text-subtitle">还没有可用的模型</h2>

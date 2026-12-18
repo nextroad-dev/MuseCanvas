@@ -93,10 +93,9 @@ export function ModelPicker({ groups, value, onChange }: ModelPickerProps) {
                     }}
                     className={cn(
                       'relative flex h-(--control-sm) w-full items-center gap-2 rounded-control px-3 text-left text-sm transition-colors',
-                      selected ? 'bg-tonal-selected text-foreground' : 'text-foreground hover:bg-tonal-hover',
+                      selected ? 'bg-tonal-selected font-medium text-foreground' : 'text-foreground hover:bg-tonal-hover',
                     )}
                   >
-                    {selected && <span aria-hidden="true" className="absolute inset-y-1.5 left-0 w-[3px] rounded-pill bg-primary" />}
                     <ModelIcon
                       remoteId={m.remoteId}
                       presetId={provider.presetId}

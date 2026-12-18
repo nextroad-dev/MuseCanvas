@@ -6,8 +6,6 @@ import { api } from '@/lib/backend'
 import type { AppError, ChatEvent, ChatSendResult, Conversation, Message, Model, Provider } from '@/lib/contract'
 import { isAppError } from '@/lib/contract'
 
-export type View = 'chat' | 'settings'
-
 interface Inflight {
   conversationId: string
   requestId: string | null
@@ -15,7 +13,7 @@ interface Inflight {
 }
 
 export interface State {
-  view: View
+  settingsOpen: boolean
   conversationsLoaded: boolean
   conversations: Conversation[]
   activeId: string | null
@@ -34,7 +32,7 @@ export const DEFAULT_TITLE = '新会话'
 const isDefaultTitle = (title: string) => title === DEFAULT_TITLE || title === 'New chat'
 
 let state: State = {
-  view: 'chat',
+  settingsOpen: false,
   conversationsLoaded: false,
   conversations: [],
   activeId: null,
@@ -107,8 +105,16 @@ export function isStreaming(s: Pick<State, 'inflight'>, conversationId: string |
 
 // ---- navigation
 
-export function setView(view: View) {
-  set({ view })
+export function openSettings() {
+  set({ settingsOpen: true })
+}
+
+export function closeSettings() {
+  set({ settingsOpen: false })
+}
+
+export function toggleSettings() {
+  set((s) => ({ settingsOpen: !s.settingsOpen }))
 }
 
 export function selectModel(id: string) {
@@ -159,7 +165,7 @@ export async function loadMessages(conversationId: string) {
 }
 
 export function selectConversation(id: string) {
-  set({ activeId: id, view: 'chat' })
+  set({ activeId: id, settingsOpen: false })
   if (!state.messages[id]) void loadMessages(id)
 }
 
@@ -170,7 +176,7 @@ export async function createConversation(title: string = DEFAULT_TITLE): Promise
       conversations: [c, ...s.conversations.filter((x) => x.id !== c.id)],
       messages: { ...s.messages, [c.id]: [] },
       activeId: c.id,
-      view: 'chat',
+      settingsOpen: false,
     }))
     return c
   } catch (e) {
@@ -184,7 +190,7 @@ export async function newConversation() {
   const s = state
   const active = s.conversations.find((c) => c.id === s.activeId)
   if (active && (s.messages[active.id]?.length ?? 0) === 0 && isDefaultTitle(active.title)) {
-    set({ view: 'chat' })
+    set({ settingsOpen: false })
     return
   }
   await createConversation()

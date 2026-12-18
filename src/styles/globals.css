@@ -137,16 +137,16 @@
   --text-title--line-height: 1.25;
   --text-title--font-weight: 400;
 
-  --text-section: 24px;
+  --text-section: 20px;
   --text-section--line-height: 1.35;
   --text-section--font-weight: 400;
 
-  --text-subtitle: 20px;
+  --text-subtitle: 16px;
   --text-subtitle--line-height: 1.4;
   --text-subtitle--font-weight: 400;
 
-  /* Card / module title: 18px on 500, from the spec's typography pairing table. */
-  --text-module: 18px;
+  /* Card / module title: 15px on 500 for desktop precision. */
+  --text-module: 15px;
   --text-module--line-height: 1.4;
   --text-module--font-weight: 500;
 
@@ -155,64 +155,61 @@
   --text-overline--letter-spacing: 0.05em;
   --text-overline--font-weight: 500;
 
-  /* Body 1.59, compact controls/tables 1.5, captions 1.5. */
-  --text-base--line-height: 1.59;
-  --text-sm--line-height: 1.5;
-  --text-xs--line-height: 1.5;
+  /* Body 1.55, compact controls/tables 1.45, captions 1.45. */
+  --text-base--line-height: 1.55;
+  --text-sm--line-height: 1.45;
+  --text-xs--line-height: 1.45;
 
-  /* --- Radius: one value per semantic job --- */
+  /* --- Radius: restrained desktop scale --- */
   --radius-checkbox: 50%;
-  --radius-control: 10px;
-  --radius-popover: 12px;
-  --radius-card: 14px;
-  --radius-panel: 18px;
+  --radius-control: 6px;
+  --radius-popover: 8px;
+  --radius-card: 10px;
+  --radius-panel: 12px;
   --radius-pill: 9999px;
 
   /*
-   * --- Shadows: the elevation ladder ---
-   * soft = a card at rest · floating = a lifted tile · dropdown / toast / modal /
-   * drawer / command = the matching floating surface. One name per elevation;
-   * there are no t-shirt-size aliases.
+   * --- Shadows: crisp desktop elevation ladder ---
    */
-  --shadow-soft: 0 4px 20px rgb(0 0 0 / 0.04);
-  --shadow-floating: 0 12px 32px rgb(0 0 0 / 0.06);
-  --shadow-dropdown: 0 8px 24px rgb(0 0 0 / 0.08);
-  --shadow-toast: 0 8px 24px rgb(0 0 0 / 0.1);
-  --shadow-modal: 0 16px 48px rgb(0 0 0 / 0.12);
-  --shadow-drawer: -4px 0 24px rgb(0 0 0 / 0.06);
-  --shadow-command: 0 16px 48px rgb(0 0 0 / 0.14);
+  --shadow-soft: 0 1px 2px rgb(0 0 0 / 0.05);
+  --shadow-floating: 0 6px 20px rgb(0 0 0 / 0.08);
+  --shadow-dropdown: 0 6px 20px rgb(0 0 0 / 0.1);
+  --shadow-toast: 0 8px 24px rgb(0 0 0 / 0.12);
+  --shadow-modal: 0 20px 56px rgb(0 0 0 / 0.18);
+  --shadow-drawer: -4px 0 20px rgb(0 0 0 / 0.08);
+  --shadow-command: 0 20px 56px rgb(0 0 0 / 0.2);
 
-  /* --- Control heights (40 is the default; 32 dense toolbars; 48 touch) --- */
+  /* --- Control heights (32 is the desktop default; 28 dense toolbars; 38 hero) --- */
   --control-xs: 24px;
-  --control-sm: 32px;
-  --control-md: 40px;
-  --control-lg: 48px;
-  --control-xl: 56px;
+  --control-sm: 28px;
+  --control-md: 32px;
+  --control-lg: 38px;
+  --control-xl: 46px;
 
   /* --- Icon sizes --- */
   --icon-xs: 12px;
   --icon-sm: 16px;
-  --icon-md: 20px;
-  --icon-lg: 24px;
-  --icon-xl: 32px;
-  --icon-2xl: 48px;
+  --icon-md: 18px;
+  --icon-lg: 22px;
+  --icon-xl: 28px;
+  --icon-2xl: 40px;
 
   /* --- Layout frame --- */
-  --layout-header: 56px;
-  --layout-sidebar: 260px;
-  --layout-sidebar-collapsed: 64px;
+  --layout-titlebar: 38px;
+  --layout-header: 40px;
+  --layout-sidebar: 240px;
+  --layout-sidebar-collapsed: 52px;
   --layout-widget-min: 280px;
 
   /* `max-w-*` / `w-*` sizes generated from --container-* */
   --container-content: 1200px;
-  --container-form: 640px;
+  --container-form: 600px;
   --container-reading: 72ch;
-  --container-sidebar: 260px;
-  --container-sidebar-collapsed: 64px;
-  /* 设置页 left group nav — the spec's 240px rail, deliberately narrower than the
-     260px admin sidebar because it lists section names, not icon+label rows. */
-  --container-settings-nav: 240px;
-  --container-dialog-narrow: 420px;
+  --container-sidebar: 240px;
+  --container-sidebar-collapsed: 52px;
+  /* Settings modal left group nav */
+  --container-settings-nav: 200px;
+  --container-dialog-narrow: 400px;
   --container-dialog-wide: 720px;
 
   /* --- Motion: durations (exits are ~1/3 faster than their entrance) --- */
@@ -267,7 +264,7 @@
   --z-index-command: 70;
 
   /* --- Spacing tokens --- */
-  --space-message-gap: 1.5rem;
+  --space-message-gap: 1.25rem;
 
   /* --- Opacity scale --- */
   --opacity-disabled: 0.45;
@@ -281,9 +278,9 @@ html {
   margin: 0;
   padding: 0;
   font-family: var(--font-sans);
-  font-size: 16px;
+  font-size: 14px;
   font-weight: 400;
-  line-height: 1.59;
+  line-height: 1.55;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
@@ -292,6 +289,15 @@ body {
   margin: 0;
   padding: 0;
   font-size: 1rem;
+  user-select: none;
+  cursor: default;
+}
+
+input,
+textarea,
+[contenteditable='true'] {
+  user-select: text;
+  cursor: text;
 }
 
 /*
@@ -377,13 +383,13 @@ body {
     --color-overlay: #0c0c0b;
 
     /* Shadows deepen their alpha to stay legible on dark surfaces */
-    --shadow-soft: 0 4px 20px rgb(0 0 0 / 0.15);
-    --shadow-floating: 0 12px 32px rgb(0 0 0 / 0.2);
-    --shadow-dropdown: 0 8px 24px rgb(0 0 0 / 0.25);
-    --shadow-toast: 0 8px 24px rgb(0 0 0 / 0.3);
-    --shadow-modal: 0 16px 48px rgb(0 0 0 / 0.35);
-    --shadow-drawer: -4px 0 24px rgb(0 0 0 / 0.2);
-    --shadow-command: 0 16px 48px rgb(0 0 0 / 0.4);
+    --shadow-soft: 0 1px 2px rgb(0 0 0 / 0.22);
+    --shadow-floating: 0 6px 20px rgb(0 0 0 / 0.28);
+    --shadow-dropdown: 0 6px 20px rgb(0 0 0 / 0.36);
+    --shadow-toast: 0 8px 24px rgb(0 0 0 / 0.38);
+    --shadow-modal: 0 20px 56px rgb(0 0 0 / 0.5);
+    --shadow-drawer: -4px 0 20px rgb(0 0 0 / 0.28);
+    --shadow-command: 0 20px 56px rgb(0 0 0 / 0.52);
 
     --opacity-overlay: 0.55;
     --opacity-ghost-hover: 0.08;
@@ -514,13 +520,13 @@ body {
 
   /* --- Font scale --- */
   :root[data-font-scale='compact'] {
-    font-size: 14px;
+    font-size: 13px;
   }
   :root[data-font-scale='default'] {
-    font-size: 16px;
+    font-size: 14px;
   }
   :root[data-font-scale='comfortable'] {
-    font-size: 18px;
+    font-size: 15px;
   }
 
   /* --- Font family (unified Google Sans Latin across all presets) --- */
@@ -531,24 +537,24 @@ body {
   /* --- Density --- */
   :root[data-density='compact'] {
     --control-xs: 22px;
-    --control-sm: 28px;
-    --control-md: 34px;
-    --control-lg: 42px;
-    --space-message-gap: 1rem;
+    --control-sm: 26px;
+    --control-md: 30px;
+    --control-lg: 34px;
+    --space-message-gap: 0.875rem;
   }
   :root[data-density='default'] {
     --control-xs: 24px;
-    --control-sm: 32px;
-    --control-md: 40px;
-    --control-lg: 48px;
-    --space-message-gap: 1.5rem;
+    --control-sm: 28px;
+    --control-md: 32px;
+    --control-lg: 38px;
+    --space-message-gap: 1.25rem;
   }
   :root[data-density='relaxed'] {
     --control-xs: 26px;
-    --control-sm: 36px;
-    --control-md: 44px;
-    --control-lg: 52px;
-    --space-message-gap: 2rem;
+    --control-sm: 32px;
+    --control-md: 36px;
+    --control-lg: 42px;
+    --space-message-gap: 1.625rem;
   }
 
   /* --- Radius --- */
@@ -559,16 +565,16 @@ body {
     --radius-panel: 8px;
   }
   :root[data-radius='default'] {
-    --radius-control: 10px;
-    --radius-popover: 12px;
-    --radius-card: 14px;
-    --radius-panel: 18px;
+    --radius-control: 6px;
+    --radius-popover: 8px;
+    --radius-card: 10px;
+    --radius-panel: 12px;
   }
   :root[data-radius='soft'] {
-    --radius-control: 14px;
-    --radius-popover: 16px;
-    --radius-card: 20px;
-    --radius-panel: 24px;
+    --radius-control: 8px;
+    --radius-popover: 10px;
+    --radius-card: 14px;
+    --radius-panel: 16px;
   }
 
   /* --- Reading width --- */
@@ -873,18 +879,11 @@ body {
     animation-fill-mode: backwards;
   }
 
-  /* Press feedback: quick 0.98 dip, plus the hover color fade every pressable
-     control also needs. Both live in one declaration on purpose: a separate
-     `transition-colors` on the same element would overwrite `transition-property`
-     and silently drop one of the two. Never pair this with `transition-*`. */
+  /* Instant desktop press feedback: crisp color/border transition without bouncy web scale. */
   .motion-press {
-    transition-property: color, background-color, border-color, transform;
-    transition-duration: var(--motion-fast), var(--motion-fast), var(--motion-fast), var(--motion-press);
-    transition-timing-function: var(--ease-standard), var(--ease-standard), var(--ease-standard), var(--ease-in);
-  }
-
-  .motion-press:active {
-    transform: scale(0.98);
+    transition-property: color, background-color, border-color;
+    transition-duration: var(--motion-fast);
+    transition-timing-function: var(--ease-standard);
   }
 
   /* Toast lifecycle (pair `.motion-toast-in` with `.motion-toast-out` on dismiss). */

@@ -95,7 +95,7 @@ export function NewProviderPanel({
   }
 
   return (
-    <section aria-label="添加模型厂商" className="flex flex-col gap-5 rounded-card bg-surface p-6 shadow-soft">
+    <section aria-label="添加模型厂商" className="flex flex-col gap-4 rounded-card border border-border bg-surface p-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-subtitle">添加模型厂商</h2>
@@ -113,7 +113,7 @@ export function NewProviderPanel({
             key={preset.id}
             type="button"
             onClick={() => handleSelectPreset(preset)}
-            className="flex items-start gap-3 rounded-card bg-canvas p-4 text-left motion-press hover:bg-tonal-hover"
+            className="flex items-start gap-3 rounded-card border border-border bg-canvas p-3 text-left motion-press hover:bg-tonal-hover"
           >
             <div className="flex h-(--control-md) w-(--control-md) shrink-0 items-center justify-center rounded-control bg-surface shadow-soft">
               <ProviderIcon presetId={preset.id} protocol={preset.protocol} size="md" />
@@ -263,7 +263,7 @@ function ProviderForm({
 
   return (
     <form
-      className="flex flex-col gap-5 rounded-card bg-surface p-6 shadow-soft"
+      className="flex flex-col gap-4 rounded-card border border-border bg-surface p-4"
       onSubmit={(e) => {
         e.preventDefault()
         void save()
@@ -473,7 +473,7 @@ function ModelsSection({ provider }: { provider: Provider }) {
     })
 
   return (
-    <section aria-label="模型" className="flex flex-col gap-5 rounded-card bg-surface p-6 shadow-soft">
+    <section aria-label="模型" className="flex flex-col gap-4 rounded-card border border-border bg-surface p-4">
       <div className="flex items-center justify-between gap-3">
         <h2 className="text-subtitle">模型</h2>
         <button type="button" onClick={() => void fetchModels()} disabled={fetching} className={buttonClass('tonal', 'sm')}>

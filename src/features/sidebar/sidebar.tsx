@@ -1,30 +1,23 @@
 import { useEffect, useRef, useState } from 'react'
-import { ChatCircleIcon, GearSixIcon, PencilSimpleIcon, PlusIcon, SidebarSimpleIcon, TrashIcon } from '@phosphor-icons/react'
-import { cn } from '@/lib/cn'
+import { ChatCircleIcon, GearSixIcon, PencilSimpleIcon, PlusIcon, TrashIcon } from '@phosphor-icons/react'
+import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { controlSquare, iconSize } from '@/components/ui/size'
 import { ThemeToggle } from '@/components/ui/theme-toggle'
-import { ConfirmDialog } from '@/components/ui/confirm-dialog'
+import { cn } from '@/lib/cn'
 import type { Conversation } from '@/lib/contract'
 import {
   deleteConversation,
   isStreaming,
   newConversation,
+  openSettings,
   renameConversation,
   selectConversation,
-  setView,
   useStore,
 } from '@/state/store'
 
 interface SidebarProps {
   collapsed: boolean
-  onToggle: () => void
 }
-
-const iconButton = cn(
-  'inline-flex items-center justify-center rounded-control text-muted-foreground',
-  'hover:bg-tonal-hover hover:text-foreground active:bg-tonal-active motion-press',
-  controlSquare.md,
-)
 
 const rowAction = cn(
   'inline-flex items-center justify-center rounded-control text-muted-foreground',
@@ -32,10 +25,10 @@ const rowAction = cn(
   controlSquare.xs,
 )
 
-export function Sidebar({ collapsed, onToggle }: SidebarProps) {
+export function Sidebar({ collapsed }: SidebarProps) {
   const conversations = useStore((s) => s.conversations)
   const activeId = useStore((s) => s.activeId)
-  const view = useStore((s) => s.view)
+  const settingsOpen = useStore((s) => s.settingsOpen)
   const loadError = useStore((s) => s.loadError)
   const loaded = useStore((s) => s.conversationsLoaded)
   const [editingId, setEditingId] = useState<string | null>(null)
@@ -44,45 +37,36 @@ export function Sidebar({ collapsed, onToggle }: SidebarProps) {
   return (
     <aside
       className={cn(
-        'flex h-full shrink-0 flex-col bg-tonal transition-[width] duration-(--motion-base)',
+        'flex h-full shrink-0 flex-col border-r border-border bg-tonal transition-[width] duration-(--motion-base)',
         collapsed ? 'w-(--layout-sidebar-collapsed)' : 'w-(--layout-sidebar)',
       )}
     >
-      <div className={cn('flex h-(--layout-header) items-center gap-2 px-3', collapsed && 'justify-center')}>
-        {!collapsed && (
-          <img
-            src="/brand/musecanvas_flow_ribbon_final_pack/03_transparent_trimmed_png/03_wordmark_transparent_trimmed.png"
-            alt="MuseCanvas"
-            className="h-6 min-w-0 flex-1 object-contain object-left dark:invert"
-          />
-        )}
-        <button type="button" onClick={onToggle} className={iconButton} aria-label={collapsed ? '展开边栏' : '折叠边栏'}>
-          <SidebarSimpleIcon weight="bold" className={iconSize.md} aria-hidden="true" />
-        </button>
-      </div>
-
-      <div className={cn('px-3 pb-2', collapsed && 'flex justify-center')}>
+      <div className={cn('p-2', collapsed && 'flex justify-center')}>
         <button
           type="button"
           onClick={() => void newConversation()}
           aria-label="新建会话"
+          title="新建会话 (Ctrl+N)"
           className={cn(
-            'inline-flex items-center justify-center gap-2 rounded-control bg-primary text-sm font-medium text-on-primary',
-            'hover:bg-primary-hover active:bg-primary-active motion-press',
-            collapsed ? controlSquare.md : 'h-(--control-md) w-full',
+            'inline-flex items-center rounded-control border border-border bg-surface text-xs font-medium text-foreground',
+            'hover:bg-surface-hover active:bg-tonal-active motion-press',
+            collapsed ? cn('justify-center', controlSquare.md) : 'h-(--control-md) w-full justify-between px-2.5',
           )}
         >
-          <PlusIcon weight="bold" className={iconSize.sm} aria-hidden="true" />
-          {!collapsed && '新建会话'}
+          <span className="inline-flex items-center gap-2">
+            <PlusIcon weight="bold" className={iconSize.sm} aria-hidden="true" />
+            {!collapsed && '新建会话'}
+          </span>
+          {!collapsed && <span className="font-mono text-[11px] text-muted-foreground">Ctrl+N</span>}
         </button>
       </div>
 
       <nav aria-label="会话列表" className="min-h-0 flex-1 overflow-y-auto px-2 py-1">
         {!collapsed && loaded && conversations.length === 0 && (
-          <p className="px-3 py-2 text-sm text-muted-foreground">暂无会话</p>
+          <p className="px-2.5 py-2 text-xs text-muted-foreground">暂无会话</p>
         )}
         {!collapsed && loadError && (
-          <p role="alert" className="px-3 py-2 text-xs break-words text-danger">
+          <p role="alert" className="px-2.5 py-2 text-xs break-words text-danger">
             {loadError.message}
           </p>
         )}
@@ -91,7 +75,7 @@ export function Sidebar({ collapsed, onToggle }: SidebarProps) {
             <ConversationRow
               key={c.id}
               conversation={c}
-              active={view === 'chat' && c.id === activeId}
+              active={c.id === activeId}
               collapsed={collapsed}
               editing={editingId === c.id}
               onEdit={() => setEditingId(c.id)}
@@ -105,23 +89,24 @@ export function Sidebar({ collapsed, onToggle }: SidebarProps) {
         </ul>
       </nav>
 
-      <div className={cn('flex items-center gap-1 p-3', collapsed ? 'flex-col' : 'justify-between')}>
+      <div className={cn('flex items-center gap-1 border-t border-border p-2', collapsed ? 'flex-col' : 'justify-between')}>
         <button
           type="button"
-          onClick={() => setView(view === 'settings' ? 'chat' : 'settings')}
+          onClick={openSettings}
           aria-label="设置"
-          aria-current={view === 'settings' ? 'page' : undefined}
+          title="设置 (Ctrl+,)"
+          aria-expanded={settingsOpen}
           className={cn(
-            'relative inline-flex h-(--control-md) items-center gap-2 rounded-control text-sm motion-press',
-            view === 'settings'
-              ? 'bg-tonal-selected text-foreground'
-              : 'text-muted-foreground hover:bg-tonal-hover hover:text-foreground active:bg-tonal-active',
-            collapsed ? 'w-(--control-md) justify-center' : 'px-3',
+            'inline-flex h-(--control-sm) items-center gap-2 rounded-control text-xs font-medium motion-press',
+            'text-muted-foreground hover:bg-tonal-hover hover:text-foreground active:bg-tonal-active',
+            collapsed ? cn('justify-center', controlSquare.sm) : 'flex-1 justify-between px-2.5',
           )}
         >
-          {view === 'settings' && <span aria-hidden="true" className="absolute inset-y-2 left-0 w-[3px] rounded-pill bg-primary" />}
-          <GearSixIcon className={iconSize.md} aria-hidden="true" />
-          {!collapsed && '设置'}
+          <span className="inline-flex items-center gap-2">
+            <GearSixIcon className={iconSize.sm} aria-hidden="true" />
+            {!collapsed && '设置'}
+          </span>
+          {!collapsed && <span className="font-mono text-[11px] text-muted-foreground">Ctrl+,</span>}
         </button>
         <ThemeToggle />
       </div>
@@ -165,12 +150,12 @@ function ConversationRow({ conversation: c, active, collapsed, editing, onEdit, 
           title={c.title}
           aria-current={active ? 'page' : undefined}
           className={cn(
-            'relative flex h-(--control-md) w-full items-center gap-2 rounded-control px-3 text-left text-sm transition-colors',
-            active ? 'bg-tonal-selected text-foreground' : 'text-muted-foreground hover:bg-tonal-hover hover:text-foreground',
-            collapsed ? 'justify-center px-0' : 'pr-16',
+            'relative flex h-(--control-md) w-full items-center gap-2 rounded-control px-2.5 text-left text-xs transition-colors',
+            active ? 'bg-tonal-selected font-medium text-foreground' : 'text-muted-foreground hover:bg-tonal-hover hover:text-foreground',
+            collapsed ? 'justify-center px-0' : 'pr-14',
           )}
         >
-          {active && <span aria-hidden="true" className="absolute inset-y-2 left-0 w-[3px] rounded-pill bg-primary" />}
+          {active && <span aria-hidden="true" className="absolute inset-y-1.5 left-0 w-[3px] rounded-pill bg-primary" />}
           <ChatCircleIcon
             weight={streaming ? 'fill' : 'regular'}
             className={cn(iconSize.sm, 'shrink-0', streaming && 'animate-pulse')}
@@ -180,7 +165,7 @@ function ConversationRow({ conversation: c, active, collapsed, editing, onEdit, 
         </button>
       )}
       {!collapsed && !editing && (
-        <div className="motion-hover-fade absolute inset-y-0 right-2 flex items-center gap-0.5 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100">
+        <div className="motion-hover-fade absolute inset-y-0 right-1.5 flex items-center gap-0.5 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100">
           <button type="button" onClick={onEdit} aria-label={`重命名「${c.title}」`} title="重命名" className={rowAction}>
             <PencilSimpleIcon className={iconSize.xs} aria-hidden="true" />
           </button>
@@ -221,7 +206,7 @@ function RenameInput({ initial, onDone }: { initial: string; onDone: (title: str
         if (e.key === 'Enter' && !e.nativeEvent.isComposing) finish(value)
         if (e.key === 'Escape') finish(null)
       }}
-      className="h-(--control-md) w-full rounded-control border border-border-focus bg-surface px-3 text-sm text-foreground outline-none"
+      className="h-(--control-md) w-full rounded-control border border-border-focus bg-surface px-2.5 text-xs text-foreground outline-none"
     />
   )
 }

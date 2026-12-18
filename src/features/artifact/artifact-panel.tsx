@@ -25,8 +25,8 @@ export function ArtifactPanel({ artifacts, activeId, onSelect, onClose, style }:
   const active = artifacts.find((a) => a.id === activeId) ?? artifacts[0]
 
   return (
-    <section aria-label="Artifact" style={style} className="flex h-full min-w-0 shrink-0 flex-col bg-surface">
-      <header className="flex h-(--layout-header) shrink-0 items-center gap-2 px-3">
+    <section aria-label="Artifact" style={style} className="flex h-full min-w-0 shrink-0 flex-col border-l border-border bg-surface">
+      <header className="flex h-(--layout-header) shrink-0 items-center gap-2 border-b border-border px-3">
         <div role="tablist" aria-label="Artifact 列表" className="flex min-w-0 flex-1 gap-1 overflow-x-auto">
           {artifacts.map((a) => (
             <button
@@ -79,7 +79,7 @@ export function ArtifactPanel({ artifacts, activeId, onSelect, onClose, style }:
         ))}
       </div>
 
-      <div className="min-h-0 flex-1 overflow-auto bg-canvas">
+      <div className="min-h-0 flex-1 overflow-auto bg-canvas select-text">
         {view === 'preview' && <ArtifactPreview artifact={active} />}
         {view === 'source' && (
           <pre className="m-0 p-4 font-mono text-sm whitespace-pre-wrap">{active.content}</pre>

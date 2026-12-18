@@ -19,6 +19,7 @@ import { errorText } from '@/features/chat/chat-pane'
 import { api } from '@/lib/backend'
 import { cn } from '@/lib/cn'
 import type { AppError, CodexAuthStart, Provider } from '@/lib/contract'
+import { isTauriDesktop } from '@/lib/desktop'
 import { refreshProviderModels, toAppError, upsertProvider } from '@/state/store'
 
 const POLL_INTERVAL_MS = 1200
@@ -114,7 +115,8 @@ export function CodexAuthCard({ provider, onAuthenticated, onUpdated }: CodexAut
       const start = await api.codexLoginStart(provider?.id ?? null)
       if (!mountedRef.current) return
       setAuthSession(start)
-      openAuthPage(start.authUrl)
+      // In Tauri desktop, Rust already launches the system browser via opener plugin.
+      if (!isTauriDesktop()) openAuthPage(start.authUrl)
 
       const poll = async () => {
         try {
@@ -215,7 +217,7 @@ export function CodexAuthCard({ provider, onAuthenticated, onUpdated }: CodexAut
   const isWaiting = authSession !== null
 
   return (
-    <section aria-label="ChatGPT / Codex 订阅登录" className="flex flex-col gap-5 rounded-card bg-surface p-6 shadow-soft">
+    <section aria-label="ChatGPT / Codex 订阅登录" className="flex flex-col gap-4 rounded-card border border-border bg-surface p-4">
       <div className="flex items-start justify-between gap-3">
         <div className="flex items-center gap-3">
           <div className="flex h-(--control-md) w-(--control-md) shrink-0 items-center justify-center rounded-control bg-tonal">

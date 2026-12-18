@@ -30,13 +30,13 @@ export function ThemeToggle({ className }: { className?: string }) {
       aria-pressed={isDark}
       className={cn(
         'inline-flex items-center justify-center rounded-control',
-        controlSquare.md,
+        controlSquare.sm,
         'text-muted-foreground hover:bg-tonal-hover hover:text-foreground active:bg-tonal-active motion-press',
         className,
       )}
     >
-      <Sun weight="bold" aria-hidden="true" className={`block ${iconSize.md} dark:hidden`} />
-      <Moon weight="bold" aria-hidden="true" className={`hidden ${iconSize.md} dark:block`} />
+      <Sun weight="bold" aria-hidden="true" className={`block ${iconSize.sm} dark:hidden`} />
+      <Moon weight="bold" aria-hidden="true" className={`hidden ${iconSize.sm} dark:block`} />
     </button>
   )
 }

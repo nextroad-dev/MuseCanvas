@@ -48,14 +48,25 @@ export interface Message {
 
 export type Protocol = 'openai-chat' | 'openai-responses' | 'anthropic' | 'gemini'
 
+export type AuthMode = 'api-key' | 'codex-oauth'
+
+export interface AccountMeta {
+  email: string | null
+  planType: string | null
+  accountId: string | null
+  expiresAt: number | null
+}
+
 export interface Provider {
   id: string
   presetId: string | null
   name: string
   protocol: Protocol
   baseUrl: string
+  authMode: AuthMode
+  accountMeta: AccountMeta | null
   enabled: boolean
-  /** Whether an API key is stored; the key itself is never exposed. */
+  /** Whether an API key or OAuth token is stored; secrets are never exposed. */
   hasKey: boolean
   createdAt: number
 }
@@ -66,6 +77,26 @@ export interface NewProvider {
   baseUrl: string
   presetId?: string | null
   apiKey?: string | null
+  authMode?: AuthMode | null
+}
+
+export interface CodexAuthStart {
+  loginId: string
+  authUrl: string
+  redirectUri: string
+}
+
+export type CodexAuthState = 'pending' | 'succeeded' | 'failed' | 'cancelled'
+
+export interface CodexAuthStatus {
+  state: CodexAuthState
+  provider: Provider | null
+  error: AppError | null
+}
+
+export interface SettingEntry {
+  key: string
+  value: string
 }
 
 /** Partial update; omitted fields are unchanged. */

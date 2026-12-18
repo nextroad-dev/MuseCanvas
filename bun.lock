@@ -5,6 +5,9 @@
     "": {
       "name": "musecanvas",
       "dependencies": {
+        "@fontsource-variable/google-sans": "^5.3.5",
+        "@fontsource-variable/google-sans-code": "^5.3.3",
+        "@lobehub/icons-static-svg": "^1.107.0",
         "@phosphor-icons/react": "^2.1.10",
         "@tauri-apps/api": "^2.13.0",
         "clsx": "^2.1.1",
@@ -28,6 +31,10 @@
     },
   },
   "packages": {
+    "@fontsource-variable/google-sans": ["@fontsource-variable/google-sans@5.3.5", "", {}, "sha512-EmTDQunM1hdxW7CgFV+CDLw13e+qWyyTx0lC7jNHIZFHdMdd6r5HfufJQvw4BTukE+vb7qLb+ngQVrC4nhb6Kw=="],
+
+    "@fontsource-variable/google-sans-code": ["@fontsource-variable/google-sans-code@5.3.3", "", {}, "sha512-Rnik/UFEeH+T9MJKm8L7zMTJk2vzW9LMeAFi66VWLFZ77O6jiVc/+kxJ+nbQtPT7eqvQ3K4a0o4cvFQ9NAQBZw=="],
+
     "@jridgewell/gen-mapping": ["@jridgewell/gen-mapping@0.3.13", "", { "dependencies": { "@jridgewell/sourcemap-codec": "^1.5.0", "@jridgewell/trace-mapping": "^0.3.24" } }, "sha512-2kkt/7niJ6MgEPxF0bYdQ6etZaA+fQvDcLKckhy1yIQOzaoKjBBjSj63/aLVjYE3qhRt5dvM+uUyfCg6UKCBbA=="],
 
     "@jridgewell/remapping": ["@jridgewell/remapping@2.3.5", "", { "dependencies": { "@jridgewell/gen-mapping": "^0.3.5", "@jridgewell/trace-mapping": "^0.3.24" } }, "sha512-LI9u/+laYG4Ds1TDKSJW2YPrIlcVYOwi2fUC6xB43lueCjgxV4lffOCZCtYFiH6TNOX+tQKXx97T4IKHbhyHEQ=="],
@@ -37,6 +44,8 @@
     "@jridgewell/sourcemap-codec": ["@jridgewell/sourcemap-codec@1.6.0", "", {}, "sha512-T7jf+5zgsZHwNJ4lvQ7/aezbyk0nNX+zJVWpmHA7VYsEx7a7qr5Rg5IbtJFqkgze5Y2sruq1RUY8Q837Od7iFw=="],
 
     "@jridgewell/trace-mapping": ["@jridgewell/trace-mapping@0.3.31", "", { "dependencies": { "@jridgewell/resolve-uri": "^3.1.0", "@jridgewell/sourcemap-codec": "^1.4.14" } }, "sha512-zzNR+SdQSDJzc8joaeP8QQoCQr8NuYx2dIIytl1QeBEZHJ9uW6hebsrYgbz8hJwUQao3TWCMtmfV8Nu1twOLAw=="],
+
+    "@lobehub/icons-static-svg": ["@lobehub/icons-static-svg@1.107.0", "", {}, "sha512-eCcev8PGmtOMm67S/bzLHM/XH9XOMbdv5PW8h2gfpT7O81DbD+dz+91+I5P9YPS1HdLXViXFsHZH/jUBBvJNcA=="],
 
     "@oxc-project/types": ["@oxc-project/types@0.163.0", "", {}, "sha512-qhrnX/CaAe5hmDfzReWpZifJ7hJ7hfR4ChsDF355GjyoQAJjB2wXy5aFvJqpNCu1sEevUO45REl7JgtF1X+y8w=="],
 

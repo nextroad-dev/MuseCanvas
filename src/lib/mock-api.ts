@@ -10,6 +10,8 @@ import type {
   AppError,
   ChatEvent,
   ChatSendResult,
+  CodexAuthStart,
+  CodexAuthStatus,
   Conversation,
   Message,
   Model,
@@ -17,6 +19,7 @@ import type {
   Provider,
   ProviderPatch,
   RemoteModel,
+  SettingEntry,
 } from './contract'
 
 const CHUNK_MS = 45
@@ -71,6 +74,8 @@ export function createMockApi(): Api {
   const conversations: Conversation[] = []
   const messages: Message[] = []
   const inflight = new Map<string, { cancelled: boolean }>()
+  const settings = new Map<string, string>()
+  const codexLogins = new Map<string, CodexAuthStatus & { providerId?: string; timer?: ReturnType<typeof setTimeout> }>()
 
   const findConv = (cid: string) => conversations.find((c) => c.id === cid)
   const findProvider = (pid: string) => providers.find((p) => p.id === pid)
@@ -150,6 +155,8 @@ export function createMockApi(): Api {
         name: input.name,
         protocol: input.protocol,
         baseUrl: input.baseUrl,
+        authMode: input.authMode ?? 'api-key',
+        accountMeta: null,
         enabled: true,
         hasKey: false,
         createdAt: Date.now(),
@@ -241,6 +248,114 @@ export function createMockApi(): Api {
       if (flag) flag.cancelled = true
       return later(undefined, 10)
     },
+
+    settingsGet: (key) => later(settings.get(key) ?? null, 15),
+    settingsSet: (key, value) => {
+      settings.set(key, value)
+      return later(undefined, 15)
+    },
+    settingsGetAll: () => {
+      const entries: SettingEntry[] = [...settings.entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([key, value]) => ({ key, value }))
+      return later(entries, 15)
+    },
+
+    codexLoginStart: (providerId) => {
+      const loginId = id()
+      const redirectUri = 'http://localhost:1455/auth/callback'
+      const finish = () => {
+        const entry = codexLogins.get(loginId)
+        if (!entry || entry.state !== 'pending') return
+        let target = providerId ? findProvider(providerId) : providers.find((p) => p.presetId === 'codex')
+        if (!target) {
+          target = {
+            id: id(),
+            presetId: 'codex',
+            name: 'ChatGPT / Codex',
+            protocol: 'openai-responses',
+            baseUrl: 'https://chatgpt.com/backend-api/codex',
+            authMode: 'codex-oauth',
+            accountMeta: null,
+            enabled: true,
+            hasKey: true,
+            createdAt: Date.now(),
+          }
+          providers.push(target)
+        }
+        target.authMode = 'codex-oauth'
+        target.accountMeta = {
+          email: 'dev@musecanvas.local',
+          planType: 'plus',
+          accountId: 'acct_mock_codex',
+          expiresAt: Date.now() + 3600_000,
+        }
+        keys.set(target.id, 'mock-codex-token')
+        entry.state = 'succeeded'
+        entry.provider = { ...target, hasKey: true }
+      }
+      const timer = setTimeout(finish, 1200)
+      codexLogins.set(loginId, { state: 'pending', provider: null, error: null, providerId: providerId ?? undefined, timer })
+      const res: CodexAuthStart = {
+        loginId,
+        authUrl: `https://auth.openai.com/oauth/authorize?state=${loginId}`,
+        redirectUri,
+      }
+      return later(res, 40)
+    },
+    codexLoginStatus: (loginId) => {
+      const entry = codexLogins.get(loginId)
+      if (!entry) return fail(err('notFound', '登录会话不存在'))
+      return later({ state: entry.state, provider: entry.provider, error: entry.error }, 20)
+    },
+    codexLoginCompleteUrl: (loginId, callbackUrl) => {
+      const entry = codexLogins.get(loginId)
+      if (!entry) return fail(err('notFound', '登录会话不存在'))
+      if (!callbackUrl.includes('code=')) return fail(err('invalid', '回调 URL 缺少 code 参数'))
+      if (entry.timer) clearTimeout(entry.timer)
+      let target = entry.providerId ? findProvider(entry.providerId) : providers.find((p) => p.presetId === 'codex')
+      if (!target) {
+        target = {
+          id: id(),
+          presetId: 'codex',
+          name: 'ChatGPT / Codex',
+          protocol: 'openai-responses',
+          baseUrl: 'https://chatgpt.com/backend-api/codex',
+          authMode: 'codex-oauth',
+          accountMeta: null,
+          enabled: true,
+          hasKey: true,
+          createdAt: Date.now(),
+        }
+        providers.push(target)
+      }
+      target.accountMeta = {
+        email: 'dev@musecanvas.local',
+        planType: 'plus',
+        accountId: 'acct_mock_codex',
+        expiresAt: Date.now() + 3600_000,
+      }
+      keys.set(target.id, 'mock-codex-token')
+      entry.state = 'succeeded'
+      entry.provider = { ...target, hasKey: true }
+      return later(entry.provider, 40)
+    },
+    codexLoginCancel: (loginId) => {
+      const entry = codexLogins.get(loginId)
+      if (entry) {
+        if (entry.timer) clearTimeout(entry.timer)
+        entry.state = 'cancelled'
+      }
+      return later(undefined, 20)
+    },
+    codexLogout: (providerId) => {
+      const p = findProvider(providerId)
+      if (!p) return fail(err('notFound', '厂商不存在'))
+      keys.delete(providerId)
+      p.accountMeta = null
+      p.hasKey = false
+      return later({ ...p }, 30)
+    },
   }
 
   if (new URLSearchParams(location.search).has('seed')) seed()
@@ -249,11 +364,11 @@ export function createMockApi(): Api {
     const now = Date.now()
     const p1: Provider = {
       id: id(), presetId: null, name: 'OpenAI', protocol: 'openai-chat', baseUrl: 'https://api.openai.com/v1',
-      enabled: true, hasKey: true, createdAt: now,
+      authMode: 'api-key', accountMeta: null, enabled: true, hasKey: true, createdAt: now,
     }
     const p2: Provider = {
       id: id(), presetId: null, name: 'Anthropic', protocol: 'anthropic', baseUrl: 'https://api.anthropic.com/v1',
-      enabled: true, hasKey: false, createdAt: now + 1,
+      authMode: 'api-key', accountMeta: null, enabled: true, hasKey: false, createdAt: now + 1,
     }
     providers.push(p1, p2)
     keys.set(p1.id, 'sk-mock')

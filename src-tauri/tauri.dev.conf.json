@@ -1,0 +1,5 @@
+{
+  "app": {
+    "appDirectoriesOverride": "../../../.runtime/dev-data"
+  }
+}

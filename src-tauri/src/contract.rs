@@ -172,6 +172,28 @@ text_enum!(Protocol {
     Gemini => "gemini",
 });
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AuthMode {
+    #[default]
+    #[serde(rename = "api-key")]
+    ApiKey,
+    #[serde(rename = "codex-oauth")]
+    CodexOAuth,
+}
+text_enum!(AuthMode {
+    ApiKey => "api-key",
+    CodexOAuth => "codex-oauth",
+});
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountMeta {
+    pub email: Option<String>,
+    pub plan_type: Option<String>,
+    pub account_id: Option<String>,
+    pub expires_at: Option<i64>,
+}
+
 /// Provider as sent to the frontend. The API key itself never leaves Rust.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -181,6 +203,8 @@ pub struct Provider {
     pub name: String,
     pub protocol: Protocol,
     pub base_url: String,
+    pub auth_mode: AuthMode,
+    pub account_meta: Option<AccountMeta>,
     pub enabled: bool,
     pub has_key: bool,
     pub created_at: i64,
@@ -195,6 +219,8 @@ pub struct ProviderRecord {
     pub name: String,
     pub protocol: Protocol,
     pub base_url: String,
+    pub auth_mode: AuthMode,
+    pub account_meta: Option<AccountMeta>,
     pub enabled: bool,
     pub created_at: i64,
 }
@@ -207,6 +233,8 @@ impl ProviderRecord {
             name: self.name,
             protocol: self.protocol,
             base_url: self.base_url,
+            auth_mode: self.auth_mode,
+            account_meta: self.account_meta,
             enabled: self.enabled,
             has_key,
             created_at: self.created_at,
@@ -225,6 +253,40 @@ pub struct NewProvider {
     /// Optional key stored in the credential store on creation (never in SQLite).
     #[serde(default)]
     pub api_key: Option<String>,
+    #[serde(default)]
+    pub auth_mode: Option<AuthMode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexAuthStart {
+    pub login_id: String,
+    pub auth_url: String,
+    pub redirect_uri: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CodexAuthState {
+    Pending,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexAuthStatus {
+    pub state: CodexAuthState,
+    pub provider: Option<Provider>,
+    pub error: Option<AppError>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingEntry {
+    pub key: String,
+    pub value: String,
 }
 
 /// Partial update; `None` fields are left unchanged.
@@ -358,7 +420,12 @@ mod tests {
             assert_eq!(serde_json::to_value(s).unwrap(), json!(s.as_str()));
         }
         assert_eq!(serde_json::to_value(MessageRole::Assistant).unwrap(), json!("assistant"));
+        for a in [AuthMode::ApiKey, AuthMode::CodexOAuth] {
+            assert_eq!(serde_json::to_value(a).unwrap(), json!(a.as_str()));
+            assert_eq!(a.as_str().parse::<AuthMode>().unwrap(), a);
+        }
         assert!("bogus".parse::<Protocol>().is_err());
+        assert!("bogus".parse::<AuthMode>().is_err());
     }
 
     #[test]

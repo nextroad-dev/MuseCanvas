@@ -1,10 +1,10 @@
 //! `providers` table. Never stores API keys (see `CredentialStore`).
 
-use super::{expect_affected, new_id, non_empty, now_ms, text_enum_col};
-use crate::contract::{AppResult, NewProvider, ProviderPatch, ProviderRecord};
-use rusqlite::{params, Connection, Row};
+use super::{expect_affected, json_col, new_id, non_empty, now_ms, text_enum_col};
+use crate::contract::{AccountMeta, AppResult, AuthMode, NewProvider, ProviderPatch, ProviderRecord};
+use rusqlite::{params, Connection, OptionalExtension, Row};
 
-const COLS: &str = "id, preset_id, name, protocol, base_url, enabled, created_at";
+const COLS: &str = "id, preset_id, name, protocol, base_url, auth_mode, account_meta, enabled, created_at";
 
 fn from_row(row: &Row<'_>) -> rusqlite::Result<ProviderRecord> {
     Ok(ProviderRecord {
@@ -13,8 +13,10 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<ProviderRecord> {
         name: row.get(2)?,
         protocol: text_enum_col(row, 3)?,
         base_url: row.get(4)?,
-        enabled: row.get(5)?,
-        created_at: row.get(6)?,
+        auth_mode: text_enum_col(row, 5)?,
+        account_meta: json_col(row, 6)?,
+        enabled: row.get(7)?,
+        created_at: row.get(8)?,
     })
 }
 
@@ -39,6 +41,16 @@ pub fn get(conn: &Connection, id: &str) -> AppResult<ProviderRecord> {
     Ok(conn.query_row(&format!("SELECT {COLS} FROM providers WHERE id = ?1"), [id], from_row)?)
 }
 
+pub fn find_by_preset(conn: &Connection, preset_id: &str) -> AppResult<Option<ProviderRecord>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {COLS} FROM providers WHERE preset_id = ?1 ORDER BY created_at ASC LIMIT 1"),
+            [preset_id],
+            from_row,
+        )
+        .optional()?)
+}
+
 /// Inserts the provider row; `input.api_key` is ignored here (commands store it).
 /// `name` is trimmed, `base_url` is trimmed and loses trailing slashes; new providers are enabled.
 pub fn create(conn: &Connection, input: &NewProvider) -> AppResult<ProviderRecord> {
@@ -48,15 +60,34 @@ pub fn create(conn: &Connection, input: &NewProvider) -> AppResult<ProviderRecor
         name: non_empty(&input.name, "name")?,
         protocol: input.protocol,
         base_url: normalize_base_url(&input.base_url)?,
+        auth_mode: input.auth_mode.unwrap_or(AuthMode::ApiKey),
+        account_meta: None,
         enabled: true,
         created_at: now_ms(),
     };
     conn.execute(
-        "INSERT INTO providers (id, preset_id, name, protocol, base_url, enabled, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![rec.id, rec.preset_id, rec.name, rec.protocol.as_str(), rec.base_url, rec.enabled, rec.created_at],
+        "INSERT INTO providers (id, preset_id, name, protocol, base_url, auth_mode, account_meta, enabled, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            rec.id,
+            rec.preset_id,
+            rec.name,
+            rec.protocol.as_str(),
+            rec.base_url,
+            rec.auth_mode.as_str(),
+            Option::<String>::None,
+            rec.enabled,
+            rec.created_at
+        ],
     )?;
     Ok(rec)
+}
+
+pub fn set_account_meta(conn: &Connection, id: &str, meta: Option<&AccountMeta>) -> AppResult<ProviderRecord> {
+    let json = meta.map(serde_json::to_string).transpose()?;
+    let n = conn.execute("UPDATE providers SET account_meta = ?1 WHERE id = ?2", params![json, id])?;
+    expect_affected(n, "provider", id)?;
+    get(conn, id)
 }
 
 pub fn update(conn: &Connection, id: &str, patch: &ProviderPatch) -> AppResult<ProviderRecord> {
@@ -95,6 +126,7 @@ pub(crate) fn sample(name: &str) -> NewProvider {
         base_url: "https://api.example.com/v1/".to_owned(),
         preset_id: None,
         api_key: None,
+        auth_mode: None,
     }
 }
 
@@ -155,5 +187,35 @@ mod tests {
         let m = model::add(&conn, &p.id, "gpt-4o", "GPT-4o").unwrap();
         delete(&conn, &p.id).unwrap();
         assert_eq!(model::get(&conn, &m.id).unwrap_err().kind, ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn auth_mode_account_meta_and_find_by_preset() {
+        let conn = test_conn();
+        assert_eq!(find_by_preset(&conn, "codex").unwrap(), None);
+
+        let mut input = sample("Codex");
+        input.preset_id = Some("codex".into());
+        input.auth_mode = Some(AuthMode::CodexOAuth);
+        let p = create(&conn, &input).unwrap();
+        assert_eq!(p.auth_mode, AuthMode::CodexOAuth);
+        assert_eq!(p.account_meta, None);
+        assert_eq!(find_by_preset(&conn, "codex").unwrap(), Some(p.clone()));
+
+        let meta = AccountMeta {
+            email: Some("user@example.com".into()),
+            plan_type: Some("plus".into()),
+            account_id: Some("acct_123".into()),
+            expires_at: Some(1_700_000_000_000),
+        };
+        let updated = set_account_meta(&conn, &p.id, Some(&meta)).unwrap();
+        assert_eq!(updated.account_meta.as_ref(), Some(&meta));
+
+        let cleared = set_account_meta(&conn, &p.id, None).unwrap();
+        assert_eq!(cleared.account_meta, None);
+        assert_eq!(
+            set_account_meta(&conn, "missing", Some(&meta)).unwrap_err().kind,
+            ErrorKind::NotFound
+        );
     }
 }

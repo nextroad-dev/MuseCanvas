@@ -1,0 +1,57 @@
+import type { ReactNode } from 'react'
+import { cn } from '@/lib/cn'
+
+export interface SegmentedOption<T extends string> {
+  value: T
+  label: string
+  icon?: ReactNode
+}
+
+export interface SegmentedControlProps<T extends string> {
+  value: T
+  onChange: (value: T) => void
+  options: readonly SegmentedOption<T>[]
+  'aria-label': string
+  size?: 'sm' | 'md'
+  className?: string
+}
+
+export function SegmentedControl<T extends string>({
+  value,
+  onChange,
+  options,
+  'aria-label': ariaLabel,
+  size = 'sm',
+  className,
+}: SegmentedControlProps<T>) {
+  return (
+    <div
+      role="radiogroup"
+      aria-label={ariaLabel}
+      className={cn('inline-flex items-center gap-1 rounded-control bg-tonal p-1', className)}
+    >
+      {options.map((opt) => {
+        const selected = opt.value === value
+        return (
+          <button
+            key={opt.value}
+            type="button"
+            role="radio"
+            aria-checked={selected}
+            onClick={() => onChange(opt.value)}
+            className={cn(
+              'inline-flex items-center justify-center gap-1.5 rounded-control px-3 text-sm font-medium motion-press',
+              size === 'sm' ? 'h-(--control-xs)' : 'h-(--control-sm)',
+              selected
+                ? 'bg-surface text-foreground shadow-soft'
+                : 'text-muted-foreground hover:text-foreground',
+            )}
+          >
+            {opt.icon}
+            <span>{opt.label}</span>
+          </button>
+        )
+      })}
+    </div>
+  )
+}

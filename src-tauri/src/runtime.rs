@@ -640,6 +640,7 @@ mod tests {
                 base_url: "http://localhost".into(),
                 preset_id: None,
                 api_key: None,
+                auth_mode: None,
             },
         )
         .unwrap();

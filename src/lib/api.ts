@@ -5,6 +5,8 @@ import { Channel, invoke } from '@tauri-apps/api/core'
 import type {
   ChatEvent,
   ChatSendResult,
+  CodexAuthStart,
+  CodexAuthStatus,
   Conversation,
   Message,
   Model,
@@ -12,6 +14,7 @@ import type {
   Provider,
   ProviderPatch,
   RemoteModel,
+  SettingEntry,
 } from './contract'
 
 // ---- conversations
@@ -89,3 +92,28 @@ export const chatRetry = (
   })
 
 export const chatCancel = (requestId: string) => invoke<void>('chat_cancel', { requestId })
+
+// ---- settings
+
+export const settingsGet = (key: string) => invoke<string | null>('settings_get', { key })
+
+export const settingsSet = (key: string, value: string) =>
+  invoke<void>('settings_set', { key, value })
+
+export const settingsGetAll = () => invoke<SettingEntry[]>('settings_get_all')
+
+// ---- codex oauth
+
+export const codexLoginStart = (providerId?: string | null) =>
+  invoke<CodexAuthStart>('codex_login_start', { providerId: providerId ?? null })
+
+export const codexLoginStatus = (loginId: string) =>
+  invoke<CodexAuthStatus>('codex_login_status', { loginId })
+
+export const codexLoginCompleteUrl = (loginId: string, callbackUrl: string) =>
+  invoke<Provider>('codex_login_complete_url', { loginId, callbackUrl })
+
+export const codexLoginCancel = (loginId: string) =>
+  invoke<void>('codex_login_cancel', { loginId })
+
+export const codexLogout = (providerId: string) => invoke<Provider>('codex_logout', { providerId })

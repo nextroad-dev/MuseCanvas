@@ -15,6 +15,7 @@ pub enum DbError {
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_init.sql"),
     include_str!("../migrations/0002_message_status.sql"),
+    include_str!("../migrations/0003_provider_auth.sql"),
 ];
 
 pub fn open(path: &Path) -> Result<Connection, DbError> {
@@ -50,5 +51,33 @@ mod tests {
         assert_eq!(schema_version(&conn).unwrap(), MIGRATIONS.len() as i64);
         migrate(&mut conn).unwrap();
         assert_eq!(schema_version(&conn).unwrap(), MIGRATIONS.len() as i64);
+    }
+
+    #[test]
+    fn migration_0003_defaults_existing_providers_to_api_key_and_null_meta() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for (i, sql) in MIGRATIONS.iter().take(2).enumerate() {
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(sql).unwrap();
+            tx.pragma_update(None, "user_version", (i + 1) as i64).unwrap();
+            tx.commit().unwrap();
+        }
+        conn.execute(
+            "INSERT INTO providers (id, preset_id, name, protocol, base_url, enabled, created_at)
+             VALUES ('p1', 'openai', 'OpenAI', 'openai-chat', 'https://api.openai.com/v1', 1, 1000)",
+            [],
+        )
+        .unwrap();
+
+        migrate(&mut conn).unwrap();
+        assert_eq!(schema_version(&conn).unwrap(), 3);
+
+        let (auth_mode, account_meta): (String, Option<String>) = conn
+            .query_row("SELECT auth_mode, account_meta FROM providers WHERE id = 'p1'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(auth_mode, "api-key");
+        assert_eq!(account_meta, None);
     }
 }

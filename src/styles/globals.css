@@ -119,8 +119,8 @@
   --color-overlay: #1a1a18;
 
   /* --- Fonts --- */
-  --font-sans: "IBM Plex Sans", "Noto Sans SC", system-ui, -apple-system, "Segoe UI", sans-serif;
-  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-sans: "Google Sans Variable", "Google Sans", "Noto Sans SC", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "Google Sans Code Variable", "Google Sans Code", "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 
   /*
    * --- Type scale ---

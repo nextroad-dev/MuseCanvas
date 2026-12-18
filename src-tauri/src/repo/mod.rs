@@ -7,6 +7,7 @@ pub mod conversation;
 pub mod message;
 pub mod model;
 pub mod provider;
+pub mod settings;
 
 use crate::contract::{AppError, AppResult};
 use rusqlite::types::Type;

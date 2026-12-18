@@ -1,3 +1,4 @@
+pub mod auth;
 pub mod commands;
 pub mod contract;
 pub mod credential;
@@ -21,6 +22,10 @@ pub struct AppState {
     pub http: reqwest::Client,
     /// In-flight chat requests: `request_id -> cancel token`.
     pub inflight: Mutex<HashMap<String, CancellationToken>>,
+    /// In-flight Codex OAuth login flows: `login_id -> pending state`.
+    pub codex_logins: Mutex<HashMap<String, auth::codex::PendingLogin>>,
+    /// Per-provider async mutexes serializing OAuth token refreshes.
+    pub refresh_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl AppState {
@@ -30,6 +35,8 @@ impl AppState {
             creds,
             http: reqwest::Client::new(),
             inflight: Mutex::new(HashMap::new()),
+            codex_logins: Mutex::new(HashMap::new()),
+            refresh_locks: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -43,6 +50,7 @@ fn db_status(state: tauri::State<'_, AppState>) -> Result<i64, String> {
 
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
@@ -71,6 +79,14 @@ pub fn run() {
             commands::chat::chat_send,
             commands::chat::chat_retry,
             commands::chat::chat_cancel,
+            commands::settings::settings_get,
+            commands::settings::settings_set,
+            commands::settings::settings_get_all,
+            commands::codex::codex_login_start,
+            commands::codex::codex_login_status,
+            commands::codex::codex_login_complete_url,
+            commands::codex::codex_login_cancel,
+            commands::codex::codex_logout,
         ])
         .run(tauri::generate_context!())
         .expect("error while running MuseCanvas");

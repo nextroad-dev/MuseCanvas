@@ -3,5 +3,7 @@
 //! from JS (`conversationId`) and are snake_case here.
 
 pub mod chat;
+pub mod codex;
 pub mod conversation;
 pub mod provider;
+pub mod settings;

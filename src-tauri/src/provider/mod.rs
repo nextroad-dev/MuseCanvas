@@ -8,6 +8,7 @@
 pub mod anthropic;
 mod http;
 pub mod openai_chat;
+pub mod openai_responses;
 mod sse;
 #[cfg(test)]
 mod tests;

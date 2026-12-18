@@ -1,8 +1,6 @@
-'use client'
-
 import { useCallback, useSyncExternalStore } from 'react'
 import { MoonIcon as Moon, SunIcon as Sun } from '@phosphor-icons/react'
-import { cn } from '@/shared/lib/cn'
+import { cn } from '@/lib/cn'
 import { controlSquare, iconSize } from './size'
 
 export type Theme = 'light' | 'dark'
@@ -25,9 +23,8 @@ export function applyTheme(theme: Theme) {
 }
 
 /** The `data-theme` attribute is the single source of truth — the inline script in
- *  the root `<head>` sets it before first paint, and the OS preference can change
- *  under us — so the toggle subscribes to the attribute instead of holding its own
- *  copy of the state. */
+ *  `index.html` sets it before first paint — so the toggle subscribes to the
+ *  attribute instead of holding its own copy of the state. */
 function subscribe(onStoreChange: () => void) {
   const observer = new MutationObserver(onStoreChange)
   observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] })

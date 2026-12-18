@@ -10,6 +10,8 @@ node_modules/
 dist/
 build/
 out/
+src-tauri/target/
+src-tauri/gen/
 .next/
 .nuxt/
 .output/

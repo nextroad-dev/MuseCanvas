@@ -257,6 +257,15 @@ export function setProviderModels(providerId: string, fn: (list: Model[]) => Mod
   set((s) => ({ models: { ...s.models, [providerId]: fn(s.models[providerId] ?? []) } }))
 }
 
+export async function refreshProviderModels(providerId: string) {
+  try {
+    const list = await api.modelList(providerId)
+    set((s) => ({ models: { ...s.models, [providerId]: list } }))
+  } catch (e) {
+    set({ loadError: toAppError(e) })
+  }
+}
+
 // ---- chat
 
 function eventHandler(conversationId: string, ref: { id: string }) {

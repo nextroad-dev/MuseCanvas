@@ -58,7 +58,7 @@ export function SettingsModal() {
         role="dialog"
         aria-modal="true"
         aria-label="设置"
-        className="motion-dialog-in relative flex h-[min(660px,calc(100vh-72px))] w-[min(920px,calc(100vw-48px))] overflow-hidden rounded-panel border border-border bg-canvas shadow-modal"
+        className="motion-dialog-in relative flex h-[min(700px,calc(100vh-64px))] w-[min(960px,calc(100vw-48px))] overflow-hidden rounded-panel border border-border bg-canvas shadow-modal"
       >
         {/* Left navigation rail */}
         <nav
@@ -66,8 +66,8 @@ export function SettingsModal() {
           className="flex w-settings-nav shrink-0 flex-col gap-4 overflow-y-auto border-r border-border bg-tonal p-2.5"
         >
           <div className="flex items-center justify-between px-2 pt-0.5">
-            <span className="text-xs font-medium text-foreground">设置</span>
-            <span className="font-mono text-[11px] text-muted-foreground">Esc</span>
+            <span className="text-sm font-medium text-foreground">设置</span>
+            <span className="font-mono text-xs text-muted-foreground">Esc</span>
           </div>
 
           <div className="flex flex-col gap-0.5">
@@ -80,10 +80,10 @@ export function SettingsModal() {
               onClick={() => setSelection({ kind: 'appearance' })}
               aria-current={current.kind === 'appearance' ? 'page' : undefined}
               className={cn(
-                'relative flex h-(--control-md) w-full items-center gap-2 rounded-control px-2.5 text-left text-xs transition-colors',
+                'relative flex h-(--control-md) w-full items-center gap-2 rounded-control border px-2.5 text-left text-sm transition-colors',
                 current.kind === 'appearance'
-                  ? 'bg-tonal-selected font-medium text-foreground'
-                  : 'text-muted-foreground hover:bg-tonal-hover hover:text-foreground',
+                  ? 'border-selected-border bg-selected-surface font-medium text-foreground shadow-soft'
+                  : 'border-transparent text-muted-foreground hover:bg-tonal-hover hover:text-foreground',
               )}
             >
               <PaletteIcon className={iconSize.sm} aria-hidden="true" />
@@ -107,15 +107,15 @@ export function SettingsModal() {
                       onClick={() => setSelection({ kind: 'provider', id: p.id })}
                       aria-current={active ? 'page' : undefined}
                       className={cn(
-                        'relative flex h-(--control-md) w-full items-center gap-2 rounded-control px-2.5 text-left text-xs transition-colors',
+                        'relative flex h-(--control-md) w-full items-center gap-2 rounded-control border px-2.5 text-left text-sm transition-colors',
                         active
-                          ? 'bg-tonal-selected font-medium text-foreground'
-                          : 'text-muted-foreground hover:bg-tonal-hover hover:text-foreground',
+                          ? 'border-selected-border bg-selected-surface font-medium text-foreground shadow-soft'
+                          : 'border-transparent text-muted-foreground hover:bg-tonal-hover hover:text-foreground',
                       )}
                     >
                       <ProviderIcon presetId={p.presetId} protocol={p.protocol} size="sm" />
                       <span className="min-w-0 flex-1 truncate">{p.name}</span>
-                      <span className={cn('shrink-0 text-[11px]', status.active ? 'text-success' : 'text-muted-foreground')}>
+                      <span className={cn('shrink-0 text-xs', status.active ? 'text-success' : 'text-muted-foreground')}>
                         {status.text}
                       </span>
                     </button>
@@ -128,10 +128,10 @@ export function SettingsModal() {
               onClick={() => setSelection({ kind: 'new' })}
               aria-current={current.kind === 'new' ? 'page' : undefined}
               className={cn(
-                'relative flex h-(--control-md) w-full items-center gap-2 rounded-control px-2.5 text-left text-xs transition-colors',
+                'relative flex h-(--control-md) w-full items-center gap-2 rounded-control border px-2.5 text-left text-sm transition-colors',
                 current.kind === 'new'
-                  ? 'bg-tonal-selected font-medium text-foreground'
-                  : 'text-muted-foreground hover:bg-tonal-hover hover:text-foreground',
+                  ? 'border-selected-border bg-selected-surface font-medium text-foreground shadow-soft'
+                  : 'border-transparent text-muted-foreground hover:bg-tonal-hover hover:text-foreground',
               )}
             >
               <PlusIcon weight="bold" className={iconSize.sm} aria-hidden="true" />
@@ -143,7 +143,7 @@ export function SettingsModal() {
         {/* Right content pane */}
         <div className="flex min-w-0 flex-1 flex-col bg-canvas">
           <header className="flex h-(--layout-header) shrink-0 items-center justify-between border-b border-border px-5">
-            <h1 className="truncate text-sm font-medium text-foreground">{headerTitle}</h1>
+            <h1 className="truncate text-base font-medium text-foreground">{headerTitle}</h1>
             <button
               type="button"
               onClick={closeSettings}

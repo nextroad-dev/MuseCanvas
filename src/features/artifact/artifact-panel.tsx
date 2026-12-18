@@ -38,7 +38,7 @@ export function ArtifactPanel({ artifacts, activeId, onSelect, onClose, style }:
               className={cn(
                 'h-(--control-sm) shrink-0 truncate rounded-control px-3 text-sm transition-colors',
                 a.id === active.id
-                  ? 'bg-tonal-selected text-foreground'
+                  ? 'bg-tonal-selected font-medium text-foreground'
                   : 'text-muted-foreground hover:bg-tonal-hover hover:text-foreground',
               )}
             >

@@ -75,7 +75,7 @@ export function Sidebar({ collapsed, onToggleCollapse }: SidebarProps) {
               aria-hidden="true"
               className="h-(--icon-lg) w-(--icon-lg) shrink-0 object-contain"
             />
-            <span className="truncate text-sm font-medium tracking-tight text-foreground">MuseCanvas</span>
+            <span className="truncate text-base font-medium tracking-tight text-foreground">MuseCanvas</span>
           </div>
           <button
             type="button"
@@ -96,16 +96,16 @@ export function Sidebar({ collapsed, onToggleCollapse }: SidebarProps) {
           aria-label="新建会话"
           title="新建会话 (Ctrl+N)"
           className={cn(
-            'inline-flex items-center rounded-control border border-border bg-surface text-xs font-medium text-foreground',
+            'inline-flex items-center rounded-control border border-border bg-surface text-sm font-medium text-foreground',
             'hover:bg-surface-hover active:bg-tonal-active motion-press',
-            collapsed ? cn('justify-center', controlSquare.md) : 'h-(--control-md) w-full justify-between px-2.5',
+            collapsed ? cn('justify-center', controlSquare.md) : 'h-(--control-md) w-full justify-between px-3',
           )}
         >
           <span className="inline-flex items-center gap-2">
             <PlusIcon weight="bold" className={iconSize.sm} aria-hidden="true" />
             {!collapsed && '新建会话'}
           </span>
-          {!collapsed && <span className="font-mono text-[11px] text-muted-foreground">Ctrl+N</span>}
+          {!collapsed && <span className="font-mono text-xs text-muted-foreground">Ctrl+N</span>}
         </button>
       </div>
 
@@ -145,7 +145,7 @@ export function Sidebar({ collapsed, onToggleCollapse }: SidebarProps) {
           title="设置 (Ctrl+,)"
           aria-expanded={settingsOpen}
           className={cn(
-            'inline-flex h-(--control-sm) items-center gap-2 rounded-control text-xs font-medium motion-press',
+            'inline-flex h-(--control-sm) items-center gap-2 rounded-control text-sm font-medium motion-press',
             'text-muted-foreground hover:bg-tonal-hover hover:text-foreground active:bg-tonal-active',
             collapsed ? cn('justify-center', controlSquare.sm) : 'flex-1 justify-between px-2.5',
           )}
@@ -154,7 +154,7 @@ export function Sidebar({ collapsed, onToggleCollapse }: SidebarProps) {
             <GearSixIcon className={iconSize.sm} aria-hidden="true" />
             {!collapsed && '设置'}
           </span>
-          {!collapsed && <span className="font-mono text-[11px] text-muted-foreground">Ctrl+,</span>}
+          {!collapsed && <span className="font-mono text-xs text-muted-foreground">Ctrl+,</span>}
         </button>
         <ThemeToggle />
       </div>
@@ -198,8 +198,10 @@ function ConversationRow({ conversation: c, active, collapsed, editing, onEdit, 
           title={c.title}
           aria-current={active ? 'page' : undefined}
           className={cn(
-            'relative flex h-(--control-md) w-full items-center gap-2 rounded-control px-2.5 text-left text-xs transition-colors',
-            active ? 'bg-tonal-selected font-medium text-foreground' : 'text-muted-foreground hover:bg-tonal-hover hover:text-foreground',
+            'relative flex h-(--control-md) w-full items-center gap-2 rounded-control border px-2.5 text-left text-sm transition-colors',
+            active
+              ? 'border-selected-border bg-selected-surface font-medium text-foreground shadow-soft'
+              : 'border-transparent text-muted-foreground hover:bg-tonal-hover hover:text-foreground',
             collapsed ? 'justify-center px-0' : 'pr-14',
           )}
         >
@@ -253,7 +255,7 @@ function RenameInput({ initial, onDone }: { initial: string; onDone: (title: str
         if (e.key === 'Enter' && !e.nativeEvent.isComposing) finish(value)
         if (e.key === 'Escape') finish(null)
       }}
-      className="h-(--control-md) w-full rounded-control border border-border-focus bg-surface px-2.5 text-xs text-foreground outline-none"
+      className="h-(--control-md) w-full rounded-control border border-border-focus bg-surface px-2.5 text-sm text-foreground outline-none"
     />
   )
 }

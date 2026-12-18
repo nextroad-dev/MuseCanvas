@@ -82,6 +82,7 @@ pub fn run() {
             commands::settings::settings_get,
             commands::settings::settings_set,
             commands::settings::settings_get_all,
+            commands::codex::open_external_url,
             commands::codex::codex_login_start,
             commands::codex::codex_login_status,
             commands::codex::codex_login_complete_url,

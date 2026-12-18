@@ -40,11 +40,11 @@ export function SegmentedControl<T extends string>({
             aria-checked={selected}
             onClick={() => onChange(opt.value)}
             className={cn(
-              'inline-flex items-center justify-center gap-1.5 rounded-control font-medium motion-press',
-              size === 'sm' ? 'h-(--control-xs) px-2.5 text-xs' : 'h-(--control-sm) px-3 text-sm',
+              'inline-flex items-center justify-center gap-1.5 rounded-control border font-medium motion-press',
+              size === 'sm' ? 'h-(--control-xs) px-3 text-xs' : 'h-(--control-sm) px-3.5 text-sm',
               selected
-                ? 'bg-surface text-foreground shadow-soft'
-                : 'text-muted-foreground hover:text-foreground',
+                ? 'border-selected-border bg-selected-surface text-foreground shadow-soft'
+                : 'border-transparent text-muted-foreground hover:text-foreground',
             )}
           >
             {opt.icon}

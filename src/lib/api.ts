@@ -104,6 +104,8 @@ export const settingsGetAll = () => invoke<SettingEntry[]>('settings_get_all')
 
 // ---- codex oauth
 
+export const openExternalUrl = (url: string) => invoke<void>('open_external_url', { url })
+
 export const codexLoginStart = (providerId?: string | null) =>
   invoke<CodexAuthStart>('codex_login_start', { providerId: providerId ?? null })
 

@@ -17,6 +17,7 @@
         "height": 820,
         "minWidth": 960,
         "minHeight": 600,
+        "center": true,
         "decorations": false,
         "shadow": true,
         "resizable": true

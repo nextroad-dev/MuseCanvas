@@ -261,6 +261,11 @@ export function createMockApi(): Api {
       return later(entries, 15)
     },
 
+    openExternalUrl: (url) => {
+      window.open(url, '_blank', 'noopener,noreferrer')
+      return later(undefined, 10)
+    },
+
     codexLoginStart: (providerId) => {
       const loginId = id()
       const redirectUri = 'http://localhost:1455/auth/callback'

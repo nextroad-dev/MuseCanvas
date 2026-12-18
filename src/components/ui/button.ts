@@ -2,14 +2,14 @@ import { cn } from '@/lib/cn'
 
 /** Button looks bound to the design tokens. Primary = ink solid (never green). */
 export const button = {
-  base: 'inline-flex shrink-0 items-center justify-center gap-1.5 rounded-control text-xs font-medium motion-press disabled:opacity-(--opacity-disabled) disabled:cursor-not-allowed',
+  base: 'inline-flex shrink-0 items-center justify-center gap-1.5 rounded-control font-medium motion-press disabled:opacity-(--opacity-disabled) disabled:cursor-not-allowed',
   primary: 'bg-primary text-on-primary hover:bg-primary-hover active:bg-primary-active',
   tonal: 'bg-tonal text-foreground hover:bg-tonal-hover active:bg-tonal-active',
   ghost: 'text-muted-foreground hover:bg-tonal-hover hover:text-foreground active:bg-tonal-active',
   danger: 'bg-danger text-on-danger hover:bg-danger-hover active:bg-danger-active',
   dangerGhost: 'text-danger hover:bg-danger-soft',
-  md: 'h-(--control-md) px-3',
-  sm: 'h-(--control-sm) px-2.5',
+  md: 'h-(--control-md) px-3.5 text-sm',
+  sm: 'h-(--control-sm) px-3 text-sm',
 } as const
 
 export type ButtonVariant = 'primary' | 'tonal' | 'ghost' | 'danger' | 'dangerGhost'

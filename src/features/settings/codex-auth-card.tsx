@@ -102,7 +102,16 @@ export function CodexAuthCard({ provider, onAuthenticated, onUpdated }: CodexAut
     [onAuthenticated, onUpdated, stopPolling],
   )
 
-  const openAuthPage = useCallback((url: string) => {
+  const openAuthPage = useCallback(async (url: string) => {
+    setError(null)
+    if (isTauriDesktop()) {
+      try {
+        await api.openExternalUrl(url)
+      } catch (e) {
+        if (mountedRef.current) setError(toAppError(e))
+      }
+      return
+    }
     window.open(url, '_blank', 'noopener,noreferrer')
   }, [])
 
@@ -115,8 +124,7 @@ export function CodexAuthCard({ provider, onAuthenticated, onUpdated }: CodexAut
       const start = await api.codexLoginStart(provider?.id ?? null)
       if (!mountedRef.current) return
       setAuthSession(start)
-      // In Tauri desktop, Rust already launches the system browser via opener plugin.
-      if (!isTauriDesktop()) openAuthPage(start.authUrl)
+      void openAuthPage(start.authUrl)
 
       const poll = async () => {
         try {
@@ -250,7 +258,7 @@ export function CodexAuthCard({ provider, onAuthenticated, onUpdated }: CodexAut
             请在打开的浏览器页面中完成 ChatGPT 登录并同意授权，完成后会自动返回并同步可用模型。
           </p>
           <div className="flex flex-wrap items-center gap-2">
-            <button type="button" onClick={() => openAuthPage(authSession.authUrl)} className={buttonClass('tonal', 'sm')}>
+            <button type="button" onClick={() => void openAuthPage(authSession.authUrl)} className={buttonClass('tonal', 'sm')}>
               <ArrowSquareOutIcon className={iconSize.sm} aria-hidden="true" />
               重新打开授权页
             </button>

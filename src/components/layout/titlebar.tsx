@@ -65,7 +65,7 @@ export function Titlebar() {
     >
       {/* Left-aligned draggable title region */}
       <div data-tauri-drag-region className="flex h-full min-w-0 flex-1 items-center gap-2 pl-4 pr-3">
-        <span className="pointer-events-none truncate text-xs font-medium text-foreground">
+        <span className="pointer-events-none truncate text-sm font-medium text-foreground">
           {conversation?.title ?? '新会话'}
         </span>
         {streaming && (

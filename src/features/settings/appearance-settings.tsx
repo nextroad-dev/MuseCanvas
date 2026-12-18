@@ -32,9 +32,9 @@ const PALETTE_OPTIONS: readonly { value: PalettePreset; label: string }[] = [
 ]
 
 const FONT_SCALE_OPTIONS: readonly SegmentedOption<FontScale>[] = [
-  { value: 'compact', label: '紧凑 13px' },
-  { value: 'default', label: '标准 14px' },
-  { value: 'comfortable', label: '舒适 15px' },
+  { value: 'compact', label: '紧凑 14px' },
+  { value: 'default', label: '标准 16px' },
+  { value: 'comfortable', label: '舒适 18px' },
 ]
 
 const FONT_FAMILY_OPTIONS: readonly SegmentedOption<FontFamilyPreset>[] = [
@@ -80,7 +80,7 @@ export function AppearanceSettings() {
       <section aria-label="外观实时预览" className="rounded-card border border-border bg-surface p-3.5">
         <div className="mb-2.5 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <span className="text-xs font-medium text-foreground">实时预览</span>
+            <span className="text-sm font-medium text-foreground">实时预览</span>
             <Badge variant="neutral">{effectiveTheme === 'dark' ? '深色' : '浅色'}</Badge>
           </div>
           <button
@@ -96,7 +96,7 @@ export function AppearanceSettings() {
 
         <div className="flex flex-col gap-2.5 rounded-control border border-border bg-canvas p-3 select-text">
           <div className="flex justify-end">
-            <div className="rounded-card bg-tonal px-3 py-1.5 text-xs text-foreground">
+            <div className="rounded-card bg-tonal px-3 py-1.5 text-sm text-foreground">
               Google Sans 英文与中文混排效果预览
             </div>
           </div>
@@ -125,7 +125,7 @@ export function AppearanceSettings() {
         </PreferenceRow>
 
         <PreferenceRow label="色彩预设" description="背景纸面与中性色阶倾向">
-          <div role="radiogroup" aria-label="色彩预设" className="flex items-center gap-1.5">
+          <div role="radiogroup" aria-label="色彩预设" className="inline-flex items-center gap-0.5 rounded-control border border-border bg-tonal p-0.5">
             {PALETTE_OPTIONS.map((opt) => {
               const selected = appearance.palette === opt.value
               return (
@@ -136,10 +136,10 @@ export function AppearanceSettings() {
                   aria-checked={selected}
                   onClick={() => void updateAppearance({ palette: opt.value })}
                   className={cn(
-                    'inline-flex h-(--control-sm) items-center gap-1.5 rounded-control border px-2.5 text-xs font-medium motion-press',
+                    'inline-flex h-(--control-xs) items-center gap-1.5 rounded-control border px-2.5 text-xs font-medium motion-press',
                     selected
-                      ? 'border-border-focus bg-tonal-selected text-foreground'
-                      : 'border-border bg-canvas text-muted-foreground hover:bg-tonal-hover hover:text-foreground',
+                      ? 'border-selected-border bg-selected-surface text-foreground shadow-soft'
+                      : 'border-transparent text-muted-foreground hover:text-foreground',
                   )}
                 >
                   <span
@@ -217,8 +217,8 @@ function PreferenceRow({
   return (
     <div className="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
       <div className="min-w-0">
-        <div className="text-xs font-medium text-foreground">{label}</div>
-        {description && <p className="mt-0.5 text-[11px] text-muted-foreground">{description}</p>}
+        <div className="text-sm font-medium text-foreground">{label}</div>
+        {description && <p className="mt-0.5 text-xs text-muted-foreground">{description}</p>}
       </div>
       <div className="shrink-0">{children}</div>
     </div>

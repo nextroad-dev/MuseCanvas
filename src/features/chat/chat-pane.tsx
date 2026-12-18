@@ -92,7 +92,7 @@ export function ChatPane() {
               className="mb-1 h-(--icon-2xl) w-(--icon-2xl) object-contain opacity-(--opacity-muted)"
             />
             <h2 className="text-section">有什么可以帮你？</h2>
-            <p className="text-xs text-muted-foreground">在下方输入消息开始对话 · Enter 发送 · Shift + Enter 换行</p>
+            <p className="text-sm text-muted-foreground">在下方输入消息开始对话 · Enter 发送 · Shift + Enter 换行</p>
           </div>
         ) : (
           <ol className="mx-auto flex max-w-reading flex-col gap-(--space-message-gap) px-6 py-5 select-text">
@@ -137,7 +137,7 @@ function NoModelState() {
       />
       <div className="flex max-w-form flex-col items-center gap-1.5">
         <h2 className="text-subtitle">还没有可用的模型</h2>
-        <p className="text-xs text-muted-foreground">
+        <p className="text-sm text-muted-foreground">
           在设置中添加模型厂商（支持 ChatGPT / Codex 登录、OpenAI 或 Anthropic），即可开始对话。
         </p>
       </div>
@@ -278,12 +278,12 @@ function Composer({ disabled, streaming, onSend, onStop, picker, focusKey }: Com
           disabled={disabled}
           placeholder={disabled ? '请先在设置中添加模型 (Ctrl+,)' : '给 Agent 发消息…'}
           aria-label="消息输入框"
-          className="max-h-48 min-h-(--control-md) resize-none bg-transparent px-2.5 py-1.5 text-sm outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed"
+          className="max-h-48 min-h-(--control-md) resize-none bg-transparent px-2.5 py-2 text-base outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed"
         />
         <div className="flex items-center justify-between gap-2 pl-1">
           {picker}
           <div className="flex items-center gap-2">
-            {!disabled && !streaming && <span className="hidden text-[11px] text-muted-foreground sm:inline">Enter 发送</span>}
+            {!disabled && !streaming && <span className="hidden text-xs text-muted-foreground sm:inline">Enter 发送</span>}
             {streaming ? (
               <button type="button" onClick={onStop} aria-label="停止生成" title="停止生成" className={primarySquare}>
                 <StopIcon weight="fill" className={iconSize.sm} aria-hidden="true" />

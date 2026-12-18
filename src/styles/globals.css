@@ -24,7 +24,7 @@
  *   main action              -> primary (ink solid). NEVER a green solid button:
  *                               brand green is reserved for the logo and for status
  *                               graphics/text, per "不要将绿色提升为默认品牌主色".
- *   selection / current      -> tonal-selected + font-medium (no left edge bar), not brand green
+ *   selection / current      -> selected-surface + selected-border (on tonal rails/controls) or tonal-selected (on white surfaces), no left edge bar
  *   neutral hover            -> tonal-hover        pressed -> tonal-active
  *   semantic status          -> success|warning|danger|info (+ -soft + -border)
  *   control outlines         -> border-control (>= 3:1 on surface); focus -> border-focus
@@ -52,7 +52,9 @@
   --color-tonal: #efefe9;
   --color-tonal-hover: #e8e8e0;
   --color-tonal-active: #e0e0d6;
-  --color-tonal-selected: #e3e3da;
+  --color-tonal-selected: #e6e6dd;
+  --color-selected-surface: #ffffff;
+  --color-selected-border: #d6d6cb;
 
   /* --- Text --- */
   --color-foreground: #1a1a18;
@@ -137,20 +139,20 @@
   --text-title--line-height: 1.25;
   --text-title--font-weight: 400;
 
-  --text-section: 20px;
+  --text-section: 24px;
   --text-section--line-height: 1.35;
   --text-section--font-weight: 400;
 
-  --text-subtitle: 16px;
+  --text-subtitle: 18px;
   --text-subtitle--line-height: 1.4;
   --text-subtitle--font-weight: 400;
 
-  /* Card / module title: 15px on 500 for desktop precision. */
-  --text-module: 15px;
+  /* Card / module title: 16px on 500 for desktop precision. */
+  --text-module: 16px;
   --text-module--line-height: 1.4;
   --text-module--font-weight: 500;
 
-  --text-overline: 11px;
+  --text-overline: 12px;
   --text-overline--line-height: 1.4;
   --text-overline--letter-spacing: 0.05em;
   --text-overline--font-weight: 500;
@@ -179,36 +181,36 @@
   --shadow-drawer: -4px 0 20px rgb(0 0 0 / 0.08);
   --shadow-command: 0 20px 56px rgb(0 0 0 / 0.2);
 
-  /* --- Control heights (32 is the desktop default; 28 dense toolbars; 38 hero) --- */
-  --control-xs: 24px;
-  --control-sm: 28px;
-  --control-md: 32px;
-  --control-lg: 38px;
-  --control-xl: 46px;
+  /* --- Control heights (40 is the desktop default; 34 compact toolbars; 46 hero) --- */
+  --control-xs: 26px;
+  --control-sm: 34px;
+  --control-md: 40px;
+  --control-lg: 46px;
+  --control-xl: 52px;
 
   /* --- Icon sizes --- */
-  --icon-xs: 12px;
+  --icon-xs: 14px;
   --icon-sm: 16px;
-  --icon-md: 18px;
-  --icon-lg: 22px;
-  --icon-xl: 28px;
-  --icon-2xl: 40px;
+  --icon-md: 20px;
+  --icon-lg: 24px;
+  --icon-xl: 32px;
+  --icon-2xl: 48px;
 
   /* --- Layout frame --- */
-  --layout-titlebar: 38px;
-  --layout-header: 40px;
-  --layout-sidebar: 240px;
-  --layout-sidebar-collapsed: 52px;
+  --layout-titlebar: 40px;
+  --layout-header: 48px;
+  --layout-sidebar: 260px;
+  --layout-sidebar-collapsed: 60px;
   --layout-widget-min: 280px;
 
   /* `max-w-*` / `w-*` sizes generated from --container-* */
   --container-content: 1200px;
   --container-form: 600px;
   --container-reading: 48rem;
-  --container-sidebar: 240px;
-  --container-sidebar-collapsed: 52px;
+  --container-sidebar: 260px;
+  --container-sidebar-collapsed: 60px;
   /* Settings modal left group nav */
-  --container-settings-nav: 200px;
+  --container-settings-nav: 220px;
   --container-dialog-narrow: 400px;
   --container-dialog-wide: 720px;
 
@@ -278,7 +280,7 @@ html {
   margin: 0;
   padding: 0;
   font-family: var(--font-sans);
-  font-size: 14px;
+  font-size: 16px;
   font-weight: 400;
   line-height: 1.55;
   -webkit-font-smoothing: antialiased;
@@ -318,7 +320,9 @@ textarea,
     --color-tonal: #2e2e2a;
     --color-tonal-hover: #383832;
     --color-tonal-active: #42423c;
-    --color-tonal-selected: #3d3d36;
+    --color-tonal-selected: #3a3a35;
+    --color-selected-surface: #3a3a35;
+    --color-selected-border: #4e4e47;
 
     /* Text */
     --color-foreground: #e5e5dd;
@@ -404,7 +408,9 @@ textarea,
     --color-tonal: #e9edf2;
     --color-tonal-hover: #dfe5ec;
     --color-tonal-active: #d3dbe4;
-    --color-tonal-selected: #dbe2eb;
+    --color-tonal-selected: #dde5ef;
+    --color-selected-surface: #ffffff;
+    --color-selected-border: #cbd5e1;
 
     --color-foreground: #0f172a;
     --color-muted-foreground: #475569;
@@ -434,7 +440,9 @@ textarea,
     --color-tonal: #222c3b;
     --color-tonal-hover: #2b3749;
     --color-tonal-active: #344358;
-    --color-tonal-selected: #2f3c4f;
+    --color-tonal-selected: #334155;
+    --color-selected-surface: #334155;
+    --color-selected-border: #475569;
 
     --color-foreground: #e6edf5;
     --color-muted-foreground: #94a3b8;
@@ -465,7 +473,9 @@ textarea,
     --color-tonal: #f1ebe0;
     --color-tonal-hover: #e8dfd0;
     --color-tonal-active: #ddd2bf;
-    --color-tonal-selected: #e4dac9;
+    --color-tonal-selected: #e7decb;
+    --color-selected-surface: #fffdf9;
+    --color-selected-border: #d8ccb8;
 
     --color-foreground: #231b15;
     --color-muted-foreground: #6b5c4f;
@@ -495,7 +505,9 @@ textarea,
     --color-tonal: #2f2620;
     --color-tonal-hover: #3a2f28;
     --color-tonal-active: #463931;
-    --color-tonal-selected: #40342c;
+    --color-tonal-selected: #453830;
+    --color-selected-surface: #453830;
+    --color-selected-border: #5c4b40;
 
     --color-foreground: #efe8df;
     --color-muted-foreground: #b2a395;
@@ -520,13 +532,13 @@ textarea,
 
   /* --- Font scale --- */
   :root[data-font-scale='compact'] {
-    font-size: 13px;
-  }
-  :root[data-font-scale='default'] {
     font-size: 14px;
   }
+  :root[data-font-scale='default'] {
+    font-size: 16px;
+  }
   :root[data-font-scale='comfortable'] {
-    font-size: 15px;
+    font-size: 18px;
   }
 
   /* --- Font family (unified Google Sans Latin across all presets) --- */
@@ -536,25 +548,25 @@ textarea,
 
   /* --- Density --- */
   :root[data-density='compact'] {
-    --control-xs: 22px;
-    --control-sm: 26px;
-    --control-md: 30px;
-    --control-lg: 34px;
-    --space-message-gap: 0.875rem;
-  }
-  :root[data-density='default'] {
     --control-xs: 24px;
-    --control-sm: 28px;
-    --control-md: 32px;
-    --control-lg: 38px;
-    --space-message-gap: 1.25rem;
-  }
-  :root[data-density='relaxed'] {
-    --control-xs: 26px;
-    --control-sm: 32px;
+    --control-sm: 30px;
     --control-md: 36px;
     --control-lg: 42px;
-    --space-message-gap: 1.625rem;
+    --space-message-gap: 1rem;
+  }
+  :root[data-density='default'] {
+    --control-xs: 26px;
+    --control-sm: 34px;
+    --control-md: 40px;
+    --control-lg: 46px;
+    --space-message-gap: 1.375rem;
+  }
+  :root[data-density='relaxed'] {
+    --control-xs: 28px;
+    --control-sm: 38px;
+    --control-md: 44px;
+    --control-lg: 50px;
+    --space-message-gap: 1.75rem;
   }
 
   /* --- Radius --- */

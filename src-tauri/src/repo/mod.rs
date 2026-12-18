@@ -8,6 +8,12 @@ pub mod message;
 pub mod model;
 pub mod provider;
 
+use crate::contract::{AppError, AppResult};
+use rusqlite::types::Type;
+use rusqlite::Row;
+use serde::de::DeserializeOwned;
+use std::str::FromStr;
+
 /// New UUID v7 string id.
 pub fn new_id() -> String {
     uuid::Uuid::now_v7().to_string()
@@ -19,4 +25,63 @@ pub fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// Reads a TEXT column holding a `text_enum!` value (`Protocol`, `MessageRole`, ...).
+fn text_enum_col<T: FromStr<Err = AppError>>(row: &Row<'_>, idx: usize) -> rusqlite::Result<T> {
+    let s: String = row.get(idx)?;
+    s.parse::<T>()
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(idx, Type::Text, Box::new(e)))
+}
+
+/// Reads a nullable TEXT column holding JSON.
+fn json_col<T: DeserializeOwned>(row: &Row<'_>, idx: usize) -> rusqlite::Result<Option<T>> {
+    let s: Option<String> = row.get(idx)?;
+    s.map(|s| {
+        serde_json::from_str(&s)
+            .map_err(|e| rusqlite::Error::FromSqlConversionFailure(idx, Type::Text, Box::new(e)))
+    })
+    .transpose()
+}
+
+/// Maps "0 rows affected" to `NotFound`.
+fn expect_affected(n: usize, what: &str, id: &str) -> AppResult<()> {
+    if n == 0 {
+        Err(AppError::not_found(format!("{what} {id} not found")))
+    } else {
+        Ok(())
+    }
+}
+
+/// Classifies SQLite constraint failures: FK violations become `NotFound(parent)`,
+/// UNIQUE violations become `Invalid(dup_msg)`; anything else goes through `From`.
+fn map_constraint(e: rusqlite::Error, parent: &str, dup_msg: &str) -> AppError {
+    if let rusqlite::Error::SqliteFailure(f, _) = &e {
+        match f.extended_code {
+            rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY => {
+                return AppError::not_found(format!("{parent} not found"))
+            }
+            rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE | rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY => {
+                return AppError::invalid(dup_msg)
+            }
+            _ => {}
+        }
+    }
+    e.into()
+}
+
+/// Trims and rejects empty strings.
+fn non_empty(value: &str, field: &str) -> AppResult<String> {
+    let v = value.trim();
+    if v.is_empty() {
+        Err(AppError::invalid(format!("{field} must not be empty")))
+    } else {
+        Ok(v.to_owned())
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_conn() -> rusqlite::Connection {
+    // `db::open` applies the PRAGMAs (incl. foreign_keys) and all migrations.
+    crate::db::open(std::path::Path::new(":memory:")).expect("in-memory db")
 }

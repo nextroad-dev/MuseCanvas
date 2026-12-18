@@ -4,7 +4,7 @@ import { cn } from '@/lib/cn'
 export interface FieldProps {
   label: string
   htmlFor?: string
-  hint?: string
+  hint?: ReactNode
   error?: string | null
   className?: string
   children: ReactNode

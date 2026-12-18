@@ -94,7 +94,7 @@ export function ChatPane() {
             <p className="text-sm text-muted-foreground">在下方输入消息开始对话，Enter 发送，Shift + Enter 换行。</p>
           </div>
         ) : (
-          <ol className="mx-auto flex max-w-reading flex-col gap-6 px-6 py-6">
+          <ol className="mx-auto flex max-w-reading flex-col gap-(--space-message-gap) px-6 py-6">
             {messages.map((m, i) => (
               <MessageItem
                 key={m.id}

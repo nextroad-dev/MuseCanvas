@@ -492,7 +492,7 @@ function ModelsSection({ provider }: { provider: Provider }) {
         <ul className="-mx-2 flex flex-col">
           {models.map((m) => (
             <li key={m.id} className="group flex h-(--control-md) items-center gap-3 rounded-control px-2 hover:bg-surface-hover">
-              <ModelIcon modelId={m.remoteId} presetId={provider.presetId} protocol={provider.protocol} size="sm" />
+              <ModelIcon remoteId={m.remoteId} presetId={provider.presetId} protocol={provider.protocol} size="sm" />
               <span className="min-w-0 truncate text-sm">{m.name}</span>
               {m.name !== m.remoteId && <span className="min-w-0 truncate font-mono text-xs text-muted-foreground">{m.remoteId}</span>}
               <button
@@ -541,7 +541,7 @@ function ModelsSection({ provider }: { provider: Provider }) {
                       onChange={() => toggle(c.remoteId)}
                       className="h-(--icon-sm) w-(--icon-sm) accent-primary"
                     />
-                    <ModelIcon modelId={c.remoteId} presetId={provider.presetId} protocol={provider.protocol} size="sm" />
+                    <ModelIcon remoteId={c.remoteId} presetId={provider.presetId} protocol={provider.protocol} size="sm" />
                     <span className="min-w-0 truncate">{c.name}</span>
                     {c.name !== c.remoteId && <span className="min-w-0 truncate font-mono text-xs text-muted-foreground">{c.remoteId}</span>}
                   </label>

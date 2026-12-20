@@ -1,17 +1,15 @@
 import { useCallback } from 'react'
+import { AnimatePresence, motion } from 'motion/react'
 import { MoonIcon as Moon, SunIcon as Sun } from '@phosphor-icons/react'
 import { resolveEffectiveTheme, updateAppearance, useAppearance } from '@/lib/appearance'
 import { cn } from '@/lib/cn'
+import { TRANSITION_FAST } from '@/lib/motion'
 import { controlSquare, iconSize } from './size'
 
 /**
  * Sun/Moon control backed by `appearance.ts`.
- *
- * Both glyphs ship in the markup and CSS picks one through the `dark:` variant, so
- * the icon shown on the very first paint is already the right one: no wrong-icon
- * flash, and the server HTML matches the client's hydration output. `aria-pressed`
- * and `aria-label` carry the current state and the action, and the hit target is a
- * `--control-md` control.
+ * `initial={false}` ensures the first paint matches immediately with no flash,
+ * while subsequent toggles smoothly rotate and crossfade between Sun and Moon.
  */
 export function ThemeToggle({ className }: { className?: string }) {
   const appearance = useAppearance()
@@ -35,8 +33,22 @@ export function ThemeToggle({ className }: { className?: string }) {
         className,
       )}
     >
-      <Sun weight="bold" aria-hidden="true" className={`block ${iconSize.sm} dark:hidden`} />
-      <Moon weight="bold" aria-hidden="true" className={`hidden ${iconSize.sm} dark:block`} />
+      <AnimatePresence mode="wait" initial={false}>
+        <motion.span
+          key={isDark ? 'moon' : 'sun'}
+          initial={{ rotate: -30, scale: 0.85, opacity: 0 }}
+          animate={{ rotate: 0, scale: 1, opacity: 1 }}
+          exit={{ rotate: 30, scale: 0.85, opacity: 0 }}
+          transition={TRANSITION_FAST}
+          className="inline-flex items-center justify-center"
+        >
+          {isDark ? (
+            <Moon weight="bold" aria-hidden="true" className={iconSize.sm} />
+          ) : (
+            <Sun weight="bold" aria-hidden="true" className={iconSize.sm} />
+          )}
+        </motion.span>
+      </AnimatePresence>
     </button>
   )
 }

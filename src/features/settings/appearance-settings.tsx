@@ -1,12 +1,12 @@
 import { ArrowCounterClockwiseIcon, MonitorIcon, MoonIcon, SunIcon } from '@phosphor-icons/react'
-import { Badge } from '@/components/ui/badge'
 import { buttonClass } from '@/components/ui/button'
+import { PreferenceRow } from '@/components/ui/preference-row'
 import { SegmentedControl, type SegmentedOption } from '@/components/ui/segmented-control'
+import { Select, type SelectOption } from '@/components/ui/select'
 import { iconSize } from '@/components/ui/size'
 import {
   DEFAULT_APPEARANCE,
   resetAppearance,
-  resolveEffectiveTheme,
   updateAppearance,
   useAppearance,
   type DensityPreset,
@@ -17,7 +17,6 @@ import {
   type ReadingWidthPreset,
   type ThemeMode,
 } from '@/lib/appearance'
-import { cn } from '@/lib/cn'
 
 const THEME_OPTIONS: readonly SegmentedOption<ThemeMode>[] = [
   { value: 'system', label: '跟随系统', icon: <MonitorIcon className={iconSize.xs} aria-hidden="true" /> },
@@ -25,36 +24,48 @@ const THEME_OPTIONS: readonly SegmentedOption<ThemeMode>[] = [
   { value: 'dark', label: '深色', icon: <MoonIcon className={iconSize.xs} aria-hidden="true" /> },
 ]
 
-const PALETTE_OPTIONS: readonly { value: PalettePreset; label: string }[] = [
-  { value: 'paper', label: '宣纸墨黑' },
-  { value: 'slate', label: '石板冷灰' },
-  { value: 'warm', label: '柔暖羊皮' },
+const PALETTE_OPTIONS: readonly SelectOption<PalettePreset>[] = [
+  {
+    value: 'paper',
+    label: '宣纸墨黑',
+    icon: <span aria-hidden="true" className="palette-swatch-paper inline-block h-(--icon-xs) w-(--icon-xs) shrink-0 rounded-pill border border-border/80" />,
+  },
+  {
+    value: 'slate',
+    label: '石板冷灰',
+    icon: <span aria-hidden="true" className="palette-swatch-slate inline-block h-(--icon-xs) w-(--icon-xs) shrink-0 rounded-pill border border-border/80" />,
+  },
+  {
+    value: 'warm',
+    label: '柔暖羊皮',
+    icon: <span aria-hidden="true" className="palette-swatch-warm inline-block h-(--icon-xs) w-(--icon-xs) shrink-0 rounded-pill border border-border/80" />,
+  },
 ]
 
-const FONT_SCALE_OPTIONS: readonly SegmentedOption<FontScale>[] = [
+const FONT_SCALE_OPTIONS: readonly SelectOption<FontScale>[] = [
   { value: 'compact', label: '紧凑 14px' },
   { value: 'default', label: '标准 16px' },
   { value: 'comfortable', label: '舒适 18px' },
 ]
 
-const FONT_FAMILY_OPTIONS: readonly SegmentedOption<FontFamilyPreset>[] = [
+const FONT_FAMILY_OPTIONS: readonly SelectOption<FontFamilyPreset>[] = [
   { value: 'sans', label: '默认无衬线' },
   { value: 'cjk-serif', label: '衬线混排' },
 ]
 
-const DENSITY_OPTIONS: readonly SegmentedOption<DensityPreset>[] = [
+const DENSITY_OPTIONS: readonly SelectOption<DensityPreset>[] = [
   { value: 'compact', label: '紧凑' },
   { value: 'default', label: '标准' },
   { value: 'relaxed', label: '宽松' },
 ]
 
-const RADIUS_OPTIONS: readonly SegmentedOption<RadiusPreset>[] = [
+const RADIUS_OPTIONS: readonly SelectOption<RadiusPreset>[] = [
   { value: 'sharp', label: '利落' },
   { value: 'default', label: '克制' },
   { value: 'soft', label: '柔和' },
 ]
 
-const READING_WIDTH_OPTIONS: readonly SegmentedOption<ReadingWidthPreset>[] = [
+const READING_WIDTH_OPTIONS: readonly SelectOption<ReadingWidthPreset>[] = [
   { value: 'narrow', label: '窄栏' },
   { value: 'default', label: '标准' },
   { value: 'wide', label: '宽屏' },
@@ -63,7 +74,6 @@ const READING_WIDTH_OPTIONS: readonly SegmentedOption<ReadingWidthPreset>[] = [
 
 export function AppearanceSettings() {
   const appearance = useAppearance()
-  const effectiveTheme = resolveEffectiveTheme(appearance.theme)
 
   const isDefault =
     appearance.theme === DEFAULT_APPEARANCE.theme &&
@@ -76,46 +86,9 @@ export function AppearanceSettings() {
 
   return (
     <div className="flex flex-col gap-4">
-      {/* Compact live preview strip */}
-      <section aria-label="外观实时预览" className="rounded-card border border-border bg-surface p-3.5">
-        <div className="mb-2.5 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <span className="text-sm font-medium text-foreground">实时预览</span>
-            <Badge variant="neutral">{effectiveTheme === 'dark' ? '深色' : '浅色'}</Badge>
-          </div>
-          <button
-            type="button"
-            disabled={isDefault}
-            onClick={() => void resetAppearance()}
-            className={buttonClass('ghost', 'sm')}
-          >
-            <ArrowCounterClockwiseIcon className={iconSize.xs} aria-hidden="true" />
-            恢复默认
-          </button>
-        </div>
-
-        <div className="flex flex-col gap-2.5 rounded-control border border-border bg-canvas p-3 select-text">
-          <div className="flex justify-end">
-            <div className="rounded-card bg-tonal px-3 py-1.5 text-sm text-foreground">
-              Google Sans 英文与中文混排效果预览
-            </div>
-          </div>
-          <div className="flex flex-col gap-1.5 text-sm text-foreground">
-            <p className="leading-relaxed">
-              Typography stays calm and legible:{' '}
-              <span className="font-medium">Google Sans</span> pairs cleanly with 中文排版，代码使用{' '}
-              <code className="rounded-control bg-tonal px-1.5 py-0.5 font-mono text-xs">
-                Google Sans Code
-              </code>
-              。
-            </p>
-          </div>
-        </div>
-      </section>
-
-      {/* Desktop preference rows */}
-      <section aria-label="界面偏好" className="divide-y divide-border rounded-card border border-border bg-surface">
-        <PreferenceRow label="主题模式" description="切换浅色、深色或跟随系统">
+      {/* Grouped surface card for appearance preferences */}
+      <section aria-label="界面偏好" className="settings-card">
+        <PreferenceRow title="主题模式">
           <SegmentedControl
             aria-label="主题模式"
             value={appearance.theme}
@@ -124,103 +97,102 @@ export function AppearanceSettings() {
           />
         </PreferenceRow>
 
-        <PreferenceRow label="色彩预设" description="背景纸面与中性色阶倾向">
-          <div role="radiogroup" aria-label="色彩预设" className="inline-flex items-center gap-0.5 rounded-control border border-border bg-tonal p-0.5">
-            {PALETTE_OPTIONS.map((opt) => {
-              const selected = appearance.palette === opt.value
-              return (
-                <button
-                  key={opt.value}
-                  type="button"
-                  role="radio"
-                  aria-checked={selected}
-                  onClick={() => void updateAppearance({ palette: opt.value })}
-                  className={cn(
-                    'inline-flex h-(--control-xs) items-center gap-1.5 rounded-control border px-2.5 text-xs font-medium motion-press',
-                    selected
-                      ? 'border-selected-border bg-selected-surface text-foreground shadow-soft'
-                      : 'border-transparent text-muted-foreground hover:text-foreground',
-                  )}
-                >
-                  <span
-                    aria-hidden="true"
-                    data-palette={opt.value}
-                    className="flex items-center gap-0.5 rounded-pill bg-surface p-0.5"
-                  >
-                    <span className="h-(--icon-xs) w-(--icon-xs) rounded-pill bg-primary" />
-                  </span>
-                  {opt.label}
-                </button>
-              )
-            })}
-          </div>
+        <PreferenceRow title="色彩预设">
+          <Select<PalettePreset>
+            id="appearance-palette"
+            aria-label="色彩预设"
+            value={appearance.palette}
+            onChange={(palette) => void updateAppearance({ palette })}
+            options={PALETTE_OPTIONS}
+            variant="field"
+            menuWidth="auto"
+            align="end"
+            className="w-48"
+          />
         </PreferenceRow>
 
-        <PreferenceRow label="界面字号" description="全局正文与控件基准字号">
-          <SegmentedControl
+        <PreferenceRow title="界面字号">
+          <Select<FontScale>
+            id="appearance-font-scale"
             aria-label="界面字号"
             value={appearance.fontScale}
             onChange={(fontScale) => void updateAppearance({ fontScale })}
             options={FONT_SCALE_OPTIONS}
+            variant="field"
+            menuWidth="auto"
+            align="end"
+            className="w-48"
           />
         </PreferenceRow>
 
-        <PreferenceRow label="中文阅读字体" description="英文全应用统一为 Google Sans">
-          <SegmentedControl
+        <PreferenceRow title="中文阅读字体">
+          <Select<FontFamilyPreset>
+            id="appearance-font-family"
             aria-label="中文阅读字体"
             value={appearance.fontFamily}
             onChange={(fontFamily) => void updateAppearance({ fontFamily })}
             options={FONT_FAMILY_OPTIONS}
+            variant="field"
+            menuWidth="auto"
+            align="end"
+            className="w-48"
           />
         </PreferenceRow>
 
-        <PreferenceRow label="界面密度" description="控制控件高度与消息留白节奏">
-          <SegmentedControl
+        <PreferenceRow title="界面密度">
+          <Select<DensityPreset>
+            id="appearance-density"
             aria-label="界面密度"
             value={appearance.density}
             onChange={(density) => void updateAppearance({ density })}
             options={DENSITY_OPTIONS}
+            variant="field"
+            menuWidth="auto"
+            align="end"
+            className="w-48"
           />
         </PreferenceRow>
 
-        <PreferenceRow label="圆角风格" description="卡片、输入框与气泡圆角弧度">
-          <SegmentedControl
+        <PreferenceRow title="圆角风格">
+          <Select<RadiusPreset>
+            id="appearance-radius"
             aria-label="圆角风格"
             value={appearance.radius}
             onChange={(radius) => void updateAppearance({ radius })}
             options={RADIUS_OPTIONS}
+            variant="field"
+            menuWidth="auto"
+            align="end"
+            className="w-48"
           />
         </PreferenceRow>
 
-        <PreferenceRow label="阅读宽度" description="对话正文栏的最大阅读宽度">
-          <SegmentedControl
+        <PreferenceRow title="阅读宽度">
+          <Select<ReadingWidthPreset>
+            id="appearance-reading-width"
             aria-label="阅读宽度"
             value={appearance.readingWidth}
             onChange={(readingWidth) => void updateAppearance({ readingWidth })}
             options={READING_WIDTH_OPTIONS}
+            variant="field"
+            menuWidth="auto"
+            align="end"
+            className="w-48"
           />
         </PreferenceRow>
       </section>
-    </div>
-  )
-}
 
-function PreferenceRow({
-  label,
-  description,
-  children,
-}: {
-  label: string
-  description?: string
-  children: React.ReactNode
-}) {
-  return (
-    <div className="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
-      <div className="min-w-0">
-        <div className="text-sm font-medium text-foreground">{label}</div>
-        {description && <p className="mt-0.5 text-xs text-muted-foreground">{description}</p>}
+      <div className="flex justify-end border-t border-border pt-4">
+        <button
+          type="button"
+          disabled={isDefault}
+          onClick={() => void resetAppearance()}
+          className={buttonClass('ghost', 'sm')}
+        >
+          <ArrowCounterClockwiseIcon className={iconSize.xs} aria-hidden="true" />
+          恢复默认
+        </button>
       </div>
-      <div className="shrink-0">{children}</div>
     </div>
   )
 }

@@ -4,7 +4,7 @@ import { cn } from '@/lib/cn'
 export const button = {
   base: 'inline-flex shrink-0 items-center justify-center gap-1.5 rounded-control font-medium motion-press disabled:opacity-(--opacity-disabled) disabled:cursor-not-allowed',
   primary: 'bg-primary text-on-primary hover:bg-primary-hover active:bg-primary-active',
-  tonal: 'bg-tonal text-foreground hover:bg-tonal-hover active:bg-tonal-active',
+  tonal: 'border border-border/90 bg-tonal/75 text-foreground hover:bg-tonal hover:border-border-control/50 active:bg-tonal-active',
   ghost: 'text-muted-foreground hover:bg-tonal-hover hover:text-foreground active:bg-tonal-active',
   danger: 'bg-danger text-on-danger hover:bg-danger-hover active:bg-danger-active',
   dangerGhost: 'text-danger hover:bg-danger-soft',

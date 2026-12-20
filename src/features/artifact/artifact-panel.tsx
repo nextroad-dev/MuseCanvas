@@ -1,106 +1,1557 @@
-import { useState } from 'react'
-import { XIcon } from '@phosphor-icons/react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { AnimatePresence, motion } from 'motion/react'
+import {
+  ArrowCounterClockwiseIcon,
+  ArrowsInSimpleIcon,
+  ArrowsLeftRightIcon,
+  ArrowsOutSimpleIcon,
+  CaretDownIcon,
+  CheckIcon,
+  ClockCounterClockwiseIcon,
+  CodeIcon,
+  CopyIcon,
+  DownloadSimpleIcon,
+  FileCodeIcon,
+  FileHtmlIcon,
+  FilePdfIcon,
+  FileSvgIcon,
+  FileTextIcon,
+  ImageIcon,
+  RobotIcon,
+  ShieldCheckIcon,
+  SparkleIcon,
+  UserIcon,
+  WarningCircleIcon,
+  XIcon,
+} from '@phosphor-icons/react'
 import { cn } from '@/lib/cn'
+import { api } from '@/lib/backend'
+import { DURATION_FAST, EASE_IN, EASE_OUT, TRANSITION_FAST } from '@/lib/motion'
+import { buttonClass, inputClass } from '@/components/ui/button'
+import { ConfirmDialog } from '@/components/ui/confirm-dialog'
+import { ErrorBoundary } from '@/components/ui/error-boundary'
+import { AnimatedPopoverMenu } from '@/components/ui/motion-primitives'
+import { SegmentedControl } from '@/components/ui/segmented-control'
+import { FLOATING_MENU_PANEL, MENU_OPTION_BASE, MENU_OPTION_FOCUSED } from '@/components/ui/selection-classes'
 import { controlSquare, iconSize } from '@/components/ui/size'
-import type { Artifact } from '@/types'
+import type {
+  ArtifactDiff,
+  ArtifactDocument,
+  ArtifactEditProposal,
+  ArtifactEditTargetRef,
+  ArtifactExportInput,
+  ArtifactExportMode,
+  ArtifactExportPathSelection,
+  ArtifactExportResult,
+  ArtifactSummary,
+  ArtifactVersion,
+  SourceBindingView,
+} from '@/lib/contract'
+import { ArtifactRenderer } from './artifact-renderer'
+import {
+  collectChatNodeIds,
+  renderCompositionToPrintHtml,
+  type ComponentChatTurn,
+} from './composition-pdf'
+import {
+  defaultExtForMode,
+  ExportDialog,
+  suggestedExportFileName,
+  type ExportSubmitPayload,
+} from './export-dialog'
+import { renderChartToPngBase64, renderSvgToPngBase64 } from './export-client'
+import { artifactTypeLabel } from './extract-blocks'
+import { ArtifactTypeGlyph } from './icon-map'
+import { ProposalPreviewCard } from './proposal-preview-card'
+import { parseChartSpec, parseCompositionSpec } from './spec'
+import { VersionCompareModal } from './version-compare-modal'
 
-type View = 'preview' | 'source' | 'history'
+const AUTOSAVE_DEBOUNCE_MS = 1500
 
-const views: { id: View; label: string }[] = [
-  { id: 'preview', label: '预览' },
-  { id: 'source', label: '源码' },
-  { id: 'history', label: '历史' },
-]
+type SaveState = 'idle' | 'dirty' | 'saving' | 'saved' | 'error'
 
-interface ArtifactPanelProps {
-  artifacts: Artifact[]
-  activeId: string
+const VIEW_MODE_OPTIONS = [
+  { value: 'preview', label: '预览' },
+  { value: 'code', label: '代码' },
+] as const
+
+function formatTime(ts: number): string {
+  const diff = Date.now() - ts
+  if (diff < 60_000) return '刚刚'
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`
+  return new Date(ts).toLocaleDateString()
+}
+
+export interface ArtifactPanelProps {
+  loading: boolean
+  error: string | null
+  artifacts: ArtifactSummary[]
+  activeId: string | null
+  current: ArtifactDocument | null
+  displayed: ArtifactDocument | null
+  versions: ArtifactVersion[]
+  expanded: boolean
+  onToggleExpand: () => void
+  onRetryLoad: () => void
   onSelect: (id: string) => void
+  onSelectVersion: (versionId: string) => void
+  onSave: (
+    baseVersionId: string,
+    content: string,
+    title: string,
+  ) => Promise<ArtifactDocument>
+  onRevert: (targetVersionId: string) => Promise<void>
   onClose: () => void
   style?: React.CSSProperties
+  conversationId?: string
+  proposals?: ArtifactEditProposal[]
+  sources?: SourceBindingView[]
+  onSelectTarget?: (targetRef: ArtifactEditTargetRef) => void
+  onCompareVersions?: (fromVersionId: string, toVersionId: string) => Promise<ArtifactDiff>
+  onReadVersionDoc?: (versionId: string) => Promise<ArtifactDocument>
+  onApplyProposal?: (proposalId: string) => Promise<ArtifactDocument>
+  onRejectProposal?: (proposalId: string) => Promise<ArtifactEditProposal>
+  onExportArtifact?: (input: ArtifactExportInput) => Promise<ArtifactExportResult>
+  onPickSavePath?: (defaultName: string, extension: string) => Promise<ArtifactExportPathSelection | null>
+  onOpenSource?: (localLabel: string) => void
+  agentStreaming?: boolean
 }
 
-export function ArtifactPanel({ artifacts, activeId, onSelect, onClose, style }: ArtifactPanelProps) {
-  const [view, setView] = useState<View>('preview')
-  const active = artifacts.find((a) => a.id === activeId) ?? artifacts[0]
+export function ArtifactPanel({
+  loading,
+  error,
+  artifacts,
+  activeId,
+  current,
+  displayed,
+  versions,
+  expanded,
+  onToggleExpand,
+  onRetryLoad,
+  onSelect,
+  onSelectVersion,
+  onSave,
+  onRevert,
+  onClose,
+  style,
+  conversationId,
+  proposals = [],
+  sources = [],
+  onSelectTarget,
+  onCompareVersions,
+  onReadVersionDoc,
+  onApplyProposal,
+  onRejectProposal,
+  onExportArtifact,
+  onPickSavePath,
+  onOpenSource,
+  agentStreaming = false,
+}: ArtifactPanelProps) {
+  const [sourceMode, setSourceMode] = useState(false)
+  const [titleMenuOpen, setTitleMenuOpen] = useState(false)
+  const [historyMenuOpen, setHistoryMenuOpen] = useState(false)
+  const [exportMenuOpen, setExportMenuOpen] = useState(false)
+  const [exportCopied, setExportCopied] = useState(false)
+  const [quickExporting, setQuickExporting] = useState(false)
+  const [quickExportNotice, setQuickExportNotice] = useState<{
+    kind: 'success' | 'error'
+    message: string
+  } | null>(null)
+  const exportWrapRef = useRef<HTMLDivElement>(null)
+  const exportBtnRef = useRef<HTMLButtonElement>(null)
+
+  useEffect(() => {
+    if (!exportMenuOpen) return
+    const onPointerDown = (e: MouseEvent) => {
+      if (exportWrapRef.current && !exportWrapRef.current.contains(e.target as Node)) {
+        setExportMenuOpen(false)
+      }
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        setExportMenuOpen(false)
+        exportBtnRef.current?.focus()
+      }
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown, true)
+    }
+  }, [exportMenuOpen])
+
+  useEffect(() => {
+    if (!quickExportNotice || quickExportNotice.kind !== 'success') return
+    const timer = window.setTimeout(() => setQuickExportNotice(null), 5000)
+    return () => window.clearTimeout(timer)
+  }, [quickExportNotice])
+  const [titleFocusIdx, setTitleFocusIdx] = useState(0)
+  const [historyFocusIdx, setHistoryFocusIdx] = useState(0)
+
+  const [draftContent, setDraftContent] = useState('')
+  const [draftTitle, setDraftTitle] = useState('')
+  const [baseArtifactId, setBaseArtifactId] = useState<string | null>(null)
+  const [baseVersionId, setBaseVersionId] = useState<string | null>(null)
+  const [baseContent, setBaseContent] = useState('')
+  const [baseTitle, setBaseTitle] = useState('')
+  const [saveState, setSaveState] = useState<SaveState>('idle')
+  const [saveError, setSaveError] = useState<string | null>(null)
+  const [staleConflict, setStaleConflict] = useState(false)
+  const [revertingId, setRevertingId] = useState<string | null>(null)
+  const [pendingLeaveAction, setPendingLeaveAction] = useState<(() => void) | null>(null)
+  const [lastValidPreviewDoc, setLastValidPreviewDoc] = useState<ArtifactDocument | null>(null)
+
+  // S1: Compare modal, export dialog & proposal actions
+  const [compareOpen, setCompareOpen] = useState(false)
+  const [compareFromId, setCompareFromId] = useState('')
+  const [compareToId, setCompareToId] = useState('')
+  const [compareDiff, setCompareDiff] = useState<ArtifactDiff | null>(null)
+  const [compareFromDoc, setCompareFromDoc] = useState<ArtifactDocument | null>(null)
+  const [compareToDoc, setCompareToDoc] = useState<ArtifactDocument | null>(null)
+  const [compareLoading, setCompareLoading] = useState(false)
+  const [compareError, setCompareError] = useState<string | null>(null)
+
+  const [exportOpen, setExportOpen] = useState(false)
+  const [exportInitialMode, setExportInitialMode] = useState<ArtifactExportMode | null>(null)
+  const [exporting, setExporting] = useState(false)
+  const [exportError, setExportError] = useState<string | null>(null)
+  const [exportResult, setExportResult] = useState<ArtifactExportResult | null>(null)
+  const [proposalBusyId, setProposalBusyId] = useState<string | null>(null)
+
+  const titleWrapRef = useRef<HTMLDivElement>(null)
+  const titleBtnRef = useRef<HTMLButtonElement>(null)
+  const titleItemRefs = useRef<Array<HTMLButtonElement | null>>([])
+  const historyWrapRef = useRef<HTMLDivElement>(null)
+  const historyBtnRef = useRef<HTMLButtonElement>(null)
+  const historyItemRefs = useRef<Array<HTMLButtonElement | null>>([])
+
+  const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const savingRef = useRef(false)
+  const queuedSaveRef = useRef(false)
+  const baseVersionIdRef = useRef<string | null>(null)
+  const baseContentRef = useRef('')
+  const baseTitleRef = useRef('')
+  const draftContentRef = useRef('')
+  const draftTitleRef = useRef('')
+  const activeArtifactIdRef = useRef<string | null>(null)
+  const currentDocRef = useRef<ArtifactDocument | null>(null)
+  const editingCurrentRef = useRef(false)
+
+  const active = artifacts.find((a) => a.id === activeId) ?? null
+  const isEmptyCanvas = !loading && !error && artifacts.length === 0
+  const viewingHistorical = !!current && !!displayed && displayed.versionId !== current.versionId
+  const editingCurrent = !!current && !!displayed && displayed.versionId === current.versionId
+  const draftDirty = editingCurrent && (draftContent !== baseContent || draftTitle.trim() !== baseTitle)
+
+  useEffect(() => {
+    baseVersionIdRef.current = baseVersionId
+    baseContentRef.current = baseContent
+    baseTitleRef.current = baseTitle
+    draftContentRef.current = draftContent
+    draftTitleRef.current = draftTitle
+    activeArtifactIdRef.current = active?.id ?? null
+    currentDocRef.current = current
+    editingCurrentRef.current = editingCurrent
+  }, [baseVersionId, baseContent, baseTitle, draftContent, draftTitle, active?.id, current, editingCurrent])
+
+  // Sync draft state when loading a different artifact or version without clobbering dirty edits.
+  useEffect(() => {
+    if (!displayed) {
+      setDraftContent('')
+      setDraftTitle('')
+      setBaseArtifactId(null)
+      setBaseContent('')
+      setBaseTitle('')
+      setBaseVersionId(null)
+      setStaleConflict(false)
+      setSaveState('idle')
+      setSaveError(null)
+      setLastValidPreviewDoc(null)
+      return
+    }
+    if (baseVersionId === null || displayed.id !== baseArtifactId) {
+      setDraftContent(displayed.content)
+      setDraftTitle(displayed.title)
+      setBaseArtifactId(displayed.id)
+      setBaseContent(displayed.content)
+      setBaseTitle(displayed.title)
+      setBaseVersionId(displayed.versionId)
+      setStaleConflict(false)
+      setSaveState('idle')
+      setSaveError(null)
+      setLastValidPreviewDoc(displayed)
+      return
+    }
+    if (displayed.versionId !== baseVersionId) {
+      const localDirty = draftContentRef.current !== baseContentRef.current || draftTitleRef.current.trim() !== baseTitleRef.current
+      if (localDirty && editingCurrent && !savingRef.current) {
+        setStaleConflict(true)
+      } else if (!savingRef.current) {
+        setDraftContent(displayed.content)
+        setDraftTitle(displayed.title)
+        setBaseArtifactId(displayed.id)
+        setBaseContent(displayed.content)
+        setBaseTitle(displayed.title)
+        setBaseVersionId(displayed.versionId)
+        setStaleConflict(false)
+        setSaveState('idle')
+        setSaveError(null)
+        setLastValidPreviewDoc(displayed)
+      }
+    }
+  }, [displayed, baseArtifactId, baseVersionId, editingCurrent])
+
+  // Reset local editor mode when switching active artifact.
+  useEffect(() => {
+    setSourceMode(false)
+    setTitleMenuOpen(false)
+    setHistoryMenuOpen(false)
+    setExportMenuOpen(false)
+    setCompareOpen(false)
+    setExportOpen(false)
+    setExportInitialMode(null)
+    setExportError(null)
+    setExportResult(null)
+    setQuickExportNotice(null)
+    setStaleConflict(false)
+    setSaveError(null)
+    setSaveState('idle')
+  }, [activeId])
+
+  const liveValidationError = useMemo(() => {
+    if (!displayed || !editingCurrent || !sourceMode) return null
+    if (displayed.type === 'chart') {
+      const res = parseChartSpec(draftContent)
+      return res.ok ? null : res.error
+    }
+    if (displayed.type === 'composition') {
+      const res = parseCompositionSpec(draftContent)
+      return res.ok ? null : res.error
+    }
+    return null
+  }, [displayed, editingCurrent, sourceMode, draftContent])
+
+  // Track last valid preview doc so invalid JSON edits keep preview usable.
+  useEffect(() => {
+    if (!displayed) return
+    if (displayed.type === 'chart') {
+      if (parseChartSpec(displayed.content).ok) setLastValidPreviewDoc(displayed)
+    } else if (displayed.type === 'composition') {
+      if (parseCompositionSpec(displayed.content).ok) setLastValidPreviewDoc(displayed)
+    } else {
+      setLastValidPreviewDoc(displayed)
+    }
+  }, [displayed])
+
+  // Serial save runner: ensures rapid typing during an in-flight save queues cleanly onto the newly returned versionId.
+  const flushSave = useCallback(async (forceRebase = false): Promise<boolean> => {
+    if (autosaveTimerRef.current) {
+      clearTimeout(autosaveTimerRef.current)
+      autosaveTimerRef.current = null
+    }
+    if (!editingCurrentRef.current) return true
+    if (staleConflict && !forceRebase) return false
+    const nextTitle = draftTitleRef.current.trim()
+    const nextContent = draftContentRef.current
+    if (!nextTitle) {
+      setSaveState('error')
+      setSaveError('标题不能为空')
+      return false
+    }
+    if (currentDocRef.current?.type === 'chart') {
+      const check = parseChartSpec(nextContent)
+      if (!check.ok) {
+        setSaveState('error')
+        setSaveError(check.error)
+        return false
+      }
+    } else if (currentDocRef.current?.type === 'composition') {
+      const check = parseCompositionSpec(nextContent)
+      if (!check.ok) {
+        setSaveState('error')
+        setSaveError(check.error)
+        return false
+      }
+    }
+    if (nextContent === baseContentRef.current && nextTitle === baseTitleRef.current) {
+      setSaveState('saved')
+      setSaveError(null)
+      return true
+    }
+    if (savingRef.current) {
+      queuedSaveRef.current = true
+      return true
+    }
+    const targetBase = forceRebase
+      ? (currentDocRef.current?.versionId ?? baseVersionIdRef.current)
+      : baseVersionIdRef.current
+    if (!targetBase) return false
+
+    savingRef.current = true
+    setSaveState('saving')
+    setSaveError(null)
+    try {
+      const saved = await onSave(targetBase, nextContent, nextTitle)
+      baseVersionIdRef.current = saved.versionId
+      baseContentRef.current = saved.content
+      baseTitleRef.current = saved.title
+      setBaseVersionId(saved.versionId)
+      setBaseContent(saved.content)
+      setBaseTitle(saved.title)
+      setStaleConflict(false)
+      setLastValidPreviewDoc(saved)
+      setSaveState('saved')
+      savingRef.current = false
+      if (queuedSaveRef.current || draftContentRef.current !== saved.content || draftTitleRef.current.trim() !== saved.title) {
+        queuedSaveRef.current = false
+        void flushSave(false)
+      }
+      return true
+    } catch (err) {
+      savingRef.current = false
+      queuedSaveRef.current = false
+      const msg = err instanceof Error ? err.message : String(err)
+      if (msg.includes('changed') || msg.includes('更改') || msg.includes('reload')) {
+        setStaleConflict(true)
+      }
+      setSaveState('error')
+      setSaveError(msg)
+      return false
+    }
+  }, [onSave, staleConflict])
+
+  // Debounced 1.5s autosave after edits pause.
+  useEffect(() => {
+    if (!editingCurrent || !sourceMode || staleConflict) return
+    if (draftContent === baseContent && draftTitle.trim() === baseTitle) return
+    setSaveState('dirty')
+    if (liveValidationError) {
+      setSaveError(liveValidationError)
+      return
+    }
+    if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current)
+    autosaveTimerRef.current = setTimeout(() => {
+      void flushSave(false)
+    }, AUTOSAVE_DEBOUNCE_MS)
+    return () => {
+      if (autosaveTimerRef.current) {
+        clearTimeout(autosaveTimerRef.current)
+        autosaveTimerRef.current = null
+      }
+    }
+  }, [draftContent, draftTitle, baseContent, baseTitle, editingCurrent, sourceMode, staleConflict, liveValidationError, flushSave])
+
+  // Ctrl+S / Cmd+S immediate save shortcut inside the Artifact panel.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && sourceMode && editingCurrent) {
+        e.preventDefault()
+        void flushSave(false)
+      } else if (e.key === 'Escape' && expanded && !titleMenuOpen && !historyMenuOpen && pendingLeaveAction === null) {
+        e.preventDefault()
+        onToggleExpand()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [sourceMode, editingCurrent, flushSave, expanded, titleMenuOpen, historyMenuOpen, pendingLeaveAction, onToggleExpand])
+
+  // Close dropdown menus cleanly on outside click / Esc.
+  useEffect(() => {
+    if (!titleMenuOpen) return
+    titleItemRefs.current[Math.max(0, artifacts.findIndex((a) => a.id === activeId))]?.focus()
+    setTitleFocusIdx(Math.max(0, artifacts.findIndex((a) => a.id === activeId)))
+    const onDown = (e: MouseEvent) => {
+      if (titleWrapRef.current && !titleWrapRef.current.contains(e.target as Node)) setTitleMenuOpen(false)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        setTitleMenuOpen(false)
+        titleBtnRef.current?.focus()
+      }
+    }
+    document.addEventListener('mousedown', onDown)
+    window.addEventListener('keydown', onKey, true)
+    return () => {
+      document.removeEventListener('mousedown', onDown)
+      window.removeEventListener('keydown', onKey, true)
+    }
+  }, [titleMenuOpen, artifacts, activeId])
+
+  useEffect(() => {
+    if (!historyMenuOpen) return
+    const currentIdx = Math.max(0, versions.findIndex((v) => v.id === displayed?.versionId))
+    historyItemRefs.current[currentIdx]?.focus()
+    setHistoryFocusIdx(currentIdx)
+    const onDown = (e: MouseEvent) => {
+      if (historyWrapRef.current && !historyWrapRef.current.contains(e.target as Node)) setHistoryMenuOpen(false)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        setHistoryMenuOpen(false)
+        historyBtnRef.current?.focus()
+      }
+    }
+    document.addEventListener('mousedown', onDown)
+    window.addEventListener('keydown', onKey, true)
+    return () => {
+      document.removeEventListener('mousedown', onDown)
+      window.removeEventListener('keydown', onKey, true)
+    }
+  }, [historyMenuOpen, versions, displayed?.versionId])
+
+  const requestLeave = (action: () => void) => {
+    if (!draftDirty) {
+      action()
+      return
+    }
+    setPendingLeaveAction(() => action)
+  }
+
+  const revert = async (targetVersionId: string) => {
+    if (!current || revertingId || targetVersionId === current.versionId) return
+    setRevertingId(targetVersionId)
+    try {
+      await onRevert(targetVersionId)
+      setSourceMode(false)
+      setHistoryMenuOpen(false)
+      setCompareOpen(false)
+    } finally {
+      setRevertingId(null)
+    }
+  }
+
+  const previousVersion = useMemo(() => {
+    if (!current) return null
+    let best: ArtifactVersion | null = null
+    for (const v of versions) {
+      if (v.versionNumber < current.versionNumber && (!best || v.versionNumber > best.versionNumber)) {
+        best = v
+      }
+    }
+    return best
+  }, [versions, current])
+
+  const currentIsUserVersion = useMemo(
+    () => !!current && versions.find((v) => v.id === current.versionId)?.source === 'user',
+    [versions, current],
+  )
+
+  const loadComparison = useCallback(async (fromId: string, toId: string) => {
+    if (!onCompareVersions || !fromId || !toId) return
+    setCompareLoading(true)
+    setCompareError(null)
+    try {
+      const diffRes = await onCompareVersions(fromId, toId)
+      setCompareDiff(diffRes)
+      if (onReadVersionDoc) {
+        const [fDoc, tDoc] = await Promise.all([onReadVersionDoc(fromId), onReadVersionDoc(toId)])
+        setCompareFromDoc(fDoc)
+        setCompareToDoc(tDoc)
+      } else if (displayed) {
+        setCompareFromDoc({ ...displayed, versionId: diffRes.fromVersionId, versionNumber: diffRes.fromVersionNumber, title: diffRes.fromTitle, content: diffRes.fromContent })
+        setCompareToDoc({ ...displayed, versionId: diffRes.toVersionId, versionNumber: diffRes.toVersionNumber, title: diffRes.toTitle, content: diffRes.toContent })
+      }
+    } catch (err) {
+      setCompareError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setCompareLoading(false)
+    }
+  }, [onCompareVersions, onReadVersionDoc, displayed])
+
+  const openCompare = () => {
+    if (!displayed || versions.length < 2) return
+    const fromDefault = viewingHistorical
+      ? displayed.versionId
+      : (versions.find((v) => v.id !== current?.versionId)?.id ?? displayed.versionId)
+    const toDefault = current?.versionId ?? displayed.versionId
+    setCompareFromId(fromDefault)
+    setCompareToId(toDefault)
+    setCompareOpen(true)
+    void loadComparison(fromDefault, toDefault)
+  }
+
+  const executeExportPayload = useCallback(
+    async (doc: ArtifactDocument, payload: ExportSubmitPayload): Promise<ArtifactExportResult> => {
+      if (!onExportArtifact) {
+        throw new Error('当前环境尚未接入导出服务')
+      }
+      let pngBase64: string | null = null
+      let pdfHtml: string | null = null
+      if (payload.mode === 'png') {
+        if (doc.type === 'svg') {
+          pngBase64 = await renderSvgToPngBase64(doc.content, 2)
+        } else if (doc.type === 'chart') {
+          const parsed = parseChartSpec(doc.content)
+          if (!parsed.ok) {
+            throw new Error(`图表配置校验失败：${parsed.error}`)
+          }
+          pngBase64 = await renderChartToPngBase64(parsed.value, 960, 540, 2)
+        } else {
+          throw new Error('PNG 导出仅支持独立的 SVG 或图表作品')
+        }
+      } else if (payload.mode === 'pdf') {
+        if (doc.type !== 'composition') {
+          throw new Error('PDF 导出仅适用于组合页面作品')
+        }
+        const parsed = parseCompositionSpec(doc.content)
+        if (!parsed.ok) {
+          throw new Error(`组合页面配置校验失败：${parsed.error}`)
+        }
+        const chatNodeIds = collectChatNodeIds(parsed.value.root)
+        const chatHistories: Record<string, ComponentChatTurn[]> = {}
+        if (chatNodeIds.length > 0) {
+          await Promise.all(
+            chatNodeIds.map(async (nodeId) => {
+              try {
+                const rows = await api.componentHistory(doc.id, nodeId, doc.versionId)
+                chatHistories[nodeId] = rows.map((row) => ({
+                  question: row.question,
+                  answer: row.answer,
+                }))
+              } catch {
+                chatHistories[nodeId] = []
+              }
+            }),
+          )
+        }
+        pdfHtml = await renderCompositionToPrintHtml(parsed.value, {
+          title: doc.title,
+          versionNumber: doc.versionNumber,
+          sources,
+          chatHistories,
+        })
+      }
+      return onExportArtifact({
+        conversationId: conversationId ?? doc.conversationId,
+        artifactId: doc.id,
+        versionId: doc.versionId,
+        targetPath: payload.targetPath,
+        mode: payload.mode,
+        allowOverwrite: payload.allowOverwrite,
+        sourcesFormat: payload.sourcesFormat,
+        acknowledgeRawUntrusted: payload.acknowledgeRawUntrusted,
+        pngBase64,
+        pdfHtml,
+      })
+    },
+    [conversationId, onExportArtifact, sources],
+  )
+
+  const openExportDialogWithMode = useCallback((initialMode: ArtifactExportMode | null = null) => {
+    setExportMenuOpen(false)
+    setExportInitialMode(initialMode)
+    setExportError(null)
+    setExportResult(null)
+    setExportOpen(true)
+  }, [])
+
+  const handleQuickExport = useCallback(
+    async (mode: ArtifactExportMode) => {
+      setExportMenuOpen(false)
+      if (!displayed) return
+      if (draftDirty || !onExportArtifact || !onPickSavePath) {
+        openExportDialogWithMode(mode)
+        return
+      }
+      const ext = defaultExtForMode(displayed.type, mode, displayed.language)
+      const suggestedName = suggestedExportFileName(displayed, mode)
+      const selection = await onPickSavePath(suggestedName, ext)
+      if (!selection) return
+      setQuickExporting(true)
+      setQuickExportNotice(null)
+      try {
+        const res = await executeExportPayload(displayed, {
+          mode,
+          targetPath: selection.path,
+          allowOverwrite: selection.overwriteConfirmed,
+          sourcesFormat: 'none',
+          acknowledgeRawUntrusted: false,
+        })
+        setQuickExportNotice({ kind: 'success', message: `已导出至 ${res.path}` })
+      } catch (err) {
+        setQuickExportNotice({
+          kind: 'error',
+          message: err instanceof Error ? err.message : String(err),
+        })
+      } finally {
+        setQuickExporting(false)
+      }
+    },
+    [displayed, draftDirty, executeExportPayload, onExportArtifact, onPickSavePath, openExportDialogWithMode],
+  )
+
+  const handleCopyArtifactSource = useCallback(() => {
+    if (!displayed) return
+    void navigator.clipboard
+      .writeText(displayed.content)
+      .then(() => {
+        setExportCopied(true)
+        window.setTimeout(() => setExportCopied(false), 1500)
+        setExportMenuOpen(false)
+      })
+      .catch(() => {})
+  }, [displayed])
+
+  const handleExportSubmit = async (payload: ExportSubmitPayload) => {
+    if (!displayed) {
+      setExportError('当前环境尚未接入导出服务')
+      return
+    }
+    setExporting(true)
+    setExportError(null)
+    setExportResult(null)
+    try {
+      const res = await executeExportPayload(displayed, payload)
+      setExportResult(res)
+    } catch (err) {
+      setExportError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setExporting(false)
+    }
+  }
+
+  const pendingProposals = useMemo(
+    () => proposals.filter((p) => p.artifactId === active?.id && (p.status === 'pending' || p.status === 'stale')),
+    [proposals, active?.id],
+  )
+
+  const previewDoc = displayed ?? lastValidPreviewDoc
+  const iconBtnClass = cn(
+    'inline-flex items-center justify-center rounded-control text-muted-foreground motion-press',
+    'hover:bg-tonal-hover hover:text-foreground active:bg-tonal-active',
+    controlSquare.xs,
+  )
 
   return (
-    <section aria-label="Artifact" style={style} className="flex h-full min-w-0 shrink-0 flex-col border-l border-border bg-surface">
-      <header className="flex h-(--layout-header) shrink-0 items-center gap-2 border-b border-border px-3">
-        <div role="tablist" aria-label="Artifact 列表" className="flex min-w-0 flex-1 gap-1 overflow-x-auto">
-          {artifacts.map((a) => (
-            <button
-              key={a.id}
-              role="tab"
-              type="button"
-              aria-selected={a.id === active.id}
-              onClick={() => onSelect(a.id)}
-              className={cn(
-                'h-(--control-sm) shrink-0 truncate rounded-control px-3 text-sm transition-colors',
-                a.id === active.id
-                  ? 'bg-tonal-selected font-medium text-foreground'
-                  : 'text-muted-foreground hover:bg-tonal-hover hover:text-foreground',
-              )}
-            >
-              {a.title}
-            </button>
-          ))}
-        </div>
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="关闭面板"
-          className={cn(
-            'inline-flex items-center justify-center rounded-control text-muted-foreground',
-            'hover:bg-tonal-hover hover:text-foreground active:bg-tonal-active motion-press',
-            controlSquare.sm,
+    <section
+      aria-label="作品展示页"
+      style={expanded ? { width: '100%', minWidth: 0 } : style}
+      className="artifact-panel-shell flex h-full min-w-0 shrink-0 flex-col bg-workspace-panel"
+    >
+      {/* Independent Artifact panel toolbar below global titlebar */}
+      <header className="artifact-panel-header flex h-(--layout-header) shrink-0 items-center justify-between gap-2 border-b border-workspace-divider px-3 select-none">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+          {!isEmptyCanvas && active && (
+            <div ref={titleWrapRef} className="relative min-w-0 max-w-full">
+              <button
+                ref={titleBtnRef}
+                type="button"
+                aria-label="切换作品"
+                title="切换作品"
+                aria-haspopup="menu"
+                aria-expanded={titleMenuOpen}
+                onClick={() => {
+                  setHistoryMenuOpen(false)
+                  setExportMenuOpen(false)
+                  setTitleMenuOpen((v) => !v)
+                }}
+                className="artifact-panel-title-btn flex h-(--control-xs) max-w-full min-w-0 items-center gap-1.5 overflow-hidden rounded-control px-2 text-sm font-medium text-foreground motion-press hover:bg-tonal-hover active:bg-tonal-active"
+              >
+                <ArtifactTypeGlyph type={active.type} className={cn(iconSize.sm, 'shrink-0 text-muted-foreground')} />
+                <span className="truncate">{displayed?.title ?? active.title}</span>
+                <CaretDownIcon
+                  className={cn(iconSize.xs, 'shrink-0 text-muted-foreground transition-transform', titleMenuOpen && 'rotate-180')}
+                  aria-hidden="true"
+                />
+              </button>
+              <AnimatedPopoverMenu
+                open={titleMenuOpen}
+                placement="bottom"
+                role="menu"
+                aria-label="本会话作品"
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                    e.preventDefault()
+                    const next = e.key === 'ArrowDown'
+                      ? (titleFocusIdx + 1) % artifacts.length
+                      : (titleFocusIdx - 1 + artifacts.length) % artifacts.length
+                    setTitleFocusIdx(next)
+                    titleItemRefs.current[next]?.focus()
+                  }
+                }}
+                className={cn(FLOATING_MENU_PANEL, 'absolute top-full left-0 z-dropdown mt-(--menu-offset) w-72 max-w-[calc(100vw-2rem)]')}
+              >
+                {artifacts.map((item, idx) => (
+                  <button
+                    key={item.id}
+                    ref={(el) => { titleItemRefs.current[idx] = el }}
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setTitleMenuOpen(false)
+                      if (item.id !== active.id) requestLeave(() => onSelect(item.id))
+                    }}
+                    className={cn(
+                      MENU_OPTION_BASE,
+                      'justify-between',
+                      item.id === active.id && 'bg-tonal-selected font-medium',
+                      titleFocusIdx === idx && MENU_OPTION_FOCUSED,
+                    )}
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <ArtifactTypeGlyph type={item.type} className={cn(iconSize.sm, 'shrink-0 text-muted-foreground')} />
+                      <span className="truncate">{item.title}</span>
+                    </span>
+                    <span className="shrink-0 text-xs text-muted-foreground">{formatTime(item.updatedAt)}</span>
+                  </button>
+                ))}
+              </AnimatedPopoverMenu>
+            </div>
           )}
-        >
-          <XIcon weight="bold" className={iconSize.sm} aria-hidden="true" />
-        </button>
+        </div>
+
+        <div className="artifact-panel-actions flex h-full shrink-0 items-center gap-1">
+          {!isEmptyCanvas && displayed && (
+            <>
+              {agentStreaming && (
+                <span
+                  role="status"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-pill bg-warning-soft px-2 py-0.5 text-xs text-warning"
+                  title="左侧 Agent 正在构思或更新作品"
+                >
+                  <SparkleIcon className={cn(iconSize.xs, 'animate-pulse')} aria-hidden="true" />
+                  <span>构思中…</span>
+                </span>
+              )}
+              {editingCurrent && !draftDirty && displayed.type==='composition' && displayed.parentVersionId && (
+                <button className="artifact-compact-text-btn rounded-control px-2 text-sm hover:bg-tonal-hover" disabled={!!revertingId}
+                  title="撤销本轮修改并保留历史" onClick={()=>{if(displayed.parentVersionId)void revert(displayed.parentVersionId)}}>撤销</button>
+              )}
+              <div ref={historyWrapRef} className="relative">
+                <button
+                  ref={historyBtnRef}
+                  type="button"
+                  aria-label="版本历史"
+                  title="版本历史"
+                  aria-haspopup="menu"
+                  aria-expanded={historyMenuOpen}
+                  onClick={() => {
+                    setTitleMenuOpen(false)
+                    setExportMenuOpen(false)
+                    setHistoryMenuOpen((v) => !v)
+                  }}
+                  className="artifact-compact-text-btn inline-flex h-(--control-xs) items-center gap-1 rounded-control px-2 font-mono text-xs text-muted-foreground motion-press hover:bg-tonal-hover hover:text-foreground active:bg-tonal-active"
+                >
+                  <span>v{displayed.versionNumber}</span>
+                  <CaretDownIcon
+                    className={cn(iconSize.xs, 'transition-transform', historyMenuOpen && 'rotate-180')}
+                    aria-hidden="true"
+                  />
+                </button>
+                <AnimatedPopoverMenu
+                  open={historyMenuOpen}
+                  placement="bottom"
+                  role="menu"
+                  aria-label="历史版本"
+                  onKeyDown={(e) => {
+                    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                      e.preventDefault()
+                      const next = e.key === 'ArrowDown'
+                        ? (historyFocusIdx + 1) % versions.length
+                        : (historyFocusIdx - 1 + versions.length) % versions.length
+                      setHistoryFocusIdx(next)
+                      historyItemRefs.current[next]?.focus()
+                    }
+                  }}
+                  className={cn(FLOATING_MENU_PANEL, 'absolute top-full right-0 z-dropdown mt-(--menu-offset) max-h-(--menu-max-height) w-72 overflow-y-auto')}
+                >
+                  {versions.map((ver, idx) => {
+                    const isCurrent = ver.id === current?.versionId
+                    const isSelected = ver.id === displayed.versionId
+                    return (
+                      <button
+                        key={ver.id}
+                        ref={(el) => { historyItemRefs.current[idx] = el }}
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setHistoryMenuOpen(false)
+                          if (ver.id !== displayed.versionId) {
+                            requestLeave(() => onSelectVersion(ver.id))
+                          }
+                        }}
+                        className={cn(
+                          MENU_OPTION_BASE,
+                          'flex-col items-stretch gap-0.5 py-2',
+                          isSelected && 'bg-tonal-selected',
+                          historyFocusIdx === idx && MENU_OPTION_FOCUSED,
+                        )}
+                      >
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="flex items-center gap-1 font-medium text-foreground">
+                            {ver.source === 'agent'
+                              ? <RobotIcon className={cn(iconSize.xs, 'text-muted-foreground')} aria-label="Agent" />
+                              : <UserIcon className={cn(iconSize.xs, 'text-accent')} aria-label="用户手动修改" />}
+                            v{ver.versionNumber} · {isCurrent ? '当前版本' : ver.source === 'agent' ? 'Agent' : '用户'}
+                          </span>
+                          <span className="flex items-center gap-1 text-muted-foreground tabular-nums">
+                            {new Date(ver.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                            {isSelected && <CheckIcon className={iconSize.xs} aria-hidden="true" />}
+                          </span>
+                        </div>
+                        {(ver.changeSummary || ver.title) && (
+                          <div className="truncate text-xs text-muted-foreground">
+                            {ver.changeSummary ?? ver.title}
+                          </div>
+                        )}
+                      </button>
+                    )
+                  })}
+                  {currentIsUserVersion && (
+                    <p className="px-3 py-2 text-xs text-muted-foreground">
+                      当前为你手动保存的 v{current?.versionNumber}，Agent 续改将基于此版本。
+                    </p>
+                  )}
+                </AnimatedPopoverMenu>
+              </div>
+
+              <SegmentedControl
+                aria-label="视图模式"
+                size="sm"
+                value={sourceMode ? 'code' : 'preview'}
+                onChange={(next) => setSourceMode(next === 'code')}
+                options={VIEW_MODE_OPTIONS}
+              />
+
+              {versions.length >= 2 && onCompareVersions && (
+                <button
+                  type="button"
+                  onClick={openCompare}
+                  aria-label="版本对比"
+                  title="版本对比"
+                  className={iconBtnClass}
+                >
+                  <ArrowsLeftRightIcon className={iconSize.sm} aria-hidden="true" />
+                </button>
+              )}
+
+              {onExportArtifact && (
+                <div ref={exportWrapRef} className="relative">
+                  <button
+                    ref={exportBtnRef}
+                    type="button"
+                    disabled={quickExporting}
+                    onClick={() => {
+                      setTitleMenuOpen(false)
+                      setHistoryMenuOpen(false)
+                      setExportMenuOpen((v) => !v)
+                    }}
+                    aria-label="导出作品"
+                    title={quickExporting ? '正在导出…' : '导出作品'}
+                    aria-haspopup="menu"
+                    aria-expanded={exportMenuOpen}
+                    className={cn(iconBtnClass, exportMenuOpen && 'bg-tonal-selected text-foreground')}
+                  >
+                    <DownloadSimpleIcon className={iconSize.sm} aria-hidden="true" />
+                  </button>
+                  <AnimatedPopoverMenu
+                    open={exportMenuOpen}
+                    placement="bottom"
+                    role="menu"
+                    aria-label="导出选项"
+                    className={cn(FLOATING_MENU_PANEL, 'absolute top-full right-0 z-dropdown mt-(--menu-offset) w-52')}
+                  >
+                    {displayed.type === 'composition' && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={quickExporting}
+                        onClick={() => void handleQuickExport('pdf')}
+                        className={cn(MENU_OPTION_BASE, 'hover:bg-tonal-hover')}
+                      >
+                        <FilePdfIcon className={cn(iconSize.sm, 'shrink-0 text-muted-foreground')} aria-hidden="true" />
+                        <span>{quickExporting ? '正在生成 PDF…' : '导出为 PDF (.pdf)'}</span>
+                      </button>
+                    )}
+
+                    {displayed.type === 'markdown' && (
+                      <>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={quickExporting}
+                          onClick={() => void handleQuickExport('raw')}
+                          className={cn(MENU_OPTION_BASE, 'hover:bg-tonal-hover')}
+                        >
+                          <FileTextIcon className={cn(iconSize.sm, 'shrink-0 text-muted-foreground')} aria-hidden="true" />
+                          <span>导出 Markdown (.md)</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={handleCopyArtifactSource}
+                          className={cn(MENU_OPTION_BASE, 'hover:bg-tonal-hover')}
+                        >
+                          {exportCopied ? (
+                            <CheckIcon className={cn(iconSize.sm, 'shrink-0 text-accent')} aria-hidden="true" />
+                          ) : (
+                            <CopyIcon className={cn(iconSize.sm, 'shrink-0 text-muted-foreground')} aria-hidden="true" />
+                          )}
+                          <span>{exportCopied ? '已复制源码' : '复制 Markdown 源码'}</span>
+                        </button>
+                      </>
+                    )}
+
+                    {displayed.type === 'code' && (
+                      <>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={quickExporting}
+                          onClick={() => void handleQuickExport('raw')}
+                          className={cn(MENU_OPTION_BASE, 'hover:bg-tonal-hover')}
+                        >
+                          <FileCodeIcon className={cn(iconSize.sm, 'shrink-0 text-muted-foreground')} aria-hidden="true" />
+                          <span>
+                            导出源码 (.{defaultExtForMode(displayed.type, 'raw', displayed.language)})
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={handleCopyArtifactSource}
+                          className={cn(MENU_OPTION_BASE, 'hover:bg-tonal-hover')}
+                        >
+                          {exportCopied ? (
+                            <CheckIcon className={cn(iconSize.sm, 'shrink-0 text-accent')} aria-hidden="true" />
+                          ) : (
+                            <CopyIcon className={cn(iconSize.sm, 'shrink-0 text-muted-foreground')} aria-hidden="true" />
+                          )}
+                          <span>{exportCopied ? '已复制代码' : '复制代码'}</span>
+                        </button>
+                      </>
+                    )}
+
+                    {displayed.type === 'html' && (
+                      <>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={quickExporting}
+                          onClick={() => void handleQuickExport('safeStatic')}
+                          className={cn(MENU_OPTION_BASE, 'hover:bg-tonal-hover')}
+                        >
+                          <ShieldCheckIcon className={cn(iconSize.sm, 'shrink-0 text-accent')} aria-hidden="true" />
+                          <span>导出安全静态 HTML</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => openExportDialogWithMode('raw')}
+                          className={cn(MENU_OPTION_BASE, 'hover:bg-tonal-hover')}
+                        >
+                          <FileHtmlIcon className={cn(iconSize.sm, 'shrink-0 text-muted-foreground')} aria-hidden="true" />
+                          <span>导出原始 HTML（需确认）</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={handleCopyArtifactSource}
+                          className={cn(MENU_OPTION_BASE, 'hover:bg-tonal-hover')}
+                        >
+                          {exportCopied ? (
+                            <CheckIcon className={cn(iconSize.sm, 'shrink-0 text-accent')} aria-hidden="true" />
+                          ) : (
+                            <CopyIcon className={cn(iconSize.sm, 'shrink-0 text-muted-foreground')} aria-hidden="true" />
+                          )}
+                          <span>{exportCopied ? '已复制代码' : '复制 HTML 代码'}</span>
+                        </button>
+                      </>
+                    )}
+
+                    {displayed.type === 'svg' && (
+                      <>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={quickExporting}
+                          onClick={() => void handleQuickExport('safeStatic')}
+                          className={cn(MENU_OPTION_BASE, 'hover:bg-tonal-hover')}
+                        >
+                          <ShieldCheckIcon className={cn(iconSize.sm, 'shrink-0 text-accent')} aria-hidden="true" />
+                          <span>导出安全静态 SVG</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={quickExporting}
+                          onClick={() => void handleQuickExport('png')}
+                          className={cn(MENU_OPTION_BASE, 'hover:bg-tonal-hover')}
+                        >
+                          <ImageIcon className={cn(iconSize.sm, 'shrink-0 text-muted-foreground')} aria-hidden="true" />
+                          <span>{quickExporting ? '正在生成 PNG…' : '导出高清 PNG (2x)'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => openExportDialogWithMode('raw')}
+                          className={cn(MENU_OPTION_BASE, 'hover:bg-tonal-hover')}
+                        >
+                          <FileSvgIcon className={cn(iconSize.sm, 'shrink-0 text-muted-foreground')} aria-hidden="true" />
+                          <span>导出原始 SVG（需确认）</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={handleCopyArtifactSource}
+                          className={cn(MENU_OPTION_BASE, 'hover:bg-tonal-hover')}
+                        >
+                          {exportCopied ? (
+                            <CheckIcon className={cn(iconSize.sm, 'shrink-0 text-accent')} aria-hidden="true" />
+                          ) : (
+                            <CopyIcon className={cn(iconSize.sm, 'shrink-0 text-muted-foreground')} aria-hidden="true" />
+                          )}
+                          <span>{exportCopied ? '已复制代码' : '复制 SVG 代码'}</span>
+                        </button>
+                      </>
+                    )}
+
+                    {displayed.type === 'chart' && (
+                      <>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={quickExporting}
+                          onClick={() => void handleQuickExport('png')}
+                          className={cn(MENU_OPTION_BASE, 'hover:bg-tonal-hover')}
+                        >
+                          <ImageIcon className={cn(iconSize.sm, 'shrink-0 text-muted-foreground')} aria-hidden="true" />
+                          <span>{quickExporting ? '正在生成 PNG…' : '导出高清 PNG (2x)'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={quickExporting}
+                          onClick={() => void handleQuickExport('raw')}
+                          className={cn(MENU_OPTION_BASE, 'hover:bg-tonal-hover')}
+                        >
+                          <FileCodeIcon className={cn(iconSize.sm, 'shrink-0 text-muted-foreground')} aria-hidden="true" />
+                          <span>导出图表 JSON (.json)</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={handleCopyArtifactSource}
+                          className={cn(MENU_OPTION_BASE, 'hover:bg-tonal-hover')}
+                        >
+                          {exportCopied ? (
+                            <CheckIcon className={cn(iconSize.sm, 'shrink-0 text-accent')} aria-hidden="true" />
+                          ) : (
+                            <CopyIcon className={cn(iconSize.sm, 'shrink-0 text-muted-foreground')} aria-hidden="true" />
+                          )}
+                          <span>{exportCopied ? '已复制 JSON' : '复制图表 JSON'}</span>
+                        </button>
+                      </>
+                    )}
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => openExportDialogWithMode(null)}
+                      className={cn(MENU_OPTION_BASE, 'mt-0.5 border-t border-border/70 pt-2 text-muted-foreground hover:bg-tonal-hover hover:text-foreground')}
+                    >
+                      <DownloadSimpleIcon className={cn(iconSize.sm, 'shrink-0')} aria-hidden="true" />
+                      <span>更多导出选项…</span>
+                    </button>
+                  </AnimatedPopoverMenu>
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={onToggleExpand}
+                aria-label={expanded ? '退出全屏展开' : '全屏展开面板'}
+                title={expanded ? '退出全屏展开' : '全屏展开面板'}
+                className={iconBtnClass}
+              >
+                {expanded ? (
+                  <ArrowsInSimpleIcon className={iconSize.sm} aria-hidden="true" />
+                ) : (
+                  <ArrowsOutSimpleIcon className={iconSize.sm} aria-hidden="true" />
+                )}
+              </button>
+            </>
+          )}
+
+          <button
+            type="button"
+            onClick={() => requestLeave(onClose)}
+            aria-label="关闭画布"
+            title="关闭画布"
+            className={iconBtnClass}
+          >
+            <XIcon weight="bold" className={iconSize.sm} aria-hidden="true" />
+          </button>
+        </div>
       </header>
 
-      <div role="tablist" aria-label="视图" className="flex gap-4 px-4">
-        {views.map((v) => (
-          <button
-            key={v.id}
-            role="tab"
-            type="button"
-            aria-selected={view === v.id}
-            onClick={() => setView(v.id)}
-            className={cn(
-              'relative pb-2 text-sm transition-colors',
-              view === v.id ? 'text-foreground' : 'text-muted-foreground hover:text-foreground',
-            )}
-          >
-            {v.label}
-            {view === v.id && <span aria-hidden="true" className="absolute inset-x-0 bottom-0 h-0.5 rounded-pill bg-primary" />}
+      {/* Truly blank canvas when confirmed empty */}
+      {isEmptyCanvas ? (
+        <div className="min-h-0 flex-1 bg-workspace-panel" />
+      ) : loading && !displayed ? (
+        <div className="min-h-0 flex-1 bg-workspace-panel" aria-busy="true" />
+      ) : error && !displayed ? (
+        <div className="flex flex-1 flex-col items-center justify-center gap-3 bg-workspace-panel p-6 text-center">
+          <p role="alert" className="text-sm text-danger">{error}</p>
+          <button type="button" onClick={onRetryLoad} className={buttonClass('tonal', 'sm')}>
+            重试加载
           </button>
-        ))}
-      </div>
+        </div>
+      ) : (
+        <>
+          {/* Historical read-only banner */}
+          <AnimatePresence initial={false}>
+            {viewingHistorical && current && displayed && (
+              <motion.div
+                key="historical-banner"
+                initial={{ opacity: 0, height: 0 }}
+                animate={{ opacity: 1, height: 'auto', transition: TRANSITION_FAST }}
+                exit={{ opacity: 0, height: 0, transition: { duration: DURATION_FAST, ease: EASE_IN } }}
+                role="status"
+                className="overflow-hidden border-b border-border bg-tonal"
+              >
+                <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-4 py-2 text-xs text-foreground">
+                  <span className="inline-flex items-center gap-1.5">
+                    <ClockCounterClockwiseIcon className={iconSize.xs} aria-hidden="true" />
+                    正在查看 v{displayed.versionNumber}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onSelectVersion(current.versionId)}
+                      className={buttonClass('ghost', 'sm')}
+                    >
+                      返回最新（v{current.versionNumber}）
+                    </button>
+                    <button
+                      type="button"
+                      disabled={revertingId !== null}
+                      onClick={() => void revert(displayed.versionId)}
+                      className={buttonClass('primary', 'sm')}
+                    >
+                      <ArrowCounterClockwiseIcon className={iconSize.xs} aria-hidden="true" />
+                      {revertingId === displayed.versionId ? '恢复中…' : '恢复此版'}
+                    </button>
+                  </div>
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
 
-      <div className="min-h-0 flex-1 overflow-auto bg-canvas select-text">
-        {view === 'preview' && <ArtifactPreview artifact={active} />}
-        {view === 'source' && (
-          <pre className="m-0 p-4 font-mono text-sm whitespace-pre-wrap">{active.content}</pre>
-        )}
-        {view === 'history' && <p className="p-4 text-sm text-muted-foreground">版本历史将在 M2 实现。</p>}
-      </div>
+          {/* New version notification while editing or viewing history */}
+          <AnimatePresence initial={false}>
+            {staleConflict && current && (
+              <motion.div
+                key="stale-conflict-banner"
+                initial={{ opacity: 0, height: 0 }}
+                animate={{ opacity: 1, height: 'auto', transition: TRANSITION_FAST }}
+                exit={{ opacity: 0, height: 0, transition: { duration: DURATION_FAST, ease: EASE_IN } }}
+                role="alert"
+                className="overflow-hidden border-b border-warning-border bg-warning-soft"
+              >
+                <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-4 py-2 text-xs text-warning">
+                  <span className="inline-flex items-center gap-1.5">
+                    <WarningCircleIcon className={iconSize.xs} aria-hidden="true" />
+                    已有新版本 v{current.versionNumber}，你的草稿已保留。
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDraftContent(current.content)
+                        setDraftTitle(current.title)
+                        setBaseContent(current.content)
+                        setBaseTitle(current.title)
+                        setBaseVersionId(current.versionId)
+                        setStaleConflict(false)
+                        setSaveError(null)
+                        setSaveState('idle')
+                        onSelectVersion(current.versionId)
+                      }}
+                      className={buttonClass('tonal', 'sm')}
+                    >
+                      载入最新
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void flushSave(true)}
+                      className={buttonClass('primary', 'sm')}
+                    >
+                      保存草稿
+                    </button>
+                  </div>
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
+
+          {error && displayed && (
+            <div role="alert" className="border-b border-border bg-danger-soft px-4 py-1.5 text-xs text-danger">
+              {error}
+            </div>
+          )}
+
+          {quickExportNotice && (
+            <div
+              role={quickExportNotice.kind === 'error' ? 'alert' : 'status'}
+              className={cn(
+                'flex items-center justify-between gap-2 border-b px-4 py-1.5 text-xs',
+                quickExportNotice.kind === 'error'
+                  ? 'border-border bg-danger-soft text-danger'
+                  : 'border-success-border bg-success-soft text-success',
+              )}
+            >
+              <span className="min-w-0 flex-1 truncate font-mono">{quickExportNotice.message}</span>
+              <button
+                type="button"
+                aria-label="关闭导出提示"
+                onClick={() => setQuickExportNotice(null)}
+                className="shrink-0 rounded-sm p-0.5 hover:bg-tonal-hover"
+              >
+                <XIcon className={iconSize.xs} aria-hidden="true" />
+              </button>
+            </div>
+          )}
+
+          {/* Pending targeted edit proposals (require explicit single approval);
+              multiple consecutive proposals are stacked so each can be approved or rejected. */}
+          <AnimatePresence initial={false}>
+            {editingCurrent && current && pendingProposals.length > 0 && onApplyProposal && onRejectProposal && (
+              <div className="flex flex-col gap-2 px-4 pt-3">
+                {pendingProposals.map((proposal) => (
+                  <motion.div
+                    key={proposal.id}
+                    initial={{ opacity: 0, height: 0 }}
+                    animate={{ opacity: 1, height: 'auto', transition: TRANSITION_FAST }}
+                    exit={{ opacity: 0, height: 0, transition: { duration: DURATION_FAST, ease: EASE_IN } }}
+                    className="overflow-hidden"
+                  >
+                    <ProposalPreviewCard
+                      proposal={proposal}
+                      currentDoc={current}
+                      busy={proposalBusyId !== null}
+                      onApprove={async (id) => {
+                        setProposalBusyId(id)
+                        try {
+                          await onApplyProposal(id)
+                        } finally {
+                          setProposalBusyId(null)
+                        }
+                      }}
+                      onReject={async (id) => {
+                        setProposalBusyId(id)
+                        try {
+                          await onRejectProposal(id)
+                        } finally {
+                          setProposalBusyId(null)
+                        }
+                      }}
+                    />
+                  </motion.div>
+                ))}
+              </div>
+            )}
+          </AnimatePresence>
+
+          {/* Body: either unified ArtifactRenderer preview OR editable source/title view */}
+          <div className="min-h-0 flex-1 overflow-hidden bg-surface select-text">
+            <AnimatePresence mode="wait" initial={false}>
+              {!sourceMode && previewDoc ? (
+                <motion.div
+                  key="artifact-preview"
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1, transition: { duration: DURATION_FAST, ease: EASE_OUT } }}
+                  exit={{ opacity: 0, transition: { duration: DURATION_FAST, ease: EASE_IN } }}
+                  className="h-full w-full"
+                >
+                  <ErrorBoundary
+                    variant="panel"
+                    title="该作品渲染失败"
+                    resetKey={`${previewDoc.id}:${previewDoc.versionId}`}
+                    fallbackActions={
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setSourceMode(true)}
+                          className={buttonClass('tonal', 'sm')}
+                        >
+                          <CodeIcon className={iconSize.sm} aria-hidden="true" />
+                          查看源码
+                        </button>
+                        {previousVersion && (
+                          <button
+                            type="button"
+                            disabled={revertingId !== null}
+                            onClick={() => void revert(previousVersion.id)}
+                            className={buttonClass('tonal', 'sm')}
+                          >
+                            <ArrowCounterClockwiseIcon className={iconSize.sm} aria-hidden="true" />
+                            回退到 v{previousVersion.versionNumber}
+                          </button>
+                        )}
+                      </>
+                    }
+                  >
+                    <ArtifactRenderer
+                      artifact={previewDoc}
+                      live={editingCurrent && !draftDirty && !staleConflict && saveState !== 'saving'}
+                      onSelectTarget={editingCurrent ? onSelectTarget : undefined}
+                      sources={sources}
+                      onOpenSource={onOpenSource}
+                    />
+                  </ErrorBoundary>
+                </motion.div>
+              ) : sourceMode && displayed ? (
+                <motion.div
+                  key="artifact-source"
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1, transition: { duration: DURATION_FAST, ease: EASE_OUT } }}
+                  exit={{ opacity: 0, transition: { duration: DURATION_FAST, ease: EASE_IN } }}
+                  className="flex h-full flex-col gap-2.5 p-4"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex min-w-0 flex-1 items-center gap-2">
+                      <span className="shrink-0 text-xs text-muted-foreground">{artifactTypeLabel(displayed.type)}</span>
+                      <input
+                        aria-label="作品标题"
+                        readOnly={!editingCurrent}
+                        value={draftTitle}
+                        onChange={(e) => setDraftTitle(e.target.value)}
+                        maxLength={256}
+                        className={cn(inputClass, 'h-(--control-xs) min-w-0 flex-1 text-sm read-only:opacity-75')}
+                      />
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
+                      <span>
+                        {saveState === 'saving'
+                          ? '保存中…'
+                          : saveState === 'saved'
+                            ? '已保存'
+                            : saveState === 'error'
+                              ? '保存失败'
+                              : saveState === 'dirty'
+                                ? '未保存'
+                                : editingCurrent
+                                  ? `v${displayed.versionNumber}`
+                                  : '只读'}
+                      </span>
+                      {editingCurrent && (
+                        <button
+                          type="button"
+                          disabled={!draftDirty || staleConflict || saveState === 'saving' || !!liveValidationError}
+                          onClick={() => void flushSave(false)}
+                          className={buttonClass('primary', 'sm')}
+                        >
+                          立即保存
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {(saveError || liveValidationError) && (
+                    <p role="alert" className="rounded-control bg-danger-soft px-3 py-1.5 text-xs text-danger">
+                      {liveValidationError ?? saveError}
+                    </p>
+                  )}
+
+                  <textarea
+                    aria-label="作品源码"
+                    readOnly={!editingCurrent}
+                    value={draftContent}
+                    onChange={(e) => setDraftContent(e.target.value)}
+                    spellCheck={false}
+                    className="min-h-0 flex-1 resize-none rounded-control border border-border-control bg-canvas p-3 font-mono text-xs leading-relaxed text-foreground outline-none focus:border-border-focus read-only:opacity-80"
+                  />
+                </motion.div>
+              ) : null}
+            </AnimatePresence>
+          </div>
+        </>
+      )}
+
+      <ConfirmDialog
+        open={pendingLeaveAction !== null}
+        title="保存未完成的修改？"
+        description="当前作品源码或标题存在尚未保存的更改。"
+        confirmLabel="保存并离开"
+        confirmVariant="primary"
+        secondaryLabel="丢弃更改"
+        onConfirm={() => {
+          const act = pendingLeaveAction
+          setPendingLeaveAction(null)
+          void flushSave(false).then((ok) => {
+            if (ok && act) act()
+          })
+        }}
+        onSecondary={() => {
+          const act = pendingLeaveAction
+          setPendingLeaveAction(null)
+          if (current) {
+            setDraftContent(current.content)
+            setDraftTitle(current.title)
+            setBaseContent(current.content)
+            setBaseTitle(current.title)
+            setBaseVersionId(current.versionId)
+            setSaveState('idle')
+            setSaveError(null)
+          }
+          act?.()
+        }}
+        onCancel={() => setPendingLeaveAction(null)}
+      />
+
+      {displayed && current && (
+        <VersionCompareModal
+          open={compareOpen}
+          artifactTitle={displayed.title}
+          versions={versions}
+          fromVersionId={compareFromId}
+          toVersionId={compareToId}
+          fromDoc={compareFromDoc}
+          toDoc={compareToDoc}
+          diff={compareDiff}
+          loading={compareLoading}
+          error={compareError}
+          currentVersionId={current.versionId}
+          reverting={revertingId !== null}
+          onChangeFromVersion={(id) => {
+            setCompareFromId(id)
+            void loadComparison(id, compareToId)
+          }}
+          onChangeToVersion={(id) => {
+            setCompareToId(id)
+            void loadComparison(compareFromId, id)
+          }}
+          onRestoreVersion={revert}
+          onClose={() => setCompareOpen(false)}
+        />
+      )}
+
+      <ExportDialog
+        open={exportOpen}
+        artifact={displayed}
+        initialMode={exportInitialMode}
+        draftDirty={draftDirty}
+        exporting={exporting}
+        error={exportError}
+        lastResult={exportResult}
+        onSaveDraftFirst={() => flushSave(false)}
+        onPickSavePath={onPickSavePath}
+        onSubmit={handleExportSubmit}
+        onClose={() => {
+          setExportOpen(false)
+          setExportInitialMode(null)
+        }}
+      />
     </section>
   )
-}
-
-function ArtifactPreview({ artifact }: { artifact: Artifact }) {
-  if (artifact.type === 'html' || artifact.type === 'svg') {
-    // Isolated: no scripts, no same-origin access. Hardened further in M2.
-    return (
-      <iframe
-        title={artifact.title}
-        sandbox=""
-        srcDoc={artifact.content}
-        className="h-full w-full border-0 bg-surface"
-      />
-    )
-  }
-  return <pre className="m-0 p-4 font-sans text-base whitespace-pre-wrap">{artifact.content}</pre>
 }

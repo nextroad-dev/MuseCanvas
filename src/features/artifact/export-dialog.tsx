@@ -1,0 +1,432 @@
+/**
+ * Six-type Artifact Export dialog with:
+ * - Unsaved-edit guard ("先保存再导出" / "导出已保存版本 vN" / "取消").
+ * - Explicit distinction between RAW HTML/SVG vs SAFE STATIC COPY (CSP + stripped active content),
+ *   requiring explicit acknowledgement before exporting raw HTML/SVG.
+ * - Standalone PNG export option for `svg` and `chart`.
+ * - Optional separate source attribution sidecar export (`markdown` or `json`).
+ * - Explicit target path authorization & overwrite confirmation (never auto-opens exported files).
+ */
+import { useEffect, useRef, useState } from 'react'
+import { motion } from 'motion/react'
+import { DownloadSimpleIcon, ShieldCheckIcon, WarningCircleIcon, XIcon } from '@phosphor-icons/react'
+import { cn } from '@/lib/cn'
+import { dialogPanelVariants } from '@/lib/motion'
+import { buttonClass, inputClass } from '@/components/ui/button'
+import { AnimatedModalShell } from '@/components/ui/motion-primitives'
+import { OverlayPortalProvider } from '@/components/ui/overlay-portal'
+import { Select } from '@/components/ui/select'
+import { controlSquare, iconSize } from '@/components/ui/size'
+import type {
+  ArtifactDocument,
+  ArtifactExportMode,
+  ArtifactExportPathSelection,
+  ArtifactExportResult,
+  ArtifactExportSourcesFormat,
+  ArtifactType,
+} from '@/lib/contract'
+import { artifactTypeLabel } from './extract-blocks'
+
+export interface ExportSubmitPayload {
+  mode: ArtifactExportMode
+  targetPath: string
+  allowOverwrite: boolean
+  sourcesFormat: ArtifactExportSourcesFormat
+  acknowledgeRawUntrusted: boolean
+}
+
+export interface ExportDialogProps {
+  open: boolean
+  artifact: ArtifactDocument | null
+  initialMode?: ArtifactExportMode | null
+  draftDirty: boolean
+  exporting: boolean
+  error: string | null
+  lastResult: ArtifactExportResult | null
+  onSaveDraftFirst: () => Promise<boolean>
+  onPickSavePath?: (defaultName: string, extension: string) => Promise<ArtifactExportPathSelection | null>
+  onSubmit: (payload: ExportSubmitPayload) => Promise<void>
+  onClose: () => void
+}
+
+export function defaultExportModeForType(type: ArtifactType): ArtifactExportMode {
+  if (type === 'composition') return 'pdf'
+  if (type === 'html' || type === 'svg') return 'safeStatic'
+  return 'raw'
+}
+
+export function defaultExtForMode(type: ArtifactType, mode: ArtifactExportMode, language?: string | null): string {
+  if (mode === 'pdf' || type === 'composition') return 'pdf'
+  if (mode === 'png') return 'png'
+  if (type === 'markdown') return 'md'
+  if (type === 'html') return 'html'
+  if (type === 'svg') return 'svg'
+  if (type === 'chart') return 'json'
+  const lang = (language ?? '').toLowerCase()
+  const map: Record<string, string> = {
+    ts: 'ts', typescript: 'ts', tsx: 'tsx', js: 'js', javascript: 'js', jsx: 'jsx',
+    py: 'py', python: 'py', rs: 'rs', rust: 'rs', sql: 'sql', json: 'json',
+    css: 'css', html: 'html', svg: 'svg', yaml: 'yaml', yml: 'yaml', toml: 'toml',
+    sh: 'sh', bash: 'sh', ps1: 'ps1', go: 'go', java: 'java', c: 'c', cpp: 'cpp',
+  }
+  return map[lang] ?? 'txt'
+}
+
+export function suggestedExportFileName(
+  artifact: Pick<ArtifactDocument, 'title' | 'versionNumber' | 'type' | 'language'>,
+  mode: ArtifactExportMode,
+): string {
+  const ext = defaultExtForMode(artifact.type, mode, artifact.language)
+  const suffix = mode === 'safeStatic' && (artifact.type === 'html' || artifact.type === 'svg') ? '-safe' : ''
+  return `${artifact.title}-v${artifact.versionNumber}${suffix}.${ext}`
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`
+}
+
+export function ExportDialog({
+  open,
+  artifact,
+  initialMode,
+  draftDirty,
+  exporting,
+  error,
+  lastResult,
+  onSaveDraftFirst,
+  onPickSavePath,
+  onSubmit,
+  onClose,
+}: ExportDialogProps) {
+  const [mode, setMode] = useState<ArtifactExportMode>('raw')
+  const [targetPath, setTargetPath] = useState('')
+  const [allowOverwrite, setAllowOverwrite] = useState(false)
+  const [sourcesFormat, setSourcesFormat] = useState<ArtifactExportSourcesFormat>('none')
+  const [acknowledgeRaw, setAcknowledgeRaw] = useState(false)
+  const [unsavedAcknowledged, setUnsavedAcknowledged] = useState(false)
+  const [savingFirst, setSavingFirst] = useState(false)
+  const [portalEl, setPortalEl] = useState<HTMLDivElement | null>(null)
+  const lastArtifactRef = useRef<ArtifactDocument | null>(null)
+  if (artifact) lastArtifactRef.current = artifact
+  const activeArtifact = artifact ?? lastArtifactRef.current
+
+  useEffect(() => {
+    if (!open || !artifact) return
+    const nextDefault: ArtifactExportMode =
+      artifact.type === 'composition'
+        ? 'pdf'
+        : (initialMode ?? defaultExportModeForType(artifact.type))
+    setMode(nextDefault)
+    setAllowOverwrite(false)
+    setSourcesFormat('none')
+    setAcknowledgeRaw(false)
+    setUnsavedAcknowledged(false)
+    // Start empty so users explicitly enter or pick an absolute target path (never a rejected relative filename).
+    setTargetPath('')
+  }, [open, artifact, initialMode])
+
+  useEffect(() => {
+    if (!open) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        onClose()
+      }
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [open, onClose])
+
+  const isComposition = activeArtifact?.type === 'composition'
+  const supportsSafeStatic = activeArtifact?.type === 'html' || activeArtifact?.type === 'svg'
+  const supportsPng = activeArtifact?.type === 'svg' || activeArtifact?.type === 'chart'
+  const needsRawAck = supportsSafeStatic && mode === 'raw' && !acknowledgeRaw
+  const needsUnsavedChoice = draftDirty && !unsavedAcknowledged
+  const ext = activeArtifact ? defaultExtForMode(activeArtifact.type, mode, activeArtifact.language) : 'txt'
+  const suggestedName = activeArtifact ? suggestedExportFileName(activeArtifact, mode) : ''
+
+  const handleBrowse = async () => {
+    if (!onPickSavePath) return
+    const selection = await onPickSavePath(suggestedName, ext)
+    if (selection) {
+      setTargetPath(selection.path)
+      setAllowOverwrite(selection.overwriteConfirmed)
+    }
+  }
+
+  return (
+    <AnimatedModalShell open={open && Boolean(activeArtifact)} onBackdropClick={onClose} containerClassName="p-4">
+      {activeArtifact && (
+        <motion.div
+          role="dialog"
+          aria-modal="true"
+          aria-label="导出作品"
+          variants={dialogPanelVariants}
+          className="relative flex w-[min(560px,100%)] flex-col overflow-hidden rounded-panel border border-border bg-surface shadow-modal"
+        >
+          <OverlayPortalProvider container={portalEl}>
+          <header className="flex items-center justify-between gap-2 border-b border-border px-4 py-3">
+            <div className="min-w-0">
+              <h2 className="truncate text-module text-foreground">
+                导出作品 · {activeArtifact.title}（v{activeArtifact.versionNumber}）
+              </h2>
+              <p className="text-xs text-muted-foreground">
+                {artifactTypeLabel(activeArtifact.type)}
+              </p>
+            </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="关闭导出窗口"
+            className={cn(
+              'inline-flex items-center justify-center rounded-control text-muted-foreground motion-press hover:bg-tonal-hover hover:text-foreground',
+              controlSquare.xs,
+            )}
+          >
+            <XIcon weight="bold" className={iconSize.sm} aria-hidden="true" />
+          </button>
+        </header>
+
+        <div className="flex flex-col gap-4 p-4 text-sm">
+          {needsUnsavedChoice && (
+            <div role="alert" className="flex flex-col gap-2 rounded-control border border-warning-border bg-warning-soft p-3 text-xs text-warning">
+              <div className="flex items-center gap-1.5 font-medium">
+                <WarningCircleIcon className={iconSize.sm} aria-hidden="true" />
+                当前编辑区有尚未保存的更改
+              </div>
+              <p className="m-0">
+                请先保存生成新版本再导出，或明确选择导出当前已保存版本 v{activeArtifact.versionNumber}。
+              </p>
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={savingFirst}
+                  onClick={() => {
+                    setSavingFirst(true)
+                    void onSaveDraftFirst()
+                      .then((ok) => {
+                        if (ok) setUnsavedAcknowledged(true)
+                      })
+                      .finally(() => setSavingFirst(false))
+                  }}
+                  className={buttonClass('primary', 'sm')}
+                >
+                  {savingFirst ? '保存中…' : '先保存再导出'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setUnsavedAcknowledged(true)}
+                  className={buttonClass('tonal', 'sm')}
+                >
+                  导出已保存版本 v{activeArtifact.versionNumber}
+                </button>
+              </div>
+            </div>
+          )}
+
+          <fieldset className="m-0 flex flex-col gap-2 border-0 p-0">
+            <legend className="mb-1 text-xs font-medium text-muted-foreground">导出格式</legend>
+            {isComposition ? (
+              <label className="flex cursor-pointer items-start gap-2.5 rounded-control border border-border bg-tonal-selected p-2.5 text-xs">
+                <input
+                  type="radio"
+                  name="export-mode"
+                  checked={mode === 'pdf'}
+                  onChange={() => setMode('pdf')}
+                  className="mt-0.5"
+                />
+                <div className="flex flex-col gap-0.5">
+                  <span className="font-medium text-foreground">PDF 文档 (.pdf)</span>
+                  <span className="text-muted-foreground">
+                    将组合页面排版为离线可打印、文字可选中的 A4 PDF 文档。
+                  </span>
+                </div>
+              </label>
+            ) : (
+              <>
+                {supportsSafeStatic && (
+                  <label className={cn(
+                    'flex cursor-pointer items-start gap-2.5 rounded-control border p-2.5 text-xs',
+                    mode === 'safeStatic' ? 'border-border bg-tonal-selected' : 'border-border hover:bg-surface-hover',
+                  )}>
+                    <input
+                      type="radio"
+                      name="export-mode"
+                      checked={mode === 'safeStatic'}
+                      onChange={() => setMode('safeStatic')}
+                      className="mt-0.5"
+                    />
+                    <div className="flex flex-col gap-0.5">
+                      <span className="inline-flex items-center gap-1 font-medium text-foreground">
+                        <ShieldCheckIcon className={cn(iconSize.xs, 'text-accent')} aria-hidden="true" />
+                        安全静态副本（推荐）
+                      </span>
+                      <span className="text-muted-foreground">
+                        移除脚本和外部引用，适合离线查看与分享。
+                      </span>
+                    </div>
+                  </label>
+                )}
+                <label className={cn(
+                  'flex cursor-pointer items-start gap-2.5 rounded-control border p-2.5 text-xs',
+                  mode === 'raw' ? 'border-border bg-tonal-selected' : 'border-border hover:bg-surface-hover',
+                )}>
+                  <input
+                    type="radio"
+                    name="export-mode"
+                    checked={mode === 'raw'}
+                    onChange={() => setMode('raw')}
+                    className="mt-0.5"
+                  />
+                  <div className="flex flex-col gap-0.5">
+                    <span className="font-medium text-foreground">
+                      {supportsSafeStatic ? '原始文件（未过滤）' : '原始文件'}
+                    </span>
+                    <span className="text-muted-foreground">
+                      {activeArtifact.type === 'markdown'
+                        ? '导出为 Markdown 文件。'
+                        : activeArtifact.type === 'chart'
+                          ? '导出为 JSON 文件。'
+                          : supportsSafeStatic
+                            ? '保留原始代码，打开前请确认内容可信。'
+                            : '导出为源码文件。'}
+                    </span>
+                  </div>
+                </label>
+                {supportsPng && (
+                  <label className={cn(
+                    'flex cursor-pointer items-start gap-2.5 rounded-control border p-2.5 text-xs',
+                    mode === 'png' ? 'border-border bg-tonal-selected' : 'border-border hover:bg-surface-hover',
+                  )}>
+                    <input
+                      type="radio"
+                      name="export-mode"
+                      checked={mode === 'png'}
+                      onChange={() => setMode('png')}
+                      className="mt-0.5"
+                    />
+                    <div className="flex flex-col gap-0.5">
+                      <span className="font-medium text-foreground">PNG 图片</span>
+                      <span className="text-muted-foreground">
+                        离线渲染为高清 PNG 图片。
+                      </span>
+                    </div>
+                  </label>
+                )}
+              </>
+            )}
+          </fieldset>
+
+          {supportsSafeStatic && mode === 'raw' && (
+            <label className="flex cursor-pointer items-start gap-2 rounded-control border border-warning-border bg-warning-soft px-3 py-2 text-xs text-warning">
+              <input
+                type="checkbox"
+                checked={acknowledgeRaw}
+                onChange={(e) => setAcknowledgeRaw(e.target.checked)}
+                className="mt-0.5"
+              />
+              <span>我了解原始文件未经过滤，打开前会自行确认内容可信。</span>
+            </label>
+          )}
+
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor="export-target-path" className="text-xs font-medium text-muted-foreground">
+              保存位置
+            </label>
+            <div className="flex items-center gap-2">
+              <input
+                id="export-target-path"
+                name="targetPath"
+                type="text"
+                value={targetPath}
+                onChange={(e) => setTargetPath(e.target.value)}
+                placeholder={suggestedName}
+                className={cn(inputClass, 'h-(--control-sm) min-w-0 flex-1 font-mono text-xs')}
+              />
+              {onPickSavePath && (
+                <button type="button" onClick={() => void handleBrowse()} className={buttonClass('tonal', 'sm')}>
+                  选择位置…
+                </button>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1 text-xs text-muted-foreground">
+              <label className="flex cursor-pointer items-center gap-1.5">
+                <input
+                  type="checkbox"
+                  checked={allowOverwrite}
+                  onChange={(e) => setAllowOverwrite(e.target.checked)}
+                />
+                允许覆盖同名已有文件
+              </label>
+              <div className="flex items-center gap-1.5">
+                <span>附带来源说明</span>
+                <Select<ArtifactExportSourcesFormat>
+                  aria-label="附带来源说明格式"
+                  variant="compact"
+                  value={sourcesFormat}
+                  onChange={setSourcesFormat}
+                  options={[
+                    { value: 'none', label: '不另存' },
+                    { value: 'markdown', label: 'Markdown (.sources.md)' },
+                    { value: 'json', label: 'JSON 清单 (.sources.json)' },
+                  ]}
+                />
+              </div>
+            </div>
+          </div>
+
+          {error && (
+            <p role="alert" className="m-0 rounded-control bg-danger-soft px-3 py-2 text-xs text-danger">
+              {error}
+            </p>
+          )}
+
+          {lastResult && (
+            <div role="status" className="flex flex-col gap-1 rounded-control border border-success-border bg-success-soft px-3 py-2 text-xs text-success">
+              <div className="font-medium">导出完成</div>
+              <div className="font-mono break-all text-foreground">{lastResult.path}</div>
+              {lastResult.sidecarPath && (
+                <div className="text-muted-foreground">附带来源文件：{lastResult.sidecarPath}</div>
+              )}
+              <div className="font-mono text-muted-foreground">
+                大小：{formatBytes(lastResult.bytesWritten)}
+              </div>
+              {lastResult.warnings.map((w, i) => (
+                <div key={i} className="text-warning">{w}</div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <footer className="flex items-center justify-end gap-2 border-t border-border px-4 py-2.5">
+          <button type="button" onClick={onClose} className={buttonClass('ghost', 'sm')}>
+            关闭
+          </button>
+          <button
+            type="button"
+            disabled={exporting || needsUnsavedChoice || needsRawAck || !targetPath.trim()}
+            onClick={() =>
+              void onSubmit({
+                mode,
+                targetPath: targetPath.trim(),
+                allowOverwrite,
+                sourcesFormat,
+                acknowledgeRawUntrusted: acknowledgeRaw,
+              })
+            }
+            className={buttonClass('primary', 'sm')}
+          >
+            <DownloadSimpleIcon className={iconSize.xs} aria-hidden="true" />
+            {exporting ? '导出中…' : '确认导出'}
+          </button>
+        </footer>
+          <div ref={setPortalEl} />
+          </OverlayPortalProvider>
+        </motion.div>
+      )}
+    </AnimatedModalShell>
+  )
+}

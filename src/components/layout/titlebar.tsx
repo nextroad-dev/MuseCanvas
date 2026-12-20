@@ -1,18 +1,43 @@
-import { useEffect, useState } from 'react'
-import { CopySimpleIcon, MinusIcon, SquareIcon, XIcon } from '@phosphor-icons/react'
+import { useSessionMemory } from '@/features/chat/smart-memory'
+import { DetectiveIcon } from '@phosphor-icons/react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  CopySimpleIcon,
+  DotsThreeIcon,
+  MinusIcon,
+  SidebarSimpleIcon,
+  SquareIcon,
+  SquaresFourIcon,
+  XIcon,
+} from '@phosphor-icons/react'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { iconSize } from '@/components/ui/size'
+import { AnimatedPopoverMenu } from '@/components/ui/motion-primitives'
+import { FLOATING_MENU_PANEL, MENU_OPTION_BASE } from '@/components/ui/selection-classes'
+import { controlSquare, iconSize } from '@/components/ui/size'
 import { cn } from '@/lib/cn'
 import { isTauriDesktop } from '@/lib/desktop'
-import { isStreaming, useStore } from '@/state/store'
 
 const captionButton =
-  'inline-flex h-full w-11 items-center justify-center text-muted-foreground transition-colors'
+  'inline-flex h-full w-10 items-center justify-center text-muted-foreground transition-colors'
 
-export function Titlebar() {
-  const activeId = useStore((s) => s.activeId)
-  const conversation = useStore((s) => s.conversations.find((c) => c.id === s.activeId))
-  const streaming = useStore((s) => isStreaming(s, activeId))
+/** MuseCanvas artistic ribbon M brand mark (shared with app icon & favicon). */
+export function BrandMark({ className }: { className?: string }) {
+  return (
+    <img
+      src="/favicon.png"
+      alt=""
+      aria-hidden="true"
+      draggable={false}
+      className={cn(iconSize.md, 'shrink-0 object-contain pointer-events-none select-none', className)}
+    />
+  )
+}
+
+/**
+ * Native-proportioned Tauri window caption buttons (minimize / maximize / close).
+ * Reserved exclusively for the far right of the global window titlebar.
+ */
+export function WindowCaptionControls({ className }: { className?: string }) {
   const [maximized, setMaximized] = useState(false)
   const inTauri = isTauriDesktop()
 
@@ -43,76 +68,242 @@ export function Titlebar() {
     }
   }, [inTauri])
 
-  const minimize = () => {
-    if (!inTauri) return
-    void getCurrentWindow().minimize()
-  }
+  if (!inTauri) return null
 
-  const toggleMaximize = () => {
-    if (!inTauri) return
-    void getCurrentWindow().toggleMaximize()
-  }
+  return (
+    <div className={cn('flex h-full shrink-0 items-center', className)}>
+      <button
+        type="button"
+        onClick={() => void getCurrentWindow().minimize()}
+        aria-label="最小化"
+        title="最小化"
+        className={cn(captionButton, 'hover:bg-workspace-hover hover:text-foreground')}
+      >
+        <MinusIcon weight="bold" className={iconSize.xs} aria-hidden="true" />
+      </button>
+      <button
+        type="button"
+        onClick={() => void getCurrentWindow().toggleMaximize()}
+        aria-label={maximized ? '还原窗口' : '最大化'}
+        title={maximized ? '还原窗口' : '最大化'}
+        className={cn(captionButton, 'hover:bg-workspace-hover hover:text-foreground')}
+      >
+        {maximized ? (
+          <CopySimpleIcon weight="bold" className={iconSize.xs} aria-hidden="true" />
+        ) : (
+          <SquareIcon weight="bold" className={iconSize.xs} aria-hidden="true" />
+        )}
+      </button>
+      <button
+        type="button"
+        onClick={() => void getCurrentWindow().close()}
+        aria-label="关闭窗口"
+        title="关闭窗口"
+        className={cn(captionButton, 'hover:bg-danger hover:text-on-danger')}
+      >
+        <XIcon weight="bold" className={iconSize.xs} aria-hidden="true" />
+      </button>
+    </div>
+  )
+}
 
-  const closeWindow = () => {
-    if (!inTauri) return
-    void getCurrentWindow().close()
-  }
+export interface TitlebarProps {
+  collapsed: boolean
+  onToggleCollapse: () => void
+  title: string
+  showConversationMenu?: boolean
+  artifactCount?: number
+  panelOpen?: boolean
+  hasUnreadArtifactUpdate?: boolean
+  backgroundStreamingCount?: number
+  onOpenWorkspace?: () => void
+}
+
+/**
+ * Clean 40px global window titlebar shell:
+ * - Left: BrandMark + MuseCanvas + Sidebar collapse toggle
+ * - Center: Current conversation/view title + lightweight conversation menu
+ * - Far right: Native window controls (- □ ×) ONLY
+ */
+export function Titlebar({
+  collapsed,
+  onToggleCollapse,
+  title,
+  showConversationMenu = false,
+  artifactCount = 0,
+  panelOpen = false,
+  hasUnreadArtifactUpdate = false,
+  backgroundStreamingCount = 0,
+  onOpenWorkspace,
+}: TitlebarProps) {
+  const privacy = useSessionMemory()
+  const [menuOpen, setMenuOpen] = useState(false)
+  const wrapRef = useRef<HTMLDivElement>(null)
+  const triggerRef = useRef<HTMLButtonElement>(null)
+
+  const closeMenu = useCallback((returnFocus = false) => {
+    setMenuOpen(false)
+    if (returnFocus) triggerRef.current?.focus()
+  }, [])
+
+  useEffect(() => {
+    if (!menuOpen) return
+    const onPointerDown = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) closeMenu(false)
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        closeMenu(true)
+      }
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown, true)
+    }
+  }, [menuOpen, closeMenu])
 
   return (
     <header
       data-tauri-drag-region
-      className="flex h-(--layout-titlebar) shrink-0 items-center border-b border-border bg-tonal select-none"
+      className="flex h-(--layout-titlebar) shrink-0 items-center justify-between gap-2 bg-workspace-bg pl-3 select-none"
     >
-      {/* Left-aligned draggable title region */}
-      <div data-tauri-drag-region className="flex h-full min-w-0 flex-1 items-center gap-2 pl-4 pr-3">
-        <span className="pointer-events-none truncate text-sm font-medium text-foreground">
-          {conversation?.title ?? '新会话'}
+      {/* Left: brand + sidebar toggle */}
+      <div data-tauri-drag-region className="flex h-full shrink-0 items-center gap-2 pt-(--workspace-top-gap)">
+        <div data-tauri-drag-region className="flex items-center gap-1.5">
+          <BrandMark />
+          <span className="pointer-events-none text-sm font-medium tracking-tight text-foreground">
+            MuseCanvas
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={onToggleCollapse}
+          aria-label={collapsed ? '展开边栏' : '折叠边栏'}
+          title={collapsed ? '展开边栏 (Ctrl+B)' : '折叠边栏 (Ctrl+B)'}
+          className={cn(
+            'inline-flex items-center justify-center rounded-control text-muted-foreground motion-press',
+            'hover:bg-workspace-hover hover:text-foreground active:bg-workspace-active',
+            controlSquare.xs,
+          )}
+        >
+          <SidebarSimpleIcon className={iconSize.sm} aria-hidden="true" />
+        </button>
+      </div>
+
+      {/* Center: current session title + lightweight menu with generous drag space */}
+      <div data-tauri-drag-region className="flex h-full min-w-0 flex-1 items-center justify-center gap-2 px-4 pt-(--workspace-top-gap)">
+        <span
+          data-tauri-drag-region
+          className="pointer-events-none max-w-md truncate text-xs font-medium text-foreground/85"
+          title={title}
+        >
+          {title}
         </span>
-        {streaming && (
+        {privacy.hidden && (
+          <span className="inline-flex shrink-0 items-center" title="无痕会话，不读取或写入长期记忆">
+            <DetectiveIcon aria-label="无痕会话" className={iconSize.sm} />
+          </span>
+        )}
+        {backgroundStreamingCount > 0 && (
           <span
-            aria-label="正在生成"
-            title="正在生成"
-            className="pointer-events-none h-1.5 w-1.5 shrink-0 animate-pulse rounded-pill bg-accent"
-          />
+            role="status"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-pill bg-surface/80 px-2 py-0.5 text-xs text-muted-foreground tabular-nums"
+            title={`另有 ${backgroundStreamingCount} 个会话正在后台生成`}
+          >
+            <span className="h-1.5 w-1.5 rounded-pill bg-accent" aria-hidden="true" />
+            后台生成中{backgroundStreamingCount > 1 ? ` (${backgroundStreamingCount})` : ''}
+          </span>
+        )}
+        {showConversationMenu && onOpenWorkspace && (
+          <div ref={wrapRef} className="relative flex shrink-0 items-center">
+            <button
+              ref={triggerRef}
+              type="button"
+              aria-label="会话菜单"
+              title="会话菜单"
+              aria-haspopup="menu"
+              aria-expanded={menuOpen}
+              onClick={() => setMenuOpen((v) => !v)}
+              className={cn(
+                'relative inline-flex items-center justify-center rounded-control text-muted-foreground motion-press',
+                'hover:bg-workspace-hover hover:text-foreground active:bg-workspace-active',
+                controlSquare.xs,
+              )}
+            >
+              <DotsThreeIcon weight="bold" className={iconSize.sm} aria-hidden="true" />
+              {hasUnreadArtifactUpdate && !panelOpen && (
+                <span
+                  aria-label="作品有新更新"
+                  className="absolute top-1 right-1 h-1.5 w-1.5 rounded-pill bg-accent"
+                />
+              )}
+            </button>
+            <AnimatedPopoverMenu
+              open={menuOpen}
+              placement="bottom"
+              role="menu"
+              aria-label="会话菜单"
+              className={cn(FLOATING_MENU_PANEL, 'absolute top-full right-0 z-dropdown mt-(--menu-offset) flex w-56 flex-col gap-0.5 p-1.5')}
+            >
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={privacy.hidden}
+                title="开启后本会话不读取也不写入长期记忆"
+                onClick={() => void privacy.toggle()}
+                className={cn(MENU_OPTION_BASE, 'popover-menu-item justify-between rounded-popover px-2.5 py-2')}
+              >
+                <span className="inline-flex min-w-0 items-center gap-2">
+                  <DetectiveIcon className={cn(iconSize.sm, 'shrink-0 text-muted-foreground')} aria-hidden="true" />
+                  <span className="truncate">无痕会话</span>
+                </span>
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    'mini-switch-track inline-flex shrink-0 items-center rounded-pill border transition-colors',
+                    privacy.hidden
+                      ? 'justify-end border-primary bg-primary'
+                      : 'justify-start border-border-control/70 bg-tonal',
+                  )}
+                >
+                  <span
+                    className={cn(
+                      'mini-switch-thumb block rounded-pill shadow-soft',
+                      privacy.hidden ? 'bg-on-primary' : 'bg-surface',
+                    )}
+                  />
+                </span>
+              </button>
+              {privacy.error && <p role="alert" className="px-2.5 py-1 text-xs text-danger">无痕设置未能保存，请重试</p>}
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  closeMenu(false)
+                  onOpenWorkspace()
+                }}
+                className={cn(MENU_OPTION_BASE, 'popover-menu-item justify-between rounded-popover px-2.5 py-2')}
+              >
+                <span className="inline-flex items-center gap-2">
+                  <SquaresFourIcon className={cn(iconSize.sm, 'shrink-0 text-muted-foreground')} aria-hidden="true" />
+                  <span>作品</span>
+                </span>
+                {artifactCount > 0 && (
+                  <span className="inline-flex min-w-5 items-center justify-center rounded-control bg-tonal px-1.5 py-0.5 text-xs font-medium text-muted-foreground tabular-nums">
+                    {artifactCount}
+                  </span>
+                )}
+              </button>
+            </AnimatedPopoverMenu>
+          </div>
         )}
       </div>
 
-      {/* Right native-proportioned window caption controls (Tauri desktop only) */}
-      {inTauri && (
-        <div className="flex h-full shrink-0 items-center">
-          <button
-            type="button"
-            onClick={minimize}
-            aria-label="最小化"
-            title="最小化"
-            className={cn(captionButton, 'hover:bg-tonal-hover hover:text-foreground')}
-          >
-            <MinusIcon weight="bold" className={iconSize.xs} aria-hidden="true" />
-          </button>
-          <button
-            type="button"
-            onClick={toggleMaximize}
-            aria-label={maximized ? '还原窗口' : '最大化'}
-            title={maximized ? '还原' : '最大化'}
-            className={cn(captionButton, 'hover:bg-tonal-hover hover:text-foreground')}
-          >
-            {maximized ? (
-              <CopySimpleIcon weight="bold" className={iconSize.xs} aria-hidden="true" />
-            ) : (
-              <SquareIcon weight="bold" className={iconSize.xs} aria-hidden="true" />
-            )}
-          </button>
-          <button
-            type="button"
-            onClick={closeWindow}
-            aria-label="关闭窗口"
-            title="关闭"
-            className={cn(captionButton, 'hover:bg-danger hover:text-on-danger')}
-          >
-            <XIcon weight="bold" className={iconSize.xs} aria-hidden="true" />
-          </button>
-        </div>
-      )}
+      {/* Far right: native window controls ONLY */}
+      <WindowCaptionControls />
     </header>
   )
 }

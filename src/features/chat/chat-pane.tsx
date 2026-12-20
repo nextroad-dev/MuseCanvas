@@ -1,24 +1,153 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { ArrowClockwiseIcon, ArrowUpIcon, GearSixIcon, StopIcon, WarningCircleIcon } from '@phosphor-icons/react'
-import { cn } from '@/lib/cn'
-import { buttonClass } from '@/components/ui/button'
-import { controlSquare, iconSize } from '@/components/ui/size'
-import type { AppError, ErrorKind, Message } from '@/lib/contract'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { AnimatePresence, motion } from 'motion/react'
 import {
+  ArrowClockwiseIcon,
+  ArrowDownIcon,
+  ArrowUUpLeftIcon,
+  ArrowUpIcon,
+  CaretRightIcon,
+  CheckIcon,
+  CopyIcon,
+  GearSixIcon,
+  GlobeIcon,
+  LinkSimpleIcon,
+  PencilSimpleIcon,
+  ShieldCheckIcon,
+  ShieldSlashIcon,
+  SquaresFourIcon,
+  StopIcon,
+  ToolboxIcon,
+  WarningCircleIcon,
+  WrenchIcon,
+  XIcon,
+} from '@phosphor-icons/react'
+import { ArtifactTypeGlyph } from '@/features/artifact/icon-map'
+import { buttonClass, inputClass } from '@/components/ui/button'
+import { ConfirmDialog } from '@/components/ui/confirm-dialog'
+import { ErrorBoundary } from '@/components/ui/error-boundary'
+import { AnimatedDisclosure, AnimatedPopoverMenu } from '@/components/ui/motion-primitives'
+import { prefersReducedMotion } from '@/components/ui/overlay-portal'
+import { Select } from '@/components/ui/select'
+import { FLOATING_MENU_PANEL, MENU_OPTION_BASE } from '@/components/ui/selection-classes'
+import { controlSquare, iconSize } from '@/components/ui/size'
+import { api } from '@/lib/backend'
+import { cn } from '@/lib/cn'
+import {
+  messageEnterVariants,
+  pillChipVariants,
+  TRANSITION_BASE,
+  TRANSITION_FAST,
+} from '@/lib/motion'
+import type {
+  ActiveArtifactContext,
+  AppError,
+  ArtifactEditTargetRef,
+  AssetSendPreview,
+  AssetSliceSelector,
+  AttachedSearchSource,
+  ErrorKind,
+  Message,
+  Model,
+  ModelCapabilities,
+  ReasoningSummaryMode,
+  SearchProviderInfo,
+  SendPreviewSliceInput,
+  SourceBindingView,
+  ThinkingOption,
+  ToolApprovalPolicy,
+  ToolAvailability,
+  WebSearchResult,
+} from '@/lib/contract'
+import {
+  AttachmentDropzone,
+  AttachmentPickerButton,
+  AttachmentPreviewModal,
+  StagedAttachmentStrip,
+  type StagedAttachment,
+  type TargetModelSummary,
+} from '@/features/attachments'
+import { ResearchProgressWidget } from '@/features/sources/research-progress-widget'
+import {
+  approveTool,
   availableModels,
   cancel,
+  cancelConversationTask,
+  configureConversation,
+  confirmMemoryProposal,
+  dismissConversationTask,
+  editAndResendUserMessage,
   effectiveModelId,
+  EMPTY_DRAFT,
   isStreaming,
+  loadMessages,
+  NEW_DRAFT_KEY,
   openSettings,
+  rejectMemoryProposal,
+  resumeConversationTask,
   retry,
+  rollbackUserMessage,
   selectModel,
   send,
+  setConversationToolApprovalPolicy,
+  setConversationWebSearchEnabled,
+  setMessageSources,
+  setPendingArtifactTarget,
+  setResearchProgress,
+  toAppError,
+  updateDraftSources,
+  updateDraftTempSearchProvider,
+  updateDraftText,
+  updateDraftToolApprovalPolicy,
+  updateDraftWebSearchEnabled,
   useStore,
+  type PendingToolApproval,
 } from '@/state/store'
+import {
+  activeInstructionScopes,
+  canSubmitEditedUserMessage,
+  computeUserMessageTruncationImpact,
+  isInterruptedAssistantMessage,
+  needsRollbackConfirm,
+  scopedPendingTarget,
+  type UserMessageTruncationImpact,
+} from './chat-state'
+import {
+  distanceFromBottom,
+  hasScrollableDescendantInDirection,
+  resolveQuantizedStep,
+  resolveScrollEvent,
+  resolveWheelIntent,
+  shouldAbortAnimationBeforeWrite,
+} from './auto-scroll'
 import { MarkdownView } from './markdown'
+import {
+  hasVisibleMessageContent,
+  isArtifactToolName,
+  isProminentToolCall,
+  resolveMessageBlocks,
+  safeString,
+  safeToolCalls,
+  shouldRenderToolCallBlock,
+} from './message-blocks'
 import { ModelPicker } from './model-picker'
+import { MemoryPill, refreshMemory } from './smart-memory'
+import { MemoryProposalCard } from './memory-proposal-card'
+import { PythonResultCard } from './python-result-card'
+import { TaskProgressCard } from './task-progress-card'
+import { easeScrollTop, estimateTokens, resolveBlockReasoningTokens, useAnimatedNumber } from './thinking-metrics'
+import {
+  AnimatedGlobeIcon,
+  AnimatedThinkingBulb,
+  resolveThinkingIntensity,
+  type ThinkingIntensity,
+} from './animated-icons'
 
 const EMPTY: Message[] = []
+const EMPTY_STAGED_ASSETS: StagedAttachment[] = []
+const EMPTY_APPROVALS: PendingToolApproval[] = []
+const EMPTY_SOURCES: SourceBindingView[] = []
+const EMPTY_PROPOSALS: import('@/lib/contract').MemoryProposal[] = []
+const EMPTY_TASKS: import('@/lib/contract').ConversationTask[] = []
 
 const ERROR_LABEL: Record<ErrorKind, string> = {
   auth: '认证失败',
@@ -31,166 +160,2338 @@ const ERROR_LABEL: Record<ErrorKind, string> = {
 }
 
 export function errorText(e: AppError) {
-  return `${ERROR_LABEL[e.kind] ?? '错误'}：${e.message}`
+  const msg = safeString(e?.message)
+  return `${ERROR_LABEL[e?.kind] ?? '错误'}：${msg || '发生未知错误'}`
 }
 
 const primarySquare = cn(
-  'inline-flex shrink-0 items-center justify-center rounded-control bg-primary text-on-primary',
-  'hover:bg-primary-hover active:bg-primary-active motion-press disabled:opacity-(--opacity-disabled) disabled:cursor-not-allowed',
+  'composer-send-btn inline-flex shrink-0 items-center justify-center rounded-popover motion-press disabled:cursor-not-allowed',
   controlSquare.sm,
 )
 
-export function ChatPane() {
+type PendingTimelineConfirm =
+  | {
+      kind: 'rollback'
+      conversationId: string
+      messageId: string
+      impact: UserMessageTruncationImpact
+      willReplaceDraft: boolean
+    }
+  | {
+      kind: 'editResend'
+      conversationId: string
+      messageId: string
+      content: string
+      impact: UserMessageTruncationImpact
+    }
+
+export interface ChatPaneProps {
+  artifactCount?: number
+  panelOpen?: boolean
+  hasUnreadArtifactUpdate?: boolean
+  activeArtifactContext?: ActiveArtifactContext | null
+  onOpenWorkspace?: () => void
+  highlightMessageId?: string | null
+  onClearHighlightMessage?: () => void
+  onOpenSources?: (sources: SourceBindingView[], selectedLabel?: string | null) => void
+}
+
+export function ChatPane({
+  activeArtifactContext = null,
+  onOpenWorkspace,
+  highlightMessageId = null,
+  onClearHighlightMessage,
+  onOpenSources,
+}: ChatPaneProps = {}) {
   const activeId = useStore((s) => s.activeId)
+  const draftKey = activeId ?? NEW_DRAFT_KEY
+  const draft = useStore((s) => s.drafts[draftKey] ?? EMPTY_DRAFT)
+  const pendingArtifactTarget = useStore((s) => s.pendingArtifactTarget)
+  const scopedTarget = scopedPendingTarget(pendingArtifactTarget, activeId)
+  const messageSources = useStore((s) => s.messageSources)
+  const researchProgress = useStore((s) => (s.activeId ? s.researchProgress[s.activeId] ?? null : null))
+  const pendingProposals = useStore((s) =>
+    s.activeId ? s.pendingMemoryProposals[s.activeId] ?? EMPTY_PROPOSALS : EMPTY_PROPOSALS,
+  )
+  const activeTask = useStore((s) => {
+    const tasks = s.activeId ? s.conversationTasks[s.activeId] ?? EMPTY_TASKS : EMPTY_TASKS
+    return tasks.find((t) => t.status === 'running' || t.status === 'pending' || t.status === 'interrupted') ?? tasks[0] ?? null
+  })
+  const [stagedAssetsByDraft, setStagedAssetsByDraft] = useState<Record<string, StagedAttachment[]>>({})
+  const stagedAssets = stagedAssetsByDraft[draftKey] ?? EMPTY_STAGED_ASSETS
+  const setStagedAssets = useCallback(
+    (updater: (prev: StagedAttachment[]) => StagedAttachment[]) => {
+      setStagedAssetsByDraft((prev) => ({
+        ...prev,
+        [draftKey]: updater(prev[draftKey] ?? EMPTY_STAGED_ASSETS),
+      }))
+    },
+    [draftKey],
+  )
+  const [previewLocalId, setPreviewLocalId] = useState<string | null>(null)
+  const [sendPreview, setSendPreview] = useState<AssetSendPreview | null>(null)
+  const [loadingPreview, setLoadingPreview] = useState(false)
+  const [attachmentNotice, setAttachmentNotice] = useState<string | null>(null)
   const messages = useStore((s) => (s.activeId ? s.messages[s.activeId] : undefined)) ?? EMPTY
   const inflight = useStore((s) => s.inflight)
+  const pendingToolApprovals = useStore((s) => s.pendingToolApprovals)
   const providers = useStore((s) => s.providers)
   const models = useStore((s) => s.models)
-  const selectedModelId = useStore((s) => s.selectedModelId)
+  const preferences = useStore((s) => s.preferences)
+  const searchProviders = useStore((s) => s.searchProviders)
+  const activeConversation = useStore((s) => s.conversations.find((c) => c.id === s.activeId) ?? null)
+  const projects = useStore((s) => s.projects)
+  const toolApprovalPolicy: ToolApprovalPolicy = activeConversation?.toolApprovalPolicy ?? draft.toolApprovalPolicy
+  const webSearchEnabled: boolean = activeConversation?.webSearchEnabled ?? draft.webSearchEnabled
   const providersLoaded = useStore((s) => s.providersLoaded)
+  const settingsOpen = useStore((s) => s.settingsOpen)
+  const capabilitiesRevision = useStore((s) => s.capabilitiesRevision)
+
+  const [capabilities, setCapabilities] = useState<ModelCapabilities | null>(null)
+  const [toolAvailability, setToolAvailability] = useState<ToolAvailability | null>(null)
+  const [thinkingOptionId, setThinkingOptionId] = useState<string | null>(null)
+  const [thinkingFallbackNotice, setThinkingFallbackNotice] = useState(false)
+  const [searchPopoverOpen, setSearchPopoverOpen] = useState(false)
+  const [toolMenuOpen, setToolMenuOpen] = useState(false)
+  const [sendError, setSendError] = useState<string | null>(null)
+  const [searchSetupNotice, setSearchSetupNotice] = useState<string | null>(null)
+  // Guards the brief window before the store's inflight entry exists (e.g. while a brand
+  // new conversation is being created), so a double Enter/click cannot send twice.
+  const submittingRef = useRef(false)
+  const executingRef = useRef(false)
+  const [executing, setExecuting] = useState(false)
+  const [submitting, setSubmitting] = useState(false)
+  const [editingMessageId, setEditingMessageId] = useState<string | null>(null)
+  const [editingDraft, setEditingDraft] = useState('')
+  const [editingError, setEditingError] = useState<string | null>(null)
+  const [editingSubmitting, setEditingSubmitting] = useState(false)
+  const [rollingBackId, setRollingBackId] = useState<string | null>(null)
+  const [pendingConfirm, setPendingConfirm] = useState<PendingTimelineConfirm | null>(null)
+  const [composerFocusSeq, setComposerFocusSeq] = useState(0)
 
   const groups = useMemo(() => availableModels({ providers, models }), [providers, models])
-  const modelId = useMemo(
-    () => effectiveModelId({ providers, models, selectedModelId }),
-    [providers, models, selectedModelId],
-  )
+  const allModels = useMemo(() => Object.values(models).flat(), [models])
+  const modelId = useStore(effectiveModelId)
   const streaming = isStreaming({ inflight }, activeId)
   const liveId = Object.entries(inflight).find(([, f]) => f.conversationId === activeId)?.[0]
+  const liveInflight = liveId ? inflight[liveId] : undefined
+  const approvalsByMessageId = useMemo(() => {
+    const map = new Map<string, PendingToolApproval[]>()
+    for (const approval of pendingToolApprovals) {
+      const existing = map.get(approval.assistantMessageId)
+      if (existing) existing.push(approval)
+      else map.set(approval.assistantMessageId, [approval])
+    }
+    return map
+  }, [pendingToolApprovals])
+  const composerTps = useMemo(() => {
+    if (liveInflight?.liveTps != null) {
+      return { value: liveInflight.liveTps, estimated: true }
+    }
+    return null
+  }, [liveInflight?.liveTps])
   const noModels = providersLoaded && groups.length === 0
+  const selectedThinkingOption = capabilities?.thinkingOptions.find((option) => option.id === thinkingOptionId)
+  const thinkingIntensity = useMemo(
+    () => resolveThinkingIntensity(capabilities?.thinkingOptions ?? [], selectedThinkingOption?.id ?? null),
+    [capabilities?.thinkingOptions, selectedThinkingOption?.id],
+  )
+  const liveMessage = useMemo(
+    () => (liveId ? messages.find((m) => m.id === liveId) ?? null : null),
+    [liveId, messages],
+  )
+  const isActivelyThinking = useMemo(() => {
+    if (!liveMessage) return false
+    const blocks = resolveMessageBlocks(liveMessage)
+    const last = blocks[blocks.length - 1]
+    return Boolean(last && last.type === 'thinking' && safeString(last.text).trim().length > 0)
+  }, [liveMessage])
+  const isActivelySearching = useMemo(() => {
+    if (researchProgress?.stage === 'searching') return true
+    if (!liveMessage) return false
+    return safeToolCalls(liveMessage.toolCalls).some(
+      (call) => call.status === 'running' && call.toolName.toLowerCase().includes('search'),
+    )
+  }, [researchProgress?.stage, liveMessage])
+
+  // PC-003 pre-flight: the backend rejects sending when user instructions are in effect but
+  // the selected model's system-instruction capability is not `supported`. The gate is
+  // intentional and stays in force (instructions are never merged into the user message);
+  // this banner explains which layers are active and offers a one-click recovery.
+  const activeProject = activeConversation?.projectId
+    ? projects.find((item) => item.project.id === activeConversation.projectId) ?? null
+    : null
+  const instructionScopes =
+    activeConversation && capabilities?.systemInstruction && capabilities.systemInstruction !== 'supported'
+      ? activeInstructionScopes({
+          mode: activeConversation.systemPromptMode,
+          override: activeConversation.systemPromptOverride,
+          globalInstructions: preferences.globalInstructions,
+          projectName: activeProject?.project.name ?? null,
+          projectHasInstructions: activeProject?.project.currentInstructionRevisionId != null,
+        })
+      : []
+  const instructionBlocked = instructionScopes.length > 0
+
+  const defaultSearchProvider = searchProviders.find((sp) => sp.id === preferences.defaultSearchProviderId) ?? null
+  const activeSearchProvider = useMemo(() => {
+    if (draft.tempSearchProviderId) {
+      return searchProviders.find((sp) => sp.id === draft.tempSearchProviderId) ?? null
+    }
+    return defaultSearchProvider
+  }, [draft.tempSearchProviderId, searchProviders, defaultSearchProvider])
+
+  useEffect(() => {
+    if (!modelId) {
+      setCapabilities(null)
+      return
+    }
+    let current = true
+    setCapabilities(null)
+    void api.modelCapabilities(modelId).then(
+      (result) => {
+        if (current) setCapabilities(result)
+      },
+      () => {
+        if (current) setCapabilities(null)
+      },
+    )
+    return () => {
+      current = false
+    }
+  }, [modelId, settingsOpen, capabilitiesRevision])
+
+  useEffect(() => {
+    if (!modelId || settingsOpen) return
+    let current = true
+    void api.chatToolAvailability(
+      modelId,
+      draft.tempSearchProviderId,
+      activeId,
+      webSearchEnabled,
+      toolApprovalPolicy,
+    ).then(
+      (result) => { if (current) setToolAvailability(result) },
+      () => { if (current) setToolAvailability(null) },
+    )
+    return () => { current = false }
+  }, [modelId, preferences, settingsOpen, draft.tempSearchProviderId, activeId, webSearchEnabled, toolApprovalPolicy, capabilitiesRevision])
+
+  useEffect(() => {
+    setThinkingFallbackNotice(false)
+    if (!activeId || !modelId) {
+      setThinkingOptionId(null)
+      return
+    }
+    setThinkingOptionId(localStorage.getItem(`muse-thinking:${activeId}:${modelId}`))
+  }, [activeId, modelId])
+
+  // If a previously saved thinking level is no longer valid after capability refresh, fall back to default and notify.
+  useEffect(() => {
+    if (!capabilities || !thinkingOptionId) return
+    if (!capabilities.thinkingOptions.some((o) => o.id === thinkingOptionId)) {
+      setThinkingOptionId(null)
+      if (activeId && modelId) localStorage.removeItem(`muse-thinking:${activeId}:${modelId}`)
+      setThinkingFallbackNotice(true)
+    }
+  }, [capabilities, thinkingOptionId, activeId, modelId])
+
+  // Dismiss transient popovers, preview, and inline-edit state when switching conversations.
+  useEffect(() => {
+    setSearchPopoverOpen(false)
+    setToolMenuOpen(false)
+    setSendError(null)
+    setSearchSetupNotice(null)
+    setPreviewLocalId(null)
+    setSendPreview(null)
+    setAttachmentNotice(null)
+    setEditingMessageId(null)
+    setEditingDraft('')
+    setEditingError(null)
+    setEditingSubmitting(false)
+    setRollingBackId(null)
+    setPendingConfirm(null)
+  }, [draftKey])
+
+  // Exit idle inline editing or confirmation modals if streaming starts in this conversation.
+  useEffect(() => {
+    if (!streaming || editingSubmitting) return
+    setEditingMessageId(null)
+    setEditingDraft('')
+    setEditingError(null)
+    setPendingConfirm(null)
+  }, [streaming, editingSubmitting])
+
+  const handleChangeToolPolicy = useCallback((next: ToolApprovalPolicy) => {
+    if (activeId) {
+      void setConversationToolApprovalPolicy(activeId, next)
+    } else {
+      updateDraftToolApprovalPolicy(draftKey, next)
+    }
+  }, [activeId, draftKey])
+
+  const handleToggleWebSearch = useCallback(() => {
+    setSearchSetupNotice(null)
+    const next = !webSearchEnabled
+    if (next && (!activeSearchProvider || !activeSearchProvider.hasKey)) {
+      setSearchSetupNotice(
+        !activeSearchProvider
+          ? '尚未选择默认联网搜索服务商，配置后即可生效。'
+          : `「${activeSearchProvider.name}」缺少 API Key，配置密钥后即可生效。`,
+      )
+    }
+    if (activeId) {
+      void setConversationWebSearchEnabled(activeId, next)
+    } else {
+      updateDraftWebSearchEnabled(draftKey, next)
+    }
+  }, [activeId, activeSearchProvider, draftKey, webSearchEnabled])
+
+  const updateThinkingOption = (id: string | null) => {
+    setThinkingFallbackNotice(false)
+    setThinkingOptionId(id)
+    if (!activeId || !modelId) return
+    const key = `muse-thinking:${activeId}:${modelId}`
+    if (id) localStorage.setItem(key, id)
+    else localStorage.removeItem(key)
+  }
 
   // ---- auto-scroll: follow the stream unless the user has scrolled up
+  const OUTER_BOTTOM_THRESHOLD = 48
   const scrollRef = useRef<HTMLDivElement>(null)
+  const messageListRef = useRef<HTMLOListElement>(null)
   const stickRef = useRef(true)
-  const onScroll = () => {
-    const el = scrollRef.current
-    if (el) stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48
-  }
-  useLayoutEffect(() => {
-    stickRef.current = true
-  }, [activeId])
-  useLayoutEffect(() => {
-    const el = scrollRef.current
-    if (el && stickRef.current) el.scrollTop = el.scrollHeight
-  }, [messages, activeId])
+  const highlightMessageIdRef = useRef(highlightMessageId)
+  highlightMessageIdRef.current = highlightMessageId
+  const outerScrollFrameRef = useRef<number | null>(null)
+  const outerLastScrollTopRef = useRef(0)
+  const outerLastScrollHeightRef = useRef(0)
+  const outerProgrammaticScrollTopRef = useRef<number | null>(null)
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false)
 
-  const onSend = useCallback((text: string) => {
-    stickRef.current = true
-    void send(text)
+  const cancelOuterScrollAnim = useCallback(() => {
+    if (outerScrollFrameRef.current !== null) {
+      cancelAnimationFrame(outerScrollFrameRef.current)
+      outerScrollFrameRef.current = null
+    }
   }, [])
 
+  const pinOuterToBottom = useCallback((el: HTMLDivElement) => {
+    const prevTop = el.scrollTop
+    const goal = Math.max(0, el.scrollHeight - el.clientHeight)
+    el.scrollTop = goal
+    const applied = el.scrollTop
+    outerLastScrollTopRef.current = applied
+    outerLastScrollHeightRef.current = el.scrollHeight
+    if (Math.abs(applied - prevTop) > 0.01) {
+      outerProgrammaticScrollTopRef.current = applied
+    }
+    setShowScrollToBottom(false)
+  }, [])
+
+  const armOuterSmoothToBottom = useCallback(() => {
+    const el = scrollRef.current
+    if (!el) return
+    if (prefersReducedMotion()) {
+      cancelOuterScrollAnim()
+      pinOuterToBottom(el)
+      return
+    }
+    if (outerScrollFrameRef.current !== null) return
+    const step = () => {
+      const node = scrollRef.current
+      if (!node || !stickRef.current || highlightMessageIdRef.current) {
+        outerScrollFrameRef.current = null
+        return
+      }
+      const metrics = {
+        scrollTop: node.scrollTop,
+        scrollHeight: node.scrollHeight,
+        clientHeight: node.clientHeight,
+      }
+      if (shouldAbortAnimationBeforeWrite(node.scrollTop, outerLastScrollTopRef.current, metrics)) {
+        stickRef.current = false
+        outerProgrammaticScrollTopRef.current = null
+        outerLastScrollTopRef.current = node.scrollTop
+        outerLastScrollHeightRef.current = node.scrollHeight
+        outerScrollFrameRef.current = null
+        const dist = distanceFromBottom(metrics)
+        setShowScrollToBottom(
+          dist >= OUTER_BOTTOM_THRESHOLD && node.scrollHeight > node.clientHeight + OUTER_BOTTOM_THRESHOLD,
+        )
+        return
+      }
+      const goal = Math.max(0, node.scrollHeight - node.clientHeight)
+      if (node.scrollTop >= goal - 0.5) {
+        outerLastScrollTopRef.current = node.scrollTop
+        outerLastScrollHeightRef.current = node.scrollHeight
+        outerScrollFrameRef.current = null
+        return
+      }
+      const prevTop = node.scrollTop
+      const next = easeScrollTop(node.scrollTop, goal)
+      node.scrollTop = next
+      let applied = node.scrollTop
+      const quantized = resolveQuantizedStep(prevTop, next, applied, goal)
+      if (quantized.fallbackTarget !== null) {
+        node.scrollTop = quantized.fallbackTarget
+        applied = node.scrollTop
+      }
+      outerLastScrollTopRef.current = applied
+      outerLastScrollHeightRef.current = node.scrollHeight
+      if (Math.abs(applied - prevTop) > 0.01) {
+        outerProgrammaticScrollTopRef.current = applied
+      }
+      const stuckAtClamp = quantized.fallbackTarget !== null && applied <= prevTop + 0.01
+      if (quantized.reachedEnd || stuckAtClamp || applied >= goal - 0.5) {
+        outerScrollFrameRef.current = null
+        return
+      }
+      outerScrollFrameRef.current = requestAnimationFrame(step)
+    }
+    outerScrollFrameRef.current = requestAnimationFrame(step)
+  }, [cancelOuterScrollAnim, pinOuterToBottom])
+
+  const onScroll = useCallback(() => {
+    const el = scrollRef.current
+    if (!el) return
+    const metrics = {
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    }
+    const resolution = resolveScrollEvent(
+      {
+        stick: stickRef.current,
+        lastScrollTop: outerLastScrollTopRef.current,
+        lastScrollHeight: outerLastScrollHeightRef.current,
+        programmaticScrollTop: outerProgrammaticScrollTopRef.current,
+        animActive: outerScrollFrameRef.current !== null,
+      },
+      metrics,
+      OUTER_BOTTOM_THRESHOLD,
+    )
+    outerLastScrollTopRef.current = metrics.scrollTop
+    outerLastScrollHeightRef.current = metrics.scrollHeight
+    outerProgrammaticScrollTopRef.current = resolution.programmaticScrollTop
+    stickRef.current = resolution.stick
+    if (resolution.cancelAnimation) {
+      cancelOuterScrollAnim()
+    }
+    const dist = distanceFromBottom(metrics)
+    setShowScrollToBottom(
+      !resolution.stick &&
+        dist >= OUTER_BOTTOM_THRESHOLD &&
+        metrics.scrollHeight > metrics.clientHeight + OUTER_BOTTOM_THRESHOLD,
+    )
+  }, [cancelOuterScrollAnim])
+
+  const onWheel = useCallback(
+    (e: React.WheelEvent<HTMLDivElement>) => {
+      const el = scrollRef.current
+      if (!el) return
+      if (hasScrollableDescendantInDirection(e.target, el, e.deltaY)) return
+      const metrics = {
+        scrollTop: el.scrollTop,
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+      }
+      const intent = resolveWheelIntent(e.deltaY, metrics, OUTER_BOTTOM_THRESHOLD)
+      if (intent === 'detach') {
+        stickRef.current = false
+        outerProgrammaticScrollTopRef.current = null
+        cancelOuterScrollAnim()
+        const dist = distanceFromBottom(metrics)
+        if (
+          dist >= OUTER_BOTTOM_THRESHOLD &&
+          metrics.scrollHeight > metrics.clientHeight + OUTER_BOTTOM_THRESHOLD
+        ) {
+          setShowScrollToBottom(true)
+        }
+      } else if (intent === 'attach') {
+        stickRef.current = true
+        setShowScrollToBottom(false)
+      }
+    },
+    [cancelOuterScrollAnim],
+  )
+
+  const scrollToBottom = useCallback(() => {
+    const el = scrollRef.current
+    if (!el) return
+    stickRef.current = true
+    setShowScrollToBottom(false)
+    outerLastScrollTopRef.current = el.scrollTop
+    outerLastScrollHeightRef.current = el.scrollHeight
+    armOuterSmoothToBottom()
+  }, [armOuterSmoothToBottom])
+
+  useLayoutEffect(() => {
+    cancelOuterScrollAnim()
+    outerProgrammaticScrollTopRef.current = null
+    stickRef.current = !highlightMessageId
+    if (!highlightMessageId) setShowScrollToBottom(false)
+    const el = scrollRef.current
+    if (el) {
+      outerLastScrollTopRef.current = el.scrollTop
+      outerLastScrollHeightRef.current = el.scrollHeight
+    }
+  }, [activeId, highlightMessageId, cancelOuterScrollAnim])
+
+  useLayoutEffect(() => {
+    if (highlightMessageId) return
+    const el = scrollRef.current
+    if (!el) return
+    if (stickRef.current) {
+      if (outerScrollFrameRef.current === null) {
+        pinOuterToBottom(el)
+      } else {
+        setShowScrollToBottom(false)
+      }
+    } else if (
+      distanceFromBottom({
+        scrollTop: el.scrollTop,
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+      }) >= OUTER_BOTTOM_THRESHOLD
+    ) {
+      setShowScrollToBottom(true)
+    }
+  }, [messages, activeId, highlightMessageId, pinOuterToBottom])
+
+  const hasMessages = messages.length > 0
+  useEffect(() => {
+    if (typeof ResizeObserver === 'undefined') return
+    const viewport = scrollRef.current
+    if (!viewport) return
+    const list = messageListRef.current
+    const observer = new ResizeObserver(() => {
+      if (highlightMessageIdRef.current) return
+      const el = scrollRef.current
+      if (!el) return
+      if (stickRef.current) {
+        if (outerScrollFrameRef.current === null) {
+          pinOuterToBottom(el)
+        }
+      } else {
+        const dist = distanceFromBottom({
+          scrollTop: el.scrollTop,
+          scrollHeight: el.scrollHeight,
+          clientHeight: el.clientHeight,
+        })
+        setShowScrollToBottom(
+          dist >= OUTER_BOTTOM_THRESHOLD && el.scrollHeight > el.clientHeight + OUTER_BOTTOM_THRESHOLD,
+        )
+      }
+    })
+    observer.observe(viewport)
+    if (list) observer.observe(list)
+    return () => observer.disconnect()
+  }, [hasMessages, pinOuterToBottom])
+
+  useEffect(() => cancelOuterScrollAnim, [cancelOuterScrollAnim])
+
+  useEffect(() => {
+    if (!highlightMessageId) return
+    let clearTimer: number | null = null
+    const raf = window.requestAnimationFrame(() => {
+      const node = scrollRef.current?.querySelector<HTMLElement>(`[data-message-id="${highlightMessageId}"]`)
+      if (node) {
+        cancelOuterScrollAnim()
+        outerProgrammaticScrollTopRef.current = null
+        stickRef.current = false
+        node.scrollIntoView({ behavior: 'smooth', block: 'center' })
+        clearTimer = window.setTimeout(() => onClearHighlightMessage?.(), 2400)
+      }
+    })
+    return () => {
+      window.cancelAnimationFrame(raf)
+      if (clearTimer !== null) window.clearTimeout(clearTimer)
+    }
+  }, [highlightMessageId, messages, onClearHighlightMessage, cancelOuterScrollAnim])
+
+  const handleFilesSelected = useCallback(async (files: File[]) => {
+    if (files.length === 0) return
+    setAttachmentNotice(null)
+    try {
+      const encoded = await Promise.all(
+        files.map(async (file) => {
+          const buffer = await file.arrayBuffer()
+          const bytes = new Uint8Array(buffer)
+          let binary = ''
+          for (let i = 0; i < bytes.length; i += 0x8000) {
+            binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
+          }
+          return {
+            originalName: file.name,
+            base64Data: btoa(binary),
+            confirmed: true,
+          }
+        }),
+      )
+      const result = await api.attachmentImportBytes(encoded, null)
+      if (result.assets.length > 0) {
+        const mapped: StagedAttachment[] = result.assets.map((asset) => ({
+          localId: asset.id,
+          asset,
+          fileName: asset.originalName,
+          sizeBytes: asset.sizeBytes,
+          kindHint: asset.kind,
+          status: asset.parseStatus === 'unsupported' ? 'unsupported' : asset.parseStatus === 'failed' ? 'error' : 'ready',
+          error: asset.parseError,
+          preview: null,
+          warnings: [],
+          selectedSlice: null,
+          selectedForSend: asset.kind === 'image',
+        }))
+        setStagedAssets((prev) => {
+          const existing = new Set(prev.map((a) => a.localId))
+          return [...prev, ...mapped.filter((a) => !existing.has(a.localId))]
+        })
+        for (const item of mapped) {
+          if (item.kindHint === 'image' && item.status === 'ready') {
+            void api.attachmentPreview(item.asset!.id).then(
+              (preview) => {
+                setStagedAssets((prev) =>
+                  prev.map((a) => (a.localId === item.localId ? { ...a, preview } : a)),
+                )
+              },
+              () => {
+                // Thumbnail preview is best-effort; original bytes are still sent.
+              },
+            )
+          }
+        }
+      }
+      if (result.rejected.length > 0) {
+        setAttachmentNotice(result.rejected.map((r) => `${r.name}：${r.reason}`).join('；'))
+      }
+    } catch (error) {
+      setAttachmentNotice(toAppError(error).message)
+    }
+  }, [setStagedAssets])
+
+  const targetModelSummary = useMemo<TargetModelSummary | null>(() => {
+    if (!modelId) return null
+    const model = allModels.find((m) => m.id === modelId)
+    if (!model) return null
+    const provider = providers.find((p) => p.id === model.providerId)
+    return {
+      modelId: model.id,
+      displayName: model.name,
+      visionState: capabilities?.vision ?? 'unknown',
+      authMode: provider?.authMode ?? 'api-key',
+    }
+  }, [allModels, capabilities?.vision, modelId, providers])
+
+  const openAttachmentPreview = useCallback(async (localId: string) => {
+    setPreviewLocalId(localId)
+    setSendPreview(null)
+    const item = stagedAssets.find((a) => a.localId === localId)
+    if (!item?.asset || item.preview) return
+    try {
+      const preview = await api.attachmentPreview(item.asset.id)
+      setStagedAssets((prev) =>
+        prev.map((entry) => (entry.localId === localId ? { ...entry, preview, warnings: preview.warnings } : entry)),
+      )
+    } catch (error) {
+      setAttachmentNotice(toAppError(error).message)
+    }
+  }, [stagedAssets])
+
+  const requestSendPreview = useCallback(async (localId: string, slice: AssetSliceSelector) => {
+    const item = stagedAssets.find((a) => a.localId === localId)
+    const model = allModels.find((m) => m.id === modelId)
+    const provider = model ? providers.find((p) => p.id === model.providerId) : undefined
+    if (!item?.asset || !model || !provider) return
+    setLoadingPreview(true)
+    try {
+      const preview = await api.attachmentBuildSendPreview(
+        {
+          protocol: provider.protocol,
+          authMode: provider.authMode,
+          presetId: provider.presetId,
+          baseUrl: provider.baseUrl,
+          remoteModelId: model.remoteId,
+          capabilityVision: capabilities?.vision ?? 'unknown',
+        },
+        [{ assetId: item.asset.id, slice }],
+        null,
+      )
+      setSendPreview(preview)
+    } catch (error) {
+      setAttachmentNotice(toAppError(error).message)
+    } finally {
+      setLoadingPreview(false)
+    }
+  }, [allModels, capabilities?.vision, modelId, providers, stagedAssets])
+
+  const handleStartResearch = useCallback(async () => {
+    setToolMenuOpen(false)
+    if (!activeId) {
+      setSendError('请先打开或创建一个会话后再发起专题研究。')
+      return
+    }
+    const goal = draft.text.trim()
+    if (!goal) {
+      setSendError('请先在输入框填写研究主题或问题，再点击「专题研究」。')
+      return
+    }
+    setSendError(null)
+    try {
+      const run = await api.researchRunCreate(
+        activeId,
+        goal,
+        null,
+        null,
+        activeSearchProvider?.id ?? null,
+        2,
+        null,
+      )
+      setResearchProgress(activeId, {
+        runId: run.id,
+        batchId: null,
+        stage: run.stage,
+        budgetUsed: run.budgetUsed,
+        budgetLimit: run.budgetLimit,
+        reconfirmRequired: run.reconfirmRequired,
+        message: run.goal,
+      })
+    } catch (error) {
+      setSendError(toAppError(error).message)
+    }
+  }, [activeId, activeSearchProvider?.id, draft.text])
+
+  const refreshResearchCard = useCallback(
+    async (runId: string) => {
+      if (!activeId) return
+      try {
+        const detail = await api.researchRunGet(runId)
+        setResearchProgress(activeId, {
+          runId: detail.run.id,
+          batchId: null,
+          stage: detail.run.stage,
+          budgetUsed: detail.run.budgetUsed,
+          budgetLimit: detail.run.budgetLimit,
+          reconfirmRequired: detail.run.reconfirmRequired,
+          message: detail.run.goal,
+        })
+      } catch {
+        // Keep the last rendered card if the refresh fails.
+      }
+    },
+    [activeId],
+  )
+
+  const executeResearch = useCallback(
+    async (runId: string) => {
+      if (executingRef.current) return
+      if (!activeId) return
+      if (!modelId) {
+        setSendError('请先选择可用模型后再发起专题研究。')
+        return
+      }
+      executingRef.current = true
+      setExecuting(true)
+      setSendError(null)
+      try {
+        await api.researchRunExecute(runId, modelId, selectedThinkingOption?.setting ?? null, (event) => {
+          if (event.type === 'researchProgress') {
+            setResearchProgress(activeId, {
+              runId: event.runId,
+              batchId: event.batchId,
+              stage: event.stage,
+              budgetUsed: event.budgetUsed,
+              budgetLimit: event.budgetLimit,
+              reconfirmRequired: event.reconfirmRequired,
+              message: event.message,
+            })
+          } else if (event.type === 'sourcesUpdated') {
+            setMessageSources(event.messageId, event.sources)
+          }
+        })
+        await loadMessages(activeId)
+        const detail = await api.researchRunGet(runId)
+        await refreshResearchCard(runId)
+        if (draft.text.trim() && draft.text.trim() === detail.run.goal) {
+          updateDraftText(draftKey, '')
+        }
+      } catch (error) {
+        setSendError(toAppError(error).message)
+        await refreshResearchCard(runId).catch(() => {})
+      } finally {
+        executingRef.current = false
+        setExecuting(false)
+      }
+    },
+    [activeId, modelId, selectedThinkingOption, draft.text, draftKey, updateDraftText, refreshResearchCard],
+  )
+
+  const onSend = useCallback(async () => {
+    const text = draft.text.trim()
+    if (!text || !modelId || streaming || submittingRef.current) return
+    submittingRef.current = true
+    setSubmitting(true)
+    setSendError(null)
+    cancelOuterScrollAnim()
+    outerProgrammaticScrollTopRef.current = null
+    stickRef.current = true
+    const snapshot = {
+      key: draftKey,
+      textRev: draft.textRev,
+      sourcesRev: draft.sourcesRev,
+      tempRev: draft.tempRev,
+    }
+    const selectedSlices: SendPreviewSliceInput[] = stagedAssets
+      .filter((item): item is StagedAttachment & { asset: NonNullable<StagedAttachment['asset']>; selectedSlice: AssetSliceSelector } =>
+        item.status === 'ready' && item.selectedForSend && item.selectedSlice !== null && item.asset !== null,
+      )
+      .map((item) => ({ assetId: item.asset.id, slice: item.selectedSlice }))
+    const sentIds = new Set(selectedSlices.map((s) => s.assetId))
+    const sendTarget = scopedTarget
+    let ok = false
+    try {
+      ok = await send(
+        draft.text,
+        selectedThinkingOption?.setting ?? null,
+        activeArtifactContext,
+        draft.sources,
+        draft.tempSearchProviderId,
+        snapshot,
+        selectedSlices,
+        toolApprovalPolicy,
+        webSearchEnabled,
+        sendTarget,
+      )
+    } finally {
+      submittingRef.current = false
+      setSubmitting(false)
+    }
+    if (!ok) {
+      setSendError('消息未能提交，草稿、已选来源与附件已保留。')
+      return
+    }
+    if (sendTarget) setPendingArtifactTarget(null)
+    if (sentIds.size > 0) {
+      setStagedAssetsByDraft((prev) => {
+        const current = prev[snapshot.key]
+        if (!current) return prev
+        return {
+          ...prev,
+          [snapshot.key]: current.filter((item) => !item.asset || !sentIds.has(item.asset.id)),
+        }
+      })
+    }
+  }, [draft, draftKey, modelId, streaming, selectedThinkingOption, activeArtifactContext, stagedAssets, toolApprovalPolicy, webSearchEnabled, scopedTarget])
+
+  const handleRetryMessage = useCallback(
+    (conversationId: string, messageId: string) => {
+      cancelOuterScrollAnim()
+      outerProgrammaticScrollTopRef.current = null
+      stickRef.current = true
+      setShowScrollToBottom(false)
+      void retry(
+        conversationId,
+        messageId,
+        selectedThinkingOption?.setting ?? null,
+        activeArtifactContext,
+        draft.tempSearchProviderId,
+        toolApprovalPolicy,
+        webSearchEnabled,
+      )
+    },
+    [cancelOuterScrollAnim, selectedThinkingOption, activeArtifactContext, draft.tempSearchProviderId, toolApprovalPolicy, webSearchEnabled],
+  )
+
+  const timelineBusy = streaming || executing || submitting || editingSubmitting || rollingBackId !== null
+
+  const performRollback = useCallback(
+    async (conversationId: string, messageId: string) => {
+      setRollingBackId(messageId)
+      setSendError(null)
+      try {
+        const result = await rollbackUserMessage(conversationId, messageId)
+        refreshMemory()
+        const targetDraftKey = conversationId
+        updateDraftText(targetDraftKey, result.restoredContent)
+        updateDraftSources(targetDraftKey, result.restoredSources)
+        const restoredStaged: StagedAttachment[] = result.restoredAttachments.map((item) => ({
+          localId: item.asset.id,
+          asset: item.asset,
+          fileName: item.asset.originalName,
+          sizeBytes: item.asset.sizeBytes,
+          kindHint: item.asset.kind,
+          status:
+            item.asset.parseStatus === 'unsupported'
+              ? 'unsupported'
+              : item.asset.parseStatus === 'failed'
+                ? 'error'
+                : 'ready',
+          error: item.asset.parseError,
+          preview: null,
+          warnings: [],
+          selectedSlice: item.slice,
+          selectedForSend: item.selectedForSend,
+        }))
+        setStagedAssetsByDraft((prev) => ({
+          ...prev,
+          [targetDraftKey]: restoredStaged,
+        }))
+        for (const item of restoredStaged) {
+          if (item.kindHint === 'image' && item.status === 'ready' && item.asset) {
+            const assetId = item.asset.id
+            void api.attachmentPreview(assetId).then(
+              (preview) => {
+                setStagedAssetsByDraft((prev) => {
+                  const list = prev[targetDraftKey]
+                  if (!list) return prev
+                  return {
+                    ...prev,
+                    [targetDraftKey]: list.map((a) => (a.localId === item.localId ? { ...a, preview } : a)),
+                  }
+                })
+              },
+              () => {
+                // Thumbnail preview is best-effort.
+              },
+            )
+          }
+        }
+        if (result.restoredEditTarget) {
+          setPendingArtifactTarget(result.restoredEditTarget)
+        } else if (scopedTarget) {
+          setPendingArtifactTarget(null)
+        }
+        if (editingMessageId && result.removedMessageIds.includes(editingMessageId)) {
+          setEditingMessageId(null)
+          setEditingDraft('')
+          setEditingError(null)
+        }
+        setComposerFocusSeq((n) => n + 1)
+      } catch (err) {
+        setSendError(toAppError(err).message)
+      } finally {
+        setRollingBackId(null)
+      }
+    },
+    [editingMessageId, scopedTarget],
+  )
+
+  const handleRequestRollback = useCallback(
+    (message: Message) => {
+      if (!activeId || timelineBusy) return
+      const impact = computeUserMessageTruncationImpact(messages, message.id)
+      const willReplaceDraft =
+        draft.text.trim().length > 0 || draft.sources.length > 0 || stagedAssets.length > 0
+      if (needsRollbackConfirm(impact, willReplaceDraft)) {
+        setPendingConfirm({
+          kind: 'rollback',
+          conversationId: activeId,
+          messageId: message.id,
+          impact,
+          willReplaceDraft,
+        })
+      } else {
+        void performRollback(activeId, message.id)
+      }
+    },
+    [activeId, timelineBusy, messages, draft.text, draft.sources.length, stagedAssets.length, performRollback],
+  )
+
+  const handleStartEditMessage = useCallback(
+    (message: Message) => {
+      if (timelineBusy) return
+      setEditingMessageId(message.id)
+      setEditingDraft(safeString(message.content))
+      setEditingError(null)
+    },
+    [timelineBusy],
+  )
+
+  const handleCancelEditMessage = useCallback(() => {
+    if (editingSubmitting) return
+    setEditingMessageId(null)
+    setEditingDraft('')
+    setEditingError(null)
+  }, [editingSubmitting])
+
+  const performEditResend = useCallback(
+    async (conversationId: string, messageId: string, content: string) => {
+      setEditingSubmitting(true)
+      setEditingError(null)
+      setSendError(null)
+      cancelOuterScrollAnim()
+      outerProgrammaticScrollTopRef.current = null
+      stickRef.current = true
+      setShowScrollToBottom(false)
+      try {
+        await editAndResendUserMessage(
+          conversationId,
+          messageId,
+          content,
+          selectedThinkingOption?.setting ?? null,
+          activeArtifactContext,
+          draft.tempSearchProviderId,
+          toolApprovalPolicy,
+          webSearchEnabled,
+        )
+        refreshMemory()
+        setEditingMessageId(null)
+        setEditingDraft('')
+        setEditingError(null)
+      } catch (err) {
+        setEditingError(toAppError(err).message)
+      } finally {
+        setEditingSubmitting(false)
+      }
+    },
+    [
+      cancelOuterScrollAnim,
+      selectedThinkingOption,
+      activeArtifactContext,
+      draft.tempSearchProviderId,
+      toolApprovalPolicy,
+      webSearchEnabled,
+    ],
+  )
+
+  const handleRequestSubmitEdit = useCallback(
+    (message: Message) => {
+      if (!activeId || streaming || executing || editingSubmitting || rollingBackId !== null) return
+      if (!modelId) {
+        setEditingError('请先选择可用模型后再重新发送。')
+        return
+      }
+      if (!canSubmitEditedUserMessage(editingDraft, message)) {
+        setEditingError('消息内容不能为空。')
+        return
+      }
+      const impact = computeUserMessageTruncationImpact(messages, message.id)
+      if (impact.needsEditConfirm) {
+        setPendingConfirm({
+          kind: 'editResend',
+          conversationId: activeId,
+          messageId: message.id,
+          content: editingDraft,
+          impact,
+        })
+      } else {
+        void performEditResend(activeId, message.id, editingDraft)
+      }
+    },
+    [
+      activeId,
+      streaming,
+      executing,
+      editingSubmitting,
+      rollingBackId,
+      modelId,
+      editingDraft,
+      messages,
+      performEditResend,
+    ],
+  )
+
+  const handleConfirmTimelineAction = useCallback(() => {
+    const current = pendingConfirm
+    if (!current) return
+    setPendingConfirm(null)
+    if (current.kind === 'rollback') {
+      void performRollback(current.conversationId, current.messageId)
+    } else {
+      void performEditResend(current.conversationId, current.messageId, current.content)
+    }
+  }, [pendingConfirm, performRollback, performEditResend])
+
+  const editingImpact = useMemo(
+    () => (editingMessageId ? computeUserMessageTruncationImpact(messages, editingMessageId) : null),
+    [editingMessageId, messages],
+  )
+
   return (
-    <section aria-label="对话" className="flex h-full min-w-0 flex-1 flex-col bg-canvas">
-      <div ref={scrollRef} onScroll={onScroll} className="min-h-0 flex-1 overflow-y-auto">
-        {noModels && messages.length === 0 ? (
-          <NoModelState />
-        ) : messages.length === 0 ? (
-          <div className="flex h-full flex-col items-center justify-center gap-2 px-6 pb-12 text-center">
-            <img
-              src="/logo-mark.png"
-              alt=""
-              aria-hidden="true"
-              className="mb-1 h-(--icon-2xl) w-(--icon-2xl) object-contain opacity-(--opacity-muted)"
-            />
-            <h2 className="text-section">有什么可以帮你？</h2>
-            <p className="text-sm text-muted-foreground">在下方输入消息开始对话 · Enter 发送 · Shift + Enter 换行</p>
-          </div>
-        ) : (
-          <ol className="mx-auto flex max-w-reading flex-col gap-(--space-message-gap) px-6 py-5 select-text">
-            {messages.map((m, i) => (
-              <MessageItem
-                key={m.id}
-                message={m}
-                live={m.id === liveId}
-                canRetry={!streaming && !!modelId && i === messages.length - 1}
-                onRetry={() => {
-                  stickRef.current = true
-                  void retry(m.conversationId, m.id)
-                }}
-              />
-            ))}
-          </ol>
-        )}
+    <AttachmentDropzone
+      disabled={!modelId || streaming}
+      onFilesAccepted={(files, rejected, batchError) => {
+        if (batchError) {
+          setAttachmentNotice(batchError)
+        } else if (rejected.length > 0) {
+          setAttachmentNotice(rejected.map((r) => `${r.name}：${r.reason}`).join('；'))
+        }
+        if (files.length > 0) void handleFilesSelected(files)
+      }}
+      className="flex h-full min-w-0 flex-1 flex-col bg-workspace-panel"
+    >
+      <section aria-label="对话" className="flex h-full min-w-0 flex-1 flex-col bg-workspace-panel">
+      {activeTask && activeId && (
+        <div className="mx-auto w-full max-w-reading shrink-0 px-6 pt-3 pb-1">
+          <TaskProgressCard
+            key={activeTask.id}
+            task={activeTask}
+            defaultExpanded={false}
+            onCancel={(taskId) => {
+              void cancelConversationTask(activeId, taskId).catch((err) =>
+                setSendError(toAppError(err).message),
+              )
+            }}
+            onResume={(taskId) => {
+              void resumeConversationTask(activeId, taskId).catch((err) =>
+                setSendError(toAppError(err).message),
+              )
+            }}
+            onDismiss={(taskId) => {
+              void dismissConversationTask(activeId, taskId).catch((err) =>
+                setSendError(toAppError(err).message),
+              )
+            }}
+          />
+        </div>
+      )}
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        <div ref={scrollRef} onScroll={onScroll} onWheel={onWheel} className="scroll-fade-top min-h-0 flex-1 overflow-y-auto">
+          {noModels && messages.length === 0 ? (
+            <NoModelState />
+          ) : messages.length === 0 ? (
+            <motion.div
+              variants={messageEnterVariants}
+              initial="initial"
+              animate="animate"
+              className="flex h-full flex-col items-center justify-center px-6 pb-12 text-center"
+            >
+              <h2 className="text-section">有什么可以帮你？</h2>
+            </motion.div>
+          ) : (
+            <ol ref={messageListRef} className="mx-auto flex max-w-reading flex-col gap-(--space-message-gap) px-6 py-5 select-text">
+              <AnimatePresence initial={false}>
+                {messages.map((m, i) => (
+                  <MessageItem
+                    key={m.id}
+                    message={m}
+                    models={allModels}
+                    live={m.id === liveId}
+                    reasoningSummaryMode={preferences.reasoningSummaryMode}
+                    thinkingIntensity={thinkingIntensity}
+                    approvals={approvalsByMessageId.get(m.id) ?? EMPTY_APPROVALS}
+                    boundSources={messageSources[m.id] ?? EMPTY_SOURCES}
+                    highlighted={highlightMessageId === m.id}
+                    canRetry={!streaming && !!modelId && i === messages.length - 1}
+                    userActionsDisabled={timelineBusy}
+                    userActionsDisabledHint={
+                      streaming
+                        ? '请先停止当前生成'
+                        : executing
+                          ? '专题研究进行中，请稍候或先停止'
+                          : '正在处理中…'
+                    }
+                    isEditing={m.role === 'user' && editingMessageId === m.id}
+                    editingDraft={editingDraft}
+                    editingError={editingError}
+                    editingSubmitting={editingSubmitting}
+                    editingAfterCount={editingMessageId === m.id ? (editingImpact?.afterCount ?? 0) : 0}
+                    canSubmitEdit={
+                      Boolean(modelId) &&
+                      !editingSubmitting &&
+                      canSubmitEditedUserMessage(editingDraft, m)
+                    }
+                    isRollingBack={rollingBackId === m.id}
+                    onStartEdit={handleStartEditMessage}
+                    onChangeEditDraft={setEditingDraft}
+                    onCancelEdit={handleCancelEditMessage}
+                    onSubmitEdit={handleRequestSubmitEdit}
+                    onRollback={handleRequestRollback}
+                    onOpenWorkspace={onOpenWorkspace}
+                    onOpenSources={onOpenSources}
+                    onRetry={handleRetryMessage}
+                  />
+                ))}
+              </AnimatePresence>
+            </ol>
+          )}
+        </div>
+        <AnimatePresence>
+          {showScrollToBottom && messages.length > 0 && (
+            <motion.button
+              type="button"
+              key="scroll-to-bottom"
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: 6 }}
+              transition={TRANSITION_FAST}
+              onClick={scrollToBottom}
+              aria-label="滚动到底部"
+              title="回到底部"
+              className="absolute bottom-3 left-1/2 z-sticky inline-flex -translate-x-1/2 items-center gap-1 rounded-pill border border-border bg-surface px-3 py-1 text-xs text-foreground shadow-soft transition-colors motion-press hover:bg-tonal-hover"
+            >
+              <ArrowDownIcon className={iconSize.xs} aria-hidden="true" />
+              回到底部
+            </motion.button>
+          )}
+        </AnimatePresence>
       </div>
 
+      {thinkingFallbackNotice && (
+        <div role="status" className="mx-auto flex w-full max-w-reading items-center justify-between gap-2 px-6 pb-1 text-xs text-muted-foreground">
+          <span>上次选择的思考档位当前不可用，已切回默认。</span>
+          <button
+            type="button"
+            onClick={() => setThinkingFallbackNotice(false)}
+            className="underline hover:text-foreground"
+          >
+            关闭
+          </button>
+        </div>
+      )}
+
+      <AnimatePresence initial={false}>
+        {researchProgress && (
+          <motion.div
+            key="research-progress"
+            variants={messageEnterVariants}
+            initial="initial"
+            animate="animate"
+            exit="exit"
+            className="mx-auto w-full max-w-reading px-6 pb-2"
+          >
+            <ResearchProgressWidget
+              run={{
+                id: researchProgress.runId,
+                conversationId: activeId ?? '',
+                requestId: null,
+                goal: researchProgress.message,
+                subquestions: [],
+                expectedOutput: null,
+                mode: 'research',
+                allowedProviderId: null,
+                allowedProviderName: null,
+                allowedProviderKind: null,
+                allowedProviderRevision: null,
+                stage: researchProgress.stage,
+                budgetLimit: researchProgress.budgetLimit,
+                budgetUsed: researchProgress.budgetUsed,
+                turnCap: 2,
+                currentTurn: 1,
+                reconfirmRequired: researchProgress.reconfirmRequired,
+                errorKind: null,
+                errorMessage: null,
+                createdAt: 0,
+                updatedAt: 0,
+              }}
+              running={executing}
+              onConfirm={(runId) => {
+                void api.researchRunConfirm(runId, null).then(
+                  (run) => {
+                    if (activeId) {
+                      setResearchProgress(activeId, { runId: run.id, batchId: null, stage: run.stage, budgetUsed: run.budgetUsed, budgetLimit: run.budgetLimit, reconfirmRequired: run.reconfirmRequired, message: run.goal })
+                    }
+                    if (run.stage === 'searching') void executeResearch(runId)
+                  },
+                  (error) => setSendError(toAppError(error).message),
+                )
+              }}
+              onResumeConfirm={(runId) => {
+                void api.researchRunResumeConfirm(runId, null, null).then(
+                  (run) => {
+                    if (activeId) {
+                      setResearchProgress(activeId, { runId: run.id, batchId: null, stage: run.stage, budgetUsed: run.budgetUsed, budgetLimit: run.budgetLimit, reconfirmRequired: run.reconfirmRequired, message: run.goal })
+                    }
+                    if (run.stage === 'searching') void executeResearch(runId)
+                  },
+                  (error) => setSendError(toAppError(error).message),
+                )
+              }}
+              onRaiseBudget={(runId, nextLimit) => {
+                void api.researchRunUpdateBudget(runId, nextLimit).then(
+                  (run) => activeId && setResearchProgress(activeId, { runId: run.id, batchId: null, stage: run.stage, budgetUsed: run.budgetUsed, budgetLimit: run.budgetLimit, reconfirmRequired: run.reconfirmRequired, message: run.goal }),
+                  (error) => setSendError(toAppError(error).message),
+                )
+              }}
+              onCancel={(runId) => {
+                void api.researchRunCancel(runId).then(
+                  (run) => activeId && setResearchProgress(activeId, { runId: run.id, batchId: null, stage: run.stage, budgetUsed: run.budgetUsed, budgetLimit: run.budgetLimit, reconfirmRequired: run.reconfirmRequired, message: run.goal }),
+                  (error) => setSendError(toAppError(error).message),
+                )
+              }}
+              onReject={(runId) => {
+                void api.researchRunReject(runId).then(
+                  (run) => activeId && setResearchProgress(activeId, { runId: run.id, batchId: null, stage: run.stage, budgetUsed: run.budgetUsed, budgetLimit: run.budgetLimit, reconfirmRequired: run.reconfirmRequired, message: run.goal }),
+                  (error) => setSendError(toAppError(error).message),
+                )
+              }}
+            />
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {pendingProposals.length > 0 && activeId && (
+        <div className="mx-auto flex w-full max-w-reading flex-col gap-2 px-6 pb-2">
+          {pendingProposals.map((proposal) => (
+            <MemoryProposalCard
+              key={proposal.id}
+              proposal={proposal}
+              onConfirm={async (proposalId, editedContent, editedCategory) => {
+                try {
+                  await confirmMemoryProposal(activeId, proposalId, editedContent, editedCategory)
+                } catch (err) {
+                  setSendError(toAppError(err).message)
+                }
+              }}
+              onReject={async (proposalId) => {
+                try {
+                  await rejectMemoryProposal(activeId, proposalId)
+                } catch (err) {
+                  setSendError(toAppError(err).message)
+                }
+              }}
+            />
+          ))}
+        </div>
+      )}
+
+      {attachmentNotice && (
+        <div role="alert" className="mx-auto flex w-full max-w-reading items-center justify-between gap-2 px-6 pb-1 text-xs text-warning">
+          <span className="truncate">{attachmentNotice}</span>
+          <button type="button" onClick={() => setAttachmentNotice(null)} className="shrink-0 underline">知道了</button>
+        </div>
+      )}
+
+      {searchSetupNotice && (
+        <div role="status" className="mx-auto flex w-full max-w-reading items-center justify-between gap-2 px-6 pb-1 text-xs text-warning">
+          <span className="truncate">{searchSetupNotice}</span>
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setSearchSetupNotice(null)
+                openSettings('tools:web-search')
+              }}
+              className="underline hover:text-foreground"
+            >
+              前往配置
+            </button>
+            <button type="button" onClick={() => setSearchSetupNotice(null)} className="underline">
+              知道了
+            </button>
+          </div>
+        </div>
+      )}
+
+      {instructionBlocked && (
+        <div
+          role="alert"
+          className="mx-auto flex w-full max-w-reading flex-wrap items-center justify-between gap-2 px-6 pb-1 text-xs text-warning"
+        >
+          <span className="min-w-0 flex-1">
+            当前模型未验证系统指令能力，无法发送生效中的{instructionScopes.join('、')}。可清空本会话指令后继续使用该模型，或换用已验证支持系统指令的模型。
+          </span>
+          <span className="flex shrink-0 items-center gap-3">
+            {activeId && (
+              <button
+                type="button"
+                onClick={() => {
+                  void configureConversation(activeId, 'empty', null)
+                }}
+                className="underline hover:text-foreground"
+              >
+                清空本会话指令
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => openSettings('models')}
+              className="underline hover:text-foreground"
+            >
+              打开模型设置
+            </button>
+          </span>
+        </div>
+      )}
+
+      {sendError && (
+        <div role="alert" className="mx-auto flex w-full max-w-reading items-center justify-between gap-2 px-6 pb-1 text-xs text-danger">
+          <span>{sendError}</span>
+          <button type="button" onClick={() => setSendError(null)} className="underline">知道了</button>
+        </div>
+      )}
+
+      <AnimatePresence initial={false}>
+        {searchPopoverOpen && (
+          <motion.div
+            key={`manual-search-${draftKey}`}
+            variants={messageEnterVariants}
+            initial="initial"
+            animate="animate"
+            exit="exit"
+          >
+            <ManualSearchPopover
+              streaming={streaming}
+              searchMode={preferences.webSearchMode}
+              providers={searchProviders}
+              defaultProviderId={preferences.defaultSearchProviderId}
+              tempProviderId={draft.tempSearchProviderId}
+              attachedSources={draft.sources}
+              onChangeTempProvider={(pid) => updateDraftTempSearchProvider(draftKey, pid)}
+              onAttachSources={(sources) => updateDraftSources(draftKey, sources)}
+              onClose={() => setSearchPopoverOpen(false)}
+            />
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       <Composer
+        draft={draft.text}
+        onDraftChange={(text) => updateDraftText(draftKey, text)}
         disabled={!modelId}
         streaming={streaming}
-        onSend={onSend}
+        sending={submitting}
+        attachedSources={draft.sources}
+        onRemoveSource={(sourceId) =>
+          updateDraftSources(draftKey, draft.sources.filter((s) => s.id !== sourceId))
+        }
+        pendingTarget={scopedTarget}
+        onRemovePendingTarget={() => setPendingArtifactTarget(null)}
+        stagedAssets={stagedAssets}
+        onPreviewStagedAsset={(localId) => void openAttachmentPreview(localId)}
+        onToggleStagedAssetSend={(localId, nextSend) => {
+          const item = stagedAssets.find((a) => a.localId === localId)
+          if (nextSend && (!item || item.selectedSlice === null)) {
+            void openAttachmentPreview(localId)
+            return
+          }
+          setStagedAssets((prev) =>
+            prev.map((a) => (a.localId === localId ? { ...a, selectedForSend: nextSend } : a)),
+          )
+        }}
+        onCancelStagedAsset={(localId) => {
+          void api.attachmentCancelParse(localId).catch(() => {})
+          setStagedAssets((prev) => prev.map((a) => (a.localId === localId ? { ...a, status: 'cancelled' } : a)))
+        }}
+        onRemoveStagedAsset={(localId) => setStagedAssets((prev) => prev.filter((a) => a.localId !== localId))}
+        tempSearchProvider={draft.tempSearchProviderId ? activeSearchProvider : null}
+        onResetTempSearchProvider={() => updateDraftTempSearchProvider(draftKey, null)}
+        onSend={() => void onSend()}
         onStop={() => {
           if (liveId) void cancel(liveId)
         }}
-        picker={groups.length > 0 ? <ModelPicker groups={groups} value={modelId} onChange={selectModel} /> : <span />}
-        focusKey={activeId}
+        tpsMetric={streaming ? composerTps : null}
+        picker={groups.length > 0 ? (
+          <div className="flex min-w-0 flex-1 items-center gap-1">
+            <AttachmentPickerButton
+              size="composer"
+              className="-ml-1.5"
+              disabled={!modelId || streaming}
+              onFilesSelected={(files) => void handleFilesSelected(files)}
+            />
+            <ComposerToolMenu
+              open={toolMenuOpen}
+              onOpenChange={setToolMenuOpen}
+              toolAvailability={toolAvailability}
+              onStartResearch={() => void handleStartResearch()}
+            />
+            <div className="composer-model-slot">
+              <ModelPicker groups={groups} value={modelId} onChange={selectModel} />
+            </div>
+            <WebSearchToggleButton
+              enabled={webSearchEnabled}
+              disabled={streaming}
+              policyDenied={toolApprovalPolicy === 'deny'}
+              searching={isActivelySearching}
+              provider={activeSearchProvider}
+              onToggle={handleToggleWebSearch}
+            />
+            <ThinkingPicker
+              options={capabilities?.thinkingOptions ?? []}
+              value={selectedThinkingOption?.id ?? null}
+              intensity={thinkingIntensity}
+              active={isActivelyThinking}
+              disabled={streaming}
+              onChange={updateThinkingOption}
+            />
+            <ToolPermissionPicker
+              value={toolApprovalPolicy}
+              disabled={streaming}
+              onChange={handleChangeToolPolicy}
+            />
+          </div>
+        ) : messages.length > 0 ? (
+          <button type="button" className={buttonClass('ghost', 'sm')} onClick={() => openSettings('models:add')}>
+            添加模型
+          </button>
+        ) : <span />}
+        focusKey={`${activeId ?? ''}:${composerFocusSeq}`}
       />
-    </section>
+      <AttachmentPreviewModal
+        open={previewLocalId !== null}
+        item={stagedAssets.find((a) => a.localId === previewLocalId) ?? null}
+        targetModel={targetModelSummary}
+        sendPreview={sendPreview}
+        loadingPreview={loadingPreview}
+        onClose={() => {
+          setPreviewLocalId(null)
+          setSendPreview(null)
+        }}
+        onRequestSendPreview={(localId, slice) => void requestSendPreview(localId, slice)}
+        onApplySelection={(localId, slice, sendFlag) => {
+          setStagedAssets((prev) =>
+            prev.map((a) => (a.localId === localId ? { ...a, selectedSlice: slice, selectedForSend: sendFlag } : a)),
+          )
+          setPreviewLocalId(null)
+          setSendPreview(null)
+        }}
+      />
+      <ConfirmDialog
+        open={pendingConfirm !== null}
+        title={pendingConfirm?.kind === 'rollback' ? '回退到此消息前？' : '编辑并重新发送此消息？'}
+        description={
+          pendingConfirm?.kind === 'rollback'
+            ? pendingConfirm.impact.afterCount > 0
+              ? `将移除本条消息及之后的 ${pendingConfirm.impact.afterCount} 条记录，并把本条消息内容放回下方输入框（不会自动发送）。`
+              : '将把本条消息内容放回下方输入框（不会自动发送）。'
+            : pendingConfirm
+              ? `将更新本条消息内容，清除其后的 ${pendingConfirm.impact.afterCount} 条对话记录，并立即重新生成回复。`
+              : undefined
+        }
+        confirmLabel={pendingConfirm?.kind === 'rollback' ? '确认回退' : '确认重新发送'}
+        confirmVariant={pendingConfirm?.kind === 'rollback' ? 'danger' : 'primary'}
+        onConfirm={handleConfirmTimelineAction}
+        onCancel={() => setPendingConfirm(null)}
+      >
+        {pendingConfirm && (pendingConfirm.impact.committedArtifactWriteCount > 0 || (pendingConfirm.kind === 'rollback' && pendingConfirm.willReplaceDraft)) && (
+          <div className="flex flex-col gap-1.5 rounded-control bg-tonal px-3 py-2 text-xs text-muted-foreground">
+            {pendingConfirm.impact.committedArtifactWriteCount > 0 && (
+              <p>
+                右侧工作区中已生成的作品
+                {pendingConfirm.impact.committedArtifactTitles.length > 0
+                  ? `（${pendingConfirm.impact.committedArtifactTitles
+                      .slice(0, 3)
+                      .map((title) => `《${title}》`)
+                      .join('、')}${pendingConfirm.impact.committedArtifactTitles.length > 3 ? '等' : ''}）`
+                  : ''}
+                与历史版本会保留，不会被删除。
+              </p>
+            )}
+            {pendingConfirm.kind === 'rollback' && pendingConfirm.willReplaceDraft && (
+              <p>当前输入框中未发送的草稿内容将被替换。</p>
+            )}
+          </div>
+        )}
+      </ConfirmDialog>
+      </section>
+    </AttachmentDropzone>
+  )
+}
+
+function ComposerToolMenu({
+  open,
+  onOpenChange,
+  toolAvailability,
+  onStartResearch,
+}: {
+  open: boolean
+  onOpenChange: (next: boolean) => void
+  toolAvailability: ToolAvailability | null
+  onStartResearch: () => void
+}) {
+  const wrapRef = useRef<HTMLDivElement>(null)
+  const triggerRef = useRef<HTMLButtonElement>(null)
+
+  useEffect(() => {
+    if (!open) return
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node
+      if (wrapRef.current && !wrapRef.current.contains(target)) {
+        if (target instanceof Element && target.closest('[role="listbox"]')) return
+        onOpenChange(false)
+      }
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        onOpenChange(false)
+        triggerRef.current?.focus()
+      }
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown, true)
+    }
+  }, [open, onOpenChange])
+
+  const firstBlocker = toolAvailability && !toolAvailability.available ? toolAvailability.blockers[0] ?? null : null
+
+  return (
+    <div ref={wrapRef} className="relative shrink-0">
+      <button
+        ref={triggerRef}
+        type="button"
+        aria-label="创作工具与专题研究"
+        title="创作工具与专题研究"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => onOpenChange(!open)}
+        className={cn(
+          'composer-ghost-control inline-flex shrink-0 items-center justify-center rounded-popover text-muted-foreground motion-press',
+          'hover:text-foreground active:bg-tonal-active',
+          open && 'bg-tonal-selected text-foreground',
+          controlSquare.composer,
+        )}
+      >
+        <ToolboxIcon className={iconSize.sm} aria-hidden="true" />
+      </button>
+
+      <AnimatedPopoverMenu
+        open={open}
+        placement="top"
+        role="dialog"
+        aria-label="更多创作工具"
+        className={cn(
+          FLOATING_MENU_PANEL,
+          'absolute bottom-full left-0 z-dropdown mb-(--menu-offset) flex w-64 flex-col gap-2 p-2',
+        )}
+      >
+        <button
+          type="button"
+          onClick={onStartResearch}
+          className={cn(MENU_OPTION_BASE, 'justify-start gap-2 rounded-control px-2 py-1.5 text-sm hover:bg-tonal-hover')}
+        >
+          <SquaresFourIcon className={iconSize.sm} aria-hidden="true" />
+          专题研究
+        </button>
+
+        {firstBlocker && (
+          <div className="flex flex-col gap-1 border-t border-border px-1 pt-2 text-xs text-muted-foreground">
+            <span>{firstBlocker.message}</span>
+            {firstBlocker.settingsTarget && (
+              <button
+                type="button"
+                onClick={() => {
+                  onOpenChange(false)
+                  openSettings(firstBlocker.settingsTarget ?? 'tools')
+                }}
+                className="self-start underline hover:text-foreground"
+              >
+                前往设置
+              </button>
+            )}
+          </div>
+        )}
+      </AnimatedPopoverMenu>
+    </div>
+  )
+}
+
+function WebSearchToggleButton({
+  enabled,
+  disabled,
+  policyDenied,
+  searching = false,
+  provider,
+  onToggle,
+}: {
+  enabled: boolean
+  disabled: boolean
+  policyDenied: boolean
+  searching?: boolean
+  provider: SearchProviderInfo | null
+  onToggle: () => void
+}) {
+  const [spinCount, setSpinCount] = useState(0)
+  const configured = Boolean(provider?.hasKey)
+  const isActive = enabled && !policyDenied && configured
+  const isUnconfigured = enabled && !policyDenied && !configured
+  const label = !enabled
+    ? '联网搜索已关闭（点击开启）'
+    : policyDenied
+      ? '联网搜索已开启（当前权限策略为拒绝工具，发送时不会调用）'
+      : configured
+        ? `联网搜索已开启（${provider?.name} · 点击关闭）`
+        : '联网搜索已开启（尚未配置搜索服务商或密钥 · 点击关闭）'
+
+  const handleClick = () => {
+    setSpinCount((n) => n + 1)
+    onToggle()
+  }
+
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      aria-pressed={enabled}
+      aria-label={label}
+      title={label}
+      onClick={handleClick}
+      className={cn(
+        'inline-flex shrink-0 items-center justify-center rounded-popover border transition-colors motion-press disabled:cursor-not-allowed disabled:opacity-40',
+        controlSquare.composer,
+        isActive
+          ? 'composer-websearch-active'
+          : isUnconfigured
+            ? 'border-transparent bg-warning-soft text-warning hover:bg-warning-soft/80'
+            : enabled && policyDenied
+              ? 'border-transparent bg-tonal-selected text-muted-foreground opacity-75 hover:bg-tonal-hover hover:opacity-100'
+              : 'composer-ghost-control border-transparent text-muted-foreground opacity-75 hover:text-foreground hover:opacity-100',
+      )}
+    >
+      <AnimatedGlobeIcon
+        spinCount={spinCount}
+        active={isActive}
+        searching={searching}
+        size="sm"
+      />
+    </button>
+  )
+}
+
+const TOOL_POLICY_OPTIONS: ReadonlyArray<{
+  value: ToolApprovalPolicy
+  label: string
+  triggerLabel: string
+  description: string
+}> = [
+  {
+    value: 'ask',
+    label: '每次询问（默认）',
+    triggerLabel: '询问',
+    description: '调用任何工具前弹出确认卡片',
+  },
+  {
+    value: 'allow',
+    label: '自动允许',
+    triggerLabel: '自动允许',
+    description: '自动执行所有已启用工具（含内置与已连接 MCP）',
+  },
+  {
+    value: 'deny',
+    label: '拒绝工具',
+    triggerLabel: '拒绝',
+    description: '禁止模型主动调用工具，仅生成文本（不影响手动操作）',
+  },
+]
+
+function ToolPermissionPicker({
+  value,
+  disabled,
+  onChange,
+}: {
+  value: ToolApprovalPolicy
+  disabled: boolean
+  onChange: (policy: ToolApprovalPolicy) => void
+}) {
+  const isDeny = value === 'deny'
+  const icon = isDeny
+    ? <ShieldSlashIcon className={cn(iconSize.xs, 'shrink-0 text-warning')} aria-hidden="true" />
+    : <ShieldCheckIcon className={cn(iconSize.xs, 'shrink-0 text-muted-foreground')} aria-hidden="true" />
+
+  return (
+    <span className="inline-flex shrink-0" title="工具授权策略（按会话记忆）">
+      <Select
+        aria-label="工具授权策略"
+        value={value}
+        disabled={disabled}
+        options={TOOL_POLICY_OPTIONS}
+        onChange={(next) => onChange(next as ToolApprovalPolicy)}
+        variant="ghost"
+        placement="top"
+        menuWidth="auto"
+        triggerIcon={
+          <AnimatePresence mode="wait" initial={false}>
+            <motion.span
+              key={value}
+              initial={{ scale: 0.82, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.82, opacity: 0 }}
+              transition={TRANSITION_FAST}
+              className="inline-flex shrink-0 items-center justify-center"
+            >
+              {icon}
+            </motion.span>
+          </AnimatePresence>
+        }
+        className={cn(
+          'composer-compact-pill h-(--control-composer) max-w-32 shrink-0 rounded-popover px-2 whitespace-nowrap',
+          isDeny
+            ? 'bg-warning-soft/80 text-warning hover:bg-warning-soft'
+            : 'composer-ghost-control text-muted-foreground hover:text-foreground',
+        )}
+      />
+    </span>
   )
 }
 
 function NoModelState() {
   return (
-    <div className="flex h-full flex-col items-center justify-center gap-3 px-6 pb-12 text-center">
-      <img
-        src="/logo-mark.png"
-        alt=""
-        aria-hidden="true"
-        className="h-(--icon-2xl) w-(--icon-2xl) object-contain"
-      />
-      <div className="flex max-w-form flex-col items-center gap-1.5">
-        <h2 className="text-subtitle">还没有可用的模型</h2>
-        <p className="text-sm text-muted-foreground">
-          在设置中添加模型厂商（支持 ChatGPT / Codex 登录、OpenAI 或 Anthropic），即可开始对话。
-        </p>
-      </div>
-      <div className="mt-1 flex items-center gap-3">
-        <button type="button" onClick={openSettings} className={buttonClass('primary', 'md')}>
-          <GearSixIcon className={iconSize.sm} aria-hidden="true" />
-          配置模型
-        </button>
-        <span className="font-mono text-xs text-muted-foreground">Ctrl+,</span>
-      </div>
-    </div>
+    <motion.div
+      variants={messageEnterVariants}
+      initial="initial"
+      animate="animate"
+      className="flex h-full flex-col items-center justify-center gap-4 px-6 pb-12 text-center"
+    >
+      <h2 className="text-subtitle">还没有可用模型</h2>
+      <button type="button" onClick={() => openSettings('models:add')} className={buttonClass('primary', 'md')}>
+        <GearSixIcon className={iconSize.sm} aria-hidden="true" />
+        添加模型
+      </button>
+    </motion.div>
   )
 }
 
 interface MessageItemProps {
   message: Message
+  models: Model[]
   live: boolean
+  reasoningSummaryMode: ReasoningSummaryMode
+  thinkingIntensity: ThinkingIntensity
+  approvals: import('@/state/store').PendingToolApproval[]
+  boundSources: SourceBindingView[]
+  highlighted: boolean
   canRetry: boolean
-  onRetry: () => void
+  userActionsDisabled: boolean
+  userActionsDisabledHint: string
+  isEditing: boolean
+  editingDraft: string
+  editingError: string | null
+  editingSubmitting: boolean
+  editingAfterCount: number
+  canSubmitEdit: boolean
+  isRollingBack: boolean
+  onStartEdit: (message: Message) => void
+  onChangeEditDraft: (next: string) => void
+  onCancelEdit: () => void
+  onSubmitEdit: (message: Message) => void
+  onRollback: (message: Message) => void
+  onOpenWorkspace?: () => void
+  onOpenSources?: (sources: SourceBindingView[], selectedLabel?: string | null) => void
+  onRetry: (conversationId: string, messageId: string) => void
 }
 
-function MessageItem({ message: m, live, canRetry, onRetry }: MessageItemProps) {
-  if (m.role === 'user') {
-    return (
-      <li className="flex flex-col items-end">
-        <div className="max-w-[85%] rounded-card bg-tonal px-4 py-2 text-base whitespace-pre-wrap">{m.content}</div>
-      </li>
-    )
+function MessageItem(props: MessageItemProps) {
+  const { message: m } = props
+  return (
+    <ErrorBoundary
+      as="li"
+      variant="inline"
+      title="这条消息渲染出现异常"
+      resetKey={`${m.id}:${m.status}:${safeString(m.content).length}:${m.blocks?.length ?? 0}:${m.toolCalls?.length ?? 0}`}
+    >
+      {m.role === 'user' ? (
+        <UserMessageItem
+          message={m}
+          highlighted={props.highlighted}
+          actionsDisabled={props.userActionsDisabled}
+          actionsDisabledHint={props.userActionsDisabledHint}
+          isEditing={props.isEditing}
+          editingDraft={props.editingDraft}
+          editingError={props.editingError}
+          editingSubmitting={props.editingSubmitting}
+          editingAfterCount={props.editingAfterCount}
+          canSubmitEdit={props.canSubmitEdit}
+          isRollingBack={props.isRollingBack}
+          onStartEdit={props.onStartEdit}
+          onChangeEditDraft={props.onChangeEditDraft}
+          onCancelEdit={props.onCancelEdit}
+          onSubmitEdit={props.onSubmitEdit}
+          onRollback={props.onRollback}
+        />
+      ) : (
+        <AssistantMessageItem {...props} />
+      )}
+    </ErrorBoundary>
+  )
+}
+
+function UserMessageItem({
+  message: m,
+  highlighted,
+  actionsDisabled,
+  actionsDisabledHint,
+  isEditing,
+  editingDraft,
+  editingError,
+  editingSubmitting,
+  editingAfterCount,
+  canSubmitEdit,
+  isRollingBack,
+  onStartEdit,
+  onChangeEditDraft,
+  onCancelEdit,
+  onSubmitEdit,
+  onRollback,
+}: {
+  message: Message
+  highlighted: boolean
+  actionsDisabled: boolean
+  actionsDisabledHint: string
+  isEditing: boolean
+  editingDraft: string
+  editingError: string | null
+  editingSubmitting: boolean
+  editingAfterCount: number
+  canSubmitEdit: boolean
+  isRollingBack: boolean
+  onStartEdit: (message: Message) => void
+  onChangeEditDraft: (next: string) => void
+  onCancelEdit: () => void
+  onSubmitEdit: (message: Message) => void
+  onRollback: (message: Message) => void
+}) {
+  const [sourcesOpen, setSourcesOpen] = useState(false)
+  const editTextareaRef = useRef<HTMLTextAreaElement>(null)
+  const sources = Array.isArray(m.sources) ? m.sources : []
+
+  useLayoutEffect(() => {
+    if (!isEditing) return
+    const el = editTextareaRef.current
+    if (!el) return
+    el.style.height = 'auto'
+    el.style.height = `${Math.min(el.scrollHeight, 256)}px`
+  }, [isEditing, editingDraft])
+
+  useEffect(() => {
+    if (!isEditing) return
+    const el = editTextareaRef.current
+    if (!el) return
+    el.focus()
+    const end = el.value.length
+    el.setSelectionRange(end, end)
+  }, [isEditing])
+
+  return (
+    <motion.li
+      data-message-id={m.id}
+      initial={{ opacity: 0, y: 8 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={TRANSITION_BASE}
+      className={cn(
+        'group flex flex-col items-end gap-1.5 rounded-card transition-colors',
+        highlighted && '-mx-2 bg-tonal-selected/70 px-2 py-1.5',
+      )}
+    >
+      {isEditing ? (
+        <div className="flex w-full max-w-[92%] flex-col gap-2 rounded-card border border-border-control bg-surface p-3 shadow-soft">
+          <textarea
+            ref={editTextareaRef}
+            value={editingDraft}
+            disabled={editingSubmitting}
+            onChange={(e) => onChangeEditDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                e.preventDefault()
+                e.stopPropagation()
+                onCancelEdit()
+                return
+              }
+              if (
+                e.key === 'Enter' &&
+                (e.ctrlKey || e.metaKey) &&
+                !e.nativeEvent.isComposing &&
+                e.nativeEvent.keyCode !== 229
+              ) {
+                e.preventDefault()
+                if (canSubmitEdit) onSubmitEdit(m)
+              }
+            }}
+            rows={2}
+            aria-label="编辑用户消息"
+            placeholder="编辑消息内容…"
+            className="max-h-64 min-h-16 w-full resize-none bg-transparent text-base text-foreground placeholder:text-muted-foreground focus:outline-none disabled:cursor-not-allowed"
+          />
+          {editingError && (
+            <p role="alert" className="text-xs text-danger">
+              {editingError}
+            </p>
+          )}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2">
+            <span className="text-xs text-muted-foreground">
+              {editingAfterCount === 1
+                ? '重新发送将覆盖紧随的 1 条回复（已生成的作品会保留）'
+                : editingAfterCount > 1
+                  ? `重新发送将清除其后的 ${editingAfterCount} 条记录（已生成的作品会保留）`
+                  : 'Ctrl/Cmd + Enter 发送 · Esc 取消'}
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={editingSubmitting}
+                onClick={onCancelEdit}
+                className={buttonClass('ghost', 'sm')}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={!canSubmitEdit}
+                onClick={() => onSubmitEdit(m)}
+                className={buttonClass('primary', 'sm')}
+              >
+                {editingSubmitting ? '发送中…' : '重新发送'}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="max-w-[85%] rounded-card border border-user-bubble-border bg-user-bubble px-4 py-2 text-base whitespace-pre-wrap">
+          {safeString(m.content)}
+        </div>
+      )}
+      {Array.isArray(m.attachments) && m.attachments.length > 0 && (
+        <div className="flex max-w-[85%] flex-wrap justify-end gap-1.5">
+          {m.attachments.map((att) => (
+            <span
+              key={att.assetId}
+              className="inline-flex items-center gap-1 rounded-pill border border-border bg-surface px-2.5 py-0.5 text-xs text-muted-foreground"
+            >
+              {att.localLabel ? `[${att.localLabel}] ` : ''}
+              {att.originalName}
+            </span>
+          ))}
+        </div>
+      )}
+      {sources.length > 0 && (
+        <div className="flex max-w-[85%] flex-col items-end gap-1">
+          <button
+            type="button"
+            aria-expanded={sourcesOpen}
+            onClick={() => setSourcesOpen((v) => !v)}
+            className="inline-flex items-center gap-1 rounded-control px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-tonal-hover hover:text-foreground"
+          >
+            <LinkSimpleIcon className={iconSize.xs} aria-hidden="true" />
+            已附带 {sources.length} 条检索来源
+            <CaretRightIcon
+              className={cn(iconSize.xs, 'transition-transform', sourcesOpen && 'rotate-90')}
+              aria-hidden="true"
+            />
+          </button>
+          <AnimatedDisclosure open={sourcesOpen} className="w-full">
+            <ul className="flex w-full flex-col gap-1.5 rounded-control border border-border bg-surface p-2.5 text-xs">
+              {sources.map((s) => (
+                <li key={`${s.id}:${s.url}`} className="border-b border-border pb-1.5 last:border-b-0 last:pb-0">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate font-medium text-foreground">[{s.id}] {s.title}</span>
+                    <span className="shrink-0 text-muted-foreground">{s.providerName}</span>
+                  </div>
+                  <a href={s.url} target="_blank" rel="noreferrer" className="block truncate text-primary underline underline-offset-2">
+                    {s.url}
+                  </a>
+                  <p className="mt-0.5 text-muted-foreground">{s.snippet}</p>
+                </li>
+              ))}
+            </ul>
+          </AnimatedDisclosure>
+        </div>
+      )}
+      {!isEditing && (
+        <div
+          className={cn(
+            'flex items-center justify-end gap-3 text-xs text-muted-foreground transition-opacity',
+            isRollingBack
+              ? 'opacity-100'
+              : 'group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:hover)]:opacity-0',
+          )}
+        >
+          <button
+            type="button"
+            disabled={actionsDisabled}
+            onClick={() => onStartEdit(m)}
+            aria-label="编辑并重新发送"
+            title={actionsDisabled ? actionsDisabledHint : '编辑并重新发送'}
+            className="inline-flex items-center gap-1 rounded-control px-1 py-0.5 transition-colors hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <PencilSimpleIcon className={iconSize.xs} aria-hidden="true" />
+            编辑
+          </button>
+          <button
+            type="button"
+            disabled={actionsDisabled}
+            onClick={() => onRollback(m)}
+            aria-label="回退到此消息前"
+            title={actionsDisabled ? actionsDisabledHint : '回退到此消息前并放回输入框'}
+            className="inline-flex items-center gap-1 rounded-control px-1 py-0.5 transition-colors hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <ArrowUUpLeftIcon className={iconSize.xs} aria-hidden="true" />
+            {isRollingBack ? '回退中…' : '回退'}
+          </button>
+        </div>
+      )}
+    </motion.li>
+  )
+}
+
+function AssistantMessageItem({
+  message: m,
+  models,
+  live,
+  reasoningSummaryMode,
+  thinkingIntensity,
+  approvals,
+  boundSources,
+  highlighted,
+  canRetry,
+  onOpenWorkspace,
+  onOpenSources,
+  onRetry,
+}: MessageItemProps) {
+  const [detailsOpen, setDetailsOpen] = useState(false)
+
+  const toolCalls = useMemo(() => safeToolCalls(m.toolCalls), [m.toolCalls])
+  const blocks = useMemo(() => resolveMessageBlocks(m), [m])
+  const thinkingBlockCount = useMemo(
+    () => blocks.filter((b) => b.type === 'thinking' && safeString(b.text).trim().length > 0).length,
+    [blocks],
+  )
+  const toolCallById = useMemo(
+    () => new Map(toolCalls.map((call) => [call.callId, call])),
+    [toolCalls],
+  )
+  const approvalByCallId = useMemo(
+    () => new Map(approvals.map((item) => [item.event.callId, item])),
+    [approvals],
+  )
+  const approvalCallIds = useMemo(
+    () => new Set(approvals.map((item) => item.event.callId)),
+    [approvals],
+  )
+  const hasVisibleBlock = useMemo(
+    () => hasVisibleMessageContent(blocks, toolCallById, toolCalls, approvalCallIds),
+    [blocks, toolCallById, toolCalls, approvalCallIds],
+  )
+  const interrupted = isInterruptedAssistantMessage(m, live)
+  const waiting = live && !hasVisibleBlock
+  const committedArtifactCalls = toolCalls.filter(
+    (call) =>
+      call.status === 'completed' &&
+      call.sideEffectCommitted &&
+      !call.outcomeUncertain &&
+      (call.artifactOperation === 'create' || call.artifactOperation === 'update'),
+  )
+  const committedArtifactWrite = committedArtifactCalls.length > 0
+  const hasUnretryableTool = toolCalls.some(
+    (call) => call.sideEffectCommitted || call.status === 'awaitingApproval' || call.status === 'running',
+  )
+  const artifactIssue = toolCalls.some(
+    (call) => isArtifactToolName(call.toolName) && (call.status === 'failed' || call.outcomeUncertain),
+  )
+  const renderedApprovalCallIds = new Set<string>()
+  for (const block of blocks) {
+    if (block.type === 'toolCall' && approvalByCallId.has(block.callId)) {
+      renderedApprovalCallIds.add(block.callId)
+    }
+  }
+  const trailingApprovals = approvals.filter((a) => !renderedApprovalCallIds.has(a.event.callId))
+  const modelName = m.modelId ? (models.find((item) => item.id === m.modelId)?.name ?? m.modelId) : null
+  const hasDetails = !live && (Boolean(m.usage) || Boolean(modelName))
+  const errorMessage = safeString(m.error?.message)
+  const copyText = safeString(m.content)
+  const canCopy = !live && copyText.trim().length > 0
+  const [copied, setCopied] = useState(false)
+  const copyTimerRef = useRef<number | null>(null)
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
+    },
+    [],
+  )
+  const handleCopy = () => {
+    void navigator.clipboard
+      .writeText(copyText)
+      .then(() => {
+        setCopied(true)
+        if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
+        copyTimerRef.current = window.setTimeout(() => setCopied(false), 1600)
+      })
+      .catch(() => {})
   }
 
-  const waiting = live && !m.content
   return (
-    <li className="flex flex-col gap-2" aria-busy={live || undefined}>
+    <motion.li
+      data-message-id={m.id}
+      initial={{ opacity: 0, y: 8 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={TRANSITION_BASE}
+      className={cn(
+        'flex flex-col gap-2 rounded-card transition-colors',
+        highlighted && '-mx-2 bg-tonal-selected/70 px-2 py-1.5',
+      )}
+      aria-busy={live || undefined}
+    >
       {waiting ? (
-        <div className="flex h-7 items-center gap-1" role="status" aria-label="正在生成">
+        <div className="flex h-7 items-center gap-1.5" role="status" aria-label="正在生成">
           {[0, 1, 2].map((i) => (
             <span
               key={i}
-              className="h-1.5 w-1.5 animate-pulse rounded-pill bg-muted-foreground"
-              style={{ animationDelay: `${i * 150}ms` }}
+              className="motion-typing-dot h-1.5 w-1.5 rounded-pill bg-muted-foreground"
+              style={{ animationDelay: `${i * 140}ms` }}
             />
           ))}
         </div>
       ) : (
-        m.content && <MarkdownView text={m.content} />
+        blocks.map((block, idx) => {
+          if (block.type === 'thinking') {
+            const thinkingText = safeString(block.text)
+            if (!thinkingText.trim()) return null
+            const isSegmentThinking = live && idx === blocks.length - 1
+            return (
+              <ThinkingBlock
+                key={`thinking-${idx}`}
+                reasoning={thinkingText}
+                isThinking={isSegmentThinking}
+                mode={reasoningSummaryMode}
+                intensity={thinkingIntensity}
+                reasoningTokens={resolveBlockReasoningTokens(thinkingBlockCount, m.usage?.reasoningTokens ?? null)}
+              />
+            )
+          }
+          if (block.type === 'text') {
+            const text = safeString(block.text)
+            if (!text) return null
+            return (
+              <MarkdownView
+                key={`text-${idx}`}
+                text={text}
+                sources={boundSources}
+                onOpenSource={onOpenSources ? (label) => onOpenSources(boundSources, label) : undefined}
+              />
+            )
+          }
+          const pendingApproval = approvalByCallId.get(block.callId)
+          if (pendingApproval) {
+            return (
+              <ToolApprovalCard
+                key={`approval-${pendingApproval.event.approvalId}`}
+                event={pendingApproval.event}
+                submitting={pendingApproval.submitting}
+              />
+            )
+          }
+          const call = toolCallById.get(block.callId)
+          if (!call || !shouldRenderToolCallBlock(call, blocks, idx, toolCalls, false)) return null
+          const isProminent = isProminentToolCall(call)
+          const hasArtifactAction = Boolean(call.artifactId && call.sideEffectCommitted && onOpenWorkspace)
+          const summaryText = toolSummaryText(call).trim()
+          const isCompleted = call.status === 'completed' && !call.outcomeUncertain
+          const isWarn = call.outcomeUncertain || call.status === 'failed'
+          const prevBlock = idx > 0 ? blocks[idx - 1] : null
+          const nextBlock = idx + 1 < blocks.length ? blocks[idx + 1] : null
+          const prevIsTool = Boolean(
+            prevBlock && prevBlock.type === 'toolCall' && !approvalByCallId.has(prevBlock.callId) &&
+            shouldRenderToolCallBlock(toolCallById.get(prevBlock.callId), blocks, idx - 1, toolCalls, false),
+          )
+          const nextIsTool = Boolean(
+            nextBlock && nextBlock.type === 'toolCall' && !approvalByCallId.has(nextBlock.callId) &&
+            shouldRenderToolCallBlock(toolCallById.get(nextBlock.callId), blocks, idx + 1, toolCalls, false),
+          )
+          const showTimeline = prevIsTool || nextIsTool
+          const conciseSingleLine = isCompleted && summaryText.length > 0
+          return (
+            <div
+              key={`tool-${call.callId}`}
+              className={cn(
+                'relative flex flex-col gap-1.5 text-xs text-muted-foreground',
+                showTimeline ? 'pl-4 py-0.5' : isProminent ? 'py-0.5' : 'px-0.5 py-0.5',
+              )}
+            >
+              {showTimeline && (
+                <>
+                  {prevIsTool && (
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute top-0 left-1.5 h-2.5 w-px bg-border"
+                    />
+                  )}
+                  {nextIsTool && (
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute top-3.5 bottom-0 left-1.5 w-px bg-border"
+                    />
+                  )}
+                  <span
+                    aria-hidden="true"
+                    className={cn(
+                      'pointer-events-none absolute top-2 left-1 h-1.5 w-1.5 rounded-pill',
+                      isWarn ? 'bg-warning' : isCompleted ? 'bg-accent/70' : 'bg-border-control',
+                    )}
+                  />
+                </>
+              )}
+              <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                {conciseSingleLine ? (
+                  <span className="inline-flex min-w-0 items-center gap-1.5 text-muted-foreground">
+                    <CheckIcon className={cn(iconSize.xs, 'shrink-0 text-accent')} aria-hidden="true" />
+                    <span className="min-w-0 break-words">{summaryText}</span>
+                  </span>
+                ) : (
+                  <>
+                    <span
+                      className={cn(
+                        'inline-flex items-center gap-1.5',
+                        isProminent ? 'font-medium' : 'font-normal',
+                        isWarn
+                          ? 'text-warning'
+                          : isProminent
+                            ? 'text-foreground'
+                            : 'text-muted-foreground',
+                      )}
+                    >
+                      <WrenchIcon className={cn(iconSize.xs, 'shrink-0')} aria-hidden="true" />
+                      <span>
+                        {toolStatusLabel(call)} · {friendlyToolLabel(call.toolName)}
+                      </span>
+                    </span>
+                    {summaryText && <span className="min-w-0 break-words">{summaryText}</span>}
+                  </>
+                )}
+              </div>
+              {call.computeResult && (
+                <div className="mt-1 w-full max-w-2xl">
+                  <PythonResultCard result={call.computeResult} />
+                </div>
+              )}
+              {hasArtifactAction && (
+                <button
+                  type="button"
+                  onClick={onOpenWorkspace}
+                  className="group mt-0.5 flex w-full max-w-sm items-center gap-3 rounded-card bg-surface px-3.5 py-2.5 text-left shadow-soft ring-1 ring-border/70 transition-colors motion-press hover:bg-tonal/50 active:bg-tonal-active"
+                >
+                  <span className="artifact-card-badge flex shrink-0 items-center justify-center rounded-control bg-tonal text-foreground">
+                    <ArtifactTypeGlyph type={call.artifactType} className={iconSize.md} />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-sm font-medium text-foreground">
+                      {call.artifactTitle?.trim() || '查看作品'}
+                    </span>
+                    <span className="block truncate text-xs text-muted-foreground">
+                      {artifactTypeShortLabel(call.artifactType)} · 查看作品
+                    </span>
+                  </span>
+                  <CaretRightIcon
+                    className={cn(
+                      iconSize.sm,
+                      'shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-foreground',
+                    )}
+                    aria-hidden="true"
+                  />
+                </button>
+              )}
+            </div>
+          )
+        })
       )}
 
-      {m.status === 'error' && m.error && (
+      {m.status === 'error' && (
         <div role="alert" className="flex items-start gap-3 rounded-card bg-danger-soft px-4 py-3 text-sm text-danger">
           <WarningCircleIcon className={cn(iconSize.md, 'shrink-0')} aria-hidden="true" />
-          <span className="min-w-0 flex-1 break-words">{errorText(m.error)}</span>
-          {canRetry && (
-            <button type="button" onClick={onRetry} className={buttonClass('tonal', 'sm', '-my-1.5 bg-surface')}>
+          <span className="min-w-0 flex-1 break-words">
+            {committedArtifactWrite ? '作品已写入，但后续回复失败。' : ''}
+            {m.error
+              ? artifactIssue && m.error.kind === 'invalid'
+                ? (errorMessage.startsWith('这次没能') || errorMessage.startsWith('有些内容')
+                    ? errorMessage
+                    : '这次没能完成修改，请查看作品后再试。')
+                : errorText(m.error)
+              : '这次没能完成回复，请重试。'}
+          </span>
+          {canRetry && !hasUnretryableTool && (
+            <button type="button" onClick={() => onRetry(m.conversationId, m.id)} className={buttonClass('tonal', 'sm', '-my-1.5 bg-surface')}>
               <ArrowClockwiseIcon className={iconSize.sm} aria-hidden="true" />
               重试
             </button>
@@ -198,44 +2499,794 @@ function MessageItem({ message: m, live, canRetry, onRetry }: MessageItemProps) 
         </div>
       )}
 
-      {!live && (m.status === 'cancelled' || m.usage) && (
-        <div className="flex items-center gap-3 text-xs text-muted-foreground">
-          {m.status === 'cancelled' && <span>已停止生成</span>}
-          {m.usage && (
-            <span title="输入 / 输出 token 数">
-              {m.usage.inputTokens.toLocaleString()} 输入 · {m.usage.outputTokens.toLocaleString()} 输出 tokens
-            </span>
-          )}
-          {m.status === 'cancelled' && canRetry && (
-            <button
-              type="button"
-              onClick={onRetry}
-              className="inline-flex items-center gap-1 rounded-control px-1 transition-colors hover:text-foreground"
-            >
-              <ArrowClockwiseIcon className={iconSize.xs} aria-hidden="true" />
-              重新生成
-            </button>
-          )}
+      <AnimatePresence initial={false}>
+        {trailingApprovals.map(({ event, submitting }) => (
+          <ToolApprovalCard key={event.approvalId} event={event} submitting={submitting} />
+        ))}
+      </AnimatePresence>
+
+      {!live && (m.status === 'cancelled' || interrupted || hasDetails || canCopy) && (
+        <div className="flex flex-col gap-1.5">
+          <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
+            {(m.status === 'cancelled' || interrupted) && (
+              <span>{interrupted ? '上次生成被中断，未完成' : '已停止生成'}</span>
+            )}
+            {(m.status === 'cancelled' || interrupted) && canRetry && !hasUnretryableTool && (
+              <button
+                type="button"
+                onClick={() => onRetry(m.conversationId, m.id)}
+                className="inline-flex items-center gap-1 rounded-control px-1 transition-colors hover:text-foreground"
+              >
+                <ArrowClockwiseIcon className={iconSize.xs} aria-hidden="true" />
+                重新生成
+              </button>
+            )}
+            {canCopy && (
+              <button
+                type="button"
+                onClick={handleCopy}
+                aria-label={copied ? '已复制回复' : '复制回复'}
+                title={copied ? '已复制' : '复制回复'}
+                className="inline-flex items-center gap-1 rounded-control px-1 transition-colors hover:text-foreground"
+              >
+                {copied ? (
+                  <CheckIcon className={iconSize.xs} aria-hidden="true" />
+                ) : (
+                  <CopyIcon className={iconSize.xs} aria-hidden="true" />
+                )}
+                {copied ? '已复制' : '复制'}
+              </button>
+            )}
+            {boundSources.length > 0 && onOpenSources && (
+              <button
+                type="button"
+                onClick={() => onOpenSources(boundSources, null)}
+                className="inline-flex items-center gap-1 rounded-control px-1 text-xs text-muted-foreground transition-colors hover:text-foreground"
+              >
+                <LinkSimpleIcon className={iconSize.xs} aria-hidden="true" />
+                {boundSources.length} 条来源
+              </button>
+            )}
+            {hasDetails && (
+              <button
+                type="button"
+                aria-expanded={detailsOpen}
+                onClick={() => setDetailsOpen((v) => !v)}
+                className="inline-flex items-center gap-1 rounded-control px-1 text-xs text-muted-foreground transition-colors hover:text-foreground"
+              >
+                <CaretRightIcon
+                  className={cn(iconSize.xs, 'transition-transform', detailsOpen && 'rotate-90')}
+                  aria-hidden="true"
+                />
+                消息详情
+              </button>
+            )}
+            {m.usage?.tps != null && (
+              <span
+                className="tabular-nums opacity-45 transition-opacity hover:opacity-100"
+                title="生成速率（Tokens / 秒）"
+              >
+                {formatTps(m.usage.tps)}
+              </span>
+            )}
+            {m.role === 'assistant' && m.status === 'done' && <MemoryPill messageId={m.id} />}
+          </div>
+          <AnimatedDisclosure open={detailsOpen && hasDetails}>
+            <div className="flex flex-col gap-1 rounded-control border border-border bg-surface px-3 py-2 text-xs text-muted-foreground">
+              {modelName && (
+                <div>模型：<span className="text-foreground">{modelName}</span></div>
+              )}
+              {m.usage && (
+                <div>
+                  Token 用量：<span className="text-foreground tabular-nums">{m.usage.inputTokens.toLocaleString()}</span> 输入 · <span className="text-foreground tabular-nums">{m.usage.outputTokens.toLocaleString()}</span> 输出
+                  {m.usage.reasoningTokens != null && m.usage.reasoningTokens > 0 && (
+                    <> · <span className="text-foreground tabular-nums">{m.usage.reasoningTokens.toLocaleString()}</span> 思考</>
+                  )}
+                </div>
+              )}
+              {m.usage && (m.usage.tps != null || m.usage.durationMs != null) && (
+                <div>
+                  生成性能：
+                  {m.usage.tps != null && (
+                    <span className="text-foreground tabular-nums">{formatTps(m.usage.tps)}</span>
+                  )}
+                  {m.usage.tps != null && m.usage.durationMs != null && ' · '}
+                  {m.usage.durationMs != null && (
+                    <>耗时 <span className="text-foreground tabular-nums">{formatDuration(m.usage.durationMs)}</span></>
+                  )}
+                </div>
+              )}
+            </div>
+          </AnimatedDisclosure>
         </div>
       )}
-    </li>
+    </motion.li>
+  )
+}
+
+function artifactTypeShortLabel(type: Message['toolCalls'][number]['artifactType']): string {
+  switch (type) {
+    case 'markdown': return 'Markdown 文档'
+    case 'code': return '代码'
+    case 'html': return 'HTML 页面'
+    case 'svg': return 'SVG 图形'
+    case 'chart': return '数据图表'
+    case 'composition': return '组合页面'
+    default: return '作品'
+  }
+}
+
+function friendlyToolLabel(name: string | null | undefined): string {
+  switch (name) {
+    case 'artifact.create': return '创建作品'
+    case 'artifact.patch': return '编排作品'
+    case 'artifact.commit': return '保存作品修改'
+    case 'artifact.update': return '更新作品'
+    case 'artifact.read': return '读取作品'
+    case 'artifact.list': return '查看作品列表'
+    case 'artifact.guide': return '阅读使用指南'
+    case 'web.search': return '联网检索'
+    case 'web.fetch': return '读取网页正文'
+    case 'web.browse': return '内部浏览器读取'
+    case 'python.exec': return 'Python 计算'
+    case 'memory.propose': return '整理记忆建议'
+    case 'attachment.read_authorized': return '读取已授权附件'
+    case 'task.plan': return '规划任务步骤'
+    case 'task.update': return '更新任务进度'
+    default: return safeString(name) || '工具'
+  }
+}
+
+function toolSummaryText(call: Message['toolCalls'][number]) {
+  if (call.artifactOperation === 'draft') return '正在整理作品，尚未保存。'
+  if (isArtifactToolName(call.toolName) && call.outcomeUncertain) {
+    return call.toolName === 'artifact.read' || call.toolName === 'artifact.list'
+      ? '暂时无法查看作品，请稍后重试。'
+      : '暂时无法确认是否已保存，请先查看作品列表。'
+  }
+  return safeString(call.summary)
+}
+
+function toolStatusLabel(call: Message['toolCalls'][number]): string {
+  if (isArtifactToolName(call.toolName)) {
+    if (call.artifactOperation === 'draft') return '编排中'
+    if (call.outcomeUncertain) return '待确认'
+    if (call.status === 'failed') return '未完成'
+  }
+  if (call.outcomeUncertain) return '结果不确定'
+  switch (call.status) {
+    case 'awaitingApproval': return '等待授权'
+    case 'running': return '执行中'
+    case 'completed': return '已完成'
+    case 'rejected': return '已拒绝'
+    case 'failed': return '失败'
+    case 'cancelled': return '已取消'
+    default: return '处理中'
+  }
+}
+
+function formatTps(tps: number, estimated = false): string {
+  return `${estimated ? '~' : ''}${tps.toFixed(1)} tok/s`
+}
+
+function formatDuration(ms: number): string {
+  if (ms < 1000) return `${ms}ms`
+  return `${(ms / 1000).toFixed(1)}s`
+}
+
+function ToolApprovalCard({
+  event,
+  submitting,
+}: {
+  event: import('@/state/store').PendingToolApproval['event']
+  submitting: boolean
+}) {
+  const parameterNames = Array.isArray(event.parameterNames) ? event.parameterNames : []
+  const outboundFields = Array.isArray(event.outboundFields) ? event.outboundFields : []
+  return (
+    <motion.section
+      variants={messageEnterVariants}
+      initial="initial"
+      animate="animate"
+      exit="exit"
+      aria-label="工具授权请求"
+      className="flex flex-col gap-2.5 rounded-panel border border-border bg-tonal p-3.5 text-sm"
+    >
+      <div>
+        <h3 className="font-medium text-foreground">
+          {event.headline ?? `需要授权：${friendlyToolLabel(event.toolName)}`}
+        </h3>
+        {event.recipient && (
+          <p className="mt-1 text-xs text-muted-foreground">接收方：{event.recipient}</p>
+        )}
+        {event.outboundPreview && (
+          event.outboundPreview === '不向外发送任何内容' ? (
+            <p className="mt-1 text-xs text-muted-foreground">{event.outboundPreview}</p>
+          ) : (
+            <p className="mt-1 break-words rounded-control bg-surface px-2.5 py-1.5 text-xs text-foreground">
+              {event.outboundPreview}
+            </p>
+          )
+        )}
+        {event.costHint && (
+          <p className="mt-1.5 text-xs text-warning">{event.costHint}</p>
+        )}
+        {event.riskNote && (
+          <p className="mt-1 text-xs text-muted-foreground">{event.riskNote}</p>
+        )}
+      </div>
+
+      <details className="group text-xs text-muted-foreground">
+        <summary className="flex cursor-pointer list-none items-center gap-1 font-medium hover:text-foreground">
+          <CaretRightIcon className={cn(iconSize.xs, 'transition-transform group-open:rotate-90')} aria-hidden="true" />
+          详细信息
+        </summary>
+        <dl className="mt-1.5 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1">
+          <dt>工具</dt><dd className="font-mono">{event.toolName}</dd>
+          <dt>权限</dt><dd>{event.permission}</dd>
+          <dt>目标</dt><dd className="break-all">{event.target}</dd>
+          <dt>请求字段</dt>
+          <dd>{parameterNames.length ? parameterNames.join('、') : '无'}</dd>
+          <dt>外发字段</dt>
+          <dd>{outboundFields.length ? outboundFields.join('、') : '无'}</dd>
+          <dt>结果去向</dt><dd>{event.resultDestination}</dd>
+        </dl>
+      </details>
+
+      <div className="flex justify-end gap-2">
+        <button
+          type="button"
+          disabled={submitting}
+          onClick={() => void approveTool(event.approvalId, 'deny')}
+          className={buttonClass('tonal', 'sm')}
+        >
+          拒绝
+        </button>
+        <button
+          type="button"
+          disabled={submitting}
+          onClick={() => void approveTool(event.approvalId, 'allowOnce')}
+          className={buttonClass('primary', 'sm')}
+        >
+          {submitting ? '处理中…' : '仅本次允许'}
+        </button>
+      </div>
+    </motion.section>
+  )
+}
+
+function ThinkingBlock({
+  reasoning,
+  isThinking,
+  mode,
+  intensity = 0,
+  reasoningTokens,
+}: {
+  reasoning: string
+  isThinking: boolean
+  mode: ReasoningSummaryMode
+  intensity?: ThinkingIntensity
+  reasoningTokens?: number | null
+}) {
+  const THINKING_BOTTOM_THRESHOLD = 24
+  const [userExpanded, setUserExpanded] = useState<boolean | null>(null)
+  const autoOpen = isThinking && mode !== 'off'
+  const open = userExpanded ?? autoOpen
+  const safeReasoning = safeString(reasoning)
+  const estimatedTokens = useMemo(() => estimateTokens(safeReasoning), [safeReasoning])
+  const hasRealTokens = !isThinking && typeof reasoningTokens === 'number' && reasoningTokens > 0
+  const targetTokens = hasRealTokens ? reasoningTokens : estimatedTokens
+  const displayTokens = useAnimatedNumber(targetTokens)
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const stickToBottomRef = useRef(true)
+  const scrollFrameRef = useRef<number | null>(null)
+  const lastScrollTopRef = useRef(0)
+  const lastScrollHeightRef = useRef(0)
+  const programmaticScrollTopRef = useRef<number | null>(null)
+  const openRef = useRef(open)
+  openRef.current = open
+  const isThinkingRef = useRef(isThinking)
+  isThinkingRef.current = isThinking
+  const wasOpenRef = useRef(open)
+
+  const cancelAutoScroll = useCallback(() => {
+    if (scrollFrameRef.current !== null) {
+      cancelAnimationFrame(scrollFrameRef.current)
+      scrollFrameRef.current = null
+    }
+  }, [])
+
+  const armAutoScroll = useCallback(() => {
+    const el = scrollRef.current
+    if (!el || !openRef.current || !stickToBottomRef.current) return
+    if (prefersReducedMotion()) {
+      cancelAutoScroll()
+      const prevTop = el.scrollTop
+      const goal = Math.max(0, el.scrollHeight - el.clientHeight)
+      el.scrollTop = goal
+      const applied = el.scrollTop
+      lastScrollTopRef.current = applied
+      lastScrollHeightRef.current = el.scrollHeight
+      if (Math.abs(applied - prevTop) > 0.01) {
+        programmaticScrollTopRef.current = applied
+      }
+      return
+    }
+    // A running loop already tracks the live bottom, so only arm it when idle.
+    if (scrollFrameRef.current !== null) return
+    const step = () => {
+      const node = scrollRef.current
+      if (!node || !stickToBottomRef.current || !openRef.current) {
+        scrollFrameRef.current = null
+        return
+      }
+      const metrics = {
+        scrollTop: node.scrollTop,
+        scrollHeight: node.scrollHeight,
+        clientHeight: node.clientHeight,
+      }
+      if (shouldAbortAnimationBeforeWrite(node.scrollTop, lastScrollTopRef.current, metrics)) {
+        stickToBottomRef.current = false
+        programmaticScrollTopRef.current = null
+        lastScrollTopRef.current = node.scrollTop
+        lastScrollHeightRef.current = node.scrollHeight
+        scrollFrameRef.current = null
+        return
+      }
+      const goal = Math.max(0, node.scrollHeight - node.clientHeight)
+      if (node.scrollTop >= goal - 0.5) {
+        lastScrollTopRef.current = node.scrollTop
+        lastScrollHeightRef.current = node.scrollHeight
+        scrollFrameRef.current = null
+        return
+      }
+      const prevTop = node.scrollTop
+      const next = easeScrollTop(node.scrollTop, goal)
+      node.scrollTop = next
+      let applied = node.scrollTop
+      const quantized = resolveQuantizedStep(prevTop, next, applied, goal)
+      if (quantized.fallbackTarget !== null) {
+        node.scrollTop = quantized.fallbackTarget
+        applied = node.scrollTop
+      }
+      lastScrollTopRef.current = applied
+      lastScrollHeightRef.current = node.scrollHeight
+      if (Math.abs(applied - prevTop) > 0.01) {
+        programmaticScrollTopRef.current = applied
+      }
+      const stuckAtClamp = quantized.fallbackTarget !== null && applied <= prevTop + 0.01
+      if (quantized.reachedEnd || stuckAtClamp || applied >= goal - 0.5) {
+        scrollFrameRef.current = null
+        return
+      }
+      scrollFrameRef.current = requestAnimationFrame(step)
+    }
+    scrollFrameRef.current = requestAnimationFrame(step)
+  }, [cancelAutoScroll])
+
+  useLayoutEffect(() => {
+    const justOpened = open && !wasOpenRef.current
+    wasOpenRef.current = open
+    if (!open) {
+      cancelAutoScroll()
+      programmaticScrollTopRef.current = null
+      return
+    }
+    const el = scrollRef.current
+    if (justOpened) {
+      lastScrollTopRef.current = el?.scrollTop ?? 0
+      lastScrollHeightRef.current = el?.scrollHeight ?? 0
+      programmaticScrollTopRef.current = null
+      if (isThinking) {
+        stickToBottomRef.current = true
+      }
+    }
+    if (!isThinking || !stickToBottomRef.current) return
+    armAutoScroll()
+  }, [open, isThinking, reasoning, armAutoScroll, cancelAutoScroll])
+
+  useEffect(() => {
+    if (!open || !isThinking || typeof ResizeObserver === 'undefined') return
+    const el = scrollRef.current
+    if (!el) return
+    const observer = new ResizeObserver(() => {
+      if (stickToBottomRef.current && isThinkingRef.current) {
+        armAutoScroll()
+      }
+    })
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [open, isThinking, armAutoScroll])
+
+  useEffect(() => cancelAutoScroll, [cancelAutoScroll])
+
+  const handleScroll = () => {
+    const el = scrollRef.current
+    if (!el) return
+    const metrics = {
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    }
+    const resolution = resolveScrollEvent(
+      {
+        stick: stickToBottomRef.current,
+        lastScrollTop: lastScrollTopRef.current,
+        lastScrollHeight: lastScrollHeightRef.current,
+        programmaticScrollTop: programmaticScrollTopRef.current,
+        animActive: scrollFrameRef.current !== null,
+      },
+      metrics,
+      THINKING_BOTTOM_THRESHOLD,
+    )
+    lastScrollTopRef.current = metrics.scrollTop
+    lastScrollHeightRef.current = metrics.scrollHeight
+    programmaticScrollTopRef.current = resolution.programmaticScrollTop
+    stickToBottomRef.current = resolution.stick
+    if (resolution.cancelAnimation) {
+      cancelAutoScroll()
+    } else if (resolution.shouldReengageAnimation && openRef.current && isThinkingRef.current) {
+      armAutoScroll()
+    }
+  }
+
+  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    const el = scrollRef.current
+    if (!el) return
+    const metrics = {
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    }
+    const intent = resolveWheelIntent(e.deltaY, metrics, THINKING_BOTTOM_THRESHOLD)
+    if (intent === 'detach') {
+      stickToBottomRef.current = false
+      programmaticScrollTopRef.current = null
+      cancelAutoScroll()
+    } else if (intent === 'attach') {
+      stickToBottomRef.current = true
+      if (openRef.current && isThinkingRef.current) {
+        armAutoScroll()
+      }
+    }
+  }
+
+  return (
+    <div className="rounded-control border border-border bg-tonal">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setUserExpanded((prev) => !(prev ?? autoOpen))}
+        className="flex w-full items-center gap-1.5 px-2.5 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:text-foreground"
+      >
+        <AnimatedThinkingBulb intensity={isThinking ? intensity : 0} active={isThinking} size="xs" />
+        <span className="shrink-0 font-medium text-foreground">
+          {isThinking ? '正在思考' : '思考过程'}
+        </span>
+        <span className="min-w-0 flex-1 truncate text-muted-foreground tabular-nums">
+          · {hasRealTokens ? '' : '≈ '}
+          {displayTokens.toLocaleString()} token
+        </span>
+        <CaretRightIcon
+          className={cn(iconSize.xs, 'shrink-0 transition-transform', open && 'rotate-90')}
+          aria-hidden="true"
+        />
+      </button>
+      <AnimatedDisclosure open={open}>
+        <div
+          ref={scrollRef}
+          onScroll={handleScroll}
+          onWheel={handleWheel}
+          className={cn(
+            'max-h-64 overflow-y-auto border-t border-border/70 px-3 py-2.5 text-xs leading-relaxed whitespace-pre-wrap break-words text-muted-foreground',
+            isThinking && 'scroll-fade-thinking',
+          )}
+        >
+          {safeReasoning}
+        </div>
+      </AnimatedDisclosure>
+    </div>
+  )
+}
+
+function ThinkingPicker({
+  options,
+  value,
+  intensity,
+  active = false,
+  disabled,
+  onChange,
+}: {
+  options: ThinkingOption[]
+  value: string | null
+  intensity: ThinkingIntensity
+  active?: boolean
+  disabled: boolean
+  onChange: (id: string | null) => void
+}) {
+  if (options.length === 0) return null
+  const selectOptions = [
+    { value: '', label: '默认' },
+    ...options.map((option) => ({ value: option.id, label: option.label })),
+  ]
+  const highlighted = active || intensity >= 2
+
+  return (
+    <span className="inline-flex shrink-0" title="思考等级">
+      <Select
+        aria-label="思考等级"
+        value={value ?? ''}
+        disabled={disabled}
+        options={selectOptions}
+        onChange={(next) => onChange(next || null)}
+        variant="ghost"
+        placement="top"
+        menuWidth="auto"
+        triggerIcon={<AnimatedThinkingBulb intensity={intensity} active={active} size="xs" />}
+        className={cn(
+          'composer-compact-pill h-(--control-composer) max-w-36 shrink-0 rounded-popover px-2 whitespace-nowrap',
+          highlighted
+            ? 'bg-warning-soft/80 text-warning hover:bg-warning-soft'
+            : 'composer-ghost-control text-muted-foreground hover:text-foreground',
+        )}
+      />
+    </span>
+  )
+}
+
+function ManualSearchPopover({
+  streaming,
+  searchMode,
+  providers,
+  defaultProviderId,
+  tempProviderId,
+  attachedSources,
+  onChangeTempProvider,
+  onAttachSources,
+  onClose,
+}: {
+  streaming: boolean
+  searchMode: 'off' | 'manual' | 'model'
+  providers: SearchProviderInfo[]
+  defaultProviderId: string | null
+  tempProviderId: string | null
+  attachedSources: AttachedSearchSource[]
+  onChangeTempProvider: (id: string | null) => void
+  onAttachSources: (sources: AttachedSearchSource[]) => void
+  onClose: () => void
+}) {
+  const [query, setQuery] = useState('')
+  const [result, setResult] = useState<WebSearchResult | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const batchSeqRef = useRef(0)
+
+  const effectiveId = tempProviderId ?? defaultProviderId ?? ''
+  const selectedProvider = providers.find((sp) => sp.id === effectiveId) ?? null
+  const selectedUrlSet = new Set(attachedSources.map((s) => `${s.providerId}:${s.url}`))
+
+  const canSearch = searchMode !== 'off' && Boolean(selectedProvider?.hasKey) && !streaming && !busy
+
+  const runSearch = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    const trimmed = query.trim()
+    if (!trimmed || !canSearch || !selectedProvider) return
+    setBusy(true)
+    setError(null)
+    try {
+      const res = await api.webSearchExecute(
+        selectedProvider.id,
+        selectedProvider.revision,
+        trimmed,
+        null,
+        null,
+        5,
+      )
+      batchSeqRef.current += 1
+      setResult(res)
+    } catch (cause) {
+      setError(toAppError(cause).message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const toggleSource = (source: WebSearchResult['sources'][number], checked: boolean) => {
+    if (!result || !selectedProvider) return
+    const key = `${selectedProvider.id}:${source.url}`
+    if (!checked) {
+      onAttachSources(attachedSources.filter((item) => `${item.providerId}:${item.url}` !== key))
+      return
+    }
+    if (selectedUrlSet.has(key)) return
+    const uniqueId = `S${attachedSources.length + 1}`
+    const attached: AttachedSearchSource = {
+      id: uniqueId,
+      title: source.title,
+      url: source.url,
+      snippet: source.snippet,
+      publishedAt: source.publishedAt,
+      retrievedAt: source.retrievedAt,
+      providerId: selectedProvider.id,
+      providerName: selectedProvider.name,
+      query: result.query ?? query.trim(),
+    }
+    onAttachSources([...attachedSources, attached])
+  }
+
+  return (
+    <div className="mx-auto w-full max-w-reading px-6 pb-1.5">
+      <div className="flex flex-col gap-2.5 rounded-panel border border-border bg-surface p-3 shadow-soft">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-xs font-medium text-foreground">
+            <GlobeIcon className={iconSize.sm} aria-hidden="true" />
+            <span>联网检索</span>
+          </div>
+          <div className="flex items-center gap-2">
+            {providers.length > 0 && (
+              <Select
+                aria-label="选择本次搜索服务"
+                value={effectiveId}
+                options={providers.map((sp) => ({
+                  value: sp.id,
+                  label: sp.hasKey
+                    ? (sp.id === defaultProviderId ? `${sp.name}（默认）` : sp.name)
+                    : `${sp.name}（缺少密钥）`,
+                }))}
+                onChange={(next) => {
+                  onChangeTempProvider(next === defaultProviderId ? null : next)
+                  setResult(null)
+                  setError(null)
+                }}
+                variant="compact"
+                menuWidth="auto"
+              />
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="收起手动检索"
+              className={cn(buttonClass('ghost', 'sm'), controlSquare.xs, 'px-0')}
+            >
+              <XIcon className={iconSize.xs} aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+
+        {searchMode === 'off' ? (
+          <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+            <span>联网检索当前已关闭。</span>
+            <button type="button" onClick={() => openSettings('tools:web-search')} className="underline hover:text-foreground">
+              前往设置
+            </button>
+          </div>
+        ) : !selectedProvider ? (
+          <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+            <span>尚未添加或选择默认搜索服务商。</span>
+            <button type="button" onClick={() => openSettings('tools:web-search')} className="underline hover:text-foreground">
+              添加服务
+            </button>
+          </div>
+        ) : !selectedProvider.hasKey ? (
+          <div className="flex items-center justify-between gap-2 text-xs text-warning">
+            <span>「{selectedProvider.name}」缺少 API Key。</span>
+            <button type="button" onClick={() => openSettings('tools:web-search')} className="underline hover:text-foreground">
+              配置密钥
+            </button>
+          </div>
+        ) : (
+          <form className="flex items-center gap-2" onSubmit={(e) => void runSearch(e)}>
+            <label htmlFor="manual-search-query" className="min-w-0 flex-1">
+              <span className="sr-only">联网检索关键词</span>
+              <input
+                id="manual-search-query"
+                name="query"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                maxLength={512}
+                disabled={streaming || busy}
+                placeholder={`输入要发送给 ${selectedProvider.name} 的关键词…`}
+                className={inputClass}
+              />
+            </label>
+            <button type="submit" disabled={!canSearch || !query.trim()} className={buttonClass('primary', 'md', 'h-(--control-md) shrink-0')}>
+              {busy ? '检索中…' : '检索'}
+            </button>
+          </form>
+        )}
+
+        {error && <p role="alert" className="text-xs text-danger">检索失败：{error}</p>}
+
+        {result && (
+          <div className="flex max-h-60 flex-col gap-2 overflow-y-auto border-t border-border pt-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+              <span>
+                {result.sources.length === 0
+                  ? '未找到可附加的来源。'
+                  : `来自 ${result.providerName ?? result.provider} 的 ${result.sources.length} 条摘要（仅勾选要随本次消息发送的条目）。`}
+              </span>
+              {result.unsupportedFilters && result.unsupportedFilters.length > 0 && (
+                <span className="text-warning">未支持的过滤项：{result.unsupportedFilters.join('、')}</span>
+              )}
+            </div>
+            {result.sources.map((source) => {
+              const checked = Boolean(selectedProvider && selectedUrlSet.has(`${selectedProvider.id}:${source.url}`))
+              return (
+                <label key={`${batchSeqRef.current}:${source.id}:${source.url}`} className="flex items-start gap-2 rounded-control border border-border p-2 text-xs">
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={(e) => toggleSource(source, e.target.checked)}
+                    className="mt-0.5 accent-primary"
+                  />
+                  <span className="min-w-0 flex-1">
+                    <span className="block font-medium text-foreground">{source.title}</span>
+                    <a href={source.url} target="_blank" rel="noreferrer" className="mt-0.5 block truncate text-primary underline underline-offset-2">
+                      {source.url}
+                    </a>
+                    <span className="mt-1 block whitespace-pre-wrap text-muted-foreground">{source.snippet}</span>
+                  </span>
+                </label>
+              )
+            })}
+            <p className="text-xs text-muted-foreground">仅含搜索摘要，未读取网页全文。</p>
+          </div>
+        )}
+      </div>
+    </div>
   )
 }
 
 interface ComposerProps {
+  draft: string
+  onDraftChange: (text: string) => void
   disabled: boolean
   streaming: boolean
-  onSend: (text: string) => void
+  sending: boolean
+  attachedSources: AttachedSearchSource[]
+  onRemoveSource: (id: string) => void
+  pendingTarget: ArtifactEditTargetRef | null
+  onRemovePendingTarget: () => void
+  stagedAssets: StagedAttachment[]
+  onPreviewStagedAsset: (localId: string) => void
+  onToggleStagedAssetSend: (localId: string, send: boolean) => void
+  onCancelStagedAsset: (localId: string) => void
+  onRemoveStagedAsset: (localId: string) => void
+  tempSearchProvider: SearchProviderInfo | null
+  onResetTempSearchProvider: () => void
+  onSend: () => void
   onStop: () => void
+  tpsMetric: { value: number; estimated: boolean } | null
   picker: React.ReactNode
   focusKey: string | null
 }
 
-function Composer({ disabled, streaming, onSend, onStop, picker, focusKey }: ComposerProps) {
-  const [draft, setDraft] = useState('')
+function Composer({
+  draft,
+  onDraftChange,
+  disabled,
+  streaming,
+  sending,
+  attachedSources,
+  onRemoveSource,
+  pendingTarget,
+  onRemovePendingTarget,
+  stagedAssets,
+  onPreviewStagedAsset,
+  onToggleStagedAssetSend,
+  onCancelStagedAsset,
+  onRemoveStagedAsset,
+  tempSearchProvider,
+  onResetTempSearchProvider,
+  onSend,
+  onStop,
+  tpsMetric,
+  picker,
+  focusKey,
+}: ComposerProps) {
   const ref = useRef<HTMLTextAreaElement>(null)
+  const [expandedSourceId, setExpandedSourceId] = useState<string | null>(null)
 
-  // Autosize up to max-h-48 (192px), then scroll.
   useLayoutEffect(() => {
     const el = ref.current
     if (!el) return
@@ -247,53 +3298,219 @@ function Composer({ disabled, streaming, onSend, onStop, picker, focusKey }: Com
     ref.current?.focus()
   }, [focusKey])
 
-  const canSend = !disabled && !streaming && draft.trim().length > 0
+  const canSend = !disabled && !streaming && !sending && draft.trim().length > 0
+  const isGenerating = streaming || sending
   const submit = () => {
     if (!canSend) return
-    onSend(draft)
-    setDraft('')
+    onSend()
   }
 
   return (
     <form
-      className="mx-auto w-full max-w-reading px-6 pt-1 pb-4"
+      className="mx-auto w-full max-w-reading px-6 pt-2 pb-4"
       onSubmit={(e) => {
         e.preventDefault()
         submit()
       }}
     >
-      <div className="flex flex-col gap-1 rounded-panel border border-border bg-surface p-2 transition-colors focus-within:border-border-focus">
+      <span className="sr-only" role="status" aria-live="polite">
+        {streaming ? '正在生成回复' : ''}
+      </span>
+      <div className="composer-frame relative" data-streaming={isGenerating ? 'true' : undefined}>
+        <div className="composer-stream-halo pointer-events-none" aria-hidden="true" />
+        <div className="composer-shell relative flex flex-col gap-1 rounded-workspace-composer p-2">
+        {stagedAssets.length > 0 && (
+          <div className="px-2 pt-1">
+            <StagedAttachmentStrip
+              items={stagedAssets}
+              onPreview={onPreviewStagedAsset}
+              onToggleSend={onToggleStagedAssetSend}
+              onCancelParse={onCancelStagedAsset}
+              onRemove={onRemoveStagedAsset}
+            />
+          </div>
+        )}
+        {(attachedSources.length > 0 || tempSearchProvider || pendingTarget) && (
+          <div className="flex flex-wrap items-center gap-1.5 px-2 pt-1">
+            <AnimatePresence initial={false}>
+              {pendingTarget && (
+                <motion.span
+                  key="pending-target"
+                  layout
+                  variants={pillChipVariants}
+                  initial="initial"
+                  animate="animate"
+                  exit="exit"
+                  className="inline-flex max-w-64 items-center gap-1 rounded-control border border-selected-border bg-tonal-selected px-2 py-0.5 text-xs text-foreground"
+                >
+                  <SquaresFourIcon className={iconSize.xs} aria-hidden="true" />
+                  <span className="truncate" title={pendingTarget.originalFragment}>
+                    修改目标：{pendingTarget.artifactTitle}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="移除修改目标"
+                    onClick={onRemovePendingTarget}
+                    className="shrink-0 text-muted-foreground hover:text-foreground"
+                  >
+                    <XIcon className={iconSize.xs} aria-hidden="true" />
+                  </button>
+                </motion.span>
+              )}
+              {tempSearchProvider && (
+                <motion.span
+                  key={`temp-search-${tempSearchProvider.id}`}
+                  layout
+                  variants={pillChipVariants}
+                  initial="initial"
+                  animate="animate"
+                  exit="exit"
+                  className="inline-flex items-center gap-1 rounded-control bg-tonal px-2 py-0.5 text-xs text-foreground"
+                >
+                  <GlobeIcon className={iconSize.xs} aria-hidden="true" />
+                  本次：{tempSearchProvider.name}
+                  <button
+                    type="button"
+                    aria-label="恢复默认搜索服务"
+                    onClick={onResetTempSearchProvider}
+                    className="text-muted-foreground hover:text-foreground"
+                  >
+                    <XIcon className={iconSize.xs} aria-hidden="true" />
+                  </button>
+                </motion.span>
+              )}
+              {attachedSources.map((s) => (
+                <motion.span
+                  key={`${s.id}:${s.url}`}
+                  layout
+                  variants={pillChipVariants}
+                  initial="initial"
+                  animate="animate"
+                  exit="exit"
+                  className="inline-flex max-w-52 items-center gap-1 rounded-control bg-tonal px-2 py-0.5 text-xs text-foreground"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setExpandedSourceId((cur) => cur === s.id ? null : s.id)}
+                    className="truncate text-left hover:underline"
+                    title={s.title}
+                  >
+                    [{s.id}] {s.title}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`移除来源 ${s.title}`}
+                    onClick={() => onRemoveSource(s.id)}
+                    className="shrink-0 text-muted-foreground hover:text-foreground"
+                  >
+                    <XIcon className={iconSize.xs} aria-hidden="true" />
+                  </button>
+                </motion.span>
+              ))}
+            </AnimatePresence>
+          </div>
+        )}
+        <AnimatedDisclosure
+          open={Boolean(expandedSourceId && attachedSources.some((s) => s.id === expandedSourceId))}
+        >
+          {(() => {
+            const item = attachedSources.find((s) => s.id === expandedSourceId)
+            if (!item) return null
+            return (
+              <div className="mx-2 rounded-control border border-border bg-canvas px-2.5 py-2 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium text-foreground">{item.title}</span>
+                  <span className="text-muted-foreground">{item.providerName}</span>
+                </div>
+                <a href={item.url} target="_blank" rel="noreferrer" className="block truncate text-primary underline underline-offset-2">
+                  {item.url}
+                </a>
+                <p className="mt-1 text-muted-foreground">{item.snippet}</p>
+              </div>
+            )
+          })()}
+        </AnimatedDisclosure>
         <textarea
+          id="chat-composer-input"
+          name="message"
           ref={ref}
           value={draft}
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={(e) => onDraftChange(e.target.value)}
           onKeyDown={(e) => {
-            // Enter sends; Shift+Enter inserts a newline; never send mid-IME composition.
-            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+            // `isComposing` covers most IMEs; keyCode 229 is the WebView2/Chromium fallback
+            // for the Enter that commits a composition and must never send the message.
+            if (
+              e.key === 'Enter' &&
+              !e.shiftKey &&
+              !e.nativeEvent.isComposing &&
+              e.nativeEvent.keyCode !== 229
+            ) {
               e.preventDefault()
               submit()
             }
           }}
           rows={1}
-          disabled={disabled}
-          placeholder={disabled ? '请先在设置中添加模型 (Ctrl+,)' : '给 Agent 发消息…'}
+          placeholder={disabled ? '发送前请选择模型' : '输入消息…'}
           aria-label="消息输入框"
-          className="max-h-48 min-h-(--control-md) resize-none bg-transparent px-2.5 py-2 text-base outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed"
+          className="focus-ring-delegated max-h-48 min-h-(--control-md) resize-none bg-transparent px-2.5 py-2 text-base placeholder:text-muted-foreground disabled:cursor-not-allowed"
         />
-        <div className="flex items-center justify-between gap-2 pl-1">
+        <div className="composer-toolbar flex items-center justify-between gap-2 pl-2.5">
           {picker}
-          <div className="flex items-center gap-2">
-            {!disabled && !streaming && <span className="hidden text-xs text-muted-foreground sm:inline">Enter 发送</span>}
+          <div className="flex shrink-0 items-center gap-2">
+            <AnimatePresence initial={false}>
+              {streaming && tpsMetric && (
+                <motion.span
+                  key="composer-tps"
+                  initial={{ opacity: 0, x: 4 }}
+                  animate={{ opacity: 1, x: 0 }}
+                  exit={{ opacity: 0, x: 4 }}
+                  transition={TRANSITION_FAST}
+                  className="composer-tps-indicator shrink-0"
+                  aria-label={`当前生成速率 ${formatTps(tpsMetric.value, tpsMetric.estimated)}`}
+                  title={tpsMetric.estimated ? '当前流式生成速率（估算）' : '实时生成速率'}
+                >
+                  <span>
+                    {tpsMetric.estimated ? '~' : ''}
+                    {tpsMetric.value.toFixed(1)}
+                  </span>
+                  <span className="composer-tps-unit-full">&nbsp;tok/s</span>
+                  <span className="composer-tps-unit-short" aria-hidden="true">&nbsp;t/s</span>
+                </motion.span>
+              )}
+            </AnimatePresence>
             {streaming ? (
               <button type="button" onClick={onStop} aria-label="停止生成" title="停止生成" className={primarySquare}>
-                <StopIcon weight="fill" className={iconSize.sm} aria-hidden="true" />
+                <AnimatePresence mode="wait" initial={false}>
+                  <motion.span
+                    key="stop"
+                    initial={{ scale: 0.75, opacity: 0 }}
+                    animate={{ scale: 1, opacity: 1 }}
+                    exit={{ scale: 0.75, opacity: 0 }}
+                    transition={TRANSITION_FAST}
+                    className="inline-flex items-center justify-center"
+                  >
+                    <StopIcon weight="fill" className={iconSize.sm} aria-hidden="true" />
+                  </motion.span>
+                </AnimatePresence>
               </button>
             ) : (
               <button type="submit" disabled={!canSend} aria-label="发送" title="发送（Enter）" className={primarySquare}>
-                <ArrowUpIcon weight="bold" className={iconSize.sm} aria-hidden="true" />
+                <AnimatePresence mode="wait" initial={false}>
+                  <motion.span
+                    key="send"
+                    initial={{ scale: 0.75, opacity: 0 }}
+                    animate={{ scale: 1, opacity: 1 }}
+                    exit={{ scale: 0.75, opacity: 0 }}
+                    transition={TRANSITION_FAST}
+                    className="inline-flex items-center justify-center"
+                  >
+                    <ArrowUpIcon weight="bold" className={iconSize.sm} aria-hidden="true" />
+                  </motion.span>
+                </AnimatePresence>
               </button>
             )}
           </div>
+        </div>
         </div>
       </div>
     </form>

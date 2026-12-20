@@ -1,11 +1,35 @@
 import { useEffect, useRef, useState } from 'react'
-import { ChatCircleIcon, GearSixIcon, PencilSimpleIcon, PlusIcon, SidebarSimpleIcon, TrashIcon } from '@phosphor-icons/react'
+import { createPortal } from 'react-dom'
+import { AnimatePresence, motion } from 'motion/react'
+import {
+  ChatCircleIcon,
+  ChatTextIcon,
+  DotsThreeIcon,
+  FolderSimpleIcon,
+  GearSixIcon,
+  MagnifyingGlassIcon,
+  PaletteIcon,
+  PencilSimpleIcon,
+  PlusIcon,
+  TrashIcon,
+} from '@phosphor-icons/react'
+import { buttonClass, inputClass } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
+import { Field } from '@/components/ui/field'
+import { AnimatedModalShell } from '@/components/ui/motion-primitives'
+import { OverlayPortalProvider } from '@/components/ui/overlay-portal'
+import { Select } from '@/components/ui/select'
+import {
+  FLOATING_MENU_PANEL,
+  MENU_OPTION_BASE,
+} from '@/components/ui/selection-classes'
 import { controlSquare, iconSize } from '@/components/ui/size'
 import { ThemeToggle } from '@/components/ui/theme-toggle'
 import { cn } from '@/lib/cn'
-import type { Conversation } from '@/lib/contract'
+import { dialogPanelVariants, menuPanelVariants } from '@/lib/motion'
+import type { Conversation, ProjectSummary, SystemPromptMode } from '@/lib/contract'
 import {
+  configureConversation,
   deleteConversation,
   isStreaming,
   newConversation,
@@ -15,24 +39,36 @@ import {
   useStore,
 } from '@/state/store'
 
+export type SidebarView = 'chat' | 'search' | 'library' | 'projects'
+
 interface SidebarProps {
   collapsed: boolean
   onToggleCollapse: () => void
+  activeView?: SidebarView
+  onChangeView?: (view: SidebarView) => void
+  projects?: ProjectSummary[]
+  onMoveConversationToProject?: (conversationId: string, projectId: string | null) => Promise<void>
 }
 
-const sidebarIconButton = cn(
-  'inline-flex items-center justify-center rounded-control text-muted-foreground',
-  'hover:bg-tonal-hover hover:text-foreground active:bg-tonal-active motion-press',
-  controlSquare.sm,
-)
+const SIDEBAR_ITEM_SELECTED =
+  'bg-workspace-session-active font-medium text-foreground'
+
+const SIDEBAR_ITEM_IDLE =
+  'text-muted-foreground hover:bg-workspace-hover hover:text-foreground active:bg-workspace-active'
 
 const rowAction = cn(
   'inline-flex items-center justify-center rounded-control text-muted-foreground',
-  'hover:bg-tonal-active hover:text-foreground motion-press',
+  'hover:bg-workspace-active hover:text-foreground motion-press',
   controlSquare.xs,
 )
 
-export function Sidebar({ collapsed, onToggleCollapse }: SidebarProps) {
+export function Sidebar({
+  collapsed,
+  activeView = 'chat',
+  onChangeView,
+  projects = [],
+  onMoveConversationToProject,
+}: SidebarProps) {
   const conversations = useStore((s) => s.conversations)
   const activeId = useStore((s) => s.activeId)
   const settingsOpen = useStore((s) => s.settingsOpen)
@@ -40,76 +76,87 @@ export function Sidebar({ collapsed, onToggleCollapse }: SidebarProps) {
   const loaded = useStore((s) => s.conversationsLoaded)
   const [editingId, setEditingId] = useState<string | null>(null)
   const [deleting, setDeleting] = useState<Conversation | null>(null)
+  const [menuFor, setMenuFor] = useState<{ conversation: Conversation; anchor: DOMRect } | null>(null)
+  const [promptTarget, setPromptTarget] = useState<Conversation | null>(null)
+  const [moveTarget, setMoveTarget] = useState<Conversation | null>(null)
+
+  const projectNames = new Map(projects.map((p) => [p.project.id, p.project.name]))
+  const groupedConversations = groupConversationsByTime(conversations)
 
   return (
     <aside
       className={cn(
-        'flex h-full shrink-0 flex-col border-r border-border bg-tonal transition-[width] duration-(--motion-base)',
+        'flex h-full shrink-0 flex-col overflow-hidden rounded-workspace-panel bg-workspace-sidebar transition-[width] duration-(--motion-base)',
         collapsed ? 'w-(--layout-sidebar-collapsed)' : 'w-(--layout-sidebar)',
       )}
     >
-      {collapsed ? (
-        <div className="flex flex-col items-center gap-1.5 px-2 pt-2.5 pb-1">
-          <img
-            src="/logo-mark.png"
-            alt="MuseCanvas"
-            title="MuseCanvas"
-            className="h-(--icon-lg) w-(--icon-lg) shrink-0 object-contain"
-          />
+      {/* New conversation button starts directly below global titlebar */}
+      <div className={cn('shrink-0 px-2 pt-2.5 pb-2', collapsed && 'flex justify-center')}>
+        {collapsed ? (
           <button
             type="button"
-            onClick={onToggleCollapse}
-            aria-label="展开边栏"
-            title="展开边栏 (Ctrl+B)"
-            className={sidebarIconButton}
+            onClick={() => void newConversation()}
+            aria-label="新建会话"
+            title="新建会话 (Ctrl+N)"
+            className={cn(buttonClass('primary', 'sm'), 'px-0', controlSquare.sm)}
           >
-            <SidebarSimpleIcon weight="bold" className={iconSize.sm} aria-hidden="true" />
-          </button>
-        </div>
-      ) : (
-        <div className="flex items-center justify-between gap-2 px-3 pt-2.5 pb-1">
-          <div className="flex min-w-0 items-center gap-2">
-            <img
-              src="/logo-mark.png"
-              alt=""
-              aria-hidden="true"
-              className="h-(--icon-lg) w-(--icon-lg) shrink-0 object-contain"
-            />
-            <span className="truncate text-base font-medium tracking-tight text-foreground">MuseCanvas</span>
-          </div>
-          <button
-            type="button"
-            onClick={onToggleCollapse}
-            aria-label="折叠边栏"
-            title="折叠边栏 (Ctrl+B)"
-            className={sidebarIconButton}
-          >
-            <SidebarSimpleIcon weight="bold" className={iconSize.sm} aria-hidden="true" />
-          </button>
-        </div>
-      )}
-
-      <div className={cn('p-2', collapsed && 'flex justify-center')}>
-        <button
-          type="button"
-          onClick={() => void newConversation()}
-          aria-label="新建会话"
-          title="新建会话 (Ctrl+N)"
-          className={cn(
-            'inline-flex items-center rounded-control border border-border bg-surface text-sm font-medium text-foreground',
-            'hover:bg-surface-hover active:bg-tonal-active motion-press',
-            collapsed ? cn('justify-center', controlSquare.md) : 'h-(--control-md) w-full justify-between px-3',
-          )}
-        >
-          <span className="inline-flex items-center gap-2">
             <PlusIcon weight="bold" className={iconSize.sm} aria-hidden="true" />
-            {!collapsed && '新建会话'}
-          </span>
-          {!collapsed && <span className="font-mono text-xs text-muted-foreground">Ctrl+N</span>}
-        </button>
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={() => void newConversation()}
+            aria-label="新建会话"
+            title="新建会话 (Ctrl+N)"
+            className={cn(
+              buttonClass('primary', 'sm'),
+              'w-full justify-between px-3 shadow-soft',
+            )}
+          >
+            <span className="inline-flex items-center gap-2">
+              <PlusIcon weight="bold" className={iconSize.xs} aria-hidden="true" />
+              新建会话
+            </span>
+            <kbd className="kbd-hint">Ctrl+N</kbd>
+          </button>
+        )}
       </div>
 
-      <nav aria-label="会话列表" className="min-h-0 flex-1 overflow-y-auto px-2 py-1">
+      <nav aria-label="工作区导航" className="shrink-0 px-2 pb-2.5">
+        <ul className="flex flex-col gap-0.5">
+          {(
+            [
+              { id: 'search' as const, label: '搜索', icon: MagnifyingGlassIcon },
+              { id: 'library' as const, label: '作品库', icon: PaletteIcon },
+              { id: 'projects' as const, label: '项目', icon: FolderSimpleIcon },
+            ] as const
+          ).map((item) => {
+            const Icon = item.icon
+            const selected = activeView === item.id
+            return (
+              <li key={item.id}>
+                <button
+                  type="button"
+                  onClick={() => onChangeView?.(selected ? 'chat' : item.id)}
+                  title={item.label}
+                  aria-label={item.label}
+                  aria-current={selected ? 'page' : undefined}
+                  className={cn(
+                    'flex h-(--control-sm) w-full items-center gap-2 rounded-workspace-session px-2.5 text-left text-sm motion-press',
+                    selected ? SIDEBAR_ITEM_SELECTED : SIDEBAR_ITEM_IDLE,
+                    collapsed && 'justify-center px-0',
+                  )}
+                >
+                  <Icon className={cn(iconSize.sm, 'shrink-0')} aria-hidden="true" />
+                  {!collapsed && <span className="truncate">{item.label}</span>}
+                </button>
+              </li>
+            )
+          })}
+        </ul>
+      </nav>
+
+      <nav aria-label="会话列表" className="scroll-fade-y min-h-0 flex-1 overflow-y-auto px-2 py-2.5">
         {!collapsed && loaded && conversations.length === 0 && (
           <p className="px-2.5 py-2 text-xs text-muted-foreground">暂无会话</p>
         )}
@@ -118,35 +165,81 @@ export function Sidebar({ collapsed, onToggleCollapse }: SidebarProps) {
             {loadError.message}
           </p>
         )}
-        <ul className="flex flex-col gap-0.5">
-          {conversations.map((c) => (
-            <ConversationRow
-              key={c.id}
-              conversation={c}
-              active={c.id === activeId}
-              collapsed={collapsed}
-              editing={editingId === c.id}
-              onEdit={() => setEditingId(c.id)}
-              onEditDone={(title) => {
-                setEditingId(null)
-                if (title !== null && title.trim() && title.trim() !== c.title) void renameConversation(c.id, title)
-              }}
-              onDelete={() => setDeleting(c)}
-            />
-          ))}
-        </ul>
+        {collapsed ? (
+          <ul className="flex flex-col gap-0.5">
+            {conversations.map((c) => (
+              <ConversationRow
+                key={c.id}
+                conversation={c}
+                projectName={c.projectId ? (projectNames.get(c.projectId) ?? null) : null}
+                active={activeView === 'chat' && c.id === activeId}
+                collapsed={collapsed}
+                editing={editingId === c.id}
+                menuOpen={menuFor?.conversation.id === c.id}
+                onSelect={() => {
+                  onChangeView?.('chat')
+                  selectConversation(c.id)
+                }}
+                onEdit={() => setEditingId(c.id)}
+                onEditDone={(title) => {
+                  setEditingId(null)
+                  if (title !== null && title.trim() && title.trim() !== c.title) void renameConversation(c.id, title)
+                }}
+                onOpenMenu={(anchor) =>
+                  setMenuFor((cur) => (cur?.conversation.id === c.id ? null : { conversation: c, anchor }))
+                }
+              />
+            ))}
+          </ul>
+        ) : (
+          <div className="flex flex-col gap-3">
+            {groupedConversations.map((group) => (
+              <div key={group.label} className="flex flex-col gap-0.5">
+                <div className="px-2.5 pb-0.5 text-overline text-muted-foreground/75 select-none">
+                  {group.label}
+                </div>
+                <ul className="flex flex-col gap-0.5">
+                  {group.items.map((c) => (
+                    <ConversationRow
+                      key={c.id}
+                      conversation={c}
+                      projectName={c.projectId ? (projectNames.get(c.projectId) ?? null) : null}
+                      active={activeView === 'chat' && c.id === activeId}
+                      collapsed={false}
+                      editing={editingId === c.id}
+                      menuOpen={menuFor?.conversation.id === c.id}
+                      onSelect={() => {
+                        onChangeView?.('chat')
+                        selectConversation(c.id)
+                      }}
+                      onEdit={() => setEditingId(c.id)}
+                      onEditDone={(title) => {
+                        setEditingId(null)
+                        if (title !== null && title.trim() && title.trim() !== c.title) void renameConversation(c.id, title)
+                      }}
+                      onOpenMenu={(anchor) =>
+                        setMenuFor((cur) => (cur?.conversation.id === c.id ? null : { conversation: c, anchor }))
+                      }
+                    />
+                  ))}
+                </ul>
+              </div>
+            ))}
+          </div>
+        )}
       </nav>
 
-      <div className={cn('flex items-center gap-1 border-t border-border p-2', collapsed ? 'flex-col' : 'justify-between')}>
+      <div className="mx-3 shrink-0 border-t border-workspace-divider" aria-hidden="true" />
+      <div className={cn('flex items-center gap-1 p-2', collapsed ? 'flex-col' : 'justify-between')}>
         <button
           type="button"
-          onClick={openSettings}
+          onClick={() => openSettings()}
           aria-label="设置"
           title="设置 (Ctrl+,)"
           aria-expanded={settingsOpen}
           className={cn(
-            'inline-flex h-(--control-sm) items-center gap-2 rounded-control text-sm font-medium motion-press',
-            'text-muted-foreground hover:bg-tonal-hover hover:text-foreground active:bg-tonal-active',
+            'inline-flex h-(--control-sm) items-center gap-2 rounded-workspace-session text-sm font-medium motion-press',
+            'text-muted-foreground hover:bg-workspace-hover hover:text-foreground active:bg-workspace-active',
             collapsed ? cn('justify-center', controlSquare.sm) : 'flex-1 justify-between px-2.5',
           )}
         >
@@ -154,10 +247,49 @@ export function Sidebar({ collapsed, onToggleCollapse }: SidebarProps) {
             <GearSixIcon className={iconSize.sm} aria-hidden="true" />
             {!collapsed && '设置'}
           </span>
-          {!collapsed && <span className="font-mono text-xs text-muted-foreground">Ctrl+,</span>}
+          {!collapsed && <kbd className="kbd-hint">Ctrl+,</kbd>}
         </button>
-        <ThemeToggle />
+        <ThemeToggle className="rounded-workspace-session hover:bg-workspace-hover active:bg-workspace-active" />
       </div>
+
+      <ConversationActionMenu
+        menuFor={menuFor}
+        showMoveToProject={!!onMoveConversationToProject}
+        onClose={() => setMenuFor(null)}
+        onInstructions={(target) => {
+          setMenuFor(null)
+          setPromptTarget(target)
+        }}
+        onMoveProject={(target) => {
+          setMenuFor(null)
+          setMoveTarget(target)
+        }}
+        onRename={(id) => {
+          setMenuFor(null)
+          setEditingId(id)
+        }}
+        onDelete={(target) => {
+          setMenuFor(null)
+          setDeleting(target)
+        }}
+      />
+
+      {onMoveConversationToProject && (
+        <MoveConversationProjectDialog
+          conversation={moveTarget}
+          projects={projects}
+          onClose={() => setMoveTarget(null)}
+          onMove={async (conversationId, projectId) => {
+            await onMoveConversationToProject(conversationId, projectId)
+            setMoveTarget(null)
+          }}
+        />
+      )}
+
+      <SessionInstructionDialog
+        conversation={promptTarget}
+        onClose={() => setPromptTarget(null)}
+      />
 
       <ConfirmDialog
         open={!!deleting}
@@ -173,18 +305,63 @@ export function Sidebar({ collapsed, onToggleCollapse }: SidebarProps) {
   )
 }
 
+function groupConversationsByTime(conversations: readonly Conversation[]): Array<{
+  label: string
+  items: Conversation[]
+}> {
+  const now = new Date()
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+  const sevenDaysAgo = startOfToday - 7 * 24 * 60 * 60 * 1000
+  const today: Conversation[] = []
+  const week: Conversation[] = []
+  const earlier: Conversation[] = []
+  for (const c of conversations) {
+    const ts = c.updatedAt || c.createdAt
+    if (ts >= startOfToday) today.push(c)
+    else if (ts >= sevenDaysAgo) week.push(c)
+    else earlier.push(c)
+  }
+  const groups: Array<{ label: string; items: Conversation[] }> = []
+  if (today.length > 0) groups.push({ label: '今天', items: today })
+  if (week.length > 0) groups.push({ label: '过去 7 天', items: week })
+  if (earlier.length > 0) groups.push({ label: '更早', items: earlier })
+  return groups
+}
+
 interface RowProps {
   conversation: Conversation
+  projectName: string | null
   active: boolean
   collapsed: boolean
   editing: boolean
+  menuOpen: boolean
+  onSelect: () => void
   onEdit: () => void
   onEditDone: (title: string | null) => void
-  onDelete: () => void
+  onOpenMenu: (anchor: DOMRect) => void
 }
 
-function ConversationRow({ conversation: c, active, collapsed, editing, onEdit, onEditDone, onDelete }: RowProps) {
+function ConversationRow({
+  conversation: c,
+  projectName,
+  active,
+  collapsed,
+  editing,
+  menuOpen,
+  onSelect,
+  onEdit,
+  onEditDone,
+  onOpenMenu,
+}: RowProps) {
   const streaming = useStore((s) => isStreaming(s, c.id))
+  const hasCustomPrompt = c.systemPromptMode !== 'inherit'
+  const titleHint = [
+    c.title,
+    projectName ? `项目：${projectName}` : null,
+    hasCustomPrompt ? '已设置会话指令' : null,
+  ]
+    .filter(Boolean)
+    .join(' · ')
 
   return (
     <li className="group relative">
@@ -193,37 +370,409 @@ function ConversationRow({ conversation: c, active, collapsed, editing, onEdit, 
       ) : (
         <button
           type="button"
-          onClick={() => selectConversation(c.id)}
+          onClick={onSelect}
           onDoubleClick={() => !collapsed && onEdit()}
-          title={c.title}
+          title={titleHint}
           aria-current={active ? 'page' : undefined}
           className={cn(
-            'relative flex h-(--control-md) w-full items-center gap-2 rounded-control border px-2.5 text-left text-sm transition-colors',
-            active
-              ? 'border-selected-border bg-selected-surface font-medium text-foreground shadow-soft'
-              : 'border-transparent text-muted-foreground hover:bg-tonal-hover hover:text-foreground',
-            collapsed ? 'justify-center px-0' : 'pr-14',
+            'relative flex h-(--control-sm) w-full items-center gap-2 rounded-workspace-session px-2.5 text-left text-sm motion-press',
+            active ? SIDEBAR_ITEM_SELECTED : SIDEBAR_ITEM_IDLE,
+            collapsed ? 'justify-center px-0' : 'pr-8',
           )}
         >
-          <ChatCircleIcon
-            weight={streaming ? 'fill' : 'regular'}
-            className={cn(iconSize.sm, 'shrink-0', streaming && 'animate-pulse')}
-            aria-hidden="true"
-          />
-          {!collapsed && <span className="truncate">{c.title}</span>}
+          {collapsed ? (
+            <ChatCircleIcon
+              weight={streaming ? 'fill' : 'regular'}
+              className={cn(iconSize.sm, 'shrink-0', streaming && 'animate-pulse')}
+              aria-hidden="true"
+            />
+          ) : (
+            <>
+              {streaming && (
+                <span
+                  aria-label="生成中"
+                  className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-pill bg-accent"
+                />
+              )}
+              <span className="truncate">{c.title}</span>
+            </>
+          )}
         </button>
       )}
       {!collapsed && !editing && (
-        <div className="motion-hover-fade absolute inset-y-0 right-1.5 flex items-center gap-0.5 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100">
-          <button type="button" onClick={onEdit} aria-label={`重命名「${c.title}」`} title="重命名" className={rowAction}>
-            <PencilSimpleIcon className={iconSize.xs} aria-hidden="true" />
-          </button>
-          <button type="button" onClick={onDelete} aria-label={`删除「${c.title}」`} title="删除" className={rowAction}>
-            <TrashIcon className={iconSize.xs} aria-hidden="true" />
+        <div
+          className={cn(
+            'motion-hover-fade absolute inset-y-0 right-1.5 flex items-center',
+            menuOpen ? 'opacity-100' : 'opacity-0 group-focus-within:opacity-100 group-hover:opacity-100',
+          )}
+        >
+          <button
+            type="button"
+            aria-label={`更多操作「${c.title}」`}
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
+            title="更多操作"
+            onClick={(e) => {
+              e.stopPropagation()
+              onOpenMenu(e.currentTarget.getBoundingClientRect())
+            }}
+            className={rowAction}
+          >
+            <DotsThreeIcon weight="bold" className={iconSize.sm} aria-hidden="true" />
           </button>
         </div>
       )}
     </li>
+  )
+}
+
+function ConversationActionMenu({
+  menuFor,
+  showMoveToProject,
+  onClose,
+  onInstructions,
+  onMoveProject,
+  onRename,
+  onDelete,
+}: {
+  menuFor: { conversation: Conversation; anchor: DOMRect } | null
+  showMoveToProject: boolean
+  onClose: () => void
+  onInstructions: (conversation: Conversation) => void
+  onMoveProject: (conversation: Conversation) => void
+  onRename: (id: string) => void
+  onDelete: (conversation: Conversation) => void
+}) {
+  const menuRef = useRef<HTMLDivElement>(null)
+  const lastRef = useRef<{ conversation: Conversation; anchor: DOMRect } | null>(null)
+  if (menuFor) lastRef.current = menuFor
+  const current = menuFor ?? lastRef.current
+  const open = menuFor !== null
+
+  useEffect(() => {
+    if (!open) return
+    const first = menuRef.current?.querySelector<HTMLButtonElement>('button')
+    first?.focus()
+    const onPointerDown = (e: PointerEvent) => {
+      if (!menuRef.current?.contains(e.target as Node)) onClose()
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        onClose()
+      }
+    }
+    window.addEventListener('pointerdown', onPointerDown, true)
+    window.addEventListener('keydown', onKey, true)
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true)
+      window.removeEventListener('keydown', onKey, true)
+    }
+  }, [open, onClose])
+
+  const left = current ? Math.min(window.innerWidth - 180, Math.max(8, current.anchor.left)) : 8
+  const top = current ? Math.min(window.innerHeight - 140, current.anchor.bottom + 4) : 8
+
+  return createPortal(
+    <AnimatePresence>
+      {open && current && (
+        <motion.div
+          key="conversation-action-menu"
+          ref={menuRef}
+          role="menu"
+          aria-label={`「${current.conversation.title}」更多操作`}
+          variants={menuPanelVariants('bottom')}
+          initial="initial"
+          animate="animate"
+          exit="exit"
+          style={{ position: 'fixed', top: `${top}px`, left: `${left}px`, minWidth: '160px' }}
+          className={cn(FLOATING_MENU_PANEL, 'z-dropdown flex flex-col gap-0.5')}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => onInstructions(current.conversation)}
+            className={cn(MENU_OPTION_BASE, 'hover:bg-tonal-hover')}
+          >
+            <ChatTextIcon className={iconSize.sm} aria-hidden="true" />
+            <span>会话指令</span>
+          </button>
+          {showMoveToProject && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => onMoveProject(current.conversation)}
+              className={cn(MENU_OPTION_BASE, 'hover:bg-tonal-hover')}
+            >
+              <FolderSimpleIcon className={iconSize.sm} aria-hidden="true" />
+              <span>移入项目…</span>
+            </button>
+          )}
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => onRename(current.conversation.id)}
+            className={cn(MENU_OPTION_BASE, 'hover:bg-tonal-hover')}
+          >
+            <PencilSimpleIcon className={iconSize.sm} aria-hidden="true" />
+            <span>重命名</span>
+          </button>
+          <div className="my-0.5 border-t border-border" />
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => onDelete(current.conversation)}
+            className={cn(MENU_OPTION_BASE, 'text-danger hover:bg-danger-soft')}
+          >
+            <TrashIcon className={iconSize.sm} aria-hidden="true" />
+            <span>删除</span>
+          </button>
+        </motion.div>
+      )}
+    </AnimatePresence>,
+    document.body,
+  )
+}
+
+function SessionInstructionDialog({
+  conversation,
+  onClose,
+}: {
+  conversation: Conversation | null
+  onClose: () => void
+}) {
+  const lastConvRef = useRef<Conversation | null>(null)
+  if (conversation) lastConvRef.current = conversation
+  const activeConv = conversation ?? lastConvRef.current
+  const open = conversation !== null
+
+  const initialMode: SystemPromptMode = activeConv?.systemPromptMode ?? 'inherit'
+  const initialText =
+    initialMode === 'append' || initialMode === 'replace'
+      ? (activeConv?.systemPromptOverride ?? '')
+      : ''
+
+  const [mode, setMode] = useState<SystemPromptMode>(initialMode)
+  const [text, setText] = useState(initialText)
+  const [saving, setSaving] = useState(false)
+  const [discardOpen, setDiscardOpen] = useState(false)
+  const [portalEl, setPortalEl] = useState<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (!conversation) return
+    const nextMode = conversation.systemPromptMode
+    setMode(nextMode)
+    setText(
+      nextMode === 'append' || nextMode === 'replace'
+        ? (conversation.systemPromptOverride ?? '')
+        : '',
+    )
+    setSaving(false)
+    setDiscardOpen(false)
+  }, [conversation])
+
+  const dirty =
+    mode !== initialMode || ((mode === 'append' || mode === 'replace') && text !== initialText)
+
+  const requestClose = () => {
+    if (dirty) {
+      setDiscardOpen(true)
+      return
+    }
+    onClose()
+  }
+
+  useEffect(() => {
+    if (!open) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      if (document.querySelector('[role="alertdialog"]')) return
+      if (document.querySelector('[role="listbox"]')) return
+      e.preventDefault()
+      e.stopPropagation()
+      requestClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  })
+
+  const save = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (saving || !activeConv) return
+    setSaving(true)
+    const value = mode === 'inherit' ? null : mode === 'empty' ? '' : text
+    try {
+      const updated = await configureConversation(activeConv.id, mode, value)
+      if (updated) onClose()
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <>
+      <AnimatedModalShell open={open} onBackdropClick={requestClose}>
+        {activeConv && (
+          <motion.form
+            role="dialog"
+            aria-modal="true"
+            aria-label="会话指令"
+            variants={dialogPanelVariants}
+            onSubmit={(e) => void save(e)}
+            className="relative flex w-full max-w-dialog-narrow flex-col gap-4 rounded-panel border border-border bg-surface p-5 shadow-modal"
+          >
+            <OverlayPortalProvider container={portalEl}>
+              <div>
+                <h2 className="text-subtitle">会话指令</h2>
+                <p className="mt-1 truncate text-xs text-muted-foreground">{activeConv.title}</p>
+              </div>
+              <Field label="指令模式" htmlFor="session-instruction-mode">
+                <Select<SystemPromptMode>
+                  id="session-instruction-mode"
+                  value={mode}
+                  options={[
+                    { value: 'inherit', label: '跟随默认设置' },
+                    { value: 'append', label: '补充到默认指令之后' },
+                    { value: 'replace', label: '自定义指令' },
+                    { value: 'empty', label: '不使用指令' },
+                  ]}
+                  onChange={setMode}
+                  variant="field"
+                />
+              </Field>
+              {(mode === 'append' || mode === 'replace') && (
+                <Field label={mode === 'append' ? '本会话补充指令' : '本会话指令'} htmlFor="session-instruction-text">
+                  <textarea
+                    id="session-instruction-text"
+                    value={text}
+                    maxLength={64_000}
+                    onChange={(e) => setText(e.target.value)}
+                    rows={6}
+                    placeholder="例如：请用要点列表输出，保持技术文档口吻。"
+                    className={cn(inputClass, 'h-auto resize-y py-2')}
+                  />
+                </Field>
+              )}
+              <div className="flex justify-end gap-2">
+                <button type="button" onClick={requestClose} className={buttonClass('tonal', 'sm')}>
+                  取消
+                </button>
+                <button type="submit" disabled={saving || !dirty} className={buttonClass('primary', 'sm')}>
+                  {saving ? '保存中…' : '保存'}
+                </button>
+              </div>
+              <div ref={setPortalEl} />
+            </OverlayPortalProvider>
+          </motion.form>
+        )}
+      </AnimatedModalShell>
+      <ConfirmDialog
+        open={discardOpen}
+        title="放弃未保存更改？"
+        description="会话指令有尚未保存的修改，关闭后这些更改将丢失。"
+        cancelLabel="继续编辑"
+        confirmLabel="放弃并关闭"
+        confirmVariant="danger"
+        onCancel={() => setDiscardOpen(false)}
+        onConfirm={() => {
+          setDiscardOpen(false)
+          onClose()
+        }}
+      />
+    </>
+  )
+}
+
+function MoveConversationProjectDialog({
+  conversation,
+  projects,
+  onClose,
+  onMove,
+}: {
+  conversation: Conversation | null
+  projects: ProjectSummary[]
+  onClose: () => void
+  onMove: (conversationId: string, projectId: string | null) => Promise<void>
+}) {
+  const lastConvRef = useRef<Conversation | null>(null)
+  if (conversation) lastConvRef.current = conversation
+  const activeConv = conversation ?? lastConvRef.current
+  const open = conversation !== null
+
+  const [selected, setSelected] = useState<string>(activeConv?.projectId ?? '__none__')
+  const [saving, setSaving] = useState(false)
+  const [portalEl, setPortalEl] = useState<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (!conversation) return
+    setSelected(conversation.projectId ?? '__none__')
+    setSaving(false)
+  }, [conversation])
+
+  useEffect(() => {
+    if (!open) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      if (document.querySelector('[role="listbox"]')) return
+      e.preventDefault()
+      e.stopPropagation()
+      onClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [open, onClose])
+
+  return (
+    <AnimatedModalShell open={open} onBackdropClick={onClose}>
+      {activeConv && (
+        <motion.form
+          role="dialog"
+          aria-modal="true"
+          aria-label="移入项目"
+          variants={dialogPanelVariants}
+          onSubmit={(e) => {
+            e.preventDefault()
+            if (saving) return
+            setSaving(true)
+            void onMove(activeConv.id, selected === '__none__' ? null : selected).finally(() => setSaving(false))
+          }}
+          className="relative flex w-full max-w-dialog-narrow flex-col gap-4 rounded-panel border border-border bg-surface p-5 shadow-modal"
+        >
+          <OverlayPortalProvider container={portalEl}>
+            <div>
+              <h2 className="text-subtitle">移入项目</h2>
+              <p className="mt-1 truncate text-xs text-muted-foreground">{activeConv.title}</p>
+            </div>
+            <Field label="目标项目" htmlFor="move-conv-project-select">
+              <Select<string>
+                id="move-conv-project-select"
+                value={selected}
+                onChange={setSelected}
+                variant="field"
+                options={[
+                  { value: '__none__', label: '不归属项目' },
+                  ...projects.map((p) => ({
+                    value: p.project.id,
+                    label: p.project.name,
+                    description: p.project.archived ? '已归档' : undefined,
+                  })),
+                ]}
+              />
+            </Field>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={onClose} className={buttonClass('tonal', 'sm')}>
+                取消
+              </button>
+              <button type="submit" disabled={saving} className={buttonClass('primary', 'sm')}>
+                {saving ? '保存中…' : '确定'}
+              </button>
+            </div>
+            <div ref={setPortalEl} />
+          </OverlayPortalProvider>
+        </motion.form>
+      )}
+    </AnimatedModalShell>
   )
 }
 

@@ -1,5 +1,7 @@
-import type { ReactNode } from 'react'
+import { type ReactNode, useId, useRef } from 'react'
+import { motion } from 'motion/react'
 import { cn } from '@/lib/cn'
+import { SPRING_SNAPPY } from '@/lib/motion'
 
 export interface SegmentedOption<T extends string> {
   value: T
@@ -24,31 +26,66 @@ export function SegmentedControl<T extends string>({
   size = 'sm',
   className,
 }: SegmentedControlProps<T>) {
+  const indicatorId = useId()
+  const buttonRefs = useRef<Array<HTMLButtonElement | null>>([])
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
+    let nextIndex = -1
+    if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+      nextIndex = (index + 1) % options.length
+    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+      nextIndex = (index - 1 + options.length) % options.length
+    } else if (e.key === 'Home') {
+      nextIndex = 0
+    } else if (e.key === 'End') {
+      nextIndex = options.length - 1
+    }
+    if (nextIndex < 0) return
+    e.preventDefault()
+    const next = options[nextIndex]
+    if (!next) return
+    onChange(next.value)
+    buttonRefs.current[nextIndex]?.focus()
+  }
+
   return (
     <div
       role="radiogroup"
       aria-label={ariaLabel}
-      className={cn('inline-flex items-center gap-0.5 rounded-control border border-border bg-tonal p-0.5', className)}
+      className={cn('inline-flex items-center gap-0.5 rounded-control bg-tonal p-0.5', className)}
     >
-      {options.map((opt) => {
+      {options.map((opt, idx) => {
         const selected = opt.value === value
         return (
           <button
             key={opt.value}
+            ref={(el) => {
+              buttonRefs.current[idx] = el
+            }}
             type="button"
             role="radio"
             aria-checked={selected}
+            tabIndex={selected ? 0 : -1}
             onClick={() => onChange(opt.value)}
+            onKeyDown={(e) => handleKeyDown(e, idx)}
             className={cn(
-              'inline-flex items-center justify-center gap-1.5 rounded-control border font-medium motion-press',
+              'relative inline-flex items-center justify-center rounded-control font-medium motion-press',
               size === 'sm' ? 'h-(--control-xs) px-3 text-xs' : 'h-(--control-sm) px-3.5 text-sm',
-              selected
-                ? 'border-selected-border bg-selected-surface text-foreground shadow-soft'
-                : 'border-transparent text-muted-foreground hover:text-foreground',
+              selected ? 'text-foreground' : 'text-muted-foreground hover:text-foreground',
             )}
           >
-            {opt.icon}
-            <span>{opt.label}</span>
+            {selected && (
+              <motion.span
+                layoutId={indicatorId}
+                transition={SPRING_SNAPPY}
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 rounded-control bg-selected-surface shadow-soft"
+              />
+            )}
+            <span className="relative z-10 inline-flex items-center gap-1.5">
+              {opt.icon}
+              <span>{opt.label}</span>
+            </span>
           </button>
         )
       })}

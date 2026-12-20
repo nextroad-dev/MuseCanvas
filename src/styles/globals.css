@@ -55,6 +55,18 @@
   --color-tonal-selected: #e6e6dd;
   --color-selected-surface: #ffffff;
   --color-selected-border: #d6d6cb;
+  --color-user-bubble: #eae4d9;
+  --color-user-bubble-border: rgb(26 26 24 / 0.06);
+
+  /* --- Workspace 3-column floating panels (default: paper light) --- */
+  --color-workspace-bg: #e9eae5;
+  --color-workspace-sidebar: #f4f5f0;
+  --color-workspace-panel: #fcfcfa;
+  --color-workspace-composer: #ffffff;
+  --color-workspace-session-active: #dfe8dc;
+  --color-workspace-divider: #e2e5dd;
+  --color-workspace-hover: color-mix(in srgb, var(--color-foreground) 6%, transparent);
+  --color-workspace-active: color-mix(in srgb, var(--color-foreground) 10%, transparent);
 
   /* --- Text --- */
   --color-foreground: #1a1a18;
@@ -74,10 +86,10 @@
   --color-border-focus: #1a1a18;
   --color-border-strong: #4a4a44;
 
-  /* --- Primary action (deep neutral ink) --- */
-  --color-primary: #1a1a18;
-  --color-primary-hover: #333330;
-  --color-primary-active: #1a1a18;
+  /* --- Primary action (warm charcoal ink) --- */
+  --color-primary: #262522;
+  --color-primary-hover: #383632;
+  --color-primary-active: #1c1b18;
   --color-primary-soft: #f0f0ea;
 
   /* --- Brand accent (green): logo + status graphics only, never a solid action --- */
@@ -169,6 +181,9 @@
   --radius-card: 10px;
   --radius-panel: 12px;
   --radius-pill: 9999px;
+  --radius-workspace-panel: 16px;
+  --radius-workspace-composer: 16px;
+  --radius-workspace-session: 8px;
 
   /*
    * --- Shadows: crisp desktop elevation ladder ---
@@ -183,10 +198,18 @@
 
   /* --- Control heights (40 is the desktop default; 34 compact toolbars; 46 hero) --- */
   --control-xs: 26px;
+  --control-composer: 28px;
   --control-sm: 34px;
   --control-md: 40px;
   --control-lg: 46px;
   --control-xl: 52px;
+
+  /* --- Pill switch dimensions --- */
+  --switch-width: 36px;
+  --switch-height: 20px;
+  --switch-thumb: 14px;
+  --switch-pad: 3px;
+  --switch-shift: 16px;
 
   /* --- Icon sizes --- */
   --icon-xs: 14px;
@@ -202,11 +225,14 @@
   --layout-sidebar: 260px;
   --layout-sidebar-collapsed: 60px;
   --layout-widget-min: 280px;
+  --workspace-outer-gap: 10px;
+  --workspace-top-gap: 8px;
+  --workspace-pane-gap: 8px;
 
   /* `max-w-*` / `w-*` sizes generated from --container-* */
   --container-content: 1200px;
   --container-form: 600px;
-  --container-reading: 48rem;
+  --container-reading: 760px;
   --container-sidebar: 260px;
   --container-sidebar-collapsed: 60px;
   /* Settings modal left group nav */
@@ -267,6 +293,11 @@
 
   /* --- Spacing tokens --- */
   --space-message-gap: 1.25rem;
+  --menu-offset: 4px;
+  --menu-edge: 8px;
+  --menu-max-height: 20rem;
+  --menu-model-width: 18rem;
+  --item-action-gap: 4px;
 
   /* --- Opacity scale --- */
   --opacity-disabled: 0.45;
@@ -279,6 +310,10 @@
 html {
   margin: 0;
   padding: 0;
+  height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+  background-color: var(--color-workspace-bg);
   font-family: var(--font-sans);
   font-size: 16px;
   font-weight: 400;
@@ -290,9 +325,19 @@ html {
 body {
   margin: 0;
   padding: 0;
+  height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+  background-color: var(--color-workspace-bg);
   font-size: 1rem;
   user-select: none;
   cursor: default;
+}
+
+#root {
+  height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
 }
 
 input,
@@ -312,7 +357,26 @@ textarea,
  * success/warning/danger/info are bright colors, so text on them is dark ink.
  */
 @layer base {
-  :root[data-theme='dark'] {
+  :root {
+    color-scheme: light;
+    --composer-stream-c1: color-mix(in srgb, var(--color-info-hover) 74%, var(--color-info-border));
+    --composer-stream-c2: color-mix(in srgb, var(--color-accent) 78%, var(--color-success-border));
+    --composer-stream-c3: color-mix(in srgb, var(--color-warning-hover) 68%, var(--color-warning-border));
+    --composer-stream-c4: color-mix(in srgb, var(--color-danger) 72%, var(--color-danger-border));
+    --composer-stream-halo-opacity: 0.22;
+  }
+
+  [data-artwork][data-theme='light'] {
+    color-scheme: light;
+    --color-surface: #ffffff;
+    --color-foreground: #1a1a18;
+    --color-muted-foreground: #666660;
+    --color-border: #dcdcd2;
+    --color-tonal: #efefe9;
+  }
+
+  :root[data-theme='dark'], [data-artwork][data-theme='dark'] {
+    color-scheme: dark;
     /* Surfaces */
     --color-canvas: #1a1a18;
     --color-surface: #242422;
@@ -323,6 +387,8 @@ textarea,
     --color-tonal-selected: #3a3a35;
     --color-selected-surface: #3a3a35;
     --color-selected-border: #4e4e47;
+    --color-user-bubble: #2f2d28;
+    --color-user-bubble-border: rgb(255 255 255 / 0.07);
 
     /* Text */
     --color-foreground: #e5e5dd;
@@ -400,6 +466,23 @@ textarea,
     --opacity-ghost-active: 0.14;
   }
 
+  /* Workspace floating-panel dark tokens (default: paper dark) */
+  :root[data-theme='dark'] {
+    --color-workspace-bg: #141613;
+    --color-workspace-sidebar: #1b1e1a;
+    --color-workspace-panel: #212420;
+    --color-workspace-composer: #2b2e29;
+    --color-workspace-session-active: #354334;
+    --color-workspace-divider: #2e322c;
+    --color-workspace-hover: color-mix(in srgb, var(--color-foreground) 8%, transparent);
+    --color-workspace-active: color-mix(in srgb, var(--color-foreground) 14%, transparent);
+    --composer-stream-c1: color-mix(in srgb, var(--color-info) 92%, transparent);
+    --composer-stream-c2: color-mix(in srgb, var(--color-accent) 92%, transparent);
+    --composer-stream-c3: color-mix(in srgb, var(--color-warning) 90%, transparent);
+    --composer-stream-c4: color-mix(in srgb, var(--color-danger) 88%, transparent);
+    --composer-stream-halo-opacity: 0.3;
+  }
+
   /* --- Palette: slate (cool neutral light & dark) --- */
   :root[data-palette='slate'] {
     --color-canvas: #f4f6f9;
@@ -431,6 +514,13 @@ textarea,
     --color-neutral-status: #475569;
     --color-neutral-soft: #e2e8f0;
     --color-overlay: #0f172a;
+
+    --color-workspace-bg: #e4e9f0;
+    --color-workspace-sidebar: #eff3f8;
+    --color-workspace-panel: #fbfcfe;
+    --color-workspace-composer: #ffffff;
+    --color-workspace-session-active: #d7e3f1;
+    --color-workspace-divider: #d8e0ea;
   }
 
   :root[data-palette='slate'][data-theme='dark'] {
@@ -463,6 +553,13 @@ textarea,
     --color-neutral-status: #cbd5e1;
     --color-neutral-soft: #222c3b;
     --color-overlay: #080b0f;
+
+    --color-workspace-bg: #0b0f16;
+    --color-workspace-sidebar: #121822;
+    --color-workspace-panel: #171f2b;
+    --color-workspace-composer: #202a39;
+    --color-workspace-session-active: #25364c;
+    --color-workspace-divider: #273345;
   }
 
   /* --- Palette: warm (soft cream light & deep espresso dark) --- */
@@ -496,6 +593,13 @@ textarea,
     --color-neutral-status: #5c4e42;
     --color-neutral-soft: #ede5d8;
     --color-overlay: #231b15;
+
+    --color-workspace-bg: #ebe3d6;
+    --color-workspace-sidebar: #f5efe6;
+    --color-workspace-panel: #fdfbf7;
+    --color-workspace-composer: #fffdf9;
+    --color-workspace-session-active: #e6d8c3;
+    --color-workspace-divider: #e3d9c9;
   }
 
   :root[data-palette='warm'][data-theme='dark'] {
@@ -528,6 +632,21 @@ textarea,
     --color-neutral-status: #dfd4c7;
     --color-neutral-soft: #2f2620;
     --color-overlay: #0d0a08;
+
+    --color-workspace-bg: #120e0b;
+    --color-workspace-sidebar: #1b1511;
+    --color-workspace-panel: #221b16;
+    --color-workspace-composer: #2d241e;
+    --color-workspace-session-active: #423328;
+    --color-workspace-divider: #352b23;
+  }
+
+  /* Narrow window tightening: shrink outer margins while keeping the 8px pane gap */
+  @media (max-width: 1080px) {
+    :root {
+      --workspace-outer-gap: 6px;
+      --workspace-top-gap: 6px;
+    }
   }
 
   /* --- Font scale --- */
@@ -553,6 +672,11 @@ textarea,
     --control-md: 36px;
     --control-lg: 42px;
     --space-message-gap: 1rem;
+    --switch-width: 32px;
+    --switch-height: 18px;
+    --switch-thumb: 12px;
+    --switch-pad: 3px;
+    --switch-shift: 14px;
   }
   :root[data-density='default'] {
     --control-xs: 26px;
@@ -560,6 +684,11 @@ textarea,
     --control-md: 40px;
     --control-lg: 46px;
     --space-message-gap: 1.375rem;
+    --switch-width: 36px;
+    --switch-height: 20px;
+    --switch-thumb: 14px;
+    --switch-pad: 3px;
+    --switch-shift: 16px;
   }
   :root[data-density='relaxed'] {
     --control-xs: 28px;
@@ -567,6 +696,11 @@ textarea,
     --control-md: 44px;
     --control-lg: 50px;
     --space-message-gap: 1.75rem;
+    --switch-width: 40px;
+    --switch-height: 22px;
+    --switch-thumb: 16px;
+    --switch-pad: 3px;
+    --switch-shift: 18px;
   }
 
   /* --- Radius --- */
@@ -607,12 +741,13 @@ textarea,
 /* One focus ring for every focusable element. Components must not redefine it. */
 @layer base {
   :focus-visible {
-    outline: 2px solid var(--color-border-focus);
+    outline: 2px solid color-mix(in srgb, var(--color-primary) 28%, transparent);
     outline-offset: 2px;
   }
 
   :focus:not(:focus-visible) {
     outline: none;
+    box-shadow: none;
   }
 
   /*
@@ -667,6 +802,8 @@ textarea,
  * hook (`src/shared/hooks/useDialog.ts`) also unmounts on a timer, so a missed
  * `animationend` can never leave a faded-out element stuck on screen.
  */
+@keyframes memory-in { from { opacity: 0; } to { opacity: 1; } }
+
 @keyframes mc-fade-in {
   from {
     opacity: 0;
@@ -818,11 +955,80 @@ textarea,
   }
 }
 
+/* Streaming typing indicator wave (Fail-Visible: base state remains legible). */
+@keyframes mc-typing-dot {
+  0%,
+  80%,
+  100% {
+    opacity: 0.35;
+    transform: translateY(0) scale(0.88);
+  }
+  40% {
+    opacity: 1;
+    transform: translateY(-2px) scale(1);
+  }
+}
+
+/* Thinking bulb warm halo breathing (Fail-Visible: base halo stays visible). */
+@keyframes mc-bulb-glow {
+  0%,
+  100% {
+    opacity: 0.45;
+    transform: scale(0.92);
+  }
+  50% {
+    opacity: 0.95;
+    transform: scale(1.18);
+  }
+}
+
+/* Thinking bulb subtle live cadence without inverting the filament. */
+@keyframes mc-bulb-sway {
+  0%,
+  100% {
+    transform: scale(1) rotate(0deg);
+  }
+  30% {
+    transform: scale(1.06) rotate(-4deg);
+  }
+  70% {
+    transform: scale(1.04) rotate(4deg);
+  }
+}
+
+/* Active web search globe slow orbit. */
+@keyframes mc-globe-orbit {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Composer streaming border chromatic flow (Houdini @property for seamless corner interpolation). */
+@property --composer-border-angle {
+  syntax: '<angle>';
+  inherits: false;
+  initial-value: 0deg;
+}
+
+@keyframes mc-composer-border-rotate {
+  from {
+    --composer-border-angle: 0deg;
+  }
+  to {
+    --composer-border-angle: 360deg;
+  }
+}
+
 @layer utilities {
   /* Preserve the shared keyboard ring even on legacy controls using outline-none. */
   .outline-none:focus-visible {
-    outline: 2px solid var(--color-border-focus);
+    outline: 2px solid color-mix(in srgb, var(--color-primary) 28%, transparent);
     outline-offset: 2px;
+  }
+
+  /* For inner inputs whose rounded parent container owns the visible focus ring. */
+  .focus-ring-delegated:focus-visible {
+    outline: none;
   }
 
   /* The one disabled treatment: never invent an opacity value at the call site. */
@@ -882,11 +1088,26 @@ textarea,
     animation-fill-mode: backwards;
   }
 
-  /* Menu / dropdown entrance: lighter scale, quicker. */
+  /* Menu / dropdown entrance and exit. */
   .motion-menu {
     animation-name: mc-pop-in;
     --pop-from: 0.95;
     animation-duration: var(--motion-base);
+    animation-timing-function: var(--ease-out);
+    animation-fill-mode: backwards;
+  }
+
+  .motion-menu-out {
+    animation-name: mc-fade-out;
+    animation-duration: var(--motion-fast);
+    animation-timing-function: var(--ease-in);
+    animation-fill-mode: forwards;
+  }
+
+  /* Settings page / tab content crossfade. */
+  .motion-tab-in {
+    animation-name: mc-fade-in;
+    animation-duration: var(--motion-fast);
     animation-timing-function: var(--ease-out);
     animation-fill-mode: backwards;
   }
@@ -993,6 +1214,53 @@ textarea,
     animation-iteration-count: infinite;
   }
 
+  /* Streaming typing dot wave. */
+  .motion-typing-dot {
+    animation-name: mc-typing-dot;
+    animation-duration: 1.1s;
+    animation-timing-function: var(--ease-in-out);
+    animation-iteration-count: infinite;
+  }
+
+  /* Thinking bulb radial warm halo & breathing animations. */
+  .bulb-halo {
+    background-image: radial-gradient(
+      circle,
+      color-mix(in srgb, var(--color-warning) 36%, transparent) 0%,
+      transparent 72%
+    );
+  }
+
+  .bulb-halo-strong {
+    background-image: radial-gradient(
+      circle,
+      color-mix(in srgb, var(--color-warning) 54%, transparent) 0%,
+      color-mix(in srgb, var(--color-warning) 18%, transparent) 45%,
+      transparent 75%
+    );
+  }
+
+  .motion-bulb-glow {
+    animation-name: mc-bulb-glow;
+    animation-duration: 2s;
+    animation-timing-function: var(--ease-in-out);
+    animation-iteration-count: infinite;
+  }
+
+  .motion-bulb-sway {
+    animation-name: mc-bulb-sway;
+    animation-duration: 2.4s;
+    animation-timing-function: var(--ease-in-out);
+    animation-iteration-count: infinite;
+  }
+
+  .motion-globe-orbit {
+    animation-name: mc-globe-orbit;
+    animation-duration: 2.4s;
+    animation-timing-function: linear;
+    animation-iteration-count: infinite;
+  }
+
   /* Dialog lifecycle: `.motion-fade-in` / `.motion-fade-out` go on the scrim,
      the pair below on the panel. */
   .motion-dialog-in {
@@ -1055,18 +1323,436 @@ textarea,
   }
 }
 
-/* Custom Scrollbar */
+/* Subtle overlay-style scrollbars (5px rounded, revealed on container hover) */
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 7px;
+  height: 7px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: var(--color-border-control);
+  background: transparent;
   border-radius: var(--radius-pill);
+  border: 1px solid transparent;
+  background-clip: padding-box;
+  transition: background-color var(--motion-fast) var(--ease-standard);
+}
+*:hover::-webkit-scrollbar-thumb,
+*:focus-within::-webkit-scrollbar-thumb {
+  background-color: rgb(26 26 24 / 0.15);
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: var(--color-muted-foreground);
+  background-color: rgb(26 26 24 / 0.28) !important;
+}
+[data-theme="dark"] *:hover::-webkit-scrollbar-thumb,
+[data-theme="dark"] *:focus-within::-webkit-scrollbar-thumb {
+  background-color: rgb(255 255 255 / 0.16);
+}
+[data-theme="dark"] ::-webkit-scrollbar-thumb:hover {
+  background-color: rgb(255 255 255 / 0.3) !important;
+}
+
+/* Scroll edge fade masks to prevent hard text/card clipping */
+.scroll-fade-y {
+  overscroll-behavior: contain;
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 14px,
+    #000 calc(100% - 18px),
+    transparent 100%
+  );
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 14px,
+    #000 calc(100% - 18px),
+    transparent 100%
+  );
+}
+.scroll-fade-top {
+  overscroll-behavior: contain;
+  mask-image: linear-gradient(to bottom, transparent 0, #000 16px, #000 100%);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 16px, #000 100%);
+}
+.scroll-fade-thinking {
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 12px,
+    #000 calc(100% - 14px),
+    transparent 100%
+  );
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 12px,
+    #000 calc(100% - 14px),
+    transparent 100%
+  );
+}
+
+/* Lightweight shortcut hint */
+.kbd-hint {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1;
+  opacity: 0.45;
+  letter-spacing: 0.01em;
+}
+
+/* Artifact card icon badge */
+.artifact-card-badge {
+  width: 36px;
+  height: 36px;
+}
+
+/* SVG canvas backdrop patterns (pure frontend) */
+.canvas-bg-plain {
+  background-color: var(--color-surface);
+}
+.canvas-bg-dots {
+  background-color: var(--color-canvas);
+  background-image: radial-gradient(color-mix(in srgb, var(--color-foreground) 14%, transparent) 1px, transparent 1px);
+  background-size: 16px 16px;
+}
+.canvas-bg-checker {
+  background-color: var(--color-surface);
+  background-image:
+    linear-gradient(45deg, color-mix(in srgb, var(--color-foreground) 7%, transparent) 25%, transparent 25%),
+    linear-gradient(-45deg, color-mix(in srgb, var(--color-foreground) 7%, transparent) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, color-mix(in srgb, var(--color-foreground) 7%, transparent) 75%),
+    linear-gradient(-45deg, transparent 75%, color-mix(in srgb, var(--color-foreground) 7%, transparent) 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+}
+.canvas-bg-dark {
+  background-color: #1c1c1a;
+}
+
+/* Frosted glass floating canvas pill */
+.canvas-floating-bar {
+  background-color: color-mix(in srgb, var(--color-surface) 84%, transparent);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid color-mix(in srgb, var(--color-border) 85%, transparent);
+  box-shadow: var(--shadow-floating);
+}
+
+/* Composer frame & shell: crisp focus halo at rest, continuous chromatic edge flow while streaming */
+.composer-frame {
+  position: relative;
+  border-radius: var(--radius-workspace-composer);
+}
+
+.composer-stream-halo {
+  position: absolute;
+  inset: -2px;
+  border-radius: calc(var(--radius-workspace-composer) + 2px);
+  background: conic-gradient(
+    from var(--composer-border-angle),
+    var(--composer-stream-c1),
+    var(--composer-stream-c2),
+    var(--composer-stream-c3),
+    var(--composer-stream-c4),
+    var(--composer-stream-c1)
+  );
+  filter: blur(9px);
+  opacity: 0;
+  transition: opacity var(--motion-overlay) var(--ease-standard);
+}
+
+.composer-shell {
+  position: relative;
+  border: 1px solid color-mix(in srgb, var(--color-foreground) 10%, transparent);
+  background-color: var(--color-workspace-composer);
+  box-shadow: 0 2px 8px rgb(38 37 34 / 0.03);
+  transition:
+    border-color var(--motion-base) var(--ease-standard),
+    box-shadow var(--motion-base) var(--ease-standard);
+}
+[data-theme='dark'] .composer-shell {
+  border-color: color-mix(in srgb, var(--color-foreground) 12%, transparent);
+  box-shadow: 0 2px 10px rgb(0 0 0 / 0.22);
+}
+
+.composer-shell::before {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  padding: 1.75px;
+  pointer-events: none;
+  background: conic-gradient(
+    from var(--composer-border-angle),
+    var(--composer-stream-c1),
+    var(--composer-stream-c2),
+    var(--composer-stream-c3),
+    var(--composer-stream-c4),
+    var(--composer-stream-c1)
+  );
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  opacity: 0;
+  transition: opacity var(--motion-overlay) var(--ease-standard);
+}
+
+.composer-shell:focus-within {
+  border-color: color-mix(in srgb, var(--color-foreground) 26%, transparent);
+  box-shadow:
+    0 0 0 3px color-mix(in srgb, var(--color-foreground) 5%, transparent),
+    0 6px 20px rgb(38 37 34 / 0.06);
+}
+[data-theme='dark'] .composer-shell:focus-within {
+  border-color: color-mix(in srgb, var(--color-foreground) 28%, transparent);
+  box-shadow:
+    0 0 0 3px color-mix(in srgb, var(--color-foreground) 7%, transparent),
+    0 6px 22px rgb(0 0 0 / 0.34);
+}
+
+.composer-frame[data-streaming='true'] .composer-stream-halo {
+  opacity: var(--composer-stream-halo-opacity);
+  animation: mc-composer-border-rotate 3.8s linear infinite;
+}
+.composer-frame[data-streaming='true'] .composer-shell {
+  border-color: transparent;
+  box-shadow: 0 4px 16px rgb(38 37 34 / 0.05);
+}
+[data-theme='dark'] .composer-frame[data-streaming='true'] .composer-shell {
+  border-color: transparent;
+  box-shadow: 0 4px 18px rgb(0 0 0 / 0.3);
+}
+.composer-frame[data-streaming='true'] .composer-shell:focus-within {
+  border-color: transparent;
+  box-shadow: 0 6px 20px rgb(38 37 34 / 0.08);
+}
+[data-theme='dark'] .composer-frame[data-streaming='true'] .composer-shell:focus-within {
+  border-color: transparent;
+  box-shadow: 0 6px 24px rgb(0 0 0 / 0.38);
+}
+.composer-frame[data-streaming='true'] .composer-shell::before {
+  opacity: 1;
+  animation: mc-composer-border-rotate 3.8s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .composer-frame[data-streaming='true'] .composer-stream-halo,
+  .composer-frame[data-streaming='true'] .composer-shell::before {
+    --composer-border-angle: 45deg;
+    animation: none;
+  }
+}
+
+/* Live TPS readout seated directly left of the stop button */
+.composer-tps-indicator {
+  display: inline-flex;
+  align-items: center;
+  height: var(--control-composer);
+  padding-inline: 8px;
+  border-radius: var(--radius-popover);
+  background-color: color-mix(in srgb, var(--color-foreground) 4.5%, transparent);
+  color: var(--color-muted-foreground);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  user-select: none;
+}
+.composer-tps-unit-short {
+  display: none;
+}
+
+/* Container query for narrow 4-pane composer toolbar */
+.composer-toolbar {
+  container-type: inline-size;
+}
+@container (max-width: 460px) {
+  .composer-compact-pill .select-trigger-label {
+    display: none;
+  }
+}
+@container (max-width: 390px) {
+  .composer-compact-pill {
+    width: var(--control-composer);
+    padding-inline: 0;
+    justify-content: center;
+    gap: 0;
+  }
+  .composer-compact-pill > span {
+    justify-content: center;
+    gap: 0;
+  }
+  .composer-compact-pill > svg {
+    display: none;
+  }
+  .composer-tps-indicator {
+    padding-inline: 6px;
+    font-size: 11px;
+  }
+  .composer-tps-unit-full {
+    display: none;
+  }
+  .composer-tps-unit-short {
+    display: inline;
+  }
+}
+
+/* Composer send button: soft warm stone when disabled, deep warm ink when ready */
+.composer-send-btn {
+  background-color: var(--color-primary);
+  color: var(--color-on-primary);
+}
+.composer-send-btn:hover:not(:disabled) {
+  background-color: var(--color-primary-hover);
+}
+.composer-send-btn:disabled {
+  background-color: color-mix(in srgb, var(--color-foreground) 7%, transparent);
+  color: color-mix(in srgb, var(--color-foreground) 38%, transparent);
+  opacity: 1;
+}
+
+/* Settings grouped surface card */
+.settings-card {
+  background-color: var(--color-surface);
+  border: 1px solid color-mix(in srgb, var(--color-foreground) 7%, transparent);
+  border-radius: var(--radius-panel);
+  padding: 0 16px;
+}
+
+/* Dual-tone palette swatch dots (left paper/surface + right ink) */
+.palette-swatch-paper {
+  background: linear-gradient(135deg, #f7f7f3 50%, #262522 50%);
+}
+.palette-swatch-slate {
+  background: linear-gradient(135deg, #f1f5f9 50%, #1e293b 50%);
+}
+.palette-swatch-warm {
+  background: linear-gradient(135deg, #f8f1e5 50%, #3b2d22 50%);
+}
+
+/* Soft tonal search input shell for Settings pages */
+.settings-search-box {
+  background-color: color-mix(in srgb, var(--color-tonal) 78%, var(--color-surface));
+  border: 1px solid color-mix(in srgb, var(--color-foreground) 8%, transparent);
+  border-radius: var(--radius-popover);
+  transition:
+    border-color var(--motion-fast) var(--ease-standard),
+    background-color var(--motion-fast) var(--ease-standard);
+}
+.settings-search-box:focus-within {
+  border-color: color-mix(in srgb, var(--color-foreground) 22%, transparent);
+  background-color: var(--color-surface);
+}
+
+/* Floating popover menu item: strictly transparent at rest, subtle warm tint only on hover/focus-visible */
+.popover-menu-item {
+  background-color: transparent;
+  color: var(--color-foreground);
+}
+.popover-menu-item:hover,
+.popover-menu-item:focus-visible {
+  background-color: color-mix(in srgb, var(--color-foreground) 6%, transparent);
+}
+
+/* Compact visual mini-switch for menu items */
+.mini-switch-track {
+  width: 28px;
+  height: 16px;
+  padding: 2px;
+}
+.mini-switch-thumb {
+  width: 12px;
+  height: 12px;
+}
+
+/* Unified composer toolbar controls */
+.composer-ghost-control {
+  background-color: transparent;
+}
+.composer-ghost-control:hover:not(:disabled),
+.composer-ghost-control:focus-visible:not(:disabled) {
+  background-color: color-mix(in srgb, var(--color-foreground) 6%, transparent);
+}
+.composer-model-slot {
+  display: inline-flex;
+  align-items: center;
+  max-width: 190px;
+  min-width: 0;
+  flex-shrink: 1;
+  overflow: hidden;
+}
+.composer-websearch-active {
+  border-color: transparent;
+  background-color: color-mix(in srgb, var(--color-info) 12%, transparent);
+  color: var(--color-info);
+}
+.composer-websearch-active:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--color-info) 18%, transparent);
+}
+
+/* Workspace pane resize handle: invisible at rest, centered short pill on hover/focus, deeper & taller while dragging */
+.resize-handle {
+  outline: none;
+}
+.resize-handle-pill {
+  width: 4px;
+  height: 28px;
+  border-radius: var(--radius-pill);
+  opacity: 0;
+  background-color: color-mix(in srgb, var(--color-foreground) 24%, transparent);
+  transition:
+    opacity var(--motion-fast) var(--ease-standard),
+    height var(--motion-fast) var(--ease-standard),
+    background-color var(--motion-fast) var(--ease-standard),
+    box-shadow var(--motion-fast) var(--ease-standard);
+}
+.resize-handle:hover .resize-handle-pill,
+.resize-handle:focus-visible .resize-handle-pill {
+  opacity: 1;
+  height: 36px;
+}
+.resize-handle:focus-visible .resize-handle-pill {
+  background-color: color-mix(in srgb, var(--color-foreground) 40%, transparent);
+  box-shadow:
+    0 0 0 1px var(--color-workspace-bg),
+    0 0 0 2px var(--color-border-focus);
+}
+.resize-handle[data-dragging='true'] .resize-handle-pill {
+  opacity: 1;
+  height: 56px;
+  background-color: color-mix(in srgb, var(--color-foreground) 48%, transparent);
+}
+
+/* Artifact panel container query so narrow panes (e.g. 960px min window) keep all toolbar actions inside bounds */
+.artifact-panel-shell {
+  container-type: inline-size;
+}
+@container (max-width: 380px) {
+  .artifact-panel-header {
+    padding-inline: 8px;
+    gap: 4px;
+  }
+  .artifact-panel-title-btn {
+    padding-inline: 4px;
+    gap: 4px;
+  }
+  .artifact-panel-actions {
+    gap: 2px;
+  }
+  .artifact-panel-actions .artifact-compact-text-btn {
+    padding-inline: 5px;
+    font-size: 12px;
+  }
+  .artifact-panel-actions [role='radiogroup'] button,
+  .artifact-panel-actions [role='tablist'] button {
+    padding-inline: 6px;
+  }
 }

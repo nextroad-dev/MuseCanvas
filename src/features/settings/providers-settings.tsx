@@ -1,30 +1,54 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeftIcon,
   ArrowsClockwiseIcon,
+  CaretRightIcon,
   CircleNotchIcon,
   PlusIcon,
   SlidersHorizontalIcon,
   TrashIcon,
 } from '@phosphor-icons/react'
 import { ModelIcon, ProviderIcon } from '@/components/icons/provider-icon'
-import { Badge } from '@/components/ui/badge'
+import { Badge, type BadgeVariant } from '@/components/ui/badge'
 import { buttonClass, inputClass } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { Field } from '@/components/ui/field'
+import { Select } from '@/components/ui/select'
 import { controlSquare, iconSize } from '@/components/ui/size'
 import { errorText } from '@/features/chat/chat-pane'
 import { api } from '@/lib/backend'
 import { cn } from '@/lib/cn'
-import type { AppError, Model, Protocol, Provider, RemoteModel } from '@/lib/contract'
+import type {
+  AppError,
+  CapabilitySource,
+  FeatureState,
+  Model,
+  ModelCapabilities,
+  ModelProbeResult,
+  ModelSyncStatus,
+  Protocol,
+  Provider,
+  RemoteModel,
+  ToolAvailability,
+} from '@/lib/contract'
 import { findPreset, PROVIDER_PRESETS, type ProviderPreset } from '@/lib/presets'
-import { removeProvider, setProviderModels, toAppError, upsertProvider, useStore } from '@/state/store'
+import {
+  bumpCapabilitiesRevision,
+  removeProvider,
+  setProviderModels,
+  toAppError,
+  upsertProvider,
+  useStore,
+} from '@/state/store'
 import { CodexAuthCard } from './codex-auth-card'
+import { formatTimestampZh } from './backup-helpers'
+import { capabilityStateLabel, featureStateTone } from './settings-status'
 
 const PROTOCOLS: readonly { id: Protocol; label: string; defaultUrl: string; keyHint: string }[] = [
-  { id: 'openai-chat', label: 'OpenAI Chat Completions', defaultUrl: 'https://api.openai.com/v1', keyHint: 'sk-…' },
+  { id: 'openai-chat', label: 'OpenAI Chat 兼容', defaultUrl: 'https://api.openai.com/v1', keyHint: 'sk-…' },
   { id: 'openai-responses', label: 'OpenAI Responses', defaultUrl: 'https://api.openai.com/v1', keyHint: 'sk-…' },
   { id: 'anthropic', label: 'Anthropic Messages', defaultUrl: 'https://api.anthropic.com/v1', keyHint: 'sk-ant-…' },
+  { id: 'gemini', label: 'Google Gemini', defaultUrl: 'https://generativelanguage.googleapis.com/v1beta', keyHint: 'AIza…' },
 ]
 
 const protocolInfo = (p: Protocol) => PROTOCOLS.find((x) => x.id === p)
@@ -95,38 +119,26 @@ export function NewProviderPanel({
   }
 
   return (
-    <section aria-label="添加模型厂商" className="flex flex-col gap-4 rounded-card border border-border bg-surface p-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-subtitle">添加模型厂商</h2>
-          <p className="mt-1 text-xs text-muted-foreground">选择常用预置厂商快速配置，或添加自定义兼容接口。</p>
-        </div>
+    <section aria-label="添加模型厂商" className="flex flex-col gap-4">
+      <div className="flex justify-end">
         <button type="button" onClick={() => setMode({ kind: 'form', preset: null })} className={buttonClass('tonal', 'sm')}>
           <SlidersHorizontalIcon className={iconSize.sm} aria-hidden="true" />
           自定义厂商
         </button>
       </div>
 
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
         {PROVIDER_PRESETS.map((preset) => (
           <button
             key={preset.id}
             type="button"
             onClick={() => handleSelectPreset(preset)}
-            className="flex items-start gap-3 rounded-card border border-border bg-canvas p-3 text-left motion-press hover:bg-tonal-hover"
+            className="flex items-center gap-3 rounded-control border border-border bg-canvas px-3 py-2.5 text-left motion-press hover:bg-tonal-hover"
           >
-            <div className="flex h-(--control-md) w-(--control-md) shrink-0 items-center justify-center rounded-control bg-surface shadow-soft">
-              <ProviderIcon presetId={preset.id} protocol={preset.protocol} size="md" />
-            </div>
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-2">
-                <span className="truncate text-sm font-medium text-foreground">{preset.name}</span>
-                {preset.authMode === 'codex-oauth' && <Badge variant="accent">OAuth</Badge>}
-                {preset.protocol === 'gemini' && <Badge variant="neutral">待接入</Badge>}
-              </div>
-              <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">{preset.description}</p>
-            </div>
-            <PlusIcon className={cn(iconSize.sm, 'mt-1 shrink-0 text-muted-foreground')} aria-hidden="true" />
+            <ProviderIcon presetId={preset.id} protocol={preset.protocol} size="sm" />
+            <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">{preset.name}</span>
+            {preset.authMode === 'codex-oauth' && <Badge variant="accent">订阅</Badge>}
+            <PlusIcon className={cn(iconSize.xs, 'shrink-0 text-muted-foreground')} aria-hidden="true" />
           </button>
         ))}
       </div>
@@ -134,14 +146,22 @@ export function NewProviderPanel({
   )
 }
 
-export function ProviderDetailPanel({ provider }: { provider: Provider }) {
+export function ProviderDetailPanel({ provider, onAdd }: { provider: Provider; onAdd: () => void }) {
   const isCodex = provider.authMode === 'codex-oauth'
 
   return (
-    <div className="flex flex-col gap-6">
-      {isCodex && <CodexAuthCard key={`codex-${provider.id}`} provider={provider} />}
-      <ProviderForm key={provider.id} provider={provider} onSaved={() => {}} />
-      <ModelsSection key={`m-${provider.id}`} provider={provider} />
+    <div className="flex flex-col divide-y divide-border">
+      {isCodex && (
+        <div className="pb-6">
+          <CodexAuthCard key={`codex-${provider.id}`} provider={provider} />
+        </div>
+      )}
+      <div className="py-6 first:pt-0">
+        <ProviderForm key={provider.id} provider={provider} onSaved={() => {}} />
+      </div>
+      <div className="pt-6">
+        <ModelsSection key={`m-${provider.id}`} provider={provider} onAdd={onAdd} />
+      </div>
     </div>
   )
 }
@@ -228,6 +248,7 @@ function ProviderForm({
       setBaseUrl(p.baseUrl)
       setApiKey('')
       upsertProvider(p)
+      bumpCapabilitiesRevision()
       setSaved(true)
       onSaved(p)
     } catch (e) {
@@ -242,6 +263,7 @@ function ProviderForm({
     setError(null)
     try {
       upsertProvider(await api.providerClearKey(provider.id))
+      bumpCapabilitiesRevision()
     } catch (e) {
       setError(toAppError(e))
     }
@@ -253,72 +275,47 @@ function ProviderForm({
     try {
       await api.providerDelete(provider.id)
       removeProvider(provider.id)
+      bumpCapabilitiesRevision()
     } catch (e) {
       setError(toAppError(e))
     }
   }
 
   const ids = `pf-${provider?.id ?? preset?.id ?? 'new'}`
-  const status = provider ? providerStatusLabel(provider) : null
 
   return (
     <form
-      className="flex flex-col gap-4 rounded-card border border-border bg-surface p-4"
+      className="flex flex-col gap-4"
       onSubmit={(e) => {
         e.preventDefault()
         void save()
       }}
     >
-      <div className="flex items-center gap-3">
-        <div className="flex h-(--control-md) w-(--control-md) shrink-0 items-center justify-center rounded-control bg-tonal">
-          <ProviderIcon presetId={provider?.presetId ?? preset?.id} protocol={protocol} size="md" />
-        </div>
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <h2 className="truncate text-subtitle">{isNew ? (preset ? preset.name : '自定义模型厂商') : provider.name}</h2>
-            {status && <Badge variant={status.active ? 'success' : 'neutral'}>{status.text}</Badge>}
-          </div>
-          {resolvedPreset && <p className="mt-0.5 text-xs text-muted-foreground">{resolvedPreset.description}</p>}
-        </div>
-      </div>
-
       <Field label="名称" htmlFor={`${ids}-name`}>
         <input
           id={`${ids}-name`}
           value={name}
           onChange={(e) => setName(e.target.value)}
-          placeholder="例如：OpenAI、DeepSeek、公司网关"
+          placeholder="例如：OpenAI、DeepSeek"
           autoComplete="off"
           className={inputClass}
         />
       </Field>
 
-      <Field label="协议" htmlFor={`${ids}-protocol`}>
-        <select
+      <Field label="接口类型" htmlFor={`${ids}-protocol`}>
+        <Select
           id={`${ids}-protocol`}
           value={protocol}
-          onChange={(e) => changeProtocol(e.target.value as Protocol)}
-          className={inputClass}
-        >
-          {PROTOCOLS.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.label}
-            </option>
-          ))}
-          {protocol === 'gemini' && <option value="gemini">Google Gemini（协议待接入）</option>}
-          {!info && protocol !== 'gemini' && <option value={protocol}>{protocol}（暂不支持）</option>}
-        </select>
+          options={[
+            ...PROTOCOLS.map((p) => ({ value: p.id, label: p.label })),
+            ...(!info ? [{ value: protocol, label: `${protocol}（不支持）` }] : []),
+          ]}
+          onChange={(next) => changeProtocol(next as Protocol)}
+          variant="field"
+        />
       </Field>
 
-      <Field
-        label="Base URL"
-        htmlFor={`${ids}-url`}
-        hint={
-          info
-            ? `默认：${resolvedPreset?.baseUrl ?? info.defaultUrl}。兼容 OpenAI 的服务可填写其地址（通常以 /v1 结尾）。`
-            : undefined
-        }
-      >
+      <Field label="服务地址" htmlFor={`${ids}-url`}>
         <input
           id={`${ids}-url`}
           value={baseUrl}
@@ -343,7 +340,7 @@ function ProviderForm({
                 onClick={() => void clearKey()}
                 className={buttonClass('dangerGhost', 'sm', 'ml-auto h-(--control-xs) px-2 text-xs')}
               >
-                清除 Key
+                清除
               </button>
             )}
           </div>
@@ -353,13 +350,12 @@ function ProviderForm({
             value={apiKey}
             onChange={(e) => setApiKey(e.target.value)}
             placeholder={
-              !isNew && provider.hasKey ? '已设置，输入新的 Key 以替换' : (resolvedPreset?.keyHint ?? info?.keyHint ?? '')
+              !isNew && provider.hasKey ? '已设置，输入新 Key 以替换' : (resolvedPreset?.keyHint ?? info?.keyHint ?? '')
             }
             autoComplete="new-password"
             spellCheck={false}
             className={cn(inputClass, 'font-mono')}
           />
-          <p className="text-xs text-muted-foreground">Key 保存在操作系统安全凭据存储中，保存后不会再显示。</p>
         </div>
       )}
 
@@ -400,33 +396,106 @@ function ProviderForm({
 
 // ---- models
 
-function ModelsSection({ provider }: { provider: Provider }) {
+export function AddModelPage({ initialId, onNew }: { initialId?: string; onNew: () => void }) {
+  const providers = useStore((s) => s.providers)
+  const [id, setId] = useState(initialId ?? '')
+  const provider = providers.find((p) => p.id === id)
+  if (!providers.length) {
+    return (
+      <div className="flex w-full flex-1 flex-col items-center justify-center gap-3 text-center">
+        <p className="text-sm text-muted-foreground">请先添加模型厂商，再获取或手动添加模型。</p>
+        <button type="button" className={buttonClass('primary')} onClick={onNew}>添加模型厂商</button>
+      </div>
+    )
+  }
+  return (
+    <div className="flex flex-col gap-6">
+      <Field label="模型厂商" htmlFor="model-provider">
+        <Select
+          id="model-provider"
+          value={provider?.id ?? ''}
+          options={providers.map((p) => ({ value: p.id, label: p.name }))}
+          placeholder="选择模型厂商"
+          onChange={setId}
+          variant="field"
+        />
+      </Field>
+      {provider && <ModelsSection key={provider.id} provider={provider} />}
+    </div>
+  )
+}
+
+function ModelsSection({ provider, onAdd }: { provider: Provider; onAdd?: () => void }) {
+  const adding = !onAdd
+  const [saving, setSaving] = useState(false)
   const models = useStore((s) => s.models[provider.id]) ?? NO_MODELS
   const [remote, setRemote] = useState<RemoteModel[] | null>(null)
+  const [syncStatus, setSyncStatus] = useState<ModelSyncStatus | null>(null)
+  const [syncVersion, setSyncVersion] = useState(0)
   const [checked, setChecked] = useState<Set<string>>(new Set())
   const [fetching, setFetching] = useState(false)
   const [manual, setManual] = useState('')
   const [error, setError] = useState<AppError | null>(null)
+  const [expandedModelId, setExpandedModelId] = useState<string | null>(null)
+  const [refreshNotice, setRefreshNotice] = useState<string | null>(null)
+  const fetchGenRef = useRef(0)
+
+  const accountId = provider.accountMeta?.accountId ?? ''
+
+  useEffect(() => {
+    let active = true
+    const gen = ++fetchGenRef.current
+    setSyncStatus(null)
+    setRemote(null)
+    setRefreshNotice(null)
+    setError(null)
+    setExpandedModelId(null)
+    void api.providerSyncStatus(provider.id).then(
+      (status) => {
+        if (active && fetchGenRef.current === gen) setSyncStatus(status)
+      },
+      () => {},
+    )
+    return () => { active = false }
+  }, [provider.id, accountId])
 
   const existing = useMemo(() => new Set(models.map((m) => m.remoteId)), [models])
   const candidates = useMemo(() => (remote ?? []).filter((r) => !existing.has(r.remoteId)), [remote, existing])
 
   const fetchModels = async () => {
+    const gen = ++fetchGenRef.current
     setFetching(true)
     setError(null)
+    setRefreshNotice(null)
     try {
       const list = await api.providerFetchModels(provider.id)
+      if (fetchGenRef.current !== gen) return
       setRemote(list)
       setChecked(new Set())
+      setSyncVersion((v) => v + 1)
+      bumpCapabilitiesRevision()
+      setRefreshNotice(`已同步 ${list.length} 个模型`)
+      void api.providerSyncStatus(provider.id).then(
+        (status) => { if (fetchGenRef.current === gen) setSyncStatus(status) },
+        () => {},
+      )
     } catch (e) {
+      if (fetchGenRef.current !== gen) return
       setError(toAppError(e))
+      void api.providerSyncStatus(provider.id).then(
+        (status) => { if (fetchGenRef.current === gen) setSyncStatus(status) },
+        () => {},
+      )
     } finally {
-      setFetching(false)
+      if (fetchGenRef.current === gen) setFetching(false)
     }
   }
 
   const add = async (items: { remoteId: string; name?: string }[]) => {
     setError(null)
+    if (saving) return false
+    setSaving(true)
+    setRefreshNotice(null)
     const added: Model[] = []
     for (const it of items) {
       try {
@@ -435,7 +504,16 @@ function ModelsSection({ provider }: { provider: Provider }) {
         setError(toAppError(e))
       }
     }
-    if (added.length) setProviderModels(provider.id, (list) => [...list, ...added])
+    setSaving(false)
+    if (added.length) {
+      setProviderModels(provider.id, (list) => [...list, ...added])
+      setRefreshNotice(`已添加 ${added.length} 个模型`)
+      setChecked((prev) => {
+        const next = new Set(prev)
+        for (const model of added) next.delete(model.remoteId)
+        return next
+      })
+    }
     return added.length === items.length
   }
 
@@ -459,6 +537,8 @@ function ModelsSection({ provider }: { provider: Provider }) {
     try {
       await api.modelDelete(m.id)
       setProviderModels(provider.id, (list) => list.filter((x) => x.id !== m.id))
+      if (expandedModelId === m.id) setExpandedModelId(null)
+      bumpCapabilitiesRevision()
     } catch (e) {
       setError(toAppError(e))
     }
@@ -472,48 +552,105 @@ function ModelsSection({ provider }: { provider: Provider }) {
       return next
     })
 
+  const syncLabel = (() => {
+    if (!syncStatus) return null
+    if (syncStatus.source === 'remote' && syncStatus.lastSyncedAt) {
+      const timeText = formatTimestampZh(syncStatus.lastSyncedAt)
+      return syncStatus.stale
+        ? `上次同步 ${timeText}（已过期）`
+        : `上次同步 ${timeText}`
+    }
+    if (syncStatus.source === 'preset') {
+      return '预置列表'
+    }
+    return null
+  })()
+
   return (
-    <section aria-label="模型" className="flex flex-col gap-4 rounded-card border border-border bg-surface p-4">
-      <div className="flex items-center justify-between gap-3">
-        <h2 className="text-subtitle">模型</h2>
-        <button type="button" onClick={() => void fetchModels()} disabled={fetching} className={buttonClass('tonal', 'sm')}>
+    <section aria-label="模型" className="flex flex-col gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-baseline gap-2">
+          <h2 className="text-subtitle">{adding ? '从厂商获取' : '已添加模型'}</h2>
+          {syncLabel && (
+            <span className={cn('text-xs', syncStatus?.stale ? 'text-warning' : 'text-muted-foreground')}>
+              {syncLabel}
+            </span>
+          )}
+        </div>
+        {onAdd && <button type="button" className={buttonClass('primary', 'sm')} onClick={onAdd}>添加模型</button>}
+        <button type="button" onClick={() => void fetchModels()} disabled={fetching || saving} className={buttonClass('tonal', 'sm')}>
           {fetching ? (
             <CircleNotchIcon className={cn(iconSize.sm, 'motion-spin')} aria-hidden="true" />
           ) : (
             <ArrowsClockwiseIcon className={iconSize.sm} aria-hidden="true" />
           )}
-          拉取模型列表
+          {adding ? '获取模型' : '刷新模型'}
         </button>
       </div>
 
-      {models.length === 0 ? (
-        <p className="text-sm text-muted-foreground">还没有添加模型。可以从厂商拉取列表，或在下方手动填写模型 ID。</p>
+      {refreshNotice && (
+        <p role="status" className="text-xs text-success">
+          {refreshNotice}
+        </p>
+      )}
+
+      {!adding && (models.length === 0 ? (
+        <div className="flex flex-1 items-center justify-center py-8 text-center">
+          <p className="text-sm text-muted-foreground">尚未添加模型</p>
+        </div>
       ) : (
         <ul className="-mx-2 flex flex-col">
           {models.map((m) => (
-            <li key={m.id} className="group flex h-(--control-md) items-center gap-3 rounded-control px-2 hover:bg-surface-hover">
-              <ModelIcon remoteId={m.remoteId} presetId={provider.presetId} protocol={provider.protocol} size="sm" />
-              <span className="min-w-0 truncate text-sm">{m.name}</span>
-              {m.name !== m.remoteId && <span className="min-w-0 truncate font-mono text-xs text-muted-foreground">{m.remoteId}</span>}
-              <button
-                type="button"
-                onClick={() => void remove(m)}
-                aria-label={`删除模型 ${m.name}`}
-                title="删除模型"
-                className={cn(
-                  'ml-auto inline-flex items-center justify-center rounded-control text-muted-foreground motion-press hover:bg-danger-soft hover:text-danger',
-                  controlSquare.sm,
-                )}
-              >
-                <TrashIcon className={iconSize.sm} aria-hidden="true" />
-              </button>
+            <li key={m.id} className="group rounded-control px-2 hover:bg-tonal-hover">
+              <div className="flex h-(--control-md) items-center gap-3">
+                <ModelIcon
+                  remoteId={m.remoteId}
+                  modelName={m.name}
+                  presetId={provider.presetId}
+                  protocol={provider.protocol}
+                  size="sm"
+                />
+                <span className="min-w-0 truncate text-sm">{m.name}</span>
+                {m.name !== m.remoteId && <span className="min-w-0 truncate font-mono text-xs text-muted-foreground">{m.remoteId}</span>}
+                <button
+                  type="button"
+                  onClick={() => setExpandedModelId((current) => current === m.id ? null : m.id)}
+                  aria-expanded={expandedModelId === m.id}
+                  aria-label={`查看模型能力 ${m.name}`}
+                  className={cn(buttonClass('ghost', 'sm'), 'ml-auto h-(--control-sm) px-2 text-xs')}
+                >
+                  能力
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void remove(m)}
+                  aria-label={`删除模型 ${m.name}`}
+                  title="删除模型"
+                  className={cn(
+                    'inline-flex items-center justify-center rounded-control text-muted-foreground motion-press hover:bg-danger-soft hover:text-danger',
+                    controlSquare.sm,
+                  )}
+                >
+                  <TrashIcon className={iconSize.sm} aria-hidden="true" />
+                </button>
+              </div>
+              {expandedModelId === m.id && (
+                <ModelCapabilitiesPanel
+                  key={`${m.id}:${accountId}:${provider.protocol}:${provider.baseUrl}`}
+                  model={m}
+                  provider={provider}
+                  syncVersion={syncVersion}
+                  onRefreshRequested={() => void fetchModels()}
+                  refreshing={fetching}
+                />
+              )}
             </li>
           ))}
         </ul>
-      )}
+      ))}
 
-      {remote && (
-        <div className="flex flex-col gap-2 rounded-card bg-canvas p-4">
+      {adding && remote && (
+        <div className="flex flex-col gap-2 rounded-control bg-canvas p-3.5">
           <div className="flex items-center justify-between gap-2">
             <h3 className="text-sm font-medium">可添加的模型（{candidates.length}）</h3>
             {candidates.length > 0 && (
@@ -529,7 +666,7 @@ function ModelsSection({ provider }: { provider: Provider }) {
             )}
           </div>
           {candidates.length === 0 ? (
-            <p className="text-sm text-muted-foreground">拉取到的模型都已添加。</p>
+            <p className="py-4 text-center text-sm text-muted-foreground">{remote.length ? '拉取到的模型都已添加。' : '厂商未返回模型，可手动添加。'}</p>
           ) : (
             <ul className="flex max-h-64 flex-col overflow-y-auto">
               {candidates.map((c) => (
@@ -541,7 +678,13 @@ function ModelsSection({ provider }: { provider: Provider }) {
                       onChange={() => toggle(c.remoteId)}
                       className="h-(--icon-sm) w-(--icon-sm) accent-primary"
                     />
-                    <ModelIcon remoteId={c.remoteId} presetId={provider.presetId} protocol={provider.protocol} size="sm" />
+                    <ModelIcon
+                      remoteId={c.remoteId}
+                      modelName={c.name}
+                      presetId={provider.presetId}
+                      protocol={provider.protocol}
+                      size="sm"
+                    />
                     <span className="min-w-0 truncate">{c.name}</span>
                     {c.name !== c.remoteId && <span className="min-w-0 truncate font-mono text-xs text-muted-foreground">{c.remoteId}</span>}
                   </label>
@@ -553,7 +696,7 @@ function ModelsSection({ provider }: { provider: Provider }) {
             <button type="button" onClick={() => setRemote(null)} className={buttonClass('ghost', 'sm')}>
               收起
             </button>
-            <button type="button" onClick={() => void addChecked()} disabled={checked.size === 0} className={buttonClass('primary', 'sm')}>
+            <button type="button" onClick={() => void addChecked()} disabled={saving || fetching || checked.size === 0} className={buttonClass('primary', 'sm')}>
               添加所选（{checked.size}）
             </button>
           </div>
@@ -561,13 +704,12 @@ function ModelsSection({ provider }: { provider: Provider }) {
       )}
 
       {error && (
-        <p role="alert" className="rounded-control bg-danger-soft px-3 py-2 text-sm text-danger">
+        <p role="alert" className="text-xs text-danger">
           {errorText(error)}
-          {error.kind !== 'invalid' && '。拉取失败时可以在下方手动添加模型 ID。'}
         </p>
       )}
 
-      <form
+      {adding && <form
         className="flex flex-col gap-1.5"
         onSubmit={(e) => {
           e.preventDefault()
@@ -587,11 +729,341 @@ function ModelsSection({ provider }: { provider: Provider }) {
             autoComplete="off"
             className={cn(inputClass, 'font-mono')}
           />
-          <button type="submit" disabled={!manual.trim()} className={buttonClass('tonal')}>
+          <button type="submit" disabled={saving || fetching || !manual.trim()} className={buttonClass('tonal')}>
             添加
           </button>
         </div>
-      </form>
+      </form>}
     </section>
+  )
+}
+
+const OFFICIAL_CODEX_BASE_URL = 'https://chatgpt.com/backend-api/codex'
+
+const SOURCE_LABEL: Record<CapabilitySource, string> = {
+  officialRule: '官方规则',
+  providerMetadata: '厂商元数据',
+  thirdPartyCatalog: '模型能力库',
+  protocolDefault: '协议默认',
+  unknown: '暂无',
+}
+
+function badgeVariantForFeature(state: FeatureState): BadgeVariant {
+  return featureStateTone(state)
+}
+
+function normalizeEndpointUrl(url: string): string {
+  return url.trim().replace(/\/+$/, '').toLowerCase()
+}
+
+function ModelCapabilitiesPanel({
+  model,
+  provider,
+  syncVersion,
+  onRefreshRequested,
+  refreshing,
+}: {
+  model: Model
+  provider: Provider
+  syncVersion: number
+  onRefreshRequested: () => void
+  refreshing: boolean
+}) {
+  const preferences = useStore((s) => s.preferences)
+  const searchProviders = useStore((s) => s.searchProviders)
+  const capabilitiesRevision = useStore((s) => s.capabilitiesRevision)
+  const [capabilities, setCapabilities] = useState<ModelCapabilities | null>(null)
+  const [availability, setAvailability] = useState<ToolAvailability | null>(null)
+  const [probe, setProbe] = useState<ModelProbeResult | null>(null)
+  const [probeThinkingId, setProbeThinkingId] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<AppError | null>(null)
+  const reqGenRef = useRef(0)
+  const mountedRef = useRef(true)
+
+  const accountId = provider.accountMeta?.accountId ?? ''
+  const isCodex = provider.authMode === 'codex-oauth'
+  const isCodexEndpointValid = !isCodex || (
+    provider.protocol === 'openai-responses'
+    && normalizeEndpointUrl(provider.baseUrl) === OFFICIAL_CODEX_BASE_URL
+  )
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  useEffect(() => {
+    let current = true
+    const gen = ++reqGenRef.current
+    setError(null)
+    void Promise.all([
+      api.modelCapabilities(model.id),
+      api.chatToolAvailability(model.id).catch(() => null),
+    ]).then(
+      ([caps, avail]) => {
+        if (!current || !mountedRef.current || reqGenRef.current !== gen) return
+        setCapabilities(caps)
+        if (avail) setAvailability(avail)
+      },
+      (reason: unknown) => {
+        if (current && mountedRef.current && reqGenRef.current === gen) setError(toAppError(reason))
+      },
+    )
+    return () => {
+      current = false
+    }
+  }, [model.id, accountId, syncVersion, preferences, searchProviders, capabilitiesRevision])
+
+  const selectedThinking = capabilities?.thinkingOptions.find((option) => option.id === probeThinkingId)
+  const runProbe = async () => {
+    if (busy || isCodex) return
+    setBusy(true)
+    setError(null)
+    setProbe(null)
+    try {
+      const result = await api.modelProbe(model.id, selectedThinking?.setting ?? null)
+      if (mountedRef.current) setProbe(result)
+    } catch (reason) {
+      if (mountedRef.current) setError(toAppError(reason))
+    } finally {
+      if (mountedRef.current) setBusy(false)
+    }
+  }
+
+  const capabilityRows = capabilities
+    ? [
+        {
+          key: 'chat',
+          label: '对话',
+          badge: capabilities.isChatModel === 'supported' ? '已支持' : '不支持',
+          variant: (capabilities.isChatModel === 'supported' ? 'success' : 'neutral') as BadgeVariant,
+        },
+        {
+          key: 'thinking',
+          label: '思考等级',
+          badge: capabilities.thinkingOptions.length > 0
+            ? capabilities.thinkingOptions.map((o) => o.label).join(' / ')
+            : capabilities.details.thinking.state === 'supported'
+              ? '内置开启'
+              : capabilities.details.thinking.state === 'unsupported'
+                ? '不支持'
+                : '未知',
+          variant: (capabilities.thinkingOptions.length > 0 || capabilities.details.thinking.state === 'supported'
+            ? 'success'
+            : capabilities.details.thinking.state === 'unsupported'
+              ? 'neutral'
+              : 'warning') as BadgeVariant,
+        },
+        {
+          key: 'tools',
+          label: '工具调用',
+          badge: capabilities.isChatModel === 'unsupported'
+            ? '不支持'
+            : capabilities.toolCalling === 'unknown'
+              ? '未知 · 可尝试'
+              : capabilityStateLabel(capabilities.toolCalling),
+          variant: (capabilities.isChatModel === 'unsupported' || capabilities.toolCalling === 'unsupported'
+            ? 'neutral'
+            : capabilities.toolCalling === 'supported'
+              ? 'success'
+              : 'warning') as BadgeVariant,
+        },
+        {
+          key: 'context',
+          label: '上下文窗口',
+          badge: capabilities.contextTokens ? `${capabilities.contextTokens.toLocaleString()} tokens` : '未知',
+          variant: (capabilities.contextTokens ? 'neutral' : 'warning') as BadgeVariant,
+        },
+        {
+          key: 'output',
+          label: '最大输出',
+          badge: capabilities.maxOutputTokens ? `${capabilities.maxOutputTokens.toLocaleString()} tokens` : '未知',
+          variant: (capabilities.maxOutputTokens ? 'neutral' : 'warning') as BadgeVariant,
+        },
+      ]
+    : []
+
+  const featureRows = [
+    {
+      key: 'artifact',
+      label: 'Artifact',
+      status: availability?.artifactStatus ?? null,
+    },
+    {
+      key: 'webSearch',
+      label: '联网检索',
+      status: availability?.webSearchStatus ?? null,
+    },
+    {
+      key: 'mcp',
+      label: 'MCP',
+      status: availability?.mcpStatus ?? null,
+    },
+  ]
+
+  const rawRows = capabilities
+    ? [
+        { label: '流式输出', detail: capabilities.details.streaming },
+        { label: '系统指令', detail: capabilities.details.systemInstruction },
+        { label: '工具调用', detail: capabilities.details.toolCalling },
+        {
+          label: '图像输入（视觉）',
+          detail: capabilities.details.vision ?? {
+            state: capabilities.vision ?? 'unknown',
+            source: 'unknown' as const,
+            reason: '未提供图像输入能力详情；默认不发送图像。',
+          },
+        },
+        { label: '温度参数', detail: capabilities.details.temperature },
+        { label: '思考控制', detail: capabilities.details.thinking },
+      ]
+    : []
+
+  return (
+    <div className="mb-2 flex flex-col gap-3 rounded-control border border-border bg-canvas p-3.5">
+      {capabilities ? (
+        <>
+          {capabilities.isChatModel === 'unsupported' && (
+            <p role="alert" className="text-xs text-warning">
+              非对话模型，不支持对话或工具调用。
+            </p>
+          )}
+          {isCodex && !isCodexEndpointValid && (
+            <p role="alert" className="text-xs text-warning">
+              当前地址非官方 Codex 端点，为保护订阅凭据请使用官方地址。
+            </p>
+          )}
+          {isCodex && isCodexEndpointValid && !provider.hasKey && (
+            <p className="text-xs text-warning">
+              请先登录 ChatGPT / Codex 账号。
+            </p>
+          )}
+          {capabilities.refreshError && (
+            <p role="alert" className="text-xs text-warning">
+              刷新失败：{capabilities.refreshError}
+            </p>
+          )}
+
+          {/* Section 1: Model capabilities */}
+          <dl className="flex flex-col divide-y divide-border text-xs">
+            {capabilityRows.map((row) => (
+              <div
+                key={row.key}
+                className="flex flex-wrap items-center justify-between gap-2 py-2 first:pt-0 last:pb-0"
+              >
+                <dt className="font-medium text-foreground">{row.label}</dt>
+                <dd className="m-0 flex shrink-0 items-center gap-2">
+                  <Badge variant={row.variant}>{row.badge}</Badge>
+                </dd>
+              </div>
+            ))}
+          </dl>
+
+          {/* Section 2: Current available features */}
+          <div className="flex flex-col gap-1 border-t border-border pt-2.5">
+            <h4 className="text-xs font-medium text-muted-foreground">当前可用功能</h4>
+            <dl className="flex flex-col divide-y divide-border text-xs">
+              {featureRows.map((row) => (
+                <div
+                  key={row.key}
+                  className="flex flex-wrap items-center justify-between gap-2 py-2 last:pb-0"
+                >
+                  <dt className="font-medium text-foreground">{row.label}</dt>
+                  <dd className="m-0 flex shrink-0 items-center gap-2">
+                    <Badge variant={row.status ? badgeVariantForFeature(row.status.state) : 'neutral'}>
+                      {row.status?.label ?? '读取中'}
+                    </Badge>
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          </div>
+
+          {/* Section 3: Single details disclosure for technical metadata & diagnostics */}
+          <details className="group border-t border-border pt-2.5 text-xs">
+            <summary className="flex cursor-pointer list-none items-center gap-1 font-medium text-muted-foreground hover:text-foreground">
+              <CaretRightIcon className={cn(iconSize.xs, 'transition-transform group-open:rotate-90')} aria-hidden="true" />
+              详细信息
+            </summary>
+            <div className="mt-2.5 flex flex-col gap-2.5">
+              <dl className="flex flex-col gap-1.5">
+                {rawRows.map((row) => (
+                  <div key={row.label} className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <dt className="font-medium text-foreground">{row.label}</dt>
+                      <dd className="m-0 text-muted-foreground">{row.detail.reason}</dd>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {row.detail.source !== 'unknown' && (
+                        <span className="text-muted-foreground">{SOURCE_LABEL[row.detail.source]}</span>
+                      )}
+                      <Badge variant={row.detail.state === 'supported' ? 'success' : row.detail.state === 'unsupported' ? 'neutral' : 'warning'}>
+                        {capabilityStateLabel(row.detail.state)}
+                      </Badge>
+                    </div>
+                  </div>
+                ))}
+              </dl>
+              <p className="text-muted-foreground">
+                接口：{provider.protocol} · 认证：{isCodex ? 'Codex 订阅' : 'API Key'} · 规则 {capabilities.ruleVersion}
+                {capabilities.metadataFetchedAt ? ` · 同步于 ${formatTimestampZh(capabilities.metadataFetchedAt)}` : ''}
+              </p>
+              <p className="font-mono text-muted-foreground">{model.remoteId}</p>
+              <p className="text-muted-foreground">{capabilities.evidence}</p>
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={onRefreshRequested}
+                  disabled={refreshing}
+                  className={buttonClass('ghost', 'sm', 'h-(--control-xs) px-2 text-xs')}
+                >
+                  <ArrowsClockwiseIcon className={cn(iconSize.xs, refreshing && 'motion-spin')} aria-hidden="true" />
+                  刷新元数据
+                </button>
+                {!isCodex && capabilities.thinkingOptions.length > 0 && (
+                  <Select
+                    aria-label={`思考控制测试档位 ${model.name}`}
+                    value={probeThinkingId}
+                    options={[
+                      { value: '', label: '默认档位' },
+                      ...capabilities.thinkingOptions.map((option) => ({ value: option.id, label: option.label })),
+                    ]}
+                    onChange={(next) => setProbeThinkingId(next)}
+                    variant="compact"
+                    menuWidth="auto"
+                    className="min-w-28"
+                  />
+                )}
+                {!isCodex && (
+                  <button
+                    type="button"
+                    onClick={() => void runProbe()}
+                    disabled={busy}
+                    className={buttonClass('tonal', 'sm', 'h-(--control-xs) px-2 text-xs')}
+                  >
+                    {busy && <CircleNotchIcon className={cn(iconSize.xs, 'motion-spin')} aria-hidden="true" />}
+                    测试文本输出（可能计费）
+                  </button>
+                )}
+              </div>
+            </div>
+          </details>
+
+          {probe && (
+            <p role="status" className="text-xs text-foreground">
+              {probe.requestAccepted ? '请求已接受' : '请求未接受'} · {probe.responseTextObserved ? '收到输出' : '未收到输出'} · {probe.durationMs} ms
+            </p>
+          )}
+        </>
+      ) : (
+        <p role={error ? 'alert' : 'status'} className="text-xs text-muted-foreground">
+          {error ? errorText(error) : '正在读取…'}
+        </p>
+      )}
+      {error && capabilities && <p role="alert" className="text-xs text-danger">{errorText(error)}</p>}
+    </div>
   )
 }

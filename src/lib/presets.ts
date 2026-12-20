@@ -52,7 +52,7 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
     protocol: 'gemini',
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
     authMode: 'api-key',
-    description: 'Google Gemini 系列模型（协议待接入）',
+    description: 'Google Gemini 原生 generateContent / streaming 接口',
     keyHint: 'AIza...',
   },
   {
@@ -136,5 +136,6 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
 
 export function findPreset(presetId: string | null | undefined): ProviderPreset | undefined {
   if (!presetId) return undefined
-  return PROVIDER_PRESETS.find((p) => p.id === presetId)
+  const normalized = presetId === 'openai-codex' ? 'codex' : presetId
+  return PROVIDER_PRESETS.find((p) => p.id === normalized)
 }

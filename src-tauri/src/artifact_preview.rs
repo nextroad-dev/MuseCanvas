@@ -1,0 +1,332 @@
+//! Read-only in-memory preview channel for HTML Artifacts.
+//!
+//! Preview documents are served from the app's own `musecanvas-artifact` custom protocol,
+//! so the preview iframe gets its own origin and its own Content-Security-Policy instead of
+//! inheriting the main window policy (which forbids inline scripts).
+//!
+//! The address of that origin is platform specific (see [`preview_url`]): Windows and Android
+//! serve custom protocols from `http://musecanvas-artifact.localhost/<id>`, every other
+//! platform from `musecanvas-artifact://localhost/<id>`.
+//!
+//! Security invariants of this channel:
+//! - Only documents registered by the frontend during this process are served.
+//! - Nothing is read from disk and no application data is ever served here.
+//! - Every response carries the preview CSP plus `nosniff` / `no-referrer` / `no-store`.
+//! - The iframe that embeds it must use `sandbox="allow-scripts"` **without**
+//!   `allow-same-origin`, so preview scripts can never reach app storage or IPC.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use tauri::http::{Method, Request, Response, StatusCode, Uri};
+use uuid::Uuid;
+
+use crate::contract::{AppError, AppResult};
+
+pub const ARTIFACT_PREVIEW_SCHEME: &str = "musecanvas-artifact";
+
+/// Content-Security-Policy sent with every preview document. Scripts and external
+/// resources are allowed on purpose (user-approved); same-origin access is not.
+pub const ARTIFACT_PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' https:; style-src 'unsafe-inline' https:; img-src https: data: blob:; font-src https: data:; media-src https: data: blob:; connect-src https:; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
+
+const MAX_ENTRIES: usize = 64;
+const MAX_HTML_BYTES: usize = 8 * 1024 * 1024;
+const ENTRY_TTL: Duration = Duration::from_secs(30 * 60);
+
+struct Entry {
+    html: String,
+    created_at: Instant,
+}
+
+/// Process-local registry of preview documents. Kept in memory only.
+#[derive(Default)]
+pub struct Registry {
+    entries: HashMap<String, Entry>,
+}
+
+impl Registry {
+    pub fn register(&mut self, html: String, now: Instant) -> AppResult<String> {
+        if html.trim().is_empty() {
+            return Err(AppError::invalid("预览内容为空。"));
+        }
+        if html.len() > MAX_HTML_BYTES {
+            return Err(AppError::invalid("预览内容过大，无法在内存中预览。"));
+        }
+        self.prune_expired(now);
+        while self.entries.len() >= MAX_ENTRIES {
+            self.evict_oldest();
+        }
+        let id = Uuid::now_v7().to_string();
+        self.entries.insert(
+            id.clone(),
+            Entry {
+                html,
+                created_at: now,
+            },
+        );
+        Ok(id)
+    }
+
+    pub fn release(&mut self, id: &str) {
+        self.entries.remove(id);
+    }
+
+    pub fn lookup(&mut self, id: &str, now: Instant) -> Option<String> {
+        self.prune_expired(now);
+        self.entries.get(id).map(|entry| entry.html.clone())
+    }
+
+    pub fn respond(&mut self, request: &Request<Vec<u8>>, now: Instant) -> Response<Vec<u8>> {
+        if request.method() != Method::GET {
+            return text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+        }
+        let Some(id) = id_from_uri(request.uri()) else {
+            return text_response(StatusCode::NOT_FOUND, "not found");
+        };
+        match self.lookup(&id, now) {
+            Some(html) => build_response(StatusCode::OK, html.into_bytes(), "text/html; charset=utf-8"),
+            None => text_response(StatusCode::NOT_FOUND, "not found"),
+        }
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        self.entries
+            .retain(|_, entry| now.saturating_duration_since(entry.created_at) < ENTRY_TTL);
+    }
+
+    fn evict_oldest(&mut self) {
+        let oldest = self
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.created_at)
+            .map(|(id, _)| id.clone());
+        if let Some(id) = oldest {
+            self.entries.remove(&id);
+        }
+    }
+}
+
+fn global_registry() -> &'static Mutex<Registry> {
+    static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(Registry::default()))
+}
+
+fn with_registry<T>(f: impl FnOnce(&mut Registry) -> T) -> AppResult<T> {
+    let mut guard = global_registry()
+        .lock()
+        .map_err(|_| AppError::internal("预览注册表不可用。"))?;
+    Ok(f(&mut guard))
+}
+
+/// Registers a preview document and returns the id used by the preview URL.
+pub fn register(html: String) -> AppResult<String> {
+    with_registry(|registry| registry.register(html, Instant::now()))?
+}
+
+/// Address the preview iframe must load for `id` on the current platform.
+///
+/// WebView2 (Windows) and Android cannot navigate to a non-standard scheme, so wry serves
+/// custom protocols from `http://<scheme>.localhost/<path>` and rewrites the request back to
+/// `<scheme>://localhost/<path>` before it reaches this handler. Other platforms load
+/// `<scheme>://localhost/<path>` directly.
+pub fn preview_url(id: &str) -> String {
+    if cfg!(windows) || cfg!(target_os = "android") {
+        format!("http://{ARTIFACT_PREVIEW_SCHEME}.localhost/{id}")
+    } else {
+        format!("{ARTIFACT_PREVIEW_SCHEME}://localhost/{id}")
+    }
+}
+
+/// Drops a previously registered preview document.
+pub fn release(id: &str) {
+    let _ = with_registry(|registry| registry.release(id));
+}
+
+/// Builds the protocol response for a preview request.
+pub fn respond(request: &Request<Vec<u8>>) -> Response<Vec<u8>> {
+    match with_registry(|registry| registry.respond(request, Instant::now())) {
+        Ok(response) => response,
+        Err(_) => text_response(StatusCode::INTERNAL_SERVER_ERROR, "preview unavailable"),
+    }
+}
+
+/// Extracts the document id from the request path.
+///
+/// The host is never used as an id: wry rewrites Windows/Android requests to
+/// `<scheme>://localhost/<id>`, and rejecting host-only requests keeps arbitrary hosts
+/// from being treated as document ids.
+fn id_from_uri(uri: &Uri) -> Option<String> {
+    let path = uri.path().trim_matches('/');
+    if path.is_empty() || path.contains('/') {
+        return None;
+    }
+    Some(path.to_owned())
+}
+
+fn build_response(status: StatusCode, body: Vec<u8>, content_type: &'static str) -> Response<Vec<u8>> {
+    Response::builder()
+        .status(status)
+        .header("content-type", content_type)
+        .header("content-security-policy", ARTIFACT_PREVIEW_CSP)
+        .header("x-content-type-options", "nosniff")
+        .header("referrer-policy", "no-referrer")
+        .header("cache-control", "no-store")
+        .body(body)
+        .unwrap_or_else(|_| Response::new(Vec::new()))
+}
+
+fn text_response(status: StatusCode, body: &'static str) -> Response<Vec<u8>> {
+    build_response(status, body.as_bytes().to_vec(), "text/plain; charset=utf-8")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(method: Method, uri: &str) -> Request<Vec<u8>> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(Vec::new())
+            .expect("request builds")
+    }
+
+    fn header_value(response: &Response<Vec<u8>>, name: &str) -> String {
+        response
+            .headers()
+            .get(name)
+            .map(|value| value.to_str().unwrap_or_default().to_owned())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn registered_document_is_served_verbatim_with_preview_csp() {
+        let mut registry = Registry::default();
+        let now = Instant::now();
+        let html = "<!doctype html><p>hi</p><script>document.title='ok'</script>".to_owned();
+        let id = registry.register(html.clone(), now).expect("registers");
+
+        let response = registry.respond(
+            &request(Method::GET, &format!("musecanvas-artifact://localhost/{id}")),
+            now,
+        );
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.body(), html.as_bytes());
+        assert_eq!(header_value(&response, "content-type"), "text/html; charset=utf-8");
+        assert_eq!(header_value(&response, "content-security-policy"), ARTIFACT_PREVIEW_CSP);
+        assert_eq!(header_value(&response, "x-content-type-options"), "nosniff");
+        assert_eq!(header_value(&response, "referrer-policy"), "no-referrer");
+        assert_eq!(header_value(&response, "cache-control"), "no-store");
+    }
+
+    #[test]
+    fn unknown_and_nested_ids_are_not_found() {
+        let mut registry = Registry::default();
+        let now = Instant::now();
+        for uri in [
+            "musecanvas-artifact://localhost/does-not-exist",
+            "musecanvas-artifact://localhost/a/b",
+            "musecanvas-artifact://localhost/",
+            "musecanvas-artifact://not-an-id",
+        ] {
+            let response = registry.respond(&request(Method::GET, uri), now);
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "uri {uri}");
+        }
+    }
+
+    #[test]
+    fn windows_and_android_workaround_uris_resolve_by_path() {
+        let mut registry = Registry::default();
+        let now = Instant::now();
+        let id = registry
+            .register("<p>hi</p>".to_owned(), now)
+            .expect("registers");
+        for uri in [
+            format!("musecanvas-artifact://localhost/{id}"),
+            format!("http://musecanvas-artifact.localhost/{id}"),
+            format!("https://musecanvas-artifact.localhost/{id}"),
+        ] {
+            let response = registry.respond(&request(Method::GET, &uri), now);
+            assert_eq!(response.status(), StatusCode::OK, "uri {uri}");
+        }
+    }
+
+    #[test]
+    fn preview_url_uses_the_platform_origin() {
+        let id = "0190f0aa-0000-7000-8000-000000000000";
+        let url = preview_url(id);
+        if cfg!(windows) || cfg!(target_os = "android") {
+            assert_eq!(url, format!("http://musecanvas-artifact.localhost/{id}"));
+        } else {
+            assert_eq!(url, format!("musecanvas-artifact://localhost/{id}"));
+        }
+    }
+
+    #[test]
+    fn non_get_methods_are_rejected() {
+        let mut registry = Registry::default();
+        let now = Instant::now();
+        let id = registry.register("<p>hi</p>".to_owned(), now).expect("registers");
+        let response = registry.respond(
+            &request(Method::POST, &format!("musecanvas-artifact://localhost/{id}")),
+            now,
+        );
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    #[test]
+    fn empty_and_oversized_documents_are_rejected() {
+        let mut registry = Registry::default();
+        let now = Instant::now();
+        assert!(registry.register("   ".to_owned(), now).is_err());
+        let oversized = "x".repeat(MAX_HTML_BYTES + 1);
+        assert!(registry.register(oversized, now).is_err());
+        assert!(registry.entries.is_empty());
+    }
+
+    #[test]
+    fn released_ids_stop_resolving() {
+        let mut registry = Registry::default();
+        let now = Instant::now();
+        let id = registry.register("<p>hi</p>".to_owned(), now).expect("registers");
+        registry.release(&id);
+        assert!(registry.lookup(&id, now).is_none());
+    }
+
+    #[test]
+    fn expired_entries_are_pruned() {
+        let mut registry = Registry::default();
+        let now = Instant::now();
+        let id = registry.register("<p>hi</p>".to_owned(), now).expect("registers");
+        let later = now + ENTRY_TTL + Duration::from_secs(1);
+        assert!(registry.lookup(&id, later).is_none());
+        assert!(registry.entries.is_empty());
+    }
+
+    #[test]
+    fn registry_never_exceeds_max_entries() {
+        let mut registry = Registry::default();
+        let now = Instant::now();
+        let mut ids = Vec::new();
+        for index in 0..(MAX_ENTRIES + 5) {
+            ids.push(
+                registry
+                    .register(
+                        format!("<p>{index}</p>"),
+                        now + Duration::from_millis(index as u64),
+                    )
+                    .expect("registers"),
+            );
+        }
+        assert_eq!(registry.entries.len(), MAX_ENTRIES);
+        // The five oldest documents were evicted; the newest ones still resolve.
+        for id in &ids[..5] {
+            assert!(registry.lookup(id, now).is_none());
+        }
+        for id in &ids[5..] {
+            assert!(registry.lookup(id, now).is_some());
+        }
+    }
+}

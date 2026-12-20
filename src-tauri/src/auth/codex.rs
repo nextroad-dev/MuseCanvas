@@ -222,15 +222,21 @@ async fn post_token_form(
         .await
         .map_err(|e| AppError::new(ErrorKind::Network, format!("OAuth request failed: {e}")))?;
     let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| AppError::new(ErrorKind::Network, format!("OAuth response read failed: {e}")))?;
+    let text = resp.text().await.map_err(|e| {
+        AppError::new(
+            ErrorKind::Network,
+            format!("OAuth response read failed: {e}"),
+        )
+    })?;
     if !status.is_success() {
         return Err(oauth_http_error(status.as_u16(), &text));
     }
-    serde_json::from_str(&text)
-        .map_err(|e| AppError::new(ErrorKind::Provider, format!("invalid OAuth token JSON: {e}")))
+    serde_json::from_str(&text).map_err(|e| {
+        AppError::new(
+            ErrorKind::Provider,
+            format!("invalid OAuth token JSON: {e}"),
+        )
+    })
 }
 
 fn lock_db(state: &AppState) -> AppResult<std::sync::MutexGuard<'_, rusqlite::Connection>> {
@@ -290,7 +296,11 @@ fn persist_codex_login(
         }
         return Err(e);
     }
-    if let Some(rt) = tokens.refresh_token.as_deref().filter(|s| !s.trim().is_empty()) {
+    if let Some(rt) = tokens
+        .refresh_token
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
         if let Err(e) = state.creds.set(&codex_refresh_key(&rec.id), rt) {
             if created_new {
                 let _ = state.creds.delete(&codex_access_key(&rec.id));
@@ -303,6 +313,20 @@ fn persist_codex_login(
         }
     }
 
+    let prev_account_id = rec
+        .account_meta
+        .as_ref()
+        .and_then(|m| m.account_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let new_account_id = meta
+        .account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
     let updated = {
         let conn = lock_db(state)?;
         let updated = repo::provider::set_account_meta(&conn, &rec.id, Some(&meta))?;
@@ -314,10 +338,18 @@ fn persist_codex_login(
         updated
     };
 
+    if !created_new && (prev_account_id != new_account_id || new_account_id.is_none()) {
+        if new_account_id.is_none() {
+            state.model_meta_cache.clear_provider(&updated.id);
+        }
+    }
+
     Ok(updated.into_provider(true))
 }
 
-fn parse_callback_query(callback_url: &str) -> AppResult<(Option<String>, Option<String>, Option<String>)> {
+fn parse_callback_query(
+    callback_url: &str,
+) -> AppResult<(Option<String>, Option<String>, Option<String>)> {
     let url = Url::parse(callback_url)
         .map_err(|e| AppError::invalid(format!("invalid callback URL: {e}")))?;
     let mut code = None;
@@ -416,6 +448,19 @@ async fn finish_login_from_url(
         }
     };
 
+    let had_models_before = {
+        let conn = lock_db(state)?;
+        let existing_id = match pending_provider_id.as_deref() {
+            Some(pid) => Some(pid.to_owned()),
+            None => repo::provider::find_by_preset(&conn, CODEX_PRESET_ID)?.map(|r| r.id),
+        };
+        match existing_id {
+            Some(pid) => !repo::model::list_for_provider(&conn, &pid)?.is_empty(),
+            None => false,
+        }
+    };
+
+    let access_for_sync = tokens.access_token.clone();
     let provider = match persist_codex_login(state, &cfg, pending_provider_id.as_deref(), tokens) {
         Ok(p) => p,
         Err(e) => {
@@ -423,6 +468,61 @@ async fn finish_login_from_url(
             return Err(e);
         }
     };
+
+    let mut synced_remote = false;
+    if !had_models_before {
+        let adapter_cfg = crate::provider::ProviderConfig {
+            protocol: provider.protocol,
+            base_url: provider.base_url.clone(),
+            api_key: access_for_sync,
+            auth_mode: AuthMode::CodexOAuth,
+            account_id: provider
+                .account_meta
+                .as_ref()
+                .and_then(|m| m.account_id.clone()),
+        };
+        if let Ok(adapter) = crate::provider::adapter_for(adapter_cfg, state.http.clone()) {
+            if let Ok(Ok(remote_models)) =
+                tokio::time::timeout(Duration::from_secs(8), adapter.list_models()).await
+            {
+                if !remote_models.is_empty() {
+                    if let Ok(conn) = lock_db(state) {
+                        if let Ok(rec) = repo::provider::get(&conn, &provider.id) {
+                            let _ = crate::provider::capabilities::store_remote_metadata(
+                                &conn,
+                                &state.model_meta_cache,
+                                &rec,
+                                &remote_models,
+                                repo::now_ms(),
+                            );
+                        }
+                        if let Ok(existing) = repo::model::list_for_provider(&conn, &provider.id) {
+                            for m in existing {
+                                let _ = repo::model::delete(&conn, &m.id);
+                            }
+                            for rm in remote_models {
+                                let _ =
+                                    repo::model::add(&conn, &provider.id, &rm.remote_id, &rm.name);
+                            }
+                        }
+                        synced_remote = true;
+                    }
+                }
+            }
+        }
+        if !synced_remote {
+            if let Ok(conn) = lock_db(state) {
+                if let Ok(rec) = repo::provider::get(&conn, &provider.id) {
+                    let _ = crate::provider::capabilities::record_preset_sync(
+                        &conn,
+                        &rec,
+                        repo::now_ms(),
+                        None,
+                    );
+                }
+            }
+        }
+    }
 
     if let Ok(mut logins) = state.codex_logins.lock() {
         if let Some(pending) = logins.get_mut(login_id) {
@@ -453,11 +553,7 @@ fn loopback_port(redirect_uri: &str) -> u16 {
         .unwrap_or(1455)
 }
 
-async fn write_html_response(
-    stream: &mut tokio::net::TcpStream,
-    status: &str,
-    body_html: &str,
-) {
+async fn write_html_response(stream: &mut tokio::net::TcpStream, status: &str, body_html: &str) {
     let resp = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_html}",
         body_html.len()
@@ -564,7 +660,12 @@ pub async fn run_loopback_listener(
         let first_line = req_text.lines().next().unwrap_or("");
         let path_and_query = first_line.split_whitespace().nth(1).unwrap_or("/");
         if !path_and_query.starts_with("/auth/callback") {
-            write_html_response(&mut stream, "404 Not Found", "<html><body>Not Found</body></html>").await;
+            write_html_response(
+                &mut stream,
+                "404 Not Found",
+                "<html><body>Not Found</body></html>",
+            )
+            .await;
             continue;
         }
 
@@ -632,11 +733,18 @@ pub fn cancel_login(state: &AppState, login_id: &str) -> AppResult<()> {
     Ok(())
 }
 
-/// Deletes Codex OAuth tokens and clears `account_meta` for `provider_id`.
+/// Deletes Codex OAuth tokens, clears cached metadata for this provider,
+/// and clears `account_meta`.
 pub fn logout(state: &AppState, provider_id: &str) -> AppResult<Provider> {
     state.creds.delete(&codex_access_key(provider_id))?;
     state.creds.delete(&codex_refresh_key(provider_id))?;
-    let rec = repo::provider::set_account_meta(&*lock_db(state)?, provider_id, None)?;
+    let conn = lock_db(state)?;
+    crate::provider::capabilities::clear_metadata_for_provider(
+        &conn,
+        &state.model_meta_cache,
+        provider_id,
+    )?;
+    let rec = repo::provider::set_account_meta(&conn, provider_id, None)?;
     Ok(rec.into_provider(false))
 }
 
@@ -710,26 +818,48 @@ pub async fn ensure_valid_codex_token(
     );
     let prev = existing_meta.as_ref();
     let merged_meta = AccountMeta {
-        email: parsed_meta.email.or_else(|| prev.and_then(|m| m.email.clone())),
+        email: parsed_meta
+            .email
+            .or_else(|| prev.and_then(|m| m.email.clone())),
         plan_type: parsed_meta
             .plan_type
             .or_else(|| prev.and_then(|m| m.plan_type.clone())),
         account_id: parsed_meta
             .account_id
             .or_else(|| prev.and_then(|m| m.account_id.clone())),
-        expires_at: parsed_meta.expires_at.or_else(|| prev.and_then(|m| m.expires_at)),
+        expires_at: parsed_meta
+            .expires_at
+            .or_else(|| prev.and_then(|m| m.expires_at)),
     };
 
     state
         .creds
         .set(&codex_access_key(provider_id), &tokens.access_token)?;
-    if let Some(rt) = tokens.refresh_token.as_deref().filter(|s| !s.trim().is_empty()) {
+    if let Some(rt) = tokens
+        .refresh_token
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
         state.creds.set(&codex_refresh_key(provider_id), rt)?;
     }
+
+    let prev_account_id = prev
+        .and_then(|m| m.account_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let next_account_id = merged_meta
+        .account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
     {
         let conn = lock_db(state)?;
         repo::provider::set_account_meta(&conn, provider_id, Some(&merged_meta))?;
+    }
+
+    if prev_account_id != next_account_id {
+        state.model_meta_cache.clear_provider(provider_id);
     }
 
     Ok((tokens.access_token, merged_meta.account_id))
@@ -738,9 +868,7 @@ pub async fn ensure_valid_codex_token(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::contract::{
-        ChatEvent, InMemoryCredentialStore, MessageRole, MessageStatus,
-    };
+    use crate::contract::{ChatEvent, InMemoryCredentialStore, MessageRole, MessageStatus};
     use crate::provider::{adapter_for, ChatMessage, ChatRequest, ProviderConfig};
     use crate::runtime;
     use axum::body::Body;
@@ -901,7 +1029,10 @@ mod tests {
             .unwrap()
             .1
             .into_owned();
-        let callback = format!("{}?code=auth-code-123&state={}", started.redirect_uri, state_param);
+        let callback = format!(
+            "{}?code=auth-code-123&state={}",
+            started.redirect_uri, state_param
+        );
 
         let resp = reqwest::Client::builder()
             .no_proxy()
@@ -922,26 +1053,44 @@ mod tests {
         assert_eq!(provider.auth_mode, AuthMode::CodexOAuth);
         assert!(provider.has_key);
         assert_eq!(
-            provider.account_meta.as_ref().and_then(|m| m.account_id.as_deref()),
+            provider
+                .account_meta
+                .as_ref()
+                .and_then(|m| m.account_id.as_deref()),
             Some("acct_mock_1")
         );
         assert_eq!(
-            state.creds.get(&codex_access_key(&provider.id)).unwrap().as_deref(),
+            state
+                .creds
+                .get(&codex_access_key(&provider.id))
+                .unwrap()
+                .as_deref(),
             Some("initial-access")
         );
         assert_eq!(
-            state.creds.get(&codex_refresh_key(&provider.id)).unwrap().as_deref(),
+            state
+                .creds
+                .get(&codex_refresh_key(&provider.id))
+                .unwrap()
+                .as_deref(),
             Some("initial-refresh")
         );
 
-        let models = repo::model::list_for_provider(&lock_db(&state).unwrap(), &provider.id).unwrap();
+        let models =
+            repo::model::list_for_provider(&lock_db(&state).unwrap(), &provider.id).unwrap();
         assert_eq!(models.len(), 4);
 
         let logged_out = logout(&state, &provider.id).unwrap();
         assert!(!logged_out.has_key);
         assert_eq!(logged_out.account_meta, None);
-        assert_eq!(state.creds.get(&codex_access_key(&provider.id)).unwrap(), None);
-        assert_eq!(state.creds.get(&codex_refresh_key(&provider.id)).unwrap(), None);
+        assert_eq!(
+            state.creds.get(&codex_access_key(&provider.id)).unwrap(),
+            None
+        );
+        assert_eq!(
+            state.creds.get(&codex_refresh_key(&provider.id)).unwrap(),
+            None
+        );
     }
 
     #[tokio::test]
@@ -1022,8 +1171,14 @@ mod tests {
             };
             repo::provider::set_account_meta(&conn, &p.id, Some(&expired_meta)).unwrap()
         };
-        state.creds.set(&codex_access_key(&provider.id), "stale-access").unwrap();
-        state.creds.set(&codex_refresh_key(&provider.id), "old-refresh").unwrap();
+        state
+            .creds
+            .set(&codex_access_key(&provider.id), "stale-access")
+            .unwrap();
+        state
+            .creds
+            .set(&codex_refresh_key(&provider.id), "old-refresh")
+            .unwrap();
 
         let (r1, r2) = tokio::join!(
             ensure_valid_codex_token(&state, &cfg, &provider.id, false),
@@ -1083,8 +1238,14 @@ mod tests {
             (p, m, msg.id)
         };
 
-        state.creds.set(&codex_access_key(&provider.id), "stale-access").unwrap();
-        state.creds.set(&codex_refresh_key(&provider.id), "refresh-1").unwrap();
+        state
+            .creds
+            .set(&codex_access_key(&provider.id), "stale-access")
+            .unwrap();
+        state
+            .creds
+            .set(&codex_refresh_key(&provider.id), "refresh-1")
+            .unwrap();
 
         let initial_cfg = ProviderConfig {
             protocol: Protocol::OpenAiResponses,
@@ -1100,9 +1261,16 @@ mod tests {
             messages: vec![ChatMessage {
                 role: MessageRole::User,
                 content: "hello".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_call_name: None,
+                images: Vec::new(),
             }],
+            tools: Vec::new(),
             temperature: None,
             max_tokens: None,
+            thinking: None,
+            reasoning_summary: crate::contract::ReasoningSummaryMode::Off,
         };
 
         let mut events = Vec::new();
@@ -1111,7 +1279,7 @@ mod tests {
         let cfg_clone = cfg.clone();
         let mut retry_cfg = initial_cfg;
         let outcome = runtime::run_stream_with_retry(
-            &state.db,
+            state.db.as_ref(),
             adapter.as_ref(),
             &assistant_msg_id,
             req,
@@ -1155,7 +1323,9 @@ mod tests {
             }
         }
 
-        let creds = Arc::new(ChunkedStore::new(WinLimited(InMemoryCredentialStore::new())));
+        let creds = Arc::new(ChunkedStore::new(
+            WinLimited(InMemoryCredentialStore::new()),
+        ));
         let state = AppState::new(repo::test_conn(), creds.clone());
         let access_jwt = format!("eyJ{}", "x".repeat(2397));
         let refresh_tok = format!("rt_{}", "r".repeat(1797));
@@ -1182,18 +1352,28 @@ mod tests {
 
         assert!(provider.has_key);
         assert_eq!(
-            provider.account_meta.as_ref().and_then(|m| m.email.as_deref()),
+            provider
+                .account_meta
+                .as_ref()
+                .and_then(|m| m.email.as_deref()),
             Some("longjwt@example.com")
         );
         assert_eq!(
-            creds.get(&codex_access_key(&provider.id)).unwrap().as_deref(),
+            creds
+                .get(&codex_access_key(&provider.id))
+                .unwrap()
+                .as_deref(),
             Some(access_jwt.as_str())
         );
         assert_eq!(
-            creds.get(&codex_refresh_key(&provider.id)).unwrap().as_deref(),
+            creds
+                .get(&codex_refresh_key(&provider.id))
+                .unwrap()
+                .as_deref(),
             Some(refresh_tok.as_str())
         );
-        let models = repo::model::list_for_provider(&lock_db(&state).unwrap(), &provider.id).unwrap();
+        let models =
+            repo::model::list_for_provider(&lock_db(&state).unwrap(), &provider.id).unwrap();
         assert_eq!(models.len(), CODEX_DEFAULT_MODELS.len());
     }
 

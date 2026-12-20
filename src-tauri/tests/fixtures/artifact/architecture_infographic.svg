@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 320" role="img" aria-label="MuseCanvas 架构信息图">
+  <defs>
+    <linearGradient id="mcGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#168a49" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#0d6133" stop-opacity="0.96"/>
+    </linearGradient>
+    <linearGradient id="mcSoft" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#e7f6ec"/>
+      <stop offset="100%" stop-color="#f7f7f3"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="640" height="320" rx="16" fill="url(#mcSoft)"/>
+  <text x="36" y="48" font-family="system-ui, sans-serif" font-size="22" font-weight="600" fill="#1a1a18">MuseCanvas 本地创作流</text>
+  <text x="36" y="72" font-family="system-ui, sans-serif" font-size="13" fill="#666660">隔离渲染 · 无外部请求 · 全版本不可变快照</text>
+  <rect x="36" y="112" width="160" height="128" rx="12" fill="url(#mcGrad)"/>
+  <text x="116" y="168" text-anchor="middle" font-family="system-ui, sans-serif" font-size="16" font-weight="600" fill="#ffffff">Agent 对话</text>
+  <text x="116" y="194" text-anchor="middle" font-family="system-ui, sans-serif" font-size="12" fill="#e7f6ec">结构化意图与授权</text>
+  <path d="M206 176 L236 176" stroke="#1a1a18" stroke-width="2" stroke-linecap="round"/>
+  <polygon points="236,170 248,176 236,182" fill="#1a1a18"/>
+  <rect x="256" y="112" width="160" height="128" rx="12" fill="#ffffff" stroke="#dcdcd2" stroke-width="1.5"/>
+  <text x="336" y="168" text-anchor="middle" font-family="system-ui, sans-serif" font-size="16" font-weight="600" fill="#1a1a18">Artifact 校验</text>
+  <text x="336" y="194" text-anchor="middle" font-family="system-ui, sans-serif" font-size="12" fill="#666660">Schema + CSP 隔离</text>
+  <path d="M426 176 L456 176" stroke="#1a1a18" stroke-width="2" stroke-linecap="round"/>
+  <polygon points="456,170 468,176 456,182" fill="#1a1a18"/>
+  <rect x="476" y="112" width="128" height="128" rx="12" fill="#1a1a18"/>
+  <text x="540" y="168" text-anchor="middle" font-family="system-ui, sans-serif" font-size="16" font-weight="600" fill="#ffffff">版本画布</text>
+  <text x="540" y="194" text-anchor="middle" font-family="system-ui, sans-serif" font-size="12" fill="#dcdcd2">v1 → v2 → v3</text>
+  <text x="36" y="284" font-family="system-ui, sans-serif" font-size="12" fill="#666660">合成演示 SVG（含 linearGradient 与内部 url(#mcGrad) 引用）</text>
+</svg>

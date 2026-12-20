@@ -1,0 +1,816 @@
+//! Unified, explicit Agent tool registry. Registration is separate from enabling and
+//! per-call approval; neither registry presence nor model availability grants access.
+
+pub mod artifact;
+pub mod attachment;
+pub mod mcp;
+pub mod memory;
+pub mod python;
+pub mod task_progress;
+pub mod web_fetch;
+pub mod web_fetch_html;
+pub mod web_fetch_net;
+pub mod web_search;
+
+use crate::contract::{AppError, AppResult, ArtifactType, ChatEvent, ComputeResultDetail, ToolApprovalDecision};
+use crate::provider::ToolDefinition;
+use async_trait::async_trait;
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
+
+const MAX_SCHEMA_BYTES: usize = 32 * 1024;
+const MAX_SCHEMA_NODES: usize = 256;
+const MAX_SCHEMA_DEPTH: usize = 8;
+const MAX_TOOL_NAME_BYTES: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolDescriptor {
+    pub name: String,
+    pub description: String,
+    pub input_schema: Value,
+    pub permission: String,
+    pub target: String,
+    pub outbound_fields: Vec<String>,
+    pub result_destination: String,
+    pub timeout: Duration,
+    pub max_result_bytes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolContext {
+    pub conversation_id: String,
+    pub assistant_message_id: String,
+    pub request_id: String,
+    pub call_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolOutput {
+    pub content: String,
+    pub summary: String,
+    pub side_effect_committed: bool,
+    pub artifact_id: Option<String>,
+    pub artifact_version_id: Option<String>,
+    pub artifact_title: Option<String>,
+    pub artifact_type: Option<ArtifactType>,
+    pub artifact_operation: Option<String>,
+    pub compute_result: Option<ComputeResultDetail>,
+}
+
+#[async_trait]
+pub trait AgentTool: Send + Sync {
+    fn descriptor(&self) -> ToolDescriptor;
+
+    async fn execute(
+        &self,
+        context: ToolContext,
+        arguments: Value,
+        cancel: CancellationToken,
+    ) -> AppResult<ToolOutput>;
+
+    /// Cheap check run before the user is asked to approve a call. A tool can use it to refuse a
+    /// call that would fail anyway (for example because a prerequisite was not met), so the user
+    /// is never asked to approve something that cannot run. The default accepts every call.
+    fn precheck(&self, _context: &ToolContext, _arguments: &Value) -> AppResult<()> {
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub struct RegisteredTool {
+    pub descriptor: ToolDescriptor,
+    pub wire_name: String,
+    handler: Arc<dyn AgentTool>,
+}
+
+impl RegisteredTool {
+    pub async fn execute(
+        &self,
+        context: ToolContext,
+        arguments: Value,
+        cancel: CancellationToken,
+    ) -> AppResult<ToolOutput> {
+        self.handler.execute(context, arguments, cancel).await
+    }
+
+    pub fn precheck(&self, context: &ToolContext, arguments: &Value) -> AppResult<()> {
+        self.handler.precheck(context, arguments)
+    }
+
+    pub fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: self.wire_name.clone(),
+            description: self.descriptor.description.clone(),
+            parameters: self.descriptor.input_schema.clone(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct ToolRegistry {
+    tools: RwLock<HashMap<String, RegisteredTool>>,
+}
+
+impl ToolRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&self, handler: Arc<dyn AgentTool>) -> AppResult<()> {
+        let descriptor = handler.descriptor();
+        validate_descriptor(&descriptor)?;
+        let wire_name = protocol_alias(&descriptor.name)?;
+        let mut tools = self
+            .tools
+            .write()
+            .map_err(|_| AppError::internal("tool registry lock poisoned"))?;
+        if tools.contains_key(&descriptor.name)
+            || tools.values().any(|tool| tool.wire_name == wire_name)
+        {
+            return Err(AppError::invalid(format!(
+                "tool name or protocol alias collision: {}",
+                descriptor.name
+            )));
+        }
+        tools.insert(
+            descriptor.name.clone(),
+            RegisteredTool {
+                descriptor,
+                wire_name,
+                handler,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn definitions_for(&self, enabled_names: &[String]) -> AppResult<Vec<ToolDefinition>> {
+        let tools = self
+            .tools
+            .read()
+            .map_err(|_| AppError::internal("tool registry lock poisoned"))?;
+        let enabled = enabled_names.iter().collect::<HashSet<_>>();
+        let mut selected = Vec::new();
+        for name in enabled_names {
+            let tool = tools.get(name).ok_or_else(|| {
+                AppError::invalid(format!("enabled tool is not registered: {name}"))
+            })?;
+            if enabled.contains(name) {
+                selected.push(tool.definition());
+            }
+        }
+        Ok(selected)
+    }
+
+    pub fn resolve_wire_name(&self, wire_name: &str) -> AppResult<RegisteredTool> {
+        let tools = self
+            .tools
+            .read()
+            .map_err(|_| AppError::internal("tool registry lock poisoned"))?;
+        tools
+            .values()
+            .find(|tool| tool.wire_name == wire_name)
+            .cloned()
+            .ok_or_else(|| {
+                AppError::invalid(format!("model requested an unknown tool: {wire_name}"))
+            })
+    }
+
+    pub fn unregister(&self, name: &str) -> AppResult<Option<RegisteredTool>> {
+        Ok(self
+            .tools
+            .write()
+            .map_err(|_| AppError::internal("tool registry lock poisoned"))?
+            .remove(name))
+    }
+
+    pub fn unregister_prefix(&self, prefix: &str) -> AppResult<()> {
+        self.tools
+            .write()
+            .map_err(|_| AppError::internal("tool registry lock poisoned"))?
+            .retain(|name, _| !name.starts_with(prefix));
+        Ok(())
+    }
+
+    pub fn list(&self) -> AppResult<Vec<ToolDescriptor>> {
+        let tools = self
+            .tools
+            .read()
+            .map_err(|_| AppError::internal("tool registry lock poisoned"))?;
+        let mut descriptors = tools
+            .values()
+            .map(|tool| tool.descriptor.clone())
+            .collect::<Vec<_>>();
+        descriptors.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(descriptors)
+    }
+}
+
+#[derive(Default)]
+pub struct ToolApprovalManager {
+    pending: Mutex<HashMap<String, PendingApproval>>,
+}
+
+struct PendingApproval {
+    request_id: String,
+    call_id: String,
+    sender: oneshot::Sender<ToolApprovalDecision>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ApprovalPresentation {
+    pub headline: Option<String>,
+    pub recipient: Option<String>,
+    pub outbound_preview: Option<String>,
+    pub cost_hint: Option<String>,
+    pub risk_note: Option<String>,
+}
+
+impl ToolApprovalManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn request(
+        &self,
+        context: &ToolContext,
+        descriptor: &ToolDescriptor,
+        parameter_names: Vec<String>,
+        cancel: &CancellationToken,
+        emit: impl FnOnce(ChatEvent),
+    ) -> AppResult<ToolApprovalDecision> {
+        self.request_with_presentation(
+            context,
+            descriptor,
+            parameter_names,
+            ApprovalPresentation::default(),
+            cancel,
+            emit,
+        )
+        .await
+    }
+
+    pub async fn request_with_presentation(
+        &self,
+        context: &ToolContext,
+        descriptor: &ToolDescriptor,
+        parameter_names: Vec<String>,
+        presentation: ApprovalPresentation,
+        cancel: &CancellationToken,
+        emit: impl FnOnce(ChatEvent),
+    ) -> AppResult<ToolApprovalDecision> {
+        let approval_id = uuid::Uuid::now_v7().to_string();
+        let (sender, receiver) = oneshot::channel();
+        self.pending
+            .lock()
+            .map_err(|_| AppError::internal("tool approval lock poisoned"))?
+            .insert(
+                approval_id.clone(),
+                PendingApproval {
+                    request_id: context.request_id.clone(),
+                    call_id: context.call_id.clone(),
+                    sender,
+                },
+            );
+        emit(ChatEvent::ToolApprovalRequired {
+            request_id: context.request_id.clone(),
+            call_id: context.call_id.clone(),
+            approval_id: approval_id.clone(),
+            tool_name: descriptor.name.clone(),
+            permission: descriptor.permission.clone(),
+            summary: descriptor.description.clone(),
+            target: descriptor.target.clone(),
+            outbound_fields: descriptor.outbound_fields.clone(),
+            parameter_names,
+            result_destination: descriptor.result_destination.clone(),
+            headline: presentation.headline,
+            recipient: presentation.recipient,
+            outbound_preview: presentation.outbound_preview,
+            cost_hint: presentation.cost_hint,
+            risk_note: presentation.risk_note,
+        });
+
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(AppError::invalid("tool approval cancelled")),
+            decision = receiver => decision.map_err(|_| AppError::invalid("tool approval was closed")),
+        };
+        self.pending
+            .lock()
+            .map_err(|_| AppError::internal("tool approval lock poisoned"))?
+            .remove(&approval_id);
+        result
+    }
+
+    pub fn resolve(
+        &self,
+        request_id: &str,
+        call_id: &str,
+        approval_id: &str,
+        decision: ToolApprovalDecision,
+    ) -> AppResult<()> {
+        let mut pending = self
+            .pending
+            .lock()
+            .map_err(|_| AppError::internal("tool approval lock poisoned"))?;
+        let entry = pending
+            .get(approval_id)
+            .ok_or_else(|| AppError::not_found("tool approval is expired or already resolved"))?;
+        if entry.request_id != request_id || entry.call_id != call_id {
+            return Err(AppError::invalid(
+                "tool approval does not match this request and call",
+            ));
+        }
+        let entry = pending.remove(approval_id).expect("entry checked above");
+        entry
+            .sender
+            .send(decision)
+            .map_err(|_| AppError::not_found("tool approval is no longer waiting"))
+    }
+}
+
+pub fn validate_descriptor(descriptor: &ToolDescriptor) -> AppResult<()> {
+    if descriptor.name.is_empty()
+        || descriptor.name.len() > MAX_TOOL_NAME_BYTES
+        || !descriptor
+            .name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return Err(AppError::invalid(
+            "tool name must be 1-64 ASCII letters, digits, dot, underscore or hyphen",
+        ));
+    }
+    if descriptor.description.trim().is_empty() || descriptor.description.len() > 8_192 {
+        return Err(AppError::invalid("tool description must be 1-8192 bytes"));
+    }
+    if descriptor.permission.trim().is_empty() || descriptor.target.trim().is_empty() {
+        return Err(AppError::invalid(
+            "tool permission and target must be explicit",
+        ));
+    }
+    if descriptor.result_destination.trim().is_empty()
+        || descriptor.timeout.is_zero()
+        || descriptor.max_result_bytes == 0
+    {
+        return Err(AppError::invalid(
+            "tool result destination, timeout and size limit are required",
+        ));
+    }
+    let serialized = serde_json::to_vec(&descriptor.input_schema)?;
+    if serialized.len() > MAX_SCHEMA_BYTES || !descriptor.input_schema.is_object() {
+        return Err(AppError::invalid(
+            "tool input schema must be an object under 32 KiB",
+        ));
+    }
+    let mut nodes = 0;
+    validate_schema_node(&descriptor.input_schema, 0, &mut nodes)?;
+    Ok(())
+}
+
+fn validate_schema_node(value: &Value, depth: usize, nodes: &mut usize) -> AppResult<()> {
+    *nodes += 1;
+    if depth > MAX_SCHEMA_DEPTH || *nodes > MAX_SCHEMA_NODES {
+        return Err(AppError::invalid("tool input schema is too complex"));
+    }
+    match value {
+        Value::Object(object) => {
+            if object.contains_key("$ref") || object.contains_key("$dynamicRef") {
+                return Err(AppError::invalid(
+                    "remote or recursive JSON Schema references are not supported",
+                ));
+            }
+            for key in object.keys() {
+                if !matches!(
+                    key.as_str(),
+                    "$schema"
+                        | "title"
+                        | "description"
+                        | "type"
+                        | "properties"
+                        | "required"
+                        | "additionalProperties"
+                        | "items"
+                        | "enum"
+                        | "const"
+                        | "minLength"
+                        | "maxLength"
+                        | "minItems"
+                        | "maxItems"
+                        | "minProperties"
+                        | "maxProperties"
+                        | "minimum"
+                        | "maximum"
+                ) {
+                    return Err(AppError::invalid(format!(
+                        "unsupported tool JSON Schema keyword: {key}"
+                    )));
+                }
+            }
+            if let Some(schema_type) = object.get("type") {
+                if !matches!(
+                    schema_type.as_str(),
+                    Some("object" | "array" | "string" | "number" | "integer" | "boolean" | "null")
+                ) {
+                    return Err(AppError::invalid("unsupported tool JSON Schema type"));
+                }
+            }
+            if let Some(required) = object.get("required") {
+                if !required
+                    .as_array()
+                    .is_some_and(|items| items.iter().all(Value::is_string))
+                {
+                    return Err(AppError::invalid(
+                        "tool JSON Schema required must be a string array",
+                    ));
+                }
+            }
+            if object
+                .get("properties")
+                .is_some_and(|properties| !properties.is_object())
+            {
+                return Err(AppError::invalid(
+                    "tool JSON Schema properties must be an object",
+                ));
+            }
+            if object
+                .get("additionalProperties")
+                .is_some_and(|value| !value.is_boolean())
+            {
+                return Err(AppError::invalid(
+                    "tool JSON Schema additionalProperties must be boolean",
+                ));
+            }
+            if let Some(properties) = object.get("properties").and_then(Value::as_object) {
+                for child in properties.values() {
+                    validate_schema_node(child, depth + 1, nodes)?;
+                }
+            }
+            if let Some(items) = object.get("items") {
+                validate_schema_node(items, depth + 1, nodes)?;
+            }
+        }
+        Value::Array(array) => {
+            for child in array {
+                validate_schema_node(child, depth + 1, nodes)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub fn validate_arguments(schema: &Value, arguments: &Value) -> AppResult<()> {
+    if !arguments.is_object() {
+        return Err(AppError::invalid("tool arguments must be a JSON object"));
+    }
+    validate_schema_value(schema, arguments, "arguments")
+}
+
+fn validate_schema_value(schema: &Value, value: &Value, path: &str) -> AppResult<()> {
+    let Some(object) = schema.as_object() else {
+        return Err(AppError::invalid("registered tool schema is malformed"));
+    };
+    if let Some(expected) = object.get("type").and_then(Value::as_str) {
+        let valid = match expected {
+            "object" => value.is_object(),
+            "array" => value.is_array(),
+            "string" => value.is_string(),
+            "number" => value.is_number(),
+            "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+            "boolean" => value.is_boolean(),
+            "null" => value.is_null(),
+            _ => false,
+        };
+        if !valid {
+            return Err(AppError::invalid(format!("{path} must be {expected}")));
+        }
+    }
+    if object
+        .get("enum")
+        .and_then(Value::as_array)
+        .is_some_and(|values| !values.contains(value))
+    {
+        return Err(AppError::invalid(format!("{path} is not an allowed value")));
+    }
+    if object
+        .get("const")
+        .is_some_and(|expected| expected != value)
+    {
+        return Err(AppError::invalid(format!(
+            "{path} does not match its required value"
+        )));
+    }
+    match value {
+        Value::Object(values) => {
+            if let Some(required) = object.get("required").and_then(Value::as_array) {
+                for key in required.iter().filter_map(Value::as_str) {
+                    if !values.contains_key(key) {
+                        return Err(AppError::invalid(format!("{path}.{key} is required")));
+                    }
+                }
+            }
+            let properties = object.get("properties").and_then(Value::as_object);
+            if object.get("additionalProperties").and_then(Value::as_bool) == Some(false) {
+                if let Some(key) = values
+                    .keys()
+                    .find(|key| !properties.is_some_and(|properties| properties.contains_key(*key)))
+                {
+                    return Err(AppError::invalid(format!("{path}.{key} is not allowed")));
+                }
+            }
+            for (key, child) in values {
+                if let Some(child_schema) = properties.and_then(|properties| properties.get(key)) {
+                    validate_schema_value(child_schema, child, &format!("{path}.{key}"))?;
+                }
+            }
+            check_count_bound(object, "minProperties", values.len(), path, true)?;
+            check_count_bound(object, "maxProperties", values.len(), path, false)?;
+        }
+        Value::Array(values) => {
+            check_count_bound(object, "minItems", values.len(), path, true)?;
+            check_count_bound(object, "maxItems", values.len(), path, false)?;
+            if let Some(item_schema) = object.get("items") {
+                for (index, child) in values.iter().enumerate() {
+                    validate_schema_value(item_schema, child, &format!("{path}[{index}]"))?;
+                }
+            }
+        }
+        Value::String(text) => {
+            let length = text.chars().count();
+            check_count_bound(object, "minLength", length, path, true)?;
+            check_count_bound(object, "maxLength", length, path, false)?;
+        }
+        Value::Number(number) => {
+            let Some(value) = number.as_f64() else {
+                return Err(AppError::invalid(format!("{path} is not a finite number")));
+            };
+            if object
+                .get("minimum")
+                .and_then(Value::as_f64)
+                .is_some_and(|min| value < min)
+            {
+                return Err(AppError::invalid(format!("{path} is below its minimum")));
+            }
+            if object
+                .get("maximum")
+                .and_then(Value::as_f64)
+                .is_some_and(|max| value > max)
+            {
+                return Err(AppError::invalid(format!("{path} exceeds its maximum")));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn check_count_bound(
+    schema: &serde_json::Map<String, Value>,
+    key: &str,
+    length: usize,
+    path: &str,
+    is_minimum: bool,
+) -> AppResult<()> {
+    let Some(bound) = schema.get(key).and_then(Value::as_u64) else {
+        return Ok(());
+    };
+    let invalid = if is_minimum {
+        length < bound as usize
+    } else {
+        length > bound as usize
+    };
+    if invalid {
+        Err(AppError::invalid(format!("{path} violates {key}")))
+    } else {
+        Ok(())
+    }
+}
+
+fn protocol_alias(name: &str) -> AppResult<String> {
+    let mut alias = String::from("mc_");
+    for ch in name.chars() {
+        alias.push(if ch == '.' || ch == '-' { '_' } else { ch });
+    }
+    if alias.len() > 64 {
+        return Err(AppError::invalid("tool protocol alias exceeds 64 bytes"));
+    }
+    Ok(alias)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    struct FakeTool {
+        descriptor: ToolDescriptor,
+    }
+
+    #[async_trait]
+    impl AgentTool for FakeTool {
+        fn descriptor(&self) -> ToolDescriptor {
+            self.descriptor.clone()
+        }
+
+        async fn execute(
+            &self,
+            _context: ToolContext,
+            arguments: Value,
+            _cancel: CancellationToken,
+        ) -> AppResult<ToolOutput> {
+            Ok(ToolOutput {
+                content: arguments.to_string(),
+                summary: "fake execution".into(),
+                side_effect_committed: false,
+                artifact_id: None,
+                artifact_version_id: None,
+                artifact_title: None,
+                artifact_type: None,
+                artifact_operation: None,
+                compute_result: None,
+            })
+        }
+    }
+
+    fn fake(name: &str, schema: Value) -> Arc<dyn AgentTool> {
+        Arc::new(FakeTool {
+            descriptor: ToolDescriptor {
+                name: name.into(),
+                description: "Test-only tool".into(),
+                input_schema: schema,
+                permission: "Explicit test approval".into(),
+                target: "local fake service".into(),
+                outbound_fields: Vec::new(),
+                result_destination: "current model request".into(),
+                timeout: Duration::from_secs(2),
+                max_result_bytes: 1024,
+            },
+        })
+    }
+
+    #[test]
+    fn registration_is_not_enablement_and_aliases_are_collision_checked() {
+        let registry = ToolRegistry::new();
+        registry
+            .register(fake("artifact.create", json!({"type":"object"})))
+            .unwrap();
+        assert!(registry.definitions_for(&[]).unwrap().is_empty());
+        let enabled = registry
+            .definitions_for(&["artifact.create".into()])
+            .unwrap();
+        assert_eq!(enabled[0].name, "mc_artifact_create");
+        assert_eq!(
+            registry
+                .resolve_wire_name("mc_artifact_create")
+                .unwrap()
+                .descriptor
+                .name,
+            "artifact.create"
+        );
+        assert_eq!(
+            registry
+                .register(fake("artifact_create", json!({"type":"object"})))
+                .unwrap_err()
+                .kind,
+            crate::contract::ErrorKind::Invalid
+        );
+    }
+
+    #[test]
+    fn schema_references_and_excessive_depth_are_rejected() {
+        let registry = ToolRegistry::new();
+        assert_eq!(
+            registry
+                .register(fake(
+                    "bad.ref",
+                    json!({"$ref":"https://example.invalid/schema"})
+                ))
+                .unwrap_err()
+                .kind,
+            crate::contract::ErrorKind::Invalid
+        );
+        let mut nested = json!({"type":"object"});
+        for _ in 0..10 {
+            nested = json!({"properties":{"next":nested}});
+        }
+        assert_eq!(
+            registry
+                .register(fake("bad.depth", nested))
+                .unwrap_err()
+                .kind,
+            crate::contract::ErrorKind::Invalid
+        );
+    }
+
+    #[test]
+    fn arguments_are_checked_against_required_properties_and_types() {
+        let schema = json!({
+            "type":"object",
+            "properties":{"query":{"type":"string","minLength":2}},
+            "required":["query"],
+            "additionalProperties":false
+        });
+        assert!(validate_arguments(&schema, &json!({"query":"中文"})).is_ok());
+        assert!(validate_arguments(&schema, &json!({})).is_err());
+        assert!(validate_arguments(&schema, &json!({"query":3})).is_err());
+        assert!(validate_arguments(&schema, &json!({"query":"x"})).is_err());
+        assert!(validate_arguments(&schema, &json!({"query":"ok","extra":true})).is_err());
+        assert!(validate_arguments(&schema, &json!([])).is_err());
+    }
+
+    #[tokio::test]
+    async fn approval_is_one_time_and_bound_to_request_and_call() {
+        let manager = Arc::new(ToolApprovalManager::new());
+        let tool = fake("test.tool", json!({"type":"object"}));
+        let descriptor = tool.descriptor();
+        let context = ToolContext {
+            conversation_id: "conversation".into(),
+            assistant_message_id: "assistant".into(),
+            request_id: "request".into(),
+            call_id: "call".into(),
+        };
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let manager_for_wait = manager.clone();
+        let context_for_wait = context.clone();
+        let wait = tokio::spawn(async move {
+            manager_for_wait
+                .request(
+                    &context_for_wait,
+                    &descriptor,
+                    vec!["query".into()],
+                    &CancellationToken::new(),
+                    |event| sender.send(event).unwrap(),
+                )
+                .await
+        });
+        let Some(ChatEvent::ToolApprovalRequired {
+            approval_id,
+            request_id,
+            call_id,
+            ..
+        }) = receiver.recv().await
+        else {
+            panic!("approval event was not emitted");
+        };
+        assert_eq!(
+            manager
+                .resolve(
+                    "other-request",
+                    &call_id,
+                    &approval_id,
+                    ToolApprovalDecision::AllowOnce
+                )
+                .unwrap_err()
+                .kind,
+            crate::contract::ErrorKind::Invalid
+        );
+        manager
+            .resolve(
+                &request_id,
+                &call_id,
+                &approval_id,
+                ToolApprovalDecision::AllowOnce,
+            )
+            .unwrap();
+        assert_eq!(
+            wait.await.unwrap().unwrap(),
+            ToolApprovalDecision::AllowOnce
+        );
+        assert_eq!(
+            manager
+                .resolve(
+                    &request_id,
+                    &call_id,
+                    &approval_id,
+                    ToolApprovalDecision::Deny
+                )
+                .unwrap_err()
+                .kind,
+            crate::contract::ErrorKind::NotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_approval_removes_the_pending_authorization() {
+        let manager = ToolApprovalManager::new();
+        let tool = fake("test.cancel", json!({"type":"object"}));
+        let descriptor = tool.descriptor();
+        let context = ToolContext {
+            conversation_id: "conversation".into(),
+            assistant_message_id: "assistant".into(),
+            request_id: "request".into(),
+            call_id: "call".into(),
+        };
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert!(manager
+            .request(&context, &descriptor, Vec::new(), &cancel, |_| {})
+            .await
+            .is_err());
+        assert!(manager.pending.lock().unwrap().is_empty());
+    }
+}

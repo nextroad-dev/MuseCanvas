@@ -1,0 +1,919 @@
+//! Artifact CRUD, targeted edit proposal, version comparison, and export commands.
+//! Versions remain immutable; edits and proposals enforce conversation scope and base-version checks.
+
+use super::conversation::lock_db;
+use crate::citations;
+use crate::contract::{
+    AppError, AppResult, ArtifactDiff, ArtifactDocument, ArtifactEditProposal,
+    ArtifactEditProposalCreateInput, ArtifactEditTarget, ArtifactExportInput,
+    ArtifactExportMode, ArtifactExportPathSelection, ArtifactExportResult,
+    ArtifactExportSourcesFormat, ArtifactSummary, ArtifactTargetResolved, ArtifactType,
+    ArtifactVersion,
+};
+use crate::export::{
+    self,
+    format::SourceAttributionEntry,
+    ExportMode, ExportRequest,
+};
+use crate::repo;
+use crate::AppState;
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
+use tauri::{AppHandle, State, WebviewWindow};
+use tauri_plugin_dialog::DialogExt;
+
+#[tauri::command]
+pub fn artifact_list(
+    state: State<'_, AppState>,
+    conversation_id: String,
+) -> AppResult<Vec<ArtifactSummary>> {
+    repo::artifact::list(&*lock_db(&state)?, &conversation_id)
+}
+
+#[tauri::command]
+pub fn artifact_read(
+    state: State<'_, AppState>,
+    artifact_id: String,
+    version_id: Option<String>,
+) -> AppResult<ArtifactDocument> {
+    repo::artifact::read(
+        &*lock_db(&state)?,
+        &state.data_dir,
+        &artifact_id,
+        version_id.as_deref(),
+    )
+}
+
+#[tauri::command]
+pub fn artifact_history(
+    state: State<'_, AppState>,
+    artifact_id: String,
+) -> AppResult<Vec<ArtifactVersion>> {
+    repo::artifact::history(&*lock_db(&state)?, &artifact_id)
+}
+
+/// Creates a user-originated artifact.
+#[tauri::command]
+pub fn artifact_create(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    artifact_type: ArtifactType,
+    title: String,
+    content: String,
+    language: Option<String>,
+) -> AppResult<ArtifactDocument> {
+    let conn = lock_db(&state)?;
+    let doc = repo::artifact::create(
+        &conn,
+        &state.data_dir,
+        &conversation_id,
+        artifact_type,
+        &title,
+        &content,
+        language.as_deref(),
+        "user",
+        None,
+        None,
+        None,
+        None,
+    )?;
+    let _ = crate::local_search::index::upsert_artifact(&conn, &state.data_dir, &doc.id);
+    Ok(doc)
+}
+
+#[tauri::command]
+pub fn artifact_update(
+    state: State<'_, AppState>,
+    artifact_id: String,
+    base_version_id: String,
+    content: String,
+    title: Option<String>,
+    change_summary: Option<String>,
+) -> AppResult<ArtifactDocument> {
+    let conn = lock_db(&state)?;
+    let doc = repo::artifact::update_with_options(
+        &conn,
+        &state.data_dir,
+        &artifact_id,
+        &base_version_id,
+        &content,
+        title.as_deref(),
+        "user",
+        change_summary.as_deref(),
+        None,
+        None,
+        None,
+        None,
+        None,
+    )?;
+    let _ = crate::local_search::index::upsert_artifact(&conn, &state.data_dir, &doc.id);
+    Ok(doc)
+}
+
+#[tauri::command]
+pub fn artifact_revert(
+    state: State<'_, AppState>,
+    artifact_id: String,
+    base_version_id: String,
+    target_version_id: String,
+) -> AppResult<ArtifactDocument> {
+    let conn = lock_db(&state)?;
+    let owner: String = conn.query_row(
+        "SELECT conversation_id FROM artifacts WHERE id = ?1",
+        [&artifact_id],
+        |row| row.get(0),
+    )?;
+    let doc = repo::artifact::revert_with_hook(
+        &conn,
+        &state.data_dir,
+        &owner,
+        &artifact_id,
+        &base_version_id,
+        &target_version_id,
+        |tx, art_id, from_ver, to_ver, content| {
+            citations::binding::restore_version_bindings(tx, art_id, from_ver, to_ver)?;
+            citations::binding::revalidate_version_bindings(tx, art_id, to_ver, content)?;
+            Ok(())
+        },
+    )?;
+    let _ = crate::local_search::index::upsert_artifact(&conn, &state.data_dir, &doc.id);
+    Ok(doc)
+}
+
+#[tauri::command]
+pub fn artifact_diff(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    artifact_id: String,
+    from_version_id: String,
+    to_version_id: String,
+) -> AppResult<ArtifactDiff> {
+    repo::artifact::diff_versions_contract(
+        &*lock_db(&state)?,
+        &state.data_dir,
+        &conversation_id,
+        &artifact_id,
+        &from_version_id,
+        &to_version_id,
+    )
+}
+
+#[tauri::command]
+pub fn artifact_locate_target(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    artifact_id: String,
+    version_id: String,
+    target: ArtifactEditTarget,
+) -> AppResult<ArtifactTargetResolved> {
+    repo::artifact::locate_target_contract(
+        &*lock_db(&state)?,
+        &state.data_dir,
+        &conversation_id,
+        &artifact_id,
+        &version_id,
+        &target,
+    )
+}
+
+#[tauri::command]
+pub fn artifact_proposal_list(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    artifact_id: Option<String>,
+) -> AppResult<Vec<ArtifactEditProposal>> {
+    repo::artifact::proposal_list(
+        &*lock_db(&state)?,
+        &conversation_id,
+        artifact_id.as_deref(),
+    )
+}
+
+#[tauri::command]
+pub fn artifact_proposal_create(
+    state: State<'_, AppState>,
+    input: ArtifactEditProposalCreateInput,
+) -> AppResult<ArtifactEditProposal> {
+    repo::artifact::proposal_create(&*lock_db(&state)?, &state.data_dir, &input)
+}
+
+#[tauri::command]
+pub fn artifact_proposal_apply(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    proposal_id: String,
+) -> AppResult<ArtifactDocument> {
+    let conn = lock_db(&state)?;
+    let (doc, _proposal, is_noop) = repo::artifact::proposal_apply_with_hook(
+        &conn,
+        &state.data_dir,
+        &conversation_id,
+        &proposal_id,
+        |tx, art_id, from_ver, to_ver, new_content| {
+            citations::binding::copy_bindings_to_version(tx, art_id, from_ver, to_ver, None)?;
+            citations::binding::revalidate_version_bindings(tx, art_id, to_ver, new_content)?;
+            Ok(())
+        },
+    )?;
+    if !is_noop {
+        let _ = crate::local_search::index::upsert_artifact(&conn, &state.data_dir, &doc.id);
+    }
+    Ok(doc)
+}
+
+#[tauri::command]
+pub fn artifact_proposal_reject(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    proposal_id: String,
+) -> AppResult<ArtifactEditProposal> {
+    repo::artifact::proposal_reject(&*lock_db(&state)?, &conversation_id, &proposal_id)
+}
+
+fn sanitize_export_extension(raw: Option<&str>) -> String {
+    let candidate = raw
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    if !candidate.is_empty()
+        && candidate.len() <= 12
+        && candidate.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        candidate
+    } else {
+        "txt".to_owned()
+    }
+}
+
+/// Sanitizes an optional default filename and extension passed to the native Save dialog.
+/// Falls back to `artifact.<ext>` on empty or unsafe inputs.
+pub fn sanitize_default_export_file_name(raw: Option<&str>, extension: Option<&str>) -> String {
+    let safe_ext = sanitize_export_extension(extension);
+    let fallback = format!("artifact.{safe_ext}");
+    let Some(candidate) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return fallback;
+    };
+    if candidate.contains('/')
+        || candidate.contains('\\')
+        || candidate.contains("..")
+        || candidate.contains('\0')
+    {
+        return fallback;
+    }
+    let suffix = format!(".{safe_ext}");
+    let with_ext = if candidate.to_ascii_lowercase().ends_with(&suffix) {
+        candidate.to_owned()
+    } else {
+        format!("{candidate}.{safe_ext}")
+    };
+    if crate::export::path_guard::validate_file_name(&with_ext).is_err() {
+        return fallback;
+    }
+    with_ext
+}
+
+/// Opens the OS native Save dialog for exporting an artifact.
+/// Returns `Ok(None)` when cancelled by the user.
+#[tauri::command]
+pub async fn artifact_pick_export_path(
+    app: AppHandle,
+    window: WebviewWindow,
+    default_file_name: Option<String>,
+    extension: Option<String>,
+) -> AppResult<Option<ArtifactExportPathSelection>> {
+    let safe_ext = sanitize_export_extension(extension.as_deref());
+    let safe_name = sanitize_default_export_file_name(
+        default_file_name.as_deref(),
+        Some(safe_ext.as_str()),
+    );
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_parent(&window)
+        .set_title("导出作品")
+        .set_file_name(&safe_name)
+        .add_filter("导出文件", &[safe_ext.as_str()])
+        .save_file(move |picked| {
+            let _ = tx.send(picked);
+        });
+    let picked = rx
+        .await
+        .map_err(|_| AppError::internal("系统文件选择器当前不可用"))?;
+    let Some(file_path) = picked else {
+        return Ok(None);
+    };
+    let path_buf = file_path
+        .into_path()
+        .map_err(|e| AppError::invalid(format!("无法读取所选路径：{e}")))?;
+    let path_str = path_buf
+        .to_str()
+        .ok_or_else(|| AppError::invalid("所选路径包含无法识别的字符"))?
+        .to_owned();
+    // Windows IFileSaveDialog and macOS NSSavePanel only return an existing path
+    // after the user explicitly confirms replacing it in the native dialog.
+    let overwrite_confirmed = std::fs::symlink_metadata(&path_buf).is_ok();
+    Ok(Some(ArtifactExportPathSelection {
+        path: path_str,
+        overwrite_confirmed,
+    }))
+}
+
+#[tauri::command]
+pub fn artifact_export(
+    state: State<'_, AppState>,
+    input: ArtifactExportInput,
+) -> AppResult<ArtifactExportResult> {
+    let (doc, sources, bound_views) = {
+        let conn = lock_db(&state)?;
+        let mut doc = repo::artifact::read_scoped(
+            &conn,
+            &state.data_dir,
+            &input.conversation_id,
+            &input.artifact_id,
+            input.version_id.as_deref(),
+        )?;
+        if doc.r#type==ArtifactType::Composition {
+            let mut v:serde_json::Value=serde_json::from_str(&crate::artifact_spec::composer::visible(&doc.content)?)?;
+            if v["schemaVersion"]==2 {
+                if let Some(pool)=v["components"].as_object_mut(){
+                    for (id,c) in pool{
+                        if c["type"]!="Chat"{continue}
+                        let rows=repo::component_chat::history_at(&conn,&doc.id,id,Some(&doc.version_id))?;
+                        let mut messages=Vec::new();
+                        for row in rows.as_array().into_iter().flatten(){
+                            messages.push(serde_json::json!({"role":"user","text":row["question"]}));
+                            messages.push(serde_json::json!({"role":"assistant","text":row["answer"]}));
+                        }
+                        if messages.is_empty(){
+                            c["type"]="Text".into();
+                            c["props"]=serde_json::json!({"text":c["props"]["title"]});
+                        }else{
+                            c["type"]="ChatSnapshot".into();
+                            c["props"]=serde_json::json!({"messages":messages});
+                        }
+                    }
+                }
+                doc.content=v.to_string();
+            }
+        }
+        let sources = repo::artifact::load_version_sources(&conn, &doc.id, &doc.version_id)?;
+        let bound_views = citations::binding::list_version_sources(&conn, &doc.id, &doc.version_id)?;
+        (doc, sources, bound_views)
+    };
+    execute_export_with_bindings(&doc, &sources, &bound_views, &input)
+}
+
+#[tauri::command]
+pub fn artifact_export_png(
+    state: State<'_, AppState>,
+    input: ArtifactExportInput,
+) -> AppResult<ArtifactExportResult> {
+    let mut png_input = input;
+    png_input.mode = ArtifactExportMode::Png;
+    artifact_export(state, png_input)
+}
+
+#[cfg(test)]
+pub(crate) fn execute_export(
+    doc: &ArtifactDocument,
+    sources: &[SourceAttributionEntry],
+    input: &ArtifactExportInput,
+) -> AppResult<ArtifactExportResult> {
+    execute_export_with_bindings(doc, sources, &[], input)
+}
+
+pub(crate) fn execute_export_with_bindings(
+    doc: &ArtifactDocument,
+    sources: &[SourceAttributionEntry],
+    bound_views: &[citations::SourceBindingView],
+    input: &ArtifactExportInput,
+) -> AppResult<ArtifactExportResult> {
+    let include_sources_markdown = matches!(input.sources_format, ArtifactExportSourcesFormat::Markdown);
+    let include_sources_json = matches!(input.sources_format, ArtifactExportSourcesFormat::Json);
+    let manifest_value = if !bound_views.is_empty() {
+        Some(serde_json::to_value(citations::export::to_json_manifest(
+            "artifact",
+            &doc.id,
+            Some(&doc.version_id),
+            &doc.content,
+            bound_views,
+        ))?)
+    } else {
+        None
+    };
+
+    let outcome = match input.mode {
+        ArtifactExportMode::Png => {
+            let encoded = input
+                .png_base64
+                .as_deref()
+                .ok_or_else(|| AppError::invalid("PNG export requires rendered pngBase64 data"))?;
+            let stripped = encoded
+                .strip_prefix("data:image/png;base64,")
+                .unwrap_or(encoded)
+                .trim();
+            // Reject oversized base64 payloads BEFORE allocating the decoded buffer.
+            const MAX_PNG_BASE64_BYTES: usize = (export::format::MAX_PNG_BYTES / 3 + 1) * 4 + 16;
+            if stripped.len() > MAX_PNG_BASE64_BYTES {
+                return Err(AppError::invalid("PNG payload exceeds 20 MiB limit"));
+            }
+            let bytes = BASE64_STANDARD
+                .decode(stripped)
+                .map_err(|_| AppError::invalid("PNG base64 payload is invalid"))?;
+            export::export_png(
+                doc,
+                &input.target_path,
+                &bytes,
+                input.allow_overwrite,
+                include_sources_markdown,
+                include_sources_json,
+                manifest_value,
+                sources,
+            )?
+        }
+        ArtifactExportMode::Raw => {
+            if matches!(doc.r#type, ArtifactType::Html | ArtifactType::Svg)
+                && !input.acknowledge_raw_untrusted
+            {
+                return Err(AppError::invalid(
+                    "原始 HTML/SVG 导出未经安全净化，请先确认风险或改用安全静态副本导出",
+                ));
+            }
+            if doc.r#type == ArtifactType::Markdown && !bound_views.is_empty() {
+                let with_footnotes =
+                    citations::export::to_markdown_footnotes(&doc.content, bound_views);
+                export::export_artifact_with_override(
+                    doc,
+                    &ExportRequest {
+                        target_path: input.target_path.clone(),
+                        mode: ExportMode::Raw,
+                        allow_overwrite: input.allow_overwrite,
+                        include_sources_markdown,
+                        include_sources_json,
+                    },
+                    Some(&with_footnotes),
+                    None,
+                    manifest_value,
+                    sources,
+                )?
+            } else {
+                export::export_artifact(
+                    doc,
+                    &ExportRequest {
+                        target_path: input.target_path.clone(),
+                        mode: ExportMode::Raw,
+                        allow_overwrite: input.allow_overwrite,
+                        include_sources_markdown,
+                        include_sources_json,
+                    },
+                    None,
+                    manifest_value,
+                    sources,
+                )?
+            }
+        }
+        ArtifactExportMode::SafeStatic => export::export_artifact(
+            doc,
+            &ExportRequest {
+                target_path: input.target_path.clone(),
+                mode: ExportMode::SafeStatic,
+                allow_overwrite: input.allow_overwrite,
+                include_sources_markdown,
+                include_sources_json,
+            },
+            None,
+            manifest_value,
+            sources,
+        )?,
+    };
+
+    Ok(ArtifactExportResult {
+        path: outcome.written_path,
+        bytes_written: outcome.bytes_written as u64,
+        sha256: outcome.sha256,
+        mode: input.mode,
+        sidecar_path: outcome.sidecar_paths.into_iter().next(),
+        warnings: outcome.warnings,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::InMemoryCredentialStore;
+    use std::sync::Arc;
+
+    fn state() -> AppState {
+        AppState::new(repo::test_conn(), Arc::new(InMemoryCredentialStore::new()))
+    }
+
+    #[test]
+    fn commands_create_update_read_history_and_revert() {
+        let state = state();
+        let conversation =
+            repo::conversation::create(&*state.db.lock().unwrap(), "Artifacts").unwrap();
+        let created = repo::artifact::create(
+            &*state.db.lock().unwrap(),
+            &state.data_dir,
+            &conversation.id,
+            ArtifactType::Markdown,
+            "Plan",
+            "# Plan",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let listed = repo::artifact::list(&*state.db.lock().unwrap(), &conversation.id).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, created.id);
+
+        let updated = repo::artifact::update(
+            &*state.db.lock().unwrap(),
+            &state.data_dir,
+            &created.id,
+            &created.version_id,
+            "# Edited",
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            repo::artifact::read(
+                &*state.db.lock().unwrap(),
+                &state.data_dir,
+                &created.id,
+                None
+            )
+            .unwrap()
+            .content,
+            "# Edited"
+        );
+        assert_eq!(
+            repo::artifact::history(&*state.db.lock().unwrap(), &created.id)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(repo::artifact::update(
+            &*state.db.lock().unwrap(),
+            &state.data_dir,
+            &created.id,
+            &created.version_id,
+            "stale",
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .is_err());
+        let reverted = repo::artifact::revert(
+            &*state.db.lock().unwrap(),
+            &state.data_dir,
+            &created.id,
+            &updated.version_id,
+            &created.version_id,
+        )
+        .unwrap();
+        assert_eq!(reverted.content, "# Plan");
+    }
+
+    #[test]
+    fn artifact_versions_cascade_with_their_conversation() {
+        let state = state();
+        let conn = state.db.lock().unwrap();
+        let conversation = repo::conversation::create(&conn, "Delete").unwrap();
+        let artifact = repo::artifact::create(
+            &conn,
+            &state.data_dir,
+            &conversation.id,
+            ArtifactType::Markdown,
+            "Plan",
+            "# Plan",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        repo::conversation::delete(&conn, &conversation.id).unwrap();
+        assert!(repo::artifact::history(&conn, &artifact.id).is_err());
+        let versions: i64 = conn
+            .query_row("SELECT COUNT(*) FROM artifact_versions", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(versions, 0);
+    }
+
+    #[test]
+    fn artifact_commands_do_not_require_any_provider() {
+        let state = state();
+        let conversation =
+            repo::conversation::create(&*state.db.lock().unwrap(), "offline").unwrap();
+        let document = repo::artifact::create(
+            &*state.db.lock().unwrap(),
+            &state.data_dir,
+            &conversation.id,
+            ArtifactType::Markdown,
+            "Offline notes",
+            "Local only",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(document.content, "Local only");
+        let count: i64 = state
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM providers", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn revert_target_version_creates_v4_matching_v2_while_preserving_history() {
+        let state = state();
+        let conn = state.db.lock().unwrap();
+        let conv = repo::conversation::create(&conn, "Revert Matrix").unwrap();
+        let v1 = repo::artifact::create(&conn, &state.data_dir, &conv.id, ArtifactType::Markdown, "Spec", "version 1", None, "user", None, None, None, None).unwrap();
+        let v2 = repo::artifact::update(&conn, &state.data_dir, &v1.id, &v1.version_id, "version 2", "agent", None, None, None, None).unwrap();
+        let v3 = repo::artifact::update(&conn, &state.data_dir, &v1.id, &v2.version_id, "version 3", "user", None, None, None, None).unwrap();
+
+        // Simulate previewing v1 while clicking revert on v2 (current is v3).
+        let v4 = repo::artifact::revert(&conn, &state.data_dir, &v1.id, &v3.version_id, &v2.version_id).unwrap();
+        assert_eq!(v4.content, "version 2");
+        assert_ne!(v4.version_id, v2.version_id);
+        assert_ne!(v4.version_id, v3.version_id);
+        assert_eq!(repo::artifact::history(&conn, &v1.id).unwrap().len(), 4);
+        assert_eq!(repo::artifact::read(&conn, &state.data_dir, &v1.id, Some(&v1.version_id)).unwrap().content, "version 1");
+        assert_eq!(repo::artifact::read(&conn, &state.data_dir, &v1.id, Some(&v3.version_id)).unwrap().content, "version 3");
+    }
+
+    #[test]
+    fn raw_html_export_requires_explicit_acknowledgement() {
+        let state = state();
+        let conn = state.db.lock().unwrap();
+        let conv = repo::conversation::create(&conn, "Export").unwrap();
+        let doc = repo::artifact::create(
+            &conn,
+            &state.data_dir,
+            &conv.id,
+            ArtifactType::Html,
+            "Page",
+            "<!doctype html><html><body><script>alert(1)</script><h1>Ok</h1></body></html>",
+            Some("html"),
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("tmp")
+            .join(format!("musecanvas-cmd-export-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_path = dir.join("out.html").to_string_lossy().into_owned();
+
+        // Unacknowledged raw HTML must be rejected.
+        assert!(execute_export(
+            &doc,
+            &[],
+            &ArtifactExportInput {
+                conversation_id: conv.id.clone(),
+                artifact_id: doc.id.clone(),
+                version_id: Some(doc.version_id.clone()),
+                target_path: out_path.clone(),
+                mode: ArtifactExportMode::Raw,
+                allow_overwrite: false,
+                sources_format: ArtifactExportSourcesFormat::None,
+                acknowledge_raw_untrusted: false,
+                png_base64: None,
+            },
+        )
+        .is_err());
+
+        // Safe static copy works cleanly without raw-risk flag.
+        let safe_res = execute_export(
+            &doc,
+            &[],
+            &ArtifactExportInput {
+                conversation_id: conv.id.clone(),
+                artifact_id: doc.id.clone(),
+                version_id: Some(doc.version_id.clone()),
+                target_path: out_path,
+                mode: ArtifactExportMode::SafeStatic,
+                allow_overwrite: false,
+                sources_format: ArtifactExportSourcesFormat::None,
+                acknowledge_raw_untrusted: false,
+                png_base64: None,
+            },
+        )
+        .unwrap();
+        let written = std::fs::read_to_string(&safe_res.path).unwrap();
+        assert!(written.starts_with("<!doctype html>"));
+        assert!(written.contains("Content-Security-Policy"));
+        assert!(!written.to_ascii_lowercase().contains("<script"));
+
+        // Pre-decode oversized PNG base64 MUST be rejected before decoding.
+        let huge_b64 = "A".repeat((export::format::MAX_PNG_BYTES / 3 + 1) * 4 + 64);
+        assert!(execute_export_with_bindings(
+            &doc,
+            &[],
+            &[],
+            &ArtifactExportInput {
+                conversation_id: conv.id.clone(),
+                artifact_id: doc.id.clone(),
+                version_id: Some(doc.version_id.clone()),
+                target_path: dir.join("huge.png").to_string_lossy().into_owned(),
+                mode: ArtifactExportMode::Png,
+                allow_overwrite: false,
+                sources_format: ArtifactExportSourcesFormat::None,
+                acknowledge_raw_untrusted: false,
+                png_base64: Some(huge_b64),
+            },
+        )
+        .unwrap_err()
+        .message
+        .contains("20 MiB"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn markdown_export_with_bound_views_keeps_sidecar_sources_and_flattens_json_manifest() {
+        let state = state();
+        let conn = state.db.lock().unwrap();
+        let conv = repo::conversation::create(&conn, "MdExport").unwrap();
+        let doc = repo::artifact::create(
+            &conn,
+            &state.data_dir,
+            &conv.id,
+            ArtifactType::Markdown,
+            "报告",
+            "正文引用 [^A1] 和 [^B9]。",
+            None,
+            "agent",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let now = repo::now_ms();
+        conn.execute(
+            "INSERT INTO source_snapshots (id, kind, title, safe_url, domain, retrieved_at, provider_display_name, snippet, snippet_basis, supports_facts, created_at)
+             VALUES ('snap-md-1', 'manual', '公开季报', 'https://example.org/q', 'example.org', ?1, 'Exa · 默认', '增速 +9%', 'searchSnippet', 1, ?1)",
+            [now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO artifact_version_sources (id, artifact_id, version_id, source_id, local_label, label_group, position, verification_status, created_at)
+             VALUES (?1, ?2, ?3, 'snap-md-1', 'A1', 'manual', 0, 'verified', ?4)",
+            rusqlite::params![repo::new_id(), doc.id, doc.version_id, now],
+        )
+        .unwrap();
+        let sources = repo::artifact::load_version_sources(&conn, &doc.id, &doc.version_id).unwrap();
+        let bound = citations::binding::list_version_sources(&conn, &doc.id, &doc.version_id).unwrap();
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("tmp")
+            .join(format!("musecanvas-md-sidecar-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let res = execute_export_with_bindings(
+            &doc,
+            &sources,
+            &bound,
+            &ArtifactExportInput {
+                conversation_id: conv.id.clone(),
+                artifact_id: doc.id.clone(),
+                version_id: Some(doc.version_id.clone()),
+                target_path: dir.join("rep.md").to_string_lossy().into_owned(),
+                mode: ArtifactExportMode::Raw,
+                allow_overwrite: false,
+                sources_format: ArtifactExportSourcesFormat::Markdown,
+                acknowledge_raw_untrusted: false,
+                png_base64: None,
+            },
+        )
+        .unwrap();
+        let md_text = std::fs::read_to_string(&res.path).unwrap();
+        assert!(md_text.contains("[A1]"));
+        assert!(md_text.contains("来源待核实"));
+        let sidecar = std::fs::read_to_string(res.sidecar_path.unwrap()).unwrap();
+        assert!(sidecar.contains("公开季报"));
+        assert!(!sidecar.contains("暂无已绑定"));
+
+        // Chart JSON manifest must flatten top-level `sources` as an array (never nested object).
+        let chart_doc = repo::artifact::create(
+            &conn,
+            &state.data_dir,
+            &conv.id,
+            ArtifactType::Chart,
+            "图表",
+            r#"{"schemaVersion":1,"kind":"bar","categories":["Q1"],"series":[{"name":"收入","values":[1]}]}"#,
+            None,
+            "agent",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let json_res = execute_export_with_bindings(
+            &chart_doc,
+            &sources,
+            &bound,
+            &ArtifactExportInput {
+                conversation_id: conv.id,
+                artifact_id: chart_doc.id.clone(),
+                version_id: Some(chart_doc.version_id.clone()),
+                target_path: dir.join("chart.json").to_string_lossy().into_owned(),
+                mode: ArtifactExportMode::Raw,
+                allow_overwrite: false,
+                sources_format: ArtifactExportSourcesFormat::Json,
+                acknowledge_raw_untrusted: false,
+                png_base64: None,
+            },
+        )
+        .unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&json_res.path).unwrap()).unwrap();
+        assert!(parsed["sources"].is_array());
+        assert_eq!(parsed["sources"].as_array().unwrap().len(), 1);
+        let sidecar_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(json_res.sidecar_path.unwrap()).unwrap()).unwrap();
+        assert!(sidecar_json["sources"].is_array());
+        assert_eq!(sidecar_json["sources"].as_array().unwrap().len(), 1);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sanitize_default_export_file_name_guards_input() {
+        assert_eq!(
+            sanitize_default_export_file_name(Some("report.md"), Some("md")),
+            "report.md"
+        );
+        assert_eq!(
+            sanitize_default_export_file_name(Some("report"), Some(".MD")),
+            "report.md"
+        );
+        assert_eq!(
+            sanitize_default_export_file_name(None, Some("html")),
+            "artifact.html"
+        );
+        assert_eq!(
+            sanitize_default_export_file_name(Some(""), Some("svg")),
+            "artifact.svg"
+        );
+        assert_eq!(
+            sanitize_default_export_file_name(Some("../evil.md"), Some("md")),
+            "artifact.md"
+        );
+        assert_eq!(
+            sanitize_default_export_file_name(Some("dir\\report.md"), Some("md")),
+            "artifact.md"
+        );
+        assert_eq!(
+            sanitize_default_export_file_name(Some("dir/report.md"), Some("md")),
+            "artifact.md"
+        );
+        assert_eq!(
+            sanitize_default_export_file_name(Some("CON"), Some("txt")),
+            "artifact.txt"
+        );
+        assert_eq!(
+            sanitize_default_export_file_name(Some("notes"), Some("invalid!ext")),
+            "notes.txt"
+        );
+        assert_eq!(
+            sanitize_default_export_file_name(Some("notes"), None),
+            "notes.txt"
+        );
+        assert_eq!(
+            sanitize_default_export_file_name(Some("notes"), Some("toolongextensionname")),
+            "notes.txt"
+        );
+        assert_eq!(
+            sanitize_default_export_file_name(Some("bad\0name"), Some("md")),
+            "artifact.md"
+        );
+    }
+}

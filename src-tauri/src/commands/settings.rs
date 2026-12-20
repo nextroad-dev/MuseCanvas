@@ -1,7 +1,9 @@
 //! Settings commands backed by the SQLite `settings` table.
 
 use super::conversation::lock_db;
-use crate::contract::{AppResult, SettingEntry};
+use crate::contract::{
+    AppResult, RuntimePreferences, RuntimePreferencesPatch, SettingEntry,
+};
 use crate::repo;
 use crate::AppState;
 use tauri::State;
@@ -29,6 +31,19 @@ pub fn settings_get_all(state: State<'_, AppState>) -> AppResult<Vec<SettingEntr
     get_all(&state)
 }
 
+#[tauri::command]
+pub fn runtime_preferences_get(state: State<'_, AppState>) -> AppResult<RuntimePreferences> {
+    repo::settings::get_runtime_preferences(&*lock_db(&state)?)
+}
+
+#[tauri::command]
+pub fn runtime_preferences_update(
+    state: State<'_, AppState>,
+    patch: RuntimePreferencesPatch,
+) -> AppResult<RuntimePreferences> {
+    repo::settings::update_runtime_preferences(&*lock_db(&state)?, &patch)
+}
+
 fn get_all(state: &AppState) -> AppResult<Vec<SettingEntry>> {
     repo::settings::list_all(&*lock_db(state)?)
 }
@@ -54,13 +69,10 @@ mod tests {
             Some(r#"{"palette":"warm"}"#)
         );
         let all = get_all(&state).unwrap();
-        assert_eq!(
-            all,
-            vec![SettingEntry {
-                key: "appearance".into(),
-                value: r#"{"palette":"warm"}"#.into(),
-            }]
-        );
+        assert!(all.contains(&SettingEntry {
+            key: "appearance".into(),
+            value: r#"{"palette":"warm"}"#.into(),
+        }));
         assert_eq!(set(&state, "  ", "x").unwrap_err().kind, ErrorKind::Invalid);
     }
 }

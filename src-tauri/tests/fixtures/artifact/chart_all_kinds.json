@@ -1,0 +1,99 @@
+[
+  {
+    "schemaVersion": 1,
+    "kind": "line",
+    "title": "月度访问量（折线）",
+    "unit": "次",
+    "categories": ["一月", "二月", "三月", "四月"],
+    "series": [{ "name": "访问量", "values": [1200, 1540, 1480, 1890] }]
+  },
+  {
+    "schemaVersion": 1,
+    "kind": "area",
+    "title": "活跃用户（面积）",
+    "unit": "人",
+    "categories": ["周一", "周二", "周三", "周四", "周五"],
+    "series": [{ "name": "DAU", "values": [320, 410, 390, 460, 520] }]
+  },
+  {
+    "schemaVersion": 1,
+    "kind": "bar",
+    "title": "收入对比（柱状）",
+    "unit": "元",
+    "categories": ["四月", "五月", "六月"],
+    "series": [{ "name": "收入", "values": [70200, 78100, 86400] }]
+  },
+  {
+    "schemaVersion": 1,
+    "kind": "stackedBar",
+    "title": "渠道构成（堆叠柱状）",
+    "unit": "单",
+    "categories": ["四月", "五月", "六月"],
+    "series": [
+      { "name": "直营", "values": [420, 500, 590] },
+      { "name": "分销", "values": [260, 280, 300] },
+      { "name": "推荐", "values": [120, 150, 190] }
+    ]
+  },
+  {
+    "schemaVersion": 1,
+    "kind": "pie",
+    "title": "终端分布（饼图）",
+    "unit": "人",
+    "data": [
+      { "name": "Windows", "value": 620 },
+      { "name": "macOS", "value": 410 },
+      { "name": "其他", "value": 70 }
+    ]
+  },
+  {
+    "schemaVersion": 1,
+    "kind": "donut",
+    "title": "渠道占比（环形）",
+    "unit": "元",
+    "data": [
+      { "name": "官网直营", "value": 48400 },
+      { "name": "合作分销", "value": 24000 },
+      { "name": "社群推荐", "value": 14000 }
+    ]
+  },
+  {
+    "schemaVersion": 1,
+    "kind": "scatter",
+    "title": "停留时长与转化（散点）",
+    "xAxisLabel": "分钟",
+    "yAxisLabel": "订单",
+    "series": [
+      { "name": "自然流量", "points": [[2.1, 1], [4.5, 3], [6.2, 5], [8.0, 6]] },
+      { "name": "老客回访", "points": [[3.0, 3], [5.1, 4], [7.3, 8]] }
+    ]
+  },
+  {
+    "schemaVersion": 1,
+    "kind": "radar",
+    "title": "能力维度评分（雷达）",
+    "indicators": [
+      { "name": "稳定性", "max": 100 },
+      { "name": "性能", "max": 100 },
+      { "name": "易用性", "max": 100 },
+      { "name": "安全", "max": 100 },
+      { "name": "扩展性", "max": 100 }
+    ],
+    "series": [
+      { "name": "当前版本", "values": [90, 84, 88, 95, 78] },
+      { "name": "目标版本", "values": [95, 90, 92, 96, 88] }
+    ]
+  },
+  {
+    "schemaVersion": 1,
+    "kind": "heatmap",
+    "title": "周内活跃热度（热力图）",
+    "xCategories": ["早", "午", "晚"],
+    "yCategories": ["周一", "周三", "周五"],
+    "values": [
+      [0, 0, 12], [1, 0, 48], [2, 0, 32],
+      [0, 1, 18], [1, 1, 56], [2, 1, 44],
+      [0, 2, 22], [1, 2, 61], [2, 2, 39]
+    ]
+  }
+]

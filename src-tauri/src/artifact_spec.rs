@@ -1,0 +1,994 @@
+//! Strict validator for structured `chart` and `composition` Artifact JSON specs (schema v1).
+//!
+//! Mirrors the TypeScript validator in `src/features/artifact/spec.ts`. Shared positive and
+//! negative fixtures live under `src-tauri/tests/fixtures/artifact/` and are verified by both
+//! `cargo test` and `bun test`.
+
+use crate::contract::{AppError, AppResult};
+use serde_json::{Map, Value};
+use std::collections::HashSet;
+
+pub const MAX_ARTIFACT_SPEC_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_NODES: usize = 200;
+pub const MAX_DEPTH: usize = 8;
+pub const MAX_CHARTS: usize = 12;
+pub const MAX_TOTAL_POINTS: usize = 20_000;
+pub const MAX_SVG_BYTES: usize = 512 * 1024;
+pub const MAX_TABLE_COLS: usize = 50;
+pub const MAX_TABLE_ROWS: usize = 500;
+pub const MAX_LIST_ITEMS: usize = 100;
+pub const MAX_CATEGORIES: usize = 500;
+pub const MAX_SERIES: usize = 20;
+pub const MAX_PIE_ITEMS: usize = 50;
+pub const MAX_RADAR_INDICATORS: usize = 20;
+pub const MAX_RADAR_SERIES: usize = 10;
+pub const MAX_HEATMAP_AXIS: usize = 60;
+
+const DANGEROUS_KEYS: &[&str] = &["__proto__", "constructor", "prototype"];
+
+struct Context {
+    ids: HashSet<String>,
+    nodes: usize,
+    charts: usize,
+    data_points: usize,
+}
+
+impl Context {
+    fn new() -> Self {
+        Self {
+            ids: HashSet::new(),
+            nodes: 0,
+            charts: 0,
+            data_points: 0,
+        }
+    }
+
+    fn record_points(&mut self, count: usize, path: &str) -> AppResult<()> {
+        self.data_points = self.data_points.saturating_add(count);
+        if self.data_points > MAX_TOTAL_POINTS {
+            return Err(err(
+                path,
+                &format!("total chart data points exceed limit of {MAX_TOTAL_POINTS}"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub fn validate_chart_json(content: &str) -> AppResult<()> {
+    let value = parse_json(content)?;
+    let mut ctx = Context::new();
+    validate_chart_value(&value, "$", &mut ctx)
+}
+
+#[path="composer.rs"]
+pub mod composer;
+pub fn validate_composition_json(content: &str) -> AppResult<()> {
+    let value = parse_json(content)?;
+    let obj = expect_object(&value, "$")?;
+    if value["schemaVersion"] == 2 { return composer::validate(&value); }
+    check_keys(obj, &["schemaVersion", "root"], "$")?;
+    let schema_version = require_u64(obj, "schemaVersion", "$")?;
+    if schema_version != 1 {
+        return Err(err(
+            "$.schemaVersion",
+            &format!("unsupported schemaVersion {schema_version}; expected 1"),
+        ));
+    }
+    let root = require_field(obj, "root", "$")?;
+    let root_obj = expect_object(root, "$.root")?;
+    let root_type = require_str(root_obj, "type", "$.root", 40, false)?;
+    if root_type != "Page" {
+        return Err(err("$.root.type", "root node must have type \"Page\""));
+    }
+    let mut ctx = Context::new();
+    validate_node(root, "$.root", 1, &mut ctx)
+}
+
+fn parse_json(content: &str) -> AppResult<Value> {
+    if content.len() > MAX_ARTIFACT_SPEC_BYTES {
+        return Err(AppError::invalid("artifact content exceeds 2 MiB"));
+    }
+    if content.trim().is_empty() {
+        return Err(AppError::invalid("artifact JSON content cannot be empty"));
+    }
+    serde_json::from_str(content)
+        .map_err(|error| AppError::invalid(format!("invalid JSON syntax: {error}")))
+}
+
+fn err(path: &str, message: &str) -> AppError {
+    AppError::invalid(format!("{path}: {message}"))
+}
+
+fn expect_object<'a>(value: &'a Value, path: &str) -> AppResult<&'a Map<String, Value>> {
+    value
+        .as_object()
+        .ok_or_else(|| err(path, "expected JSON object"))
+}
+
+fn expect_array<'a>(value: &'a Value, path: &str) -> AppResult<&'a Vec<Value>> {
+    value
+        .as_array()
+        .ok_or_else(|| err(path, "expected JSON array"))
+}
+
+fn check_keys(obj: &Map<String, Value>, allowed: &[&str], path: &str) -> AppResult<()> {
+    for key in obj.keys() {
+        if DANGEROUS_KEYS.contains(&key.as_str()) {
+            return Err(err(path, &format!("forbidden object key \"{key}\"")));
+        }
+        if !allowed.contains(&key.as_str()) {
+            return Err(err(path, &format!("unknown property \"{key}\"")));
+        }
+    }
+    Ok(())
+}
+
+fn require_field<'a>(obj: &'a Map<String, Value>, key: &str, path: &str) -> AppResult<&'a Value> {
+    obj.get(key)
+        .ok_or_else(|| err(&format!("{path}.{key}"), "missing required field"))
+}
+
+fn require_str<'a>(
+    obj: &'a Map<String, Value>,
+    key: &str,
+    path: &str,
+    max_chars: usize,
+    allow_empty: bool,
+) -> AppResult<&'a str> {
+    let field_path = format!("{path}.{key}");
+    let value = require_field(obj, key, path)?;
+    check_str(value, &field_path, max_chars, allow_empty)
+}
+
+fn opt_str<'a>(
+    obj: &'a Map<String, Value>,
+    key: &str,
+    path: &str,
+    max_chars: usize,
+    allow_empty: bool,
+) -> AppResult<Option<&'a str>> {
+    let Some(value) = obj.get(key) else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let field_path = format!("{path}.{key}");
+    Ok(Some(check_str(value, &field_path, max_chars, allow_empty)?))
+}
+
+fn check_str<'a>(
+    value: &'a Value,
+    path: &str,
+    max_chars: usize,
+    allow_empty: bool,
+) -> AppResult<&'a str> {
+    let s = value
+        .as_str()
+        .ok_or_else(|| err(path, "expected string"))?;
+    if s.contains('\0') {
+        return Err(err(path, "null byte is not allowed"));
+    }
+    if !allow_empty && s.trim().is_empty() {
+        return Err(err(path, "string must not be empty"));
+    }
+    if s.chars().count() > max_chars {
+        return Err(err(path, &format!("exceeds {max_chars} characters")));
+    }
+    Ok(s)
+}
+
+fn opt_bool(obj: &Map<String, Value>, key: &str, path: &str) -> AppResult<Option<bool>> {
+    let Some(value) = obj.get(key) else {
+        return Ok(None);
+    };
+    value
+        .as_bool()
+        .map(Some)
+        .ok_or_else(|| err(&format!("{path}.{key}"), "expected boolean"))
+}
+
+fn require_u64(obj: &Map<String, Value>, key: &str, path: &str) -> AppResult<u64> {
+    let field_path = format!("{path}.{key}");
+    let value = require_field(obj, key, path)?;
+    value
+        .as_u64()
+        .ok_or_else(|| err(&field_path, "expected non-negative integer"))
+}
+
+fn require_finite_f64(value: &Value, path: &str) -> AppResult<f64> {
+    let num = value
+        .as_f64()
+        .ok_or_else(|| err(path, "expected finite number"))?;
+    if !num.is_finite() {
+        return Err(err(path, "number must be finite"));
+    }
+    Ok(num)
+}
+
+fn opt_enum(
+    obj: &Map<String, Value>,
+    key: &str,
+    path: &str,
+    allowed: &[&str],
+) -> AppResult<()> {
+    let Some(value) = obj.get(key) else {
+        return Ok(());
+    };
+    let field_path = format!("{path}.{key}");
+    let s = check_str(value, &field_path, 40, false)?;
+    if !allowed.contains(&s) {
+        return Err(err(
+            &field_path,
+            &format!("must be one of: {}", allowed.join(", ")),
+        ));
+    }
+    Ok(())
+}
+
+fn check_icon_key(obj: &Map<String, Value>, key: &str, path: &str) -> AppResult<()> {
+    if let Some(icon) = opt_str(obj, key, path, 48, false)? {
+        if !icon
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(err(
+                &format!("{path}.{key}"),
+                "icon key must contain only lowercase letters, digits, or hyphens",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_chart_value(value: &Value, path: &str, ctx: &mut Context) -> AppResult<()> {
+    ctx.charts += 1;
+    if ctx.charts > MAX_CHARTS {
+        return Err(err(path, &format!("chart count exceeds limit of {MAX_CHARTS}")));
+    }
+    let obj = expect_object(value, path)?;
+    let schema_version = require_u64(obj, "schemaVersion", path)?;
+    if schema_version != 1 {
+        return Err(err(
+            &format!("{path}.schemaVersion"),
+            &format!("unsupported chart schemaVersion {schema_version}; expected 1"),
+        ));
+    }
+    let kind = require_str(obj, "kind", path, 32, false)?;
+    let _ = opt_str(obj, "title", path, 120, true)?;
+    let _ = opt_str(obj, "subtitle", path, 200, true)?;
+    let _ = opt_str(obj, "unit", path, 32, true)?;
+    let _ = opt_bool(obj, "showLegend", path)?;
+    let _ = opt_bool(obj, "showZoom", path)?;
+
+    match kind {
+        "line" | "area" | "bar" | "stackedBar" => {
+            check_keys(
+                obj,
+                &[
+                    "schemaVersion",
+                    "kind",
+                    "title",
+                    "subtitle",
+                    "unit",
+                    "showLegend",
+                    "showZoom",
+                    "categories",
+                    "series",
+                ],
+                path,
+            )?;
+            let categories = expect_array(
+                require_field(obj, "categories", path)?,
+                &format!("{path}.categories"),
+            )?;
+            if categories.is_empty() || categories.len() > MAX_CATEGORIES {
+                return Err(err(
+                    &format!("{path}.categories"),
+                    &format!("must contain 1 to {MAX_CATEGORIES} items"),
+                ));
+            }
+            for (i, cat) in categories.iter().enumerate() {
+                check_str(cat, &format!("{path}.categories[{i}]"), 80, false)?;
+            }
+            let series = expect_array(
+                require_field(obj, "series", path)?,
+                &format!("{path}.series"),
+            )?;
+            if series.is_empty() || series.len() > MAX_SERIES {
+                return Err(err(
+                    &format!("{path}.series"),
+                    &format!("must contain 1 to {MAX_SERIES} series"),
+                ));
+            }
+            for (i, item) in series.iter().enumerate() {
+                let s_path = format!("{path}.series[{i}]");
+                let s_obj = expect_object(item, &s_path)?;
+                check_keys(s_obj, &["name", "values"], &s_path)?;
+                require_str(s_obj, "name", &s_path, 80, false)?;
+                let values = expect_array(
+                    require_field(s_obj, "values", &s_path)?,
+                    &format!("{s_path}.values"),
+                )?;
+                if values.len() != categories.len() {
+                    return Err(err(
+                        &format!("{s_path}.values"),
+                        &format!("expected {} items to match categories, got {}", categories.len(), values.len()),
+                    ));
+                }
+                for (j, v) in values.iter().enumerate() {
+                    if !v.is_null() {
+                        require_finite_f64(v, &format!("{s_path}.values[{j}]"))?;
+                    }
+                }
+                ctx.record_points(values.len(), &format!("{s_path}.values"))?;
+            }
+        }
+        "pie" | "donut" => {
+            check_keys(
+                obj,
+                &[
+                    "schemaVersion",
+                    "kind",
+                    "title",
+                    "subtitle",
+                    "unit",
+                    "showLegend",
+                    "showZoom",
+                    "data",
+                ],
+                path,
+            )?;
+            let data = expect_array(
+                require_field(obj, "data", path)?,
+                &format!("{path}.data"),
+            )?;
+            if data.is_empty() || data.len() > MAX_PIE_ITEMS {
+                return Err(err(
+                    &format!("{path}.data"),
+                    &format!("must contain 1 to {MAX_PIE_ITEMS} slices"),
+                ));
+            }
+            for (i, item) in data.iter().enumerate() {
+                let d_path = format!("{path}.data[{i}]");
+                let d_obj = expect_object(item, &d_path)?;
+                check_keys(d_obj, &["name", "value"], &d_path)?;
+                require_str(d_obj, "name", &d_path, 80, false)?;
+                let v = require_finite_f64(require_field(d_obj, "value", &d_path)?, &format!("{d_path}.value"))?;
+                if v < 0.0 {
+                    return Err(err(&format!("{d_path}.value"), "pie/donut value must be >= 0"));
+                }
+            }
+            ctx.record_points(data.len(), &format!("{path}.data"))?;
+        }
+        "scatter" => {
+            check_keys(
+                obj,
+                &[
+                    "schemaVersion",
+                    "kind",
+                    "title",
+                    "subtitle",
+                    "unit",
+                    "showLegend",
+                    "showZoom",
+                    "xAxisLabel",
+                    "yAxisLabel",
+                    "series",
+                ],
+                path,
+            )?;
+            let _ = opt_str(obj, "xAxisLabel", path, 64, true)?;
+            let _ = opt_str(obj, "yAxisLabel", path, 64, true)?;
+            let series = expect_array(
+                require_field(obj, "series", path)?,
+                &format!("{path}.series"),
+            )?;
+            if series.is_empty() || series.len() > MAX_SERIES {
+                return Err(err(
+                    &format!("{path}.series"),
+                    &format!("must contain 1 to {MAX_SERIES} series"),
+                ));
+            }
+            for (i, item) in series.iter().enumerate() {
+                let s_path = format!("{path}.series[{i}]");
+                let s_obj = expect_object(item, &s_path)?;
+                check_keys(s_obj, &["name", "points"], &s_path)?;
+                require_str(s_obj, "name", &s_path, 80, false)?;
+                let points = expect_array(
+                    require_field(s_obj, "points", &s_path)?,
+                    &format!("{s_path}.points"),
+                )?;
+                if points.is_empty() {
+                    return Err(err(&format!("{s_path}.points"), "must contain at least 1 point"));
+                }
+                for (j, pt) in points.iter().enumerate() {
+                    let pt_path = format!("{s_path}.points[{j}]");
+                    let pair = expect_array(pt, &pt_path)?;
+                    if pair.len() != 2 {
+                        return Err(err(&pt_path, "expected [x, y] coordinate pair"));
+                    }
+                    require_finite_f64(&pair[0], &format!("{pt_path}[0]"))?;
+                    require_finite_f64(&pair[1], &format!("{pt_path}[1]"))?;
+                }
+                ctx.record_points(points.len(), &format!("{s_path}.points"))?;
+            }
+        }
+        "radar" => {
+            check_keys(
+                obj,
+                &[
+                    "schemaVersion",
+                    "kind",
+                    "title",
+                    "subtitle",
+                    "unit",
+                    "showLegend",
+                    "showZoom",
+                    "indicators",
+                    "series",
+                ],
+                path,
+            )?;
+            let indicators = expect_array(
+                require_field(obj, "indicators", path)?,
+                &format!("{path}.indicators"),
+            )?;
+            if indicators.len() < 3 || indicators.len() > MAX_RADAR_INDICATORS {
+                return Err(err(
+                    &format!("{path}.indicators"),
+                    &format!("must contain 3 to {MAX_RADAR_INDICATORS} indicators"),
+                ));
+            }
+            for (i, item) in indicators.iter().enumerate() {
+                let i_path = format!("{path}.indicators[{i}]");
+                let i_obj = expect_object(item, &i_path)?;
+                check_keys(i_obj, &["name", "max"], &i_path)?;
+                require_str(i_obj, "name", &i_path, 80, false)?;
+                let max_val = require_finite_f64(require_field(i_obj, "max", &i_path)?, &format!("{i_path}.max"))?;
+                if max_val <= 0.0 {
+                    return Err(err(&format!("{i_path}.max"), "indicator max must be > 0"));
+                }
+            }
+            let series = expect_array(
+                require_field(obj, "series", path)?,
+                &format!("{path}.series"),
+            )?;
+            if series.is_empty() || series.len() > MAX_RADAR_SERIES {
+                return Err(err(
+                    &format!("{path}.series"),
+                    &format!("must contain 1 to {MAX_RADAR_SERIES} series"),
+                ));
+            }
+            for (i, item) in series.iter().enumerate() {
+                let s_path = format!("{path}.series[{i}]");
+                let s_obj = expect_object(item, &s_path)?;
+                check_keys(s_obj, &["name", "values"], &s_path)?;
+                require_str(s_obj, "name", &s_path, 80, false)?;
+                let values = expect_array(
+                    require_field(s_obj, "values", &s_path)?,
+                    &format!("{s_path}.values"),
+                )?;
+                if values.len() != indicators.len() {
+                    return Err(err(
+                        &format!("{s_path}.values"),
+                        &format!("expected {} values to match indicators, got {}", indicators.len(), values.len()),
+                    ));
+                }
+                for (j, v) in values.iter().enumerate() {
+                    let n = require_finite_f64(v, &format!("{s_path}.values[{j}]"))?;
+                    if n < 0.0 {
+                        return Err(err(&format!("{s_path}.values[{j}]"), "radar value must be >= 0"));
+                    }
+                }
+                ctx.record_points(values.len(), &format!("{s_path}.values"))?;
+            }
+        }
+        "heatmap" => {
+            check_keys(
+                obj,
+                &[
+                    "schemaVersion",
+                    "kind",
+                    "title",
+                    "subtitle",
+                    "unit",
+                    "showLegend",
+                    "showZoom",
+                    "xCategories",
+                    "yCategories",
+                    "values",
+                ],
+                path,
+            )?;
+            let xs = expect_array(
+                require_field(obj, "xCategories", path)?,
+                &format!("{path}.xCategories"),
+            )?;
+            let ys = expect_array(
+                require_field(obj, "yCategories", path)?,
+                &format!("{path}.yCategories"),
+            )?;
+            if xs.is_empty() || xs.len() > MAX_HEATMAP_AXIS {
+                return Err(err(
+                    &format!("{path}.xCategories"),
+                    &format!("must contain 1 to {MAX_HEATMAP_AXIS} items"),
+                ));
+            }
+            if ys.is_empty() || ys.len() > MAX_HEATMAP_AXIS {
+                return Err(err(
+                    &format!("{path}.yCategories"),
+                    &format!("must contain 1 to {MAX_HEATMAP_AXIS} items"),
+                ));
+            }
+            for (i, x) in xs.iter().enumerate() {
+                check_str(x, &format!("{path}.xCategories[{i}]"), 64, false)?;
+            }
+            for (i, y) in ys.iter().enumerate() {
+                check_str(y, &format!("{path}.yCategories[{i}]"), 64, false)?;
+            }
+            let values = expect_array(
+                require_field(obj, "values", path)?,
+                &format!("{path}.values"),
+            )?;
+            for (i, item) in values.iter().enumerate() {
+                let v_path = format!("{path}.values[{i}]");
+                let triple = expect_array(item, &v_path)?;
+                if triple.len() != 3 {
+                    return Err(err(&v_path, "expected [xIndex, yIndex, value] triple"));
+                }
+                let xi = triple[0]
+                    .as_u64()
+                    .ok_or_else(|| err(&format!("{v_path}[0]"), "expected non-negative integer"))?;
+                let yi = triple[1]
+                    .as_u64()
+                    .ok_or_else(|| err(&format!("{v_path}[1]"), "expected non-negative integer"))?;
+                if xi as usize >= xs.len() {
+                    return Err(err(&format!("{v_path}[0]"), "x index out of bounds"));
+                }
+                if yi as usize >= ys.len() {
+                    return Err(err(&format!("{v_path}[1]"), "y index out of bounds"));
+                }
+                if !triple[2].is_null() {
+                    require_finite_f64(&triple[2], &format!("{v_path}[2]"))?;
+                }
+            }
+            ctx.record_points(values.len(), &format!("{path}.values"))?;
+        }
+        other => {
+            return Err(err(
+                &format!("{path}.kind"),
+                &format!("unsupported chart kind \"{other}\""),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_children(obj: &Map<String, Value>, path: &str, depth: usize, ctx: &mut Context) -> AppResult<()> {
+    let children = expect_array(
+        require_field(obj, "children", path)?,
+        &format!("{path}.children"),
+    )?;
+    for (i, child) in children.iter().enumerate() {
+        validate_node(child, &format!("{path}.children[{i}]"), depth + 1, ctx)?;
+    }
+    Ok(())
+}
+
+fn validate_node(value: &Value, path: &str, depth: usize, ctx: &mut Context) -> AppResult<()> {
+    if depth > MAX_DEPTH {
+        return Err(err(path, &format!("nesting depth exceeds limit of {MAX_DEPTH}")));
+    }
+    ctx.nodes += 1;
+    if ctx.nodes > MAX_NODES {
+        return Err(err(path, &format!("node count exceeds limit of {MAX_NODES}")));
+    }
+
+    let obj = expect_object(value, path)?;
+    let id = require_str(obj, "id", path, 64, false)?;
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(err(
+            &format!("{path}.id"),
+            "id must contain only ASCII letters, digits, underscores, or hyphens",
+        ));
+    }
+    if !ctx.ids.insert(id.to_owned()) {
+        return Err(err(&format!("{path}.id"), &format!("duplicate node id \"{id}\"")));
+    }
+
+    let node_type = require_str(obj, "type", path, 40, false)?;
+    match node_type {
+        "Page" => {
+            check_keys(obj, &["id", "type", "title", "subtitle", "children"], path)?;
+            let _ = opt_str(obj, "title", path, 160, true)?;
+            let _ = opt_str(obj, "subtitle", path, 280, true)?;
+            validate_children(obj, path, depth, ctx)?;
+        }
+        "Section" => {
+            check_keys(obj, &["id", "type", "title", "description", "children"], path)?;
+            let _ = opt_str(obj, "title", path, 160, true)?;
+            let _ = opt_str(obj, "description", path, 400, true)?;
+            validate_children(obj, path, depth, ctx)?;
+        }
+        "Grid" => {
+            check_keys(obj, &["id", "type", "columns", "gap", "children"], path)?;
+            let cols = require_u64(obj, "columns", path)?;
+            if !(1..=4).contains(&cols) {
+                return Err(err(&format!("{path}.columns"), "must be an integer between 1 and 4"));
+            }
+            opt_enum(obj, "gap", path, &["sm", "md", "lg"])?;
+            validate_children(obj, path, depth, ctx)?;
+        }
+        "Stack" => {
+            check_keys(obj, &["id", "type", "direction", "gap", "align", "children"], path)?;
+            opt_enum(obj, "direction", path, &["vertical", "horizontal"])?;
+            opt_enum(obj, "gap", path, &["sm", "md", "lg"])?;
+            opt_enum(obj, "align", path, &["start", "center", "end", "stretch"])?;
+            validate_children(obj, path, depth, ctx)?;
+        }
+        "Divider" => {
+            check_keys(obj, &["id", "type", "label"], path)?;
+            let _ = opt_str(obj, "label", path, 80, true)?;
+        }
+        "Heading" => {
+            check_keys(obj, &["id", "type", "text", "level"], path)?;
+            require_str(obj, "text", path, 240, false)?;
+            if let Some(level) = obj.get("level") {
+                let n = level
+                    .as_u64()
+                    .ok_or_else(|| err(&format!("{path}.level"), "must be 1, 2, 3, or 4"))?;
+                if !(1..=4).contains(&n) {
+                    return Err(err(&format!("{path}.level"), "must be 1, 2, 3, or 4"));
+                }
+            }
+        }
+        "Text" => {
+            check_keys(obj, &["id", "type", "text", "tone", "size"], path)?;
+            require_str(obj, "text", path, 16_000, false)?;
+            opt_enum(obj, "tone", path, &["default", "muted", "accent", "success", "warning", "danger"])?;
+            opt_enum(obj, "size", path, &["sm", "base", "lg"])?;
+        }
+        "Html" => {
+            check_keys(obj,&["id","type","content"],path)?;
+            require_str(obj,"content",path,256000,false)?;
+        }
+        "Chat" => {
+            check_keys(obj,&["id","type","title"],path)?;
+            require_str(obj,"title",path,160,false)?;
+        }
+        "ChatSnapshot" => {
+            check_keys(obj,&["id","type","messages"],path)?;
+            let rows=expect_array(require_field(obj,"messages",path)?,path)?;
+            if rows.is_empty() || rows.len()>100 {return Err(err(path,"invalid message count"));}
+            for row in rows {
+                let m=expect_object(row,path)?;
+                check_keys(m,&["role","text"],path)?;
+                if !matches!(row["role"].as_str(),Some("user"|"assistant")) {return Err(err(path,"invalid role"));}
+                require_str(m,"text",path,64000,false)?;
+            }
+        }
+        "Markdown" => {
+            check_keys(obj, &["id", "type", "content"], path)?;
+            require_str(obj, "content", path, 64_000, false)?;
+        }
+        "Callout" => {
+            check_keys(obj, &["id", "type", "tone", "title", "text", "icon"], path)?;
+            opt_enum(obj, "tone", path, &["info", "success", "warning", "danger", "neutral"])?;
+            let _ = opt_str(obj, "title", path, 160, true)?;
+            require_str(obj, "text", path, 4_000, false)?;
+            check_icon_key(obj, "icon", path)?;
+        }
+        "Quote" => {
+            check_keys(obj, &["id", "type", "text", "author"], path)?;
+            require_str(obj, "text", path, 4_000, false)?;
+            let _ = opt_str(obj, "author", path, 120, true)?;
+        }
+        "Code" => {
+            check_keys(obj, &["id", "type", "code", "language", "title"], path)?;
+            require_str(obj, "code", path, 64_000, true)?;
+            let _ = opt_str(obj, "language", path, 48, true)?;
+            let _ = opt_str(obj, "title", path, 120, true)?;
+        }
+        "Icon" => {
+            check_keys(obj, &["id", "type", "name", "label", "size", "tone"], path)?;
+            let name = require_str(obj, "name", path, 48, false)?;
+            if !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            {
+                return Err(err(
+                    &format!("{path}.name"),
+                    "icon name must contain only lowercase letters, digits, or hyphens",
+                ));
+            }
+            let _ = opt_str(obj, "label", path, 80, true)?;
+            opt_enum(obj, "size", path, &["sm", "md", "lg"])?;
+            opt_enum(obj, "tone", path, &["default", "muted", "accent", "success", "warning", "danger"])?;
+        }
+        "Badge" => {
+            check_keys(obj, &["id", "type", "text", "tone", "icon"], path)?;
+            require_str(obj, "text", path, 48, false)?;
+            opt_enum(obj, "tone", path, &["neutral", "accent", "success", "warning", "danger", "info"])?;
+            check_icon_key(obj, "icon", path)?;
+        }
+        "List" => {
+            check_keys(obj, &["id", "type", "ordered", "items"], path)?;
+            let _ = opt_bool(obj, "ordered", path)?;
+            let items = expect_array(require_field(obj, "items", path)?, &format!("{path}.items"))?;
+            if items.is_empty() || items.len() > MAX_LIST_ITEMS {
+                return Err(err(
+                    &format!("{path}.items"),
+                    &format!("must contain 1 to {MAX_LIST_ITEMS} items"),
+                ));
+            }
+            for (i, item) in items.iter().enumerate() {
+                let i_path = format!("{path}.items[{i}]");
+                if item.is_string() {
+                    check_str(item, &i_path, 600, false)?;
+                } else {
+                    let i_obj = expect_object(item, &i_path)?;
+                    check_keys(i_obj, &["text", "icon", "detail"], &i_path)?;
+                    require_str(i_obj, "text", &i_path, 600, false)?;
+                    check_icon_key(i_obj, "icon", &i_path)?;
+                    let _ = opt_str(i_obj, "detail", &i_path, 600, true)?;
+                }
+            }
+        }
+        "Timeline" => {
+            check_keys(obj, &["id", "type", "items"], path)?;
+            let items = expect_array(require_field(obj, "items", path)?, &format!("{path}.items"))?;
+            if items.is_empty() || items.len() > MAX_LIST_ITEMS {
+                return Err(err(
+                    &format!("{path}.items"),
+                    &format!("must contain 1 to {MAX_LIST_ITEMS} items"),
+                ));
+            }
+            for (i, item) in items.iter().enumerate() {
+                let i_path = format!("{path}.items[{i}]");
+                let i_obj = expect_object(item, &i_path)?;
+                check_keys(i_obj, &["time", "title", "description", "status", "icon"], &i_path)?;
+                require_str(i_obj, "time", &i_path, 64, false)?;
+                require_str(i_obj, "title", &i_path, 160, false)?;
+                let _ = opt_str(i_obj, "description", &i_path, 800, true)?;
+                opt_enum(i_obj, "status", &i_path, &["done", "current", "upcoming", "warning", "danger"])?;
+                check_icon_key(i_obj, "icon", &i_path)?;
+            }
+        }
+        "Steps" => {
+            check_keys(obj, &["id", "type", "items"], path)?;
+            let items = expect_array(require_field(obj, "items", path)?, &format!("{path}.items"))?;
+            if items.is_empty() || items.len() > 24 {
+                return Err(err(&format!("{path}.items"), "must contain 1 to 24 steps"));
+            }
+            for (i, item) in items.iter().enumerate() {
+                let i_path = format!("{path}.items[{i}]");
+                let i_obj = expect_object(item, &i_path)?;
+                check_keys(i_obj, &["title", "description", "status"], &i_path)?;
+                require_str(i_obj, "title", &i_path, 160, false)?;
+                let _ = opt_str(i_obj, "description", &i_path, 600, true)?;
+                opt_enum(i_obj, "status", &i_path, &["done", "current", "upcoming"])?;
+            }
+        }
+        "Metric" => {
+            check_keys(
+                obj,
+                &["id", "type", "label", "value", "unit", "delta", "deltaTone", "description", "icon"],
+                path,
+            )?;
+            require_str(obj, "label", path, 80, false)?;
+            let val = require_field(obj, "value", path)?;
+            if val.is_string() {
+                check_str(val, &format!("{path}.value"), 40, false)?;
+            } else {
+                require_finite_f64(val, &format!("{path}.value"))?;
+            }
+            let _ = opt_str(obj, "unit", path, 24, true)?;
+            let _ = opt_str(obj, "delta", path, 48, true)?;
+            opt_enum(obj, "deltaTone", path, &["positive", "negative", "neutral"])?;
+            let _ = opt_str(obj, "description", path, 240, true)?;
+            check_icon_key(obj, "icon", path)?;
+        }
+        "Progress" => {
+            check_keys(obj, &["id", "type", "label", "value", "max", "unit", "tone", "showValue"], path)?;
+            require_str(obj, "label", path, 120, false)?;
+            let val = require_finite_f64(require_field(obj, "value", path)?, &format!("{path}.value"))?;
+            if val < 0.0 {
+                return Err(err(&format!("{path}.value"), "progress value must be >= 0"));
+            }
+            if let Some(max_val) = obj.get("max") {
+                let m = require_finite_f64(max_val, &format!("{path}.max"))?;
+                if m <= 0.0 {
+                    return Err(err(&format!("{path}.max"), "progress max must be > 0"));
+                }
+            }
+            let _ = opt_str(obj, "unit", path, 24, true)?;
+            opt_enum(obj, "tone", path, &["default", "accent", "success", "warning", "danger"])?;
+            let _ = opt_bool(obj, "showValue", path)?;
+        }
+        "Table" => {
+            check_keys(obj, &["id", "type", "caption", "columns", "rows"], path)?;
+            let _ = opt_str(obj, "caption", path, 160, true)?;
+            let cols = expect_array(require_field(obj, "columns", path)?, &format!("{path}.columns"))?;
+            if cols.is_empty() || cols.len() > MAX_TABLE_COLS {
+                return Err(err(
+                    &format!("{path}.columns"),
+                    &format!("must contain 1 to {MAX_TABLE_COLS} columns"),
+                ));
+            }
+            let mut col_keys = HashSet::new();
+            for (i, col) in cols.iter().enumerate() {
+                let c_path = format!("{path}.columns[{i}]");
+                let c_obj = expect_object(col, &c_path)?;
+                check_keys(c_obj, &["key", "label", "align"], &c_path)?;
+                let key = require_str(c_obj, "key", &c_path, 48, false)?;
+                if DANGEROUS_KEYS.contains(&key) {
+                    return Err(err(&format!("{c_path}.key"), "forbidden column key"));
+                }
+                if !col_keys.insert(key.to_owned()) {
+                    return Err(err(&format!("{c_path}.key"), &format!("duplicate column key \"{key}\"")));
+                }
+                require_str(c_obj, "label", &c_path, 80, false)?;
+                opt_enum(c_obj, "align", &c_path, &["left", "center", "right"])?;
+            }
+            let rows = expect_array(require_field(obj, "rows", path)?, &format!("{path}.rows"))?;
+            if rows.len() > MAX_TABLE_ROWS {
+                return Err(err(
+                    &format!("{path}.rows"),
+                    &format!("must contain at most {MAX_TABLE_ROWS} rows"),
+                ));
+            }
+            for (i, row) in rows.iter().enumerate() {
+                let r_path = format!("{path}.rows[{i}]");
+                let r_obj = expect_object(row, &r_path)?;
+                for (k, v) in r_obj {
+                    if DANGEROUS_KEYS.contains(&k.as_str()) {
+                        return Err(err(&r_path, &format!("forbidden key \"{k}\"")));
+                    }
+                    if !col_keys.contains(k.as_str()) {
+                        return Err(err(&r_path, &format!("unknown column key \"{k}\"")));
+                    }
+                    match v {
+                        Value::Null | Value::Bool(_) | Value::String(_) => {
+                            if let Some(s) = v.as_str() {
+                                if s.chars().count() > 500 {
+                                    return Err(err(&format!("{r_path}.{k}"), "cell exceeds 500 characters"));
+                                }
+                            }
+                        }
+                        Value::Number(n) => {
+                            if !n.as_f64().is_some_and(f64::is_finite) {
+                                return Err(err(&format!("{r_path}.{k}"), "cell number must be finite"));
+                            }
+                        }
+                        _ => {
+                            return Err(err(&format!("{r_path}.{k}"), "cell must be string, number, boolean, or null"));
+                        }
+                    }
+                }
+            }
+        }
+        "Chart" => {
+            check_keys(obj, &["id", "type", "spec"], path)?;
+            let spec = require_field(obj, "spec", path)?;
+            validate_chart_value(spec, &format!("{path}.spec"), ctx)?;
+        }
+        "Svg" => {
+            check_keys(obj, &["id", "type", "content", "title", "height"], path)?;
+            let content = require_str(obj, "content", path, MAX_SVG_BYTES, false)?;
+            if content.len() > MAX_SVG_BYTES {
+                return Err(err(&format!("{path}.content"), "SVG exceeds 512 KiB"));
+            }
+            if !content.to_ascii_lowercase().contains("<svg") {
+                return Err(err(&format!("{path}.content"), "expected <svg> root element"));
+            }
+            let _ = opt_str(obj, "title", path, 160, true)?;
+            if let Some(h) = obj.get("height") {
+                let n = require_finite_f64(h, &format!("{path}.height"))?;
+                if !(40.0..=1600.0).contains(&n) {
+                    return Err(err(&format!("{path}.height"), "height must be between 40 and 1600"));
+                }
+            }
+        }
+        other => {
+            return Err(err(
+                &format!("{path}.type"),
+                &format!("unsupported component type \"{other}\""),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MONTHLY_REPORT: &str = include_str!("../tests/fixtures/artifact/monthly_report.json");
+    const MONTHLY_REPORT_BAR: &str = include_str!("../tests/fixtures/artifact/monthly_report_bar.json");
+    const CHART_ALL_KINDS: &str = include_str!("../tests/fixtures/artifact/chart_all_kinds.json");
+    const INVALID_SPECS: &str = include_str!("../tests/fixtures/artifact/invalid_specs.json");
+
+    #[test]
+    fn shared_positive_fixtures_validate() {
+        validate_composition_json(MONTHLY_REPORT).unwrap();
+        validate_composition_json(MONTHLY_REPORT_BAR).unwrap();
+        let charts: Vec<Value> = serde_json::from_str(CHART_ALL_KINDS).unwrap();
+        assert_eq!(charts.len(), 9);
+        for chart in charts {
+            validate_chart_json(&serde_json::to_string(&chart).unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn shared_negative_fixtures_are_rejected_with_field_paths() {
+        let cases: Vec<Value> = serde_json::from_str(INVALID_SPECS).unwrap();
+        assert!(cases.len() >= 10);
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let kind = case["kind"].as_str().unwrap();
+            let content = serde_json::to_string(&case["content"]).unwrap();
+            let res = match kind {
+                "chart" => validate_chart_json(&content),
+                "composition" => validate_composition_json(&content),
+                other => panic!("unexpected fixture kind {other}"),
+            };
+            assert!(res.is_err(), "expected invalid fixture '{name}' to fail");
+        }
+    }
+
+    #[test]
+    fn enforces_node_depth_chart_limits_and_dangerous_keys() {
+        // Depth > 8
+        let mut node = serde_json::json!({ "id": "leaf", "type": "Text", "text": "deep" });
+        for i in 0..9 {
+            node = serde_json::json!({
+                "id": format!("sec_{i}"),
+                "type": "Section",
+                "children": [node]
+            });
+        }
+        let doc = serde_json::json!({
+            "schemaVersion": 1,
+            "root": { "id": "root", "type": "Page", "children": [node] }
+        });
+        assert!(validate_composition_json(&doc.to_string()).unwrap_err().message.contains("depth"));
+
+        // > 200 nodes
+        let children: Vec<Value> = (0..205)
+            .map(|i| serde_json::json!({ "id": format!("t_{i}"), "type": "Text", "text": "x" }))
+            .collect();
+        let many = serde_json::json!({
+            "schemaVersion": 1,
+            "root": { "id": "root", "type": "Page", "children": children }
+        });
+        assert!(validate_composition_json(&many.to_string()).unwrap_err().message.contains("node count"));
+
+        // > 12 charts
+        let charts: Vec<Value> = (0..13)
+            .map(|i| serde_json::json!({
+                "id": format!("c_{i}"),
+                "type": "Chart",
+                "spec": {
+                    "schemaVersion": 1,
+                    "kind": "bar",
+                    "categories": ["A"],
+                    "series": [{ "name": "S", "values": [1] }]
+                }
+            }))
+            .collect();
+        let too_many_charts = serde_json::json!({
+            "schemaVersion": 1,
+            "root": { "id": "root", "type": "Page", "children": charts }
+        });
+        assert!(validate_composition_json(&too_many_charts.to_string()).unwrap_err().message.contains("chart count"));
+
+        // Dangerous __proto__ key rejected explicitly
+        let proto = r#"{"schemaVersion":1,"root":{"id":"r","type":"Page","children":[{"id":"x","type":"Text","text":"ok","__proto__":{"polluted":true}}]}}"#;
+        assert!(validate_composition_json(proto).unwrap_err().message.contains("__proto__"));
+    }
+}

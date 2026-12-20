@@ -13,17 +13,163 @@ pub fn validate_external_http_url(raw: &str) -> AppResult<String> {
     if trimmed.is_empty() {
         return Err(AppError::invalid("only http and https URLs are allowed"));
     }
-    let parsed =
-        Url::parse(trimmed).map_err(|_| AppError::invalid("only http and https URLs are allowed"))?;
+    let parsed = Url::parse(trimmed)
+        .map_err(|_| AppError::invalid("only http and https URLs are allowed"))?;
     if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
         return Err(AppError::invalid("only http and https URLs are allowed"));
     }
     Ok(parsed.into())
 }
 
+/// Parses the executable path from a Windows `shell\open\command` registry string.
+pub fn parse_windows_open_command(cmd: &str) -> Option<String> {
+    let s = cmd.trim_start();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix('"') {
+        let end = rest.find('"')?;
+        let exe = rest[..end].trim();
+        return (!exe.is_empty()).then(|| exe.to_owned());
+    }
+    let exe = s.split_whitespace().next().unwrap_or("").trim();
+    (!exe.is_empty()).then(|| exe.to_owned())
+}
+
+#[cfg(windows)]
+mod win_browser {
+    use super::parse_windows_open_command;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::Path;
+
+    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as usize as isize;
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as usize as isize;
+    const RRF_RT_REG_SZ_OR_EXPAND: u32 = 0x0000_0006;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            sub_key: *const u16,
+            value: *const u16,
+            flags: u32,
+            value_type: *mut u32,
+            data: *mut core::ffi::c_void,
+            data_size: *mut u32,
+        ) -> i32;
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        OsString::from(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    fn read_reg_string(root: isize, subkey: &str, value_name: Option<&str>) -> Option<String> {
+        let key_w = to_wide(subkey);
+        let val_w = value_name.map(to_wide);
+        let val_ptr = val_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+        let mut bytes: u32 = 0;
+        let status = unsafe {
+            RegGetValueW(
+                root,
+                key_w.as_ptr(),
+                val_ptr,
+                RRF_RT_REG_SZ_OR_EXPAND,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut bytes,
+            )
+        };
+        if status != 0 || bytes < 2 {
+            return None;
+        }
+        let mut buf = vec![0u16; (bytes as usize) / 2];
+        let status = unsafe {
+            RegGetValueW(
+                root,
+                key_w.as_ptr(),
+                val_ptr,
+                RRF_RT_REG_SZ_OR_EXPAND,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        if status != 0 {
+            return None;
+        }
+        while buf.last() == Some(&0) {
+            buf.pop();
+        }
+        let s = OsString::from_wide(&buf).to_string_lossy().into_owned();
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+
+    fn resolve_prog_id_exe(prog_id: &str) -> Option<String> {
+        let hkcu_key = format!(r"Software\Classes\{prog_id}\shell\open\command");
+        let hklm_key = format!(r"SOFTWARE\Classes\{prog_id}\shell\open\command");
+        let cmd = read_reg_string(HKEY_CURRENT_USER, &hkcu_key, None)
+            .or_else(|| read_reg_string(HKEY_LOCAL_MACHINE, &hklm_key, None))?;
+        let exe = parse_windows_open_command(&cmd)?;
+        Path::new(&exe).is_file().then_some(exe)
+    }
+
+    pub fn resolve_windows_browser_exe() -> Option<String> {
+        let prog_id = read_reg_string(
+            HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoiceLatest\ProgId",
+            Some("ProgId"),
+        )
+        .or_else(|| {
+            read_reg_string(
+                HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
+                Some("ProgId"),
+            )
+        });
+
+        if let Some(pid) = prog_id {
+            if let Some(exe) = resolve_prog_id_exe(&pid) {
+                return Some(exe);
+            }
+        }
+
+        for browser in ["chrome.exe", "msedge.exe", "firefox.exe", "brave.exe"] {
+            let subkey = format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{browser}");
+            if let Some(exe) = read_reg_string(HKEY_CURRENT_USER, &subkey, None)
+                .or_else(|| read_reg_string(HKEY_LOCAL_MACHINE, &subkey, None))
+            {
+                if Path::new(&exe).is_file() {
+                    return Some(exe);
+                }
+            }
+        }
+
+        None
+    }
+}
+
 #[tauri::command]
 pub async fn open_external_url(app: AppHandle, url: String) -> AppResult<()> {
     let validated = validate_external_http_url(&url)?;
+
+    #[cfg(windows)]
+    {
+        if let Some(exe) = win_browser::resolve_windows_browser_exe() {
+            if std::process::Command::new(&exe)
+                .arg(&validated)
+                .spawn()
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+    }
+
     let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
     let app_handle = app.clone();
     let url_for_main = validated.clone();
@@ -70,7 +216,9 @@ pub async fn open_external_url(app: AppHandle, url: String) -> AppResult<()> {
         }
     }
 
-    Err(AppError::internal(format!("无法调起系统浏览器：{primary_err}")))
+    Err(AppError::internal(format!(
+        "无法调起系统浏览器：{primary_err}"
+    )))
 }
 
 #[tauri::command]
@@ -115,10 +263,7 @@ pub fn codex_login_cancel(state: State<'_, AppState>, login_id: String) -> AppRe
 }
 
 #[tauri::command]
-pub async fn codex_logout(
-    state: State<'_, AppState>,
-    provider_id: String,
-) -> AppResult<Provider> {
+pub async fn codex_logout(state: State<'_, AppState>, provider_id: String) -> AppResult<Provider> {
     codex::logout(&state, &provider_id)
 }
 
@@ -152,6 +297,33 @@ mod tests {
         ] {
             let err = validate_external_http_url(bad).unwrap_err();
             assert_eq!(err.kind, ErrorKind::Invalid, "expected Invalid for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn parse_windows_open_command_handles_quoted_and_unquoted() {
+        assert_eq!(
+            super::parse_windows_open_command(
+                r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --js-flags="--max-old-space-size=8192" --single-argument %1"#
+            ).as_deref(),
+            Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+        );
+        assert_eq!(
+            super::parse_windows_open_command(r"C:\Apps\browser.exe %1").as_deref(),
+            Some(r"C:\Apps\browser.exe")
+        );
+        assert_eq!(super::parse_windows_open_command("   "), None);
+        assert_eq!(super::parse_windows_open_command(r#""""#), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_windows_browser_exe_does_not_panic() {
+        if let Some(exe) = super::win_browser::resolve_windows_browser_exe() {
+            assert!(
+                std::path::Path::new(&exe).is_file(),
+                "resolved browser path must exist: {exe}"
+            );
         }
     }
 }

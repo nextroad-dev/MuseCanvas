@@ -1,8 +1,9 @@
 //! HTTP helpers shared by adapters: URL building, sending with cancellation and
 //! classifying failures into [`AppError`] kinds.
 
-use crate::contract::{AppError, AppResult, ErrorKind};
+use crate::contract::{AppError, AppResult, AuthMode, ErrorKind, RemoteModel};
 use serde_json::Value;
+use std::collections::HashSet;
 use tokio_util::sync::CancellationToken;
 
 /// Longest provider error detail (in chars) copied into an [`AppError`] message.
@@ -10,7 +11,11 @@ const MAX_DETAIL_CHARS: usize = 300;
 
 /// Joins a base URL (with or without trailing `/`) and a relative path.
 pub fn endpoint(base_url: &str, path: &str) -> String {
-    format!("{}/{}", base_url.trim_end_matches('/'), path.trim_start_matches('/'))
+    format!(
+        "{}/{}",
+        base_url.trim_end_matches('/'),
+        path.trim_start_matches('/')
+    )
 }
 
 /// Transport-level failures (connect, timeout, broken body) map to `Network`.
@@ -58,10 +63,15 @@ pub async fn send(
 
 /// Sends a GET-style request and decodes the JSON body.
 pub async fn get_json(req: reqwest::RequestBuilder) -> AppResult<Value> {
-    let resp = send(req, None).await?.ok_or_else(|| AppError::internal("request cancelled"))?;
+    let resp = send(req, None)
+        .await?
+        .ok_or_else(|| AppError::internal("request cancelled"))?;
     let text = resp.text().await.map_err(|e| network_error(&e))?;
     serde_json::from_str(&text).map_err(|e| {
-        AppError::new(ErrorKind::Provider, format!("invalid JSON response: {e}: {}", truncate(&text)))
+        AppError::new(
+            ErrorKind::Provider,
+            format!("invalid JSON response: {e}: {}", truncate(&text)),
+        )
     })
 }
 
@@ -94,9 +104,15 @@ pub fn status_error(status: u16, body: &str) -> AppError {
 fn body_detail(body: &str) -> String {
     match serde_json::from_str::<Value>(body) {
         Ok(v) => {
-            let msg = v.get("error").map(error_message).filter(|m| !m.is_empty()).or_else(|| {
-                ["message", "detail"].iter().find_map(|k| v.get(*k).and_then(Value::as_str).map(str::to_owned))
-            });
+            let msg = v
+                .get("error")
+                .map(error_message)
+                .filter(|m| !m.is_empty())
+                .or_else(|| {
+                    ["message", "detail"]
+                        .iter()
+                        .find_map(|k| v.get(*k).and_then(Value::as_str).map(str::to_owned))
+                });
             truncate(msg.as_deref().unwrap_or(body.trim()))
         }
         Err(_) => truncate(body.trim()),
@@ -127,9 +143,143 @@ pub fn truncate(s: &str) -> String {
     out
 }
 
+/// Known OpenAI / Responses reasoning effort values accepted from remote metadata.
+const KNOWN_REASONING_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh"];
+
+/// Parses model lists from OpenAI (`{ data }`), Codex/Ollama (`{ models }`), or bare JSON arrays.
+/// Uses API-key visibility rules (filters `supported_in_api == false`).
+pub fn parse_remote_models(v: &Value) -> AppResult<Vec<RemoteModel>> {
+    parse_remote_models_for_auth(v, AuthMode::ApiKey)
+}
+
+/// Parses model lists respecting authentication channel visibility rules.
+/// For `AuthMode::CodexOAuth`, subscription-visible models are retained even when
+/// `supported_in_api == false`, because that flag describes the API-key endpoint.
+pub fn parse_remote_models_for_auth(v: &Value, auth_mode: AuthMode) -> AppResult<Vec<RemoteModel>> {
+    let items = v
+        .get("models")
+        .and_then(Value::as_array)
+        .or_else(|| v.get("data").and_then(Value::as_array))
+        .or_else(|| v.as_array())
+        .ok_or_else(|| {
+            AppError::new(
+                ErrorKind::Provider,
+                "models response has no `data` or `models` array",
+            )
+        })?;
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if matches!(
+            item.get("visibility").and_then(Value::as_str),
+            Some("hide" | "hidden")
+        ) {
+            continue;
+        }
+        if auth_mode != AuthMode::CodexOAuth
+            && item.get("supported_in_api").and_then(Value::as_bool) == Some(false)
+        {
+            continue;
+        }
+        let remote_id = ["slug", "id", "model", "name"].iter().find_map(|k| {
+            item.get(*k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+        let Some(remote_id) = remote_id else {
+            continue;
+        };
+        if !seen.insert(remote_id.to_owned()) {
+            continue;
+        }
+        let name = ["display_name", "name"]
+            .iter()
+            .find_map(|k| {
+                item.get(*k)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or(remote_id);
+
+        let context_tokens = positive_u32(item, &["context_window", "context_length", "max_context_tokens"]);
+        let mut max_input_tokens = positive_u32(item, &["max_input_tokens", "inputTokenLimit", "input_token_limit"]);
+        let mut max_output_tokens = positive_u32(item, &["max_output_tokens", "outputTokenLimit", "max_completion_tokens", "output_token_limit"]);
+
+        // Reject contradictory capacities rather than displaying impossible bounds.
+        if let Some(ctx) = context_tokens {
+            if max_input_tokens.is_some_and(|inp| inp > ctx) {
+                max_input_tokens = None;
+            }
+            if max_output_tokens.is_some_and(|out_lim| out_lim > ctx) {
+                max_output_tokens = None;
+            }
+        }
+
+        let reasoning_levels = parse_reasoning_levels(item);
+        let is_chat_model = if super::capabilities::is_non_chat_model(remote_id) {
+            Some(false)
+        } else {
+            None
+        };
+        out.push(RemoteModel {
+            remote_id: remote_id.to_owned(),
+            name: name.to_owned(),
+            context_tokens,
+            max_input_tokens,
+            max_output_tokens,
+            reasoning_levels,
+            is_chat_model,
+        });
+    }
+    Ok(out)
+}
+
+fn positive_u32(item: &Value, keys: &[&str]) -> Option<u32> {
+    keys.iter()
+        .find_map(|k| {
+            let v = item.get(*k)?;
+            let n = v.as_u64()?;
+            if n == 0 {
+                return None;
+            }
+            u32::try_from(n).ok()
+        })
+}
+
+fn parse_reasoning_levels(item: &Value) -> Vec<String> {
+    let raw = item
+        .get("supported_reasoning_levels")
+        .or_else(|| item.get("reasoning_levels"))
+        .and_then(Value::as_array);
+    let Some(levels) = raw else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for entry in levels {
+        let Some(effort) = entry
+            .as_str()
+            .or_else(|| entry.get("effort").and_then(Value::as_str))
+            .map(|s| s.trim().to_ascii_lowercase())
+        else {
+            continue;
+        };
+        if KNOWN_REASONING_EFFORTS.contains(&effort.as_str()) && seen.insert(effort.clone()) {
+            out.push(effort);
+        }
+    }
+    out
+}
+
 /// Error for a malformed event payload.
 pub fn bad_chunk(e: &serde_json::Error, data: &str) -> AppError {
-    AppError::new(ErrorKind::Provider, format!("malformed stream event: {e}: {}", truncate(data)))
+    AppError::new(
+        ErrorKind::Provider,
+        format!("malformed stream event: {e}: {}", truncate(data)),
+    )
 }
 
 #[cfg(test)]
@@ -149,10 +299,19 @@ mod tests {
         assert_eq!(status_error(429, "").kind, ErrorKind::RateLimit);
         assert_eq!(status_error(500, "").kind, ErrorKind::Provider);
         assert_eq!(status_error(500, "").message, "HTTP 500");
-        let e = status_error(400, r#"{"error":{"message":"bad model","type":"invalid_request_error"}}"#);
+        let e = status_error(
+            400,
+            r#"{"error":{"message":"bad model","type":"invalid_request_error"}}"#,
+        );
         assert_eq!(e.message, "HTTP 400: bad model (invalid_request_error)");
-        assert_eq!(status_error(502, "  <html>gateway</html> ").message, "HTTP 502: <html>gateway</html>");
-        assert_eq!(status_error(404, r#"{"message":"nope"}"#).message, "HTTP 404: nope");
+        assert_eq!(
+            status_error(502, "  <html>gateway</html> ").message,
+            "HTTP 502: <html>gateway</html>"
+        );
+        assert_eq!(
+            status_error(404, r#"{"message":"nope"}"#).message,
+            "HTTP 404: nope"
+        );
     }
 
     #[test]
@@ -161,5 +320,64 @@ mod tests {
         let t = truncate(&long);
         assert_eq!(t.chars().count(), MAX_DETAIL_CHARS + 1);
         assert!(t.ends_with('…'));
+    }
+
+    #[test]
+    fn parses_codex_metadata_without_dropping_subscription_models_and_rejects_bad_values() {
+        let payload = serde_json::json!({
+            "models": [
+                {
+                    "slug": "gpt-5.4",
+                    "display_name": "GPT-5.4",
+                    "visibility": "list",
+                    "supported_in_api": false,
+                    "context_window": 400000,
+                    "max_input_tokens": 272000,
+                    "max_output_tokens": 128000,
+                    "supported_reasoning_levels": [
+                        { "effort": "low" },
+                        "medium",
+                        { "effort": "HIGH" },
+                        "low",
+                        { "effort": "xhigh" },
+                        "bogus-tier"
+                    ]
+                },
+                {
+                    "slug": "gpt-5.1-codex-mini",
+                    "display_name": "Codex Mini",
+                    "visibility": "list",
+                    "context_window": 200000,
+                    "max_input_tokens": 999999,
+                    "max_output_tokens": -10,
+                    "supported_reasoning_levels": ["low", "high"]
+                },
+                {
+                    "slug": "hidden-model",
+                    "visibility": "hide"
+                }
+            ]
+        });
+
+        let codex_models = parse_remote_models_for_auth(&payload, AuthMode::CodexOAuth).unwrap();
+        assert_eq!(codex_models.len(), 2);
+        let first = &codex_models[0];
+        assert_eq!(first.remote_id, "gpt-5.4");
+        assert_eq!(first.context_tokens, Some(400_000));
+        assert_eq!(first.max_input_tokens, Some(272_000));
+        assert_eq!(first.max_output_tokens, Some(128_000));
+        assert_eq!(first.reasoning_levels, vec!["low", "medium", "high", "xhigh"]);
+
+        let second = &codex_models[1];
+        assert_eq!(second.context_tokens, Some(200_000));
+        // Contradictory input (> context) and negative output are rejected.
+        assert_eq!(second.max_input_tokens, None);
+        assert_eq!(second.max_output_tokens, None);
+        assert_eq!(second.reasoning_levels, vec!["low", "high"]);
+
+        // API-key mode still filters supported_in_api == false.
+        let api_models = parse_remote_models_for_auth(&payload, AuthMode::ApiKey).unwrap();
+        assert_eq!(api_models.len(), 1);
+        assert_eq!(api_models[0].remote_id, "gpt-5.1-codex-mini");
     }
 }

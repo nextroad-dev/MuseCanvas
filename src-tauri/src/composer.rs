@@ -1,0 +1,733 @@
+use super::*;
+use serde_json::json;
+
+const CONTAINERS: &[&str] = &["Page", "Section", "Grid", "Stack"];
+const OPS: &[&str] = &[
+    "put",
+    "place",
+    "move",
+    "shelve",
+    "swap",
+    "setLayout",
+    "setTheme",
+    "saveVariant",
+    "useVariant",
+];
+
+/// Builds the leaf node (`props` + `id` + `type`) that `validate_node` checks.
+/// Errors carry `components.<id>` paths so the caller can point at the exact component.
+fn leaf(v: &Value, id: &str) -> AppResult<Value> {
+    let path = format!("components.{id}");
+    let c = v["components"]
+        .get(id)
+        .ok_or_else(|| err(&path, "missing component"))?;
+    let m = expect_object(c, &path)?;
+    check_keys(m, &["name", "type", "props"], &path)?;
+    require_str(m, "name", &path, 160, false)?;
+    require_str(m, "type", &path, 40, false)?;
+    let mut p = c["props"].clone();
+    if !p.is_object() || ["children", "id", "type"]
+        .iter()
+        .any(|k| p.get(*k).is_some())
+    {
+        return Err(err(
+            &format!("{path}.props"),
+            "props must be an object and must not contain id, type or children",
+        ));
+    }
+    p["id"] = json!(id);
+    p["type"] = c["type"].clone();
+    Ok(p)
+}
+
+fn expand(v: &Value, n: &Value, seen: &mut HashSet<String>, depth: usize) -> AppResult<Value> {
+    if depth > 8 {
+        return Err(err("layout", "nesting depth exceeds 8"));
+    }
+    if let Some(r) = n.get("ref") {
+        let id = r
+            .as_str()
+            .ok_or_else(|| err("layout", "ref must be a string component id"))?;
+        if expect_object(n, "layout")?.len() != 1 {
+            return Err(err("layout", "a reference must only contain ref"));
+        }
+        if !seen.insert(id.into()) {
+            return Err(err(
+                "layout",
+                &format!(
+                    "component \"{id}\" is placed more than once across layout and tray; each component must appear exactly once"
+                ),
+            ));
+        }
+        if v["components"].get(id).is_none() {
+            return Err(err(
+                "layout",
+                &format!("ref \"{id}\" has no matching key in components"),
+            ));
+        }
+        return leaf(v, id);
+    }
+    let node_type = n["type"].as_str().unwrap_or("");
+    if !CONTAINERS.contains(&node_type) {
+        return Err(err(
+            "layout",
+            &format!(
+                "unsupported container type \"{node_type}\"; containers must be Page, Section, Grid or Stack, and leaves must be {{\"ref\":\"componentId\"}}"
+            ),
+        ));
+    }
+    let node_path = format!("layout.{}", n["id"].as_str().unwrap_or("<missing id>"));
+    let mut out = n.clone();
+    out["children"] = Value::Array(
+        expect_array(&n["children"], &format!("{node_path}.children"))?
+            .iter()
+            .map(|x| expand(v, x, seen, depth + 1))
+            .collect::<AppResult<_>>()?,
+    );
+    Ok(out)
+}
+pub fn validate(v: &Value) -> AppResult<()> {
+    validate_inner(v, true)
+}
+/// `require_uuid = false` accepts short alias keys (pre-normalization input from the model).
+fn validate_inner(v: &Value, require_uuid: bool) -> AppResult<()> {
+    check_keys(
+        expect_object(v, "$")?,
+        &[
+            "schemaVersion",
+            "components",
+            "layout",
+            "tray",
+            "theme",
+            "variants",
+        ],
+        "$",
+    )?;
+    if let Some(variants) = v.get("variants") {
+        let variants = expect_object(variants, "variants")?;
+        if variants.len() > 6 {
+            return Err(err("variants", "at most 6 variants are allowed"));
+        }
+        for (name, candidate) in variants {
+            if name.trim().is_empty()
+                || name.len() > 96
+                || matches!(name.as_str(), "__proto__" | "constructor" | "prototype")
+            {
+                return Err(err(
+                    "variants",
+                    "variant names must be 1-96 characters and cannot be reserved words",
+                ));
+            }
+            let path = format!("variants.{name}");
+            check_keys(expect_object(candidate, &path)?, &["layout", "tray", "theme"], &path)?;
+            validate_inner(
+                &json!({"schemaVersion":2,"components":v["components"],"layout":candidate["layout"],"tray":candidate["tray"],"theme":candidate["theme"]}),
+                require_uuid,
+            )?;
+        }
+    }
+    let pool = expect_object(&v["components"], "components")?;
+    if pool.len() > 200 {
+        return Err(err("components", "at most 200 components are allowed"));
+    }
+    if v["layout"]["type"] != "Page" {
+        return Err(err("layout.type", "layout root must have type \"Page\""));
+    }
+    for k in pool.keys() {
+        let path = format!("components.{k}");
+        if require_uuid {
+            let u = uuid::Uuid::parse_str(k).map_err(|_| {
+                err(
+                    &path,
+                    "component keys must be the UUIDs assigned by the app; short aliases are only accepted in artifact.create or as put(id) inside artifact.patch",
+                )
+            })?;
+            if u.to_string() != *k
+                || u.get_version_num() != 7
+                || u.get_variant() != uuid::Variant::RFC4122
+            {
+                return Err(err(&path, "component keys must be canonical UUID v7 values"));
+            }
+        } else if k.is_empty()
+            || k.len() > 64
+            || !k.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(err(
+                &path,
+                "alias keys may contain only ASCII letters, digits, \"_\" or \"-\" (max 64)",
+            ));
+        }
+    }
+    if let Some(t) = v.get("theme") {
+        for (k, x) in expect_object(t, "theme")? {
+            let path = format!("theme.{k}");
+            let opts = match k.as_str() {
+                "accent" => {
+                    let a = x
+                        .as_str()
+                        .ok_or_else(|| err(&path, "accent must be a \"#RRGGBB\" string"))?;
+                    if a.len() != 7
+                        || !a.starts_with('#')
+                        || !a[1..].bytes().all(|c| c.is_ascii_hexdigit())
+                    {
+                        return Err(err(&path, "accent must be \"#RRGGBB\", e.g. #C8553D"));
+                    }
+                    continue;
+                }
+                "mode" => "light dark auto",
+                "font" => "sans serif",
+                "width" => "wide narrow",
+                "spacing" => "compact relaxed",
+                "radius" => "round square",
+                other => {
+                    return Err(err(
+                        "theme",
+                        &format!(
+                            "unknown theme key \"{other}\"; allowed keys: mode, font, width, spacing, radius, accent"
+                        ),
+                    ));
+                }
+            };
+            if !x
+                .as_str()
+                .is_some_and(|value| opts.split_whitespace().any(|a| a == value))
+            {
+                return Err(err(
+                    &path,
+                    &format!("must be one of: {}", opts.replace(' ', ", ")),
+                ));
+            }
+        }
+    }
+    // Check every leaf first so failures point at `components.<id>.props.<field>`
+    // instead of a positional `layout.children[i]` path the model cannot map back.
+    for key in pool.keys() {
+        let p = leaf(v, key)?;
+        validate_node(&p, &format!("components.{key}.props"), 1, &mut Context::new())?;
+    }
+    let mut ctx = Context::new();
+    let mut seen = HashSet::new();
+    validate_node(
+        &expand(v, &v["layout"], &mut seen, 1)?,
+        "layout",
+        1,
+        &mut ctx,
+    )?;
+    for id in expect_array(&v["tray"], "tray")? {
+        let id = id
+            .as_str()
+            .ok_or_else(|| err("tray", "tray entries must be component id strings"))?;
+        validate_node(
+            &expand(v, &json!({"ref":id}), &mut seen, 1)?,
+            "tray",
+            1,
+            &mut ctx,
+        )?
+    }
+    if seen.len() != pool.len() {
+        return Err(err(
+            "layout",
+            &format!(
+                "{} component(s) are placed neither in layout nor tray; place each component exactly once",
+                pool.len() - seen.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+pub fn rendered(v: &Value) -> AppResult<Value> {
+    expand(v, &v["layout"], &mut HashSet::new(), 1)
+}
+pub fn visible(content: &str) -> AppResult<String> {
+    let mut v = parse_json(content)?;
+    if v["schemaVersion"] != 2 {
+        return Ok(content.into());
+    }
+    validate(&v)?;
+    for id in expect_array(&v["tray"], "tray")?.clone() {
+        v["components"]
+            .as_object_mut()
+            .ok_or_else(|| err("components", "expected JSON object"))?
+            .remove(s(&id)?);
+    }
+    v.as_object_mut()
+        .ok_or_else(|| err("$", "expected JSON object"))?
+        .remove("variants");
+    v["tray"] = json!([]);
+    Ok(v.to_string())
+}
+fn s(v: &Value) -> AppResult<&str> {
+    v.as_str()
+        .ok_or_else(|| err("tray", "tray entries must be component id strings"))
+}
+fn key(n: &Value) -> &Value {
+    n.get("ref").unwrap_or(&n["id"])
+}
+fn rows<'a>(n: &'a mut Value, parent: &str) -> Option<&'a mut Vec<Value>> {
+    let hit = n["id"] == parent;
+    let a = n.get_mut("children")?.as_array_mut()?;
+    if hit {
+        return Some(a);
+    }
+    a.iter_mut().find_map(|x| rows(x, parent))
+}
+fn take(n: &mut Value, id: &str, swap: Option<&str>) -> Option<Value> {
+    let a = n.get_mut("children")?.as_array_mut()?;
+    if let Some(i) = a.iter().position(|x| key(x) == id) {
+        return Some(if let Some(new) = swap {
+            std::mem::replace(&mut a[i], json!({"ref":new}))
+        } else {
+            a.remove(i)
+        });
+    }
+    a.iter_mut().find_map(|x| take(x, id, swap))
+}
+fn remap(n: &mut Value, ids: &Map<String, Value>) {
+    if let Some(rows) = n.get_mut("children").and_then(Value::as_array_mut) {
+        for child in rows {
+            remap(child, ids)
+        }
+    } else if let Some(id) = n.get_mut("ref") {
+        if let Some(real) = id.as_str().and_then(|k| ids.get(k)) {
+            *id = real.clone();
+        }
+    }
+}
+pub fn normalize(raw: &str) -> AppResult<String> {
+    let mut v = parse_json(raw)?;
+    if v["schemaVersion"] != 2 {
+        return Ok(raw.into());
+    }
+    // Validate with the caller's alias keys so diagnostics name the aliases the model wrote.
+    validate_inner(&v, false)?;
+    let pool = v["components"]
+        .as_object_mut()
+        .ok_or_else(|| err("components", "expected JSON object"))?;
+    let mut ids = Map::new();
+    for (key, c) in std::mem::take(pool) {
+        let id = if uuid::Uuid::parse_str(&key).is_ok() {
+            key.clone()
+        } else {
+            uuid::Uuid::now_v7().to_string()
+        };
+        ids.insert(key, json!(id));
+        pool.insert(id, c);
+    }
+    remap(&mut v["layout"], &ids);
+    for item in v["tray"]
+        .as_array_mut()
+        .ok_or_else(|| err("tray", "expected JSON array"))?
+    {
+        if let Some(id) = item.as_str().and_then(|k| ids.get(k)) {
+            *item = id.clone()
+        }
+    }
+    let out = v.to_string();
+    validate_composition_json(&out)?;
+    Ok(out)
+}
+fn upgrade(
+    n: &mut Value,
+    pool: &mut Map<String, Value>,
+    ids: &mut Map<String, Value>,
+) -> AppResult<()> {
+    if let Some(children) = n.get_mut("children").and_then(Value::as_array_mut) {
+        for child in children {
+            upgrade(child, pool, ids)?
+        }
+    } else {
+        let mut props = n.take();
+        let old = props["id"]
+            .as_str()
+            .ok_or_else(|| err("root", "legacy v1 node is missing id"))?
+            .to_string();
+        let k = props["type"].take();
+        let p = props
+            .as_object_mut()
+            .ok_or_else(|| err("root", "legacy v1 node must be an object"))?;
+        p.remove("type");
+        p.remove("id");
+        let id = uuid::Uuid::now_v7().to_string();
+        pool.insert(id.clone(), json!({"name":old,"type":k,"props":props}));
+        ids.insert(old, json!(id));
+        *n = json!({"ref":id});
+    }
+    Ok(())
+}
+/// Rewrites UUIDs the model never wrote back to the aliases it did write in this batch.
+fn restore_aliases(message: &str, ids: &Map<String, Value>) -> String {
+    let mut out = message.to_owned();
+    for (alias, id) in ids {
+        if let Some(id) = id.as_str() {
+            out = out.replace(id, alias);
+        }
+    }
+    out
+}
+pub fn patch(content: &str, ops: &[Value]) -> AppResult<String> {
+    let mut v = parse_json(content)?;
+    if ops.is_empty() || ops.len() > 200 {
+        return Err(err(
+            "operations",
+            "send between 1 and 200 operations in one call",
+        ));
+    }
+    let mut ids = Map::new();
+    if v["schemaVersion"] == 1 && ops.iter().any(|op| op["op"] != "move") {
+        let mut layout = v["root"].take();
+        let mut pool = Map::new();
+        upgrade(&mut layout, &mut pool, &mut ids)?;
+        v = json!({"schemaVersion":2,"layout":layout,"components":pool,"tray":[]});
+    }
+    let v2 = v["schemaVersion"] == 2;
+    let root = if v2 { "layout" } else { "root" };
+    for (index, original) in ops.iter().enumerate() {
+        let op_path = format!("operations[{index}]");
+        let mut op = original.clone();
+        let action = op["op"].as_str().unwrap_or("").to_owned();
+        if !OPS.contains(&action.as_str()) {
+            return Err(err(
+                &op_path,
+                &format!(
+                    "unsupported op \"{action}\"; allowed: {}",
+                    OPS.join(", ")
+                ),
+            ));
+        }
+        if action == "put" {
+            let k = op["id"]
+                .as_str()
+                .filter(|k| !k.is_empty())
+                .ok_or_else(|| {
+                    err(
+                        &op_path,
+                        "put requires id (a new alias, or the id of an existing component to replace it)",
+                    )
+                })?
+                .to_owned();
+            if !op["type"].is_string() || !op["name"].is_string() || !op["props"].is_object() {
+                return Err(err(
+                    &format!("{op_path} (put)"),
+                    "requires type (string), name (string) and props (object)",
+                ));
+            }
+            if uuid::Uuid::parse_str(&k).is_err() && !ids.contains_key(&k) {
+                ids.insert(k, json!(uuid::Uuid::now_v7().to_string()));
+            }
+        }
+        if action == "setLayout" {
+            if !op["layout"].is_object() {
+                return Err(err(
+                    &format!("{op_path} (setLayout)"),
+                    "requires a layout object whose root has type \"Page\"",
+                ));
+            }
+            if !op["tray"].is_array() {
+                return Err(err(
+                    &format!("{op_path} (setLayout)"),
+                    "requires tray: an array of shelved component ids (may be empty)",
+                ));
+            }
+        }
+        for field in ["id", "with", "beforeId", "afterId"] {
+            if let Some(id) = op[field].as_str().and_then(|k| ids.get(k)) {
+                op[field] = id.clone()
+            }
+        }
+        if action == "setLayout" {
+            remap(&mut op["layout"], &ids);
+            for item in op["tray"].as_array_mut().expect("checked above") {
+                if let Some(id) = item.as_str().and_then(|k| ids.get(k)) {
+                    *item = id.clone()
+                }
+            }
+        }
+        let id = op["id"].as_str().unwrap_or("").to_owned();
+        let label = format!("{op_path} ({action})");
+        match action.as_str() {
+            "put" if v2 => {
+                if uuid::Uuid::parse_str(&id).is_err() {
+                    return Err(err(&label, &format!("id \"{id}\" is not a valid component id")));
+                }
+                if v["components"].get(&id).is_none() {
+                    v["tray"]
+                        .as_array_mut()
+                        .ok_or_else(|| err("tray", "expected JSON array"))?
+                        .push(json!(id));
+                    if let Some(variants) = v.get_mut("variants").and_then(Value::as_object_mut) {
+                        for saved in variants.values_mut() {
+                            saved["tray"]
+                                .as_array_mut()
+                                .ok_or_else(|| err("variants", "expected tray array"))?
+                                .push(json!(id))
+                        }
+                    }
+                }
+                v["components"][id] =
+                    json!({"type":op["type"],"name":op["name"],"props":op["props"]});
+            }
+            "saveVariant" if v2 => {
+                let name = op["name"]
+                    .as_str()
+                    .filter(|n| !n.trim().is_empty())
+                    .ok_or_else(|| err(&label, "requires name"))?;
+                let snapshot = json!({"layout":v["layout"],"tray":v["tray"],"theme":v.get("theme").cloned().unwrap_or_else(||json!({}))});
+                if v.get("variants").is_none() {
+                    v["variants"] = json!({})
+                }
+                v["variants"][name] = snapshot;
+            }
+            "useVariant" if v2 => {
+                let name = op["name"]
+                    .as_str()
+                    .ok_or_else(|| err(&label, "requires name"))?;
+                let saved: Vec<String> = v["variants"]
+                    .as_object()
+                    .map(|m| m.keys().cloned().collect())
+                    .unwrap_or_default();
+                let snapshot = v["variants"].get(name).ok_or_else(|| {
+                    err(
+                        &label,
+                        &format!(
+                            "no saved variant named \"{name}\"; saved variants: {}",
+                            if saved.is_empty() {
+                                "none".to_owned()
+                            } else {
+                                saved.join(", ")
+                            }
+                        ),
+                    )
+                })?
+                    .clone();
+                for k in ["layout", "tray", "theme"] {
+                    v[k] = snapshot[k].clone()
+                }
+            }
+            "setTheme" if v2 => {
+                if !op["theme"].is_object() {
+                    return Err(err(&label, "requires a theme object, e.g. {\"mode\":\"dark\"}"));
+                }
+                v["theme"] = op["theme"].clone()
+            }
+            "setLayout" if v2 => {
+                v["layout"] = op["layout"].clone();
+                v["tray"] = op["tray"].clone();
+            }
+            "shelve" | "swap" if v2 => {
+                let new = if action == "swap" {
+                    Some(
+                        op["with"]
+                            .as_str()
+                            .ok_or_else(|| err(&label, "requires with: the id of a component currently in tray"))?,
+                    )
+                } else {
+                    None
+                };
+                let old = take(&mut v[root], &id, new).ok_or_else(|| {
+                    err(
+                        &label,
+                        &format!(
+                            "requires a leaf component currently in the layout; \"{id}\" was not found (it may already be in tray)"
+                        ),
+                    )
+                })?;
+                if old.get("ref").is_none() {
+                    return Err(err(
+                        &label,
+                        "only leaf components can be shelved or swapped; containers cannot",
+                    ));
+                }
+                let a = v["tray"]
+                    .as_array_mut()
+                    .ok_or_else(|| err("tray", "expected JSON array"))?;
+                if let Some(k) = new {
+                    *a.iter_mut()
+                        .find(|x| **x == k)
+                        .ok_or_else(|| err(&label, &format!("swap target \"{k}\" is not in tray")))?
+                        = json!(id)
+                } else {
+                    a.push(json!(id))
+                }
+            }
+            "place" | "move" => {
+                let item = if action == "place" && v2 {
+                    let a = v["tray"]
+                        .as_array_mut()
+                        .ok_or_else(|| err("tray", "expected JSON array"))?;
+                    let i = a.iter().position(|x| *x == id).ok_or_else(|| {
+                        err(
+                            &label,
+                            &format!(
+                                "requires an id that is in tray or was just put in this batch; \"{id}\" is not. To reposition a component already in the layout use move"
+                            ),
+                        )
+                    })?;
+                    a.remove(i);
+                    json!({"ref":id})
+                } else if action == "move" {
+                    take(&mut v[root], &id, None).ok_or_else(|| {
+                        err(
+                            &label,
+                            &format!(
+                                "requires a component or container currently in the layout; \"{id}\" was not found. Use ids from artifact.read view outline"
+                            ),
+                        )
+                    })?
+                } else {
+                    return Err(err(
+                        &label,
+                        "place is only available for v2 compositions",
+                    ));
+                };
+                let parent = op
+                    .get("parentId")
+                    .unwrap_or(&v[root]["id"])
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned();
+                let a = rows(&mut v[root], &parent).ok_or_else(|| {
+                    err(
+                        &label,
+                        &format!("parentId \"{parent}\" is not a container in the layout"),
+                    )
+                })?;
+                let i = if let Some(anchor) = op.get("beforeId").or(op.get("afterId")) {
+                    let anchor = anchor.as_str().unwrap_or("");
+                    a.iter().position(|x| key(x) == anchor).ok_or_else(|| {
+                        err(
+                            &label,
+                            &format!(
+                                "{} \"{anchor}\" is not a child of container \"{parent}\"",
+                                if op.get("afterId").is_some() {
+                                    "afterId"
+                                } else {
+                                    "beforeId"
+                                }
+                            ),
+                        )
+                    })? + usize::from(op.get("afterId").is_some())
+                } else if op["position"]
+                    .as_str()
+                    .is_some_and(|p| p.eq_ignore_ascii_case("first"))
+                {
+                    0
+                } else {
+                    a.len()
+                };
+                a.insert(i, item);
+            }
+            _ => return Err(err(&label, "this operation is only available for v2 compositions")),
+        }
+    }
+    let out = v.to_string();
+    validate_composition_json(&out)
+        .map_err(|e| AppError::new(e.kind, restore_aliases(&e.message, &ids)))?;
+    Ok(out)
+}
+#[test]
+fn artifact_composer_round_trip() {
+    let raw = include_str!("../../tests/composer.json");
+    validate_composition_json(raw).unwrap();
+    assert!(!visible(raw).unwrap().contains("PRIVATE_TRAY"));
+    let v = parse_json(raw).unwrap();
+    let out = patch(
+        raw,
+        &[json!({"op":"swap","id":v["layout"]["children"][0]["ref"],"with":v["tray"][0]})],
+    )
+    .unwrap();
+    assert!(visible(&out).unwrap().contains("PRIVATE_TRAY"));
+    assert!(patch(raw, &[json!({"op":"move","id":"missing"})]).is_err());
+}
+
+#[test]
+fn artifact_upgrade_and_place() {
+    let raw = r#"{"schemaVersion":1,"root":{"id":"p","type":"Page","children":[{"type":"Markdown","content":"unchanged","id":"a"}]}}"#;
+    let out = patch(
+        raw,
+        &[
+            json!({"op":"put","id":"b","type":"Chat","name":"AI","props":{"title":"Ask"}}),
+            json!({"op":"place","id":"b","beforeId":"a"}),
+        ],
+    )
+    .unwrap();
+    let tree = rendered(&parse_json(&out).unwrap()).unwrap();
+    assert_eq!(tree["children"][0]["type"], "Chat");
+    assert_eq!(tree["children"][1]["content"], "unchanged");
+    assert!(patch(
+        raw,
+        &[
+            json!({"op":"setTheme","theme":{"mode":"dark"}}),
+            json!({"op":"move","id":"a","afterId":"missing"})
+        ]
+    )
+    .is_err());
+}
+
+#[test]
+fn artifact_variants_share_content_and_do_not_export() {
+    let raw = include_str!("../../tests/composer.json");
+    let out = patch(
+        raw,
+        &[
+            json!({"op":"saveVariant","name":"First"}),
+            json!({"op":"setTheme","theme":{"mode":"light"}}),
+            json!({"op":"saveVariant","name":"Second"}),
+            json!({"op":"useVariant","name":"First"}),
+            json!({"op":"put","id":"extra","name":"Extra","type":"Text","props":{"text":"more"}}),
+        ],
+    )
+    .unwrap();
+    let v = parse_json(&out).unwrap();
+    assert_eq!(v["theme"]["mode"], "dark");
+    assert_eq!(v["variants"]["Second"]["theme"]["mode"], "light");
+    assert!(!visible(&out).unwrap().contains("Second"));
+    assert!(!visible(&out).unwrap().contains("more"));
+}
+
+#[test]
+fn composer_errors_name_the_field_and_the_next_step() {
+    let base = normalize(r#"{"schemaVersion":2,"components":{"intro":{"name":"Intro","type":"Markdown","props":{"content":"Hi"}}},"layout":{"id":"page","type":"Page","children":[{"ref":"intro"}]},"tray":[]}"#).unwrap();
+    let intro = parse_json(&base).unwrap()["layout"]["children"][0]["ref"].as_str().unwrap().to_string();
+    // Leaf property errors point at the alias the model wrote.
+    let bad_leaf = r#"{"schemaVersion":2,"components":{"intro":{"name":"Intro","type":"Callout","props":{"tone":"loud","text":"Hi"}}},"layout":{"id":"page","type":"Page","children":[{"ref":"intro"}]},"tray":[]}"#;
+    let message = normalize(bad_leaf).unwrap_err().message;
+    assert!(message.contains("components.intro.props.tone"), "{message}");
+    assert!(message.contains("must be one of"), "{message}");
+    // Dangling reference names the ref.
+    let dangling = r#"{"schemaVersion":2,"components":{"intro":{"name":"Intro","type":"Markdown","props":{"content":"Hi"}}},"layout":{"id":"page","type":"Page","children":[{"ref":"itnro"}]},"tray":["intro"]}"#;
+    let message = normalize(dangling).unwrap_err().message;
+    assert!(message.contains("ref \"itnro\""), "{message}");
+    // Theme values list the allowed options.
+    let theme = r#"{"schemaVersion":2,"components":{"intro":{"name":"Intro","type":"Markdown","props":{"content":"Hi"}}},"layout":{"id":"page","type":"Page","children":[{"ref":"intro"}]},"tray":[],"theme":{"mode":"purple"}}"#;
+    let message = normalize(theme).unwrap_err().message;
+    assert!(message.contains("theme.mode: must be one of"), "{message}");
+    // Patch operations explain what is missing.
+    let message = patch(&base, &[json!({"op":"place","id":intro})])
+        .unwrap_err()
+        .message;
+    assert!(message.starts_with("operations[0] (place)"), "{message}");
+    let message = patch(&base, &[json!({"op":"setLayout","layout":{"id":"page","type":"Page","children":[]}})])
+        .unwrap_err()
+        .message;
+    assert!(message.contains("requires tray"), "{message}");
+    let message = patch(&base, &[json!({"op":"useVariant","name":"B"})])
+        .unwrap_err()
+        .message;
+    assert!(message.contains("no saved variant named \"B\""), "{message}");
+    let message = patch(&base, &[json!({"op":"move","id":intro,"afterId":"ghost"})])
+        .unwrap_err()
+        .message;
+    assert!(message.contains("afterId \"ghost\""), "{message}");
+    // Aliases inside a batch are restored in final validation errors.
+    let message = patch(
+        &base,
+        &[
+            json!({"op":"put","id":"new","type":"Heading","name":"H","props":{"text":"Title","level":9}}),
+            json!({"op":"place","id":"new","position":"last"}),
+        ],
+    )
+    .unwrap_err()
+    .message;
+    assert!(message.contains("components.new.props"), "{message}");
+}

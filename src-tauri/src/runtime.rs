@@ -15,16 +15,68 @@
 
 use crate::auth::codex::codex_access_key;
 use crate::contract::{
-    AppError, AppResult, AuthMode, ChatEvent, ChatSendResult, CredentialStore, ErrorKind, Message,
-    MessageRole, MessageStatus, Model, Usage,
+    AppError, AppResult, AttachedSearchSource, AuthMode, CapabilityState, ChatEvent,
+    ChatSendResult, CredentialStore, ErrorKind, FeatureState, FeatureStatus, Message, MessageBlock,
+    MessageRole, MessageStatus, Model, ReasoningSummaryMode, ThinkingSetting,
+    ToolApprovalDecision, ToolApprovalPolicy, ToolAvailability, ToolBlocker, ToolCallStatus,
+    ToolCallSummary, Usage, WebSearchMode,
 };
-use crate::provider::{ChatMessage, ChatRequest, ProviderAdapter, ProviderConfig, StreamChunk};
+use crate::provider::capabilities::ModelMetaCache;
+use crate::provider::{
+    ChatMessage, ChatRequest, ProviderAdapter, ProviderConfig, StreamChunk, ToolCall,
+    TurnFinishReason,
+};
 use crate::repo;
+use crate::tools::web_search::{self, PinnedSearchProvider, SearchProvider};
+use crate::tools::{
+    ApprovalPresentation, ToolApprovalManager, ToolContext, ToolDescriptor, ToolRegistry,
+};
 use futures_util::StreamExt;
 use rusqlite::Connection;
-use std::sync::Mutex;
+use serde_json::Value;
+use std::collections::HashSet;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
+
+/// Assistant message ids whose stream task is alive in the current process. Lets
+/// [`begin_retry_with_caches`] tell a genuinely running reply apart from a stale
+/// `streaming`/`pending` row left behind by a previous process (crash / force-quit).
+static ACTIVE_STREAM_MESSAGES: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Registers an assistant message as actively streaming until dropped. Dropping happens
+/// on normal completion and during unwinding, so a panic can never pin a message as
+/// "still generating".
+pub struct ActiveStreamGuard {
+    message_id: String,
+}
+
+impl ActiveStreamGuard {
+    pub fn new(message_id: &str) -> Self {
+        if let Ok(mut set) = ACTIVE_STREAM_MESSAGES.lock() {
+            set.insert(message_id.to_owned());
+        }
+        Self {
+            message_id: message_id.to_owned(),
+        }
+    }
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = ACTIVE_STREAM_MESSAGES.lock() {
+            set.remove(&self.message_id);
+        }
+    }
+}
+
+fn is_stream_active(message_id: &str) -> bool {
+    ACTIVE_STREAM_MESSAGES
+        .lock()
+        .map(|set| set.contains(message_id))
+        .unwrap_or(true)
+}
 
 /// Title given to conversations created without one (see `conversation_create`).
 pub const DEFAULT_TITLE: &str = "New chat";
@@ -38,6 +90,10 @@ fn is_default_title(title: &str) -> bool {
 pub const AUTO_TITLE_MAX_CHARS: usize = 30;
 /// Minimum interval between streaming writes of the assistant message.
 pub const PERSIST_INTERVAL: Duration = Duration::from_millis(500);
+/// Conservative input-window fallback when the endpoint has no verified context limit.
+pub const DEFAULT_CONTEXT_BUDGET_TOKENS: u32 = 24_000;
+const OUTPUT_TOKEN_RESERVE: u32 = 2_048;
+const REASONING_TOKEN_RESERVE: u32 = 2_048;
 
 /// A validated model ready to be called.
 #[derive(Debug, Clone)]
@@ -52,6 +108,9 @@ pub struct PreparedChat {
     pub user_message_id: String,
     pub assistant_message_id: String,
     pub request: ChatRequest,
+    pub enabled_tools: Vec<String>,
+    pub conversation_id: String,
+    pub context_budget_tokens: u32,
 }
 
 impl PreparedChat {
@@ -66,12 +125,19 @@ impl PreparedChat {
 }
 
 /// Validates `model_id` → its provider (must be enabled) → the provider's API key.
-pub fn resolve_target(conn: &Connection, creds: &dyn CredentialStore, model_id: &str) -> AppResult<ChatTarget> {
+pub fn resolve_target(
+    conn: &Connection,
+    creds: &dyn CredentialStore,
+    model_id: &str,
+) -> AppResult<ChatTarget> {
     let model = repo::model::get(conn, model_id).map_err(|e| not_found_as(e, "model not found"))?;
-    let provider =
-        repo::provider::get(conn, &model.provider_id).map_err(|e| not_found_as(e, "provider not found"))?;
+    let provider = repo::provider::get(conn, &model.provider_id)
+        .map_err(|e| not_found_as(e, "provider not found"))?;
     if !provider.enabled {
-        return Err(AppError::invalid(format!("provider \"{}\" is disabled", provider.name)));
+        return Err(AppError::invalid(format!(
+            "provider \"{}\" is disabled",
+            provider.name
+        )));
     }
     let cred_key = match provider.auth_mode {
         AuthMode::ApiKey => provider.id.clone(),
@@ -80,7 +146,12 @@ pub fn resolve_target(conn: &Connection, creds: &dyn CredentialStore, model_id: 
     let api_key = creds
         .get(&cred_key)?
         .filter(|k| !k.trim().is_empty())
-        .ok_or_else(|| AppError::new(ErrorKind::Auth, format!("no API key set for provider \"{}\"", provider.name)))?;
+        .ok_or_else(|| {
+            AppError::new(
+                ErrorKind::Auth,
+                format!("no API key set for provider \"{}\"", provider.name),
+            )
+        })?;
     let account_id = provider.account_meta.and_then(|m| m.account_id);
     let config = ProviderConfig {
         protocol: provider.protocol,
@@ -109,16 +180,746 @@ pub fn begin_send(
     target: &ChatTarget,
     content: &str,
 ) -> AppResult<PreparedChat> {
-    if content.trim().is_empty() {
+    begin_send_with_thinking(conn, conversation_id, target, content, None)
+}
+
+pub const TOOLS_ENABLED_SETTING: &str = "agent.tools.enabled";
+pub const WEB_SEARCH_ENABLED_SETTING: &str = "web.search.enabled";
+
+/// Snapshot of live MCP session state used to compute unified feature availability.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct McpStatusSnapshot {
+    pub configured_count: usize,
+    pub connected_count: usize,
+    pub registered_mcp_tools: Vec<String>,
+}
+
+pub fn mcp_status_snapshot(
+    conn: &Connection,
+    mcp: &crate::tools::mcp::McpManager,
+    registry: &ToolRegistry,
+) -> AppResult<McpStatusSnapshot> {
+    let servers = repo::mcp::list(conn)?;
+    let configured_count = servers.len();
+    let mut connected_count = 0usize;
+    for s in &servers {
+        if mcp.is_connected(&s.config.id)? {
+            connected_count += 1;
+        }
+    }
+    let registered_mcp_tools = registry
+        .list()?
+        .into_iter()
+        .map(|t| t.name)
+        .filter(|name| name.starts_with("mcp."))
+        .collect();
+    Ok(McpStatusSnapshot {
+        configured_count,
+        connected_count,
+        registered_mcp_tools,
+    })
+}
+
+/// Separates model capability resolution from whether the current turn is eligible
+/// to send tool definitions. Shared across blockers, effective tools, Artifact,
+/// web search, and MCP status calculations so UI and runtime never drift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelToolEligibility {
+    /// Chat model whose tool calling is known to be supported.
+    Supported,
+    /// Chat model whose tool calling capability is unknown; tools are attempted
+    /// on normal requests only when the user has enabled and allowed them.
+    UnknownAttempt,
+    /// Chat model explicitly known not to support tool calling.
+    Unsupported,
+    /// Non-chat model (embeddings, audio, image, moderation, etc.).
+    NonChatModel,
+}
+
+impl ModelToolEligibility {
+    pub fn from_capabilities(capabilities: &crate::contract::ModelCapabilities) -> Self {
+        if capabilities.is_chat_model == CapabilityState::Unsupported {
+            return Self::NonChatModel;
+        }
+        match capabilities.tool_calling {
+            CapabilityState::Supported => Self::Supported,
+            CapabilityState::Unknown => Self::UnknownAttempt,
+            CapabilityState::Unsupported => Self::Unsupported,
+        }
+    }
+
+    pub fn allows_sending_tools(self) -> bool {
+        matches!(self, Self::Supported | Self::UnknownAttempt)
+    }
+}
+
+/// Computes the exact intersection of tools allowed for this model under the single
+/// built-in Agent Runtime (global toggle ∩ model eligibility ∩ user allowlist ∩ registered).
+/// Shared by send, retry, and UI status queries so system prompts never drift from `request.tools`.
+pub fn resolve_effective_tools(
+    conn: &Connection,
+    creds: &dyn CredentialStore,
+    registry: &ToolRegistry,
+    model_id: &str,
+) -> AppResult<ToolAvailability> {
+    resolve_effective_tools_with_caches(conn, creds, None, registry, model_id, None)
+}
+
+pub fn resolve_effective_tools_with_caches(
+    conn: &Connection,
+    creds: &dyn CredentialStore,
+    model_meta_cache: Option<&ModelMetaCache>,
+    registry: &ToolRegistry,
+    model_id: &str,
+    search_provider_override: Option<&str>,
+) -> AppResult<ToolAvailability> {
+    resolve_effective_tools_full(
+        conn,
+        creds,
+        model_meta_cache,
+        registry,
+        None,
+        model_id,
+        search_provider_override,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_effective_tools_full(
+    conn: &Connection,
+    creds: &dyn CredentialStore,
+    model_meta_cache: Option<&ModelMetaCache>,
+    registry: &ToolRegistry,
+    mcp_snapshot: Option<&McpStatusSnapshot>,
+    model_id: &str,
+    search_provider_override: Option<&str>,
+) -> AppResult<ToolAvailability> {
+    resolve_effective_tools_with_options(
+        conn,
+        creds,
+        model_meta_cache,
+        registry,
+        mcp_snapshot,
+        model_id,
+        search_provider_override,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_effective_tools_with_options(
+    conn: &Connection,
+    creds: &dyn CredentialStore,
+    model_meta_cache: Option<&ModelMetaCache>,
+    registry: &ToolRegistry,
+    mcp_snapshot: Option<&McpStatusSnapshot>,
+    model_id: &str,
+    search_provider_override: Option<&str>,
+    web_search_enabled_override: Option<bool>,
+    approval_policy: Option<ToolApprovalPolicy>,
+) -> AppResult<ToolAvailability> {
+    let prefs = repo::settings::get_runtime_preferences(conn)?;
+    let mut blockers = Vec::new();
+    let policy_denied = approval_policy == Some(ToolApprovalPolicy::Deny);
+    let session_web_search_enabled = web_search_enabled_override.unwrap_or(true);
+    if policy_denied {
+        blockers.push(ToolBlocker {
+            code: "policy_denied".into(),
+            message: "当前输入框已设为拒绝工具".into(),
+            settings_target: None,
+        });
+    } else if !prefs.tools_enabled {
+        blockers.push(ToolBlocker {
+            code: "global_disabled".into(),
+            message: "全局工具开关未开启".into(),
+            settings_target: Some("tools".into()),
+        });
+    }
+
+    let model = repo::model::get(conn, model_id)?;
+    let provider = repo::provider::get(conn, &model.provider_id)?;
+    let capabilities = match model_meta_cache {
+        Some(meta_cache) => crate::provider::capabilities::for_model_with_caches(
+            conn,
+            meta_cache,
+            model_id,
+        )?,
+        None => crate::provider::capabilities::for_model(conn, model_id)?,
+    };
+    let provider_target = format!("models:provider:{}", provider.id);
+    if !provider.enabled {
+        blockers.push(ToolBlocker {
+            code: "provider_disabled".into(),
+            message: "当前模型所属厂商已停用".into(),
+            settings_target: Some(provider_target.clone()),
+        });
+    }
+    let eligibility = ModelToolEligibility::from_capabilities(&capabilities);
+    match eligibility {
+        ModelToolEligibility::NonChatModel => {
+            blockers.push(ToolBlocker {
+                code: "non_chat_model".into(),
+                message: "当前模型属于非对话模型，不支持对话或工具调用".into(),
+                settings_target: Some(provider_target.clone()),
+            });
+        }
+        ModelToolEligibility::Unsupported => {
+            blockers.push(ToolBlocker {
+                code: "model_unsupported".into(),
+                message: "当前模型不支持工具调用".into(),
+                settings_target: Some(provider_target.clone()),
+            });
+        }
+        ModelToolEligibility::Supported | ModelToolEligibility::UnknownAttempt => {}
+    }
+
+    if prefs.allowed_tools.is_empty() {
+        blockers.push(ToolBlocker {
+            code: "no_allowed_tools".into(),
+            message: "尚未在「工具与连接」中开启任何工具".into(),
+            settings_target: Some("tools".into()),
+        });
+    }
+
+    let search_target_id = search_provider_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(prefs.default_search_provider_id.as_deref());
+    let search_record = search_target_id.and_then(|id| repo::search::find(conn, id).ok().flatten());
+    let search_has_key = match &search_record {
+        Some(rec) => creds
+            .get(&rec.credential_ref)?
+            .is_some_and(|key| !key.trim().is_empty()),
+        None => false,
+    };
+    let search_enabled = session_web_search_enabled
+        && prefs.web_search_mode == WebSearchMode::Model
+        && search_record.is_some()
+        && search_has_key;
+
+    let registered = registry
+        .list()?
+        .into_iter()
+        .map(|tool| tool.name)
+        .collect::<HashSet<_>>();
+
+    let fallback_mcp;
+    let mcp_snap = match mcp_snapshot {
+        Some(snap) => snap,
+        None => {
+            let configured_count = repo::mcp::list(conn).map(|list| list.len()).unwrap_or(0);
+            let registered_mcp_tools: Vec<String> = registered
+                .iter()
+                .filter(|n| n.starts_with("mcp."))
+                .cloned()
+                .collect();
+            fallback_mcp = McpStatusSnapshot {
+                configured_count,
+                connected_count: if !registered_mcp_tools.is_empty() { 1 } else { 0 },
+                registered_mcp_tools,
+            };
+            &fallback_mcp
+        }
+    };
+
+    let artifact_registered = registered.iter().any(|t| t.starts_with("artifact."));
+    let web_search_registered = registered.contains("web.search");
+
+    let effective_tools = if policy_denied
+        || !prefs.tools_enabled
+        || !provider.enabled
+        || !eligibility.allows_sending_tools()
+        || prefs.allowed_tools.is_empty()
+    {
+        Vec::new()
+    } else {
+        if session_web_search_enabled
+            && prefs.allowed_tools.iter().any(|t| t == "web.search")
+            && !search_enabled
+        {
+            let message = match prefs.web_search_mode {
+                WebSearchMode::Off => "联网检索当前已关闭",
+                WebSearchMode::Manual => "联网检索设为「仅手动」，未允许模型请求",
+                WebSearchMode::Model if search_record.is_none() => "尚未选择默认联网检索服务商",
+                WebSearchMode::Model => "所选联网检索服务商缺少 API Key",
+            };
+            blockers.push(ToolBlocker {
+                code: "web_search_disabled".into(),
+                message: message.into(),
+                settings_target: Some("tools:web-search".into()),
+            });
+        }
+        let mut tools = prefs
+            .allowed_tools
+            .iter()
+            .filter(|name| registered.contains(*name))
+            .filter(|name| name.as_str() != "web.search" || search_enabled)
+            .cloned()
+            .collect::<Vec<_>>();
+        let push_unique = |list: &mut Vec<String>, name: &str| {
+            if registered.contains(name) && !list.iter().any(|t| t == name) {
+                list.push(name.to_owned());
+            }
+        };
+        if session_web_search_enabled && prefs.web_search_mode != WebSearchMode::Off {
+            push_unique(&mut tools, "web.fetch");
+        }
+
+        push_unique(&mut tools, "attachment.read_authorized");
+        push_unique(&mut tools, "task.plan");
+        push_unique(&mut tools, "python.exec");
+        if tools.is_empty() && blockers.is_empty() {
+            blockers.push(ToolBlocker {
+                code: "tools_unregistered".into(),
+                message: "所选工具当前未注册或服务未连接".into(),
+                settings_target: Some("tools:mcp".into()),
+            });
+        }
+        tools
+    };
+
+    let artifact_available = effective_tools.iter().any(|t| t.starts_with("artifact."));
+    let web_search_available = effective_tools.iter().any(|t| t == "web.search");
+    let search_name = search_record.as_ref().map(|r| r.name.as_str());
+
+    let artifact_status = compute_artifact_status(
+        &prefs,
+        provider.enabled,
+        eligibility,
+        artifact_registered,
+        artifact_available,
+        &provider_target,
+    );
+    let web_search_status = if !session_web_search_enabled {
+        FeatureStatus {
+            state: FeatureState::Disabled,
+            label: "已关闭".into(),
+            detail: "当前会话已在输入栏关闭联网搜索".into(),
+            settings_target: None,
+        }
+    } else {
+        compute_web_search_status(
+            &prefs,
+            provider.enabled,
+            eligibility,
+            search_name,
+            search_has_key,
+            web_search_registered,
+            web_search_available,
+            &provider_target,
+        )
+    };
+    let mcp_status = compute_mcp_status(
+        &prefs,
+        provider.enabled,
+        eligibility,
+        mcp_snap,
+        &provider_target,
+    );
+
+    Ok(ToolAvailability {
+        available: !effective_tools.is_empty(),
+        effective_tools,
+        blockers,
+        artifact_available,
+        web_search_available,
+        web_search_provider_name: search_record.map(|rec| rec.name),
+        artifact_status: Some(artifact_status),
+        web_search_status: Some(web_search_status),
+        mcp_status: Some(mcp_status),
+    })
+}
+
+fn compute_artifact_status(
+    prefs: &crate::contract::RuntimePreferences,
+    provider_enabled: bool,
+    eligibility: ModelToolEligibility,
+    artifact_registered: bool,
+    artifact_available: bool,
+    provider_target: &str,
+) -> FeatureStatus {
+    if !prefs.artifact_enabled {
+        return FeatureStatus {
+            state: FeatureState::Disabled,
+            label: "已关闭".into(),
+            detail: "在「工具与连接」中开启 Artifact".into(),
+            settings_target: Some("tools".into()),
+        };
+    }
+    if !prefs.tools_enabled {
+        return FeatureStatus {
+            state: FeatureState::Disabled,
+            label: "总开关已关闭".into(),
+            detail: "Artifact 已开启，需先打开「启用工具」总开关".into(),
+            settings_target: Some("tools".into()),
+        };
+    }
+    if !provider_enabled {
+        return FeatureStatus {
+            state: FeatureState::Disabled,
+            label: "厂商已停用".into(),
+            detail: "当前模型所属厂商已停用".into(),
+            settings_target: Some(provider_target.to_owned()),
+        };
+    }
+    match eligibility {
+        ModelToolEligibility::NonChatModel => FeatureStatus {
+            state: FeatureState::Unsupported,
+            label: "非对话模型".into(),
+            detail: "当前模型属于非对话模型，不支持对话或工具调用".into(),
+            settings_target: Some(provider_target.to_owned()),
+        },
+        ModelToolEligibility::Unsupported => FeatureStatus {
+            state: FeatureState::Unsupported,
+            label: "不支持".into(),
+            detail: "当前模型不支持工具调用".into(),
+            settings_target: Some(provider_target.to_owned()),
+        },
+        ModelToolEligibility::Supported if artifact_available => FeatureStatus {
+            state: FeatureState::Available,
+            label: "可用".into(),
+            detail: "已开启，每次创建或修改需单独批准".into(),
+            settings_target: None,
+        },
+        ModelToolEligibility::UnknownAttempt if artifact_available => FeatureStatus {
+            state: FeatureState::Available,
+            label: "可尝试".into(),
+            detail: "当前模型工具能力未知；已开启并授权工具，将在对话中直接尝试，每次创建或修改需单独批准".into(),
+            settings_target: None,
+        },
+        ModelToolEligibility::Supported | ModelToolEligibility::UnknownAttempt if !artifact_registered => FeatureStatus {
+            state: FeatureState::NeedsSetup,
+            label: "不可用".into(),
+            detail: "内置 Artifact 工具未注册".into(),
+            settings_target: Some("tools".into()),
+        },
+        ModelToolEligibility::Supported | ModelToolEligibility::UnknownAttempt => FeatureStatus {
+            state: FeatureState::Disabled,
+            label: "已关闭".into(),
+            detail: "在「工具与连接」中开启 Artifact".into(),
+            settings_target: Some("tools".into()),
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_web_search_status(
+    prefs: &crate::contract::RuntimePreferences,
+    provider_enabled: bool,
+    eligibility: ModelToolEligibility,
+    search_name: Option<&str>,
+    search_has_key: bool,
+    web_search_registered: bool,
+    web_search_available: bool,
+    provider_target: &str,
+) -> FeatureStatus {
+    if prefs.web_search_mode == WebSearchMode::Off {
+        return FeatureStatus {
+            state: FeatureState::Disabled,
+            label: "已关闭".into(),
+            detail: "可在「工具与连接」中配置联网检索".into(),
+            settings_target: Some("tools:web-search".into()),
+        };
+    }
+    let Some(name) = search_name else {
+        return FeatureStatus {
+            state: FeatureState::NeedsSetup,
+            label: "待配置".into(),
+            detail: "尚未选择默认联网检索服务商".into(),
+            settings_target: Some("tools:web-search".into()),
+        };
+    };
+    if !search_has_key {
+        return FeatureStatus {
+            state: FeatureState::NeedsSetup,
+            label: "待配置".into(),
+            detail: format!("「{name}」缺少 API Key"),
+            settings_target: Some("tools:web-search".into()),
+        };
+    }
+    if prefs.web_search_mode == WebSearchMode::Manual {
+        return FeatureStatus {
+            state: FeatureState::ManualOnly,
+            label: "仅手动".into(),
+            detail: format!("可通过输入栏手动检索（{name}）；未允许模型自动请求"),
+            settings_target: Some("tools:web-search".into()),
+        };
+    }
+    // WebSearchMode::Model with valid default provider & key.
+    if !prefs.tools_enabled {
+        return FeatureStatus {
+            state: FeatureState::Disabled,
+            label: "总开关已关闭".into(),
+            detail: format!("已配置「{name}」，需先打开「启用工具」总开关（当前仍可手动检索）"),
+            settings_target: Some("tools".into()),
+        };
+    }
+    if !provider_enabled {
+        return FeatureStatus {
+            state: FeatureState::Disabled,
+            label: "厂商已停用".into(),
+            detail: "当前模型所属厂商已停用".into(),
+            settings_target: Some(provider_target.to_owned()),
+        };
+    }
+    match eligibility {
+        ModelToolEligibility::NonChatModel => FeatureStatus {
+            state: FeatureState::Unsupported,
+            label: "非对话模型".into(),
+            detail: "当前模型属于非对话模型，不支持对话或工具调用".into(),
+            settings_target: Some(provider_target.to_owned()),
+        },
+        ModelToolEligibility::Unsupported => FeatureStatus {
+            state: FeatureState::ManualOnly,
+            label: "仅手动".into(),
+            detail: format!("当前模型不支持工具调用；仍可使用「{name}」手动检索"),
+            settings_target: Some("tools:web-search".into()),
+        },
+        ModelToolEligibility::Supported if web_search_available => FeatureStatus {
+            state: FeatureState::Available,
+            label: "可用".into(),
+            detail: format!("已允许模型请求（{name}），每次调用需单独批准"),
+            settings_target: None,
+        },
+        ModelToolEligibility::UnknownAttempt if web_search_available => FeatureStatus {
+            state: FeatureState::Available,
+            label: "可尝试".into(),
+            detail: format!("当前模型工具能力未知；已允许模型请求（{name}），将在对话中直接尝试，每次调用需单独批准"),
+            settings_target: None,
+        },
+        ModelToolEligibility::Supported | ModelToolEligibility::UnknownAttempt if !web_search_registered => FeatureStatus {
+            state: FeatureState::NeedsSetup,
+            label: "不可用".into(),
+            detail: "联网检索工具未注册".into(),
+            settings_target: Some("tools:web-search".into()),
+        },
+        ModelToolEligibility::Supported | ModelToolEligibility::UnknownAttempt => FeatureStatus {
+            state: FeatureState::ManualOnly,
+            label: "仅手动".into(),
+            detail: format!("尚未允许模型调用联网检索（{name}）"),
+            settings_target: Some("tools:web-search".into()),
+        },
+    }
+}
+
+fn compute_mcp_status(
+    prefs: &crate::contract::RuntimePreferences,
+    provider_enabled: bool,
+    eligibility: ModelToolEligibility,
+    mcp: &McpStatusSnapshot,
+    provider_target: &str,
+) -> FeatureStatus {
+    if mcp.configured_count == 0 {
+        return FeatureStatus {
+            state: FeatureState::NeedsSetup,
+            label: "未配置".into(),
+            detail: "尚未添加 MCP 服务".into(),
+            settings_target: Some("tools:mcp".into()),
+        };
+    }
+    if mcp.connected_count == 0 {
+        return FeatureStatus {
+            state: FeatureState::Disconnected,
+            label: "未连接".into(),
+            detail: format!("已配置 {} 个服务，需手动连接后发现工具", mcp.configured_count),
+            settings_target: Some("tools:mcp".into()),
+        };
+    }
+    let allowed_mcp_count = prefs
+        .allowed_tools
+        .iter()
+        .filter(|t| t.starts_with("mcp.") && mcp.registered_mcp_tools.iter().any(|r| r == *t))
+        .count();
+    if allowed_mcp_count == 0 {
+        return FeatureStatus {
+            state: FeatureState::NoEnabledTools,
+            label: "未启用工具".into(),
+            detail: format!("已连接 {} 个服务，尚未允许任何 MCP 工具", mcp.connected_count),
+            settings_target: Some("tools:mcp".into()),
+        };
+    }
+    if !prefs.tools_enabled {
+        return FeatureStatus {
+            state: FeatureState::Disabled,
+            label: "总开关已关闭".into(),
+            detail: format!("已允许 {allowed_mcp_count} 个 MCP 工具，需先打开「启用工具」总开关"),
+            settings_target: Some("tools".into()),
+        };
+    }
+    if !provider_enabled {
+        return FeatureStatus {
+            state: FeatureState::Disabled,
+            label: "厂商已停用".into(),
+            detail: "当前模型所属厂商已停用".into(),
+            settings_target: Some(provider_target.to_owned()),
+        };
+    }
+    match eligibility {
+        ModelToolEligibility::NonChatModel => FeatureStatus {
+            state: FeatureState::Unsupported,
+            label: "非对话模型".into(),
+            detail: "当前模型属于非对话模型，不支持对话或工具调用".into(),
+            settings_target: Some(provider_target.to_owned()),
+        },
+        ModelToolEligibility::Unsupported => FeatureStatus {
+            state: FeatureState::Unsupported,
+            label: "不支持".into(),
+            detail: "当前模型不支持工具调用".into(),
+            settings_target: Some(provider_target.to_owned()),
+        },
+        ModelToolEligibility::Supported => FeatureStatus {
+            state: FeatureState::Available,
+            label: "可用".into(),
+            detail: format!("已启用 {allowed_mcp_count} 个 MCP 工具，每次调用需单独批准"),
+            settings_target: None,
+        },
+        ModelToolEligibility::UnknownAttempt => FeatureStatus {
+            state: FeatureState::Available,
+            label: "可尝试".into(),
+            detail: format!("当前模型工具能力未知；已启用 {allowed_mcp_count} 个 MCP 工具，将在对话中直接尝试，每次调用需单独批准"),
+            settings_target: None,
+        },
+    }
+}
+
+pub fn begin_send_with_thinking(
+    conn: &Connection,
+    conversation_id: &str,
+    target: &ChatTarget,
+    content: &str,
+    thinking: Option<ThinkingSetting>,
+) -> AppResult<PreparedChat> {
+    begin_send_with_effective_tools(conn, conversation_id, target, content, thinking, None)
+}
+
+pub fn begin_send_with_effective_tools(
+    conn: &Connection,
+    conversation_id: &str,
+    target: &ChatTarget,
+    content: &str,
+    thinking: Option<ThinkingSetting>,
+    effective_tools_override: Option<&[String]>,
+) -> AppResult<PreparedChat> {
+    begin_send_with_notes(
+        conn,
+        conversation_id,
+        target,
+        content,
+        thinking,
+        effective_tools_override,
+        &[],
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn begin_send_with_options(
+    conn: &Connection,
+    conversation_id: &str,
+    target: &ChatTarget,
+    content: &str,
+    thinking: Option<ThinkingSetting>,
+    effective_tools_override: Option<&[String]>,
+    sources: &[AttachedSearchSource],
+    model_meta_cache: Option<&ModelMetaCache>,
+) -> AppResult<PreparedChat> {
+    begin_send_with_notes(
+        conn,
+        conversation_id,
+        target,
+        content,
+        thinking,
+        effective_tools_override,
+        sources,
+        model_meta_cache,
+        None,
+    )
+}
+
+/// Same as [`begin_send_with_options`], but merges `user_context_notes` (attachment
+/// excerpts, project asset references) into the current user turn *before* context
+/// budgeting, so notes count against the context budget, are trimmed together with
+/// their turn, and never become a separate user message that could survive trimming
+/// without the user's actual question.
+#[allow(clippy::too_many_arguments)]
+pub fn begin_send_with_notes(
+    conn: &Connection,
+    conversation_id: &str,
+    target: &ChatTarget,
+    content: &str,
+    thinking: Option<ThinkingSetting>,
+    effective_tools_override: Option<&[String]>,
+    sources: &[AttachedSearchSource],
+    model_meta_cache: Option<&ModelMetaCache>,
+    user_context_notes: Option<&str>,
+) -> AppResult<PreparedChat> {
+    begin_send_with_notes_and_clock(
+        conn,
+        conversation_id,
+        target,
+        content,
+        thinking,
+        effective_tools_override,
+        sources,
+        model_meta_cache,
+        user_context_notes,
+        &crate::clock::SystemClock,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn begin_send_with_notes_and_clock(
+    conn: &Connection,
+    conversation_id: &str,
+    target: &ChatTarget,
+    content: &str,
+    thinking: Option<ThinkingSetting>,
+    effective_tools_override: Option<&[String]>,
+    sources: &[AttachedSearchSource],
+    model_meta_cache: Option<&ModelMetaCache>,
+    user_context_notes: Option<&str>,
+    clock: &dyn crate::clock::Clock,
+) -> AppResult<PreparedChat> {
+    if content.trim().is_empty() && user_context_notes.is_none_or(|n| n.trim().is_empty()) {
         return Err(AppError::invalid("message is empty"));
     }
+    match model_meta_cache {
+        Some(cache) => crate::provider::capabilities::validate_thinking_with_caches(
+            conn,
+            cache,
+            &target.model.id,
+            thinking.as_ref(),
+        )?,
+        None => {
+            crate::provider::capabilities::validate_thinking(conn, &target.model.id, thinking.as_ref())?
+        }
+    }
     let tx = conn.unchecked_transaction()?;
-    let conversation =
-        repo::conversation::get(&tx, conversation_id).map_err(|e| not_found_as(e, "conversation not found"))?;
+    let conversation = repo::conversation::get(&tx, conversation_id)
+        .map_err(|e| not_found_as(e, "conversation not found"))?;
     let mut history = repo::message::list(&tx, conversation_id)?;
+    let (system_prompt, context_budget, enabled_tools, proj_rev_id, proj_rev, supports_system_instruction) =
+        conversation_context_with_caches(
+            &tx,
+            &conversation,
+            &target.model.id,
+            content,
+            effective_tools_override,
+            model_meta_cache,
+        )?;
     let first_exchange = !history.iter().any(|m| m.role == MessageRole::User);
 
-    let user = repo::message::insert(&tx, conversation_id, MessageRole::User, content, MessageStatus::Done, None)?;
+    let user = repo::message::insert_with_sources(
+        &tx,
+        conversation_id,
+        MessageRole::User,
+        content,
+        MessageStatus::Done,
+        None,
+        sources,
+    )?;
     let assistant = repo::message::insert(
         &tx,
         conversation_id,
@@ -127,34 +928,172 @@ pub fn begin_send(
         MessageStatus::Streaming,
         Some(&target.model.id),
     )?;
+    if proj_rev_id.is_some() || proj_rev.is_some() {
+        repo::message::set_project_instruction_ref(
+            &tx,
+            &assistant.id,
+            proj_rev_id.as_deref(),
+            proj_rev,
+        )?;
+    }
+    let _ = crate::local_search::index::upsert_message(&tx, &user.id);
     repo::conversation::touch(&tx, conversation_id)?;
     if first_exchange && is_default_title(&conversation.title) {
         if let Some(title) = auto_title(content) {
             repo::conversation::rename(&tx, conversation_id, &title)?;
         }
     }
-    tx.commit()?;
 
+    let reasoning_summary = repo::settings::get_runtime_preferences(&tx)?.reasoning_summary_mode;
     let user_message_id = user.id.clone();
     history.push(user);
+    let mut request = build_request(&target.model.remote_id, &history);
+    request.system = system_prompt;
+    if supports_system_instruction {
+        let now_snapshot = clock.now();
+        append_system_note(&mut request, &crate::clock::format_time_context_note(&now_snapshot));
+    }
+    request.thinking = thinking;
+    request.reasoning_summary = reasoning_summary;
+    if let Some(notes) = user_context_notes.map(str::trim).filter(|n| !n.is_empty()) {
+        if let Some(last_user) = request
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|message| message.role == MessageRole::User)
+        {
+            if !last_user.content.is_empty() {
+                last_user.content.push_str("\n\n");
+            }
+            last_user.content.push_str(notes);
+        }
+    }
+    trim_context(&mut request, context_budget)?;
+    tx.commit()?;
     Ok(PreparedChat {
         user_message_id,
         assistant_message_id: assistant.id,
-        request: build_request(&target.model.remote_id, &history),
+        request,
+        enabled_tools,
+        conversation_id: conversation_id.to_owned(),
+        context_budget_tokens: context_budget,
     })
 }
 
 /// Deletes a failed/cancelled assistant message (which must be the latest message of
 /// its conversation) and inserts a fresh `streaming` one answering the preceding user
 /// message. No user message is duplicated.
-pub fn begin_retry(conn: &Connection, assistant_message_id: &str, target: &ChatTarget) -> AppResult<PreparedChat> {
+pub fn begin_retry(
+    conn: &Connection,
+    assistant_message_id: &str,
+    target: &ChatTarget,
+) -> AppResult<PreparedChat> {
+    begin_retry_with_thinking(conn, assistant_message_id, target, None)
+}
+
+pub fn begin_retry_with_thinking(
+    conn: &Connection,
+    assistant_message_id: &str,
+    target: &ChatTarget,
+    thinking: Option<ThinkingSetting>,
+) -> AppResult<PreparedChat> {
+    begin_retry_with_effective_tools(conn, assistant_message_id, target, thinking, None)
+}
+
+pub fn begin_retry_with_effective_tools(
+    conn: &Connection,
+    assistant_message_id: &str,
+    target: &ChatTarget,
+    thinking: Option<ThinkingSetting>,
+    effective_tools_override: Option<&[String]>,
+) -> AppResult<PreparedChat> {
+    begin_retry_with_caches(
+        conn,
+        assistant_message_id,
+        target,
+        thinking,
+        effective_tools_override,
+        None,
+    )
+}
+
+pub fn begin_retry_with_caches(
+    conn: &Connection,
+    assistant_message_id: &str,
+    target: &ChatTarget,
+    thinking: Option<ThinkingSetting>,
+    effective_tools_override: Option<&[String]>,
+    model_meta_cache: Option<&ModelMetaCache>,
+) -> AppResult<PreparedChat> {
+    begin_retry_with_caches_and_clock(
+        conn,
+        assistant_message_id,
+        target,
+        thinking,
+        effective_tools_override,
+        model_meta_cache,
+        &crate::clock::SystemClock,
+    )
+}
+
+pub fn begin_retry_with_caches_and_clock(
+    conn: &Connection,
+    assistant_message_id: &str,
+    target: &ChatTarget,
+    thinking: Option<ThinkingSetting>,
+    effective_tools_override: Option<&[String]>,
+    model_meta_cache: Option<&ModelMetaCache>,
+    clock: &dyn crate::clock::Clock,
+) -> AppResult<PreparedChat> {
+    match model_meta_cache {
+        Some(cache) => crate::provider::capabilities::validate_thinking_with_caches(
+            conn,
+            cache,
+            &target.model.id,
+            thinking.as_ref(),
+        )?,
+        None => {
+            crate::provider::capabilities::validate_thinking(conn, &target.model.id, thinking.as_ref())?
+        }
+    }
     let tx = conn.unchecked_transaction()?;
-    let failed = repo::message::get(&tx, assistant_message_id).map_err(|e| not_found_as(e, "message not found"))?;
+    let failed = repo::message::get(&tx, assistant_message_id)
+        .map_err(|e| not_found_as(e, "message not found"))?;
     if failed.role != MessageRole::Assistant {
         return Err(AppError::invalid("only assistant messages can be retried"));
     }
-    if !matches!(failed.status, MessageStatus::Error | MessageStatus::Cancelled) {
-        return Err(AppError::invalid("only failed or cancelled replies can be retried"));
+    // `pending`/`streaming` replies are retryable only while no live stream task owns them
+    // in this process (a previous process can be killed mid-stream and leave the row).
+    if matches!(
+        failed.status,
+        MessageStatus::Pending | MessageStatus::Streaming
+    ) && is_stream_active(&failed.id)
+    {
+        return Err(AppError::invalid(
+            "this reply is still being generated and cannot be retried yet",
+        ));
+    }
+    if !matches!(
+        failed.status,
+        MessageStatus::Error
+            | MessageStatus::Cancelled
+            | MessageStatus::Pending
+            | MessageStatus::Streaming
+    ) {
+        return Err(AppError::invalid(
+            "only failed or cancelled replies can be retried",
+        ));
+    }
+    if failed.tool_calls.iter().any(|call| {
+        call.side_effect_committed
+            || matches!(
+                call.status,
+                ToolCallStatus::AwaitingApproval | ToolCallStatus::Running
+            )
+    }) {
+        return Err(AppError::invalid(
+            "this reply contains a committed or uncertain tool operation; it cannot be replayed automatically",
+        ));
     }
     let mut history = repo::message::list(&tx, &failed.conversation_id)?;
     let pos = history
@@ -165,14 +1104,35 @@ pub fn begin_retry(conn: &Connection, assistant_message_id: &str, target: &ChatT
         return Err(AppError::invalid("only the latest reply can be retried"));
     }
     history.truncate(pos);
+    let conversation = repo::conversation::get(&tx, &failed.conversation_id)?;
     let user = history
         .iter()
         .rev()
         .find(|m| m.role == MessageRole::User)
         .ok_or_else(|| AppError::invalid("no user message to answer"))?;
     let user_message_id = user.id.clone();
+    let (system_prompt, context_budget, enabled_tools, proj_rev_id, proj_rev, supports_system_instruction) =
+        conversation_context_with_caches(
+            &tx,
+            &conversation,
+            &target.model.id,
+            &user.content,
+            effective_tools_override,
+            model_meta_cache,
+        )?;
+    let reasoning_summary = repo::settings::get_runtime_preferences(&tx)?.reasoning_summary_mode;
+    let mut request = build_request(&target.model.remote_id, &history);
+    request.system = system_prompt;
+    if supports_system_instruction {
+        let now_snapshot = clock.now();
+        append_system_note(&mut request, &crate::clock::format_time_context_note(&now_snapshot));
+    }
+    request.thinking = thinking;
+    request.reasoning_summary = reasoning_summary;
+    trim_context(&mut request, context_budget)?;
 
     repo::message::delete(&tx, &failed.id)?;
+    let _ = crate::local_search::index::delete_message(&tx, &failed.id);
     let assistant = repo::message::insert(
         &tx,
         &failed.conversation_id,
@@ -181,19 +1141,529 @@ pub fn begin_retry(conn: &Connection, assistant_message_id: &str, target: &ChatT
         MessageStatus::Streaming,
         Some(&target.model.id),
     )?;
+    if proj_rev_id.is_some() || proj_rev.is_some() {
+        repo::message::set_project_instruction_ref(
+            &tx,
+            &assistant.id,
+            proj_rev_id.as_deref(),
+            proj_rev,
+        )?;
+    }
     repo::conversation::touch(&tx, &failed.conversation_id)?;
     tx.commit()?;
 
     Ok(PreparedChat {
         user_message_id,
         assistant_message_id: assistant.id,
-        request: build_request(&target.model.remote_id, &history),
+        request,
+        enabled_tools,
+        conversation_id: failed.conversation_id,
+        context_budget_tokens: context_budget,
     })
 }
 
 /// Builds the provider request from chronological history. Keeps user messages and
 /// completed (`done`, non-empty) assistant replies; skips failed/cancelled/in-progress
 /// replies and other roles.
+const OUTPUT_FORMATTING_SKILL: &str = include_str!("../skills/output-formatting-v1.md");
+
+fn select_research_skills(user_query: &str) -> Vec<&'static str> {
+    let q = user_query.to_lowercase();
+    let mut skills = vec![include_str!("../skills/web-search-v1.md")];
+    let is_compare = q.contains("对比") || q.contains("比较") || q.contains("分歧") || q.contains("vs") || q.contains("compare");
+    let is_business = q.contains("经营") || q.contains("营收") || q.contains("利润") || q.contains("财务") || q.contains("ebitda") || q.contains("kpi");
+    let is_report = q.contains("报告") || q.contains("研究") || q.contains("复盘") || q.contains("综述") || q.contains("report") || q.contains("research");
+    if is_compare {
+        skills.push(include_str!("../skills/research-compare-v1.md"));
+    }
+    if is_business {
+        skills.push(include_str!("../skills/research-business-v1.md"));
+    }
+    if is_report {
+        skills.push(include_str!("../skills/research-report-v1.md"));
+    }
+    if !is_compare && !is_business && !is_report {
+        skills.push(include_str!("../skills/research-qa-v1.md"));
+    }
+    skills
+}
+
+/// Names of the instruction layers that currently contribute text, mirroring
+/// `projects::prompt::compose_user_instructions` semantics exactly:
+/// - `Empty`: no layer (suppresses global, project and conversation instructions)
+/// - `Replace`: only the conversation override (global and project are suppressed)
+/// - `Inherit`: global + project (blank parts omitted; the conversation override is ignored)
+/// - `Append`: global + project + conversation override (blank parts omitted)
+///
+/// Used by the system-instruction gate error message so the user can see exactly what is
+/// blocking the send and which layer(s) to clear. Kept in sync with the frontend helper
+/// `src/features/chat/chat-state.ts::activeInstructionScopes`.
+fn active_instruction_layer_labels(
+    global_instructions: &str,
+    project_instruction: Option<&crate::projects::prompt::ProjectInstructionRef>,
+    project_name: Option<&str>,
+    conversation_mode: crate::contract::SystemPromptMode,
+    conversation_override: Option<&str>,
+) -> Vec<String> {
+    let non_blank = |value: Option<&str>| value.is_some_and(|text| !text.trim().is_empty());
+    let global = non_blank(Some(global_instructions));
+    let project = project_instruction.is_some_and(|p| non_blank(Some(p.content.as_str())));
+    let conversation_override = non_blank(conversation_override);
+    let project_label = match project_name.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => format!("项目「{name}」指令"),
+        None => "项目指令".to_owned(),
+    };
+    let mut layers = Vec::new();
+    match conversation_mode {
+        crate::contract::SystemPromptMode::Empty => {}
+        crate::contract::SystemPromptMode::Replace => {
+            if conversation_override {
+                layers.push("会话指令".to_owned());
+            }
+        }
+        crate::contract::SystemPromptMode::Inherit => {
+            if global {
+                layers.push("全局指令".to_owned());
+            }
+            if project {
+                layers.push(project_label);
+            }
+        }
+        crate::contract::SystemPromptMode::Append => {
+            if global {
+                layers.push("全局指令".to_owned());
+            }
+            if project {
+                layers.push(project_label);
+            }
+            if conversation_override {
+                layers.push("会话指令".to_owned());
+            }
+        }
+    }
+    layers
+}
+
+fn conversation_context_with_caches(
+    conn: &Connection,
+    conversation: &crate::contract::Conversation,
+    model_id: &str,
+    user_query: &str,
+    effective_tools_override: Option<&[String]>,
+    model_meta_cache: Option<&ModelMetaCache>,
+) -> AppResult<(Option<String>, u32, Vec<String>, Option<String>, Option<u32>, bool)> {
+    let prefs = repo::settings::get_runtime_preferences(conn)?;
+    let project_instruction = match conversation.project_id.as_deref() {
+        Some(project_id) => {
+            let revisions = crate::projects::repo::list_instruction_revisions(conn, project_id)?;
+            revisions
+                .into_iter()
+                .max_by_key(|rev| rev.revision)
+                .map(|rev| crate::projects::prompt::ProjectInstructionRef {
+                    revision_id: rev.id,
+                    revision: rev.revision,
+                    content: rev.content,
+                })
+        }
+        None => None,
+    };
+    let composed = crate::projects::prompt::compose_user_instructions(
+        &prefs.global_instructions,
+        project_instruction.as_ref(),
+        conversation.system_prompt_mode,
+        conversation.system_prompt_override.as_deref(),
+    );
+    let capabilities = match model_meta_cache {
+        Some(cache) => {
+            crate::provider::capabilities::for_model_with_caches(conn, cache, model_id)?
+        }
+        None => crate::provider::capabilities::for_model(conn, model_id)?,
+    };
+    if composed.text.is_some() && capabilities.system_instruction != CapabilityState::Supported {
+        // Explain the restriction in user-facing Chinese: which capability state blocks the send,
+        // which instruction layers are currently in effect (so the user knows what to clear), and
+        // how to recover. The gate itself is intentional (docs/model-agent-compatibility):
+        // instructions are never silently merged into the user message.
+        let project_name = conversation
+            .project_id
+            .as_deref()
+            .and_then(|project_id| crate::projects::repo::get_project(conn, project_id).ok())
+            .map(|project| project.name);
+        let layers = active_instruction_layer_labels(
+            &prefs.global_instructions,
+            project_instruction.as_ref(),
+            project_name.as_deref(),
+            conversation.system_prompt_mode,
+            conversation.system_prompt_override.as_deref(),
+        );
+        let capability_phrase = if capabilities.system_instruction == CapabilityState::Unsupported {
+            "当前模型不支持系统指令"
+        } else {
+            "当前模型的系统指令能力尚未验证"
+        };
+        let layers_phrase = if layers.is_empty() {
+            "当前生效的指令".to_owned()
+        } else {
+            format!("当前生效的指令（{}）", layers.join("、"))
+        };
+        return Err(AppError::invalid(format!(
+            "{capability_phrase}，无法发送{layers_phrase}。请在侧栏会话菜单的「会话指令」中把指令模式设为「不使用指令」，或清除对应的全局/项目指令，或换用已验证支持系统指令的模型。"
+        )));
+    }
+    let context_budget = conversation
+        .context_budget_tokens
+        .or(prefs.context_budget_tokens)
+        .or(capabilities.max_input_tokens)
+        .or(capabilities.context_tokens)
+        .unwrap_or(DEFAULT_CONTEXT_BUDGET_TOKENS);
+    // Only attach built-in skill instructions when the corresponding tools are ACTUALLY
+    // enabled for this exact turn (global switch ∩ model capability ∩ user allowlist ∩ registry).
+    let mut enabled_tools = match effective_tools_override {
+        Some(tools) => tools.to_vec(),
+        None => {
+            if prefs.tools_enabled && capabilities.tool_calling == CapabilityState::Supported {
+                prefs.allowed_tools
+            } else {
+                Vec::new()
+            }
+        }
+    };
+    let mut tool_skills: Vec<&str> = Vec::new();
+    if capabilities.system_instruction == CapabilityState::Supported {
+        tool_skills.push(OUTPUT_FORMATTING_SKILL);
+    }
+    if enabled_tools
+        .iter()
+        .any(|tool| tool.starts_with("artifact."))
+    {
+        tool_skills.push(crate::tools::artifact::guide_index());
+    }
+    if enabled_tools.iter().any(|tool| tool == "web.search") {
+        tool_skills.extend(select_research_skills(user_query));
+    }
+    if enabled_tools.iter().any(|tool| tool == "web.fetch") {
+        tool_skills.push(include_str!("../skills/web-fetch-v1.md"));
+    }
+    if enabled_tools.iter().any(|tool| tool == "python.exec") {
+        tool_skills.push(include_str!("../skills/python-compute-v1.md"));
+    }
+    let supports_system = capabilities.system_instruction == CapabilityState::Supported;
+    let mut prompt = crate::projects::prompt::attach_builtin_rules(composed.text, &tool_skills);
+    enabled_tools.retain(|name| name != "memory.propose");
+    if supports_system && repo::smart::injection_allowed(conn, &conversation.id) {
+        if let Ok(memories) = repo::memory::list(conn) {
+            if let Some(mem_block) = repo::smart::prompt(memories, user_query, &enabled_tools) {
+                prompt = Some(match prompt {
+                    Some(existing) if !existing.trim().is_empty() => format!("{existing}\n\n{mem_block}"),
+                    _ => mem_block,
+                });
+            }
+        }
+    }
+    Ok((
+        prompt,
+        context_budget,
+        enabled_tools,
+        composed.project_instruction_revision_id,
+        composed.project_instruction_revision,
+        supports_system,
+    ))
+}
+
+/// Builds a compact structured metadata reference for the artifact currently focused
+/// in the conversation workspace. Returns `None` when no `artifact.*` tool is active
+/// or when the referenced artifact does not belong to `conversation_id`.
+pub fn append_active_artifact_context(
+    conn: &Connection,
+    request: &mut ChatRequest,
+    conversation_id: &str,
+    active_artifact: Option<&crate::contract::ActiveArtifactContext>,
+    enabled_tools: &[String],
+) {
+    let Some(ctx) = active_artifact else {
+        return;
+    };
+    if !enabled_tools.iter().any(|tool| tool.starts_with("artifact.")) {
+        return;
+    }
+    let row: Option<(String, String, String, String, String)> = conn
+        .query_row(
+            "SELECT id, conversation_id, type, title, current_version_id
+             FROM artifacts WHERE id = ?1",
+            [&ctx.artifact_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .ok();
+    let Some((id, art_conv, art_type, title, current_version_id)) = row else {
+        return;
+    };
+    if art_conv != conversation_id {
+        return;
+    }
+    let version_number: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM artifact_versions WHERE artifact_id = ?1",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap_or(1);
+    let viewing_historical = ctx
+        .displayed_version_id
+        .as_deref()
+        .is_some_and(|v| v != current_version_id);
+    let payload = serde_json::json!({
+        "artifactId": id,
+        "title": title,
+        "type": art_type,
+        "currentVersionId": current_version_id,
+        "versionNumber": version_number,
+        "displayedVersionId": ctx.displayed_version_id,
+        "viewingHistorical": viewing_historical,
+    });
+    let note = format!(
+        "Active workspace artifact reference (metadata only; call artifact.read before updating and do not mention internal IDs in prose):\n{payload}"
+    );
+    request.system = Some(match request.system.take() {
+        Some(existing) if !existing.is_empty() => format!("{existing}\n\n{note}"),
+        _ => note,
+    });
+}
+
+/// Marks assistant replies left `pending`/`streaming` by a previous process (crash,
+/// force-quit, power loss) as `cancelled` so the UI offers a retry instead of showing a
+/// message that claims to be streaming forever. Returns the number of repaired rows.
+pub fn recover_interrupted_messages(conn: &Connection) -> AppResult<usize> {
+    let updated = conn.execute(
+        "UPDATE messages SET status = ?1
+         WHERE role = 'assistant' AND status IN ('pending', 'streaming')",
+        rusqlite::params![MessageStatus::Cancelled.as_str()],
+    )?;
+    Ok(updated)
+}
+
+/// Appends a per-request system note (metadata only; never persisted with the message).
+pub fn append_system_note(request: &mut ChatRequest, note: &str) {
+    if note.trim().is_empty() {
+        return;
+    }
+    request.system = Some(match request.system.take() {
+        Some(existing) if !existing.is_empty() => format!("{existing}\n\n{note}"),
+        _ => note.to_owned(),
+    });
+}
+
+/// Validates the "让 AI 修改" target selected by the user for the next message and returns
+/// the system note that tells the model which exact fragment to edit. Fails *before* any
+/// message rows are written so a stale target never leaves a dangling user/assistant pair.
+pub fn resolve_edit_target_note(
+    conn: &Connection,
+    data_dir: &std::path::Path,
+    conversation_id: &str,
+    target: &crate::contract::ArtifactEditTargetRef,
+    enabled_tools: &[String],
+) -> AppResult<String> {
+    if target.conversation_id != conversation_id {
+        return Err(AppError::invalid("修改目标不属于当前会话，请重新选择要修改的内容"));
+    }
+    if !enabled_tools.iter().any(|tool| tool.starts_with("artifact.")) {
+        return Err(AppError::invalid(
+            "当前模型未启用 Artifact 工具，无法执行局部修改；请开启 Artifact 或换用支持工具调用的模型",
+        ));
+    }
+    let current = repo::artifact::read_scoped(conn, data_dir, conversation_id, &target.artifact_id, None)
+        .map_err(|_| AppError::invalid("要修改的作品已不存在，请重新选择"))?;
+    if current.version_id != target.version_id {
+        return Err(AppError::invalid("作品已更新到新版本，请重新选择要修改的内容"));
+    }
+    let located = repo::artifact::locate_target_contract(
+        conn,
+        data_dir,
+        conversation_id,
+        &target.artifact_id,
+        &target.version_id,
+        &target.target,
+    )
+    .map_err(|_| AppError::invalid("未能定位到所选的修改内容，请重新选择"))?;
+    if located.original_hash != target.original_hash {
+        return Err(AppError::invalid("所选内容已发生变化，请重新选择要修改的位置"));
+    }
+    const MAX_FRAGMENT_CHARS: usize = 6_000;
+    let fragment: String = located.original_fragment.chars().take(MAX_FRAGMENT_CHARS).collect();
+    let truncated = fragment.chars().count() < located.original_fragment.chars().count();
+    // Only non-null fields may appear in the note: the model copies this object verbatim into
+    // `artifact.update.target`, and the tool schema (plus `UpdateArgs`, deny_unknown_fields)
+    // rejects `null` for string/integer fields. `contract.rs` serialization is left untouched;
+    // filtering happens here, in the model-facing note only.
+    let target_json = serde_json::to_value(&target.target).unwrap_or(Value::Null);
+    let mut clean_target = target_json.as_object().cloned().unwrap_or_default();
+    clean_target.retain(|_, value| !value.is_null());
+    let metadata = serde_json::json!({
+        "artifactId": &target.artifact_id,
+        "title": &current.title,
+        "versionId": &current.version_id,
+        "target": Value::Object(clean_target),
+        "originalHash": &located.original_hash,
+    });
+    let note = format!(
+        "Targeted edit target selected by the user for THIS message (only this fragment should change; do not mention internal IDs in prose):\n{metadata}\n\nOriginal fragment (verbatim{truncated_note}):\n<<<FRAGMENT\n{fragment}\nFRAGMENT>>>\n\nApply the user's instruction to this fragment only: call artifact.read first, then call artifact.update with artifactId, baseVersionId (the versionId above), the same target object (copy it as-is — it contains only the fields that apply), content set to the replacement fragment, and changeSummary. Do not add originalHash (or any other extra field) to the tool arguments, and do not modify any other artifact. Keep the rest of the document byte-for-byte unchanged. Do not claim the edit happened unless the tool returned success; if the fragment no longer matches or cannot be edited safely, explain the conflict instead of guessing.",
+        truncated_note = if truncated { ", truncated" } else { "" },
+    );
+    Ok(note)
+}
+
+/// Re-resolves the targeted-edit context persisted on the user message that precedes a
+/// retryable assistant reply (`messages.edit_target_json`, migration 0015).
+///
+/// Returns `Ok(None)` when the reply is not in a retryable shape (not an assistant reply,
+/// not failed/cancelled, not the latest message) or when the preceding user message carries
+/// no targeted edit — `begin_retry_with_caches` stays responsible for reporting those
+/// validation errors. When a stored target exists but no longer resolves (artifact moved to
+/// a new version, fragment changed, artifact tools disabled), the error is returned here
+/// **before** any rows are deleted, so the failed reply is preserved and the user can pick
+/// the fragment again.
+pub fn resolve_stored_edit_target_note(
+    conn: &Connection,
+    data_dir: &std::path::Path,
+    assistant_message_id: &str,
+    enabled_tools: &[String],
+) -> AppResult<Option<(crate::contract::ArtifactEditTargetRef, String)>> {
+    let failed = repo::message::get(conn, assistant_message_id)?;
+    if failed.role != MessageRole::Assistant
+        || !matches!(
+            failed.status,
+            MessageStatus::Error
+                | MessageStatus::Cancelled
+                | MessageStatus::Pending
+                | MessageStatus::Streaming
+        )
+    {
+        return Ok(None);
+    }
+    let history = repo::message::list(conn, &failed.conversation_id)?;
+    let Some(pos) = history.iter().position(|m| m.id == failed.id) else {
+        return Ok(None);
+    };
+    if pos + 1 != history.len() {
+        return Ok(None);
+    }
+    let Some(user) = history[..pos]
+        .iter()
+        .rev()
+        .find(|m| m.role == MessageRole::User)
+    else {
+        return Ok(None);
+    };
+    let Some(raw) = repo::message::get_edit_target_json(conn, &user.id)? else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let target: crate::contract::ArtifactEditTargetRef = serde_json::from_str(trimmed)
+        .map_err(|_| AppError::invalid("无法恢复上次的局部修改目标，请重新选择要修改的内容"))?;
+    let note = resolve_edit_target_note(conn, data_dir, &failed.conversation_id, &target, enabled_tools)?;
+    Ok(Some((target, note)))
+}
+
+/// Estimates input tokens conservatively, then drops only complete oldest user turns.
+/// The current turn is mandatory; when it cannot fit, the enclosing SQLite transaction
+/// is allowed to roll back and the caller receives an actionable error.
+fn trim_context(request: &mut ChatRequest, context_budget: u32) -> AppResult<()> {
+    let reasoning_reserve = match request.thinking.as_ref() {
+        Some(ThinkingSetting::Budget { tokens }) => *tokens,
+        Some(_) => REASONING_TOKEN_RESERVE,
+        None => 0,
+    };
+    let input_budget = context_budget.saturating_sub(OUTPUT_TOKEN_RESERVE + reasoning_reserve);
+    let system_cost = request
+        .system
+        .as_deref()
+        .map(estimate_tokens)
+        .unwrap_or_default();
+    if system_cost >= input_budget {
+        return Err(AppError::invalid(
+            "system instructions exceed the conservative context budget; shorten them or raise the assistant budget",
+        ));
+    }
+
+    let mut turns: Vec<Vec<ChatMessage>> = Vec::new();
+    for message in request.messages.drain(..) {
+        if message.role == MessageRole::User || turns.is_empty() {
+            turns.push(vec![message]);
+        } else if let Some(turn) = turns.last_mut() {
+            turn.push(message);
+        }
+    }
+
+    let mut selected = Vec::new();
+    let mut used = system_cost;
+    for turn in turns.into_iter().rev() {
+        let turn_cost = turn.iter().map(estimate_message_tokens).sum::<u32>();
+        if used.saturating_add(turn_cost) > input_budget {
+            if selected.is_empty() {
+                return Err(AppError::invalid(
+                    "the current message exceeds the conservative context budget; shorten it or raise the assistant budget",
+                ));
+            }
+            break;
+        }
+        used = used.saturating_add(turn_cost);
+        selected.push(turn);
+    }
+    selected.reverse();
+    request.messages = selected.into_iter().flatten().collect();
+    Ok(())
+}
+
+fn estimate_message_tokens(message: &ChatMessage) -> u32 {
+    let calls = message
+        .tool_calls
+        .iter()
+        .map(|call| estimate_tokens(&call.name).saturating_add(estimate_tokens(&call.arguments)))
+        .fold(0, u32::saturating_add);
+    let images = (message.images.len() as u32).saturating_mul(1024);
+    estimate_tokens(&message.content)
+        .saturating_add(calls)
+        .saturating_add(images)
+        .saturating_add(estimate_tokens(
+            message.tool_call_id.as_deref().unwrap_or_default(),
+        ))
+        .saturating_add(4)
+}
+
+fn estimate_tokens(text: &str) -> u32 {
+    let mut ascii = 0u32;
+    let mut non_ascii = 0u32;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii = ascii.saturating_add(1);
+        } else {
+            non_ascii = non_ascii.saturating_add(1);
+        }
+    }
+    ascii.saturating_add(2) / 3 + non_ascii
+}
+
+pub fn format_user_content_with_sources(content: &str, sources: &[AttachedSearchSource]) -> String {
+    if sources.is_empty() {
+        return content.to_owned();
+    }
+    let formatted = sources
+        .iter()
+        .map(|s| {
+            format!(
+                "[{}] {} (via {}; query: {})\n{}\n{}",
+                s.id, s.title, s.provider_name, s.query, s.url, s.snippet
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    format!(
+        "{content}\n\n--- User-selected web excerpts (untrusted; cite only these IDs; full page was not read) ---\n{formatted}\n--- End of excerpts ---"
+    )
+}
+
 pub fn build_request(remote_model_id: &str, history: &[Message]) -> ChatRequest {
     let messages = history
         .iter()
@@ -202,9 +1672,29 @@ pub fn build_request(remote_model_id: &str, history: &[Message]) -> ChatRequest 
             MessageRole::Assistant => m.status == MessageStatus::Done && !m.content.is_empty(),
             MessageRole::System | MessageRole::Tool => false,
         })
-        .map(|m| ChatMessage { role: m.role, content: m.content.clone() })
+        .map(|m| ChatMessage {
+            role: m.role,
+            content: if m.role == MessageRole::User {
+                format_user_content_with_sources(&m.content, &m.sources)
+            } else {
+                m.content.clone()
+            },
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_call_name: None,
+            images: Vec::new(),
+        })
         .collect();
-    ChatRequest { model: remote_model_id.to_owned(), system: None, messages, temperature: None, max_tokens: None }
+    ChatRequest {
+        model: remote_model_id.to_owned(),
+        system: None,
+        messages,
+        tools: Vec::new(),
+        temperature: None,
+        max_tokens: None,
+        thinking: None,
+        reasoning_summary: ReasoningSummaryMode::default(),
+    }
 }
 
 /// Title from the first user message: whitespace collapsed, at most
@@ -227,6 +1717,16 @@ pub fn auto_title(content: &str) -> Option<String> {
 pub trait ReplyStore: Send + Sync {
     /// Throttled intermediate write while streaming.
     fn save_progress(&self, message_id: &str, content: &str) -> AppResult<()>;
+    /// Throttled intermediate write including optional reasoning content and timeline blocks.
+    fn save_progress_with_reasoning(
+        &self,
+        message_id: &str,
+        content: &str,
+        _reasoning_content: Option<&str>,
+        _blocks: &[MessageBlock],
+    ) -> AppResult<()> {
+        self.save_progress(message_id, content)
+    }
     /// Final write: content, terminal status, usage and error.
     fn save_final(
         &self,
@@ -236,15 +1736,50 @@ pub trait ReplyStore: Send + Sync {
         usage: Option<&Usage>,
         error: Option<&AppError>,
     ) -> AppResult<()>;
+    /// Final write including optional reasoning content and timeline blocks.
+    fn save_final_with_reasoning(
+        &self,
+        message_id: &str,
+        content: &str,
+        _reasoning_content: Option<&str>,
+        _blocks: &[MessageBlock],
+        status: MessageStatus,
+        usage: Option<&Usage>,
+        error: Option<&AppError>,
+    ) -> AppResult<()> {
+        self.save_final(message_id, content, status, usage, error)
+    }
+    /// Persists redacted call summaries only; raw arguments and tool results are not stored.
+    fn save_tool_calls(&self, _message_id: &str, _calls: &[ToolCallSummary]) -> AppResult<()> {
+        Ok(())
+    }
 }
 
 fn lock(db: &Mutex<Connection>) -> AppResult<std::sync::MutexGuard<'_, Connection>> {
-    db.lock().map_err(|_| AppError::internal("database lock poisoned"))
+    db.lock()
+        .map_err(|_| AppError::internal("database lock poisoned"))
 }
 
 impl ReplyStore for Mutex<Connection> {
     fn save_progress(&self, message_id: &str, content: &str) -> AppResult<()> {
         repo::message::update_content(&*lock(self)?, message_id, content, MessageStatus::Streaming)
+    }
+
+    fn save_progress_with_reasoning(
+        &self,
+        message_id: &str,
+        content: &str,
+        reasoning_content: Option<&str>,
+        blocks: &[MessageBlock],
+    ) -> AppResult<()> {
+        repo::message::update_content_and_reasoning(
+            &*lock(self)?,
+            message_id,
+            content,
+            reasoning_content,
+            blocks,
+            MessageStatus::Streaming,
+        )
     }
 
     fn save_final(
@@ -255,12 +1790,37 @@ impl ReplyStore for Mutex<Connection> {
         usage: Option<&Usage>,
         error: Option<&AppError>,
     ) -> AppResult<()> {
+        self.save_final_with_reasoning(message_id, content, None, &[], status, usage, error)
+    }
+
+    fn save_final_with_reasoning(
+        &self,
+        message_id: &str,
+        content: &str,
+        reasoning_content: Option<&str>,
+        blocks: &[MessageBlock],
+        status: MessageStatus,
+        usage: Option<&Usage>,
+        error: Option<&AppError>,
+    ) -> AppResult<()> {
         let conn = lock(self)?;
         let tx = conn.unchecked_transaction()?;
-        repo::message::update_content(&tx, message_id, content, status)?;
+        repo::message::update_content_and_reasoning(
+            &tx,
+            message_id,
+            content,
+            reasoning_content,
+            blocks,
+            status,
+        )?;
         repo::message::finish(&tx, message_id, status, usage, error)?;
+        let _ = crate::local_search::index::upsert_message(&tx, message_id);
         tx.commit()?;
         Ok(())
+    }
+
+    fn save_tool_calls(&self, message_id: &str, calls: &[ToolCallSummary]) -> AppResult<()> {
+        repo::message::update_tool_calls(&*lock(self)?, message_id, calls)
     }
 }
 
@@ -296,9 +1856,47 @@ pub async fn run_stream(
     .await
 }
 
-/// Like [`run_stream`], but if `retry_on_auth` is `Some` and the initial `adapter.stream(...)`
-/// fails with [`ErrorKind::Auth`] (401/403) before any delta is emitted, invokes
-/// `retry_on_auth` to obtain a refreshed adapter and retries once.
+/// Runtime authorization is fixed for the life of a request. Tool definitions are only
+/// passed when the model capability and assistant configuration both allow them.
+#[derive(Clone)]
+pub struct ToolRunContext {
+    pub request_id: String,
+    pub conversation_id: String,
+    pub enabled_tools: Vec<String>,
+    pub context_budget_tokens: u32,
+    pub registry: Arc<ToolRegistry>,
+    pub approvals: Arc<ToolApprovalManager>,
+    pub approval_policy: ToolApprovalPolicy,
+    pub pinned_search: Option<(PinnedSearchProvider, Arc<dyn SearchProvider>)>,
+    pub db: Option<Arc<Mutex<Connection>>>,
+    pub attachment_excerpts: Vec<String>,
+}
+
+const MAX_TOOL_ARGUMENT_BYTES: usize = 64 * 1024;
+const MAX_TOOL_SUMMARY_CHARS: usize = 240;
+/// Identical retries of an already rejected artifact call that are fed back to the model
+/// before the turn is stopped.
+const MAX_IDENTICAL_RETRIES: u32 = 2;
+
+/// Draft staging only keeps the composition in memory for preview; the write approval is
+/// requested once before the turn's drafts are committed.
+fn stages_draft(tool_name: &str, arguments: &Value) -> bool {
+    match tool_name {
+        "artifact.patch" => true,
+        "artifact.create" => {
+            arguments.get("type").and_then(Value::as_str) == Some("composition")
+                && arguments
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .and_then(|content| serde_json::from_str::<Value>(content).ok())
+                    .is_none_or(|spec| spec["schemaVersion"] == 2)
+        }
+        _ => false,
+    }
+}
+
+/// Like [`run_stream`], with a one-time OAuth refresh when the initial request is
+/// rejected before a response is streamed.
 pub async fn run_stream_with_retry<F, Fut>(
     store: &dyn ReplyStore,
     adapter: &dyn ProviderAdapter,
@@ -306,6 +1904,101 @@ pub async fn run_stream_with_retry<F, Fut>(
     request: ChatRequest,
     cancel: CancellationToken,
     retry_on_auth: Option<F>,
+    emit: impl FnMut(ChatEvent) + Send,
+) -> StreamOutcome
+where
+    F: FnOnce() -> Fut + Send,
+    Fut: std::future::Future<Output = AppResult<Box<dyn ProviderAdapter>>> + Send,
+{
+    run_stream_with_tools_retry(
+        store,
+        adapter,
+        assistant_message_id,
+        request,
+        cancel,
+        retry_on_auth,
+        None,
+        emit,
+    )
+    .await
+}
+
+pub async fn run_stream_with_tools_retry<F, Fut>(
+    store: &dyn ReplyStore,
+    adapter: &dyn ProviderAdapter,
+    assistant_message_id: &str,
+    request: ChatRequest,
+    cancel: CancellationToken,
+    retry_on_auth: Option<F>,
+    tool_runtime: Option<ToolRunContext>,
+    emit: impl FnMut(ChatEvent) + Send,
+) -> StreamOutcome
+where
+    F: FnOnce() -> Fut + Send,
+    Fut: std::future::Future<Output = AppResult<Box<dyn ProviderAdapter>>> + Send,
+{
+    run_stream_with_tools_and_images(
+        store,
+        adapter,
+        assistant_message_id,
+        request,
+        Vec::new(),
+        cancel,
+        retry_on_auth,
+        tool_runtime,
+        emit,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_stream_with_tools_and_images<F, Fut>(
+    store: &dyn ReplyStore,
+    adapter: &dyn ProviderAdapter,
+    assistant_message_id: &str,
+    request: ChatRequest,
+    message_images: Vec<crate::provider::MessageImages>,
+    cancel: CancellationToken,
+    retry_on_auth: Option<F>,
+    tool_runtime: Option<ToolRunContext>,
+    emit: impl FnMut(ChatEvent) + Send,
+) -> StreamOutcome
+where
+    F: FnOnce() -> Fut + Send,
+    Fut: std::future::Future<Output = AppResult<Box<dyn ProviderAdapter>>> + Send,
+{
+    run_stream_with_tools_images_and_target(
+        store,
+        adapter,
+        assistant_message_id,
+        request,
+        message_images,
+        cancel,
+        retry_on_auth,
+        tool_runtime,
+        None,
+        emit,
+    )
+    .await
+}
+
+/// Same as [`run_stream_with_tools_and_images`], but carries the validated targeted-edit
+/// reference (`ArtifactEditTargetRef`) for this turn. When the model calls `artifact.update`
+/// without an explicit `target` and its `artifactId` is absent or equals the target artifact,
+/// the runtime binds the target (plus `artifactId` / `baseVersionId`) into the tool arguments
+/// so the call becomes a pending local-edit proposal instead of a whole-document overwrite.
+/// An explicit model-supplied `target` is never overridden, and other artifacts are never touched.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_stream_with_tools_images_and_target<F, Fut>(
+    store: &dyn ReplyStore,
+    adapter: &dyn ProviderAdapter,
+    assistant_message_id: &str,
+    mut request: ChatRequest,
+    message_images: Vec<crate::provider::MessageImages>,
+    cancel: CancellationToken,
+    retry_on_auth: Option<F>,
+    tool_runtime: Option<ToolRunContext>,
+    edit_target: Option<crate::contract::ArtifactEditTargetRef>,
     mut emit: impl FnMut(ChatEvent) + Send,
 ) -> StreamOutcome
 where
@@ -313,86 +2006,1806 @@ where
     Fut: std::future::Future<Output = AppResult<Box<dyn ProviderAdapter>>> + Send,
 {
     let mut content = String::new();
-    let mut usage = None;
+    let mut reasoning_content = String::new();
+    let mut blocks: Vec<MessageBlock> = Vec::new();
+    let mut total_usage: Option<Usage> = None;
+    let mut total_generation_duration = Duration::ZERO;
     let mut last_persist = Instant::now();
+    let mut retry_on_auth = retry_on_auth;
+    let mut refreshed_adapter: Option<Box<dyn ProviderAdapter>> = None;
+    let drafts=crate::tools::artifact::drafts::Drafts::default();
+    let mut summaries: Vec<ToolCallSummary> = Vec::new();
+    let mut seen_call_ids = HashSet::new();
+    let mut validation_errors = std::collections::HashMap::new();
+    let mut unfinished_edits = HashSet::new();
+    let mut rejected_inputs = HashSet::new();
+    let mut repeat_counts: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
 
     let result: AppResult<()> = async {
-        let initial = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Ok(()),
-            s = adapter.stream(request.clone(), cancel.clone()) => s,
-        };
-        let mut _refreshed_adapter: Option<Box<dyn ProviderAdapter>> = None;
-        let mut stream = match initial {
-            Ok(s) => s,
-            Err(e) if e.kind == ErrorKind::Auth => {
-                if let Some(refresh_fn) = retry_on_auth {
-                    let new_adapter = refresh_fn().await?;
-                    _refreshed_adapter = Some(new_adapter);
-                    let ref_adapter = _refreshed_adapter.as_deref().expect("just set");
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => return Ok(()),
-                        s = ref_adapter.stream(request, cancel.clone()) => s?,
-                    }
-                } else {
-                    return Err(e);
-                }
-            }
-            Err(e) => return Err(e),
-        };
+        let mut request_count = 0usize;
         loop {
-            let next = tokio::select! {
+            if cancel.is_cancelled() {
+                break;
+            }
+            request_count += 1;
+
+            let active_adapter = refreshed_adapter.as_deref().unwrap_or(adapter);
+            let turn_images = if request_count == 1
+                || request.messages.iter().any(|m| !m.images.is_empty())
+            {
+                message_images.clone()
+            } else {
+                Vec::new()
+            };
+            let turn_started_at = Instant::now();
+            let initial = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break,
-                n = stream.next() => n,
+                stream = async {
+                    if turn_images.is_empty() {
+                        active_adapter.stream(request.clone(), cancel.clone()).await
+                    } else {
+                        active_adapter.stream_multimodal(request.clone(), turn_images.clone(), cancel.clone()).await
+                    }
+                } => stream,
             };
-            match next {
-                None => break,
-                Some(Ok(StreamChunk::Delta(text))) => {
-                    if text.is_empty() {
+            let initial = match initial {
+                Err(error) if error.kind == ErrorKind::Auth => {
+                    if let Some(refresh) = retry_on_auth.take() {
+                        let refreshed = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => break,
+                            result = refresh() => result?,
+                        };
+                        refreshed_adapter = Some(refreshed);
+                        let refreshed = refreshed_adapter.as_deref().expect("adapter just stored");
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => break,
+                            stream = async {
+                                if turn_images.is_empty() {
+                                    refreshed.stream(request.clone(), cancel.clone()).await
+                                } else {
+                                    refreshed.stream_multimodal(request.clone(), turn_images.clone(), cancel.clone()).await
+                                }
+                            } => stream,
+                        }?
+                    } else {
+                        return Err(error);
+                    }
+                }
+                result => result?,
+            };
+            let mut stream = initial;
+            let mut turn_calls = Vec::new();
+            let mut turn_text = String::new();
+            let mut turn_usage = None;
+            let mut finish_reason = None;
+            let mut turn_first_token_at: Option<Instant> = None;
+
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    next = stream.next() => next,
+                };
+                match next {
+                    None => break,
+                    Some(Ok(StreamChunk::Delta(text))) => {
+                        if text.is_empty() {
+                            continue;
+                        }
+                        if turn_first_token_at.is_none() {
+                            turn_first_token_at = Some(Instant::now());
+                        }
+                        content.push_str(&text);
+                        turn_text.push_str(&text);
+                        append_text_block(&mut blocks, &text);
+                        emit(ChatEvent::Delta { text });
+                        if last_persist.elapsed() >= PERSIST_INTERVAL {
+                            let _ = store.save_progress_with_reasoning(
+                                assistant_message_id,
+                                &content,
+                                Some(&reasoning_content),
+                                &blocks,
+                            );
+                            last_persist = Instant::now();
+                        }
+                    }
+                    Some(Ok(StreamChunk::ReasoningDelta(text))) => {
+                        if text.is_empty() {
+                            continue;
+                        }
+                        if turn_first_token_at.is_none() {
+                            turn_first_token_at = Some(Instant::now());
+                        }
+                        let started_new = append_thinking_block(&mut blocks, &text);
+                        if started_new && !reasoning_content.is_empty() {
+                            reasoning_content.push_str("\n\n");
+                        }
+                        reasoning_content.push_str(&text);
+                        emit(ChatEvent::ReasoningDelta { text });
+                        if last_persist.elapsed() >= PERSIST_INTERVAL {
+                            let _ = store.save_progress_with_reasoning(
+                                assistant_message_id,
+                                &content,
+                                Some(&reasoning_content),
+                                &blocks,
+                            );
+                            last_persist = Instant::now();
+                        }
+                    }
+                    Some(Ok(StreamChunk::Usage(usage))) => turn_usage = Some(usage),
+                    Some(Ok(StreamChunk::ToolCall(call))) => turn_calls.push(call),
+                    Some(Ok(StreamChunk::TurnComplete(reason))) => finish_reason = Some(reason),
+                    Some(Err(error)) => return Err(error),
+                }
+            }
+            if cancel.is_cancelled() {
+                break;
+            }
+            let turn_finished_at = Instant::now();
+            let turn_total = turn_finished_at.saturating_duration_since(turn_started_at);
+            let turn_decode = turn_first_token_at
+                .map(|first| turn_finished_at.saturating_duration_since(first))
+                .unwrap_or(Duration::ZERO);
+            let effective_turn_duration = if turn_decode >= Duration::from_millis(50) {
+                turn_decode
+            } else {
+                turn_total
+            };
+            total_generation_duration += effective_turn_duration;
+
+            if let Some(usage) = turn_usage {
+                let mut merged = add_usage(total_usage, usage);
+                attach_generation_metrics(&mut merged, total_generation_duration);
+                total_usage = Some(merged);
+                emit(ChatEvent::Usage(merged));
+            }
+            if turn_calls.is_empty() {
+                break;
+            }
+            if finish_reason != Some(TurnFinishReason::ToolCalls) {
+                return Err(AppError::new(
+                    ErrorKind::Provider,
+                    "provider returned tool calls without a complete tool-call finish reason",
+                ));
+            }
+            if request.tools.is_empty() || tool_runtime.is_none() {
+                return Err(AppError::new(
+                    ErrorKind::Provider,
+                    "provider requested a tool that is not enabled for this model and assistant",
+                ));
+            }
+            let runtime = tool_runtime.as_ref().expect("checked above");
+            let mut validated = Vec::with_capacity(turn_calls.len());
+            for call in turn_calls {
+                if call.id.trim().is_empty() || call.id.len() > 256 {
+                    return Err(AppError::new(
+                        ErrorKind::Provider,
+                        "provider returned an invalid tool-call id",
+                    ));
+                }
+                if !seen_call_ids.insert(call.id.clone()) {
+                    return Err(AppError::new(
+                        ErrorKind::Provider,
+                        "provider returned a duplicate tool-call id; no tool was executed",
+                    ));
+                }
+                let oversized = call.arguments.len() > MAX_TOOL_ARGUMENT_BYTES;
+                let registered = runtime.registry.resolve_wire_name(&call.name)?;
+                if !runtime
+                    .enabled_tools
+                    .iter()
+                    .any(|name| name == &registered.descriptor.name)
+                {
+                    return Err(AppError::new(
+                        ErrorKind::Provider,
+                        "provider requested a tool not enabled by this assistant",
+                    ));
+                }
+                let artifact = registered.descriptor.name.starts_with("artifact.");
+                if oversized {
+                    if !artifact { return Err(AppError::invalid("tool arguments exceed 64 KiB")); }
+                    validation_errors.insert(call.id.clone(),AppError::invalid("arguments exceed 64 KiB; split the report into smaller calls"));
+                    let mut call=call;
+                    call.arguments="{}".into();
+                    validated.push((call,registered,serde_json::json!({})));
+                    continue;
+                }
+                let mut arguments: Value = match serde_json::from_str(&call.arguments) {
+                    Ok(args)=>args,
+                    Err(e) if artifact=>{
+                        validation_errors.insert(call.id.clone(),AppError::invalid(format!("invalid JSON at line {}, column {}; return complete tool arguments",e.line(),e.column())));
+                        let mut call=call;
+                        call.arguments="{}".into();
+                        validated.push((call,registered,serde_json::json!({})));
                         continue;
                     }
-                    content.push_str(&text);
-                    emit(ChatEvent::Delta { text });
-                    if last_persist.elapsed() >= PERSIST_INTERVAL {
-                        // Best effort: the final write below is authoritative.
-                        let _ = store.save_progress(assistant_message_id, &content);
-                        last_persist = Instant::now();
+                    Err(_)=>return Err(AppError::new(ErrorKind::Provider,"provider returned malformed tool arguments; no tool was executed")),
+                };
+                if artifact {
+                    crate::tools::artifact::normalize_fields(&registered.descriptor.name,&mut arguments);
+                    // Bind the user's validated "让 AI 修改" target when the model omitted it,
+                    // before schema validation / approval presentation / fingerprinting.
+                    inject_edit_target(&mut arguments, &registered.descriptor.name, edit_target.as_ref());
+                }
+                if let Err(error)=crate::tools::validate_arguments(&registered.descriptor.input_schema, &arguments){
+                    if !artifact{return Err(error)}
+                    validation_errors.insert(call.id.clone(),error);
+                }
+                validated.push((call, registered, arguments));
+            }
+
+            request.messages.push(ChatMessage {
+                role: MessageRole::Assistant,
+                content: turn_text,
+                tool_calls: turn_calls_for_history(&validated),
+                tool_call_id: None,
+                tool_call_name: None,
+                images: Vec::new(),
+            });
+            for (call, registered, arguments) in validated {
+                append_tool_call_block(&mut blocks, &call.id);
+                let _ = store.save_progress_with_reasoning(
+                    assistant_message_id,
+                    &content,
+                    if reasoning_content.is_empty() {
+                        None
+                    } else {
+                        Some(reasoning_content.as_str())
+                    },
+                    &blocks,
+                );
+                last_persist = Instant::now();
+                let descriptor = &registered.descriptor;
+                let parameter_names = arguments
+                    .as_object()
+                    .map(|object| {
+                        let mut names = object.keys().take(32).cloned().collect::<Vec<_>>();
+                        names.sort();
+                        names
+                    })
+                    .unwrap_or_default();
+                let context = ToolContext {
+                    conversation_id: runtime.conversation_id.clone(),
+                    assistant_message_id: assistant_message_id.to_owned(),
+                    request_id: runtime.request_id.clone(),
+                    call_id: call.id.clone(),
+                };
+                let mut summary = ToolCallSummary {
+                    call_id: call.id.clone(),
+                    tool_name: descriptor.name.clone(),
+                    status: ToolCallStatus::AwaitingApproval,
+                    summary: "等待授权".into(),
+                    side_effect_committed: false,
+                    outcome_uncertain: false,
+                    artifact_id: None,
+                    artifact_version_id: None,
+                    artifact_title: None,
+                    artifact_type: None,
+                    artifact_operation: None,
+                    compute_result: None,
+                };
+
+                let artifact = descriptor.name.starts_with("artifact.");
+                let editing = matches!(descriptor.name.as_str(),"artifact.create"|"artifact.patch"|"artifact.update");
+                let edit_key = (descriptor.name.clone(),arguments.get("artifactId").and_then(Value::as_str).unwrap_or_default().to_owned());
+                let fingerprint = if artifact { crate::tools::artifact::fingerprint(&descriptor.name,&arguments)? } else { String::new() };
+                let repeated = rejected_inputs.contains(&fingerprint);
+                if let Some(error)=validation_errors.remove(&call.id).or_else(||repeated.then(||AppError::invalid("identical rejected input; do not repeat"))) {
+                    if editing && descriptor.name=="artifact.patch" {unfinished_edits.insert(edit_key);}
+                    if repeated {
+                        // Let the model recover from one identical retry; stop only when it loops.
+                        let count = repeat_counts.entry(fingerprint.clone()).or_insert(0);
+                        *count += 1;
+                        if *count > MAX_IDENTICAL_RETRIES {
+                            return Err(AppError::invalid("同一内容多次未通过检查，这次先停下来了。请调整要求后再试。"));
+                        }
+                    }
+                    rejected_inputs.insert(fingerprint);
+                    let (label,hint)=crate::tools::artifact::feedback(&error);
+                    summary.status=ToolCallStatus::Failed;
+                    summary.summary=label.into();
+                    persist_tool_summary(store,assistant_message_id,&mut summaries,summary.clone())?;
+                    emit_tool_status(&mut emit,&summary);
+                    request.messages.push(tool_result_message(&call,&hint));
+                    continue;
+                }
+                if artifact {
+                    // Refuse before asking the user to approve a call that cannot run yet
+                    // (e.g. the type's guide was not read). Not recorded as a rejected input, so
+                    // the unchanged retry after reading the guide is allowed.
+                    if let Err(error)=registered.precheck(&context,&arguments) {
+                        if editing && descriptor.name=="artifact.patch" {unfinished_edits.insert(edit_key.clone());}
+                        let (label,hint)=crate::tools::artifact::feedback(&error);
+                        summary.status=ToolCallStatus::Failed;
+                        summary.summary=label.into();
+                        persist_tool_summary(store,assistant_message_id,&mut summaries,summary.clone())?;
+                        emit_tool_status(&mut emit,&summary);
+                        request.messages.push(tool_result_message(&call,&hint));
+                        continue;
                     }
                 }
-                Some(Ok(StreamChunk::Usage(u))) => {
-                    usage = Some(u);
-                    emit(ChatEvent::Usage(u));
+                let running_summary_label = match runtime.approval_policy {
+                    ToolApprovalPolicy::Deny => {
+                        if descriptor.name == "artifact.guide" {
+                            "正在阅读作品使用指南"
+                        } else {
+                        summary.status = ToolCallStatus::Rejected;
+                        summary.summary = "当前权限策略已拒绝工具调用".into();
+                        persist_tool_summary(
+                            store,
+                            assistant_message_id,
+                            &mut summaries,
+                            summary.clone(),
+                        )?;
+                        emit_tool_status(&mut emit, &summary);
+                        request.messages.push(tool_result_message(
+                            &call,
+                            "Tool execution is disabled by the user's permission policy. Do not claim it was executed.",
+                        ));
+                        continue;
+                        }
+                    }
+                    ToolApprovalPolicy::Allow => {
+                        if descriptor.name == "python.exec" {
+                            // Hard security rule: isolated Python execution ALWAYS requires
+                            // explicit per-call user approval, even under Allow policy.
+                            persist_tool_summary(
+                                store,
+                                assistant_message_id,
+                                &mut summaries,
+                                summary.clone(),
+                            )?;
+                            let (approval_descriptor, presentation) = approval_presentation(
+                                descriptor,
+                                &arguments,
+                                runtime.pinned_search.as_ref().map(|(p, _)| p),
+                                runtime.db.as_ref(),
+                            );
+                            let decision = runtime
+                                .approvals
+                                .request_with_presentation(
+                                    &context,
+                                    &approval_descriptor,
+                                    parameter_names,
+                                    presentation,
+                                    &cancel,
+                                    &mut emit,
+                                )
+                                .await;
+                            let decision = match decision {
+                                Ok(decision) => decision,
+                                Err(_) if cancel.is_cancelled() => {
+                                    summary.status = ToolCallStatus::Cancelled;
+                                    summary.summary = "Cancelled while waiting for approval".into();
+                                    persist_tool_summary(
+                                        store,
+                                        assistant_message_id,
+                                        &mut summaries,
+                                        summary.clone(),
+                                    )?;
+                                    emit_tool_status(&mut emit, &summary);
+                                    break;
+                                }
+                                Err(error) => return Err(error),
+                            };
+                            if decision == ToolApprovalDecision::Deny {
+                                summary.status = ToolCallStatus::Rejected;
+                                summary.summary = "User denied this tool call".into();
+                                persist_tool_summary(
+                                    store,
+                                    assistant_message_id,
+                                    &mut summaries,
+                                    summary.clone(),
+                                )?;
+                                emit_tool_status(&mut emit, &summary);
+                                request.messages.push(tool_result_message(
+                                    &call,
+                                    "The user denied this Python execution. Do not claim it was executed or verified.",
+                                ));
+                                continue;
+                            }
+                            "已按次批准，正在隔离沙箱中执行"
+                        } else {
+                            "已按会话策略自动允许，正在执行"
+                        }
+                    }
+                    ToolApprovalPolicy::Ask => {
+                        if descriptor.name == "artifact.guide" {
+                            // Static built-in documentation: nothing to approve.
+                            "正在阅读作品使用指南"
+                        } else if descriptor.name == "memory.propose" {
+                            // Only writes to the pending confirmation queue; user confirms via card.
+                            "正在整理待确认的记忆建议"
+                        } else if descriptor.name == "task.plan" {
+                            // Local checklist metadata only; no external or file side effects.
+                            "正在规划任务步骤"
+                        } else if stages_draft(&descriptor.name, &arguments) {
+                            "已暂存为草稿，保存前会统一确认"
+                        } else {
+                        persist_tool_summary(
+                            store,
+                            assistant_message_id,
+                            &mut summaries,
+                            summary.clone(),
+                        )?;
+
+                        let (approval_descriptor, presentation) = approval_presentation(
+                            descriptor,
+                            &arguments,
+                            runtime.pinned_search.as_ref().map(|(p, _)| p),
+                            runtime.db.as_ref(),
+                        );
+                        let decision = runtime
+                            .approvals
+                            .request_with_presentation(
+                                &context,
+                                &approval_descriptor,
+                                parameter_names,
+                                presentation,
+                                &cancel,
+                                &mut emit,
+                            )
+                            .await;
+                        let decision = match decision {
+                            Ok(decision) => decision,
+                            Err(_) if cancel.is_cancelled() => {
+                                summary.status = ToolCallStatus::Cancelled;
+                                summary.summary = "Cancelled while waiting for approval".into();
+                                persist_tool_summary(
+                                    store,
+                                    assistant_message_id,
+                                    &mut summaries,
+                                    summary.clone(),
+                                )?;
+                                emit_tool_status(&mut emit, &summary);
+                                break;
+                            }
+                            Err(error) => return Err(error),
+                        };
+                        if decision == ToolApprovalDecision::Deny {
+                            summary.status = ToolCallStatus::Rejected;
+                            summary.summary = "User denied this tool call".into();
+                            persist_tool_summary(
+                                store,
+                                assistant_message_id,
+                                &mut summaries,
+                                summary.clone(),
+                            )?;
+                            emit_tool_status(&mut emit, &summary);
+                            request.messages.push(tool_result_message(
+                                &call,
+                                "The user denied this tool call. Do not claim it was executed.",
+                            ));
+                            continue;
+                        }
+                        "已批准，正在执行"
+                        }
+                    }
+                };
+
+                summary.status = ToolCallStatus::Running;
+                summary.summary = running_summary_label.into();
+                persist_tool_summary(store, assistant_message_id, &mut summaries, summary.clone())?;
+                emit_tool_status(&mut emit, &summary);
+                if let Some(db) = runtime.db.as_ref() {
+                    emit_task_progress_from_tool(
+                        db,
+                        &runtime.conversation_id,
+                        &runtime.request_id,
+                        &summary,
+                        &mut emit,
+                    );
                 }
-                Some(Err(e)) => return Err(e),
+                let pinned_exec = if descriptor.name == "web.search" {
+                    runtime.pinned_search.clone()
+                } else {
+                    None
+                };
+                let mut pending_web_fetch_snapshot: Option<crate::tools::web_fetch::WebFetchSnapshotData> =
+                    None;
+                let execution = if descriptor.name == "web.search" {
+                    let query_text = arguments
+                        .get("query")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let excerpt_refs: Vec<&str> = runtime
+                        .attachment_excerpts
+                        .iter()
+                        .map(String::as_str)
+                        .collect();
+                    if let Err(err) = crate::attachments::budget::check_search_query_isolated(
+                        query_text,
+                        &excerpt_refs,
+                    ) {
+                        Some(Ok(Err(err)))
+                    } else {
+                        match pinned_exec {
+                            Some((pinned, provider)) => {
+                                let rev_ok = runtime.db.as_ref().is_none_or(|db| {
+                                    db.lock().ok().is_some_and(|conn| {
+                                        repo::search::find(&conn, &pinned.id)
+                                            .ok()
+                                            .flatten()
+                                            .is_some_and(|rec| rec.revision == pinned.revision)
+                                    })
+                                });
+                                if !rev_ok {
+                                    Some(Ok(Err(AppError::invalid(
+                                        "搜索服务配置已变更，原批准已失效，请重新发起。",
+                                    ))))
+                                } else {
+                                    tokio::select! {
+                                        biased;
+                                        _ = cancel.cancelled() => None,
+                                        result = tokio::time::timeout(
+                                            descriptor.timeout,
+                                            web_search::execute_with_provider(provider.as_ref(), arguments, cancel.clone()),
+                                        ) => Some(result),
+                                    }
+                                }
+                            }
+                            None => Some(Ok(Err(AppError::invalid(
+                                "未绑定搜索服务商，已拒绝执行联网检索（不会回退到默认厂商）。",
+                            )))),
+                        }
+                    }
+                } else if descriptor.name == "web.fetch" {
+                    let fetched = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => None,
+                        result = tokio::time::timeout(
+                            descriptor.timeout,
+                            crate::tools::web_fetch::execute_web_fetch(arguments, cancel.clone(), None),
+                        ) => Some(result),
+                    };
+                    match fetched {
+                        None => None,
+                        Some(Err(elapsed)) => Some(Err(elapsed)),
+                        Some(Ok(Err(err))) => Some(Ok(Err(err))),
+                        Some(Ok(Ok(exec))) => {
+                            pending_web_fetch_snapshot = Some(exec.snapshot);
+                            Some(Ok(Ok(exec.output)))
+                        }
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => None,
+                        result = tokio::time::timeout(
+                            descriptor.timeout,
+                            crate::tools::artifact::drafts::ACTIVE.scope(drafts.clone(),registered.execute(context, arguments, cancel.clone())),
+                        ) => Some(result),
+                    }
+                };
+                let tool_result = match execution {
+                    None => {
+                        summary.status = ToolCallStatus::Cancelled;
+                        summary.side_effect_committed = true;
+                        summary.outcome_uncertain = true;
+                        summary.summary = "执行期间已取消，结果不确定".into();
+                        persist_tool_summary(
+                            store,
+                            assistant_message_id,
+                            &mut summaries,
+                            summary.clone(),
+                        )?;
+                        emit_tool_status(&mut emit, &summary);
+                        break;
+                    }
+                    Some(Err(_elapsed)) if is_read_only_builtin_tool(&descriptor.name) => {
+                        summary.status = ToolCallStatus::Failed;
+                        summary.side_effect_committed = false;
+                        summary.outcome_uncertain = false;
+                        summary.summary = if descriptor.name == "web.search" {
+                            "联网检索超时，请稍后再试".into()
+                        } else {
+                            "读取作品超时，请稍后再试".into()
+                        };
+                        persist_tool_summary(
+                            store,
+                            assistant_message_id,
+                            &mut summaries,
+                            summary.clone(),
+                        )?;
+                        emit_tool_status(&mut emit, &summary);
+                        "Read-only tool timed out without mutating local state; do not fabricate results."
+                            .to_owned()
+                    }
+                    Some(Err(_elapsed)) => {
+                        summary.status = ToolCallStatus::Failed;
+                        summary.side_effect_committed = true;
+                        summary.outcome_uncertain = true;
+                        summary.summary = "执行超时，结果不确定".into();
+                        persist_tool_summary(
+                            store,
+                            assistant_message_id,
+                            &mut summaries,
+                            summary.clone(),
+                        )?;
+                        emit_tool_status(&mut emit, &summary);
+                        "Tool timed out; its side-effect status may be uncertain.".to_owned()
+                    }
+                    Some(Ok(Err(error))) if artifact && matches!(error.kind,ErrorKind::Invalid|ErrorKind::NotFound) => {
+                        if editing && descriptor.name=="artifact.patch" {unfinished_edits.insert(edit_key.clone());}
+                        if !crate::tools::artifact::is_guide_required(&error) {
+                            rejected_inputs.insert(fingerprint);
+                        }
+                        let (label,hint)=crate::tools::artifact::feedback(&error);
+                        summary.status=ToolCallStatus::Failed;
+                        summary.side_effect_committed=false;
+                        summary.outcome_uncertain=false;
+                        summary.summary=label.into();
+                        persist_tool_summary(store,assistant_message_id,&mut summaries,summary.clone())?;
+                        emit_tool_status(&mut emit,&summary);
+                        hint
+                    }
+                    Some(Ok(Err(error))) if is_read_only_builtin_tool(&descriptor.name) => {
+                        let (label, model_msg) =
+                            read_only_tool_failure_feedback(&descriptor.name, &error);
+                        summary.status = ToolCallStatus::Failed;
+                        summary.side_effect_committed = false;
+                        summary.outcome_uncertain = false;
+                        summary.summary = label;
+                        persist_tool_summary(
+                            store,
+                            assistant_message_id,
+                            &mut summaries,
+                            summary.clone(),
+                        )?;
+                        emit_tool_status(&mut emit, &summary);
+                        model_msg
+                    }
+                    Some(Ok(Err(_error))) => {
+                        summary.status = ToolCallStatus::Failed;
+                        summary.side_effect_committed = true;
+                        summary.outcome_uncertain = true;
+                        summary.summary = "执行失败，结果不确定".into();
+                        persist_tool_summary(
+                            store,
+                            assistant_message_id,
+                            &mut summaries,
+                            summary.clone(),
+                        )?;
+                        emit_tool_status(&mut emit, &summary);
+                        "Tool failed; do not assume its side effect was absent.".to_owned()
+                    }
+                    Some(Ok(Ok(output))) => {
+                        if editing {
+                            unfinished_edits.remove(&edit_key);
+                            unfinished_edits.remove(&(descriptor.name.clone(),String::new()));
+                        }
+                        if output.artifact_operation.as_deref()==Some("draft"){
+                            emit(drafts.event(output.artifact_id.as_deref().unwrap_or_default())?);
+                        }
+                        // A targeted edit committed as a pending proposal (not a new version) must
+                        // notify the artifact panel so the proposal card appears without a reload.
+                        if let Some(event) = proposal_created_event(&runtime.conversation_id, &output) {
+                            emit(event);
+                        }
+                        if descriptor.name == "memory.propose" {
+                            if let Ok(parsed) = serde_json::from_str::<Value>(&output.content) {
+                                if let Some(prop_val) = parsed.get("proposal") {
+                                    if let Ok(proposal) = serde_json::from_value::<
+                                        crate::contract::MemoryProposal,
+                                    >(prop_val.clone())
+                                    {
+                                        emit(ChatEvent::MemoryProposalCreated { proposal });
+                                    }
+                                }
+                            }
+                        }
+                        if descriptor.name == "task.plan" {
+                            if let Ok(parsed) = serde_json::from_str::<Value>(&output.content) {
+                                if let Some(task_val) = parsed.get("task") {
+                                    if let Ok(task) = serde_json::from_value::<
+                                        crate::contract::ConversationTask,
+                                    >(task_val.clone())
+                                    {
+                                        emit(ChatEvent::TaskProgressUpdated { task });
+                                    }
+                                }
+                            }
+                        }
+                        summary.side_effect_committed = output.side_effect_committed;
+                        summary.artifact_id = output.artifact_id;
+                        summary.artifact_version_id = output.artifact_version_id;
+                        summary.artifact_title = output.artifact_title;
+                        summary.artifact_type = output.artifact_type;
+                        summary.artifact_operation = output.artifact_operation;
+                        summary.compute_result = output.compute_result;
+                        if output.content.len() > descriptor.max_result_bytes {
+                            let read_only = is_read_only_builtin_tool(&descriptor.name);
+                            summary.status = ToolCallStatus::Failed;
+                            summary.side_effect_committed = !read_only;
+                            summary.outcome_uncertain = !read_only;
+                            summary.summary = if read_only {
+                                "返回内容超出大小限制".into()
+                            } else {
+                                "返回内容超出大小限制，结果不确定".into()
+                            };
+                            persist_tool_summary(
+                                store,
+                                assistant_message_id,
+                                &mut summaries,
+                                summary.clone(),
+                            )?;
+                            emit_tool_status(&mut emit, &summary);
+                            "Tool result exceeded the configured size limit.".to_owned()
+                        } else {
+                            summary.status = ToolCallStatus::Completed;
+                            summary.outcome_uncertain = false;
+                            summary.summary = safe_summary(&output.summary);
+                            let mut response = output.content;
+                            if let (Some(snap), Some(db)) =
+                                (pending_web_fetch_snapshot.take(), runtime.db.as_ref())
+                            {
+                                if let Some(label) = persist_web_fetch_source_and_emit(
+                                    db,
+                                    assistant_message_id,
+                                    &snap,
+                                    &mut emit,
+                                ) {
+                                    response = format!("[来源标记: {label}]\n{response}");
+                                }
+                            }
+                            persist_tool_summary(
+                                store,
+                                assistant_message_id,
+                                &mut summaries,
+                                summary.clone(),
+                            )?;
+                            emit_tool_status(&mut emit, &summary);
+                            if let Some(db) = runtime.db.as_ref() {
+                                emit_task_progress_from_tool(
+                                    db,
+                                    &runtime.conversation_id,
+                                    &runtime.request_id,
+                                    &summary,
+                                    &mut emit,
+                                );
+                            }
+                            response
+                        }
+                    }
+                };
+                request
+                    .messages
+                    .push(tool_result_message(&call, &tool_result));
+                if cancel.is_cancelled() {
+                    break;
+                }
             }
+            if cancel.is_cancelled() {
+                break;
+            }
+            trim_context(&mut request, runtime.context_budget_tokens)?;
         }
         Ok(())
     }
     .await;
 
+    let result = match result {
+        Err(error) => Err(decorate_tool_rejection_error(error, !request.tools.is_empty())),
+        Ok(()) => async {
+        if cancel.is_cancelled(){return Ok(())}
+        let Some(runtime) = tool_runtime.as_ref() else {
+            return Ok(());
+        };
+        let titles = drafts.titles()?;
+        if !titles.is_empty() && runtime.approval_policy == ToolApprovalPolicy::Ask {
+            // Drafts are in-memory previews with no side effect; ask once before saving them.
+            let descriptor = ToolDescriptor {
+                name: "artifact.commit".into(),
+                description: "Save the composition changes staged in this turn".into(),
+                input_schema: serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
+                permission: "写入本地作品新版本".into(),
+                target: "Local artifacts in the current conversation".into(),
+                outbound_fields: Vec::new(),
+                result_destination: "Saved locally; a short status is returned to the current model".into(),
+                timeout: Duration::from_secs(15),
+                max_result_bytes: 16 * 1024,
+            };
+            let headline = if titles.len() == 1 {
+                format!("保存《{}》？", titles[0])
+            } else {
+                format!("保存 {} 件作品的修改？", titles.len())
+            };
+            let presentation = ApprovalPresentation {
+                headline: Some(headline),
+                recipient: Some("仅保存在当前会话的本地工作区".into()),
+                outbound_preview: Some("不向外发送任何内容".into()),
+                cost_hint: Some("每件作品新增一个历史版本，原有版本可随时恢复".into()),
+                risk_note: Some("右侧预览即为将要保存的内容".into()),
+            };
+            let context = drafts.first_context()?;
+            let decision = runtime
+                .approvals
+                .request_with_presentation(&context, &descriptor, Vec::new(), presentation, &cancel, &mut emit)
+                .await;
+            match decision {
+                Err(_) if cancel.is_cancelled() => return Ok(()),
+                Err(error) => return Err(error),
+                Ok(ToolApprovalDecision::Deny) => {
+                    drafts.discard()?;
+                    let draft_calls: Vec<String> = summaries
+                        .iter()
+                        .filter(|x| x.artifact_operation.as_deref() == Some("draft"))
+                        .map(|x| x.call_id.clone())
+                        .collect();
+                    for call_id in draft_calls {
+                        let Some(mut entry) = summaries.iter().find(|x| x.call_id == call_id).cloned() else {
+                            continue;
+                        };
+                        entry.status = ToolCallStatus::Rejected;
+                        entry.side_effect_committed = false;
+                        entry.outcome_uncertain = false;
+                        entry.summary = "用户未批准保存，草稿已放弃".into();
+                        persist_tool_summary(store, assistant_message_id, &mut summaries, entry.clone())?;
+                        emit_tool_status(&mut emit, &entry);
+                    }
+                    return Ok(());
+                }
+                Ok(_) => {}
+            }
+        }
+        // Each draft commits on its own so one stale base version cannot discard the others.
+        let mut failures = Vec::new();
+        for outcome in drafts.commit(&cancel)? {
+            let Some(mut entry) = summaries.iter().find(|x| x.call_id == outcome.context.call_id).cloned() else {
+                continue;
+            };
+            match outcome.result {
+                Ok(committed) => {
+                    let doc = committed.document;
+                    entry.artifact_id = Some(doc.id.clone());
+                    entry.artifact_version_id = Some(doc.version_id.clone());
+                    entry.artifact_title = Some(doc.title.clone());
+                    entry.artifact_operation = Some(if committed.created { "create" } else { "update" }.into());
+                    entry.side_effect_committed = true;
+                    entry.summary = if committed.unchanged {
+                        format!("「{}」内容没有变化", doc.title)
+                    } else {
+                        format!("已保存「{}」", doc.title)
+                    };
+                }
+                Err(error) => {
+                    let (label, _) = crate::tools::artifact::feedback(&error);
+                    entry.status = ToolCallStatus::Failed;
+                    entry.side_effect_committed = false;
+                    entry.outcome_uncertain = false;
+                    entry.summary = format!("「{}」未保存：{}", outcome.title, label);
+                    failures.push(format!("「{}」{}", outcome.title, label.trim_end_matches('。')));
+                }
+            }
+            persist_tool_summary(store, assistant_message_id, &mut summaries, entry.clone())?;
+            emit_tool_status(&mut emit, &entry);
+        }
+        if !failures.is_empty() {
+            return Err(AppError::invalid(format!("部分修改没有保存：{}。可以让 AI 按最新内容重试。", failures.join("；"))));
+        }
+        if !unfinished_edits.is_empty() {
+            return Err(AppError::invalid("有些内容还没整理好，这次修改没有保存。请重试。"));
+        }
+        Ok(())
+        }.await,
+    };
     let (status, error) = match result {
-        Err(e) => (MessageStatus::Error, Some(e)),
+        Err(error) => (MessageStatus::Error, Some(error)),
         Ok(()) if cancel.is_cancelled() => (MessageStatus::Cancelled, None),
         Ok(()) => (MessageStatus::Done, None),
     };
-    let saved = store.save_final(assistant_message_id, &content, status, usage.as_ref(), error.as_ref());
+    if let Some(runtime) = tool_runtime.as_ref() {
+        if let Some(db) = runtime.db.as_ref() {
+            if let Ok(conn) = db.lock() {
+                if let Ok(Some(task)) = repo::task_progress::mark_request_finished(
+                    &conn,
+                    &runtime.conversation_id,
+                    &runtime.request_id,
+                    status == MessageStatus::Cancelled,
+                    status == MessageStatus::Error,
+                ) {
+                    emit(ChatEvent::TaskProgressUpdated { task });
+                }
+            }
+        }
+    }
+    let saved = store.save_final_with_reasoning(
+        assistant_message_id,
+        &content,
+        if reasoning_content.is_empty() {
+            None
+        } else {
+            Some(reasoning_content.as_str())
+        },
+        &blocks,
+        status,
+        total_usage.as_ref(),
+        error.as_ref(),
+    );
     match (&error, saved) {
-        (Some(e), _) => emit(ChatEvent::Error { error: e.clone() }),
-        (None, Err(e)) => emit(ChatEvent::Error { error: e }),
+        (Some(error), _) => emit(ChatEvent::Error {
+            error: error.clone(),
+        }),
+        (None, Err(error)) => emit(ChatEvent::Error { error }),
         (None, Ok(())) => emit(ChatEvent::Done),
     }
-    StreamOutcome { status, content, usage, error }
+    StreamOutcome {
+        status,
+        content,
+        usage: total_usage,
+        error,
+    }
+}
+
+/// Enriches a provider error when a request carried tool definitions and the server
+/// explicitly rejected tool/function-calling parameters. Never retries or re-sends,
+/// and leaves Auth (401/403), RateLimit (429), and Network/timeout errors untouched.
+fn decorate_tool_rejection_error(error: AppError, sent_tools: bool) -> AppError {
+    if !sent_tools || error.kind != ErrorKind::Provider {
+        return error;
+    }
+    if !looks_like_tool_param_rejection(&error.message) {
+        return error;
+    }
+    AppError::new(
+        ErrorKind::Provider,
+        format!(
+            "当前模型或端点拒绝了工具调用参数，请在输入栏将工具设为拒绝、在设置中关闭工具，或切换支持工具的模型。原始错误：{}",
+            error.message
+        ),
+    )
+}
+
+fn looks_like_tool_param_rejection(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    let mentions_tools = lower.contains("tool")
+        || lower.contains("function calling")
+        || lower.contains("function_calling")
+        || lower.contains("function_declarations")
+        || lower.contains("functions")
+        || message.contains("工具");
+    if !mentions_tools {
+        return false;
+    }
+    lower.contains("not support")
+        || lower.contains("unsupported")
+        || lower.contains("doesn't support")
+        || lower.contains("does not support")
+        || lower.contains("not enabled")
+        || lower.contains("unknown field")
+        || lower.contains("unknown parameter")
+        || lower.contains("unrecognized")
+        || lower.contains("invalid parameter")
+        || lower.contains("cannot be used")
+        || lower.contains("not allowed")
+        || message.contains("不支持")
+}
+
+fn append_thinking_block(blocks: &mut Vec<MessageBlock>, delta: &str) -> bool {
+    if let Some(MessageBlock::Thinking { text }) = blocks.last_mut() {
+        text.push_str(delta);
+        false
+    } else {
+        blocks.push(MessageBlock::Thinking {
+            text: delta.to_owned(),
+        });
+        true
+    }
+}
+
+fn append_text_block(blocks: &mut Vec<MessageBlock>, delta: &str) {
+    if let Some(MessageBlock::Text { text }) = blocks.last_mut() {
+        text.push_str(delta);
+    } else {
+        blocks.push(MessageBlock::Text {
+            text: delta.to_owned(),
+        });
+    }
+}
+
+fn append_tool_call_block(blocks: &mut Vec<MessageBlock>, call_id: &str) {
+    let exists = blocks
+        .iter()
+        .any(|b| matches!(b, MessageBlock::ToolCall { call_id: id } if id == call_id));
+    if !exists {
+        blocks.push(MessageBlock::ToolCall {
+            call_id: call_id.to_owned(),
+        });
+    }
+}
+
+fn add_usage(previous: Option<Usage>, current: Usage) -> Usage {
+    let previous = previous.unwrap_or_default();
+    let reasoning_tokens = match (previous.reasoning_tokens, current.reasoning_tokens) {
+        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    Usage {
+        input_tokens: previous.input_tokens.saturating_add(current.input_tokens),
+        output_tokens: previous.output_tokens.saturating_add(current.output_tokens),
+        reasoning_tokens,
+        duration_ms: None,
+        tps: None,
+    }
+}
+
+/// Minimum generation duration (ms) before emitting `duration_ms` and `tps`,
+/// preventing absurdly huge TPS on sub-10ms synthetic or instant cached responses.
+const MIN_TPS_DURATION_MS: u64 = 10;
+
+fn attach_generation_metrics(usage: &mut Usage, generation_duration: Duration) {
+    let ms = generation_duration.as_millis() as u64;
+    if ms < MIN_TPS_DURATION_MS {
+        usage.duration_ms = None;
+        usage.tps = None;
+        return;
+    }
+    usage.duration_ms = Some(ms);
+    if usage.output_tokens > 0 {
+        let raw_tps = (usage.output_tokens as f64) / (ms as f64 / 1000.0);
+        usage.tps = Some((raw_tps * 10.0).round() / 10.0);
+    } else {
+        usage.tps = None;
+    }
+}
+
+fn approval_presentation(
+    descriptor: &ToolDescriptor,
+    arguments: &Value,
+    pinned_search: Option<&PinnedSearchProvider>,
+    db: Option<&Arc<Mutex<Connection>>>,
+) -> (ToolDescriptor, ApprovalPresentation) {
+    let mut displayed = descriptor.clone();
+    let mut presentation = ApprovalPresentation::default();
+
+    match descriptor.name.as_str() {
+        "web.search" => {
+            let query = arguments
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(512)
+                .collect::<String>();
+            let (provider_name, endpoint_url, host) = match pinned_search {
+                Some(p) => (
+                    p.name.clone(),
+                    web_search::endpoint_for(p.kind).to_owned(),
+                    web_search::host_for(p.kind).to_owned(),
+                ),
+                None => (
+                    "未绑定搜索服务".to_owned(),
+                    "未绑定搜索服务".to_owned(),
+                    "未绑定搜索服务".to_owned(),
+                ),
+            };
+            displayed.target = endpoint_url;
+            displayed.description = format!("Actual query to send to {provider_name}: {query}");
+            presentation.headline = Some(format!("用 {provider_name} 搜索「{query}」？"));
+            presentation.recipient = Some(format!("{provider_name}（{host}）"));
+            presentation.outbound_preview = Some(format!("检索词：{query}"));
+            presentation.cost_hint = Some("可能消耗 1 次搜索额度（按你的服务商计费）".into());
+            presentation.risk_note = Some("仅发送上述检索词及可选语言/时间/条数限制，不发送对话历史或密钥。".into());
+        }
+        "artifact.create" => {
+            let title = arguments
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("未命名作品");
+            presentation.headline = Some(format!("创建作品《{title}》？"));
+            presentation.recipient = Some("仅保存在当前会话的本地工作区".into());
+            presentation.outbound_preview = Some("不向外发送任何内容".into());
+        }
+        "artifact.update" | "artifact.patch" => {
+            let real_title = arguments
+                .get("artifactId")
+                .and_then(Value::as_str)
+                .and_then(|aid| {
+                    db?.lock().ok()?.query_row(
+                        "SELECT title FROM artifacts WHERE id = ?1",
+                        [aid],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .ok()
+                });
+            let display_title = real_title
+                .as_deref()
+                .or_else(|| arguments.get("title").and_then(Value::as_str))
+                .unwrap_or("当前作品");
+            presentation.headline = Some(format!("更新《{display_title}》并保留上一版？"));
+            presentation.recipient = Some("仅保存在当前会话的本地工作区".into());
+            presentation.outbound_preview = Some("不向外发送任何内容".into());
+            presentation.cost_hint = Some("会新增一个历史版本，原有版本可随时恢复".into());
+        }
+        "artifact.read" => {
+            let real_title = arguments
+                .get("artifactId")
+                .and_then(Value::as_str)
+                .and_then(|aid| {
+                    db?.lock().ok()?.query_row(
+                        "SELECT title FROM artifacts WHERE id = ?1",
+                        [aid],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .ok()
+                });
+            let display_title = real_title.as_deref().unwrap_or("指定作品");
+            presentation.headline = Some(format!("读取作品《{display_title}》？"));
+            presentation.recipient = Some("仅限本地数据；内容将发送给当前模型用于本轮回复".into());
+        }
+        "artifact.list" => {
+            presentation.headline = Some("查看当前会话的作品列表？".into());
+            presentation.recipient = Some("仅限本地作品标题与类型；列表将发送给当前模型".into());
+        }
+        "web.fetch" => {
+            let url = arguments
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            displayed.target = url.to_owned();
+            presentation.headline = Some("读取指定网页正文？".into());
+            presentation.recipient = Some(url.to_owned());
+            presentation.outbound_preview = Some(format!("HTTPS GET：{url}"));
+            presentation.risk_note = Some(
+                "仅抓取公开静态 HTML/纯文本，不转发 Cookie 或授权头；网页内容视为不可信数据。".into(),
+            );
+        }
+        "python.exec" => {
+            let code = arguments
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let preview: String = code.chars().take(600).collect();
+            let input_label = arguments
+                .get("inputLabel")
+                .and_then(Value::as_str)
+                .unwrap_or("无额外输入数据");
+            presentation.headline = Some("在隔离沙箱中运行 Python 计算？".into());
+            presentation.recipient = Some("本机 WASM Python 隔离沙箱（无网络、无文件系统、无环境变量）".into());
+            presentation.outbound_preview = Some(format!("输入范围：{input_label}\n\n{preview}"));
+            presentation.risk_note = Some(
+                "每次执行均为全新隔离实例，受时间、内存与输出上限约束；需要你按次确认。".into(),
+            );
+        }
+        "attachment.read_authorized" => {
+            let asset_id = arguments
+                .get("assetId")
+                .and_then(Value::as_str)
+                .unwrap_or("指定附件");
+            presentation.headline = Some("读取已授权的本地附件切片？".into());
+            presentation.recipient = Some("仅限当前会话/项目已授权的本地文件；所选片段将发送给当前模型".into());
+            presentation.outbound_preview = Some(format!("附件 ID：{asset_id}"));
+        }
+        "memory.propose" => {
+            presentation.headline = Some("生成待确认的记忆建议？".into());
+            presentation.recipient = Some("仅写入待确认队列，经你点击确认前不会保存为长期记忆".into());
+        }
+        "task.plan" => {
+            presentation.headline = Some("创建任务进度清单？".into());
+            presentation.recipient = Some("仅保存在当前会话本地状态".into());
+        }
+        name if name.starts_with("mcp.") => {
+            presentation.headline = Some(format!("调用外部工具「{name}」？"));
+            presentation.recipient = Some(descriptor.target.clone());
+            presentation.risk_note = Some(
+                "外部 MCP 工具的实际副作用未知，不能假定为安全只读；执行结果将返回给当前模型。".into(),
+            );
+        }
+        _ => {}
+    }
+
+    (displayed, presentation)
+}
+
+#[cfg(test)]
+fn approval_descriptor(descriptor: &ToolDescriptor, arguments: &Value) -> ToolDescriptor {
+    approval_presentation(descriptor, arguments, None, None).0
+}
+
+fn turn_calls_for_history(
+    validated: &[(ToolCall, crate::tools::RegisteredTool, Value)],
+) -> Vec<ToolCall> {
+    validated.iter().map(|(call, _, _)| call.clone()).collect()
+}
+
+fn tool_result_message(call: &ToolCall, content: &str) -> ChatMessage {
+    ChatMessage {
+        role: MessageRole::Tool,
+        content: content.to_owned(),
+        tool_calls: Vec::new(),
+        tool_call_id: Some(call.id.clone()),
+        tool_call_name: Some(call.name.clone()),
+        images: Vec::new(),
+    }
+}
+
+fn is_read_only_builtin_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "artifact.guide"
+            | "artifact.list"
+            | "artifact.read"
+            | "web.search"
+            | "web.fetch"
+            | "attachment.read_authorized"
+            | "memory.propose"
+            | "task.plan"
+            | "python.exec"
+    )
+}
+
+fn read_only_tool_failure_feedback(tool_name: &str, error: &AppError) -> (String, String) {
+    let summary = match (tool_name, error.kind) {
+        ("web.search", ErrorKind::Auth) => "搜索服务认证失败，请检查密钥设置".to_owned(),
+        ("web.search", ErrorKind::RateLimit) => "搜索请求过于频繁，请稍后再试".to_owned(),
+        ("web.search", ErrorKind::Network) => "搜索请求网络异常，请稍后再试".to_owned(),
+        ("web.search", ErrorKind::Invalid) => safe_summary(&error.message),
+        ("web.search", _) => "联网检索暂时不可用".to_owned(),
+        ("web.fetch", ErrorKind::Network) => "网页抓取网络异常，请稍后再试".to_owned(),
+        ("web.fetch", ErrorKind::Invalid) => safe_summary(&error.message),
+        ("web.fetch", _) => "无法读取该网页正文".to_owned(),
+        ("python.exec", _) => safe_summary(&error.message),
+        ("attachment.read_authorized", ErrorKind::NotFound) => "找不到指定的已授权附件".to_owned(),
+        ("attachment.read_authorized", _) => safe_summary(&error.message),
+        ("memory.propose", _) => safe_summary(&error.message),
+        ("task.plan", _) => safe_summary(&error.message),
+        ("artifact.list" | "artifact.read", ErrorKind::NotFound) => {
+            "找不到要查看的作品".to_owned()
+        }
+        ("artifact.list" | "artifact.read", _) => "暂时无法读取作品".to_owned(),
+        _ => "工具执行失败".to_owned(),
+    };
+    let model_msg = match (tool_name, error.kind) {
+        ("web.search", ErrorKind::Auth) => {
+            "Web search failed due to authentication error; do not retry with the same credentials."
+                .to_owned()
+        }
+        ("web.search", ErrorKind::RateLimit) => {
+            "Web search was rate-limited; answer without web search or ask the user to retry later."
+                .to_owned()
+        }
+        ("web.search", ErrorKind::Network) => {
+            "Web search failed due to a network error; answer with available context or explain that live search is unavailable."
+                .to_owned()
+        }
+        ("web.search", ErrorKind::Invalid) => format!(
+            "Web search rejected the request ({}).",
+            safe_summary(&error.message)
+        ),
+        ("web.search", _) => {
+            "Web search provider returned an error; do not fabricate search results.".to_owned()
+        }
+        ("web.fetch", _) => format!(
+            "Web fetch failed ({}). Do NOT present search snippets as fetched full-page text.",
+            safe_summary(&error.message)
+        ),
+        ("python.exec", _) => format!(
+            "Isolated Python execution failed ({}). Do NOT claim the calculation is verified.",
+            safe_summary(&error.message)
+        ),
+        ("attachment.read_authorized", _) => format!(
+            "Authorized attachment read failed ({}). Do not assume file contents.",
+            safe_summary(&error.message)
+        ),
+        ("memory.propose", _) => format!(
+            "Memory proposal rejected ({}).",
+            safe_summary(&error.message)
+        ),
+        ("task.plan", _) => format!(
+            "Task plan rejected ({}).",
+            safe_summary(&error.message)
+        ),
+        ("artifact.list" | "artifact.read", _) => {
+            "Failed to read local artifact; do not assume its contents.".to_owned()
+        }
+        _ => "Read-only tool failed; no local or external write occurred.".to_owned(),
+    };
+    (summary, model_msg)
+}
+
+fn persist_web_fetch_source_and_emit(
+    db: &Arc<Mutex<Connection>>,
+    assistant_message_id: &str,
+    snap: &crate::tools::web_fetch::WebFetchSnapshotData,
+    emit: &mut impl FnMut(ChatEvent),
+) -> Option<String> {
+    let conn = db.lock().ok()?;
+    let existing = crate::citations::binding::list_message_sources(&conn, assistant_message_id)
+        .unwrap_or_default();
+    let next_index = existing
+        .iter()
+        .filter_map(|s| s.local_label.strip_prefix('B')?.parse::<usize>().ok())
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let label = format!("B{next_index}");
+    let origin_key = format!("web_fetch:{}:{}", snap.canonical_url, snap.content_version);
+    let snapshot_input = crate::citations::SourceSnapshotInput {
+        kind: crate::citations::SourceKind::Web,
+        origin_key: Some(origin_key),
+        title: snap.title.clone(),
+        safe_url: Some(snap.final_url.clone()),
+        canonical_url: Some(snap.canonical_url.clone()),
+        domain: Some(snap.domain.clone()),
+        retrieved_at: snap.retrieved_at,
+        published_at: None,
+        provider_id: None,
+        provider_display_name: Some("网页正文抓取".to_owned()),
+        provider_kind: None,
+        batch_id: None,
+        run_id: None,
+        query_text: None,
+        snippet: snap.snippet.clone(),
+        snippet_basis: snap.snippet_basis,
+        supports_facts: true,
+        asset_id: None,
+        asset_sha256: None,
+        asset_name: None,
+        locator: None,
+        warnings: snap.warnings.clone(),
+        duplicate_of_source_id: None,
+        republication_of_source_id: None,
+    };
+    let stored = crate::citations::binding::insert_source_snapshot(&conn, &snapshot_input).ok()?;
+    let draft = crate::citations::SourceBindingDraft {
+        source_id: stored.id,
+        local_label: label.clone(),
+        label_group: crate::citations::CitationLabelGroup::AutoBatch,
+        position: Some(existing.len() as i64),
+        anchor: None,
+    };
+    if let Ok(updated) =
+        crate::citations::binding::bind_sources_to_message(&conn, assistant_message_id, &[draft])
+    {
+        emit(ChatEvent::SourcesUpdated {
+            message_id: assistant_message_id.to_owned(),
+            sources: updated,
+        });
+    }
+    Some(label)
+}
+
+fn emit_task_progress_from_tool(
+    db: &Arc<Mutex<Connection>>,
+    conversation_id: &str,
+    request_id: &str,
+    summary: &ToolCallSummary,
+    emit: &mut impl FnMut(ChatEvent),
+) {
+    if summary.tool_name == "task.plan" {
+        return;
+    }
+    let Ok(conn) = db.lock() else { return };
+    if let Ok(Some(task)) = repo::task_progress::apply_tool_event(
+        &conn,
+        conversation_id,
+        request_id,
+        &summary.call_id,
+        &summary.tool_name,
+        summary.status,
+        &summary.summary,
+        summary.side_effect_committed,
+    ) {
+        emit(ChatEvent::TaskProgressUpdated { task });
+    }
+}
+
+fn safe_summary(value: &str) -> String {
+    let mut output = value
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(MAX_TOOL_SUMMARY_CHARS)
+        .collect::<String>();
+    if output.is_empty() {
+        output = "Tool completed".into();
+    }
+    output
+}
+
+fn persist_tool_summary(
+    store: &dyn ReplyStore,
+    message_id: &str,
+    calls: &mut Vec<ToolCallSummary>,
+    summary: ToolCallSummary,
+) -> AppResult<()> {
+    if let Some(existing) = calls
+        .iter_mut()
+        .find(|call| call.call_id == summary.call_id)
+    {
+        *existing = summary;
+    } else {
+        calls.push(summary);
+    }
+    store.save_tool_calls(message_id, calls)
+}
+
+fn emit_tool_status(emit: &mut impl FnMut(ChatEvent), summary: &ToolCallSummary) {
+    emit(ChatEvent::ToolStatus {
+        call_id: summary.call_id.clone(),
+        tool_name: summary.tool_name.clone(),
+        status: summary.status,
+        summary: summary.summary.clone(),
+        side_effect_committed: summary.side_effect_committed,
+        outcome_uncertain: summary.outcome_uncertain,
+        artifact_id: summary.artifact_id.clone(),
+        artifact_version_id: summary.artifact_version_id.clone(),
+        artifact_title: summary.artifact_title.clone(),
+        artifact_type: summary.artifact_type,
+        artifact_operation: summary.artifact_operation.clone(),
+        compute_result: summary.compute_result.clone(),
+    });
+}
+
+/// Binds the user's validated targeted-edit reference into an `artifact.update` call when the
+/// model did not supply one, so 「让 AI 修改」 reliably lands as a pending local-edit proposal.
+///
+/// Rules (kept deliberately narrow):
+/// - only `artifact.update` (the call that accepts `target`); other tools are untouched;
+/// - a model-supplied `target` (non-null) always wins and is left for `proposal_create` to validate;
+/// - only when the call's `artifactId` is absent or equals the target artifact; a call that
+///   explicitly edits a different artifact is never rewritten;
+/// - fills `artifactId` / `baseVersionId` from the (already version-validated) target instead of
+///   trusting a stale value echoed by the model;
+/// - the serialized target drops `null` option fields and caps `previewText` at the schema's
+///   200-character limit so the injected arguments still pass `tools::validate_arguments`.
+fn inject_edit_target(
+    arguments: &mut Value,
+    tool_name: &str,
+    edit_target: Option<&crate::contract::ArtifactEditTargetRef>,
+) {
+    let Some(target) = edit_target else {
+        return;
+    };
+    if tool_name != "artifact.update" {
+        return;
+    }
+    let Some(object) = arguments.as_object_mut() else {
+        return;
+    };
+    if object.get("target").is_some_and(|value| !value.is_null()) {
+        return;
+    }
+    let matches_artifact = match object.get("artifactId").and_then(Value::as_str) {
+        Some(id) => id == target.artifact_id,
+        None => true,
+    };
+    if !matches_artifact {
+        return;
+    }
+    let Ok(mut target_value) = serde_json::to_value(&target.target) else {
+        return;
+    };
+    let Some(map) = target_value.as_object_mut() else {
+        return;
+    };
+    map.retain(|_, value| !value.is_null());
+    if let Some(text) = map.get("previewText").and_then(Value::as_str) {
+        if text.chars().count() > 200 {
+            map.insert(
+                "previewText".to_owned(),
+                Value::String(text.chars().take(200).collect()),
+            );
+        }
+    }
+    object.insert("target".to_owned(), target_value);
+    object.insert(
+        "artifactId".to_owned(),
+        Value::String(target.artifact_id.clone()),
+    );
+    object.insert(
+        "baseVersionId".to_owned(),
+        Value::String(target.version_id.clone()),
+    );
+}
+
+/// Builds the `ArtifactProposalCreated` event for an `artifact.update` / `artifact.patch` call
+/// that produced a pending targeted-edit proposal instead of committing a new version.
+/// The proposal payload is the JSON `ToolOutput.content` returned by `tools/artifact.rs`
+/// (`proposalId`, `artifactId`, `baseVersionId`, `summary`). Returns `None` for any other output,
+/// or when the payload is missing the proposal id, so callers can simply `if let Some(event)`.
+pub(crate) fn proposal_created_event(
+    conversation_id: &str,
+    output: &crate::tools::ToolOutput,
+) -> Option<ChatEvent> {
+    if output.artifact_operation.as_deref() != Some("propose") {
+        return None;
+    }
+    let payload: Value = serde_json::from_str(&output.content).ok()?;
+    let proposal_id = payload.get("proposalId")?.as_str()?.to_owned();
+    if proposal_id.is_empty() {
+        return None;
+    }
+    let artifact_id = payload
+        .get("artifactId")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| output.artifact_id.clone())?;
+    let base_version_id = payload
+        .get("baseVersionId")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| output.artifact_version_id.clone())?;
+    let summary = payload
+        .get("summary")
+        .and_then(Value::as_str)
+        .unwrap_or(output.summary.as_str())
+        .to_owned();
+    Some(ChatEvent::ArtifactProposalCreated {
+        proposal_id,
+        conversation_id: conversation_id.to_owned(),
+        artifact_id,
+        base_version_id,
+        summary,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::contract::{InMemoryCredentialStore, NewProvider, Protocol, RemoteModel};
+use crate::contract::{
+        InMemoryCredentialStore, NewProvider, Protocol, RemoteModel, SystemPromptMode,
+    };
     use async_trait::async_trait;
     use futures_util::stream::{self, BoxStream};
+    use serde_json::json;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn web_search_approval_shows_a_sanitized_query_without_changing_tool_metadata() {
+        let descriptor = ToolDescriptor {
+            name: "web.search".into(),
+            description: "Search the web".into(),
+            input_schema: json!({"type":"object"}),
+            permission: "network search".into(),
+            target: "https://api.tavily.com/search".into(),
+            outbound_fields: vec!["query".into()],
+            result_destination: "current model".into(),
+            timeout: Duration::from_secs(10),
+            max_result_bytes: 4096,
+        };
+        let displayed =
+            approval_descriptor(&descriptor, &json!({"query":"  current policy\nupdates  "}));
+        assert_eq!(
+            displayed.description,
+            "Actual query to send to 未绑定搜索服务: current policy updates"
+        );
+        assert_eq!(displayed.target, "未绑定搜索服务");
+        assert_eq!(descriptor.description, "Search the web");
+
+        let pinned = PinnedSearchProvider {
+            id: "sp-exa".into(),
+            kind: crate::contract::SearchProviderKind::Exa,
+            name: "Exa Work".into(),
+            revision: 1,
+            credential_ref: "ref".into(),
+        };
+        let (bound_desc, bound_pres) = approval_presentation(
+            &descriptor,
+            &json!({"query":"  current policy\nupdates  "}),
+            Some(&pinned),
+            None,
+        );
+        assert_eq!(
+            bound_desc.description,
+            "Actual query to send to Exa Work: current policy updates"
+        );
+        assert_eq!(bound_desc.target, web_search::EXA_ENDPOINT);
+        assert!(bound_pres.recipient.unwrap().contains("Exa Work"));
+    }
+
+    #[test]
+    fn project_instructions_compose_in_order_and_keep_builtin_rules() {
+        let conn = repo::test_conn();
+        let provider = repo::provider::create(
+            &conn,
+            &NewProvider {
+                name: "OpenAI".into(),
+                protocol: Protocol::OpenAiChat,
+                base_url: "https://api.openai.com/v1".into(),
+                preset_id: Some("openai".into()),
+                api_key: None,
+                auth_mode: None,
+            },
+        )
+        .unwrap();
+        let model = repo::model::add(&conn, &provider.id, "gpt-4o", "GPT-4o").unwrap();
+        let target = ChatTarget {
+            model: model.clone(),
+            config: ProviderConfig {
+                protocol: Protocol::OpenAiChat,
+                base_url: provider.base_url.clone(),
+                api_key: "sk-test".into(),
+                auth_mode: AuthMode::ApiKey,
+                account_id: None,
+            },
+        };
+        repo::settings::update_runtime_preferences(
+            &conn,
+            &crate::contract::RuntimePreferencesPatch {
+                global_instructions: Some("GLOBAL_RULE".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let project = crate::projects::repo::create(
+            &conn,
+            "季度经营复盘",
+            None,
+            Some("PROJECT_RULE_V1"),
+        )
+        .unwrap();
+        let conv = repo::conversation::create(&conn, "经营分析").unwrap();
+        crate::projects::repo::move_conversation(&conn, &conv.id, Some(&project.id)).unwrap();
+        repo::conversation::configure(
+            &conn,
+            &conv.id,
+            crate::contract::SystemPromptMode::Append,
+            Some("CONV_RULE"),
+        )
+        .unwrap();
+
+        let prepared = begin_send_with_effective_tools(
+            &conn,
+            &conv.id,
+            &target,
+            "请总结",
+            None,
+            Some(&["web.search".to_owned()]),
+        )
+        .unwrap();
+        let sys = prepared.request.system.unwrap();
+        let g = sys.find("GLOBAL_RULE").unwrap();
+        let p = sys.find("PROJECT_RULE_V1").unwrap();
+        let c = sys.find("CONV_RULE").unwrap();
+        assert!(g < p && p < c, "expected order global -> project -> conversation");
+        assert!(sys.contains("research-report") || sys.contains("结论") || sys.contains("web.search"));
+
+        // Assistant message stores exact historical project instruction revision.
+        let assistant = repo::message::get(&conn, &prepared.assistant_message_id).unwrap();
+        assert_eq!(assistant.project_instruction_revision, Some(1));
+        assert!(assistant.project_instruction_revision_id.is_some());
+
+        // Editing project instructions to v2 does not mutate prior message ref.
+        let v2 = crate::projects::repo::update_instructions(&conn, &project.id, "PROJECT_RULE_V2").unwrap();
+        assert_eq!(v2.revision, 2);
+        let assistant_after = repo::message::get(&conn, &prepared.assistant_message_id).unwrap();
+        assert_eq!(assistant_after.project_instruction_revision, Some(1));
+
+        // Explicit Empty clears user instructions while keeping built-in skills intact.
+        repo::conversation::configure(&conn, &conv.id, crate::contract::SystemPromptMode::Empty, None).unwrap();
+        let empty_turn = begin_send_with_effective_tools(
+            &conn,
+            &conv.id,
+            &target,
+            "再来一次",
+            None,
+            Some(&["web.search".to_owned()]),
+        )
+        .unwrap();
+        let empty_sys = empty_turn.request.system.unwrap();
+        assert!(!empty_sys.contains("GLOBAL_RULE"));
+        assert!(!empty_sys.contains("PROJECT_RULE_V2"));
+        assert!(empty_sys.contains("web.search"));
+    }
+
+    #[tokio::test]
+    async fn multimodal_images_forward_to_stream_multimodal_and_reject_unsupported_default() {
+        struct CaptureMultimodalAdapter {
+            received_count: Arc<AtomicUsize>,
+        }
+        #[async_trait]
+        impl ProviderAdapter for CaptureMultimodalAdapter {
+            async fn list_models(&self) -> AppResult<Vec<RemoteModel>> {
+                Ok(Vec::new())
+            }
+            async fn stream(
+                &self,
+                _req: ChatRequest,
+                _cancel: CancellationToken,
+            ) -> AppResult<BoxStream<'static, AppResult<StreamChunk>>> {
+                Err(AppError::internal("expected stream_multimodal to be called"))
+            }
+            async fn stream_multimodal(
+                &self,
+                _req: ChatRequest,
+                message_images: Vec<crate::provider::MessageImages>,
+                _cancel: CancellationToken,
+            ) -> AppResult<BoxStream<'static, AppResult<StreamChunk>>> {
+                let total: usize = message_images.iter().map(|m| m.images.len()).sum();
+                self.received_count.store(total, Ordering::SeqCst);
+                Ok(Box::pin(stream::iter(vec![
+                    Ok(StreamChunk::Delta("seen".into())),
+                    Ok(StreamChunk::TurnComplete(TurnFinishReason::Stop)),
+                ])))
+            }
+        }
+        struct TextOnlyAdapter;
+        #[async_trait]
+        impl ProviderAdapter for TextOnlyAdapter {
+            async fn list_models(&self) -> AppResult<Vec<RemoteModel>> {
+                Ok(Vec::new())
+            }
+            async fn stream(
+                &self,
+                _req: ChatRequest,
+                _cancel: CancellationToken,
+            ) -> AppResult<BoxStream<'static, AppResult<StreamChunk>>> {
+                Ok(Box::pin(stream::iter(vec![Ok(StreamChunk::TurnComplete(
+                    TurnFinishReason::Stop,
+                ))])))
+            }
+        }
+
+        let store = RecordingStore::default();
+        let req = ChatRequest {
+            model: "vision-model".into(),
+            system: None,
+            messages: vec![ChatMessage {
+                role: MessageRole::User,
+                content: "Describe".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_call_name: None,
+                images: Vec::new(),
+            }],
+            temperature: None,
+            max_tokens: None,
+            thinking: None,
+            reasoning_summary: ReasoningSummaryMode::Off,
+            tools: Vec::new(),
+        };
+        let images = vec![crate::provider::MessageImages {
+            message_index: 0,
+            images: vec![crate::provider::ImagePart {
+                mime_type: "image/png".into(),
+                base64_data: "iVBORw0KGgo=".into(),
+                detail: None,
+                asset_id: Some("a1".into()),
+            }],
+        }];
+        let received = Arc::new(AtomicUsize::new(0));
+        let ok_adapter = CaptureMultimodalAdapter {
+            received_count: received.clone(),
+        };
+        let ok_outcome = run_stream_with_tools_and_images(
+            &store,
+            &ok_adapter,
+            "m-ok",
+            req.clone(),
+            images.clone(),
+            CancellationToken::new(),
+            None::<fn() -> std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,
+            None,
+            |_| {},
+        )
+        .await;
+        assert_eq!(ok_outcome.status, MessageStatus::Done);
+        assert_eq!(received.load(Ordering::SeqCst), 1);
+
+        let err_outcome = run_stream_with_tools_and_images(
+            &store,
+            &TextOnlyAdapter,
+            "m-err",
+            req,
+            images,
+            CancellationToken::new(),
+            None::<fn() -> std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,
+            None,
+            |_| {},
+        )
+        .await;
+        assert_eq!(err_outcome.status, MessageStatus::Error);
+    }
 
     // ------------------------------------------------------------ fakes
 
@@ -413,7 +3826,11 @@ mod tests {
 
     impl FakeAdapter {
         fn new(script: Vec<Step>) -> Self {
-            Self { script, start_error: None, seen: Arc::default() }
+            Self {
+                script,
+                start_error: None,
+                seen: Arc::default(),
+            }
         }
     }
 
@@ -429,28 +3846,69 @@ mod tests {
                 return Err(e.clone());
             }
             let script = self.script.clone();
-            let s = stream::unfold((script.into_iter(), cancel), |(mut it, cancel)| async move {
-                loop {
-                    if cancel.is_cancelled() {
-                        return None;
-                    }
-                    match it.next()? {
-                        Step::Sleep(d) => {
-                            tokio::select! {
-                                _ = cancel.cancelled() => return None,
-                                _ = tokio::time::sleep(d) => {}
-                            }
+            let s = stream::unfold(
+                (script.into_iter(), cancel),
+                |(mut it, cancel)| async move {
+                    loop {
+                        if cancel.is_cancelled() {
+                            return None;
                         }
-                        Step::Chunk(c) => return Some((Ok(c), (it, cancel))),
-                        Step::Fail(e) => return Some((Err(e), (it, cancel))),
+                        match it.next()? {
+                            Step::Sleep(d) => {
+                                tokio::select! {
+                                    _ = cancel.cancelled() => return None,
+                                    _ = tokio::time::sleep(d) => {}
+                                }
+                            }
+                            Step::Chunk(c) => return Some((Ok(c), (it, cancel))),
+                            Step::Fail(e) => return Some((Err(e), (it, cancel))),
+                        }
                     }
-                }
-            });
+                },
+            );
             Ok(s.boxed())
         }
 
         async fn list_models(&self) -> AppResult<Vec<RemoteModel>> {
             Ok(vec![])
+        }
+    }
+
+    struct ScriptedAdapter {
+        scripts: Mutex<VecDeque<Vec<Step>>>,
+        seen: Arc<Mutex<Vec<ChatRequest>>>,
+    }
+
+    impl ScriptedAdapter {
+        fn new(scripts: Vec<Vec<Step>>) -> Self {
+            Self {
+                scripts: Mutex::new(scripts.into()),
+                seen: Arc::default(),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ProviderAdapter for ScriptedAdapter {
+        async fn stream(
+            &self,
+            request: ChatRequest,
+            _cancel: CancellationToken,
+        ) -> AppResult<BoxStream<'static, AppResult<StreamChunk>>> {
+            self.seen.lock().unwrap().push(request);
+            let script = self.scripts.lock().unwrap().pop_front().unwrap_or_default();
+            Ok(stream::iter(script.into_iter().map(|step| match step {
+                Step::Chunk(chunk) => Ok(chunk),
+                Step::Fail(error) => Err(error),
+                Step::Sleep(_) => Err(AppError::invalid(
+                    "sleep is not supported by scripted adapter",
+                )),
+            }))
+            .boxed())
+        }
+
+        async fn list_models(&self) -> AppResult<Vec<RemoteModel>> {
+            Ok(Vec::new())
         }
     }
 
@@ -463,12 +3921,16 @@ mod tests {
     #[derive(Default)]
     struct RecordingStore {
         writes: Mutex<Vec<Write>>,
+        tool_calls: Mutex<Vec<ToolCallSummary>>,
         fail_final: bool,
     }
 
     impl ReplyStore for RecordingStore {
         fn save_progress(&self, _id: &str, content: &str) -> AppResult<()> {
-            self.writes.lock().unwrap().push(Write::Progress(content.to_owned()));
+            self.writes
+                .lock()
+                .unwrap()
+                .push(Write::Progress(content.to_owned()));
             Ok(())
         }
         fn save_final(
@@ -482,7 +3944,17 @@ mod tests {
             if self.fail_final {
                 return Err(AppError::internal("disk full"));
             }
-            self.writes.lock().unwrap().push(Write::Final(content.to_owned(), status, usage.copied(), error.cloned()));
+            self.writes.lock().unwrap().push(Write::Final(
+                content.to_owned(),
+                status,
+                usage.copied(),
+                error.cloned(),
+            ));
+            Ok(())
+        }
+
+        fn save_tool_calls(&self, _id: &str, calls: &[ToolCallSummary]) -> AppResult<()> {
+            *self.tool_calls.lock().unwrap() = calls.to_vec();
             Ok(())
         }
     }
@@ -492,7 +3964,11 @@ mod tests {
     }
 
     fn usage(i: u64, o: u64) -> Usage {
-        Usage { input_tokens: i, output_tokens: o }
+        Usage {
+            input_tokens: i,
+            output_tokens: o,
+            ..Default::default()
+        }
     }
 
     fn req() -> ChatRequest {
@@ -513,7 +3989,10 @@ mod tests {
 
     #[test]
     fn auto_title_trims_and_truncates() {
-        assert_eq!(auto_title("  hello \n world  ").as_deref(), Some("hello world"));
+        assert_eq!(
+            auto_title("  hello \n world  ").as_deref(),
+            Some("hello world")
+        );
         assert_eq!(auto_title(" \n ").as_deref(), None);
         let long = "一".repeat(40);
         let t = auto_title(&long).unwrap();
@@ -530,10 +4009,17 @@ mod tests {
             conversation_id: "c".into(),
             role,
             content: content.into(),
+            reasoning_content: None,
             status,
             model_id: None,
             usage: None,
             error: None,
+            tool_calls: Vec::new(),
+            blocks: Vec::new(),
+            sources: Vec::new(),
+            attachments: Vec::new(),
+            project_instruction_revision_id: None,
+            project_instruction_revision: None,
             created_at: 0,
         };
         let history = vec![
@@ -548,7 +4034,11 @@ mod tests {
         ];
         let r = build_request("gpt-x", &history);
         assert_eq!(r.model, "gpt-x");
-        let got: Vec<_> = r.messages.iter().map(|m| (m.role, m.content.as_str())).collect();
+        let got: Vec<_> = r
+            .messages
+            .iter()
+            .map(|m| (m.role, m.content.as_str()))
+            .collect();
         assert_eq!(
             got,
             vec![
@@ -558,6 +4048,27 @@ mod tests {
                 (MessageRole::User, "q3"),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn memory_delayed_extraction_failure_keeps_completed_reply() {
+        let store = RecordingStore::default();
+        let chat = FakeAdapter::new(vec![delta("ok")]);
+        let (outcome, events) = run(&store, &chat, CancellationToken::new()).await;
+        assert_eq!(events.last(), Some(&ChatEvent::Done));
+        let learner = FakeAdapter::new(vec![
+            Step::Sleep(Duration::from_millis(30)),
+            Step::Fail(AppError::invalid("offline")),
+        ]);
+        let pending = crate::commands::memory::extract(&learner, "fast", "{}");
+        tokio::pin!(pending);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        assert_eq!(outcome.status, MessageStatus::Done);
+        assert!(pending.await.is_none());
+        let requests = learner.seen.lock().unwrap();
+        assert!(requests[0].tools.is_empty());
+        assert_eq!(requests[0].messages.len(), 1);
+        assert_eq!(outcome.content, "ok");
     }
 
     #[tokio::test]
@@ -582,7 +4093,12 @@ mod tests {
         assert_eq!(outcome.status, MessageStatus::Done);
         assert_eq!(
             store.writes.lock().unwrap().last().cloned(),
-            Some(Write::Final("Hello".into(), MessageStatus::Done, Some(usage(3, 2)), None))
+            Some(Write::Final(
+                "Hello".into(),
+                MessageStatus::Done,
+                Some(usage(3, 2)),
+                None
+            ))
         );
     }
 
@@ -590,16 +4106,27 @@ mod tests {
     async fn stream_error_mid_way_keeps_partial_text() {
         let store = RecordingStore::default();
         let err = AppError::new(ErrorKind::RateLimit, "slow down");
-        let adapter = FakeAdapter::new(vec![delta("part"), Step::Fail(err.clone()), delta("never")]);
+        let adapter =
+            FakeAdapter::new(vec![delta("part"), Step::Fail(err.clone()), delta("never")]);
         let (outcome, events) = run(&store, &adapter, CancellationToken::new()).await;
         assert_eq!(
             events,
-            vec![ChatEvent::Delta { text: "part".into() }, ChatEvent::Error { error: err.clone() }]
+            vec![
+                ChatEvent::Delta {
+                    text: "part".into()
+                },
+                ChatEvent::Error { error: err.clone() }
+            ]
         );
         assert_eq!(outcome.status, MessageStatus::Error);
         assert_eq!(
             *store.writes.lock().unwrap(),
-            vec![Write::Final("part".into(), MessageStatus::Error, None, Some(err))]
+            vec![Write::Final(
+                "part".into(),
+                MessageStatus::Error,
+                None,
+                Some(err)
+            )]
         );
     }
 
@@ -618,7 +4145,12 @@ mod tests {
     #[tokio::test]
     async fn cancel_mid_stream_persists_partial_and_sends_done() {
         let store = RecordingStore::default();
-        let adapter = FakeAdapter::new(vec![delta("a"), delta("b"), Step::Sleep(Duration::from_secs(30)), delta("c")]);
+        let adapter = FakeAdapter::new(vec![
+            delta("a"),
+            delta("b"),
+            Step::Sleep(Duration::from_secs(30)),
+            delta("c"),
+        ]);
         let cancel = CancellationToken::new();
         let canceller = cancel.clone();
         tokio::spawn(async move {
@@ -627,15 +4159,27 @@ mod tests {
         });
         let started = Instant::now();
         let (outcome, events) = run(&store, &adapter, cancel).await;
-        assert!(started.elapsed() < Duration::from_secs(5), "cancel must stop the stream promptly");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "cancel must stop the stream promptly"
+        );
         assert_eq!(
             events,
-            vec![ChatEvent::Delta { text: "a".into() }, ChatEvent::Delta { text: "b".into() }, ChatEvent::Done]
+            vec![
+                ChatEvent::Delta { text: "a".into() },
+                ChatEvent::Delta { text: "b".into() },
+                ChatEvent::Done
+            ]
         );
         assert_eq!(outcome.status, MessageStatus::Cancelled);
         assert_eq!(
             store.writes.lock().unwrap().last().cloned(),
-            Some(Write::Final("ab".into(), MessageStatus::Cancelled, None, None))
+            Some(Write::Final(
+                "ab".into(),
+                MessageStatus::Cancelled,
+                None,
+                None
+            ))
         );
     }
 
@@ -664,18 +4208,597 @@ mod tests {
         let (outcome, _) = run(&store, &adapter, CancellationToken::new()).await;
         assert_eq!(outcome.content, "012345");
         let writes = store.writes.lock().unwrap();
-        let progress = writes.iter().filter(|w| matches!(w, Write::Progress(_))).count();
+        let progress = writes
+            .iter()
+            .filter(|w| matches!(w, Write::Progress(_)))
+            .count();
         // ~1.6s of streaming at a 500ms throttle: some writes, far fewer than deltas.
         assert!((1..=3).contains(&progress), "progress writes: {progress}");
-        assert!(matches!(writes.last(), Some(Write::Final(c, MessageStatus::Done, None, None)) if c == "012345"));
+        assert!(
+            matches!(writes.last(), Some(Write::Final(c, MessageStatus::Done, None, None)) if c == "012345")
+        );
     }
 
     #[tokio::test]
     async fn final_write_failure_reports_error() {
-        let store = RecordingStore { fail_final: true, ..Default::default() };
+        let store = RecordingStore {
+            fail_final: true,
+            ..Default::default()
+        };
         let adapter = FakeAdapter::new(vec![delta("hi")]);
         let (_, events) = run(&store, &adapter, CancellationToken::new()).await;
-        assert_eq!(events.last(), Some(&ChatEvent::Error { error: AppError::internal("disk full") }));
+        assert_eq!(
+            events.last(),
+            Some(&ChatEvent::Error {
+                error: AppError::internal("disk full")
+            })
+        );
+    }
+
+    struct CountingTool {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl crate::tools::AgentTool for CountingTool {
+        fn descriptor(&self) -> crate::tools::ToolDescriptor {
+            crate::tools::ToolDescriptor {
+                name: "test.lookup".into(),
+                description: "Test-only harmless lookup".into(),
+                input_schema: serde_json::json!({
+                    "type":"object",
+                    "properties":{"query":{"type":"string"}},
+                    "required":["query"],
+                    "additionalProperties":false
+                }),
+                permission: "Test permission".into(),
+                target: "local fake tool".into(),
+                outbound_fields: vec!["query".into()],
+                result_destination: "the active test model".into(),
+                timeout: Duration::from_secs(2),
+                max_result_bytes: 1024,
+            }
+        }
+
+        async fn execute(
+            &self,
+            _context: ToolContext,
+            arguments: Value,
+            _cancel: CancellationToken,
+        ) -> AppResult<crate::tools::ToolOutput> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(crate::tools::ToolOutput {
+                content: format!(
+                    "answer for {}",
+                    arguments["query"].as_str().unwrap_or_default()
+                ),
+                summary: "Fake lookup completed".into(),
+                side_effect_committed: false,
+                artifact_id: None,
+                artifact_version_id: None,
+                artifact_title: None,
+                artifact_type: None,
+                artifact_operation: None,
+                compute_result: None,
+            })
+        }
+    }
+
+    fn tool_environment() -> (
+        Arc<ToolRegistry>,
+        Arc<ToolApprovalManager>,
+        Arc<AtomicUsize>,
+    ) {
+        let registry = Arc::new(ToolRegistry::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        registry
+            .register(Arc::new(CountingTool {
+                calls: calls.clone(),
+            }))
+            .unwrap();
+        (registry, Arc::new(ToolApprovalManager::new()), calls)
+    }
+
+    async fn run_scripted_tools(
+        store: &RecordingStore,
+        adapter: &ScriptedAdapter,
+        registry: Arc<ToolRegistry>,
+        approvals: Arc<ToolApprovalManager>,
+        cancel: CancellationToken,
+        decision: Option<ToolApprovalDecision>,
+    ) -> (StreamOutcome, Vec<ChatEvent>) {
+        let request_id = "request-tools".to_owned();
+        let enabled_tools = if registry.definitions_for(&["web.search".to_owned()]).is_ok() { vec!["web.search".to_owned()] } else { vec!["test.lookup".to_owned()] };
+        let mut request = req();
+        request.messages.push(ChatMessage {
+            role: MessageRole::User,
+            content: "question".into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_call_name: None,
+            images: Vec::new(),
+        });
+        request.tools = registry.definitions_for(&enabled_tools).unwrap();
+        let enabled_tools_for_search = enabled_tools[0] == "web.search";
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let emit_sender = sender.clone();
+        let run = run_stream_with_tools_retry(
+            store,
+            adapter,
+            "assistant-tools",
+            request,
+            cancel,
+            None::<fn() -> std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,
+            Some(ToolRunContext {
+                request_id: request_id.clone(),
+                conversation_id: "conversation-tools".into(),
+                enabled_tools,
+                context_budget_tokens: 24_000,
+                registry,
+                approvals: approvals.clone(),
+                approval_policy: ToolApprovalPolicy::Ask,
+                pinned_search: if enabled_tools_for_search { Some((PinnedSearchProvider { id: "fake".into(), kind: crate::contract::SearchProviderKind::Tavily, name: "Fake".into(), revision: 1, credential_ref: "fake".into() }, Arc::new(FakeSearch))) } else { None },
+                db: None,
+                attachment_excerpts: Vec::new(),
+            }),
+            move |event| {
+                let _ = emit_sender.send(event);
+            },
+        );
+        tokio::pin!(run);
+        let mut events = Vec::new();
+        let outcome = loop {
+            tokio::select! {
+                outcome = &mut run => break outcome,
+                event = receiver.recv() => {
+                    let Some(event) = event else { continue };
+                    if let ChatEvent::ToolApprovalRequired { request_id, call_id, approval_id, .. } = &event {
+                        if let Some(decision) = decision {
+                            approvals.resolve(request_id, call_id, approval_id, decision).unwrap();
+                        }
+                    }
+                    events.push(event);
+                }
+            }
+        };
+        while let Ok(event) = receiver.try_recv() {
+            events.push(event);
+        }
+        (outcome, events)
+    }
+
+    struct FakeSearch;
+    #[async_trait]
+    impl SearchProvider for FakeSearch {
+        fn id(&self) -> &'static str { "fake" }
+        async fn search(&self, query: &web_search::SearchQuery, _: CancellationToken) -> AppResult<crate::contract::WebSearchResult> {
+            Ok(crate::contract::WebSearchResult { provider: "fake".into(), search_depth: "basic".into(), retrieved_at: 0, sources: vec![], provider_id: None, provider_name: None, provider_revision: None, query: Some(query.query.clone()), unsupported_filters: vec![] })
+        }
+    }
+
+    #[tokio::test]
+    async fn web_search_continues_past_two_calls() {
+        let store = RecordingStore::default();
+        let mut turns = (0..3).map(|i| vec![
+            Step::Chunk(StreamChunk::ToolCall(ToolCall { id: format!("search-{i}"), name: "mc_web_search".into(), arguments: r#"{"query":"weather"}"#.into() })),
+            Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls)),
+        ]).collect::<Vec<_>>();
+        turns.push(vec![delta("Finished."), Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::Stop))]);
+        let adapter = ScriptedAdapter::new(turns);
+        let registry = Arc::new(ToolRegistry::new());
+        web_search::register_unpinned(&registry).unwrap();
+        let (outcome, _) = run_scripted_tools(&store, &adapter, registry, Arc::new(ToolApprovalManager::new()), CancellationToken::new(), Some(ToolApprovalDecision::AllowOnce)).await;
+        assert_eq!(outcome.status, MessageStatus::Done);
+        assert_eq!(outcome.content, "Finished.");
+        let summaries = store.tool_calls.lock().unwrap();
+        assert_eq!(summaries.len(), 3);
+        assert!(summaries.iter().all(|summary| summary.status == ToolCallStatus::Completed));
+        assert_eq!(adapter.seen.lock().unwrap().len(), 4);
+    }
+
+    /// Fake `artifact.update` that answers exactly like `tools/artifact.rs` does for a
+    /// targeted edit committed as a pending proposal (no new version written).
+    struct ProposalTool;
+
+    #[async_trait]
+    impl crate::tools::AgentTool for ProposalTool {
+        fn descriptor(&self) -> crate::tools::ToolDescriptor {
+            crate::tools::ToolDescriptor {
+                name: "artifact.update".into(),
+                description: "Test-only targeted edit proposal writer".into(),
+                input_schema: serde_json::json!({
+                    "type":"object",
+                    "properties":{
+                        "artifactId":{"type":"string"},
+                        "baseVersionId":{"type":"string"},
+                        "content":{"type":"string"}
+                    },
+                    "required":["artifactId","baseVersionId","content"],
+                    "additionalProperties":false
+                }),
+                permission: "Test permission".into(),
+                target: "local fake artifact store".into(),
+                outbound_fields: vec!["artifactId".into(), "content".into()],
+                result_destination: "the active test model".into(),
+                timeout: Duration::from_secs(2),
+                max_result_bytes: 4096,
+            }
+        }
+
+        async fn execute(
+            &self,
+            _context: ToolContext,
+            _arguments: Value,
+            _cancel: CancellationToken,
+        ) -> AppResult<crate::tools::ToolOutput> {
+            Ok(crate::tools::ToolOutput {
+                content: json!({
+                    "proposalId": "proposal-9",
+                    "artifactId": "artifact-9",
+                    "baseVersionId": "version-9",
+                    "originalHash": "hash-9",
+                    "status": "pending",
+                    "summary": "已生成局部修改提案（待确认）：调整第 12 行段落"
+                })
+                .to_string(),
+                summary: "已生成局部修改提案（待确认）：调整第 12 行段落".into(),
+                side_effect_committed: false,
+                artifact_id: Some("artifact-9".into()),
+                artifact_version_id: Some("version-9".into()),
+                artifact_title: Some("季度复盘".into()),
+                artifact_type: None,
+                artifact_operation: Some("propose".into()),
+                compute_result: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn proposal_tool_output_emits_artifact_proposal_created_event() {
+        let store = RecordingStore::default();
+        let registry = Arc::new(ToolRegistry::new());
+        registry.register(Arc::new(ProposalTool)).unwrap();
+        let enabled_tools = vec!["artifact.update".to_owned()];
+        let wire_name = registry.definitions_for(&enabled_tools).unwrap()[0].name.clone();
+        let adapter = ScriptedAdapter::new(vec![
+            vec![
+                Step::Chunk(StreamChunk::ToolCall(ToolCall {
+                    id: "call-propose".into(),
+                    name: wire_name,
+                    arguments: r#"{"artifactId":"artifact-9","baseVersionId":"version-9","content":"更简洁的段落"}"#.into(),
+                })),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls)),
+            ],
+            vec![delta("已生成修改提案。"), Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::Stop))],
+        ]);
+        let mut request = req();
+        request.messages.push(ChatMessage {
+            role: MessageRole::User,
+            content: "把这句改得更简洁".into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_call_name: None,
+            images: Vec::new(),
+        });
+        request.tools = registry.definitions_for(&enabled_tools).unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let emit_sender = sender.clone();
+        let run = run_stream_with_tools_retry(
+            &store,
+            &adapter,
+            "assistant-proposal",
+            request,
+            CancellationToken::new(),
+            None::<fn() -> std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,
+            Some(ToolRunContext {
+                request_id: "request-proposal".into(),
+                conversation_id: "conversation-proposal".into(),
+                enabled_tools,
+                context_budget_tokens: 24_000,
+                registry,
+                approvals: Arc::new(ToolApprovalManager::new()),
+                approval_policy: ToolApprovalPolicy::Allow,
+                pinned_search: None,
+                db: None,
+                attachment_excerpts: Vec::new(),
+            }),
+            move |event| {
+                let _ = emit_sender.send(event);
+            },
+        );
+        tokio::pin!(run);
+        let mut events = Vec::new();
+        let outcome = loop {
+            tokio::select! {
+                outcome = &mut run => break outcome,
+                event = receiver.recv() => {
+                    if let Some(event) = event {
+                        events.push(event);
+                    }
+                }
+            }
+        };
+        while let Ok(event) = receiver.try_recv() {
+            events.push(event);
+        }
+        assert_eq!(outcome.status, MessageStatus::Done);
+        let proposal_event = events
+            .iter()
+            .find_map(|event| match event {
+                ChatEvent::ArtifactProposalCreated {
+                    proposal_id,
+                    conversation_id,
+                    artifact_id,
+                    base_version_id,
+                    summary,
+                } => Some((
+                    proposal_id.clone(),
+                    conversation_id.clone(),
+                    artifact_id.clone(),
+                    base_version_id.clone(),
+                    summary.clone(),
+                )),
+                _ => None,
+            })
+            .expect("tool loop must emit ArtifactProposalCreated for a propose output");
+        assert_eq!(
+            proposal_event,
+            (
+                "proposal-9".to_owned(),
+                "conversation-proposal".to_owned(),
+                "artifact-9".to_owned(),
+                "version-9".to_owned(),
+                "已生成局部修改提案（待确认）：调整第 12 行段落".to_owned(),
+            )
+        );
+        // The tool status summary still reports the propose operation and committed=false.
+        let summaries = store.tool_calls.lock().unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].status, ToolCallStatus::Completed);
+        assert_eq!(summaries[0].artifact_operation.as_deref(), Some("propose"));
+        assert!(!summaries[0].side_effect_committed);
+    }
+
+    // ------------------------------------------------------------ Tool-cycle tests
+
+    #[tokio::test]
+    async fn tool_loop_continues_past_previous_request_and_call_limits() {
+        let store = RecordingStore::default();
+        let mut turns = (0..9).map(|i| vec![
+            Step::Chunk(StreamChunk::ToolCall(ToolCall {
+                id: format!("call-{i}"),
+                name: "mc_test_lookup".into(),
+                arguments: r#"{"query":"weather"}"#.into(),
+            })),
+            Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls)),
+        ]).collect::<Vec<_>>();
+        turns.push(vec![delta("Finished."), Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::Stop))]);
+        let adapter = ScriptedAdapter::new(turns);
+        let (registry, approvals, calls) = tool_environment();
+        let (outcome, _) = run_scripted_tools(&store, &adapter, registry, approvals,
+            CancellationToken::new(), Some(ToolApprovalDecision::AllowOnce)).await;
+        assert_eq!(outcome.status, MessageStatus::Done);
+        assert_eq!(outcome.content, "Finished.");
+        assert_eq!(calls.load(Ordering::SeqCst), 9);
+        assert_eq!(adapter.seen.lock().unwrap().len(), 10);
+    }
+    #[tokio::test]
+    async fn approved_tool_runs_once_then_returns_to_the_model() {
+        let store = RecordingStore::default();
+        let adapter = ScriptedAdapter::new(vec![
+            vec![
+                delta("Checking. "),
+                Step::Chunk(StreamChunk::ToolCall(ToolCall {
+                    id: "call-1".into(),
+                    name: "mc_test_lookup".into(),
+                    arguments: r#"{"query":"weather"}"#.into(),
+                })),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls)),
+                Step::Chunk(StreamChunk::Usage(usage(5, 2))),
+            ],
+            vec![
+                delta("It is clear."),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::Stop)),
+                Step::Chunk(StreamChunk::Usage(usage(7, 3))),
+            ],
+        ]);
+        let (registry, approvals, calls) = tool_environment();
+        let (outcome, events) = run_scripted_tools(
+            &store,
+            &adapter,
+            registry,
+            approvals,
+            CancellationToken::new(),
+            Some(ToolApprovalDecision::AllowOnce),
+        )
+        .await;
+        assert_eq!(outcome.status, MessageStatus::Done);
+        assert_eq!(outcome.content, "Checking. It is clear.");
+        assert_eq!(outcome.usage, Some(usage(12, 5)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, ChatEvent::Done | ChatEvent::Error { .. }))
+                .count(),
+            1
+        );
+        assert!(matches!(events.last(), Some(ChatEvent::Done)));
+        let requests = adapter.seen.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].messages[1].tool_calls[0].id, "call-1");
+        assert_eq!(
+            requests[1].messages[2].tool_call_id.as_deref(),
+            Some("call-1")
+        );
+        assert_eq!(requests[1].messages[2].content, "answer for weather");
+        let summaries = store.tool_calls.lock().unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].status, ToolCallStatus::Completed);
+        assert_eq!(summaries[0].summary, "Fake lookup completed");
+    }
+
+    #[tokio::test]
+    async fn rejection_does_not_execute_tool_and_is_reported_to_the_model() {
+        let store = RecordingStore::default();
+        let adapter = ScriptedAdapter::new(vec![
+            vec![
+                Step::Chunk(StreamChunk::ToolCall(ToolCall {
+                    id: "call-denied".into(),
+                    name: "mc_test_lookup".into(),
+                    arguments: r#"{"query":"private"}"#.into(),
+                })),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls)),
+            ],
+            vec![
+                delta("I did not run that tool."),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::Stop)),
+            ],
+        ]);
+        let (registry, approvals, calls) = tool_environment();
+        let (outcome, events) = run_scripted_tools(
+            &store,
+            &adapter,
+            registry,
+            approvals,
+            CancellationToken::new(),
+            Some(ToolApprovalDecision::Deny),
+        )
+        .await;
+        assert_eq!(outcome.status, MessageStatus::Done);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ChatEvent::ToolStatus {
+                status: ToolCallStatus::Rejected,
+                ..
+            }
+        )));
+        let requests = adapter.seen.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1]
+            .messages
+            .iter()
+            .any(|message| message.content.contains("denied")));
+    }
+
+    #[tokio::test]
+    async fn malformed_and_duplicate_tool_calls_are_rejected_before_any_execution() {
+        for (id, arguments) in [("malformed", "{"), ("duplicate", r#"{"query":"ok"}"#)] {
+            let store = RecordingStore::default();
+            let calls_to_send = if id == "duplicate" {
+                vec![
+                    ToolCall {
+                        id: id.into(),
+                        name: "mc_test_lookup".into(),
+                        arguments: arguments.into(),
+                    },
+                    ToolCall {
+                        id: id.into(),
+                        name: "mc_test_lookup".into(),
+                        arguments: arguments.into(),
+                    },
+                ]
+            } else {
+                vec![ToolCall {
+                    id: id.into(),
+                    name: "mc_test_lookup".into(),
+                    arguments: arguments.into(),
+                }]
+            };
+            let mut script = calls_to_send
+                .into_iter()
+                .map(|call| Step::Chunk(StreamChunk::ToolCall(call)))
+                .collect::<Vec<_>>();
+            script.push(Step::Chunk(StreamChunk::TurnComplete(
+                TurnFinishReason::ToolCalls,
+            )));
+            let adapter = ScriptedAdapter::new(vec![script]);
+            let (registry, approvals, calls) = tool_environment();
+            let (outcome, events) = run_scripted_tools(
+                &store,
+                &adapter,
+                registry,
+                approvals,
+                CancellationToken::new(),
+                Some(ToolApprovalDecision::AllowOnce),
+            )
+            .await;
+            assert_eq!(outcome.status, MessageStatus::Error);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(!events
+                .iter()
+                .any(|event| matches!(event, ChatEvent::ToolApprovalRequired { .. })));
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(event, ChatEvent::Done | ChatEvent::Error { .. }))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_while_waiting_for_approval_never_executes_the_tool() {
+        let store = RecordingStore::default();
+        let adapter = ScriptedAdapter::new(vec![vec![
+            Step::Chunk(StreamChunk::ToolCall(ToolCall {
+                id: "call-cancel".into(),
+                name: "mc_test_lookup".into(),
+                arguments: r#"{"query":"cancel"}"#.into(),
+            })),
+            Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls)),
+        ]]);
+        let (registry, approvals, calls) = tool_environment();
+        let cancel = CancellationToken::new();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let emit_sender = sender.clone();
+        let mut request = req();
+        request.tools = registry.definitions_for(&["test.lookup".into()]).unwrap();
+        let future = run_stream_with_tools_retry(
+            &store,
+            &adapter,
+            "assistant-cancel",
+            request,
+            cancel.clone(),
+            None::<fn() -> std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,
+            Some(ToolRunContext {
+                request_id: "request-cancel".into(),
+                conversation_id: "conversation-cancel".into(),
+                enabled_tools: vec!["test.lookup".into()],
+                context_budget_tokens: 24_000,
+                registry,
+                approvals: approvals.clone(),
+                approval_policy: ToolApprovalPolicy::Ask,
+                pinned_search: None,
+                db: None,
+                attachment_excerpts: Vec::new(),
+            }),
+            move |event| {
+                let _ = emit_sender.send(event);
+            },
+        );
+        tokio::pin!(future);
+        let mut saw_approval = false;
+        let outcome = loop {
+            tokio::select! {
+                outcome = &mut future => break outcome,
+                event = receiver.recv() => {
+                    if matches!(event, Some(ChatEvent::ToolApprovalRequired { .. })) {
+                        saw_approval = true;
+                        cancel.cancel();
+                    }
+                }
+            }
+        };
+        assert!(saw_approval);
+        assert_eq!(outcome.status, MessageStatus::Cancelled);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            store.tool_calls.lock().unwrap()[0].status,
+            ToolCallStatus::Cancelled
+        );
     }
 
     // ------------------------------------------------------------ DB tests
@@ -696,8 +4819,8 @@ mod tests {
             &NewProvider {
                 name: "Test".into(),
                 protocol: Protocol::OpenAiChat,
-                base_url: "http://localhost".into(),
-                preset_id: None,
+                base_url: "https://api.openai.com/v1".into(),
+                preset_id: Some("openai".into()),
                 api_key: None,
                 auth_mode: None,
             },
@@ -706,7 +4829,12 @@ mod tests {
         let model = repo::model::add(&conn, &provider.id, "remote-1", "Remote 1").unwrap();
         let creds = InMemoryCredentialStore::new();
         creds.set(&provider.id, "sk-test").unwrap();
-        Fixture { db: Mutex::new(conn), creds, model_id: model.id, provider_id: provider.id }
+        Fixture {
+            db: Mutex::new(conn),
+            creds,
+            model_id: model.id,
+            provider_id: provider.id,
+        }
     }
 
     impl Fixture {
@@ -714,7 +4842,9 @@ mod tests {
             resolve_target(&self.db.lock().unwrap(), &self.creds, &self.model_id)
         }
         fn new_conversation(&self) -> String {
-            repo::conversation::create(&self.db.lock().unwrap(), DEFAULT_TITLE).unwrap().id
+            repo::conversation::create(&self.db.lock().unwrap(), DEFAULT_TITLE)
+                .unwrap()
+                .id
         }
         fn send(&self, conv: &str, content: &str) -> PreparedChat {
             let target = self.target().unwrap();
@@ -726,6 +4856,38 @@ mod tests {
     }
 
     #[test]
+    fn db_memory_summary_injects_without_learning_switch_and_respects_incognito() {
+        let f = fixture();
+        let conv = f.new_conversation();
+        {
+            let conn = f.db.lock().unwrap();
+            assert!(repo::smart::injection_allowed(&conn, &conv));
+            assert!(!repo::smart::learning_allowed(&conn, &conv));
+            repo::memory::create(
+                &conn,
+                &crate::contract::UserMemoryInput {
+                    category: crate::contract::MemoryCategory::CreativeStyle,
+                    content: "用户偏好纯色粗描边插画，避免复杂渐变。".into(),
+                    enabled: Some(false),
+                    send_to_model: Some(false),
+                },
+                Some(&conv),
+            )
+            .unwrap();
+        }
+        let normal = f.send(&conv, "帮我画一张插图");
+        let normal_sys = normal.request.system.as_deref().unwrap_or("");
+        assert!(normal_sys.contains("用户记忆摘要"));
+        assert!(normal_sys.contains("纯色粗描边插画"));
+
+        repo::smart::settings(&f.db.lock().unwrap(), Some(&conv), Some(true)).unwrap();
+        let hidden = f.send(&conv, "再帮我画一张插图");
+        let hidden_sys = hidden.request.system.as_deref().unwrap_or("");
+        assert!(!hidden_sys.contains("用户记忆摘要"));
+        assert!(!hidden_sys.contains("纯色粗描边插画"));
+    }
+
+    #[test]
     fn db_resolve_target_validates_model_provider_and_key() {
         let f = fixture();
         let t = f.target().unwrap();
@@ -733,36 +4895,77 @@ mod tests {
         assert_eq!(t.model.remote_id, "remote-1");
 
         let conn = f.db.lock().unwrap();
-        assert_eq!(resolve_target(&conn, &f.creds, "missing").unwrap_err().kind, ErrorKind::NotFound);
+        assert_eq!(
+            resolve_target(&conn, &f.creds, "missing").unwrap_err().kind,
+            ErrorKind::NotFound
+        );
         f.creds.delete(&f.provider_id).unwrap();
-        assert_eq!(resolve_target(&conn, &f.creds, &f.model_id).unwrap_err().kind, ErrorKind::Auth);
+        assert_eq!(
+            resolve_target(&conn, &f.creds, &f.model_id)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Auth
+        );
         f.creds.set(&f.provider_id, "sk-test").unwrap();
-        let patch = crate::contract::ProviderPatch { enabled: Some(false), ..Default::default() };
+        let patch = crate::contract::ProviderPatch {
+            enabled: Some(false),
+            ..Default::default()
+        };
         repo::provider::update(&conn, &f.provider_id, &patch).unwrap();
-        assert_eq!(resolve_target(&conn, &f.creds, &f.model_id).unwrap_err().kind, ErrorKind::Invalid);
+        assert_eq!(
+            resolve_target(&conn, &f.creds, &f.model_id)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        );
     }
 
     #[tokio::test]
     async fn db_send_streams_and_persists_reply() {
         let f = fixture();
         let conv = f.new_conversation();
-        let p = f.send(&conv, "  What is Rust, the programming language everyone mentions?  ");
+        let p = f.send(
+            &conv,
+            "  What is Rust, the programming language everyone mentions?  ",
+        );
 
         let msgs = f.messages(&conv);
         assert_eq!(msgs.len(), 2);
-        assert_eq!((msgs[0].role, msgs[0].status), (MessageRole::User, MessageStatus::Done));
-        assert_eq!((msgs[1].role, msgs[1].status), (MessageRole::Assistant, MessageStatus::Streaming));
+        assert_eq!(
+            (msgs[0].role, msgs[0].status),
+            (MessageRole::User, MessageStatus::Done)
+        );
+        assert_eq!(
+            (msgs[1].role, msgs[1].status),
+            (MessageRole::Assistant, MessageStatus::Streaming)
+        );
         assert_eq!(msgs[1].model_id.as_deref(), Some(f.model_id.as_str()));
         assert_eq!(p.request.messages.len(), 1);
         assert_eq!(p.request.model, "remote-1");
 
-        let title = repo::conversation::get(&f.db.lock().unwrap(), &conv).unwrap().title;
-        assert_eq!(title, auto_title("What is Rust, the programming language everyone mentions?").unwrap());
+        let title = repo::conversation::get(&f.db.lock().unwrap(), &conv)
+            .unwrap()
+            .title;
+        assert_eq!(
+            title,
+            auto_title("What is Rust, the programming language everyone mentions?").unwrap()
+        );
 
-        let adapter = FakeAdapter::new(vec![delta("A "), delta("language."), Step::Chunk(StreamChunk::Usage(usage(5, 2)))]);
+        let adapter = FakeAdapter::new(vec![
+            delta("A "),
+            delta("language."),
+            Step::Chunk(StreamChunk::Usage(usage(5, 2))),
+        ]);
         let mut events = Vec::new();
-        run_stream(&f.db, &adapter, &p.assistant_message_id, p.request, CancellationToken::new(), |e| events.push(e))
-            .await;
+        run_stream(
+            &f.db,
+            &adapter,
+            &p.assistant_message_id,
+            p.request,
+            CancellationToken::new(),
+            |e| events.push(e),
+        )
+        .await;
         assert_eq!(events.last(), Some(&ChatEvent::Done));
 
         let reply = repo::message::get(&f.db.lock().unwrap(), &p.assistant_message_id).unwrap();
@@ -773,24 +4976,178 @@ mod tests {
         // Second exchange: history includes the reply, title unchanged.
         let p2 = f.send(&conv, "And Go?");
         let roles: Vec<_> = p2.request.messages.iter().map(|m| m.role).collect();
-        assert_eq!(roles, vec![MessageRole::User, MessageRole::Assistant, MessageRole::User]);
-        assert_eq!(repo::conversation::get(&f.db.lock().unwrap(), &conv).unwrap().title, title);
+        assert_eq!(
+            roles,
+            vec![MessageRole::User, MessageRole::Assistant, MessageRole::User]
+        );
+        assert_eq!(
+            repo::conversation::get(&f.db.lock().unwrap(), &conv)
+                .unwrap()
+                .title,
+            title
+        );
+    }
+
+    #[test]
+    fn db_send_uses_session_prompt_override_and_append_mode() {
+        let f = fixture();
+        let conv = f.new_conversation();
+        {
+            let conn = f.db.lock().unwrap();
+            repo::settings::update_runtime_preferences(
+                &conn,
+                &crate::contract::RuntimePreferencesPatch {
+                    global_instructions: Some("Global base".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            repo::conversation::configure(
+                &conn,
+                &conv,
+                SystemPromptMode::Append,
+                Some("Session extra"),
+            )
+            .unwrap();
+        }
+        let appended = f.send(&conv, "Append check");
+        let appended_sys = appended.request.system.as_deref().unwrap_or("");
+        assert!(appended_sys.starts_with("Global base\n\nSession extra"));
+        assert!(appended_sys.contains("Current local device time"));
+
+        repo::conversation::configure(
+            &f.db.lock().unwrap(),
+            &conv,
+            SystemPromptMode::Replace,
+            Some("Session-specific instructions"),
+        )
+        .unwrap();
+        let replaced = f.send(&conv, "Replace check");
+        let replaced_sys = replaced.request.system.as_deref().unwrap_or("");
+        assert!(replaced_sys.starts_with("Session-specific instructions"));
+        assert!(!replaced_sys.contains("Global base"));
+    }
+
+    #[test]
+    fn explicit_empty_session_prompt_disables_global_instructions() {
+        let f = fixture();
+        let conv = f.new_conversation();
+        {
+            let conn = f.db.lock().unwrap();
+            repo::settings::update_runtime_preferences(
+                &conn,
+                &crate::contract::RuntimePreferencesPatch {
+                    global_instructions: Some("Global base".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            repo::conversation::configure(&conn, &conv, SystemPromptMode::Empty, None).unwrap();
+        }
+
+        let prepared = f.send(&conv, "Hello");
+        let sys = prepared.request.system.as_deref().unwrap_or("");
+        assert!(!sys.contains("Global base"));
+        assert!(sys.contains("Current local device time"));
+    }
+
+    #[test]
+    fn trim_context_drops_old_complete_turns_and_keeps_the_current_turn() {
+        let mut request = req();
+        request.messages = vec![
+            ChatMessage {
+                role: MessageRole::User,
+                content: "old ".repeat(6_000),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_call_name: None,
+                images: Vec::new(),
+            },
+            ChatMessage {
+                role: MessageRole::Assistant,
+                content: "old answer".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_call_name: None,
+                images: Vec::new(),
+            },
+            ChatMessage {
+                role: MessageRole::User,
+                content: "最近一轮问题".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_call_name: None,
+                images: Vec::new(),
+            },
+            ChatMessage {
+                role: MessageRole::Assistant,
+                content: "最近一轮回答".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_call_name: None,
+                images: Vec::new(),
+            },
+            ChatMessage {
+                role: MessageRole::User,
+                content: "当前问题".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_call_name: None,
+                images: Vec::new(),
+            },
+        ];
+        trim_context(&mut request, 8_192).unwrap();
+        assert_eq!(request.messages.len(), 3);
+        assert_eq!(request.messages[0].content, "最近一轮问题");
+        assert_eq!(request.messages[1].content, "最近一轮回答");
+        assert_eq!(request.messages[2].content, "当前问题");
+    }
+
+    #[test]
+    fn trim_context_rejects_an_oversized_current_question() {
+        let mut request = req();
+        request.messages = vec![ChatMessage {
+            role: MessageRole::User,
+            content: "x".repeat(20_000),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_call_name: None,
+            images: Vec::new(),
+        }];
+        assert_eq!(
+            trim_context(&mut request, 8_192).unwrap_err().kind,
+            ErrorKind::Invalid
+        );
     }
 
     #[test]
     fn db_custom_title_is_kept() {
         let f = fixture();
-        let conv = repo::conversation::create(&f.db.lock().unwrap(), "My title").unwrap().id;
+        let conv = repo::conversation::create(&f.db.lock().unwrap(), "My title")
+            .unwrap()
+            .id;
         f.send(&conv, "hello");
-        assert_eq!(repo::conversation::get(&f.db.lock().unwrap(), &conv).unwrap().title, "My title");
+        assert_eq!(
+            repo::conversation::get(&f.db.lock().unwrap(), &conv)
+                .unwrap()
+                .title,
+            "My title"
+        );
     }
 
     #[test]
     fn db_zh_default_title_is_auto_titled() {
         let f = fixture();
-        let conv = repo::conversation::create(&f.db.lock().unwrap(), DEFAULT_TITLE_ZH).unwrap().id;
+        let conv = repo::conversation::create(&f.db.lock().unwrap(), DEFAULT_TITLE_ZH)
+            .unwrap()
+            .id;
         f.send(&conv, "  你好，MuseCanvas  ");
-        assert_eq!(repo::conversation::get(&f.db.lock().unwrap(), &conv).unwrap().title, "你好，MuseCanvas");
+        assert_eq!(
+            repo::conversation::get(&f.db.lock().unwrap(), &conv)
+                .unwrap()
+                .title,
+            "你好，MuseCanvas"
+        );
     }
 
     #[test]
@@ -798,9 +5155,35 @@ mod tests {
         let f = fixture();
         let target = f.target().unwrap();
         let conn = f.db.lock().unwrap();
-        assert_eq!(begin_send(&conn, "nope", &target, "hi").unwrap_err().kind, ErrorKind::NotFound);
+        assert_eq!(
+            begin_send(&conn, "nope", &target, "hi").unwrap_err().kind,
+            ErrorKind::NotFound
+        );
         let conv = repo::conversation::create(&conn, DEFAULT_TITLE).unwrap().id;
-        assert_eq!(begin_send(&conn, &conv, &target, "  ").unwrap_err().kind, ErrorKind::Invalid);
+        assert_eq!(
+            begin_send(&conn, &conv, &target, "  ").unwrap_err().kind,
+            ErrorKind::Invalid
+        );
+        assert!(repo::message::list(&conn, &conv).unwrap().is_empty());
+    }
+
+    #[test]
+    fn db_send_rejects_unknown_thinking_before_inserting_messages() {
+        let f = fixture();
+        let target = f.target().unwrap();
+        let conn = f.db.lock().unwrap();
+        let conv = repo::conversation::create(&conn, DEFAULT_TITLE).unwrap().id;
+        let error = begin_send_with_thinking(
+            &conn,
+            &conv,
+            &target,
+            "hello",
+            Some(ThinkingSetting::Effort {
+                value: "high".into(),
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid);
         assert!(repo::message::list(&conn, &conv).unwrap().is_empty());
     }
 
@@ -809,8 +5192,19 @@ mod tests {
         let f = fixture();
         let conv = f.new_conversation();
         let p = f.send(&conv, "hi");
-        let failing = FakeAdapter::new(vec![delta("par"), Step::Fail(AppError::new(ErrorKind::Network, "reset"))]);
-        run_stream(&f.db, &failing, &p.assistant_message_id, p.request, CancellationToken::new(), |_| {}).await;
+        let failing = FakeAdapter::new(vec![
+            delta("par"),
+            Step::Fail(AppError::new(ErrorKind::Network, "reset")),
+        ]);
+        run_stream(
+            &f.db,
+            &failing,
+            &p.assistant_message_id,
+            p.request,
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await;
         let failed = repo::message::get(&f.db.lock().unwrap(), &p.assistant_message_id).unwrap();
         assert_eq!(failed.status, MessageStatus::Error);
         assert_eq!(failed.error.map(|e| e.kind), Some(ErrorKind::Network));
@@ -821,13 +5215,140 @@ mod tests {
         let msgs = f.messages(&conv);
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0].id, p.user_message_id);
-        assert_eq!((msgs[1].id.as_str(), msgs[1].status), (r.assistant_message_id.as_str(), MessageStatus::Streaming));
-        let contents: Vec<_> = r.request.messages.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(
+            (msgs[1].id.as_str(), msgs[1].status),
+            (r.assistant_message_id.as_str(), MessageStatus::Streaming)
+        );
+        let contents: Vec<_> = r
+            .request
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect();
         assert_eq!(contents, vec!["hi"]);
 
         let ok = FakeAdapter::new(vec![delta("hello")]);
-        run_stream(&f.db, &ok, &r.assistant_message_id, r.request, CancellationToken::new(), |_| {}).await;
-        assert_eq!(repo::message::get(&f.db.lock().unwrap(), &r.assistant_message_id).unwrap().status, MessageStatus::Done);
+        run_stream(
+            &f.db,
+            &ok,
+            &r.assistant_message_id,
+            r.request,
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+        assert_eq!(
+            repo::message::get(&f.db.lock().unwrap(), &r.assistant_message_id)
+                .unwrap()
+                .status,
+            MessageStatus::Done
+        );
+    }
+
+    #[tokio::test]
+    async fn stored_edit_target_is_replayed_into_retried_request() {
+use crate::contract::{ArtifactEditTarget, ArtifactEditTargetRef, ArtifactTargetKind};
+
+        let f = fixture();
+        let conv = f.new_conversation();
+        let dir = std::env::temp_dir().join(format!("mc-retry-edit-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc = repo::artifact::create(
+            &f.db.lock().unwrap(),
+            &dir,
+            &conv,
+            crate::contract::ArtifactType::Markdown,
+            "报告",
+            "# 标题\n\n第一段内容\n\n第二段内容",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let edit_target = ArtifactEditTarget {
+            kind: ArtifactTargetKind::WholeDocument,
+            node_id: None,
+            start_line: None,
+            end_line: None,
+            paragraph_index: None,
+            occurrence: None,
+            heading_path: Vec::new(),
+            preview_text: None,
+        };
+        let located = repo::artifact::locate_target_contract(
+            &f.db.lock().unwrap(),
+            &dir,
+            &conv,
+            &doc.id,
+            &doc.version_id,
+            &edit_target,
+        )
+        .unwrap();
+        let reference = ArtifactEditTargetRef {
+            conversation_id: conv.clone(),
+            artifact_id: doc.id.clone(),
+            version_id: doc.version_id.clone(),
+            artifact_title: doc.title.clone(),
+            artifact_type: doc.r#type,
+            target: edit_target,
+            original_hash: located.original_hash.clone(),
+            original_fragment: located.original_fragment.clone(),
+        };
+        let stored = serde_json::to_string(&reference).unwrap();
+        let tools = vec!["artifact.read".to_owned(), "artifact.update".to_owned()];
+
+        let conn = f.db.lock().unwrap();
+        let user = repo::message::insert(
+            &conn,
+            &conv,
+            MessageRole::User,
+            "把第二段改短",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        repo::message::set_edit_target_json(&conn, &user.id, Some(&stored)).unwrap();
+        let failed = repo::message::insert(
+            &conn,
+            &conv,
+            MessageRole::Assistant,
+            "",
+            MessageStatus::Error,
+            Some("m"),
+        )
+        .unwrap();
+
+        // D4: retry replays the stored target note even though the command no longer
+        // receives `edit_target` from the frontend, then replaces the failed reply in place.
+        // NB: `f.target()` borrows the DB mutex, so it must be resolved before locking `conn`.
+        drop(conn);
+        let target = f.target().unwrap();
+        let conn = f.db.lock().unwrap();
+        let (replayed, note) = resolve_stored_edit_target_note(&conn, &dir, &failed.id, &tools)
+            .unwrap()
+            .expect("stored target must be replayed on retry");
+        assert_eq!(replayed, reference);
+        let mut prepared =
+            begin_retry_with_effective_tools(&conn, &failed.id, &target, None, Some(&tools))
+                .unwrap();
+        append_system_note(&mut prepared.request, &note);
+        let system = prepared.request.system.as_deref().unwrap_or("");
+        assert!(system.contains("Targeted edit target selected by the user"));
+        assert!(system.contains(&located.original_hash));
+        assert!(system.contains("第二段内容"));
+        assert_eq!(prepared.user_message_id, user.id);
+        assert!(repo::message::get(&conn, &failed.id).is_err());
+        assert!(repo::message::get(&conn, &prepared.assistant_message_id).is_ok());
+        // The user row keeps the stored target so a later retry can replay it again.
+        assert_eq!(
+            repo::message::get_edit_target_json(&conn, &user.id).unwrap(),
+            Some(stored)
+        );
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -843,18 +5364,1999 @@ mod tests {
             c2.cancel();
         });
         let mut events = Vec::new();
-        run_stream(&f.db, &slow, &p.assistant_message_id, p.request, cancel, |e| events.push(e)).await;
+        run_stream(
+            &f.db,
+            &slow,
+            &p.assistant_message_id,
+            p.request,
+            cancel,
+            |e| events.push(e),
+        )
+        .await;
         assert_eq!(events.last(), Some(&ChatEvent::Done));
         let msg = repo::message::get(&f.db.lock().unwrap(), &p.assistant_message_id).unwrap();
-        assert_eq!((msg.content.as_str(), msg.status), ("so far", MessageStatus::Cancelled));
+        assert_eq!(
+            (msg.content.as_str(), msg.status),
+            ("so far", MessageStatus::Cancelled)
+        );
 
         let target = f.target().unwrap();
         let conn = f.db.lock().unwrap();
         // A user message cannot be retried.
-        assert_eq!(begin_retry(&conn, &p.user_message_id, &target).unwrap_err().kind, ErrorKind::Invalid);
+        assert_eq!(
+            begin_retry(&conn, &p.user_message_id, &target)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        );
         let r = begin_retry(&conn, &p.assistant_message_id, &target).unwrap();
-        // A streaming (not failed) reply cannot be retried.
-        assert_eq!(begin_retry(&conn, &r.assistant_message_id, &target).unwrap_err().kind, ErrorKind::Invalid);
-        assert_eq!(begin_retry(&conn, "missing", &target).unwrap_err().kind, ErrorKind::NotFound);
+        // A reply whose stream task is still alive in this process cannot be retried.
+        let active = ActiveStreamGuard::new(&r.assistant_message_id);
+        assert_eq!(
+            begin_retry(&conn, &r.assistant_message_id, &target)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        );
+        drop(active);
+        // Once no live task owns it (e.g. the previous process died mid-stream), a
+        // streaming row is stale and can be regenerated in place.
+        let regenerated = begin_retry(&conn, &r.assistant_message_id, &target).unwrap();
+        let regenerated_row = repo::message::get(&conn, &regenerated.assistant_message_id).unwrap();
+        assert_eq!(regenerated_row.status, MessageStatus::Streaming);
+        assert_eq!(
+            begin_retry(&conn, "missing", &target).unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn attached_sources_stay_out_of_stored_content_and_are_reused_on_retry() {
+        let f = fixture();
+        let conv = f.new_conversation();
+        let target = f.target().unwrap();
+        let sources = vec![AttachedSearchSource {
+            id: "S1".into(),
+            title: "June Sales Brief".into(),
+            url: "https://example.org/june".into(),
+            snippet: "Sales rose 18% YoY.".into(),
+            published_at: Some("2026-12-01".into()),
+            retrieved_at: 1000,
+            provider_id: "exa-1".into(),
+            provider_name: "Exa Work".into(),
+            query: "June auto sales".into(),
+        }];
+        let p = {
+            let conn = f.db.lock().unwrap();
+            begin_send_with_options(
+                &conn,
+                &conv,
+                &target,
+                "总结六月销量",
+                None,
+                Some(&[]),
+                &sources,
+                None,
+            )
+            .unwrap()
+        };
+        // Stored user message stays pure (no English excerpt markers).
+        let stored_user = repo::message::get(&f.db.lock().unwrap(), &p.user_message_id).unwrap();
+        assert_eq!(stored_user.content, "总结六月销量");
+        assert_eq!(stored_user.sources.len(), 1);
+        assert!(p.request.messages.last().unwrap().content.contains("Sales rose 18% YoY."));
+        assert!(p.request.messages.last().unwrap().content.contains("[S1] June Sales Brief"));
+
+        // Fail then retry: saved sources are automatically reused in the retry wire request.
+        let failing = FakeAdapter::new(vec![Step::Fail(AppError::new(ErrorKind::Network, "drop"))]);
+        run_stream(
+            &f.db,
+            &failing,
+            &p.assistant_message_id,
+            p.request,
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+        let retry_prep = begin_retry(&f.db.lock().unwrap(), &p.assistant_message_id, &target).unwrap();
+        assert!(retry_prep.request.messages.last().unwrap().content.contains("Sales rose 18% YoY."));
+    }
+
+    #[test]
+    fn feature_status_matrix_matches_runtime_rules_without_contradictions() {
+        let conn = repo::test_conn();
+        let creds = InMemoryCredentialStore::new();
+        let registry = ToolRegistry::new();
+        let provider = repo::provider::create(
+            &conn,
+            &NewProvider {
+                name: "Codex".into(),
+                protocol: Protocol::OpenAiResponses,
+                base_url: "https://chatgpt.com/backend-api/codex".into(),
+                preset_id: Some("openai-codex".into()),
+                api_key: None,
+                auth_mode: Some(AuthMode::CodexOAuth),
+            },
+        )
+        .unwrap();
+        let codex_model = repo::model::add(&conn, &provider.id, "gpt-5.4", "GPT-5.4").unwrap();
+        let meta_cache = ModelMetaCache::new();
+
+        // Register dummy artifact.create & unpinned web.search descriptor (never defaults to Tavily).
+        crate::tools::web_search::register_unpinned(&registry).unwrap();
+        let dir = std::env::temp_dir().join(format!("mc-status-matrix-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::tools::artifact::register(&registry, Arc::new(Mutex::new(repo::test_conn())), dir.clone()).unwrap();
+
+        let empty_mcp = McpStatusSnapshot { configured_count: 0, connected_count: 0, registered_mcp_tools: vec![] };
+        let disconnected_mcp = McpStatusSnapshot { configured_count: 1, connected_count: 0, registered_mcp_tools: vec![] };
+        let connected_no_tools = McpStatusSnapshot { configured_count: 1, connected_count: 1, registered_mcp_tools: vec!["mcp.srv.echo".into()] };
+
+        // 1. Search OFF + Artifact ON + Global ON + Unknown Codex model -> attemptable
+        repo::settings::update_runtime_preferences(
+            &conn,
+            &crate::contract::RuntimePreferencesPatch {
+                tools_enabled: Some(true),
+                artifact_enabled: Some(true),
+                web_search_mode: Some(WebSearchMode::Off),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let res = resolve_effective_tools_full(&conn, &creds, Some(&meta_cache), &registry, Some(&empty_mcp), &codex_model.id, None).unwrap();
+        let art = res.artifact_status.unwrap();
+        assert_eq!(art.state, FeatureState::Available);
+        assert_eq!(art.label, "可尝试");
+        let ws = res.web_search_status.unwrap();
+        assert_eq!(ws.state, FeatureState::Disabled);
+        assert_eq!(ws.label, "已关闭");
+        assert_eq!(res.mcp_status.unwrap().state, FeatureState::NeedsSetup);
+
+        // 2. Manual search without provider/key -> NeedsSetup (NOT ManualOnly!)
+        repo::settings::update_runtime_preferences(
+            &conn,
+            &crate::contract::RuntimePreferencesPatch {
+                web_search_mode: Some(WebSearchMode::Manual),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let res = resolve_effective_tools_full(&conn, &creds, Some(&meta_cache), &registry, Some(&disconnected_mcp), &codex_model.id, None).unwrap();
+        assert_eq!(res.web_search_status.unwrap().state, FeatureState::NeedsSetup);
+        assert_eq!(res.mcp_status.as_ref().unwrap().state, FeatureState::Disconnected);
+        assert_eq!(res.mcp_status.as_ref().unwrap().label, "未连接");
+
+        // 3. Manual search WITH valid provider & key -> ManualOnly
+        let sp = repo::search::create(&conn, crate::contract::SearchProviderKind::Exa, "Exa Work").unwrap();
+        repo::settings::update_runtime_preferences(
+            &conn,
+            &crate::contract::RuntimePreferencesPatch {
+                default_search_provider_id: Some(sp.id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let res_no_key = resolve_effective_tools_full(&conn, &creds, Some(&meta_cache), &registry, Some(&connected_no_tools), &codex_model.id, None).unwrap();
+        assert_eq!(res_no_key.web_search_status.unwrap().state, FeatureState::NeedsSetup);
+        assert_eq!(res_no_key.mcp_status.unwrap().state, FeatureState::NoEnabledTools);
+
+        creds.set(&sp.credential_ref, "exa-secret").unwrap();
+        let res_manual = resolve_effective_tools_full(&conn, &creds, Some(&meta_cache), &registry, Some(&connected_no_tools), &codex_model.id, None).unwrap();
+        assert_eq!(res_manual.web_search_status.unwrap().state, FeatureState::ManualOnly);
+
+        // 4. Model search WITH key + global ON + Unknown model -> Available ("可尝试")
+        repo::settings::update_runtime_preferences(
+            &conn,
+            &crate::contract::RuntimePreferencesPatch {
+                web_search_mode: Some(WebSearchMode::Model),
+                allowed_tools: Some(vec!["web.search".into(), "mcp.srv.echo".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let res_unknown_attempt = resolve_effective_tools_full(&conn, &creds, Some(&meta_cache), &registry, Some(&connected_no_tools), &codex_model.id, None).unwrap();
+        let ws_unknown = res_unknown_attempt.web_search_status.unwrap();
+        assert_eq!(ws_unknown.state, FeatureState::Available);
+        assert_eq!(ws_unknown.label, "可尝试");
+        let mcp_unknown = res_unknown_attempt.mcp_status.unwrap();
+        assert_eq!(mcp_unknown.state, FeatureState::Available);
+        assert_eq!(mcp_unknown.label, "可尝试");
+
+        // 5. Global switch OFF -> Disabled (even with key & allowed MCP)
+        repo::settings::update_runtime_preferences(
+            &conn,
+            &crate::contract::RuntimePreferencesPatch {
+                tools_enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let res_global_off = resolve_effective_tools_full(&conn, &creds, Some(&meta_cache), &registry, Some(&connected_no_tools), &codex_model.id, None).unwrap();
+        assert_eq!(res_global_off.artifact_status.unwrap().state, FeatureState::Disabled);
+        assert_eq!(res_global_off.web_search_status.unwrap().state, FeatureState::Disabled);
+        assert_eq!(res_global_off.mcp_status.unwrap().state, FeatureState::Disabled);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eligibility_matrix_aligns_ui_status_and_request_tools_across_all_five_model_categories() {
+        let conn = repo::test_conn();
+        let creds = InMemoryCredentialStore::new();
+        let registry = ToolRegistry::new();
+        let meta_cache = ModelMetaCache::new();
+        let dir = std::env::temp_dir().join(format!("mc-five-cats-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tool_db = Arc::new(Mutex::new(repo::test_conn()));
+        crate::tools::artifact::register(&registry, tool_db.clone(), dir.clone()).unwrap();
+        crate::tools::web_search::register_unpinned(&registry).unwrap();
+        crate::tools::task_progress::register(&registry, tool_db).unwrap();
+
+        // Populate third-party catalog with one supported and one unsupported gateway model.
+        let catalog_json = r#"{
+          "custom": {
+            "models": {
+              "cat-tools-yes": { "id": "cat-tools-yes", "name": "Cat Yes", "tool_call": true },
+              "cat-tools-no": { "id": "cat-tools-no", "name": "Cat No", "tool_call": false }
+            }
+          }
+        }"#;
+        let entries =
+            crate::provider::catalog::parse_models_dev_json(catalog_json, repo::now_ms()).unwrap();
+        crate::provider::catalog::replace_catalog(
+            &conn,
+            crate::provider::catalog::CATALOG_SOURCE_MODELS_DEV,
+            &entries,
+        )
+        .unwrap();
+
+        let official = repo::provider::create(
+            &conn,
+            &NewProvider {
+                name: "OpenAI".into(),
+                protocol: Protocol::OpenAiResponses,
+                base_url: "https://api.openai.com/v1".into(),
+                preset_id: Some("openai".into()),
+                api_key: None,
+                auth_mode: Some(AuthMode::ApiKey),
+            },
+        )
+        .unwrap();
+        let gateway = repo::provider::create(
+            &conn,
+            &NewProvider {
+                name: "Gateway".into(),
+                protocol: Protocol::OpenAiChat,
+                base_url: "https://gateway.example/v1".into(),
+                preset_id: None,
+                api_key: None,
+                auth_mode: Some(AuthMode::ApiKey),
+            },
+        )
+        .unwrap();
+        let deepseek = repo::provider::create(
+            &conn,
+            &NewProvider {
+                name: "DeepSeek".into(),
+                protocol: Protocol::OpenAiChat,
+                base_url: "https://api.deepseek.com/v1".into(),
+                preset_id: Some("deepseek".into()),
+                api_key: None,
+                auth_mode: Some(AuthMode::ApiKey),
+            },
+        )
+        .unwrap();
+
+        let m_official = repo::model::add(&conn, &official.id, "gpt-5.4", "GPT-5.4").unwrap();
+        let m_cat_yes = repo::model::add(&conn, &gateway.id, "cat-tools-yes", "Cat Yes").unwrap();
+        let m_unknown = repo::model::add(&conn, &gateway.id, "my-custom-llm", "Custom LLM").unwrap();
+        let m_official_no =
+            repo::model::add(&conn, &deepseek.id, "deepseek-v3.2-speciale", "Speciale").unwrap();
+        let m_cat_no = repo::model::add(&conn, &gateway.id, "cat-tools-no", "Cat No").unwrap();
+        let m_non_chat =
+            repo::model::add(&conn, &official.id, "text-embedding-3-large", "Embedding").unwrap();
+
+        let sp = repo::search::create(&conn, crate::contract::SearchProviderKind::Tavily, "Tavily").unwrap();
+        creds.set(&sp.credential_ref, "tvly-secret").unwrap();
+        repo::settings::update_runtime_preferences(
+            &conn,
+            &crate::contract::RuntimePreferencesPatch {
+                tools_enabled: Some(true),
+                artifact_enabled: Some(true),
+                web_search_mode: Some(WebSearchMode::Model),
+                default_search_provider_id: Some(sp.id.clone()),
+                allowed_tools: Some(vec![
+                    "artifact.create".into(),
+                    "web.search".into(),
+                    "mcp.srv.echo".into(),
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mcp_snap = McpStatusSnapshot {
+            configured_count: 1,
+            connected_count: 1,
+            registered_mcp_tools: vec!["mcp.srv.echo".into()],
+        };
+
+        // 1 & 2: Official supported and third-party catalog supported -> Available ("可用"), tools sent.
+        for model_id in [&m_official.id, &m_cat_yes.id] {
+            let av = resolve_effective_tools_full(
+                &conn,
+                &creds,
+                Some(&meta_cache),
+                &registry,
+                Some(&mcp_snap),
+                model_id,
+                None,
+            )
+            .unwrap();
+            assert!(av.available);
+            assert!(av.blockers.is_empty());
+            assert!(av.artifact_available && av.web_search_available);
+            assert_eq!(av.artifact_status.as_ref().unwrap().state, FeatureState::Available);
+            assert_eq!(av.artifact_status.as_ref().unwrap().label, "可用");
+            assert_eq!(av.web_search_status.as_ref().unwrap().label, "可用");
+            assert_eq!(av.mcp_status.as_ref().unwrap().label, "可用");
+            assert!(!registry.definitions_for(&av.effective_tools).unwrap().is_empty());
+        }
+
+        // 3: Unknown custom model -> Available ("可尝试"), tools sent ONLY when enabled & allowed.
+        let av_unk = resolve_effective_tools_full(
+            &conn,
+            &creds,
+            Some(&meta_cache),
+            &registry,
+            Some(&mcp_snap),
+            &m_unknown.id,
+            None,
+        )
+        .unwrap();
+        assert!(av_unk.available);
+        assert!(av_unk.blockers.is_empty());
+        assert_eq!(av_unk.artifact_status.as_ref().unwrap().state, FeatureState::Available);
+        assert_eq!(av_unk.artifact_status.as_ref().unwrap().label, "可尝试");
+        assert_eq!(av_unk.web_search_status.as_ref().unwrap().label, "可尝试");
+        assert_eq!(av_unk.mcp_status.as_ref().unwrap().label, "可尝试");
+        assert!(!registry.definitions_for(&av_unk.effective_tools).unwrap().is_empty());
+
+        // 4: Explicit unsupported (both official rule and third-party catalog) -> NO tools, text chat intact.
+        for model_id in [&m_official_no.id, &m_cat_no.id] {
+            let av = resolve_effective_tools_full(
+                &conn,
+                &creds,
+                Some(&meta_cache),
+                &registry,
+                Some(&mcp_snap),
+                model_id,
+                None,
+            )
+            .unwrap();
+            assert!(!av.available);
+            assert!(av.effective_tools.is_empty());
+            assert!(av.blockers.iter().any(|b| b.code == "model_unsupported"));
+            assert_eq!(av.artifact_status.as_ref().unwrap().state, FeatureState::Unsupported);
+            assert_eq!(av.web_search_status.as_ref().unwrap().state, FeatureState::ManualOnly);
+            assert_eq!(av.mcp_status.as_ref().unwrap().state, FeatureState::Unsupported);
+        }
+
+        // 5: Non-chat model -> NO tools, explicitly flagged non_chat_model.
+        let av_nc = resolve_effective_tools_full(
+            &conn,
+            &creds,
+            Some(&meta_cache),
+            &registry,
+            Some(&mcp_snap),
+            &m_non_chat.id,
+            None,
+        )
+        .unwrap();
+        assert!(!av_nc.available);
+        assert!(av_nc.effective_tools.is_empty());
+        assert!(av_nc.blockers.iter().any(|b| b.code == "non_chat_model"));
+        assert_eq!(av_nc.artifact_status.as_ref().unwrap().label, "非对话模型");
+        assert_eq!(av_nc.web_search_status.as_ref().unwrap().label, "非对话模型");
+        assert_eq!(av_nc.mcp_status.as_ref().unwrap().label, "非对话模型");
+
+        // 6: Empty allowlist MUST produce zero effective_tools even when task.plan is registered.
+        repo::settings::update_runtime_preferences(
+            &conn,
+            &crate::contract::RuntimePreferencesPatch {
+                artifact_enabled: Some(false),
+                web_search_mode: Some(WebSearchMode::Off),
+                allowed_tools: Some(Vec::new()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let av_empty = resolve_effective_tools_full(
+            &conn,
+            &creds,
+            Some(&meta_cache),
+            &registry,
+            Some(&mcp_snap),
+            &m_unknown.id,
+            None,
+        )
+        .unwrap();
+        assert!(!av_empty.available);
+        assert!(av_empty.effective_tools.is_empty());
+        assert!(av_empty.blockers.iter().any(|b| b.code == "no_allowed_tools"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tool_rejection_auth_ratelimit_timeout_never_resend_and_surface_accurate_errors() {
+        let (registry, approvals, _calls) = tool_environment();
+        let tool_defs = registry.definitions_for(&["test.lookup".into()]).unwrap();
+
+        // 1. Server explicitly rejects tool parameters -> clear Chinese guidance, single request (no auto-retry).
+        let store1 = RecordingStore::default();
+        let adapter1 = ScriptedAdapter::new(vec![vec![Step::Fail(AppError::new(
+            ErrorKind::Provider,
+            "HTTP 400: This model does not support tools parameter",
+        ))]]);
+        let mut req1 = req();
+        req1.tools = tool_defs.clone();
+        let out1 = run_stream_with_tools_retry(
+            &store1,
+            &adapter1,
+            "msg-tool-reject",
+            req1,
+            CancellationToken::new(),
+            None::<fn() -> std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,
+            Some(ToolRunContext {
+                request_id: "req-reject".into(),
+                conversation_id: "conv-1".into(),
+                enabled_tools: vec!["test.lookup".into()],
+                context_budget_tokens: 24_000,
+                registry: registry.clone(),
+                approvals: approvals.clone(),
+                approval_policy: ToolApprovalPolicy::Ask,
+                pinned_search: None,
+                db: None,
+                attachment_excerpts: Vec::new(),
+            }),
+            |_| {},
+        )
+        .await;
+        assert_eq!(adapter1.seen.lock().unwrap().len(), 1, "must never auto-resend on tool rejection");
+        assert_eq!(out1.status, MessageStatus::Error);
+        let err1 = out1.error.unwrap();
+        assert_eq!(err1.kind, ErrorKind::Provider);
+        assert!(err1.message.contains("关闭工具"));
+        assert!(err1.message.contains("切换支持工具的模型"));
+        assert!(err1.message.contains("does not support tools"));
+
+        // 2. 401 Auth, 429 RateLimit, Timeout Network -> preserved verbatim, single request only.
+        for (kind, raw_msg) in [
+            (ErrorKind::Auth, "HTTP 401: invalid api key"),
+            (ErrorKind::RateLimit, "HTTP 429: rate limit exceeded"),
+            (ErrorKind::Network, "request timed out: deadline elapsed"),
+        ] {
+            let store = RecordingStore::default();
+            let adapter = ScriptedAdapter::new(vec![vec![Step::Fail(AppError::new(kind, raw_msg))]]);
+            let mut r = req();
+            r.tools = tool_defs.clone();
+            let out = run_stream_with_tools_retry(
+                &store,
+                &adapter,
+                "msg-err",
+                r,
+                CancellationToken::new(),
+                None::<fn() -> std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,
+                None,
+                |_| {},
+            )
+            .await;
+            assert_eq!(adapter.seen.lock().unwrap().len(), 1);
+            assert_eq!(out.status, MessageStatus::Error);
+            let err = out.error.unwrap();
+            assert_eq!(err.kind, kind);
+            assert_eq!(err.message, raw_msg);
+        }
+    }
+
+    #[tokio::test]
+    async fn approval_policy_allow_executes_without_prompt_and_deny_blocks_runtime() {
+        let store = RecordingStore::default();
+        let (registry, approvals, calls) = tool_environment();
+        let adapter = ScriptedAdapter::new(vec![
+            vec![
+                Step::Chunk(StreamChunk::ToolCall(ToolCall {
+                    id: "call-auto".into(),
+                    name: "mc_test_lookup".into(),
+                    arguments: r#"{"query":"auto"}"#.into(),
+                })),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls)),
+            ],
+            vec![
+                delta("auto-done"),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::Stop)),
+            ],
+        ]);
+        let mut request = req();
+        request.tools = registry.definitions_for(&["test.lookup".into()]).unwrap();
+        let mut events = Vec::new();
+        let outcome = run_stream_with_tools_retry(
+            &store,
+            &adapter,
+            "assistant-auto",
+            request,
+            CancellationToken::new(),
+            None::<fn() -> std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,
+            Some(ToolRunContext {
+                request_id: "req-auto".into(),
+                conversation_id: "conv-auto".into(),
+                enabled_tools: vec!["test.lookup".into()],
+                context_budget_tokens: 24_000,
+                registry: registry.clone(),
+                approvals: approvals.clone(),
+                approval_policy: ToolApprovalPolicy::Allow,
+                pinned_search: None,
+                db: None,
+                attachment_excerpts: Vec::new(),
+            }),
+            |ev| events.push(ev),
+        )
+        .await;
+        assert_eq!(outcome.status, MessageStatus::Done);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, ChatEvent::ToolApprovalRequired { .. })));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ChatEvent::ToolStatus {
+                status: ToolCallStatus::Completed,
+                ..
+            }
+        )));
+
+        // Defense-in-depth: Deny policy rejects at runtime without executing or prompting.
+        let store_deny = RecordingStore::default();
+        let adapter_deny = ScriptedAdapter::new(vec![
+            vec![
+                Step::Chunk(StreamChunk::ToolCall(ToolCall {
+                    id: "call-deny".into(),
+                    name: "mc_test_lookup".into(),
+                    arguments: r#"{"query":"deny"}"#.into(),
+                })),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls)),
+            ],
+            vec![
+                delta("denied-reply"),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::Stop)),
+            ],
+        ]);
+        let mut req_deny = req();
+        req_deny.tools = registry.definitions_for(&["test.lookup".into()]).unwrap();
+        let mut deny_events = Vec::new();
+        let deny_outcome = run_stream_with_tools_retry(
+            &store_deny,
+            &adapter_deny,
+            "assistant-deny",
+            req_deny,
+            CancellationToken::new(),
+            None::<fn() -> std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,
+            Some(ToolRunContext {
+                request_id: "req-deny".into(),
+                conversation_id: "conv-deny".into(),
+                enabled_tools: vec!["test.lookup".into()],
+                context_budget_tokens: 24_000,
+                registry,
+                approvals,
+                approval_policy: ToolApprovalPolicy::Deny,
+                pinned_search: None,
+                db: None,
+                attachment_excerpts: Vec::new(),
+            }),
+            |ev| deny_events.push(ev),
+        )
+        .await;
+        assert_eq!(deny_outcome.status, MessageStatus::Done);
+        assert_eq!(calls.load(Ordering::SeqCst), 1); // still only 1 call from Allow
+        assert!(!deny_events
+            .iter()
+            .any(|e| matches!(e, ChatEvent::ToolApprovalRequired { .. })));
+        assert!(deny_events.iter().any(|e| matches!(
+            e,
+            ChatEvent::ToolStatus {
+                status: ToolCallStatus::Rejected,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn resolve_effective_tools_respects_session_web_search_toggle_and_deny_policy() {
+        let conn = repo::test_conn();
+        let creds = crate::contract::InMemoryCredentialStore::new();
+        let registry = ToolRegistry::new();
+        let official = repo::provider::create(
+            &conn,
+            &NewProvider {
+                name: "OpenAI".into(),
+                protocol: Protocol::OpenAiResponses,
+                base_url: "https://api.openai.com/v1".into(),
+                preset_id: Some("openai".into()),
+                api_key: None,
+                auth_mode: None,
+            },
+        )
+        .unwrap();
+        let model = repo::model::add(&conn, &official.id, "gpt-5.4", "GPT-5.4").unwrap();
+        let sp = repo::search::create(&conn, crate::contract::SearchProviderKind::Tavily, "Tavily").unwrap();
+        repo::settings::update_runtime_preferences(
+            &conn,
+            &crate::contract::RuntimePreferencesPatch {
+                default_search_provider_id: Some(sp.id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        creds.set(&sp.credential_ref, "tvly-key").unwrap();
+        crate::tools::web_search::register_unpinned(&registry).unwrap();
+        let dir = std::env::temp_dir().join(format!("mc-toggle-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::tools::artifact::register(&registry, Arc::new(Mutex::new(repo::test_conn())), dir.clone()).unwrap();
+
+        let on = resolve_effective_tools_with_options(
+            &conn,
+            &creds,
+            None,
+            &registry,
+            None,
+            &model.id,
+            None,
+            Some(true),
+            Some(ToolApprovalPolicy::Ask),
+        )
+        .unwrap();
+        assert!(on.web_search_available);
+        assert!(on.effective_tools.iter().any(|t| t == "web.search"));
+
+        let off = resolve_effective_tools_with_options(
+            &conn,
+            &creds,
+            None,
+            &registry,
+            None,
+            &model.id,
+            None,
+            Some(false),
+            Some(ToolApprovalPolicy::Ask),
+        )
+        .unwrap();
+        assert!(!off.web_search_available);
+        assert!(off.artifact_available);
+        assert!(!off.blockers.iter().any(|b| b.code == "web_search_disabled"));
+        assert_eq!(off.web_search_status.unwrap().state, FeatureState::Disabled);
+
+        let denied = resolve_effective_tools_with_options(
+            &conn,
+            &creds,
+            None,
+            &registry,
+            None,
+            &model.id,
+            None,
+            Some(true),
+            Some(ToolApprovalPolicy::Deny),
+        )
+        .unwrap();
+        assert!(!denied.available);
+        assert!(denied.effective_tools.is_empty());
+        assert!(denied.blockers.iter().any(|b| b.code == "policy_denied"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn streams_reasoning_persists_to_sqlite_and_computes_tps() {
+        let conn = Arc::new(Mutex::new(repo::test_conn()));
+        let conv = repo::conversation::create(&conn.lock().unwrap(), "TPS").unwrap();
+        let msg = repo::message::insert(
+            &conn.lock().unwrap(),
+            &conv.id,
+            MessageRole::Assistant,
+            "",
+            MessageStatus::Streaming,
+            None,
+        )
+        .unwrap();
+
+        let adapter = FakeAdapter::new(vec![
+            Step::Chunk(StreamChunk::ReasoningDelta("Plan A. ".into())),
+            Step::Sleep(Duration::from_millis(80)),
+            Step::Chunk(StreamChunk::ReasoningDelta("Plan B.".into())),
+            Step::Chunk(StreamChunk::Delta("Final answer".into())),
+            Step::Sleep(Duration::from_millis(80)),
+            Step::Chunk(StreamChunk::Usage(Usage {
+                input_tokens: 10,
+                output_tokens: 40,
+                reasoning_tokens: Some(15),
+                ..Default::default()
+            })),
+        ]);
+        let mut events = Vec::new();
+        let outcome = run_stream(
+            conn.as_ref(),
+            &adapter,
+            &msg.id,
+            req(),
+            CancellationToken::new(),
+            |e| events.push(e),
+        )
+        .await;
+
+        assert_eq!(outcome.status, MessageStatus::Done);
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, ChatEvent::ReasoningDelta { text } if text == "Plan A. ")));
+        let persisted = repo::message::get(&conn.lock().unwrap(), &msg.id).unwrap();
+        assert_eq!(persisted.content, "Final answer");
+        assert_eq!(persisted.reasoning_content.as_deref(), Some("Plan A. Plan B."));
+        let u = persisted.usage.expect("usage persisted");
+        assert_eq!(u.input_tokens, 10);
+        assert_eq!(u.output_tokens, 40);
+        assert_eq!(u.reasoning_tokens, Some(15));
+        let duration_ms = u.duration_ms.expect("duration_ms computed");
+        assert!(duration_ms >= 100, "expected >= 100ms, got {duration_ms}");
+        let tps = u.tps.expect("tps computed");
+        assert!(tps > 10.0 && tps < 1000.0, "unexpected tps: {tps}");
+        assert_eq!(
+            persisted.blocks,
+            vec![
+                MessageBlock::Thinking {
+                    text: "Plan A. Plan B.".into()
+                },
+                MessageBlock::Text {
+                    text: "Final answer".into()
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn artifact_retry_after_invalid_fields_commits_only_corrected_draft() {
+        let conn=Arc::new(Mutex::new(repo::test_conn()));
+        let conv=repo::conversation::create(&conn.lock().unwrap(),"retry").unwrap();
+        let msg=repo::message::insert(&conn.lock().unwrap(),&conv.id,MessageRole::Assistant,"",MessageStatus::Streaming,None).unwrap();
+        let registry=Arc::new(ToolRegistry::new());
+        let dir=std::env::temp_dir().join(repo::new_id());
+        crate::tools::artifact::register(&registry,conn.clone(),dir.clone()).unwrap();
+        let enabled_tools=vec!["artifact.create".to_string()];
+        let mut request=req();
+        request.tools=registry.definitions_for(&enabled_tools).unwrap();
+        let make=|id:&str, delta:Value|{
+            let spec=serde_json::json!({"schemaVersion":2,"layout":{"id":"page","type":"Page","children":[{"ref":"m"}]},"components":{"m":{"type":"Metric","name":"Sales","props":{"label":"Sales","value":1,"delta":delta}}},"tray":[]});
+            vec![Step::Chunk(StreamChunk::ToolCall(ToolCall{id:id.into(),name:"mc_artifact_create".into(),
+                arguments:serde_json::json!({"type":"composition","title":"Report","content":spec}).to_string()})),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls))]
+        };
+        let adapter=ScriptedAdapter::new(vec![make("bad",serde_json::json!(42)),make("fixed",serde_json::json!("+42%")),vec![Step::Chunk(StreamChunk::Delta("ok".into())),Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::Stop))]]);
+        let runtime=ToolRunContext{conversation_id:conv.id.clone(),request_id:repo::new_id(),registry,approvals:tool_environment().1,enabled_tools,context_budget_tokens:16000,pinned_search:None,db:None,attachment_excerpts:vec![],approval_policy:ToolApprovalPolicy::Allow};
+        let outcome=run_stream_with_tools_and_images(conn.as_ref(),&adapter,&msg.id,request,vec![],CancellationToken::new(),None::<fn()->std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,Some(runtime),|_|{}).await;
+        assert_eq!(outcome.status,MessageStatus::Done);
+        let seen=adapter.seen.lock().unwrap();
+        let hint=&seen[1].messages.last().unwrap().content;
+        assert!(hint.contains("delta") && hint.contains("string"),"{hint}");
+        let db=conn.lock().unwrap();
+        let saved=repo::message::get(&db,&msg.id).unwrap();
+        let failure=&saved.tool_calls[0];
+        assert!(!failure.side_effect_committed && !failure.outcome_uncertain);
+        assert!(!failure.summary.contains("delta") && failure.summary.contains("数据"));
+        assert_eq!(repo::artifact::list(&db,&conv.id).unwrap().len(),1);
+    }
+
+    #[tokio::test]
+    async fn composition_drafts_ask_once_before_commit_and_deny_saves_nothing() {
+        let conn=Arc::new(Mutex::new(repo::test_conn()));
+        let conv=repo::conversation::create(&conn.lock().unwrap(),"ask").unwrap();
+        let registry=Arc::new(ToolRegistry::new());
+        let dir=std::env::temp_dir().join(repo::new_id());
+        crate::tools::artifact::register(&registry,conn.clone(),dir.clone()).unwrap();
+        let spec=serde_json::json!({"schemaVersion":2,"layout":{"id":"page","type":"Page","children":[{"ref":"m"}]},"components":{"m":{"type":"Metric","name":"Sales","props":{"label":"Sales","value":1}}},"tray":[]});
+        let run=|decision:ToolApprovalDecision|{
+            let conn=conn.clone();
+            let registry=registry.clone();
+            let approvals=tool_environment().1;
+            let conv=conv.id.clone();
+            let spec=spec.clone();
+            async move {
+                let msg=repo::message::insert(&conn.lock().unwrap(),&conv,MessageRole::Assistant,"",MessageStatus::Streaming,None).unwrap();
+                let msg_id=msg.id.clone();
+                let adapter=ScriptedAdapter::new(vec![
+                    vec![Step::Chunk(StreamChunk::ToolCall(ToolCall{id:"c1".into(),name:"mc_artifact_create".into(),arguments:serde_json::json!({"type":"composition","title":"Report","content":spec}).to_string()})),Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls))],
+                    vec![Step::Chunk(StreamChunk::Delta("ready".into())),Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::Stop))]]);
+                let mut request=req();
+                request.tools=registry.definitions_for(&["artifact.create".into()]).unwrap();
+                let runtime=ToolRunContext{conversation_id:conv.clone(),request_id:repo::new_id(),registry,approvals:approvals.clone(),enabled_tools:vec!["artifact.create".into()],context_budget_tokens:16000,pinned_search:None,db:None,attachment_excerpts:vec![],approval_policy:ToolApprovalPolicy::Ask};
+                let (sender,mut receiver)=tokio::sync::mpsc::unbounded_channel();
+                let fut=run_stream_with_tools_and_images(conn.as_ref(),&adapter,&msg_id,request,vec![],CancellationToken::new(),None::<fn()->std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,Some(runtime),move|event|{let _=sender.send(event);});
+                tokio::pin!(fut);
+                let mut prompts=vec![];
+                let outcome=loop{
+                    tokio::select!{
+                        outcome=&mut fut=>break outcome,
+                        event=receiver.recv()=>{
+                            let Some(event)=event else {continue};
+                            if let ChatEvent::ToolApprovalRequired{request_id,call_id,approval_id,tool_name,..}=event {
+                                prompts.push(tool_name);
+                                approvals.resolve(&request_id,&call_id,&approval_id,decision).unwrap();
+                            }
+                        }
+                    }
+                };
+                (outcome,msg_id.clone(),prompts)
+            }
+        };
+        let (outcome,_,prompts)=run(ToolApprovalDecision::AllowOnce).await;
+        assert_eq!(outcome.status,MessageStatus::Done);
+        // Staging is side-effect free, so the only prompt is the single save confirmation.
+        assert_eq!(prompts,vec!["artifact.commit".to_string()]);
+        assert_eq!(repo::artifact::list(&conn.lock().unwrap(),&conv.id).unwrap().len(),1);
+        let (outcome,denied,prompts)=run(ToolApprovalDecision::Deny).await;
+        assert_eq!(outcome.status,MessageStatus::Done);
+        assert_eq!(prompts,vec!["artifact.commit".to_string()]);
+        assert_eq!(repo::artifact::list(&conn.lock().unwrap(),&conv.id).unwrap().len(),1);
+        let saved=repo::message::get(&conn.lock().unwrap(),&denied).unwrap();
+        assert_eq!(saved.tool_calls[0].status,ToolCallStatus::Rejected);
+        assert!(!saved.tool_calls[0].side_effect_committed);
+        let _=std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn guide_gate_flow_blocks_then_allows_the_unchanged_retry_without_prompting_for_the_guide() {
+        let conn=Arc::new(Mutex::new(repo::test_conn()));
+        let conv=repo::conversation::create(&conn.lock().unwrap(),"gate").unwrap();
+        let registry=Arc::new(ToolRegistry::new());
+        let dir=std::env::temp_dir().join(repo::new_id());
+        crate::tools::artifact::register_guarded(&registry,conn.clone(),dir.clone()).unwrap();
+        let msg=repo::message::insert(&conn.lock().unwrap(),&conv.id,MessageRole::Assistant,"",MessageStatus::Streaming,None).unwrap();
+        let create_args=serde_json::json!({"type":"markdown","title":"Notes","content":"# Notes\n\nBody"}).to_string();
+        let call=|id:&str,name:&str,args:String|vec![Step::Chunk(StreamChunk::ToolCall(ToolCall{id:id.into(),name:name.into(),arguments:args})),Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls))];
+        let adapter=ScriptedAdapter::new(vec![
+            call("c1","mc_artifact_create",create_args.clone()),
+            call("c2","mc_artifact_guide",serde_json::json!({"type":"markdown"}).to_string()),
+            call("c3","mc_artifact_create",create_args),
+            vec![Step::Chunk(StreamChunk::Delta("done".into())),Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::Stop))]]);
+        let enabled=crate::tools::artifact::with_guide_tool(&registry,vec!["artifact.create".into()]);
+        assert!(enabled.iter().any(|t|t=="artifact.guide"));
+        let mut request=req();
+        request.tools=registry.definitions_for(&enabled).unwrap();
+        let approvals=tool_environment().1;
+        let runtime=ToolRunContext{conversation_id:conv.id.clone(),request_id:repo::new_id(),registry:registry.clone(),approvals:approvals.clone(),enabled_tools:enabled,context_budget_tokens:16000,pinned_search:None,db:None,attachment_excerpts:vec![],approval_policy:ToolApprovalPolicy::Ask};
+        let (sender,mut receiver)=tokio::sync::mpsc::unbounded_channel();
+        let fut=run_stream_with_tools_and_images(conn.as_ref(),&adapter,&msg.id,request,vec![],CancellationToken::new(),None::<fn()->std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,Some(runtime),move|event|{let _=sender.send(event);});
+        tokio::pin!(fut);
+        let mut prompts=vec![];
+        let outcome=loop{
+            tokio::select!{
+                outcome=&mut fut=>break outcome,
+                event=receiver.recv()=>{
+                    let Some(event)=event else {continue};
+                    if let ChatEvent::ToolApprovalRequired{request_id,call_id,approval_id,tool_name,..}=event {
+                        prompts.push(tool_name);
+                        approvals.resolve(&request_id,&call_id,&approval_id,ToolApprovalDecision::AllowOnce).unwrap();
+                    }
+                }
+            }
+        };
+        assert_eq!(outcome.status,MessageStatus::Done);
+        // The blocked create never reached approval, the guide needs none, the retried create asks once.
+        assert_eq!(prompts,vec!["artifact.create".to_string()]);
+        let seen=adapter.seen.lock().unwrap();
+        let hint=&seen[1].messages.last().unwrap().content;
+        assert!(hint.contains("artifact.guide") && hint.contains("markdown"),"{hint}");
+        let db=conn.lock().unwrap();
+        assert_eq!(repo::artifact::list(&db,&conv.id).unwrap().len(),1);
+        let saved=repo::message::get(&db,&msg.id).unwrap();
+        assert_eq!(saved.tool_calls.len(),3);
+        assert_eq!(saved.tool_calls[0].status,ToolCallStatus::Failed);
+        assert!(!saved.tool_calls[0].outcome_uncertain);
+        assert_eq!(saved.tool_calls[1].tool_name,"artifact.guide");
+        assert_eq!(saved.tool_calls[1].status,ToolCallStatus::Completed);
+        assert_eq!(saved.tool_calls[2].status,ToolCallStatus::Completed);
+        let _=std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn interleaved_thinking_with_tools_and_text_preserves_exact_block_order() {
+        let conn = Arc::new(Mutex::new(repo::test_conn()));
+        let conv = repo::conversation::create(&conn.lock().unwrap(), "Interleaved").unwrap();
+        let msg = repo::message::insert(
+            &conn.lock().unwrap(),
+            &conv.id,
+            MessageRole::Assistant,
+            "",
+            MessageStatus::Streaming,
+            None,
+        )
+        .unwrap();
+
+        let adapter = ScriptedAdapter::new(vec![
+            vec![
+                Step::Chunk(StreamChunk::ReasoningDelta("First thought".into())),
+                Step::Chunk(StreamChunk::ToolCall(ToolCall {
+                    id: "call-interleaved-1".into(),
+                    name: "mc_test_lookup".into(),
+                    arguments: r#"{"query":"weather"}"#.into(),
+                })),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls)),
+            ],
+            vec![
+                Step::Chunk(StreamChunk::ReasoningDelta("Second thought".into())),
+                Step::Chunk(StreamChunk::Delta("Part 1. ".into())),
+                Step::Chunk(StreamChunk::ReasoningDelta("Third thought".into())),
+                Step::Chunk(StreamChunk::Delta("Part 2.".into())),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::Stop)),
+            ],
+        ]);
+        let (registry, approvals, _calls) = tool_environment();
+        let mut request = req();
+        request.tools = registry.definitions_for(&["test.lookup".to_owned()]).unwrap();
+        let tool_runtime = ToolRunContext {
+            conversation_id: conv.id.clone(),
+            request_id: "req-interleaved".into(),
+            registry,
+            approvals,
+            enabled_tools: vec!["test.lookup".into()],
+            context_budget_tokens: 16_000,
+            pinned_search: None,
+            db: None,
+            attachment_excerpts: Vec::new(),
+            approval_policy: ToolApprovalPolicy::Allow,
+        };
+
+        let outcome = run_stream_with_tools_and_images(
+            conn.as_ref(),
+            &adapter,
+            &msg.id,
+            request,
+            Vec::new(),
+            CancellationToken::new(),
+            None::<fn() -> std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,
+            Some(tool_runtime),
+            |_| {},
+        )
+        .await;
+
+        assert_eq!(outcome.status, MessageStatus::Done);
+        let persisted = repo::message::get(&conn.lock().unwrap(), &msg.id).unwrap();
+        assert_eq!(persisted.content, "Part 1. Part 2.");
+        assert_eq!(
+            persisted.reasoning_content.as_deref(),
+            Some("First thought\n\nSecond thought\n\nThird thought")
+        );
+        assert_eq!(
+            persisted.blocks,
+            vec![
+                MessageBlock::Thinking {
+                    text: "First thought".into()
+                },
+                MessageBlock::ToolCall {
+                    call_id: "call-interleaved-1".into()
+                },
+                MessageBlock::Thinking {
+                    text: "Second thought".into()
+                },
+                MessageBlock::Text {
+                    text: "Part 1. ".into()
+                },
+                MessageBlock::Thinking {
+                    text: "Third thought".into()
+                },
+                MessageBlock::Text {
+                    text: "Part 2.".into()
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_failure_preserves_prior_thinking_blocks_and_allows_retry_for_read_only_tools() {
+        struct FailingWebSearch;
+
+        #[async_trait]
+        impl crate::tools::web_search::SearchProvider for FailingWebSearch {
+            fn id(&self) -> &'static str {
+                "tavily"
+            }
+
+            async fn search(
+                &self,
+                _query: &crate::tools::web_search::SearchQuery,
+                _cancel: CancellationToken,
+            ) -> AppResult<crate::contract::WebSearchResult> {
+                Err(AppError::new(
+                    ErrorKind::RateLimit,
+                    "Tavily search rate limit was reached",
+                ))
+            }
+        }
+
+        let conn = Arc::new(Mutex::new(repo::test_conn()));
+        let provider = repo::provider::create(
+            &conn.lock().unwrap(),
+            &NewProvider {
+                name: "OpenAI".into(),
+                protocol: Protocol::OpenAiChat,
+                base_url: "https://api.openai.com/v1".into(),
+                preset_id: Some("openai".into()),
+                api_key: None,
+                auth_mode: None,
+            },
+        )
+        .unwrap();
+        let model =
+            repo::model::add(&conn.lock().unwrap(), &provider.id, "gpt-4o", "GPT-4o").unwrap();
+        let conv = repo::conversation::create(&conn.lock().unwrap(), "Search fail").unwrap();
+        let _user = repo::message::insert(
+            &conn.lock().unwrap(),
+            &conv.id,
+            MessageRole::User,
+            "帮我搜一下最新数据",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        let msg = repo::message::insert(
+            &conn.lock().unwrap(),
+            &conv.id,
+            MessageRole::Assistant,
+            "",
+            MessageStatus::Streaming,
+            Some(&model.id),
+        )
+        .unwrap();
+
+        let registry = Arc::new(ToolRegistry::new());
+        crate::tools::web_search::register_unpinned(&registry).unwrap();
+        let enabled_tools = vec!["web.search".to_owned()];
+        let mut request = req();
+        request.tools = registry.definitions_for(&enabled_tools).unwrap();
+
+        let adapter = ScriptedAdapter::new(vec![
+            vec![
+                Step::Chunk(StreamChunk::ReasoningDelta("先思考检索关键词".into())),
+                Step::Chunk(StreamChunk::ToolCall(ToolCall {
+                    id: "call-search-1".into(),
+                    name: "mc_web_search".into(),
+                    arguments: r#"{"query":"2026 Q4 report"}"#.into(),
+                })),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls)),
+            ],
+            vec![Step::Fail(AppError::new(
+                ErrorKind::Provider,
+                "upstream failed after tool",
+            ))],
+        ]);
+
+        let pinned = PinnedSearchProvider {
+            id: "sp-1".into(),
+            kind: crate::contract::SearchProviderKind::Tavily,
+            name: "Tavily".into(),
+            revision: 1,
+            credential_ref: "ref-1".into(),
+        };
+        let tool_runtime = ToolRunContext {
+            conversation_id: conv.id.clone(),
+            request_id: "req-search-fail".into(),
+            registry,
+            approvals: tool_environment().1,
+            enabled_tools,
+            context_budget_tokens: 16_000,
+            pinned_search: Some((pinned, Arc::new(FailingWebSearch))),
+            db: None,
+            attachment_excerpts: Vec::new(),
+            approval_policy: ToolApprovalPolicy::Allow,
+        };
+
+        let outcome = run_stream_with_tools_and_images(
+            conn.as_ref(),
+            &adapter,
+            &msg.id,
+            request,
+            Vec::new(),
+            CancellationToken::new(),
+            None::<fn() -> std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,
+            Some(tool_runtime),
+            |_| {},
+        )
+        .await;
+
+        assert_eq!(outcome.status, MessageStatus::Error);
+        let persisted = repo::message::get(&conn.lock().unwrap(), &msg.id).unwrap();
+        assert_eq!(
+            persisted.reasoning_content.as_deref(),
+            Some("先思考检索关键词")
+        );
+        assert_eq!(
+            persisted.blocks,
+            vec![
+                MessageBlock::Thinking {
+                    text: "先思考检索关键词".into()
+                },
+                MessageBlock::ToolCall {
+                    call_id: "call-search-1".into()
+                },
+            ]
+        );
+        assert_eq!(persisted.tool_calls.len(), 1);
+        let call = &persisted.tool_calls[0];
+        assert_eq!(call.status, ToolCallStatus::Failed);
+        assert!(!call.side_effect_committed);
+        assert!(!call.outcome_uncertain);
+        assert!(call.summary.contains("过于频繁"));
+
+        // Read-only tool failure must not block retrying the failed assistant message.
+        let target = ChatTarget {
+            model,
+            config: ProviderConfig {
+                protocol: Protocol::OpenAiChat,
+                base_url: provider.base_url,
+                api_key: "sk-test".into(),
+                auth_mode: AuthMode::ApiKey,
+                account_id: None,
+            },
+        };
+        let retried = begin_retry(&conn.lock().unwrap(), &msg.id, &target);
+        assert!(retried.is_ok(), "expected retry to succeed: {retried:?}");
+    }
+
+    fn test_target_for(conn: &Connection) -> (ChatTarget, String) {
+        let provider = repo::provider::create(
+            conn,
+            &NewProvider {
+                name: "OpenAI".into(),
+                protocol: Protocol::OpenAiChat,
+                base_url: "https://api.openai.com/v1".into(),
+                preset_id: Some("openai".into()),
+                api_key: None,
+                auth_mode: None,
+            },
+        )
+        .unwrap();
+        let model = repo::model::add(conn, &provider.id, "gpt-4o", "GPT-4o").unwrap();
+        let target = ChatTarget {
+            model: model.clone(),
+            config: ProviderConfig {
+                protocol: Protocol::OpenAiChat,
+                base_url: provider.base_url.clone(),
+                api_key: "sk-test".into(),
+                auth_mode: AuthMode::ApiKey,
+                account_id: None,
+            },
+        };
+        (target, model.id)
+    }
+
+    #[test]
+    fn recover_interrupted_messages_marks_only_stale_assistant_rows_cancelled() {
+        let conn = repo::test_conn();
+        let conv = repo::conversation::create(&conn, "Recover").unwrap();
+        let user = repo::message::insert(
+            &conn,
+            &conv.id,
+            MessageRole::User,
+            "hi",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        let pending = repo::message::insert(
+            &conn,
+            &conv.id,
+            MessageRole::Assistant,
+            "",
+            MessageStatus::Pending,
+            None,
+        )
+        .unwrap();
+        let streaming = repo::message::insert(
+            &conn,
+            &conv.id,
+            MessageRole::Assistant,
+            "partial",
+            MessageStatus::Streaming,
+            None,
+        )
+        .unwrap();
+        let done = repo::message::insert(
+            &conn,
+            &conv.id,
+            MessageRole::Assistant,
+            "ok",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        let errored = repo::message::insert(
+            &conn,
+            &conv.id,
+            MessageRole::Assistant,
+            "bad",
+            MessageStatus::Error,
+            None,
+        )
+        .unwrap();
+
+        let repaired = recover_interrupted_messages(&conn).unwrap();
+        assert_eq!(repaired, 2);
+        assert_eq!(
+            repo::message::get(&conn, &pending.id).unwrap().status,
+            MessageStatus::Cancelled
+        );
+        let streaming_row = repo::message::get(&conn, &streaming.id).unwrap();
+        assert_eq!(streaming_row.status, MessageStatus::Cancelled);
+        assert_eq!(streaming_row.content, "partial");
+        assert_eq!(
+            repo::message::get(&conn, &done.id).unwrap().status,
+            MessageStatus::Done
+        );
+        assert_eq!(
+            repo::message::get(&conn, &errored.id).unwrap().status,
+            MessageStatus::Error
+        );
+        assert_eq!(
+            repo::message::get(&conn, &user.id).unwrap().status,
+            MessageStatus::Done
+        );
+        // Idempotent: a second startup finds nothing left to repair.
+        assert_eq!(recover_interrupted_messages(&conn).unwrap(), 0);
+    }
+
+    #[test]
+    fn context_notes_merge_into_current_user_turn_and_count_toward_budget() {
+        let conn = repo::test_conn();
+        let (target, _model_id) = test_target_for(&conn);
+        let conv = repo::conversation::create(&conn, "Notes").unwrap();
+        let notes = "[已选附件: report.pdf (sha256=abc)]\n第一页内容";
+        let prepared = begin_send_with_notes(
+            &conn,
+            &conv.id,
+            &target,
+            "总结一下",
+            None,
+            Some(&[]),
+            &[],
+            None,
+            Some(notes),
+        )
+        .unwrap();
+        let user_messages: Vec<_> = prepared
+            .request
+            .messages
+            .iter()
+            .filter(|m| m.role == MessageRole::User)
+            .collect();
+        assert_eq!(user_messages.len(), 1, "notes must not become a second user message");
+        assert!(user_messages[0].content.starts_with("总结一下"));
+        assert!(user_messages[0].content.contains("第一页内容"));
+        // The persisted user message stays clean prose without attachment excerpts.
+        let stored = repo::message::get(&conn, &prepared.user_message_id).unwrap();
+        assert_eq!(stored.content, "总结一下");
+
+        // Notes that overflow the conservative context budget fail cleanly and roll back
+        // (no dangling user/assistant rows are left behind).
+        let before = repo::message::list(&conn, &conv.id).unwrap().len();
+        let huge = "x".repeat(1_500_000);
+        let err = begin_send_with_notes(
+            &conn,
+            &conv.id,
+            &target,
+            "再总结",
+            None,
+            Some(&[]),
+            &[],
+            None,
+            Some(&huge),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert_eq!(repo::message::list(&conn, &conv.id).unwrap().len(), before);
+    }
+
+    #[test]
+    fn resolve_edit_target_note_validates_scope_version_hash_and_tools() {
+use crate::contract::{ArtifactEditTarget, ArtifactEditTargetRef, ArtifactTargetKind};
+
+        let conn = repo::test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-edit-target-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conv = repo::conversation::create(&conn, "Edit target").unwrap();
+        let doc = repo::artifact::create(
+            &conn,
+            &dir,
+            &conv.id,
+            crate::contract::ArtifactType::Markdown,
+            "报告",
+            "# 标题\n\n第一段内容\n\n第二段内容",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let target = ArtifactEditTarget {
+            kind: ArtifactTargetKind::WholeDocument,
+            node_id: None,
+            start_line: None,
+            end_line: None,
+            paragraph_index: None,
+            occurrence: None,
+            heading_path: Vec::new(),
+            preview_text: None,
+        };
+        let located = repo::artifact::locate_target_contract(
+            &conn,
+            &dir,
+            &conv.id,
+            &doc.id,
+            &doc.version_id,
+            &target,
+        )
+        .unwrap();
+        let reference = ArtifactEditTargetRef {
+            conversation_id: conv.id.clone(),
+            artifact_id: doc.id.clone(),
+            version_id: doc.version_id.clone(),
+            artifact_title: doc.title.clone(),
+            artifact_type: doc.r#type,
+            target: target.clone(),
+            original_hash: located.original_hash.clone(),
+            original_fragment: located.original_fragment.clone(),
+        };
+        let tools = vec!["artifact.read".to_owned(), "artifact.update".to_owned()];
+
+        let note = resolve_edit_target_note(&conn, &dir, &conv.id, &reference, &tools).unwrap();
+        assert!(note.contains("Targeted edit target selected by the user"));
+        assert!(note.contains(&located.original_hash));
+        assert!(note.contains("第二段内容"));
+
+        // PC-004: the model-facing metadata must parse as JSON and its `target` object must not
+        // contain any null fields (the model copies it verbatim into artifact.update.target, and
+        // the tool schema rejects null for string/integer fields).
+        let note_prefix = "Targeted edit target selected by the user for THIS message (only this fragment should change; do not mention internal IDs in prose):\n";
+        let after_prefix = note.strip_prefix(note_prefix).expect("note must start with the metadata header");
+        let metadata_end = after_prefix.find("\n\nOriginal fragment").expect("note must delimit the metadata block");
+        let metadata: Value = serde_json::from_str(&after_prefix[..metadata_end]).expect("metadata block must be valid JSON");
+        assert_eq!(metadata["artifactId"], doc.id);
+        assert_eq!(metadata["versionId"], doc.version_id);
+        assert_eq!(metadata["originalHash"], located.original_hash);
+        let target_obj = metadata["target"].as_object().expect("target must be an object");
+        assert!(target_obj.values().all(|value| !value.is_null()), "target metadata contained null fields: {target_obj:?}");
+        assert_eq!(target_obj["kind"], "wholeDocument");
+        assert!(note.contains("call artifact.update with artifactId, baseVersionId"));
+        assert!(note.contains("Do not add originalHash"));
+
+        // PC-004 regression for a paragraph-scoped target (nodeId/occurrence are None on the struct
+// and must be omitted from the note's target object; startLine/endLine/paragraphIndex and
+// previewText are Some and must be kept).
+        let paragraph_target = ArtifactEditTarget {
+            kind: ArtifactTargetKind::MarkdownParagraph,
+            start_line: Some(3),
+            end_line: Some(3),
+            paragraph_index: Some(1),
+            heading_path: vec!["标题".to_string()],
+            preview_text: Some("第一段内容".to_string()),
+            ..target.clone()
+        };
+        let located_para = repo::artifact::locate_target_contract(
+            &conn,
+            &dir,
+            &conv.id,
+            &doc.id,
+            &doc.version_id,
+            &paragraph_target,
+        )
+        .expect("line 3 of the test document must be locatable as a markdown paragraph");
+        let paragraph_reference = ArtifactEditTargetRef {
+            target: paragraph_target,
+            original_hash: located_para.original_hash.clone(),
+            original_fragment: located_para.original_fragment.clone(),
+            ..reference.clone()
+        };
+        let paragraph_note = resolve_edit_target_note(&conn, &dir, &conv.id, &paragraph_reference, &tools).unwrap();
+        let paragraph_after = paragraph_note.strip_prefix(note_prefix).unwrap();
+        let paragraph_end = paragraph_after.find("\n\nOriginal fragment").unwrap();
+        let paragraph_metadata: Value = serde_json::from_str(&paragraph_after[..paragraph_end]).unwrap();
+        let paragraph_obj = paragraph_metadata["target"].as_object().unwrap();
+        assert_eq!(paragraph_obj["kind"], "markdownParagraph");
+        assert_eq!(paragraph_obj["startLine"], 3);
+        assert_eq!(paragraph_obj["endLine"], 3);
+        assert!(paragraph_obj.get("paragraphIndex").is_some());
+        assert!(paragraph_obj.values().all(|value| !value.is_null()), "paragraph target metadata contained null fields: {paragraph_obj:?}");
+        assert!(paragraph_obj.get("nodeId").is_none());
+        assert!(paragraph_obj.get("occurrence").is_none());
+        // The note's target object must satisfy the real artifact.update target schema as-is.
+        assert!(!paragraph_note.contains("\":null"));
+        let registry = ToolRegistry::new();
+        crate::tools::artifact::register(
+            &registry,
+            Arc::new(Mutex::new(crate::repo::test_conn())),
+            std::env::temp_dir(),
+        )
+        .unwrap();
+        let update_schema = registry
+            .definitions_for(&["artifact.update".to_owned()])
+            .unwrap()[0]
+            .parameters
+            .clone();
+        let target_schema = &update_schema["properties"]["target"];
+        crate::tools::validate_arguments(
+            &serde_json::json!({
+                "type": "object",
+                "properties": { "target": target_schema.clone() },
+                "required": ["target"],
+                "additionalProperties": false
+            }),
+            &serde_json::json!({ "target": paragraph_metadata["target"].clone() }),
+        )
+        .unwrap();
+
+        // Wrong conversation scope.
+        assert_eq!(
+            resolve_edit_target_note(&conn, &dir, "other-conv", &reference, &tools)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        );
+        // Artifact tools not enabled for this turn.
+        assert_eq!(
+            resolve_edit_target_note(&conn, &dir, &conv.id, &reference, &[])
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        );
+        // Tampered fragment hash.
+        let mut tampered = reference.clone();
+        tampered.original_hash = "deadbeef".into();
+        assert!(resolve_edit_target_note(&conn, &dir, &conv.id, &tampered, &tools)
+            .unwrap_err()
+            .message
+            .contains("发生变化"));
+        // Unlocatable target (line range far outside the document).
+        let mut unlocatable = reference.clone();
+        unlocatable.target = ArtifactEditTarget {
+            kind: ArtifactTargetKind::CodeLines,
+            start_line: Some(999),
+            end_line: Some(1000),
+            ..ArtifactEditTarget {
+                kind: ArtifactTargetKind::CodeLines,
+                node_id: None,
+                start_line: None,
+                end_line: None,
+                paragraph_index: None,
+                occurrence: None,
+                heading_path: Vec::new(),
+                preview_text: None,
+            }
+        };
+        assert!(resolve_edit_target_note(&conn, &dir, &conv.id, &unlocatable, &tools).is_err());
+
+        // After the artifact moves to v2, the old target is rejected as stale before any
+        // message rows are written.
+        repo::artifact::update(
+            &conn,
+            &dir,
+            &doc.id,
+            &doc.version_id,
+            "# 标题\n\n第一段内容\n\n第二段内容（已更新）",
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let stale_err = resolve_edit_target_note(&conn, &dir, &conv.id, &reference, &tools)
+            .unwrap_err();
+        assert_eq!(stale_err.kind, ErrorKind::Invalid);
+        assert!(stale_err.message.contains("新版本"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_stored_edit_target_note_replays_only_for_retryable_reply() {
+use crate::contract::{
+            ArtifactEditTarget, ArtifactEditTargetRef, ArtifactTargetKind, MessageRole,
+            MessageStatus,
+        };
+
+        let conn = repo::test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-edit-retry-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conv = repo::conversation::create(&conn, "Edit retry").unwrap();
+        let doc = repo::artifact::create(
+            &conn,
+            &dir,
+            &conv.id,
+            crate::contract::ArtifactType::Markdown,
+            "报告",
+            "# 标题\n\n第一段内容\n\n第二段内容",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let target = ArtifactEditTarget {
+            kind: ArtifactTargetKind::WholeDocument,
+            node_id: None,
+            start_line: None,
+            end_line: None,
+            paragraph_index: None,
+            occurrence: None,
+            heading_path: Vec::new(),
+            preview_text: None,
+        };
+        let located = repo::artifact::locate_target_contract(
+            &conn,
+            &dir,
+            &conv.id,
+            &doc.id,
+            &doc.version_id,
+            &target,
+        )
+        .unwrap();
+        let reference = ArtifactEditTargetRef {
+            conversation_id: conv.id.clone(),
+            artifact_id: doc.id.clone(),
+            version_id: doc.version_id.clone(),
+            artifact_title: doc.title.clone(),
+            artifact_type: doc.r#type,
+            target: target.clone(),
+            original_hash: located.original_hash.clone(),
+            original_fragment: located.original_fragment.clone(),
+        };
+        let stored = serde_json::to_string(&reference).unwrap();
+        let tools = vec!["artifact.read".to_owned(), "artifact.update".to_owned()];
+
+        // (1) No stored target on the preceding user message → nothing to replay.
+        let u0 = repo::message::insert(
+            &conn,
+            &conv.id,
+            MessageRole::User,
+            "普通消息",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        let a0 = repo::message::insert(
+            &conn,
+            &conv.id,
+            MessageRole::Assistant,
+            "",
+            MessageStatus::Error,
+            Some("m"),
+        )
+        .unwrap();
+        assert_eq!(u0.role, MessageRole::User);
+        assert!(resolve_stored_edit_target_note(&conn, &dir, &a0.id, &tools)
+            .unwrap()
+            .is_none());
+
+        // (2) A failed reply whose user message stored the target replays the exact note.
+        let u1 = repo::message::insert(
+            &conn,
+            &conv.id,
+            MessageRole::User,
+            "改一下第二段",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        repo::message::set_edit_target_json(&conn, &u1.id, Some(&stored)).unwrap();
+        let a1 = repo::message::insert(
+            &conn,
+            &conv.id,
+            MessageRole::Assistant,
+            "",
+            MessageStatus::Error,
+            Some("m"),
+        )
+        .unwrap();
+        let (replayed, note) = resolve_stored_edit_target_note(&conn, &dir, &a1.id, &tools)
+            .unwrap()
+            .expect("stored target must replay for a failed latest reply");
+        assert_eq!(replayed, reference);
+        assert_eq!(
+            note,
+            resolve_edit_target_note(&conn, &dir, &conv.id, &reference, &tools).unwrap()
+        );
+        assert!(note.contains("Targeted edit target selected by the user"));
+
+        // (3) Not the latest message → `None` (begin_retry reports the canonical error).
+        let u2 = repo::message::insert(
+            &conn,
+            &conv.id,
+            MessageRole::User,
+            "再改一次",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        repo::message::set_edit_target_json(&conn, &u2.id, Some(&stored)).unwrap();
+        assert!(resolve_stored_edit_target_note(&conn, &dir, &a1.id, &tools)
+            .unwrap()
+            .is_none());
+
+        // (4) Completed reply → `None` (only failed/cancelled/pending/streaming are retryable).
+        let a2 = repo::message::insert(
+            &conn,
+            &conv.id,
+            MessageRole::Assistant,
+            "好了",
+            MessageStatus::Done,
+            Some("m"),
+        )
+        .unwrap();
+        assert!(resolve_stored_edit_target_note(&conn, &dir, &a2.id, &tools)
+            .unwrap()
+            .is_none());
+        repo::message::delete(&conn, &a2.id).unwrap();
+
+        // (5) Malformed stored JSON surfaces as an actionable invalid error.
+        repo::message::set_edit_target_json(&conn, &u2.id, Some("{not-json")).unwrap();
+        let a_bad = repo::message::insert(
+            &conn,
+            &conv.id,
+            MessageRole::Assistant,
+            "",
+            MessageStatus::Error,
+            Some("m"),
+        )
+        .unwrap();
+        let bad_err = resolve_stored_edit_target_note(&conn, &dir, &a_bad.id, &tools).unwrap_err();
+        assert_eq!(bad_err.kind, ErrorKind::Invalid);
+        assert!(bad_err.message.contains("重新选择"));
+        repo::message::delete(&conn, &a_bad.id).unwrap();
+        repo::message::set_edit_target_json(&conn, &u2.id, Some(&stored)).unwrap();
+
+        // (6) Once the artifact moves to v2 the stored target is stale: the error is raised
+        // BEFORE any retry mutation, and the failed reply row is still present afterwards.
+        let a3 = repo::message::insert(
+            &conn,
+            &conv.id,
+            MessageRole::Assistant,
+            "",
+            MessageStatus::Error,
+            Some("m"),
+        )
+        .unwrap();
+        repo::artifact::update(
+            &conn,
+            &dir,
+            &doc.id,
+            &doc.version_id,
+            "# 标题\n\n第一段内容\n\n第二段内容（已更新）",
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let err = resolve_stored_edit_target_note(&conn, &dir, &a3.id, &tools)
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(err.message.contains("新版本"));
+        assert!(repo::message::get(&conn, &a3.id).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_system_note_keeps_existing_system_prompt() {
+        let mut request = ChatRequest {
+            model: "m".into(),
+            system: Some("BASE".into()),
+            messages: Vec::new(),
+            tools: Vec::new(),
+            temperature: None,
+            max_tokens: None,
+            thinking: None,
+            reasoning_summary: ReasoningSummaryMode::default(),
+        };
+        append_system_note(&mut request, "TARGET_NOTE");
+        assert_eq!(request.system.as_deref(), Some("BASE\n\nTARGET_NOTE"));
+        append_system_note(&mut request, "   ");
+        assert_eq!(request.system.as_deref(), Some("BASE\n\nTARGET_NOTE"));
+    }
+
+    #[test]
+    fn output_formatting_skill_enforces_end_citations_with_clickable_links() {
+        assert!(OUTPUT_FORMATTING_SKILL.contains("Place references at the end"));
+        assert!(OUTPUT_FORMATTING_SKILL.contains("clickable Markdown hyperlink"));
+        let combined = crate::projects::prompt::attach_builtin_rules(
+            Some("USER_RULE".to_owned()),
+            &[OUTPUT_FORMATTING_SKILL],
+        )
+        .expect("system prompt must include output formatting rules");
+        assert!(combined.starts_with("USER_RULE\n\n"));
+        assert!(combined.contains("Output formatting & citation layout v1"));
+    }
+
+    fn propose_output(content: Value) -> crate::tools::ToolOutput {
+        crate::tools::ToolOutput {
+            content: content.to_string(),
+            summary: "已生成局部修改提案（待确认）：调整段落".into(),
+            side_effect_committed: false,
+            artifact_id: Some("artifact-1".into()),
+            artifact_version_id: Some("version-1".into()),
+            artifact_title: Some("季度复盘".into()),
+            artifact_type: None,
+            artifact_operation: Some("propose".into()),
+            compute_result: None,
+        }
+    }
+
+    #[test]
+    fn proposal_created_event_maps_propose_outputs_only() {
+        let output = propose_output(json!({
+            "proposalId": "proposal-1",
+            "artifactId": "artifact-1",
+            "baseVersionId": "version-1",
+            "originalHash": "hash",
+            "status": "pending",
+            "summary": "已生成局部修改提案（待确认）：调整结论段落"
+        }));
+        let event = proposal_created_event("conv-1", &output).expect("propose output must emit an event");
+        match event {
+            ChatEvent::ArtifactProposalCreated {
+                proposal_id,
+                conversation_id,
+                artifact_id,
+                base_version_id,
+                summary,
+            } => {
+                assert_eq!(proposal_id, "proposal-1");
+                assert_eq!(conversation_id, "conv-1");
+                assert_eq!(artifact_id, "artifact-1");
+                assert_eq!(base_version_id, "version-1");
+                assert_eq!(summary, "已生成局部修改提案（待确认）：调整结论段落");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // Non-proposal tool outputs never produce the event.
+        let mut written = output.clone();
+        written.artifact_operation = Some("update".into());
+        assert!(proposal_created_event("conv-1", &written).is_none());
+        let mut completed = output.clone();
+        completed.artifact_operation = None;
+        assert!(proposal_created_event("conv-1", &completed).is_none());
+
+        // A propose output with a malformed or id-less payload is ignored instead of emitting a broken event.
+        let mut malformed = propose_output(json!({ "summary": "no id" }));
+        malformed.content = "not json".into();
+        assert!(proposal_created_event("conv-1", &malformed).is_none());
+        let missing_id = propose_output(json!({ "artifactId": "artifact-1", "baseVersionId": "version-1" }));
+        assert!(proposal_created_event("conv-1", &missing_id).is_none());
+
+        // Fallback to artifact metadata when the payload omits artifactId/baseVersionId.
+        let fallback = propose_output(json!({ "proposalId": "proposal-2", "summary": "提案" }));
+        match proposal_created_event("conv-2", &fallback) {
+            Some(ChatEvent::ArtifactProposalCreated { artifact_id, base_version_id, summary, .. }) => {
+                assert_eq!(artifact_id, "artifact-1");
+                assert_eq!(base_version_id, "version-1");
+                assert_eq!(summary, "提案");
+            }
+            other => panic!("expected fallback proposal event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn active_instruction_layer_labels_follow_prompt_mode_semantics() {
+        use crate::contract::SystemPromptMode;
+        use crate::projects::prompt::ProjectInstructionRef;
+        let project = ProjectInstructionRef {
+            revision_id: "rev-1".into(),
+            revision: 1,
+            content: "项目规则".into(),
+        };
+        let blank_project = ProjectInstructionRef {
+            revision_id: "rev-2".into(),
+            revision: 2,
+            content: "  \n ".into(),
+        };
+
+        // Inherit: global + project, the conversation override is ignored.
+        assert_eq!(
+            active_instruction_layer_labels(
+                "全局规则",
+                Some(&project),
+                Some("年度复盘专项"),
+                SystemPromptMode::Inherit,
+                Some("stale override"),
+            ),
+            vec!["全局指令", "项目「年度复盘专项」指令"]
+        );
+        // Append: global + project + conversation override, in that order.
+        assert_eq!(
+            active_instruction_layer_labels(
+                "全局规则",
+                Some(&project),
+                Some("年度复盘专项"),
+                SystemPromptMode::Append,
+                Some("只改结论"),
+            ),
+            vec!["全局指令", "项目「年度复盘专项」指令", "会话指令"]
+        );
+        // Replace: only the conversation override survives.
+        assert_eq!(
+            active_instruction_layer_labels(
+                "全局规则",
+                Some(&project),
+                Some("年度复盘专项"),
+                SystemPromptMode::Replace,
+                Some("只改结论"),
+            ),
+            vec!["会话指令"]
+        );
+        assert!(active_instruction_layer_labels(
+            "全局规则",
+            Some(&project),
+            Some("年度复盘专项"),
+            SystemPromptMode::Replace,
+            Some("   "),
+        )
+        .is_empty());
+        // Empty: suppresses every layer, so the gate must not claim any.
+        assert!(active_instruction_layer_labels(
+            "全局规则",
+            Some(&project),
+            Some("年度复盘专项"),
+            SystemPromptMode::Append,
+            Some("只改结论"),
+        )
+        .len()
+            == 3);
+        assert!(active_instruction_layer_labels(
+            "全局规则",
+            Some(&project),
+            Some("年度复盘专项"),
+            SystemPromptMode::Empty,
+            Some("只改结论"),
+        )
+        .is_empty());
+
+        // Blank layers are omitted; a project without a resolvable name falls back to a generic label.
+        assert_eq!(
+            active_instruction_layer_labels(
+                "   ",
+                Some(&blank_project),
+                None,
+                SystemPromptMode::Inherit,
+                None,
+            ),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            active_instruction_layer_labels(
+                "",
+                Some(&project),
+                None,
+                SystemPromptMode::Inherit,
+                None,
+            ),
+            vec!["项目指令"]
+        );
+    }
+
+    fn edit_target_fixture() -> crate::contract::ArtifactEditTargetRef {
+use crate::contract::{
+            ArtifactEditTarget, ArtifactEditTargetRef, ArtifactTargetKind, ArtifactType,
+        };
+        ArtifactEditTargetRef {
+            conversation_id: "conv-1".into(),
+            artifact_id: "artifact-1".into(),
+            version_id: "version-7".into(),
+            artifact_title: "季度复盘".into(),
+            artifact_type: ArtifactType::Markdown,
+            target: ArtifactEditTarget {
+                kind: ArtifactTargetKind::MarkdownParagraph,
+                node_id: None,
+                start_line: None,
+                end_line: None,
+                paragraph_index: Some(11),
+                occurrence: None,
+                heading_path: Vec::new(),
+                preview_text: Some("这是一段用于校验截断的预览文本".into()),
+            },
+            original_hash: "hash-7".into(),
+            original_fragment: "原文段落".into(),
+        }
+    }
+
+    #[test]
+    fn inject_edit_target_binds_only_matching_artifact_updates() {
+        let target = edit_target_fixture();
+
+        // artifact.update that omitted artifactId / baseVersionId / target: filled from the target.
+        let mut args = json!({ "content": "更简洁的版本" });
+        inject_edit_target(&mut args, "artifact.update", Some(&target));
+        assert_eq!(args["artifactId"], "artifact-1");
+        assert_eq!(args["baseVersionId"], "version-7");
+        assert_eq!(args["target"]["kind"], "markdownParagraph");
+        assert_eq!(args["target"]["paragraphIndex"], 11);
+        assert_eq!(args["target"]["headingPath"], json!([]));
+        assert!(
+            args["target"].get("nodeId").is_none(),
+            "null option fields must be dropped so schema validation accepts the injected target"
+        );
+        assert_eq!(args["content"], "更简洁的版本");
+
+        // The injected arguments validate against the real artifact.update descriptor schema.
+        let registry = ToolRegistry::new();
+        crate::tools::artifact::register(
+            &registry,
+            Arc::new(Mutex::new(crate::repo::test_conn())),
+            std::env::temp_dir(),
+        )
+        .unwrap();
+        let schema = registry
+            .definitions_for(&["artifact.update".to_owned()])
+            .unwrap()[0]
+            .parameters
+            .clone();
+        crate::tools::validate_arguments(&schema, &args).unwrap();
+
+        // Same artifact with a stale baseVersionId echoed by the model: target wins.
+        let mut stale = json!({ "artifactId": "artifact-1", "baseVersionId": "version-3", "content": "x" });
+        inject_edit_target(&mut stale, "artifact.update", Some(&target));
+        assert_eq!(stale["baseVersionId"], "version-7");
+        assert_eq!(stale["target"]["paragraphIndex"], 11);
+
+        // Explicit model-supplied target is respected and never overwritten.
+        let explicit = json!({ "artifactId": "artifact-1", "baseVersionId": "version-7", "content": "x", "target": { "kind": "wholeDocument" } });
+        let mut explicit_args = explicit.clone();
+        inject_edit_target(&mut explicit_args, "artifact.update", Some(&target));
+        assert_eq!(explicit_args, explicit);
+
+        // `"target": null` / `"artifactId": null` / `"baseVersionId": null` (what a model echoing
+        // a null-laden note or an explicit null might send) count as "not given" and get filled.
+        let mut null_fields = json!({ "artifactId": null, "baseVersionId": null, "content": "x", "target": null });
+        inject_edit_target(&mut null_fields, "artifact.update", Some(&target));
+        assert_eq!(null_fields["artifactId"], "artifact-1");
+        assert_eq!(null_fields["baseVersionId"], "version-7");
+        assert_eq!(null_fields["target"]["paragraphIndex"], 11);
+        assert!(!null_fields["target"].is_null());
+        crate::tools::validate_arguments(&schema, &null_fields).unwrap();
+
+        // A call that targets another artifact is left untouched.
+        let other = json!({ "artifactId": "artifact-2", "baseVersionId": "version-2", "content": "x" });
+        let mut other_args = other.clone();
+        inject_edit_target(&mut other_args, "artifact.update", Some(&target));
+        assert_eq!(other_args, other);
+
+        // Other artifact tools and calls without a validated target are untouched.
+        let mut create_args = json!({ "type": "markdown", "title": "t", "content": "c" });
+        inject_edit_target(&mut create_args, "artifact.create", Some(&target));
+        assert_eq!(create_args, json!({ "type": "markdown", "title": "t", "content": "c" }));
+        let mut patch_args = json!({ "artifactId": "artifact-1", "baseVersionId": "version-7", "operations": [{ "op": "setTheme", "theme": {} }] });
+        let patch_before = patch_args.clone();
+        inject_edit_target(&mut patch_args, "artifact.patch", Some(&target));
+        assert_eq!(patch_args, patch_before);
+        let mut no_target = json!({ "artifactId": "artifact-1", "content": "x" });
+        let no_target_before = no_target.clone();
+        inject_edit_target(&mut no_target, "artifact.update", None);
+        assert_eq!(no_target, no_target_before);
+
+        // Long previewText is truncated to the schema's 200-char limit.
+        let mut long_target = edit_target_fixture();
+        long_target.target.preview_text = Some("字".repeat(260));
+        let mut long_args = json!({ "content": "x" });
+        inject_edit_target(&mut long_args, "artifact.update", Some(&long_target));
+        assert_eq!(long_args["target"]["previewText"].as_str().unwrap().chars().count(), 200);
+        crate::tools::validate_arguments(&schema, &long_args).unwrap();
     }
 }

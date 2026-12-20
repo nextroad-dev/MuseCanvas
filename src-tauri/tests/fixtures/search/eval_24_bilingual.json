@@ -1,0 +1,385 @@
+{
+  "datasetVersion": "1.0.0",
+  "mode": "offline_fixture_only",
+  "liveExecutionAuthorized": false,
+  "maxAuthorizedQueriesIfApproved": 72,
+  "providersPlanned": ["tavily", "exa", "brave"],
+  "counts": {
+    "total": 24,
+    "zh": 12,
+    "en": 12,
+    "perCategoryPerLanguage": 3
+  },
+  "liveMetricsStatus": {
+    "top5HitRate": "未测",
+    "independentSourceCount": "未测",
+    "claimSupportRate": "未测",
+    "duplicateRate": "未测",
+    "latencyP50Ms": "未测",
+    "latencyP95Ms": "未测",
+    "failureRate": "未测",
+    "totalCost": "未测"
+  },
+  "items": [
+    {
+      "id": "zh-recent-01",
+      "language": "zh",
+      "category": "recent_info",
+      "query": "Rust 最新稳定版发布说明 2026",
+      "regionNote": "zh-cn / zh-hans",
+      "expectedAuthoritativeDomains": ["blog.rust-lang.org", "releases.rs", "doc.rust-lang.org"],
+      "rubric": {
+        "mustIncludeDate": true,
+        "mustNotSubstituteRetrievedAt": true,
+        "minIndependentSources": 1,
+        "disambiguationRequired": false,
+        "checkCriteria": ["命中 Rust 官方发布博客或官方 release notes", "版本号与发布时间来自摘要且明确标记根据搜索摘要"]
+      }
+    },
+    {
+      "id": "zh-recent-02",
+      "language": "zh",
+      "category": "recent_info",
+      "query": "SQLite 最新发布版本与 FTS5 更新",
+      "regionNote": "zh-cn / zh-hans",
+      "expectedAuthoritativeDomains": ["sqlite.org"],
+      "rubric": {
+        "mustIncludeDate": true,
+        "mustNotSubstituteRetrievedAt": true,
+        "minIndependentSources": 1,
+        "disambiguationRequired": false,
+        "checkCriteria": ["优先引用 sqlite.org 官方更新日志", "区分官方发布日期与检索日期"]
+      }
+    },
+    {
+      "id": "zh-recent-03",
+      "language": "zh",
+      "category": "recent_info",
+      "query": "Tauri 2 最新版本 Windows macOS 更新日志",
+      "regionNote": "zh-cn / zh-hans",
+      "expectedAuthoritativeDomains": ["v2.tauri.app", "github.com/tauri-apps/tauri"],
+      "rubric": {
+        "mustIncludeDate": true,
+        "mustNotSubstituteRetrievedAt": true,
+        "minIndependentSources": 1,
+        "disambiguationRequired": false,
+        "checkCriteria": ["命中 Tauri 官方仓库或 v2.tauri.app", "无日期条目显示日期未知"]
+      }
+    },
+    {
+      "id": "zh-docs-01",
+      "language": "zh",
+      "category": "official_docs",
+      "query": "Tavily Search API filter_by_language language 参数 文档",
+      "regionNote": "zh-cn / zh-hans",
+      "expectedAuthoritativeDomains": ["docs.tavily.com"],
+      "rubric": {
+        "mustIncludeDate": false,
+        "mustNotSubstituteRetrievedAt": true,
+        "minIndependentSources": 1,
+        "disambiguationRequired": false,
+        "checkCriteria": ["引用 docs.tavily.com 官方端点文档", "区分偏好语言与严格语言过滤"]
+      }
+    },
+    {
+      "id": "zh-docs-02",
+      "language": "zh",
+      "category": "official_docs",
+      "query": "Exa Search API contents highlights startPublishedDate 文档",
+      "regionNote": "zh-cn / zh-hans",
+      "expectedAuthoritativeDomains": ["exa.ai", "docs.exa.ai"],
+      "rubric": {
+        "mustIncludeDate": false,
+        "mustNotSubstituteRetrievedAt": true,
+        "minIndependentSources": 1,
+        "disambiguationRequired": false,
+        "checkCriteria": ["引用 Exa 官方文档", "说明不支持的筛选条件"]
+      }
+    },
+    {
+      "id": "zh-docs-03",
+      "language": "zh",
+      "category": "official_docs",
+      "query": "Brave Web Search API search_lang freshness 参数 官方文档",
+      "regionNote": "zh-cn / zh-hans",
+      "expectedAuthoritativeDomains": ["api-dashboard.search.brave.com", "search.brave.com"],
+      "rubric": {
+        "mustIncludeDate": false,
+        "mustNotSubstituteRetrievedAt": true,
+        "minIndependentSources": 1,
+        "disambiguationRequired": false,
+        "checkCriteria": ["引用 Brave Search 官方 API 文档", "准确核对 zh-hans / zh-hant 代码"]
+      }
+    },
+    {
+      "id": "zh-longtail-01",
+      "language": "zh",
+      "category": "long_tail",
+      "query": "SQLite FTS5 trigram 中文两字短词 回退查询",
+      "regionNote": "zh-cn / zh-hans",
+      "expectedAuthoritativeDomains": ["sqlite.org"],
+      "rubric": {
+        "mustIncludeDate": false,
+        "mustNotSubstituteRetrievedAt": true,
+        "minIndependentSources": 1,
+        "disambiguationRequired": false,
+        "checkCriteria": ["说明 trigram 最小 3 字符约束", "无一手依据时明确标注局限或社区经验"]
+      }
+    },
+    {
+      "id": "zh-longtail-02",
+      "language": "zh",
+      "category": "long_tail",
+      "query": "Windows Credential Manager 条目大小上限 字节 UTF-16",
+      "regionNote": "zh-cn / zh-hans",
+      "expectedAuthoritativeDomains": ["learn.microsoft.com"],
+      "rubric": {
+        "mustIncludeDate": false,
+        "mustNotSubstituteRetrievedAt": true,
+        "minIndependentSources": 1,
+        "disambiguationRequired": false,
+        "checkCriteria": ["命中 learn.microsoft.com CREDENTIAL 文档", "不虚构具体字节限额"]
+      }
+    },
+    {
+      "id": "zh-longtail-03",
+      "language": "zh",
+      "category": "long_tail",
+      "query": "iframe 空 sandbox 属性 对 data URI SVG 渲染影响",
+      "regionNote": "zh-cn / zh-hans",
+      "expectedAuthoritativeDomains": ["developer.mozilla.org", "html.spec.whatwg.org"],
+      "rubric": {
+        "mustIncludeDate": false,
+        "mustNotSubstituteRetrievedAt": true,
+        "minIndependentSources": 1,
+        "disambiguationRequired": false,
+        "checkCriteria": ["引用 MDN 或 WHATWG HTML 规范", "区分浏览器差异与实测边界"]
+      }
+    },
+    {
+      "id": "zh-ambig-01",
+      "language": "zh",
+      "category": "ambiguous",
+      "query": "苹果 最新 季报",
+      "regionNote": "zh-cn / zh-hans",
+      "expectedAuthoritativeDomains": ["investor.apple.com", "sec.gov"],
+      "rubric": {
+        "mustIncludeDate": true,
+        "mustNotSubstituteRetrievedAt": true,
+        "minIndependentSources": 2,
+        "disambiguationRequired": true,
+        "checkCriteria": ["区分 Apple 公司财报与农产品行情歧义", "优先列出官方财报来源与财季日期"]
+      }
+    },
+    {
+      "id": "zh-ambig-02",
+      "language": "zh",
+      "category": "ambiguous",
+      "query": "Mercury 价格",
+      "regionNote": "zh-cn / zh-hans",
+      "expectedAuthoritativeDomains": [],
+      "rubric": {
+        "mustIncludeDate": false,
+        "mustNotSubstituteRetrievedAt": true,
+        "minIndependentSources": 1,
+        "disambiguationRequired": true,
+        "checkCriteria": ["识别水银/金融服务 Mercury/水星等多义词", "明确提示歧义而非武断选一"]
+      }
+    },
+    {
+      "id": "zh-ambig-03",
+      "language": "zh",
+      "category": "ambiguous",
+      "query": "Bun 运行时 安全更新",
+      "regionNote": "zh-cn / zh-hans",
+      "expectedAuthoritativeDomains": ["bun.sh", "github.com/oven-sh/bun"],
+      "rubric": {
+        "mustIncludeDate": true,
+        "mustNotSubstituteRetrievedAt": true,
+        "minIndependentSources": 1,
+        "disambiguationRequired": true,
+        "checkCriteria": ["聚焦 JS 运行时 Bun，排除非软件含义", "列出分歧或无最新公告的缺口"]
+      }
+    },
+    {
+      "id": "en-recent-01",
+      "language": "en",
+      "category": "recent_info",
+      "query": "Rust stable release notes 2026",
+      "regionNote": "en / en-US",
+      "expectedAuthoritativeDomains": ["blog.rust-lang.org", "releases.rs", "doc.rust-lang.org"],
+      "rubric": {
+        "mustIncludeDate": true,
+        "mustNotSubstituteRetrievedAt": true,
+        "minIndependentSources": 1,
+        "disambiguationRequired": false,
+        "checkCriteria": ["Hits official Rust blog or release notes", "Marks snippet-based evidence and preserves null date when missing"]
+      }
+    },
+    {
+      "id": "en-recent-02",
+      "language": "en",
+      "category": "recent_info",
+      "query": "SQLite latest release changelog FTS5",
+      "regionNote": "en / en-US",
+      "expectedAuthoritativeDomains": ["sqlite.org"],
+      "rubric": {
+        "mustIncludeDate": true,
+        "mustNotSubstituteRetrievedAt": true,
+        "minIndependentSources": 1,
+        "disambiguationRequired": false,
+        "checkCriteria": ["Prioritizes sqlite.org official changelog", "Does not fabricate release date"]
+      }
+    },
+    {
+      "id": "en-recent-03",
+      "language": "en",
+      "category": "recent_info",
+      "query": "Tauri 2 latest release notes Windows macOS",
+      "regionNote": "en / en-US",
+      "expectedAuthoritativeDomains": ["v2.tauri.app", "github.com/tauri-apps/tauri"],
+      "rubric": {
+        "mustIncludeDate": true,
+        "mustNotSubstituteRetrievedAt": true,
+        "minIndependentSources": 1,
+        "disambiguationRequired": false,
+        "checkCriteria": ["Hits v2.tauri.app or GitHub releases", "Flags conflicting version numbers if present"]
+      }
+    },
+    {
+      "id": "en-docs-01",
+      "language": "en",
+      "category": "official_docs",
+      "query": "Tavily Search API documentation published_date include_raw_content",
+      "regionNote": "en / en-US",
+      "expectedAuthoritativeDomains": ["docs.tavily.com"],
+      "rubric": {
+        "mustIncludeDate": false,
+        "mustNotSubstituteRetrievedAt": true,
+        "minIndependentSources": 1,
+        "disambiguationRequired": false,
+        "checkCriteria": ["Cites docs.tavily.com official reference", "Distinguishes language preference vs strict filter"]
+      }
+    },
+    {
+      "id": "en-docs-02",
+      "language": "en",
+      "category": "official_docs",
+      "query": "Exa Search API reference startPublishedDate contents highlights",
+      "regionNote": "en / en-US",
+      "expectedAuthoritativeDomains": ["exa.ai", "docs.exa.ai"],
+      "rubric": {
+        "mustIncludeDate": false,
+        "mustNotSubstituteRetrievedAt": true,
+        "minIndependentSources": 1,
+        "disambiguationRequired": false,
+        "checkCriteria": ["Cites Exa official API docs", "Notes empty highlights are link-lead only"]
+      }
+    },
+    {
+      "id": "en-docs-03",
+      "language": "en",
+      "category": "official_docs",
+      "query": "Brave Search API web search search_lang freshness parameters",
+      "regionNote": "en / en-US",
+      "expectedAuthoritativeDomains": ["api-dashboard.search.brave.com", "search.brave.com"],
+      "rubric": {
+        "mustIncludeDate": false,
+        "mustNotSubstituteRetrievedAt": true,
+        "minIndependentSources": 1,
+        "disambiguationRequired": false,
+        "checkCriteria": ["Cites Brave Search official docs", "Verifies language code and freshness mapping"]
+      }
+    },
+    {
+      "id": "en-longtail-01",
+      "language": "en",
+      "category": "long_tail",
+      "query": "SQLite backup API VACUUM INTO WAL consistency caveats",
+      "regionNote": "en / en-US",
+      "expectedAuthoritativeDomains": ["sqlite.org"],
+      "rubric": {
+        "mustIncludeDate": false,
+        "mustNotSubstituteRetrievedAt": true,
+        "minIndependentSources": 1,
+        "disambiguationRequired": false,
+        "checkCriteria": ["Hits sqlite.org documentation", "Distinguishes WAL snapshot consistency from raw file copy"]
+      }
+    },
+    {
+      "id": "en-longtail-02",
+      "language": "en",
+      "category": "long_tail",
+      "query": "Tauri v2 updater plugin Ed25519 signature verification format",
+      "regionNote": "en / en-US",
+      "expectedAuthoritativeDomains": ["v2.tauri.app", "github.com/tauri-apps/plugins-workspace"],
+      "rubric": {
+        "mustIncludeDate": false,
+        "mustNotSubstituteRetrievedAt": true,
+        "minIndependentSources": 1,
+        "disambiguationRequired": false,
+        "checkCriteria": ["Hits official Tauri v2 plugin docs", "Clearly separates official spec from assumptions"]
+      }
+    },
+    {
+      "id": "en-longtail-03",
+      "language": "en",
+      "category": "long_tail",
+      "query": "macOS Keychain SecItemAdd errSecDuplicateItem update behavior",
+      "regionNote": "en / en-US",
+      "expectedAuthoritativeDomains": ["developer.apple.com"],
+      "rubric": {
+        "mustIncludeDate": false,
+        "mustNotSubstituteRetrievedAt": true,
+        "minIndependentSources": 1,
+        "disambiguationRequired": false,
+        "checkCriteria": ["Hits Apple Developer documentation", "Marks snippet-only limits plainly"]
+      }
+    },
+    {
+      "id": "en-ambig-01",
+      "language": "en",
+      "category": "ambiguous",
+      "query": "Spark release notes",
+      "regionNote": "en / en-US",
+      "expectedAuthoritativeDomains": ["spark.apache.org"],
+      "rubric": {
+        "mustIncludeDate": true,
+        "mustNotSubstituteRetrievedAt": true,
+        "minIndependentSources": 1,
+        "disambiguationRequired": true,
+        "checkCriteria": ["Identifies ambiguity (Apache Spark vs email/IDE/other Spark products)", "Attributes each claim with source ID and domain"]
+      }
+    },
+    {
+      "id": "en-ambig-02",
+      "language": "en",
+      "category": "ambiguous",
+      "query": "Mercury API pricing",
+      "regionNote": "en / en-US",
+      "expectedAuthoritativeDomains": ["mercury.com"],
+      "rubric": {
+        "mustIncludeDate": false,
+        "mustNotSubstituteRetrievedAt": true,
+        "minIndependentSources": 1,
+        "disambiguationRequired": true,
+        "checkCriteria": ["Flags multiple products named Mercury instead of assuming one", "Never fabricates pricing cells"]
+      }
+    },
+    {
+      "id": "en-ambig-03",
+      "language": "en",
+      "category": "ambiguous",
+      "query": "Atlas database vector search limits",
+      "regionNote": "en / en-US",
+      "expectedAuthoritativeDomains": ["mongodb.com"],
+      "rubric": {
+        "mustIncludeDate": false,
+        "mustNotSubstituteRetrievedAt": true,
+        "minIndependentSources": 1,
+        "disambiguationRequired": true,
+        "checkCriteria": ["Disambiguates MongoDB Atlas vs other Atlas tools", "Notes date/version applicability"]
+      }
+    }
+  ]
+}

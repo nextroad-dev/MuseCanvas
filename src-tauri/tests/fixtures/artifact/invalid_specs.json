@@ -1,0 +1,98 @@
+[
+  {
+    "name": "chart-unsupported-version",
+    "kind": "chart",
+    "content": { "schemaVersion": 2, "kind": "line", "categories": ["A"], "series": [{ "name": "S", "values": [1] }] }
+  },
+  {
+    "name": "chart-unknown-option-prop",
+    "kind": "chart",
+    "content": { "schemaVersion": 1, "kind": "bar", "categories": ["A"], "series": [{ "name": "S", "values": [1] }], "formatter": "function(){}" }
+  },
+  {
+    "name": "chart-series-length-mismatch",
+    "kind": "chart",
+    "content": { "schemaVersion": 1, "kind": "line", "categories": ["A", "B"], "series": [{ "name": "S", "values": [1] }] }
+  },
+  {
+    "name": "chart-pie-negative-value",
+    "kind": "chart",
+    "content": { "schemaVersion": 1, "kind": "pie", "data": [{ "name": "A", "value": -5 }] }
+  },
+  {
+    "name": "chart-radar-too-few-indicators",
+    "kind": "chart",
+    "content": { "schemaVersion": 1, "kind": "radar", "indicators": [{ "name": "A", "max": 10 }, { "name": "B", "max": 10 }], "series": [{ "name": "S", "values": [1, 2] }] }
+  },
+  {
+    "name": "chart-heatmap-oob-index",
+    "kind": "chart",
+    "content": { "schemaVersion": 1, "kind": "heatmap", "xCategories": ["X0"], "yCategories": ["Y0"], "values": [[1, 0, 5]] }
+  },
+  {
+    "name": "chart-string-value",
+    "kind": "chart",
+    "content": { "schemaVersion": 1, "kind": "bar", "categories": ["A"], "series": [{ "name": "S", "values": ["123"] }] }
+  },
+  {
+    "name": "comp-root-not-page",
+    "kind": "composition",
+    "content": { "schemaVersion": 1, "root": { "id": "s1", "type": "Section", "children": [] } }
+  },
+  {
+    "name": "comp-duplicate-id",
+    "kind": "composition",
+    "content": {
+      "schemaVersion": 1,
+      "root": {
+        "id": "page", "type": "Page",
+        "children": [
+          { "id": "dup", "type": "Text", "text": "a" },
+          { "id": "dup", "type": "Text", "text": "b" }
+        ]
+      }
+    }
+  },
+  {
+    "name": "comp-unknown-node-type",
+    "kind": "composition",
+    "content": {
+      "schemaVersion": 1,
+      "root": { "id": "page", "type": "Page", "children": [{ "id": "bad", "type": "Script", "code": "alert(1)" }] }
+    }
+  },
+  {
+    "name": "comp-grid-columns-oob",
+    "kind": "composition",
+    "content": {
+      "schemaVersion": 1,
+      "root": { "id": "page", "type": "Page", "children": [{ "id": "g", "type": "Grid", "columns": 5, "children": [] }] }
+    }
+  },
+  {
+    "name": "comp-table-unknown-column",
+    "kind": "composition",
+    "content": {
+      "schemaVersion": 1,
+      "root": {
+        "id": "page", "type": "Page",
+        "children": [{
+          "id": "tbl", "type": "Table",
+          "columns": [{ "key": "a", "label": "A" }],
+          "rows": [{ "b": 1 }]
+        }]
+      }
+    }
+  },
+  {
+    "name": "comp-svg-missing-tag",
+    "kind": "composition",
+    "content": {
+      "schemaVersion": 1,
+      "root": {
+        "id": "page", "type": "Page",
+        "children": [{ "id": "svg1", "type": "Svg", "content": "<div>not svg</div>" }]
+      }
+    }
+  }
+]

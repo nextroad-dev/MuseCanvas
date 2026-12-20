@@ -1,0 +1,88 @@
+{
+  "schemaVersion": 1,
+  "root": {
+    "id": "report",
+    "type": "Page",
+    "title": "六月经营概览",
+    "subtitle": "演示数据（来自本次会话）",
+    "children": [
+      {
+        "id": "kpis",
+        "type": "Grid",
+        "columns": 3,
+        "gap": "md",
+        "children": [
+          { "id": "revenue", "type": "Metric", "label": "收入", "value": 86400, "unit": "元", "delta": "+10.6%", "deltaTone": "positive", "icon": "wallet" },
+          { "id": "orders", "type": "Metric", "label": "订单", "value": 1080, "unit": "单", "delta": "+8.0%", "deltaTone": "positive", "icon": "receipt" },
+          { "id": "aov", "type": "Metric", "label": "客单价", "value": 80, "unit": "元", "delta": "+2.4%", "deltaTone": "positive", "icon": "coins" }
+        ]
+      },
+      {
+        "id": "charts-row",
+        "type": "Grid",
+        "columns": 2,
+        "gap": "md",
+        "children": [
+          {
+            "id": "trend",
+            "type": "Chart",
+            "spec": {
+              "schemaVersion": 1,
+              "kind": "line",
+              "title": "收入趋势",
+              "unit": "元",
+              "categories": ["四月", "五月", "六月"],
+              "series": [{ "name": "收入", "values": [70200, 78100, 86400] }]
+            }
+          },
+          {
+            "id": "channels",
+            "type": "Chart",
+            "spec": {
+              "schemaVersion": 1,
+              "kind": "donut",
+              "title": "渠道占比",
+              "unit": "元",
+              "data": [
+                { "name": "官网直营", "value": 48400 },
+                { "name": "合作分销", "value": 24000 },
+                { "name": "社群推荐", "value": 14000 }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "id": "goal-section",
+        "type": "Section",
+        "title": "阶段目标达成",
+        "children": [
+          { "id": "goal-rev", "type": "Progress", "label": "季度收入目标（¥250,000）", "value": 234700, "max": 250000, "unit": "元", "tone": "accent", "showValue": true },
+          {
+            "id": "channel-table",
+            "type": "Table",
+            "caption": "渠道明细",
+            "columns": [
+              { "key": "channel", "label": "渠道", "align": "left" },
+              { "key": "revenue", "label": "收入（元）", "align": "right" },
+              { "key": "orders", "label": "订单数", "align": "right" }
+            ],
+            "rows": [
+              { "channel": "官网直营", "revenue": 48400, "orders": 590 },
+              { "channel": "合作分销", "revenue": 24000, "orders": 300 },
+              { "channel": "社群推荐", "revenue": 14000, "orders": 190 }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "note",
+        "type": "Callout",
+        "tone": "info",
+        "title": "口径说明",
+        "text": "以上数值为合成验收演示数据，仅用于本地展示。",
+        "icon": "info"
+      }
+    ]
+  }
+}

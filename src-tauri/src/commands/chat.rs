@@ -2,24 +2,60 @@
 //! immediately and events flow over `on_event`. See [`crate::runtime`].
 
 use crate::auth::codex::{self, CodexOAuthConfig};
-use crate::contract::{AppError, AppResult, AuthMode, ChatEvent, ChatSendResult};
+use crate::commands::attachment::SendPreviewSliceInput;
+use crate::commands::web_search::resolve_pinned_search_provider;
+use crate::contract::{
+    ActiveArtifactContext, AppError, AppResult, ArtifactEditTargetRef, AssetKind,
+    AttachedSearchSource, AuthMode, ChatEvent, ChatSendResult, ThinkingSetting,
+    ToolApprovalDecision, ToolApprovalPolicy, ToolAvailability,
+};
 use crate::provider::{adapter_for, ChatRequest, ProviderAdapter, ProviderConfig};
 use crate::runtime::{self, PreparedChat};
+use crate::tools::web_search::{provider_from_record, PinnedSearchProvider, SearchProvider};
 use crate::{repo, AppState};
 use rusqlite::Connection;
-use std::sync::MutexGuard;
+use std::sync::{Arc, MutexGuard};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, State};
 use tokio_util::sync::CancellationToken;
 
-fn lock_db(state: &AppState) -> AppResult<MutexGuard<'_, Connection>> {
+pub(super) fn lock_db(state: &AppState) -> AppResult<MutexGuard<'_, Connection>> {
     state
         .db
         .lock()
         .map_err(|_| AppError::internal("database lock poisoned"))
 }
 
-async fn ensure_oauth_if_needed(state: &AppState, model_id: &str) -> AppResult<Option<String>> {
+#[tauri::command]
+pub fn chat_tool_availability(
+    state: State<'_, AppState>,
+    model_id: String,
+    search_provider_id: Option<String>,
+    conversation_id: Option<String>,
+    web_search_enabled: Option<bool>,
+    tool_approval_policy: Option<ToolApprovalPolicy>,
+) -> AppResult<ToolAvailability> {
+    let conn = lock_db(&state)?;
+    let conv = conversation_id
+        .as_deref()
+        .and_then(|cid| repo::conversation::get(&conn, cid).ok());
+    let effective_web_search = web_search_enabled.or_else(|| conv.as_ref().map(|c| c.web_search_enabled));
+    let effective_policy = tool_approval_policy.or_else(|| conv.as_ref().map(|c| c.tool_approval_policy));
+    let mcp_snap = runtime::mcp_status_snapshot(&conn, &state.mcp, &state.tools)?;
+    runtime::resolve_effective_tools_with_options(
+        &conn,
+        &*state.creds,
+        Some(&state.model_meta_cache),
+        &state.tools,
+        Some(&mcp_snap),
+        &model_id,
+        search_provider_id.as_deref(),
+        effective_web_search,
+        effective_policy,
+    )
+}
+
+pub(super) async fn ensure_oauth_if_needed(state: &AppState, model_id: &str) -> AppResult<Option<String>> {
     let oauth_provider_id = {
         let conn = lock_db(state)?;
         let model = repo::model::get(&conn, model_id)?;
@@ -38,25 +74,318 @@ async fn ensure_oauth_if_needed(state: &AppState, model_id: &str) -> AppResult<O
 
 /// Inserts the user message (`done`) and an empty assistant message (`streaming`),
 /// then streams the reply. `model_id` is the local `models.id`.
+/// `edit_target` is the "让 AI 修改" target chosen by the user in the artifact workspace;
+/// it is validated before any message rows are written, so a stale target fails cleanly.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn chat_send(
     app: AppHandle,
     state: State<'_, AppState>,
     conversation_id: String,
     model_id: String,
     content: String,
+    thinking: Option<ThinkingSetting>,
+    active_artifact: Option<ActiveArtifactContext>,
+    sources: Option<Vec<AttachedSearchSource>>,
+    search_provider_id: Option<String>,
+    attachments: Option<Vec<SendPreviewSliceInput>>,
+    tool_approval_policy: Option<ToolApprovalPolicy>,
+    web_search_enabled: Option<bool>,
+    edit_target: Option<ArtifactEditTargetRef>,
     on_event: Channel<ChatEvent>,
 ) -> AppResult<ChatSendResult> {
     let oauth_provider_id = ensure_oauth_if_needed(&state, &model_id).await?;
-    let (prepared, adapter, config) = {
+    let selected_attachments = attachments.unwrap_or_default();
+    let (prepared, adapter, config, pinned_search, attachment_excerpts, message_images, effective_policy) = {
         let conn = lock_db(&state)?;
+        let conv = repo::conversation::get(&conn, &conversation_id)?;
+        let effective_policy = tool_approval_policy.unwrap_or(conv.tool_approval_policy);
+        let effective_web_search = web_search_enabled.unwrap_or(conv.web_search_enabled);
         let target = runtime::resolve_target(&conn, &*state.creds, &model_id)?;
+        let model_provider = repo::provider::get(&conn, &target.model.provider_id)?;
+        let caps = crate::provider::capabilities::for_model_with_caches(
+            &conn,
+            &state.model_meta_cache,
+            &target.model.id,
+        )?;
+        // Strict Project A/B isolation: only confirmed, explicitly selected project assets.
+        let project_assets =
+            crate::projects::scope::filter_context_project_assets(&conn, &conversation_id, None)?;
+        let mut excerpt_guards: Vec<String> = Vec::new();
+        let mut context_notes: Vec<String> = Vec::new();
+        let mut image_parts: Vec<crate::provider::ImagePart> = Vec::new();
+        for asset_ctx in &project_assets {
+            context_notes.push(format!(
+                "[项目资料: {} (sha256={})]",
+                asset_ctx.display_name, asset_ctx.sha256
+            ));
+        }
+        if !selected_attachments.is_empty() {
+            let vision_target = crate::attachments::budget::VisionTarget {
+                protocol: model_provider.protocol,
+                auth_mode: model_provider.auth_mode,
+                preset_id: model_provider.preset_id.clone(),
+                base_url: model_provider.base_url.clone(),
+                remote_model_id: target.model.remote_id.clone(),
+                capability_vision: Some(caps.vision),
+            };
+            let mut items = Vec::new();
+            for entry in &selected_attachments {
+                let asset_id = entry.asset_id.trim();
+                if asset_id.is_empty() || asset_id.contains('/') || asset_id.contains('\\') || asset_id.contains("..") {
+                    return Err(AppError::invalid("无效的附件 ID"));
+                }
+                let (rec, rel) = crate::repo::asset::get_with_path(&conn, asset_id)?;
+                crate::repo::asset::validate_conversation_asset_access(
+                    &conn,
+                    &conversation_id,
+                    asset_id,
+                )?;
+                if !rec.confirmed {
+                    return Err(AppError::invalid(format!(
+                        "附件「{}」尚未确认，无法发送给模型",
+                        rec.original_name
+                    )));
+                }
+                let sniff_kind = match rec.kind {
+                    AssetKind::Image => match rec.mime.as_str() {
+                        "image/jpeg" => crate::attachments::sniff::AssetKind::Jpeg,
+                        "image/webp" => crate::attachments::sniff::AssetKind::Webp,
+                        _ => crate::attachments::sniff::AssetKind::Png,
+                    },
+                    AssetKind::Markdown => crate::attachments::sniff::AssetKind::Markdown,
+                    AssetKind::Csv => crate::attachments::sniff::AssetKind::Csv,
+                    AssetKind::Pdf => crate::attachments::sniff::AssetKind::Pdf,
+                    AssetKind::Xlsx => crate::attachments::sniff::AssetKind::Xlsx,
+                    AssetKind::Docx => crate::attachments::sniff::AssetKind::Docx,
+                    _ => crate::attachments::sniff::AssetKind::Text,
+                };
+                let bytes = crate::attachments::store::read_object_bytes(
+                    &state.data_dir,
+                    &rel,
+                    &rec.sha256,
+                )?;
+                let selection = if entry.slice.include_as_image || matches!(rec.kind, AssetKind::Image) {
+                    crate::attachments::budget::SliceSelection::ImageFull { detail: None }
+                } else {
+                    match sniff_kind {
+                        crate::attachments::sniff::AssetKind::Csv => {
+                            crate::attachments::budget::SliceSelection::CsvRange {
+                                row_start: entry.slice.row_start.unwrap_or(1).max(1) as usize,
+                                row_end: entry.slice.row_end.unwrap_or(50).max(1) as usize,
+                                col_start: entry.slice.col_start.unwrap_or(1).max(1) as usize,
+                                col_end: entry.slice.col_end.unwrap_or(20).max(1) as usize,
+                            }
+                        }
+                        crate::attachments::sniff::AssetKind::Pdf => {
+                            crate::attachments::budget::SliceSelection::PdfPages {
+                                page_start: entry.slice.page_start.unwrap_or(1).max(1) as usize,
+                                page_end: entry.slice.page_end.unwrap_or(5).max(1) as usize,
+                            }
+                        }
+                        crate::attachments::sniff::AssetKind::Xlsx => {
+                            let sheet_index = match entry
+                                .slice
+                                .sheet_name
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                None => 0,
+                                Some(target_sheet) => {
+                                    let prev =
+                                        crate::attachments::parse_xlsx::parse_preview(&bytes, 1, None)?;
+                                    prev.sheets
+                                        .iter()
+                                        .find(|s| s.name == target_sheet)
+                                        .map(|s| s.index)
+                                        .or_else(|| {
+                                            target_sheet
+                                                .parse::<usize>()
+                                                .ok()
+                                                .filter(|&i| i < prev.sheets.len())
+                                        })
+                                        .ok_or_else(|| {
+                                            AppError::invalid(format!(
+                                                "找不到指定的工作表「{target_sheet}」"
+                                            ))
+                                        })?
+                                }
+                            };
+                            crate::attachments::budget::SliceSelection::XlsxRange {
+                                sheet_index,
+                                row_start: entry.slice.row_start.unwrap_or(1).max(1) as usize,
+                                row_end: entry.slice.row_end.unwrap_or(50).max(1) as usize,
+                                col_start: entry.slice.col_start.unwrap_or(1).max(1) as usize,
+                                col_end: entry.slice.col_end.unwrap_or(20).max(1) as usize,
+                            }
+                        }
+                        crate::attachments::sniff::AssetKind::Docx => {
+                            crate::attachments::budget::SliceSelection::DocxParagraphs {
+                                para_start: entry.slice.line_start.unwrap_or(1).max(1) as usize,
+                                para_end: entry.slice.line_end.unwrap_or(40).max(1) as usize,
+                            }
+                        }
+                        _ => crate::attachments::budget::SliceSelection::TextLines {
+                            start_line: entry.slice.line_start.unwrap_or(1).max(1) as usize,
+                            end_line: entry.slice.line_end.unwrap_or(200).max(1) as usize,
+                        },
+                    }
+                };
+                let extracted = crate::attachments::extract::extract_slice_sync(
+                    &bytes,
+                    sniff_kind,
+                    &rec.original_name,
+                    &selection,
+                    None,
+                )?;
+                let est =
+                    crate::attachments::budget::estimate_tokens_conservative(extracted.char_count);
+                let is_img = matches!(rec.kind, AssetKind::Image) || entry.slice.include_as_image;
+                if is_img {
+                    let b64 = crate::attachments::budget::encode_image_base64(&bytes)?;
+                    image_parts.push(crate::provider::ImagePart {
+                        mime_type: rec.mime.clone(),
+                        base64_data: b64,
+                        detail: None,
+                        asset_id: Some(rec.id.clone()),
+                    });
+                }
+                if let Some(ref text) = extracted.text_content {
+                    excerpt_guards.push(text.clone());
+                    context_notes.push(format!(
+                        "[已选附件: {} (sha256={})]\n{}",
+                        rec.original_name, rec.sha256, text
+                    ));
+                }
+                items.push(crate::attachments::budget::SendPreviewItem {
+                    asset_id: rec.id,
+                    original_name: rec.original_name,
+                    kind: sniff_kind,
+                    sha256: rec.sha256,
+                    is_image: is_img,
+                    locator: extracted.locator,
+                    text_content: extracted.text_content,
+                    char_count: extracted.char_count,
+                    estimated_tokens: est,
+                    image_bytes: extracted.image_bytes,
+                    warnings: extracted.warnings,
+                });
+            }
+            let preview =
+                crate::attachments::budget::build_send_preview(&vision_target, items, None);
+            crate::commands::attachment::ensure_send_allowed(&preview)?;
+        }
         let adapter = adapter_for(target.config.clone(), state.http.clone())?;
         let config = target.config.clone();
+        let availability = runtime::resolve_effective_tools_with_options(
+            &conn,
+            &*state.creds,
+            Some(&state.model_meta_cache),
+            &state.tools,
+            None,
+            &model_id,
+            search_provider_id.as_deref(),
+            Some(effective_web_search),
+            Some(effective_policy),
+        )?;
+        let pinned_search = if availability.effective_tools.iter().any(|t| t == "web.search") {
+            let pinned = resolve_pinned_search_provider(&conn, search_provider_id.as_deref())?;
+            let provider = provider_from_record(&pinned, state.creds.clone())?;
+            Some((pinned, provider))
+        } else {
+            None
+        };
+        let edit_target_note = match edit_target.as_ref() {
+            Some(target) => Some(runtime::resolve_edit_target_note(
+                &conn,
+                &state.data_dir,
+                &conversation_id,
+                target,
+                &availability.effective_tools,
+            )?),
+            None => None,
+        };
+        let attached = sources.unwrap_or_default();
+        if content.trim().is_empty() && !image_parts.is_empty() && context_notes.is_empty() {
+            context_notes.push("[已附带图片]".to_owned());
+        }
+        let notes_block = if context_notes.is_empty() {
+            None
+        } else {
+            Some(context_notes.join("\n\n"))
+        };
+        let mut prepared = runtime::begin_send_with_notes_and_clock(
+            &conn,
+            &conversation_id,
+            &target,
+            &content,
+            thinking,
+            Some(&availability.effective_tools),
+            &attached,
+            Some(&state.model_meta_cache),
+            notes_block.as_deref(),
+            state.clock.as_ref(),
+        )?;
+        // D4: remember the targeted-edit context on the user message so `chat_retry` can
+        // re-apply the same note/injection after a failed or cancelled reply. Internal
+        // column only (`messages.edit_target_json`); never exposed via the Message contract.
+        if let Some(target_ref) = edit_target.as_ref() {
+            let serialized = serde_json::to_string(target_ref)
+                .map_err(|_| AppError::internal("failed to serialize edit target"))?;
+            repo::message::set_edit_target_json(&conn, &prepared.user_message_id, Some(&serialized))?;
+        }
+        for (idx, entry) in selected_attachments.iter().enumerate() {
+            let _ = crate::repo::asset::attach_to_message(
+                &conn,
+                &prepared.user_message_id,
+                &entry.asset_id,
+                Some(&format!("F{}", idx + 1)),
+                Some(&entry.slice),
+                true,
+            );
+        }
+        let offered_tools = crate::tools::artifact::with_guide_tool(
+            &state.tools,
+            prepared.enabled_tools.clone(),
+        );
+        prepared.request.tools = state.tools.definitions_for(&offered_tools)?;
+        prepared.enabled_tools = offered_tools;
+        runtime::append_active_artifact_context(
+            &conn,
+            &mut prepared.request,
+            &prepared.conversation_id,
+            active_artifact.as_ref(),
+            &prepared.enabled_tools,
+        );
+        if let Some(note) = edit_target_note.as_deref() {
+            runtime::append_system_note(&mut prepared.request, note);
+        }
+        let mut message_images = Vec::new();
+        if !image_parts.is_empty() {
+            if let Some(user_msg) = prepared
+                .request
+                .messages
+                .iter_mut()
+                .rev()
+                .find(|m| m.role == crate::contract::MessageRole::User)
+            {
+                user_msg.images = image_parts;
+            } else {
+                message_images.push(crate::provider::MessageImages {
+                    message_index: prepared.request.messages.len().saturating_sub(1),
+                    images: image_parts,
+                });
+            }
+        }
         (
-            runtime::begin_send(&conn, &conversation_id, &target, &content)?,
+            prepared,
             adapter,
             config,
+            pinned_search,
+            excerpt_guards,
+            message_images,
+            effective_policy,
         )
     };
     Ok(start(
@@ -65,6 +394,11 @@ pub async fn chat_send(
         prepared,
         adapter,
         oauth_provider_id.map(|id| (id, config)),
+        pinned_search,
+        effective_policy,
+        attachment_excerpts,
+        message_images,
+        edit_target,
         on_event,
     ))
 }
@@ -73,23 +407,135 @@ pub async fn chat_send(
 /// new assistant reply to the history up to it. `userMessageId` in the result is the
 /// existing preceding user message.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn chat_retry(
     app: AppHandle,
     state: State<'_, AppState>,
     assistant_message_id: String,
     model_id: String,
+    thinking: Option<ThinkingSetting>,
+    active_artifact: Option<ActiveArtifactContext>,
+    search_provider_id: Option<String>,
+    tool_approval_policy: Option<ToolApprovalPolicy>,
+    web_search_enabled: Option<bool>,
     on_event: Channel<ChatEvent>,
 ) -> AppResult<ChatSendResult> {
     let oauth_provider_id = ensure_oauth_if_needed(&state, &model_id).await?;
-    let (prepared, adapter, config) = {
+    let (
+        prepared,
+        adapter,
+        config,
+        pinned_search,
+        effective_policy,
+        retry_edit_target,
+    ) = {
         let conn = lock_db(&state)?;
+        let existing_msg = repo::message::get(&conn, &assistant_message_id)?;
+        let conv = repo::conversation::get(&conn, &existing_msg.conversation_id)?;
+        let effective_policy = tool_approval_policy.unwrap_or(conv.tool_approval_policy);
+        let effective_web_search = web_search_enabled.unwrap_or(conv.web_search_enabled);
         let target = runtime::resolve_target(&conn, &*state.creds, &model_id)?;
         let adapter = adapter_for(target.config.clone(), state.http.clone())?;
         let config = target.config.clone();
+        let availability = runtime::resolve_effective_tools_with_options(
+            &conn,
+            &*state.creds,
+            Some(&state.model_meta_cache),
+            &state.tools,
+            None,
+            &model_id,
+            search_provider_id.as_deref(),
+            Some(effective_web_search),
+            Some(effective_policy),
+        )?;
+        let pinned_search = if availability.effective_tools.iter().any(|t| t == "web.search") {
+            let pinned = resolve_pinned_search_provider(&conn, search_provider_id.as_deref())?;
+            let provider = provider_from_record(&pinned, state.creds.clone())?;
+            Some((pinned, provider))
+        } else {
+            None
+        };
+        // D4: when the failed reply answered a targeted-edit request, re-validate the stored
+        // target *before* `begin_retry_with_caches` deletes the failed row; a stale target
+        // (artifact moved on, fragment changed) must fail cleanly without losing the reply.
+        let retry_edit = runtime::resolve_stored_edit_target_note(
+            &conn,
+            &state.data_dir,
+            &assistant_message_id,
+            &availability.effective_tools,
+        )?;
+        let mut prepared = runtime::begin_retry_with_caches_and_clock(
+            &conn,
+            &assistant_message_id,
+            &target,
+            thinking,
+            Some(&availability.effective_tools),
+            Some(&state.model_meta_cache),
+            state.clock.as_ref(),
+        )?;
+        let offered_tools = crate::tools::artifact::with_guide_tool(
+            &state.tools,
+            prepared.enabled_tools.clone(),
+        );
+        prepared.request.tools = state.tools.definitions_for(&offered_tools)?;
+        prepared.enabled_tools = offered_tools;
+        runtime::append_active_artifact_context(
+            &conn,
+            &mut prepared.request,
+            &prepared.conversation_id,
+            active_artifact.as_ref(),
+            &prepared.enabled_tools,
+        );
+        let mut retry_edit_target = None;
+        if let Some((target_ref, note)) = retry_edit {
+            runtime::append_system_note(&mut prepared.request, &note);
+            retry_edit_target = Some(target_ref);
+        }
+        // Reload persisted images attached to the retried user message so multimodal retries
+        // keep their visual context on `ChatMessage.images`.
+        if let Ok(user_attachments) =
+            crate::repo::asset::list_for_message(&conn, &prepared.user_message_id)
+        {
+            let mut retry_images: Vec<crate::provider::ImagePart> = Vec::new();
+            for att in user_attachments {
+                if att.selected_for_send && matches!(att.kind, AssetKind::Image) {
+                    if let Ok((rec, rel)) = crate::repo::asset::get_with_path(&conn, &att.asset_id) {
+                        if let Ok(bytes) = crate::attachments::store::read_object_bytes(
+                            &state.data_dir,
+                            &rel,
+                            &rec.sha256,
+                        ) {
+                            if let Ok(b64) = crate::attachments::budget::encode_image_base64(&bytes) {
+                                retry_images.push(crate::provider::ImagePart {
+                                    mime_type: rec.mime,
+                                    base64_data: b64,
+                                    detail: None,
+                                    asset_id: Some(rec.id),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            if !retry_images.is_empty() {
+                if let Some(user_msg) = prepared
+                    .request
+                    .messages
+                    .iter_mut()
+                    .rev()
+                    .find(|m| m.role == crate::contract::MessageRole::User)
+                {
+                    user_msg.images = retry_images;
+                }
+            }
+        }
         (
-            runtime::begin_retry(&conn, &assistant_message_id, &target)?,
+            prepared,
             adapter,
             config,
+            pinned_search,
+            effective_policy,
+            retry_edit_target,
         )
     };
     Ok(start(
@@ -98,6 +544,11 @@ pub async fn chat_retry(
         prepared,
         adapter,
         oauth_provider_id.map(|id| (id, config)),
+        pinned_search,
+        effective_policy,
+        Vec::new(),
+        Vec::new(),
+        retry_edit_target,
         on_event,
     ))
 }
@@ -115,33 +566,90 @@ pub async fn chat_cancel(state: State<'_, AppState>, request_id: String) -> AppR
     Ok(())
 }
 
+#[tauri::command]
+pub async fn chat_approve_tool(
+    state: State<'_, AppState>,
+    request_id: String,
+    call_id: String,
+    approval_id: String,
+    decision: ToolApprovalDecision,
+) -> AppResult<()> {
+    state
+        .tool_approvals
+        .resolve(&request_id, &call_id, &approval_id, decision)
+}
+
 /// Registers a cancel token under a new request id and spawns the stream task.
+#[allow(clippy::too_many_arguments)]
 fn start(
     app: AppHandle,
     state: &AppState,
     prepared: PreparedChat,
     adapter: Box<dyn ProviderAdapter>,
     oauth_ctx: Option<(String, ProviderConfig)>,
+    pinned_search: Option<(PinnedSearchProvider, Arc<dyn SearchProvider>)>,
+    approval_policy: ToolApprovalPolicy,
+    attachment_excerpts: Vec<String>,
+    message_images: Vec<crate::provider::MessageImages>,
+    edit_target: Option<ArtifactEditTargetRef>,
     on_event: Channel<ChatEvent>,
 ) -> ChatSendResult {
     let request_id = repo::new_id();
     let cancel = CancellationToken::new();
+    let assistant_message_id = prepared.assistant_message_id.clone();
+    // Register the message as an active stream *before* exposing the request id in `inflight`:
+    // `chat_retry` (via `begin_retry_with_caches` → `is_stream_active`) must never observe a
+    // request that is already in flight yet not yet marked active (CR-01, WS-3 cross-review).
+    let active_stream = runtime::ActiveStreamGuard::new(&assistant_message_id);
     if let Ok(mut inflight) = state.inflight.lock() {
         inflight.insert(request_id.clone(), cancel.clone());
     }
-    let assistant_message_id = prepared.assistant_message_id.clone();
+    let conversation_id = prepared.conversation_id.clone();
+    let enabled_tools = prepared.enabled_tools.clone();
+    let context_budget_tokens = prepared.context_budget_tokens;
     let (result, request) = prepared.into_result(request_id.clone());
+    let tool_runtime = (!request.tools.is_empty()).then(|| runtime::ToolRunContext {
+        request_id: request_id.clone(),
+        conversation_id,
+        enabled_tools,
+        context_budget_tokens,
+        registry: state.tools.clone(),
+        approvals: state.tool_approvals.clone(),
+        approval_policy,
+        pinned_search,
+        db: Some(state.db.clone()),
+        attachment_excerpts,
+    });
     tauri::async_runtime::spawn(stream_task(
         app,
         request_id,
         assistant_message_id,
+        active_stream,
         request,
+        message_images,
+        tool_runtime,
         adapter,
         oauth_ctx,
         cancel,
+        edit_target,
         on_event,
     ));
     result
+}
+
+/// Removes the request's cancel token when the stream task ends — including when the
+/// task unwinds, so a panic can never leave a stale entry in `inflight`.
+struct InflightCleanup<'a> {
+    state: &'a AppState,
+    request_id: String,
+}
+
+impl Drop for InflightCleanup<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut inflight) = self.state.inflight.lock() {
+            inflight.remove(&self.request_id);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -149,25 +657,37 @@ async fn stream_task(
     app: AppHandle,
     request_id: String,
     assistant_message_id: String,
+    _active_stream: runtime::ActiveStreamGuard,
     request: ChatRequest,
+    message_images: Vec<crate::provider::MessageImages>,
+    tool_runtime: Option<runtime::ToolRunContext>,
     adapter: Box<dyn ProviderAdapter>,
     oauth_ctx: Option<(String, ProviderConfig)>,
     cancel: CancellationToken,
+    edit_target: Option<ArtifactEditTargetRef>,
     on_event: Channel<ChatEvent>,
 ) {
     let state = app.state::<AppState>();
+    let _inflight_cleanup = InflightCleanup {
+        state: state.inner(),
+        request_id: request_id.clone(),
+    };
+    let mut done = false;
     let emit = |event: ChatEvent| {
+        done = matches!(event, ChatEvent::Done);
         // The window may be gone; the reply is persisted either way.
         let _ = on_event.send(event);
     };
 
-    if let Some((provider_id, mut cfg)) = oauth_ctx {
+    let model = request.model.clone();
+    let outcome = if let Some((provider_id, mut cfg)) = oauth_ctx {
         let app_for_refresh = app.clone();
-        runtime::run_stream_with_retry(
-            &state.db,
+        runtime::run_stream_with_tools_images_and_target(
+            state.db.as_ref(),
             adapter.as_ref(),
             &assistant_message_id,
             request,
+            message_images,
             cancel,
             Some(|| async move {
                 let state = app_for_refresh.state::<AppState>();
@@ -182,22 +702,257 @@ async fn stream_task(
                 cfg.account_id = account_id;
                 adapter_for(cfg, state.http.clone())
             }),
+            tool_runtime,
+            edit_target,
             emit,
         )
-        .await;
+        .await
     } else {
-        runtime::run_stream(
-            &state.db,
+        runtime::run_stream_with_tools_images_and_target(
+            state.db.as_ref(),
             adapter.as_ref(),
             &assistant_message_id,
             request,
+            message_images,
             cancel,
+            None::<fn() -> std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,
+            tool_runtime,
+            edit_target,
             emit,
         )
-        .await;
+        .await
+    };
+    drop(_active_stream);
+    drop(_inflight_cleanup);
+    if done && outcome.status == crate::contract::MessageStatus::Done && outcome.error.is_none() {
+        tauri::async_runtime::spawn(crate::commands::memory::learn(
+            app, assistant_message_id, model, adapter,
+        ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::{CredentialStore, InMemoryCredentialStore, NewProvider, Protocol};
+    use crate::tools::{AgentTool, ToolContext, ToolDescriptor, ToolOutput};
+    use async_trait::async_trait;
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    struct TestTool;
+
+    #[async_trait]
+    impl AgentTool for TestTool {
+        fn descriptor(&self) -> ToolDescriptor {
+            ToolDescriptor {
+                name: "artifact.create".into(),
+                description: "Create an artifact".into(),
+                input_schema: json!({"type":"object"}),
+                permission: "write local artifact".into(),
+                target: "local artifact store".into(),
+                outbound_fields: Vec::new(),
+                result_destination: "current model".into(),
+                timeout: Duration::from_secs(2),
+                max_result_bytes: 4096,
+            }
+        }
+
+        async fn execute(
+            &self,
+            _context: ToolContext,
+            _arguments: Value,
+            _cancel: CancellationToken,
+        ) -> AppResult<ToolOutput> {
+            unreachable!("this test only resolves definitions")
+        }
     }
 
-    if let Ok(mut inflight) = state.inflight.lock() {
-        inflight.remove(&request_id);
-    };
+    #[test]
+    fn tool_definitions_require_model_user_assistant_search_setting_and_credential() {
+        let conn = crate::repo::test_conn();
+        let official = repo::provider::create(
+            &conn,
+            &NewProvider {
+                name: "OpenAI".into(),
+                protocol: Protocol::OpenAiResponses,
+                base_url: "https://api.openai.com/v1".into(),
+                preset_id: Some("openai".into()),
+                api_key: None,
+                auth_mode: None,
+            },
+        )
+        .unwrap();
+        let supported_model =
+            repo::model::add(&conn, &official.id, "gpt-5.4", "GPT-5.4").unwrap();
+        let custom = repo::provider::create(
+            &conn,
+            &NewProvider {
+                name: "Custom OpenAI".into(),
+                protocol: Protocol::OpenAiResponses,
+                base_url: "https://gateway.example/v1".into(),
+                preset_id: Some("openai".into()),
+                api_key: None,
+                auth_mode: None,
+            },
+        )
+        .unwrap();
+        let unknown_model =
+            repo::model::add(&conn, &custom.id, "gpt-5.4", "GPT-5.4 via gateway").unwrap();
+        let deepseek = repo::provider::create(
+            &conn,
+            &NewProvider {
+                name: "DeepSeek".into(),
+                protocol: Protocol::OpenAiChat,
+                base_url: "https://api.deepseek.com/v1".into(),
+                preset_id: Some("deepseek".into()),
+                api_key: None,
+                auth_mode: None,
+            },
+        )
+        .unwrap();
+        let unsupported_model = repo::model::add(
+            &conn,
+            &deepseek.id,
+            "deepseek-v3.2-speciale",
+            "DeepSeek Speciale",
+        )
+        .unwrap();
+        let non_chat_model = repo::model::add(
+            &conn,
+            &official.id,
+            "text-embedding-3-large",
+            "Embedding",
+        )
+        .unwrap();
+
+        let registry = crate::tools::ToolRegistry::new();
+        registry.register(Arc::new(TestTool)).unwrap();
+        let credentials = Arc::new(InMemoryCredentialStore::new());
+        crate::tools::web_search::register_unpinned(&registry).unwrap();
+        let conv = repo::conversation::create(&conn, "Chat").unwrap();
+
+        // Default preferences enable tools, Artifact, and model web search out of the box.
+        let res_default = runtime::resolve_effective_tools(&conn, &*credentials, &registry, &supported_model.id).unwrap();
+        assert!(res_default.available);
+
+        repo::settings::update_runtime_preferences(
+            &conn,
+            &crate::contract::RuntimePreferencesPatch {
+                tools_enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let res = runtime::resolve_effective_tools(&conn, &*credentials, &registry, &supported_model.id).unwrap();
+        assert!(!res.available);
+        assert!(res.blockers.iter().any(|b| b.code == "global_disabled"));
+
+        repo::settings::update_runtime_preferences(
+            &conn,
+            &crate::contract::RuntimePreferencesPatch {
+                tools_enabled: Some(true),
+                artifact_enabled: Some(false),
+                web_search_mode: Some(crate::contract::WebSearchMode::Off),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let res_no_tools = runtime::resolve_effective_tools(&conn, &*credentials, &registry, &supported_model.id).unwrap();
+        assert!(!res_no_tools.available);
+        assert!(res_no_tools.blockers.iter().any(|b| b.code == "no_allowed_tools"));
+
+        repo::settings::update_runtime_preferences(
+            &conn,
+            &crate::contract::RuntimePreferencesPatch {
+                artifact_enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Unknown custom/gateway chat model may attempt enabled & allowed tools without verification.
+        let res_gateway = runtime::resolve_effective_tools(&conn, &*credentials, &registry, &unknown_model.id).unwrap();
+        assert!(res_gateway.available);
+        assert_eq!(res_gateway.effective_tools, vec!["artifact.create".to_owned()]);
+        assert_eq!(res_gateway.artifact_status.as_ref().unwrap().label, "可尝试");
+
+        // Explicitly unsupported chat model and non-chat model stay blocked.
+        let res_unsupported = runtime::resolve_effective_tools(&conn, &*credentials, &registry, &unsupported_model.id).unwrap();
+        assert!(!res_unsupported.available);
+        assert!(res_unsupported.blockers.iter().any(|b| b.code == "model_unsupported"));
+        let res_non_chat = runtime::resolve_effective_tools(&conn, &*credentials, &registry, &non_chat_model.id).unwrap();
+        assert!(!res_non_chat.available);
+        assert!(res_non_chat.blockers.iter().any(|b| b.code == "non_chat_model"));
+
+        let res_ok = runtime::resolve_effective_tools(&conn, &*credentials, &registry, &supported_model.id).unwrap();
+        assert!(res_ok.available);
+        assert_eq!(res_ok.effective_tools, vec!["artifact.create".to_owned()]);
+        assert!(res_ok.artifact_available);
+
+        // Verify skill text matches effective tools: absent when empty, present when artifact tool enabled.
+        let target = runtime::ChatTarget {
+            model: supported_model.clone(),
+            config: ProviderConfig {
+                protocol: Protocol::OpenAiResponses,
+                base_url: official.base_url.clone(),
+                api_key: "sk-test".into(),
+                auth_mode: AuthMode::ApiKey,
+                account_id: None,
+            },
+        };
+        let without_tools = runtime::begin_send_with_effective_tools(&conn, &conv.id, &target, "hi", None, Some(&[])).unwrap();
+        assert!(!without_tools.request.system.as_deref().unwrap_or("").contains("MuseCanvas Artifact skill"));
+        let with_tools = runtime::begin_send_with_effective_tools(&conn, &conv.id, &target, "hi again", None, Some(&res_ok.effective_tools)).unwrap();
+        assert!(with_tools.request.system.as_deref().unwrap_or("").contains("MuseCanvas Artifact skill"));
+
+        repo::settings::update_runtime_preferences(
+            &conn,
+            &crate::contract::RuntimePreferencesPatch {
+                artifact_enabled: Some(false),
+                allowed_tools: Some(vec!["web.search".into()]),
+                web_search_mode: Some(crate::contract::WebSearchMode::Model),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let res_no_key = runtime::resolve_effective_tools(&conn, &*credentials, &registry, &supported_model.id).unwrap();
+        assert!(!res_no_key.available);
+        assert!(res_no_key.blockers.iter().any(|b| b.code == "web_search_disabled"));
+
+        let sp = repo::search::create(&conn, crate::contract::SearchProviderKind::Tavily, "Tavily").unwrap();
+        repo::settings::update_runtime_preferences(
+            &conn,
+            &crate::contract::RuntimePreferencesPatch {
+                default_search_provider_id: Some(sp.id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        credentials.set(&sp.credential_ref, "tvly-test").unwrap();
+        let res_search_ok = runtime::resolve_effective_tools(&conn, &*credentials, &registry, &supported_model.id).unwrap();
+        assert!(res_search_ok.available);
+        assert_eq!(res_search_ok.effective_tools, vec!["web.search".to_owned()]);
+
+        repo::settings::update_runtime_preferences(
+            &conn,
+            &crate::contract::RuntimePreferencesPatch {
+                web_search_mode: Some(crate::contract::WebSearchMode::Manual),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!runtime::resolve_effective_tools(&conn, &*credentials, &registry, &supported_model.id).unwrap().available);
+        repo::settings::update_runtime_preferences(
+            &conn,
+            &crate::contract::RuntimePreferencesPatch {
+                web_search_mode: Some(crate::contract::WebSearchMode::Off),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!runtime::resolve_effective_tools(&conn, &*credentials, &registry, &supported_model.id).unwrap().available);
+        repo::settings::set(&conn, runtime::TOOLS_ENABLED_SETTING, "false").unwrap();
+        assert!(!runtime::resolve_effective_tools(&conn, &*credentials, &registry, &supported_model.id).unwrap().available);
+    }
 }

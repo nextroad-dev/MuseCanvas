@@ -99,7 +99,8 @@ impl<S: CredentialStore> CredentialStore for ChunkedStore<S> {
         for (i, chunk) in chunks.iter().enumerate() {
             self.inner.set(&chunk_key(key, i), chunk)?;
         }
-        self.inner.set(key, &format!("{CHUNK_PREFIX}{}", chunks.len()))?;
+        self.inner
+            .set(key, &format!("{CHUNK_PREFIX}{}", chunks.len()))?;
         for i in chunks.len()..prev_chunks {
             self.inner.delete(&chunk_key(key, i))?;
         }
@@ -213,7 +214,10 @@ mod tests {
         let store = ChunkedStore::new(InMemoryCredentialStore::new());
         store.set("k1", "sk-short").unwrap();
         assert_eq!(store.get("k1").unwrap().as_deref(), Some("sk-short"));
-        assert_eq!(store.inner().get("k1").unwrap().as_deref(), Some("sk-short"));
+        assert_eq!(
+            store.inner().get("k1").unwrap().as_deref(),
+            Some("sk-short")
+        );
         assert_eq!(store.inner().get("k1#0").unwrap(), None);
     }
 

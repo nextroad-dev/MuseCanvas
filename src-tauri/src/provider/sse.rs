@@ -108,10 +108,16 @@ pub struct Flow {
 
 impl Flow {
     pub fn chunk(chunk: StreamChunk) -> Self {
-        Self { chunks: vec![chunk], done: false }
+        Self {
+            chunks: vec![chunk],
+            done: false,
+        }
     }
     pub fn done() -> Self {
-        Self { chunks: Vec::new(), done: true }
+        Self {
+            chunks: Vec::new(),
+            done: true,
+        }
     }
 }
 
@@ -160,7 +166,8 @@ impl<H: SseHandler> State<H> {
     fn end(&mut self) {
         if !self.finished {
             self.finished = true;
-            self.pending.extend(self.handler.on_end().into_iter().map(Ok));
+            self.pending
+                .extend(self.handler.on_end().into_iter().map(Ok));
         }
     }
 }
@@ -226,13 +233,17 @@ mod tests {
     use super::*;
 
     fn ev(event: Option<&str>, data: &str) -> SseEvent {
-        SseEvent { event: event.map(str::to_owned), data: data.to_owned() }
+        SseEvent {
+            event: event.map(str::to_owned),
+            data: data.to_owned(),
+        }
     }
 
     #[test]
     fn parses_basic_events_and_comments() {
         let mut p = SseParser::default();
-        let out = p.push(b": comment\n\nevent: ping\ndata: {}\n\ndata:no-space\nid: 1\nretry: 5\n\n");
+        let out =
+            p.push(b": comment\n\nevent: ping\ndata: {}\n\ndata:no-space\nid: 1\nretry: 5\n\n");
         assert_eq!(out, vec![ev(Some("ping"), "{}"), ev(None, "no-space")]);
     }
 
@@ -254,7 +265,10 @@ mod tests {
     fn byte_by_byte_feeding_matches_whole_input() {
         let input = "event: x\r\ndata: héllo 世界\r\n\r\ndata: [DONE]\n\n".as_bytes();
         let mut p = SseParser::default();
-        let out: Vec<_> = input.iter().flat_map(|b| p.push(std::slice::from_ref(b))).collect();
+        let out: Vec<_> = input
+            .iter()
+            .flat_map(|b| p.push(std::slice::from_ref(b)))
+            .collect();
         assert_eq!(out, vec![ev(Some("x"), "héllo 世界"), ev(None, "[DONE]")]);
     }
 

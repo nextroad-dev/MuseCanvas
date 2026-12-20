@@ -90,6 +90,21 @@ jobs:
         working-directory: src-tauri
         run: cargo build --bin musecanvas_pyworker
 
+      - name: Precompile CPython WASM AOT cache for sandbox tests
+        working-directory: src-tauri
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXT=""
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            EXT=".exe"
+          fi
+          ./target/debug/musecanvas_pyworker${EXT} \
+            --precompile \
+            resources/python-wasm/cpython-3.15.3/python.wasm \
+            resources/python-wasm/cpython-3.15.3/python.cwasm
+          ls -lh resources/python-wasm/cpython-3.15.3/python.cwasm
+
       - name: Run Rust test suite (including WASM sandbox isolation tests)
         working-directory: src-tauri
         run: cargo test --no-fail-fast

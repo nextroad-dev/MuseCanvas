@@ -39,6 +39,8 @@ pub struct WorkerRequest {
     pub max_stderr_bytes: usize,
     pub wasm_path: String,
     pub lib_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwasm_path: Option<String>,
 }
 
 /// Response emitted as a single JSON payload on `musecanvas_pyworker` stdout.

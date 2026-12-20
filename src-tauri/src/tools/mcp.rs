@@ -876,7 +876,11 @@ mod tests {
         let mut config = base_config(McpTransport::Stdio);
         config.command = Some("mcp-server".into());
         assert!(validate_server_config(&config).is_err());
-        config.command = Some("C:\\tools\\mcp-server.exe".into());
+        config.command = Some(if cfg!(windows) {
+            "C:\\tools\\mcp-server.exe".into()
+        } else {
+            "/usr/local/bin/mcp-server".into()
+        });
         config.environment_variables = vec!["OK_TOKEN".into(), "bad-name".into()];
         assert!(validate_server_config(&config).is_err());
         config.environment_variables = vec!["OK_TOKEN".into()];

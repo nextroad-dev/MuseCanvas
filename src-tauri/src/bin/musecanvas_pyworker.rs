@@ -15,7 +15,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -55,6 +55,8 @@ struct WorkerRequest {
     max_stderr_bytes: usize,
     wasm_path: String,
     lib_path: String,
+    #[serde(default)]
+    cwasm_path: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -196,7 +198,12 @@ fn run_sandbox(req: WorkerRequest) -> WorkerResponse {
     };
 
     let wasm_path = Path::new(&req.wasm_path);
-    let cwasm_path = wasm_path.with_extension("cwasm");
+    let cwasm_path = req
+        .cwasm_path
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| wasm_path.with_extension("cwasm"));
     let module = if cwasm_path.is_file() {
         // SAFETY: `python.cwasm` is AOT-precompiled locally by this exact
         // `musecanvas_pyworker` binary from the bundled CPython `python.wasm`.

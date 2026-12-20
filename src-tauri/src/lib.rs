@@ -164,6 +164,7 @@ pub fn run() {
             if let Ok(resource_dir) = app.path().resource_dir() {
                 compute::set_resource_dir(resource_dir);
             }
+            compute::set_cache_dir(dir.join("wasm-cache"));
             let conn = db::open(&dir.join("musecanvas.db"))?;
             let creds = Arc::new(credential::KeyringCredentialStore::new(CREDENTIAL_SERVICE));
             let browser_backend = Arc::new(tools::web_browser::TauriWebviewBrowserBackend::new(

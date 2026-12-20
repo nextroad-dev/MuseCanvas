@@ -194,7 +194,17 @@ jobs:
         run: |
           set -euo pipefail
           BIN="src-tauri/binaries/musecanvas_pyworker-${{ matrix.target }}${{ matrix.worker_ext }}"
-          PAYLOAD='{"code":"import math; emit_result(math.factorial(6))","timeoutMs":10000,"memoryLimitBytes":67108864,"maxStdoutBytes":65536,"maxStderrBytes":65536,"wasmPath":"src-tauri/resources/python-wasm/cpython-3.15.3/python.wasm","libPath":"src-tauri/resources/python-wasm/cpython-3.15.3/lib"}'
+          TMP_DIR=$(mktemp -d)
+          trap 'rm -rf "${TMP_DIR}"' EXIT
+          TMP_CWASM="${TMP_DIR}/python.cwasm"
+          "${BIN}" --precompile \
+            src-tauri/resources/python-wasm/cpython-3.15.3/python.wasm \
+            "${TMP_CWASM}"
+          CWASM_JSON="${TMP_CWASM}"
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            CWASM_JSON=$(cygpath -m "${TMP_CWASM}")
+          fi
+          PAYLOAD=$(printf '{"code":"import math; emit_result(math.factorial(6))","timeoutMs":10000,"memoryLimitBytes":67108864,"maxStdoutBytes":65536,"maxStderrBytes":65536,"wasmPath":"src-tauri/resources/python-wasm/cpython-3.15.3/python.wasm","libPath":"src-tauri/resources/python-wasm/cpython-3.15.3/lib","cwasmPath":"%s"}' "${CWASM_JSON}")
           RESP=$(printf '%s' "${PAYLOAD}" | "${BIN}")
           echo "${RESP}"
           echo "${RESP}" | grep -q '"status":"ok"'

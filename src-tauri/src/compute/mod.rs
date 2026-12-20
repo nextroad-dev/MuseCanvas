@@ -40,9 +40,17 @@ const DEV_WASM_REL_DIR: &str = "resources/python-wasm/cpython-3.15.3";
 /// on Windows, macOS (`Contents/Resources`), and Linux (`.deb` / `.AppImage`)
 /// always resolve the bundled CPython WASM runtime reliably.
 static RESOURCE_DIR: OnceLock<PathBuf> = OnceLock::new();
+static CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
+static PRECOMPILE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+const PRECOMPILE_TIMEOUT_SECS: u64 = 60;
 
 pub fn set_resource_dir(dir: PathBuf) {
     let _ = RESOURCE_DIR.set(dir);
+}
+
+pub fn set_cache_dir(dir: PathBuf) {
+    let _ = CACHE_DIR.set(dir);
 }
 
 #[derive(Debug, Clone)]
@@ -362,12 +370,93 @@ pub async fn execute_python(
     execute_python_with_paths(req, paths, cancel).await
 }
 
+/// Resolve an existing `.cwasm` AOT artifact or precompile one once into the
+/// writable per-user cache directory for this exact host CPU & binary version.
+async fn resolve_or_precompile_cwasm(paths: &ComputeRuntimePaths) -> Option<PathBuf> {
+    let side_by_side = paths.wasm_path.with_extension("cwasm");
+    if side_by_side.is_file() {
+        return Some(side_by_side);
+    }
+
+    let cache_dir = CACHE_DIR.get()?;
+    let worker_len = std::fs::metadata(&paths.worker_bin).ok()?.len();
+    let wasm_len = std::fs::metadata(&paths.wasm_path).ok()?.len();
+    let cache_name = format!(
+        "cpython-3.15.3-{}-{}-v{}-{}-{}.cwasm",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        env!("CARGO_PKG_VERSION"),
+        worker_len,
+        wasm_len,
+    );
+    let cache_path = cache_dir.join(cache_name);
+    if cache_path.is_file() {
+        return Some(cache_path);
+    }
+
+    let lock = PRECOMPILE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
+    let _guard = lock.lock().await;
+    if cache_path.is_file() {
+        return Some(cache_path);
+    }
+    if std::fs::create_dir_all(cache_dir).is_err() {
+        return None;
+    }
+
+    let tmp_path = cache_dir.join(format!(
+        "precompile-{}.cwasm.tmp",
+        uuid::Uuid::now_v7()
+    ));
+    let mut cmd = Command::new(&paths.worker_bin);
+    cmd.env_clear()
+        .arg("--precompile")
+        .arg(&paths.wasm_path)
+        .arg(&tmp_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let ok = match tokio::time::timeout(
+        Duration::from_secs(PRECOMPILE_TIMEOUT_SECS),
+        cmd.status(),
+    )
+    .await
+    {
+        Ok(Ok(status)) => status.success(),
+        _ => false,
+    };
+
+    if ok && std::fs::metadata(&tmp_path).map(|m| m.len() > 0).unwrap_or(false) {
+        if std::fs::rename(&tmp_path, &cache_path).is_ok() {
+            return Some(cache_path);
+        }
+        // On Windows rename can fail if target appeared concurrently; accept existing file.
+        let _ = std::fs::remove_file(&tmp_path);
+        if cache_path.is_file() {
+            return Some(cache_path);
+        }
+        return None;
+    }
+
+    let _ = std::fs::remove_file(&tmp_path);
+    None
+}
+
 /// Execute Python using explicitly resolved runtime paths (also used by unit tests).
 pub async fn execute_python_with_paths(
     req: ComputeExecRequest,
     paths: ComputeRuntimePaths,
     cancel: CancellationToken,
 ) -> ComputeResultDetail {
+    let cwasm_path = resolve_or_precompile_cwasm(&paths).await;
     let start = Instant::now();
     let input_sha256 = req.input_data.as_deref().map(sha256_hex);
     let timeout_ms = req
@@ -384,6 +473,7 @@ pub async fn execute_python_with_paths(
         max_stderr_bytes: MAX_STDERR_BYTES,
         wasm_path: paths.wasm_path.to_string_lossy().into_owned(),
         lib_path: paths.lib_path.to_string_lossy().into_owned(),
+        cwasm_path: cwasm_path.map(|p| p.to_string_lossy().into_owned()),
     };
 
     let payload = match serde_json::to_vec(&worker_req) {

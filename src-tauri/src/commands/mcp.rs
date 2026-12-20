@@ -344,12 +344,17 @@ mod tests {
     }
 
     fn input() -> McpServerInput {
+        let command = if cfg!(windows) {
+            "C:\\tools\\fixture.exe"
+        } else {
+            "/usr/local/bin/fixture"
+        };
         McpServerInput {
             id: None,
             name: "Local fixture".into(),
             transport: McpTransport::Stdio,
             enabled: true,
-            command: Some("C:\\tools\\fixture.exe".into()),
+            command: Some(command.into()),
             args: vec!["--stdio".into()],
             working_directory: None,
             environment_variables: vec!["FIXTURE_TOKEN".into()],

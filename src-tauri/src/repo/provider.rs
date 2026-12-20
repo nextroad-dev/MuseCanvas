@@ -1,10 +1,13 @@
 //! `providers` table. Never stores API keys (see `CredentialStore`).
 
 use super::{expect_affected, json_col, new_id, non_empty, now_ms, text_enum_col};
-use crate::contract::{AccountMeta, AppResult, AuthMode, NewProvider, ProviderPatch, ProviderRecord};
+use crate::contract::{
+    AccountMeta, AppResult, AuthMode, NewProvider, ProviderPatch, ProviderRecord,
+};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
-const COLS: &str = "id, preset_id, name, protocol, base_url, auth_mode, account_meta, enabled, created_at";
+const COLS: &str =
+    "id, preset_id, name, protocol, base_url, auth_mode, account_meta, enabled, created_at";
 
 fn from_row(row: &Row<'_>) -> rusqlite::Result<ProviderRecord> {
     Ok(ProviderRecord {
@@ -32,19 +35,27 @@ fn normalize_base_url(url: &str) -> AppResult<String> {
 
 /// All providers, oldest first.
 pub fn list(conn: &Connection) -> AppResult<Vec<ProviderRecord>> {
-    let mut stmt = conn.prepare(&format!("SELECT {COLS} FROM providers ORDER BY created_at ASC, id ASC"))?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {COLS} FROM providers ORDER BY created_at ASC, id ASC"
+    ))?;
     let rows = stmt.query_map([], from_row)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 pub fn get(conn: &Connection, id: &str) -> AppResult<ProviderRecord> {
-    Ok(conn.query_row(&format!("SELECT {COLS} FROM providers WHERE id = ?1"), [id], from_row)?)
+    Ok(conn.query_row(
+        &format!("SELECT {COLS} FROM providers WHERE id = ?1"),
+        [id],
+        from_row,
+    )?)
 }
 
 pub fn find_by_preset(conn: &Connection, preset_id: &str) -> AppResult<Option<ProviderRecord>> {
     Ok(conn
         .query_row(
-            &format!("SELECT {COLS} FROM providers WHERE preset_id = ?1 ORDER BY created_at ASC LIMIT 1"),
+            &format!(
+                "SELECT {COLS} FROM providers WHERE preset_id = ?1 ORDER BY created_at ASC LIMIT 1"
+            ),
             [preset_id],
             from_row,
         )
@@ -83,9 +94,16 @@ pub fn create(conn: &Connection, input: &NewProvider) -> AppResult<ProviderRecor
     Ok(rec)
 }
 
-pub fn set_account_meta(conn: &Connection, id: &str, meta: Option<&AccountMeta>) -> AppResult<ProviderRecord> {
+pub fn set_account_meta(
+    conn: &Connection,
+    id: &str,
+    meta: Option<&AccountMeta>,
+) -> AppResult<ProviderRecord> {
     let json = meta.map(serde_json::to_string).transpose()?;
-    let n = conn.execute("UPDATE providers SET account_meta = ?1 WHERE id = ?2", params![json, id])?;
+    let n = conn.execute(
+        "UPDATE providers SET account_meta = ?1 WHERE id = ?2",
+        params![json, id],
+    )?;
     expect_affected(n, "provider", id)?;
     get(conn, id)
 }
@@ -106,7 +124,13 @@ pub fn update(conn: &Connection, id: &str, patch: &ProviderPatch) -> AppResult<P
     }
     let n = conn.execute(
         "UPDATE providers SET name = ?1, protocol = ?2, base_url = ?3, enabled = ?4 WHERE id = ?5",
-        params![rec.name, rec.protocol.as_str(), rec.base_url, rec.enabled, id],
+        params![
+            rec.name,
+            rec.protocol.as_str(),
+            rec.base_url,
+            rec.enabled,
+            id
+        ],
     )?;
     expect_affected(n, "provider", id)?;
     Ok(rec)
@@ -152,7 +176,11 @@ mod tests {
         let u = update(
             &conn,
             &p.id,
-            &ProviderPatch { enabled: Some(false), protocol: Some(Protocol::Anthropic), ..Default::default() },
+            &ProviderPatch {
+                enabled: Some(false),
+                protocol: Some(Protocol::Anthropic),
+                ..Default::default()
+            },
         )
         .unwrap();
         assert!(!u.enabled);
@@ -160,10 +188,24 @@ mod tests {
         assert_eq!(u.name, "OpenAI");
         assert_eq!(get(&conn, &p.id).unwrap(), u);
 
-        let bad = ProviderPatch { base_url: Some(" / ".into()), ..Default::default() };
-        assert_eq!(update(&conn, &p.id, &bad).unwrap_err().kind, ErrorKind::Invalid);
-        assert_eq!(create(&conn, &sample("  ")).unwrap_err().kind, ErrorKind::Invalid);
-        assert_eq!(update(&conn, "x", &ProviderPatch::default()).unwrap_err().kind, ErrorKind::NotFound);
+        let bad = ProviderPatch {
+            base_url: Some(" / ".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            update(&conn, &p.id, &bad).unwrap_err().kind,
+            ErrorKind::Invalid
+        );
+        assert_eq!(
+            create(&conn, &sample("  ")).unwrap_err().kind,
+            ErrorKind::Invalid
+        );
+        assert_eq!(
+            update(&conn, "x", &ProviderPatch::default())
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
 
         delete(&conn, &p.id).unwrap();
         assert_eq!(get(&conn, &p.id).unwrap_err().kind, ErrorKind::NotFound);
@@ -175,7 +217,8 @@ mod tests {
         let conn = test_conn();
         let a = create(&conn, &sample("a")).unwrap();
         let b = create(&conn, &sample("b")).unwrap();
-        conn.execute("UPDATE providers SET created_at = 1 WHERE id = ?1", [&b.id]).unwrap();
+        conn.execute("UPDATE providers SET created_at = 1 WHERE id = ?1", [&b.id])
+            .unwrap();
         let ids: Vec<_> = list(&conn).unwrap().into_iter().map(|p| p.id).collect();
         assert_eq!(ids, vec![b.id, a.id]);
     }
@@ -186,7 +229,10 @@ mod tests {
         let p = create(&conn, &sample("p")).unwrap();
         let m = model::add(&conn, &p.id, "gpt-4o", "GPT-4o").unwrap();
         delete(&conn, &p.id).unwrap();
-        assert_eq!(model::get(&conn, &m.id).unwrap_err().kind, ErrorKind::NotFound);
+        assert_eq!(
+            model::get(&conn, &m.id).unwrap_err().kind,
+            ErrorKind::NotFound
+        );
     }
 
     #[test]
@@ -214,7 +260,9 @@ mod tests {
         let cleared = set_account_meta(&conn, &p.id, None).unwrap();
         assert_eq!(cleared.account_meta, None);
         assert_eq!(
-            set_account_meta(&conn, "missing", Some(&meta)).unwrap_err().kind,
+            set_account_meta(&conn, "missing", Some(&meta))
+                .unwrap_err()
+                .kind,
             ErrorKind::NotFound
         );
     }

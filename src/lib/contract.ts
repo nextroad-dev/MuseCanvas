@@ -16,12 +16,264 @@ export interface AppError {
   message: string
 }
 
+export type SystemPromptMode = 'inherit' | 'append' | 'replace' | 'empty'
+
+export type WebSearchMode = 'off' | 'manual' | 'model'
+
+export type ToolApprovalPolicy = 'ask' | 'allow' | 'deny'
+
+export type ReasoningSummaryMode = 'off' | 'concise' | 'detailed'
+
+export type SearchProviderKind = 'tavily' | 'exa' | 'brave'
+
+export type SearchTestStatus = 'ok' | 'authFailed' | 'rateLimited' | 'error'
+
+export interface SearchProviderInfo {
+  id: string
+  kind: SearchProviderKind
+  name: string
+  revision: number
+  hasKey: boolean
+  isDefault: boolean
+  lastTestAt: number | null
+  lastTestStatus: SearchTestStatus | null
+  lastTestError: string | null
+  createdAt: number
+  updatedAt: number
+}
+
+export interface SearchProviderCreateInput {
+  kind: SearchProviderKind
+  name: string
+  apiKey: string
+  setDefault: boolean
+}
+
+export interface SearchProviderUpdateInput {
+  id: string
+  name?: string
+  setDefault?: boolean
+}
+
+export interface SearchProviderTestResult {
+  provider: SearchProviderInfo
+  status: SearchTestStatus
+  durationMs: number
+  message: string
+}
+
+export interface RuntimePreferences {
+  globalInstructions: string
+  contextBudgetTokens: number | null
+  defaultModelId: string | null
+  toolsEnabled: boolean
+  allowedTools: string[]
+  artifactEnabled: boolean
+  artifactPartialMigrationNotice: boolean
+  webSearchEnabled: boolean
+  webSearchMode: WebSearchMode
+  defaultSearchProviderId: string | null
+  reasoningSummaryMode: ReasoningSummaryMode
+}
+
+export interface RuntimePreferencesPatch {
+  globalInstructions?: string
+  contextBudgetTokens?: number | null
+  clearContextBudget?: boolean
+  defaultModelId?: string | null
+  clearDefaultModel?: boolean
+  toolsEnabled?: boolean
+  allowedTools?: string[]
+  artifactEnabled?: boolean
+  dismissArtifactPartialNotice?: boolean
+  webSearchEnabled?: boolean
+  webSearchMode?: WebSearchMode
+  defaultSearchProviderId?: string | null
+  clearDefaultSearchProvider?: boolean
+  reasoningSummaryMode?: ReasoningSummaryMode
+}
+
 export interface Conversation {
   id: string
   title: string
-  agentId: string | null
+  projectId?: string | null
+  systemPromptMode: SystemPromptMode
+  /** Used for append / replace modes; empty string for explicit empty; null for inherit. */
+  systemPromptOverride: string | null
+  contextBudgetTokens: number | null
+  preferredModelId: string | null
+  toolApprovalPolicy: ToolApprovalPolicy
+  webSearchEnabled: boolean
   createdAt: number
   updatedAt: number
+}
+
+export interface AgentConfig {
+  enabledTools: string[]
+  contextBudgetTokens: number | null
+}
+
+export interface Agent {
+  id: string
+  name: string
+  systemPrompt: string
+  modelId: string | null
+  config: AgentConfig
+  createdAt: number
+  updatedAt: number
+}
+
+export interface AgentInput {
+  name: string
+  systemPrompt: string
+  modelId: string | null
+  config: AgentConfig
+}
+
+export interface AgentToolInfo {
+  name: string
+  description: string
+  permission: string
+  target: string
+}
+
+export type McpTransport = 'stdio' | 'streamableHttp'
+
+export interface McpServerConfig {
+  id: string
+  name: string
+  transport: McpTransport
+  enabled: boolean
+  command: string | null
+  args: string[]
+  workingDirectory: string | null
+  environmentVariables: string[]
+  url: string | null
+  allowPrivateNetwork: boolean
+}
+
+export interface McpServerInput extends Omit<McpServerConfig, 'id'> {
+  id: string | null
+}
+
+export interface McpToolInfo {
+  name: string
+  registryName: string | null
+  title: string | null
+  description: string
+  inputSchema: Record<string, unknown>
+  supported: boolean
+  unsupportedReason: string | null
+}
+
+export interface McpServerInfo {
+  config: McpServerConfig
+  connected: boolean
+  protocolVersion: string | null
+  configuredCredentials: string[]
+  tools: McpToolInfo[]
+  statusMessage: string | null
+}
+
+export interface WebSearchSource {
+  id: string
+  title: string
+  url: string
+  snippet: string
+  publishedAt: string | null
+  retrievedAt: number
+  providerId?: string | null
+  providerName?: string | null
+  snippetBasis?: string | null
+  supportsFacts?: boolean | null
+  domain?: string | null
+  canonicalUrl?: string | null
+  warnings?: string[]
+  sourceId?: string | null
+  localLabel?: string | null
+  duplicateOf?: string | null
+  republicationOf?: string | null
+}
+
+export interface AttachedSearchSource {
+  id: string
+  title: string
+  url: string
+  snippet: string
+  publishedAt: string | null
+  retrievedAt: number
+  providerId: string
+  providerName: string
+  query: string
+}
+
+export interface WebSearchResult {
+  provider: string
+  searchDepth: string
+  retrievedAt: number
+  sources: WebSearchSource[]
+  providerId?: string | null
+  providerName?: string | null
+  providerRevision?: number | null
+  query?: string | null
+  unsupportedFilters?: string[]
+}
+
+export type ArtifactType = 'markdown' | 'code' | 'html' | 'svg' | 'chart' | 'composition'
+
+export interface ArtifactSummary {
+  id: string
+  conversationId: string
+  type: ArtifactType
+  title: string
+  currentVersionId: string
+  updatedAt: number
+}
+
+export interface ArtifactDocument {
+  id: string
+  conversationId: string
+  type: ArtifactType
+  title: string
+  versionId: string
+  versionNumber: number
+  parentVersionId: string | null
+  source: string
+  messageId: string | null
+  language: string | null
+  content: string
+  sha256: string
+  changeSummary: string | null
+  revertedFromVersionId: string | null
+  createdAt: number
+}
+
+/**
+ * Result of registering an HTML Artifact preview document.
+ * `url` is produced by the backend because a custom protocol origin differs per platform.
+ */
+export interface ArtifactPreviewRegistration {
+  id: string
+  url: string
+}
+
+export interface ArtifactVersion {
+  id: string
+  versionNumber: number
+  parentId: string | null
+  source: string
+  messageId: string | null
+  language: string | null
+  title: string | null
+  changeSummary: string | null
+  revertedFromVersionId: string | null
+  sha256: string
+  createdAt: number
+}
+
+export interface ActiveArtifactContext {
+  artifactId: string
+  displayedVersionId: string | null
 }
 
 export type MessageRole = 'system' | 'user' | 'assistant' | 'tool'
@@ -31,18 +283,50 @@ export type MessageStatus = 'pending' | 'streaming' | 'done' | 'error' | 'cancel
 export interface Usage {
   inputTokens: number
   outputTokens: number
+  reasoningTokens?: number | null
+  durationMs?: number | null
+  tps?: number | null
 }
+
+export type ToolCallStatus = 'awaitingApproval' | 'running' | 'completed' | 'rejected' | 'failed' | 'cancelled'
+
+export interface ToolCallSummary {
+  callId: string
+  toolName: string
+  status: ToolCallStatus
+  summary: string
+  sideEffectCommitted: boolean
+  outcomeUncertain: boolean
+  artifactId: string | null
+  artifactVersionId: string | null
+  artifactTitle: string | null
+  artifactType: ArtifactType | null
+  artifactOperation: string | null
+  computeResult?: ComputeResultDetail | null
+}
+
+export type MessageBlock =
+  | { type: 'thinking'; text: string }
+  | { type: 'text'; text: string }
+  | { type: 'toolCall'; callId: string }
 
 export interface Message {
   id: string
   conversationId: string
   role: MessageRole
   content: string
+  reasoningContent?: string | null
   status: MessageStatus
   /** Local `Model.id` that produced an assistant message. */
   modelId: string | null
   usage: Usage | null
   error: AppError | null
+  toolCalls: ToolCallSummary[]
+  blocks?: MessageBlock[]
+  sources?: AttachedSearchSource[]
+  attachments?: MessageAssetSummary[]
+  projectInstructionRevisionId?: string | null
+  projectInstructionRevision?: number | null
   createdAt: number
 }
 
@@ -118,6 +402,125 @@ export interface Model {
 export interface RemoteModel {
   remoteId: string
   name: string
+  contextTokens?: number | null
+  maxInputTokens?: number | null
+  maxOutputTokens?: number | null
+  reasoningLevels?: string[]
+  isChatModel?: boolean | null
+}
+
+export type ModelSyncSource = 'preset' | 'remote' | 'unknown'
+
+export interface ModelSyncStatus {
+  lastSyncedAt: number | null
+  lastAttemptAt: number | null
+  source: ModelSyncSource
+  stale: boolean
+  lastError: string | null
+}
+
+export type CapabilityState = 'supported' | 'unknown' | 'unsupported'
+
+export type CapabilitySource =
+  | 'officialRule'
+  | 'providerMetadata'
+  | 'thirdPartyCatalog'
+  | 'protocolDefault'
+  | 'unknown'
+
+export interface CapabilityCatalogStatus {
+  source: string
+  entryCount: number
+  lastSyncedAt: number | null
+}
+
+export interface CapabilityDetail {
+  state: CapabilityState
+  source: CapabilitySource
+  reason: string
+}
+
+export interface ModelCapabilityDetails {
+  streaming: CapabilityDetail
+  systemInstruction: CapabilityDetail
+  toolCalling: CapabilityDetail
+  temperature: CapabilityDetail
+  thinking: CapabilityDetail
+  vision?: CapabilityDetail
+}
+
+export type FeatureState =
+  | 'available'
+  | 'disabled'
+  | 'needsSetup'
+  | 'manualOnly'
+  | 'disconnected'
+  | 'noEnabledTools'
+  | 'unsupported'
+
+export interface FeatureStatus {
+  state: FeatureState
+  label: string
+  detail: string
+  settingsTarget: string | null
+}
+
+export interface ToolBlocker {
+  code: string
+  message: string
+  settingsTarget: string | null
+}
+
+export interface ToolAvailability {
+  available: boolean
+  effectiveTools: string[]
+  blockers: ToolBlocker[]
+  artifactAvailable?: boolean
+  webSearchAvailable?: boolean
+  webSearchProviderName?: string | null
+  artifactStatus?: FeatureStatus | null
+  webSearchStatus?: FeatureStatus | null
+  mcpStatus?: FeatureStatus | null
+}
+
+export type ThinkingSetting =
+  | { kind: 'effort'; value: string }
+  | { kind: 'budget'; tokens: number }
+  | { kind: 'level'; value: string }
+
+export interface ThinkingOption {
+  id: string
+  label: string
+  setting: ThinkingSetting
+}
+
+export interface ModelCapabilities {
+  streaming: CapabilityState
+  systemInstruction: CapabilityState
+  toolCalling: CapabilityState
+  temperature: CapabilityState
+  vision?: CapabilityState
+  thinkingOptions: ThinkingOption[]
+  contextTokens: number | null
+  maxInputTokens?: number | null
+  maxOutputTokens: number | null
+  evidence: string
+  checkedAt: string
+  ruleVersion: string
+  normalizedModelId: string
+  isChatModel: CapabilityState
+  details: ModelCapabilityDetails
+  metadataFetchedAt?: number | null
+  metadataSource?: string | null
+  metadataStale?: boolean
+  refreshError?: string | null
+}
+
+export interface ModelProbeResult {
+  requestAccepted: boolean
+  responseTextObserved: boolean
+  durationMs: number
+  note: string
 }
 
 export interface ChatSendResult {
@@ -127,11 +530,916 @@ export interface ChatSendResult {
 }
 
 /** Streamed over the per-request channel. `done` also follows a cancellation. */
+export type ToolApprovalDecision = 'allowOnce' | 'deny'
+
 export type ChatEvent =
+  | { type: 'artifactDraft'; requestId: string; artifactId: string; seq: number; title: string; content: string }
   | { type: 'delta'; text: string }
-  | { type: 'usage'; inputTokens: number; outputTokens: number }
+  | { type: 'reasoningDelta'; text: string }
+  | {
+      type: 'usage'
+      inputTokens: number
+      outputTokens: number
+      reasoningTokens?: number | null
+      durationMs?: number | null
+      tps?: number | null
+    }
+  | {
+      type: 'toolApprovalRequired'
+      requestId: string
+      callId: string
+      approvalId: string
+      toolName: string
+      permission: string
+      summary: string
+      target: string
+      outboundFields: string[]
+      parameterNames: string[]
+      resultDestination: string
+      headline?: string | null
+      recipient?: string | null
+      outboundPreview?: string | null
+      costHint?: string | null
+      riskNote?: string | null
+    }
+  | {
+      type: 'toolStatus'
+      callId: string
+      toolName: string
+      status: ToolCallStatus
+      summary: string
+      sideEffectCommitted: boolean
+      outcomeUncertain: boolean
+      artifactId: string | null
+      artifactVersionId: string | null
+      artifactTitle: string | null
+      artifactType: ArtifactType | null
+      artifactOperation: string | null
+      computeResult?: ComputeResultDetail | null
+    }
+  | {
+      type: 'researchProgress'
+      runId: string
+      batchId: string | null
+      stage: ResearchStage
+      budgetUsed: number
+      budgetLimit: number
+      reconfirmRequired: boolean
+      message: string
+    }
+  | {
+      type: 'sourcesUpdated'
+      messageId: string
+      sources: SourceBindingView[]
+    }
+  | {
+      type: 'artifactProposalCreated'
+      proposalId: string
+      conversationId: string
+      artifactId: string
+      baseVersionId: string
+      summary: string
+    }
+  | { type: 'memoryProposalCreated'; proposal: MemoryProposal }
+  | { type: 'taskProgressUpdated'; task: ConversationTask }
   | { type: 'done' }
   | { type: 'error'; error: AppError }
+
+// ---------------------------------------------------------------- S1: artifact targeted edits, diff & export
+
+export type ArtifactTargetKind =
+  | 'markdownParagraph'
+  | 'codeLines'
+  | 'compositionNode'
+  | 'wholeDocument'
+
+export interface ArtifactEditTarget {
+  kind: ArtifactTargetKind
+  nodeId?: string | null
+  startLine?: number | null
+  endLine?: number | null
+  paragraphIndex?: number | null
+  occurrence?: number | null
+  headingPath?: string[]
+  previewText?: string | null
+}
+
+export interface ArtifactEditTargetRef {
+  conversationId: string
+  artifactId: string
+  versionId: string
+  artifactTitle: string
+  artifactType: ArtifactType
+  target: ArtifactEditTarget
+  originalHash: string
+  originalFragment: string
+}
+
+export interface ArtifactTargetResolved {
+  artifactId: string
+  versionId: string
+  target: ArtifactEditTarget
+  originalFragment: string
+  originalHash: string
+  startLine: number | null
+  endLine: number | null
+  byteStart: number
+  byteEnd: number
+}
+
+export type ArtifactProposalStatus = 'pending' | 'applied' | 'rejected' | 'stale' | 'cancelled'
+
+export interface ArtifactEditProposal {
+  id: string
+  conversationId: string
+  artifactId: string
+  baseVersionId: string
+  target: ArtifactEditTarget
+  originalHash: string
+  originalFragment: string
+  proposedFragment: string
+  proposedTitle: string | null
+  changeSummary: string
+  requestId: string | null
+  callId: string | null
+  status: ArtifactProposalStatus
+  resultVersionId: string | null
+  createdAt: number
+  resolvedAt: number | null
+}
+
+export interface ArtifactEditProposalCreateInput {
+  conversationId: string
+  artifactId: string
+  baseVersionId: string
+  target: ArtifactEditTarget
+  proposedFragment: string
+  proposedTitle?: string | null
+  changeSummary?: string | null
+  requestId?: string | null
+  callId?: string | null
+}
+
+export type DiffLineKind = 'context' | 'added' | 'removed'
+
+export interface ArtifactDiffLine {
+  kind: DiffLineKind
+  fromLine: number | null
+  toLine: number | null
+  text: string
+}
+
+export type ArtifactNodeDiffKind = 'unchanged' | 'added' | 'removed' | 'modified'
+
+export interface ArtifactNodeDiff {
+  nodeId: string
+  nodeType: string
+  kind: ArtifactNodeDiffKind
+  beforeJson: string | null
+  afterJson: string | null
+}
+
+export interface ArtifactDiff {
+  artifactId: string
+  artifactType: ArtifactType
+  fromVersionId: string
+  fromVersionNumber: number
+  toVersionId: string
+  toVersionNumber: number
+  fromTitle: string
+  toTitle: string
+  lines: ArtifactDiffLine[]
+  nodes: ArtifactNodeDiff[]
+  identical: boolean
+  fromContent: string
+  toContent: string
+}
+
+export type ArtifactExportMode = 'raw' | 'safeStatic' | 'png'
+
+export type ArtifactExportSourcesFormat = 'none' | 'markdown' | 'json'
+
+export interface ArtifactExportInput {
+  conversationId: string
+  artifactId: string
+  versionId?: string | null
+  targetPath: string
+  mode: ArtifactExportMode
+  allowOverwrite?: boolean
+  sourcesFormat?: ArtifactExportSourcesFormat
+  acknowledgeRawUntrusted?: boolean
+  pngBase64?: string | null
+}
+
+export interface ArtifactExportResult {
+  path: string
+  bytesWritten: number
+  sha256: string
+  mode: ArtifactExportMode
+  sidecarPath: string | null
+  warnings: string[]
+}
+
+// ---------------------------------------------------------------- S2: attachments & multimodal
+
+export type AssetKind = 'image' | 'text' | 'markdown' | 'csv' | 'pdf' | 'xlsx' | 'docx' | 'other'
+
+export type AssetParseStatus =
+  | 'pending'
+  | 'parsed'
+  | 'partial'
+  | 'unsupported'
+  | 'failed'
+  | 'cancelled'
+
+export interface AssetRecord {
+  id: string
+  sha256: string
+  originalName: string
+  kind: AssetKind
+  mime: string
+  sizeBytes: number
+  parseStatus: AssetParseStatus
+  parseError: string | null
+  meta: Record<string, unknown> | null
+  refCount: number
+  confirmed: boolean
+  createdAt: number
+  updatedAt: number
+}
+
+export interface AssetSliceSelector {
+  pageStart?: number | null
+  pageEnd?: number | null
+  sheetName?: string | null
+  rowStart?: number | null
+  rowEnd?: number | null
+  colStart?: number | null
+  colEnd?: number | null
+  lineStart?: number | null
+  lineEnd?: number | null
+  includeAsImage?: boolean
+}
+
+export interface AssetPreview {
+  asset: AssetRecord
+  textPreview: string | null
+  pageCount: number | null
+  sheetNames: string[]
+  rowCount: number | null
+  colCount: number | null
+  width: number | null
+  height: number | null
+  imageDataUrl: string | null
+  warnings: string[]
+}
+
+export interface AssetSliceContent {
+  assetId: string
+  sha256: string
+  originalName: string
+  kind: AssetKind
+  slice: AssetSliceSelector
+  text: string | null
+  estimatedTokens: number
+  byteSize: number
+  locator: Record<string, unknown>
+  warnings: string[]
+}
+
+export interface AssetReferenceImpact {
+  assetId: string
+  messageRefCount: number
+  projectRefCount: number
+  sourceSnapshotCount: number
+  totalRefs: number
+  canDeleteFile: boolean
+}
+
+export interface AssetSendPreview {
+  modelId: string
+  modelVisionState: CapabilityState
+  slices: AssetSliceContent[]
+  totalBytes: number
+  estimatedTokens: number
+  budgetLimitTokens: number
+  overBudget: boolean
+  warnings: string[]
+  blockedReason: string | null
+}
+
+export interface ProjectAssetBinding {
+  projectId: string
+  asset: AssetRecord
+  displayName: string
+  selectedSlice: AssetSliceSelector | null
+  selectedForContext: boolean
+  addedAt: number
+}
+
+export interface RejectedAssetImport {
+  name: string
+  reason: string
+}
+
+export interface AssetImportResult {
+  assets: AssetRecord[]
+  rejected: RejectedAssetImport[]
+}
+
+// ---------------------------------------------------------------- S3: projects, local search & library
+
+export interface Project {
+  id: string
+  name: string
+  description: string
+  icon: string
+  archived: boolean
+  currentInstructionRevisionId: string | null
+  currentInstructionRevision: number | null
+  createdAt: number
+  updatedAt: number
+}
+
+export interface ProjectInstructionRevision {
+  id: string
+  projectId: string
+  revision: number
+  content: string
+  createdAt: number
+}
+
+export interface ProjectSummary {
+  project: Project
+  conversationCount: number
+  artifactCount: number
+  assetCount: number
+}
+
+export interface LibraryArtifactItem {
+  artifactId: string
+  conversationId: string
+  conversationTitle: string
+  projectId: string | null
+  projectName: string | null
+  type: ArtifactType
+  title: string
+  currentVersionId: string
+  versionCount: number
+  updatedAt: number
+  copiedFromArtifactId: string | null
+  copiedFromVersionId: string | null
+}
+
+export interface ProjectDetail {
+  project: Project
+  currentInstructions: ProjectInstructionRevision | null
+  instructionHistory: ProjectInstructionRevision[]
+  conversations: Conversation[]
+  artifacts: LibraryArtifactItem[]
+  assets: ProjectAssetBinding[]
+}
+
+export interface ProjectDeleteImpact {
+  projectId: string
+  name: string
+  conversationCount: number
+  artifactCount: number
+  assetCount: number
+}
+
+export interface ProjectDeleteResult {
+  deletedProjectId: string
+  unassignedConversations: number
+}
+
+export type SearchScope = 'all' | 'project' | 'conversation'
+
+export type SearchEntityKind = 'all' | 'message' | 'artifact'
+
+export type LocalSearchMode = 'fts5Trigram' | 'fts5Unicode' | 'likeFallback'
+
+export interface LocalSearchCapability {
+  mode: LocalSearchMode
+  fts5Available: boolean
+  trigramAvailable: boolean
+  note: string
+}
+
+export interface LocalSearchQuery {
+  query: string
+  scope?: SearchScope
+  projectId?: string | null
+  conversationId?: string | null
+  entityKind?: SearchEntityKind
+  artifactType?: ArtifactType | null
+  includeHistoricalVersions?: boolean
+  fromMs?: number | null
+  toMs?: number | null
+  limit?: number
+  offset?: number
+  searchId?: string | null
+}
+
+export interface LocalSearchHit {
+  docId: string
+  entityKind: string
+  entityId: string
+  conversationId: string
+  conversationTitle: string
+  projectId: string | null
+  projectName: string | null
+  versionId: string | null
+  versionNumber: number | null
+  isCurrentVersion: boolean
+  artifactType: ArtifactType | null
+  title: string
+  snippet: string
+  timestamp: number
+}
+
+export interface LocalSearchResult {
+  mode: LocalSearchMode
+  hits: LocalSearchHit[]
+  totalApprox: number
+  hasMore: boolean
+  durationMs: number
+  cancelled: boolean
+}
+
+export interface LocalSearchRebuildResult {
+  indexedMessages: number
+  indexedArtifacts: number
+  durationMs: number
+  mode: LocalSearchMode
+}
+
+export interface LibraryListQuery {
+  scope?: SearchScope
+  projectId?: string | null
+  conversationId?: string | null
+  artifactType?: ArtifactType | null
+  fromMs?: number | null
+  toMs?: number | null
+  query?: string | null
+  limit?: number
+  offset?: number
+}
+
+export interface LibraryListResult {
+  items: LibraryArtifactItem[]
+  total: number
+  hasMore: boolean
+}
+
+export interface ArtifactCopyResult {
+  artifact: ArtifactDocument
+  copiedFromArtifactId: string
+  copiedFromVersionId: string
+  copiedFromConversationId: string
+}
+
+// ---------------------------------------------------------------- S4: research runs & citations
+
+export type ResearchStage =
+  | 'draft'
+  | 'awaitingConfirm'
+  | 'searching'
+  | 'synthesizing'
+  | 'generating'
+  | 'completed'
+  | 'rejected'
+  | 'cancelled'
+  | 'partial'
+  | 'failed'
+
+export type SourceKind = 'web' | 'manual' | 'attachmentPage' | 'tableRow'
+
+export type SnippetBasis =
+  | 'searchSnippet'
+  | 'webPageBody'
+  | 'linkLeadOnly'
+  | 'attachmentExcerpt'
+  | 'tableRow'
+  | 'manualEntry'
+
+export type CitationLabelGroup = 'manual' | 'autoBatch' | 'attachment'
+
+export type SourceVerificationStatus = 'verified' | 'unverified' | 'assetMissing' | 'linkLeadOnly'
+
+export interface ResearchRun {
+  id: string
+  conversationId: string
+  requestId: string | null
+  goal: string
+  subquestions: string[]
+  expectedOutput: string | null
+  mode: string
+  allowedProviderId: string | null
+  allowedProviderName: string | null
+  allowedProviderKind: SearchProviderKind | null
+  allowedProviderRevision: number | null
+  stage: ResearchStage
+  budgetLimit: number
+  budgetUsed: number
+  turnCap: number
+  currentTurn: number
+  reconfirmRequired: boolean
+  errorKind: ErrorKind | null
+  errorMessage: string | null
+  createdAt: number
+  updatedAt: number
+}
+
+export interface SearchBatch {
+  id: string
+  runId: string
+  seq: number
+  turnIndex: number
+  callId: string | null
+  queryHash: string
+  queryText: string
+  filters: Record<string, unknown>
+  providerId: string | null
+  providerName: string | null
+  providerKind: SearchProviderKind | null
+  providerRevision: number | null
+  status: string
+  countedTowardBudget: boolean
+  reusedFromBatchId: string | null
+  durationMs: number
+  errorKind: ErrorKind | null
+  errorMessage: string | null
+  resultCount: number
+  createdAt: number
+  completedAt: number | null
+}
+
+export interface SourceSnapshot {
+  id: string
+  kind: SourceKind
+  title: string
+  safeUrl: string | null
+  canonicalUrl: string | null
+  domain: string | null
+  retrievedAt: number
+  publishedAt: string | null
+  providerId: string | null
+  providerDisplayName: string | null
+  providerKind: SearchProviderKind | null
+  batchId: string | null
+  runId: string | null
+  queryText: string | null
+  snippet: string
+  snippetBasis: SnippetBasis
+  supportsFacts: boolean
+  assetId: string | null
+  assetSha256: string | null
+  assetName: string | null
+  locator: Record<string, unknown> | null
+  warnings: string[]
+  duplicateOfSourceId: string | null
+  republicationOfSourceId: string | null
+  createdAt: number
+}
+
+export interface SourceBindingView {
+  bindingId: string
+  localLabel: string
+  labelGroup: CitationLabelGroup
+  position: number | null
+  anchor: Record<string, unknown> | null
+  verificationStatus: SourceVerificationStatus
+  snapshot: SourceSnapshot
+}
+
+export interface ResearchRunDetail {
+  run: ResearchRun
+  batches: SearchBatch[]
+  sources: SourceSnapshot[]
+}
+
+export interface SearchProviderTestPreview {
+  providerId: string
+  providerName: string
+  kind: SearchProviderKind
+  endpoint: string
+  testQuery: string
+  potentialCostNote: string
+}
+
+// ---------------------------------------------------------------- S5: backup
+
+export interface BackupFileEntry {
+  relativePath: string
+  sha256: string
+  sizeBytes: number
+}
+
+export interface BackupCounts {
+  projects: number
+  conversations: number
+  messages: number
+  artifacts: number
+  artifactVersions: number
+  assets: number
+  researchRuns: number
+  searchBatches: number
+  sourceSnapshots: number
+  searchProviders: number
+}
+
+export interface BackupManifest {
+  formatVersion: number
+  appVersion: string
+  schemaVersion: number
+  createdAt: number
+  includesPrivateHistory: boolean
+  fileProtectionNote: string
+  excludedCategories: string[]
+  counts: BackupCounts
+  files: BackupFileEntry[]
+}
+
+export interface BackupSavePathSelection {
+  path: string
+  overwriteConfirmed: boolean
+}
+
+export interface ArtifactExportPathSelection {
+  path: string
+  overwriteConfirmed: boolean
+}
+
+export interface BackupExportResult {
+  path: string
+  sizeBytes: number
+  sha256: string
+  manifest: BackupManifest
+}
+
+export type BackupReconfigureKind = 'modelProvider' | 'searchProvider' | 'mcpServer'
+
+export interface BackupReconfigureNotice {
+  kind: BackupReconfigureKind
+  id: string
+  name: string
+  message: string
+}
+
+export interface BackupPreview {
+  archivePath: string
+  archiveSha256: string
+  manifest: BackupManifest
+  integrityOk: boolean
+  foreignKeysOk: boolean
+  migrationsNeeded: boolean
+  warnings: string[]
+  reconfigureNotices: BackupReconfigureNotice[]
+}
+
+export interface BackupRestoreResult {
+  restoredFromPath: string
+  safetyBackupPath: string | null
+  counts: BackupCounts
+  schemaVersion: number
+  reconfigureNotices: BackupReconfigureNotice[]
+  warnings: string[]
+}
+
+// ---------------------------------------------------------------- Command helper DTOs
+
+export interface AttachmentBytesInput {
+  originalName: string
+  base64Data: string
+  confirmed?: boolean
+}
+
+export interface AttachmentLocator {
+  kind: string
+  pageStart?: number | null
+  pageEnd?: number | null
+  sheetIndex?: number | null
+  sheetName?: string | null
+  rowStart?: number | null
+  rowEnd?: number | null
+  colStart?: number | null
+  colEnd?: number | null
+  lineStart?: number | null
+  lineEnd?: number | null
+  paraStart?: number | null
+  paraEnd?: number | null
+  width?: number | null
+  height?: number | null
+}
+
+export type SniffAssetKind =
+  | 'png'
+  | 'jpeg'
+  | 'webp'
+  | 'text'
+  | 'markdown'
+  | 'csv'
+  | 'pdf'
+  | 'xlsx'
+  | 'docx'
+
+export interface AssetCitation {
+  sourceId: string
+  assetId: string
+  sha256: string
+  originalName: string
+  assetKind: SniffAssetKind
+  sourceKind: string
+  snippetBasis: string
+  locator: AttachmentLocator
+  snippet: string
+  localLabel: string
+  warnings: string[]
+}
+
+export interface VisionTarget {
+  protocol: Protocol
+  authMode: AuthMode
+  presetId?: string | null
+  baseUrl: string
+  remoteModelId: string
+  capabilityVision?: CapabilityState | null
+}
+
+export interface SendPreviewSliceInput {
+  assetId: string
+  slice: AssetSliceSelector
+}
+
+export interface ExportedSourceEntry {
+  localLabel: string
+  sourceId: string
+  kind: SourceKind
+  title: string
+  safeUrl: string | null
+  canonicalUrl: string | null
+  domain: string | null
+  publishedAt: string | null
+  retrievedAt: number
+  providerDisplayName: string | null
+  snippetBasis: SnippetBasis
+  supportsFacts: boolean
+  verificationStatus: SourceVerificationStatus
+  snippet: string
+  assetName: string | null
+  assetSha256: string | null
+  locator: Record<string, unknown> | null
+  warnings: string[]
+}
+
+export interface ExportedSourceManifest {
+  entityKind: string
+  entityId: string
+  versionId: string | null
+  attributionNote: string
+  sources: ExportedSourceEntry[]
+  unverifiedLabels: string[]
+}
+
+// ---------------------------------------------------------------- Agent capabilities (A/C/E/G)
+
+export type MemoryCategory = 'creative_style' | 'workflow_format' | 'profile_context' | 'constraints' | 'name' | 'language' | 'style' | 'preference'
+
+export interface MemoryChange { messageId: string; memory: UserMemory; updated: boolean }
+export interface SmartSettings { enabled: boolean; privateSessions: string[] }
+export interface UserMemory {
+  hitCount: number
+  sourceSessionId: string | null
+  sourceSessionTitle: string | null
+  id: string
+  category: MemoryCategory
+  content: string
+  enabled: boolean
+  sendToModel: boolean
+  sourceConversationId: string | null
+  createdAt: number
+  updatedAt: number
+}
+
+export interface UserMemoryInput {
+  category: MemoryCategory
+  content: string
+  enabled?: boolean | null
+  sendToModel?: boolean | null
+}
+
+export interface UserMemoryPatch {
+  id: string
+  category?: MemoryCategory | null
+  content?: string | null
+  enabled?: boolean | null
+  sendToModel?: boolean | null
+}
+
+export type MemoryProposalStatus = 'pending' | 'confirmed' | 'rejected'
+
+export interface MemoryProposal {
+  id: string
+  conversationId: string
+  messageId: string | null
+  category: MemoryCategory
+  proposedContent: string
+  existingMemoryId: string | null
+  existingContent: string | null
+  status: MemoryProposalStatus
+  createdAt: number
+  resolvedAt: number | null
+}
+
+export type ComputeRunStatus =
+  | 'ok'
+  | 'syntaxError'
+  | 'runtimeError'
+  | 'timeout'
+  | 'memoryLimit'
+  | 'outputLimit'
+  | 'cancelled'
+
+export interface ComputeResultDetail {
+  code: string
+  inputLabel?: string | null
+  inputSha256?: string | null
+  status: ComputeRunStatus
+  stdout: string
+  stderr: string
+  structuredResult?: unknown | null
+  durationMs: number
+  runtimeVersion: string
+  truncated: boolean
+  verified: boolean
+}
+
+export interface ComputePlatformStatus {
+  available: boolean
+  platform: string
+  runtimeName?: string | null
+  runtimeVersion?: string | null
+  reason?: string | null
+}
+
+export interface MessageAssetSummary {
+  assetId: string
+  originalName: string
+  kind: AssetKind
+  mime: string
+  sizeBytes: number
+  localLabel?: string | null
+  slice?: AssetSliceSelector | null
+  selectedForSend: boolean
+}
+
+export interface ConversationAssetItem {
+  asset: AssetRecord
+  source: string
+  displayName: string
+  lastSlice?: AssetSliceSelector | null
+  revoked: boolean
+  updatedAt: number
+}
+
+export type TaskStepStatus =
+  | 'pending'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'interrupted'
+
+export interface TaskProgressStep {
+  id: string
+  seq: number
+  title: string
+  status: TaskStepStatus
+  detail?: string | null
+  toolCallId?: string | null
+  sideEffectCommitted?: boolean
+  updatedAt: number
+}
+
+export interface ConversationTask {
+  id: string
+  conversationId: string
+  title: string
+  status: TaskStepStatus
+  requestId?: string | null
+  assistantMessageId?: string | null
+  completedCount: number
+  totalCount: number
+  steps: TaskProgressStep[]
+  createdAt: number
+  updatedAt: number
+}
+
+export interface TaskResumeContext {
+  task: ConversationTask
+  resumePrompt: string
+}
 
 export function isAppError(e: unknown): e is AppError {
   return typeof e === 'object' && e !== null && 'kind' in e && 'message' in e

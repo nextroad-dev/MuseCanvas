@@ -7,7 +7,12 @@ use rusqlite::{params, Connection, Row};
 const COLS: &str = "id, provider_id, remote_id, name";
 
 fn from_row(row: &Row<'_>) -> rusqlite::Result<Model> {
-    Ok(Model { id: row.get(0)?, provider_id: row.get(1)?, remote_id: row.get(2)?, name: row.get(3)? })
+    Ok(Model {
+        id: row.get(0)?,
+        provider_id: row.get(1)?,
+        remote_id: row.get(2)?,
+        name: row.get(3)?,
+    })
 }
 
 /// Models of a provider, ordered by display name (case-insensitive), then remote id.
@@ -20,7 +25,11 @@ pub fn list_for_provider(conn: &Connection, provider_id: &str) -> AppResult<Vec<
 }
 
 pub fn get(conn: &Connection, id: &str) -> AppResult<Model> {
-    Ok(conn.query_row(&format!("SELECT {COLS} FROM models WHERE id = ?1"), [id], from_row)?)
+    Ok(conn.query_row(
+        &format!("SELECT {COLS} FROM models WHERE id = ?1"),
+        [id],
+        from_row,
+    )?)
 }
 
 /// Adds a model; `(provider_id, remote_id)` is unique, a duplicate returns `Invalid`.
@@ -31,7 +40,12 @@ pub fn add(conn: &Connection, provider_id: &str, remote_id: &str, name: &str) ->
         "" => remote_id.clone(),
         n => n.to_owned(),
     };
-    let model = Model { id: new_id(), provider_id: provider_id.to_owned(), remote_id, name };
+    let model = Model {
+        id: new_id(),
+        provider_id: provider_id.to_owned(),
+        remote_id,
+        name,
+    };
     conn.execute(
         "INSERT INTO models (id, provider_id, remote_id, name) VALUES (?1, ?2, ?3, ?4)",
         params![model.id, model.provider_id, model.remote_id, model.name],
@@ -67,14 +81,23 @@ mod tests {
         let a = add(&conn, &p.id, "gpt-4o-mini", "  ").unwrap();
         assert_eq!(a.name, "gpt-4o-mini");
         assert_eq!(get(&conn, &b.id).unwrap(), b);
-        assert_eq!(list_for_provider(&conn, &p.id).unwrap(), vec![b.clone(), a.clone()]);
+        assert_eq!(
+            list_for_provider(&conn, &p.id).unwrap(),
+            vec![b.clone(), a.clone()]
+        );
 
         let dup = add(&conn, &p.id, "gpt-4o", "again").unwrap_err();
         assert_eq!(dup.kind, ErrorKind::Invalid);
         // Same remote id under another provider is fine.
         add(&conn, &q.id, "gpt-4o", "").unwrap();
-        assert_eq!(add(&conn, "missing", "x", "").unwrap_err().kind, ErrorKind::NotFound);
-        assert_eq!(add(&conn, &p.id, " ", "").unwrap_err().kind, ErrorKind::Invalid);
+        assert_eq!(
+            add(&conn, "missing", "x", "").unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            add(&conn, &p.id, " ", "").unwrap_err().kind,
+            ErrorKind::Invalid
+        );
 
         delete(&conn, &b.id).unwrap();
         assert_eq!(list_for_provider(&conn, &p.id).unwrap(), vec![a]);

@@ -3,11 +3,20 @@
 //! Every function returns [`AppResult`](crate::contract::AppResult); missing rows map to
 //! `NotFound` (via `From<rusqlite::Error>`). Ids come from [`new_id`], timestamps from [`now_ms`].
 
+pub mod agent;
+pub mod artifact;
+pub mod component_chat;
+pub mod asset;
 pub mod conversation;
+pub mod mcp;
+pub mod memory;
+pub mod smart;
 pub mod message;
 pub mod model;
 pub mod provider;
+pub mod search;
 pub mod settings;
+pub mod task_progress;
 
 use crate::contract::{AppError, AppResult};
 use rusqlite::types::Type;
@@ -62,9 +71,8 @@ fn map_constraint(e: rusqlite::Error, parent: &str, dup_msg: &str) -> AppError {
             rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY => {
                 return AppError::not_found(format!("{parent} not found"))
             }
-            rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE | rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY => {
-                return AppError::invalid(dup_msg)
-            }
+            rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+            | rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY => return AppError::invalid(dup_msg),
             _ => {}
         }
     }

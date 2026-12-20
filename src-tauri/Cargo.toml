@@ -51,8 +51,8 @@ windows-core = "0.62"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSData", "NSError"] }
-objc2-web-kit = { version = "0.3", features = ["WKPDFConfiguration", "WKWebView"] }
+objc2-foundation = { version = "0.3", features = ["NSData", "NSError", "NSString"] }
+objc2-web-kit = { version = "0.3", features = ["WKPDFConfiguration", "WKWebView", "block2"] }
 block2 = "0.6"
 
 [target.'cfg(target_os = "linux")'.dependencies]

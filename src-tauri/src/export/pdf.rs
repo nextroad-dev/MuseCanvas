@@ -211,6 +211,7 @@ async fn print_webview_to_pdf(window: &tauri::WebviewWindow) -> AppResult<Vec<u8
 async fn print_webview_to_pdf(window: &tauri::WebviewWindow) -> AppResult<Vec<u8>> {
     use block2::RcBlock;
     use objc2::rc::Retained;
+    use objc2::MainThreadMarker;
     use objc2_foundation::{NSData, NSError};
     use objc2_web_kit::{WKPDFConfiguration, WKWebView};
 
@@ -221,11 +222,12 @@ async fn print_webview_to_pdf(window: &tauri::WebviewWindow) -> AppResult<Vec<u8
     window
         .with_webview(move |webview| {
             let result: AppResult<()> = (|| unsafe {
-                let wk_ptr = webview.webview() as *const WKWebView;
-                let Some(wk) = wk_ptr.as_ref() else {
+                let Some(wk) = webview.inner().cast::<WKWebView>().as_ref() else {
                     return Err(AppError::internal("无法获取 WKWebView 实例"));
                 };
-                let config: Retained<WKPDFConfiguration> = WKPDFConfiguration::new();
+                let mtm = MainThreadMarker::new()
+                    .ok_or_else(|| AppError::internal("WKWebView PDF 导出必须在主线程执行"))?;
+                let config: Retained<WKPDFConfiguration> = WKPDFConfiguration::new(mtm);
                 let tx_cb = Arc::clone(&done_tx);
                 let block = RcBlock::new(move |data: *mut NSData, error: *mut NSError| {
                     let outcome = if !error.is_null() {

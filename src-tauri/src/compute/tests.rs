@@ -183,7 +183,19 @@ async fn sandbox_classifies_syntax_and_runtime_errors() {
         CancellationToken::new(),
     )
     .await;
-    assert_eq!(syntax.status, ComputeRunStatus::SyntaxError);
+    assert_eq!(
+        syntax.status,
+        ComputeRunStatus::SyntaxError,
+        "stderr: {}",
+        syntax.stderr
+    );
+    assert!(
+        !syntax
+            .stderr
+            .contains("Could not find the platform standard library directory"),
+        "unexpected CPython home warning in stderr: {}",
+        syntax.stderr
+    );
     assert!(!syntax.verified);
 
     let runtime = execute_python(

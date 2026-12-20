@@ -371,7 +371,9 @@ fn run_sandbox(req: WorkerRequest) -> WorkerResponse {
                 ComputeRunStatus::Ok
             }
         }
-        Ok(2) if stderr.starts_with("SYNTAX_ERROR") => ComputeRunStatus::SyntaxError,
+        Ok(2) if stderr.lines().any(|line| line.trim() == "SYNTAX_ERROR") => {
+            ComputeRunStatus::SyntaxError
+        }
         Ok(_) => {
             if truncated {
                 ComputeRunStatus::OutputLimit

@@ -23,6 +23,7 @@ use protocol::{
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
@@ -34,6 +35,15 @@ const HOST_KILL_GRACE_MS: u64 = 2_000;
 
 /// Relative path under `src-tauri/` where the CPython WASM bundle lives in dev.
 const DEV_WASM_REL_DIR: &str = "resources/python-wasm/cpython-3.15.3";
+
+/// Tauri bundled resource directory injected during app setup so packaged builds
+/// on Windows, macOS (`Contents/Resources`), and Linux (`.deb` / `.AppImage`)
+/// always resolve the bundled CPython WASM runtime reliably.
+static RESOURCE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn set_resource_dir(dir: PathBuf) {
+    let _ = RESOURCE_DIR.set(dir);
+}
 
 #[derive(Debug, Clone)]
 pub struct ComputeExecRequest {
@@ -58,6 +68,36 @@ fn worker_bin_name() -> &'static str {
     }
 }
 
+pub(crate) fn wasm_root_candidates(
+    resource_dir: Option<&Path>,
+    exe_dir: Option<&Path>,
+    manifest_dir: &Path,
+) -> Vec<PathBuf> {
+    let mut wasm_roots = Vec::new();
+    if let Some(res_dir) = resource_dir {
+        wasm_roots.push(res_dir.join(DEV_WASM_REL_DIR));
+        wasm_roots.push(res_dir.join("python-wasm").join("cpython-3.15.3"));
+    }
+    if let Some(dir) = exe_dir {
+        wasm_roots.push(dir.join(DEV_WASM_REL_DIR));
+        if let Some(parent) = dir.parent() {
+            // macOS .app bundle: Contents/MacOS/<exe> -> Contents/Resources/...
+            wasm_roots.push(parent.join("Resources").join(DEV_WASM_REL_DIR));
+            wasm_roots.push(
+                parent
+                    .join("Resources")
+                    .join("python-wasm")
+                    .join("cpython-3.15.3"),
+            );
+            wasm_roots.push(parent.join(DEV_WASM_REL_DIR));
+            // Linux .deb / .AppImage fallback: <prefix>/bin/<exe> -> <prefix>/lib/MuseCanvas/...
+            wasm_roots.push(parent.join("lib").join("MuseCanvas").join(DEV_WASM_REL_DIR));
+        }
+    }
+    wasm_roots.push(manifest_dir.join(DEV_WASM_REL_DIR));
+    wasm_roots
+}
+
 /// Locate the worker binary and CPython WASM runtime bundle.
 pub fn locate_runtime_paths() -> Option<ComputeRuntimePaths> {
     let bin_name = worker_bin_name();
@@ -79,19 +119,11 @@ pub fn locate_runtime_paths() -> Option<ComputeRuntimePaths> {
 
     let worker_bin = worker_candidates.into_iter().find(|p| p.is_file())?;
 
-    let mut wasm_roots = Vec::new();
-    if let Some(ref dir) = exe_dir {
-        wasm_roots.push(dir.join("resources").join("python-wasm").join("cpython-3.15.3"));
-        if let Some(parent) = dir.parent() {
-            wasm_roots.push(
-                parent
-                    .join("resources")
-                    .join("python-wasm")
-                    .join("cpython-3.15.3"),
-            );
-        }
-    }
-    wasm_roots.push(manifest_dir.join(DEV_WASM_REL_DIR));
+    let wasm_roots = wasm_root_candidates(
+        RESOURCE_DIR.get().map(PathBuf::as_path),
+        exe_dir.as_deref(),
+        &manifest_dir,
+    );
 
     for root in wasm_roots {
         let wasm_path = root.join("python.wasm");
@@ -110,22 +142,16 @@ pub fn locate_runtime_paths() -> Option<ComputeRuntimePaths> {
 
 /// Report platform availability for isolated Python computation.
 ///
-/// Windows is enabled ONLY when both the worker binary and the CPython WASM
-/// artifact are present. macOS remains gated until verified on real hardware.
+/// Desktop platforms (Windows, macOS, Linux) are enabled ONLY when both the
+/// `musecanvas_pyworker` binary and the CPython WASM runtime bundle are present.
 pub fn platform_compute_status() -> ComputePlatformStatus {
     let platform = std::env::consts::OS.to_owned();
 
-    if cfg!(target_os = "macos") {
-        return ComputePlatformStatus {
-            available: false,
-            platform,
-            runtime_name: Some(RUNTIME_NAME.to_owned()),
-            runtime_version: Some(RUNTIME_VERSION.to_owned()),
-            reason: Some("macOS 隔离验证待实机完成".to_owned()),
-        };
-    }
-
-    if !cfg!(target_os = "windows") {
+    if !cfg!(any(
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "linux"
+    )) {
         return ComputePlatformStatus {
             available: false,
             platform,

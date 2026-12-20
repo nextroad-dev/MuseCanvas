@@ -1,0 +1,12 @@
+{
+  "bundle": {
+    "externalBin": [
+      "binaries/musecanvas_pyworker"
+    ],
+    "resources": [
+      "resources/python-wasm/cpython-3.15.3/python.wasm",
+      "resources/python-wasm/cpython-3.15.3/LICENSE",
+      "resources/python-wasm/cpython-3.15.3/lib/"
+    ]
+  }
+}

@@ -12,6 +12,7 @@ build/
 out/
 src-tauri/target/
 src-tauri/gen/
+src-tauri/binaries/
 *.cwasm
 src-tauri/resources/python-wasm/*.zip
 .next/

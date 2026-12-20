@@ -19,8 +19,12 @@
 //! 15. Cancellation via `CancellationToken` (`Cancelled`, `verified == false`)
 
 use super::protocol::{extract_structured_result, parse_finite_json, truncate_utf8_lossy};
-use super::{execute_python, locate_runtime_paths, platform_compute_status, ComputeExecRequest};
+use super::{
+    execute_python, locate_runtime_paths, platform_compute_status, wasm_root_candidates,
+    ComputeExecRequest,
+};
 use crate::contract::ComputeRunStatus;
+use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
 #[test]
@@ -43,14 +47,36 @@ fn protocol_helpers_validate_finite_json_and_utf8_truncation() {
 #[test]
 fn platform_status_matches_host_os_gate() {
     let status = platform_compute_status();
-    if cfg!(target_os = "macos") {
-        assert!(!status.available);
-        assert!(status.reason.is_some());
-    } else if cfg!(target_os = "windows") {
-        // When worker binary + WASM bundle are present, Windows reports available.
+    if cfg!(any(
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "linux"
+    )) {
+        // When worker binary + WASM bundle are present, desktop platforms report available.
         let has_paths = locate_runtime_paths().is_some();
         assert_eq!(status.available, has_paths);
+    } else {
+        assert!(!status.available);
+        assert!(status.reason.is_some());
     }
+}
+
+#[test]
+fn wasm_root_candidates_cover_packaged_desktop_layouts() {
+    let res_dir = Path::new("/opt/MuseCanvas/Resources");
+    let exe_dir = Path::new("/Applications/MuseCanvas.app/Contents/MacOS");
+    let manifest_dir = Path::new("/repo/src-tauri");
+    let candidates = wasm_root_candidates(Some(res_dir), Some(exe_dir), manifest_dir);
+
+    assert_eq!(
+        candidates[0],
+        res_dir.join("resources/python-wasm/cpython-3.15.3")
+    );
+    assert!(candidates.contains(&Path::new(
+        "/Applications/MuseCanvas.app/Contents/Resources/resources/python-wasm/cpython-3.15.3"
+    ).to_path_buf()));
+    assert!(candidates.contains(&exe_dir.join("resources/python-wasm/cpython-3.15.3")));
+    assert!(candidates.contains(&manifest_dir.join("resources/python-wasm/cpython-3.15.3")));
 }
 
 fn require_runtime() -> bool {

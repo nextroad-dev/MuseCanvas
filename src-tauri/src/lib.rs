@@ -161,6 +161,9 @@ pub fn run() {
             #[cfg(not(debug_assertions))]
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
+            if let Ok(resource_dir) = app.path().resource_dir() {
+                compute::set_resource_dir(resource_dir);
+            }
             let conn = db::open(&dir.join("musecanvas.db"))?;
             let creds = Arc::new(credential::KeyringCredentialStore::new(CREDENTIAL_SERVICE));
             let browser_backend = Arc::new(tools::web_browser::TauriWebviewBrowserBackend::new(

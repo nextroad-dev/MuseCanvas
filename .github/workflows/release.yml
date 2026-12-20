@@ -1,0 +1,318 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+      - 'V*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build all platform installers without creating a GitHub Release'
+        type: boolean
+        required: false
+        default: true
+      tag:
+        description: 'Optional tag override for manual runs (e.g. v0.0.1)'
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify metadata and frontend gates
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      release_title: ${{ steps.meta.outputs.release_title }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      dry_run: ${{ steps.meta.outputs.dry_run }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Resolve and validate release version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          PKG_VER=$(bun -e "console.log(JSON.parse(require('fs').readFileSync('package.json','utf8')).version)")
+          TAURI_VER=$(bun -e "console.log(JSON.parse(require('fs').readFileSync('src-tauri/tauri.conf.json','utf8')).version)")
+          CARGO_VER=$(sed -nE 's/^version = "([^"]+)"/\1/p' src-tauri/Cargo.toml | head -n 1)
+
+          echo "package.json:            ${PKG_VER}"
+          echo "src-tauri/tauri.conf.json: ${TAURI_VER}"
+          echo "src-tauri/Cargo.toml:      ${CARGO_VER}"
+
+          if [[ "${PKG_VER}" != "${TAURI_VER}" || "${PKG_VER}" != "${CARGO_VER}" ]]; then
+            echo "::error::Manifest versions are out of sync (${PKG_VER} / ${TAURI_VER} / ${CARGO_VER})"
+            exit 1
+          fi
+
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            RAW_TAG="${{ inputs.tag }}"
+            if [[ -z "${RAW_TAG}" ]]; then
+              RAW_TAG="v${PKG_VER}"
+            fi
+            DRY_RUN="${{ inputs.dry_run }}"
+          else
+            RAW_TAG="${GITHUB_REF_NAME}"
+            DRY_RUN="false"
+          fi
+
+          TAG_VER="${RAW_TAG#[vV]}"
+          if [[ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" && "${TAG_VER}" != "${PKG_VER}" ]]; then
+            echo "::error::Tag version (${TAG_VER}) does not match manifest version (${PKG_VER})"
+            exit 1
+          fi
+
+          RELEASE_TITLE="V${TAG_VER}"
+          if [[ "${TAG_VER}" == *-* ]]; then
+            PRERELEASE="true"
+          else
+            PRERELEASE="false"
+          fi
+
+          {
+            echo "tag=${RAW_TAG}"
+            echo "version=${TAG_VER}"
+            echo "release_title=${RELEASE_TITLE}"
+            echo "prerelease=${PRERELEASE}"
+            echo "dry_run=${DRY_RUN}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Check design tokens
+        run: bun run check:tokens
+
+      - name: Typecheck
+        run: bun run typecheck
+
+      - name: Run frontend tests
+        run: bun test
+
+  build:
+    name: Build (${{ matrix.label }})
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: nsis
+            artifact_name: musecanvas-windows-x64
+            worker_ext: .exe
+            run_sandbox_tests: true
+          - label: macOS arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            bundles: dmg
+            artifact_name: musecanvas-macos-arm64
+            worker_ext: ''
+            run_sandbox_tests: true
+          - label: macOS x64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            bundles: dmg
+            artifact_name: musecanvas-macos-x64
+            worker_ext: ''
+            run_sandbox_tests: false
+          - label: Linux x64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bundles: deb,appimage
+            artifact_name: musecanvas-linux-x64
+            worker_ext: ''
+            run_sandbox_tests: true
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            xdg-utils
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: release-${{ matrix.target }}
+
+      - name: Install frontend dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build and stage musecanvas_pyworker sidecar
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path src-tauri/Cargo.toml --release --target "${{ matrix.target }}" --bin musecanvas_pyworker
+          mkdir -p src-tauri/binaries
+          SRC="src-tauri/target/${{ matrix.target }}/release/musecanvas_pyworker${{ matrix.worker_ext }}"
+          DST="src-tauri/binaries/musecanvas_pyworker-${{ matrix.target }}${{ matrix.worker_ext }}"
+          cp "${SRC}" "${DST}"
+          if [[ "${RUNNER_OS}" != "Windows" ]]; then
+            chmod +x "${DST}"
+          fi
+          ls -lh "${DST}"
+
+      - name: Smoke-test staged release musecanvas_pyworker binary
+        if: matrix.run_sandbox_tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="src-tauri/binaries/musecanvas_pyworker-${{ matrix.target }}${{ matrix.worker_ext }}"
+          PAYLOAD='{"code":"import math; emit_result(math.factorial(6))","timeoutMs":10000,"memoryLimitBytes":67108864,"maxStdoutBytes":65536,"maxStderrBytes":65536,"wasmPath":"src-tauri/resources/python-wasm/cpython-3.15.3/python.wasm","libPath":"src-tauri/resources/python-wasm/cpython-3.15.3/lib"}'
+          RESP=$(printf '%s' "${PAYLOAD}" | "${BIN}")
+          echo "${RESP}"
+          echo "${RESP}" | grep -q '"status":"ok"'
+          echo "${RESP}" | grep -q '"structuredResultJson":"720"'
+
+      - name: Build Tauri bundles
+        shell: bash
+        env:
+          CI: 'true'
+          NO_STRIP: 'true'
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_PATH: ${{ secrets.APPLE_API_KEY_PATH }}
+        run: |
+          set -euo pipefail
+          for v in \
+            APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \
+            APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID \
+            APPLE_API_ISSUER APPLE_API_KEY APPLE_API_KEY_PATH; do
+            if [[ -z "${!v:-}" ]]; then
+              unset "$v"
+            fi
+          done
+          bun x tauri build \
+            --target "${{ matrix.target }}" \
+            --bundles "${{ matrix.bundles }}" \
+            --config src-tauri/tauri.release.conf.json
+
+      - name: Collect release artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="src-tauri/target/${{ matrix.target }}/release/bundle"
+          OUT_DIR="release-out"
+          mkdir -p "${OUT_DIR}"
+
+          case "${{ matrix.target }}" in
+            x86_64-pc-windows-msvc)
+              cp "${BUNDLE_DIR}"/nsis/*.exe "${OUT_DIR}/"
+              ;;
+            aarch64-apple-darwin)
+              for f in "${BUNDLE_DIR}"/dmg/*.dmg; do
+                cp "${f}" "${OUT_DIR}/MuseCanvas_${{ needs.verify.outputs.version }}_aarch64.dmg"
+              done
+              ;;
+            x86_64-apple-darwin)
+              for f in "${BUNDLE_DIR}"/dmg/*.dmg; do
+                cp "${f}" "${OUT_DIR}/MuseCanvas_${{ needs.verify.outputs.version }}_x64.dmg"
+              done
+              ;;
+            x86_64-unknown-linux-gnu)
+              cp "${BUNDLE_DIR}"/deb/*.deb "${OUT_DIR}/"
+              cp "${BUNDLE_DIR}"/appimage/*.AppImage "${OUT_DIR}/"
+              ;;
+          esac
+
+          ls -lh "${OUT_DIR}"
+
+      - name: Upload platform artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: release-out/*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Draft Release (${{ needs.verify.outputs.release_title }})
+    needs: [verify, build]
+    if: needs.verify.outputs.dry_run != 'true'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: musecanvas-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' \
+            | LC_ALL=C sort \
+            | tr '\n' '\0' \
+            | xargs -0 sha256sum > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create Draft GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.verify.outputs.tag }}
+          name: ${{ needs.verify.outputs.release_title }}
+          draft: true
+          prerelease: ${{ needs.verify.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          body: |
+            ## MuseCanvas ${{ needs.verify.outputs.release_title }}
+
+            ### Downloads
+            - **Windows (x64)**: `*-setup.exe` (NSIS installer, bundled with isolated Python WASM sandbox)
+            - **macOS (Apple Silicon)**: `MuseCanvas_${{ needs.verify.outputs.version }}_aarch64.dmg` (bundled with isolated Python WASM sandbox)
+            - **macOS (Intel)**: `MuseCanvas_${{ needs.verify.outputs.version }}_x64.dmg` (bundled with isolated Python WASM sandbox)
+            - **Linux (x64)**: `*.deb` / `*.AppImage` (bundled with isolated Python WASM sandbox)
+            - **Checksums**: `SHA256SUMS.txt`
+
+            ### Notes
+            - Unsigned preview builds: on macOS you may need to allow the app in **System Settings → Privacy & Security**; on Windows click **More info → Run anyway** if SmartScreen prompts.
+            - Offline Composition PDF export currently uses native WebView2 (Windows) and WKWebView (macOS); Linux displays an unsupported notice.
+          files: release-assets/*

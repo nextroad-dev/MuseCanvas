@@ -60,8 +60,10 @@ Desktop.ini
 *.key
 *.crt
 
-# Local AI agent instructions and development notes
+# Project documentation is intentionally kept out of version control.
 docs/
+
+# Local AI agent instructions and development notes
 agents.md
 **/agents.md
 AGENTS.md

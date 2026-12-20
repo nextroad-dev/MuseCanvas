@@ -4,10 +4,12 @@ version = "0.1.0"
 description = "Local-first creative agent workspace"
 edition = "2021"
 rust-version = "1.85"
+default-run = "musecanvas"
 
 [lib]
 name = "musecanvas_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# Desktop-only (Windows & macOS): avoid redundant staticlib (~780MB) and cdylib builds.
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -16,20 +18,38 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.37", features = ["bundled", "backup"] }
 thiserror = "2"
-tokio = { version = "1.54.2", features = ["sync", "macros", "rt-multi-thread", "time"] }
+tokio = { version = "1.54.2", features = ["sync", "macros", "rt-multi-thread", "time", "net", "process"] }
 futures-util = "0.3.34"
 tokio-util = "0.7.20"
 async-trait = "0.1.92"
 keyring = { version = "3.6.3", features = ["windows-native", "apple-native"] }
 uuid = { version = "1.26.1", features = ["v7"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "charset", "system-proxy", "gzip", "brotli", "json", "stream"] }
 sha2 = "0.10"
 base64 = "0.22"
 rand = "0.9"
 url = "2"
+flate2 = "1.1.11"
+crc32fast = "1.5.6"
+quick-xml = "0.42.0"
+encoding_rs = "0.8.44"
+ring = "0.17.14"
+rmcp = { version = "=2.2.0", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 tauri-plugin-opener = "2"
+tauri-plugin-dialog = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+iana-time-zone = "0.1"
+wasmtime = { version = "51.0.2", default-features = false, features = ["std", "runtime", "cranelift", "parallel-compilation"] }
+wasmtime-wasi = { version = "51.0.2", default-features = false, features = ["p1"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+# Line tables keep full file:line backtraces while cutting PDB/rlib size and link time.
+[profile.dev]
+debug = "line-tables-only"
 
 # Dependencies build without debug info: faster dev builds, and it avoids an MSVC
 # D8050 failure on this machine when cc-rs compiles bundled C code (sqlite) with -Z7.
@@ -38,10 +58,11 @@ debug = false
 
 [profile.release]
 codegen-units = 1
-lto = true
+lto = "thin"
 opt-level = "s"
 panic = "abort"
 strip = true
 
 [dev-dependencies]
 axum = "0.8.9"
+rmcp = { version = "=2.2.0", default-features = false, features = ["macros", "server", "transport-streamable-http-server"] }

@@ -1,0 +1,5 @@
+# Use Rust's bundled LLD linker on Windows MSVC for significantly faster dev and test linking.
+# Scoped to x86_64-pc-windows-msvc so macOS builds remain unaffected.
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"
+rustflags = ["-C", "linker-flavor=lld-link"]

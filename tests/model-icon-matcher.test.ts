@@ -1,0 +1,95 @@
+import { describe, expect, it } from 'bun:test'
+import { matchModelIconKey, resolveModelIconKey } from '@/components/icons/model-icon-matcher'
+
+describe('matchModelIconKey', () => {
+  it('matches domestic model families by remoteId', () => {
+    expect(matchModelIconKey('qwen-max')).toBe('qwen')
+    expect(matchModelIconKey('qwq-32b')).toBe('qwen')
+    expect(matchModelIconKey('MiniMax-M2.5')).toBe('minimax')
+    expect(matchModelIconKey('abab6.5s-chat')).toBe('minimax')
+    expect(matchModelIconKey('kimi-k2-0711-preview')).toBe('kimi')
+    expect(matchModelIconKey('moonshot-v1-128k')).toBe('kimi')
+    expect(matchModelIconKey('deepseek-reasoner')).toBe('deepseek')
+    expect(matchModelIconKey('glm-4.5-air')).toBe('chatglm')
+    expect(matchModelIconKey('chatglm3-6b')).toBe('chatglm')
+    expect(matchModelIconKey('doubao-1-5-pro-32k')).toBe('doubao')
+    expect(matchModelIconKey('seed-1.6-thinking')).toBe('doubao')
+    expect(matchModelIconKey('hunyuan-turbos-latest')).toBe('hunyuan')
+    expect(matchModelIconKey('ernie-4.5-turbo-128k')).toBe('wenxin')
+    expect(matchModelIconKey('step-2-16k')).toBe('stepfun')
+    expect(matchModelIconKey('yi-large')).toBe('yi')
+    expect(matchModelIconKey('Baichuan4-Turbo')).toBe('baichuan')
+    expect(matchModelIconKey('spark-4.0-ultra')).toBe('spark')
+    expect(matchModelIconKey('SenseChat-5')).toBe('sensenova')
+    expect(matchModelIconKey('internlm2.5-20b-chat')).toBe('internlm')
+    expect(matchModelIconKey('Skywork-o1')).toBe('skywork')
+    expect(matchModelIconKey('mimo-v2-flash')).toBe('xiaomimimo')
+    expect(matchModelIconKey('LongCat-Flash-Chat')).toBe('longcat')
+  })
+
+  it('matches international model families by remoteId', () => {
+    expect(matchModelIconKey('gpt-5.3-codex')).toBe('codex')
+    expect(matchModelIconKey('gpt-4.1-mini')).toBe('openai')
+    expect(matchModelIconKey('o3-mini')).toBe('openai')
+    expect(matchModelIconKey('o4-mini')).toBe('openai')
+    expect(matchModelIconKey('claude-sonnet-4-5')).toBe('claude')
+    expect(matchModelIconKey('gemini-2.5-pro')).toBe('gemini')
+    expect(matchModelIconKey('gemma-3-27b-it')).toBe('gemma')
+    expect(matchModelIconKey('grok-4')).toBe('grok')
+    expect(matchModelIconKey('llama-3.3-70b-instruct')).toBe('meta')
+    expect(matchModelIconKey('mistral-large-latest')).toBe('mistral')
+    expect(matchModelIconKey('codestral-2501')).toBe('mistral')
+    expect(matchModelIconKey('command-r-plus')).toBe('cohere')
+    expect(matchModelIconKey('sonar-pro')).toBe('perplexity')
+    expect(matchModelIconKey('phi-4')).toBe('microsoft')
+    expect(matchModelIconKey('llama-3.1-nemotron-70b-instruct')).toBe('nvidia')
+    expect(matchModelIconKey('amazon.nova-pro-v1:0')).toBe('nova')
+    expect(matchModelIconKey('jamba-1.5-large')).toBe('ai21')
+    expect(matchModelIconKey('flux-1.1-pro')).toBe('flux')
+  })
+
+  it('handles multi-segment gateway paths and Ollama tags', () => {
+    expect(matchModelIconKey('Pro/deepseek-ai/DeepSeek-V3')).toBe('deepseek')
+    expect(matchModelIconKey('Pro/Qwen/Qwen2.5-72B-Instruct')).toBe('qwen')
+    expect(matchModelIconKey('openrouter/anthropic/claude-3.7-sonnet')).toBe('claude')
+    expect(matchModelIconKey('accounts/fireworks/models/minimax-m1')).toBe('minimax')
+    expect(matchModelIconKey('x-ai/grok-3-beta')).toBe('grok')
+    expect(matchModelIconKey('qwen3:32b')).toBe('qwen')
+    expect(matchModelIconKey('deepseek-r1:14b')).toBe('deepseek')
+    expect(matchModelIconKey('minimax/m1')).toBe('minimax')
+  })
+
+  it('matches Chinese display names when remoteId is an opaque endpoint', () => {
+    expect(matchModelIconKey('ep-20250618-abcde', '豆包 1.5 Pro')).toBe('doubao')
+    expect(matchModelIconKey('custom-endpoint-1', '通义千问 Max')).toBe('qwen')
+    expect(matchModelIconKey('custom-endpoint-2', '海螺 MiniMax')).toBe('minimax')
+    expect(matchModelIconKey('custom-endpoint-3', '腾讯混元 Turbo')).toBe('hunyuan')
+    expect(matchModelIconKey('custom-endpoint-4', '百度文心 4.5')).toBe('wenxin')
+  })
+
+  it('avoids false positives on ambiguous short tokens', () => {
+    expect(matchModelIconKey('aliyun-custom-model')).toBeUndefined()
+    expect(matchModelIconKey('footstep-v1')).toBeUndefined()
+    expect(matchModelIconKey('pro1-custom')).toBeUndefined()
+    expect(matchModelIconKey('my-internal-llm')).toBeUndefined()
+  })
+})
+
+describe('resolveModelIconKey fallback policy', () => {
+  it('returns undefined for unrecognized models on custom or aggregator providers', () => {
+    expect(resolveModelIconKey('my-custom-model', 'My Model', null)).toBeUndefined()
+    expect(resolveModelIconKey('my-custom-model', 'My Model', undefined)).toBeUndefined()
+    expect(resolveModelIconKey('unknown-vendor/custom-v1', 'Custom', 'openrouter')).toBeUndefined()
+    expect(resolveModelIconKey('unknown-vendor/custom-v1', 'Custom', 'siliconflow')).toBeUndefined()
+    expect(resolveModelIconKey('custom-local:latest', 'Custom', 'ollama')).toBeUndefined()
+  })
+
+  it('falls back to official single-vendor preset icon for new models on official presets', () => {
+    expect(resolveModelIconKey('future-model-x', 'Future', 'openai')).toBe('openai')
+    expect(resolveModelIconKey('future-model-x', 'Future', 'anthropic')).toBe('claude')
+    expect(resolveModelIconKey('future-model-x', 'Future', 'deepseek')).toBe('deepseek')
+    expect(resolveModelIconKey('future-model-x', 'Future', 'qwen')).toBe('qwen')
+    expect(resolveModelIconKey('future-model-x', 'Future', 'moonshot')).toBe('kimi')
+    expect(resolveModelIconKey('ep-20250101-xyz', 'Endpoint', 'volcengine')).toBe('doubao')
+  })
+})

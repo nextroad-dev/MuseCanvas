@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 2,
+  "components": {
+    "01950000-0000-7000-8000-000000000001": {
+      "type": "Html",
+      "name": "封面",
+      "props": {
+        "content": "<h1>Title</h1>"
+      }
+    },
+    "01950000-0000-7000-8000-000000000002": {
+      "type": "Markdown",
+      "name": "备选",
+      "props": {
+        "content": "PRIVATE_TRAY"
+      }
+    }
+  },
+  "layout": {
+    "type": "Page",
+    "id": "page",
+    "children": [
+      {
+        "ref": "01950000-0000-7000-8000-000000000001"
+      }
+    ]
+  },
+  "tray": [
+    "01950000-0000-7000-8000-000000000002"
+  ],
+  "theme": {
+    "mode": "dark"
+  }
+}

@@ -5,7 +5,9 @@ use serde_json::{json, Value};
 
 pub const MAX_PNG_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_PNG_DIMENSION: u32 = 8192;
+pub const MAX_PDF_BYTES: usize = 50 * 1024 * 1024;
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+const PDF_MAGIC: &[u8; 5] = b"%PDF-";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceAttributionEntry {
@@ -335,4 +337,23 @@ pub fn validate_png_bytes(bytes: &[u8]) -> AppResult<ValidatedPng> {
         )));
     }
     Ok(ValidatedPng { width, height })
+}
+
+/// Validates raw PDF bytes (non-empty, size cap, `%PDF-` header, and `%%EOF` marker).
+pub fn validate_pdf_bytes(bytes: &[u8]) -> AppResult<()> {
+    if bytes.is_empty() {
+        return Err(AppError::invalid("PDF payload cannot be empty"));
+    }
+    if bytes.len() > MAX_PDF_BYTES {
+        return Err(AppError::invalid("PDF payload exceeds 50 MiB limit"));
+    }
+    if bytes.len() < 16 || !bytes.starts_with(PDF_MAGIC) {
+        return Err(AppError::invalid("invalid PDF header signature"));
+    }
+    let tail_start = bytes.len().saturating_sub(1024);
+    let tail = &bytes[tail_start..];
+    if !tail.windows(5).any(|w| w == b"%%EOF") {
+        return Err(AppError::invalid("PDF payload is truncated (missing %%EOF)"));
+    }
+    Ok(())
 }

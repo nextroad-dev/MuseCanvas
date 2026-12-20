@@ -227,9 +227,72 @@ pub fn get_edit_target_json(conn: &Connection, id: &str) -> AppResult<Option<Str
     )?)
 }
 
+/// Inserts a new message with a fresh id and `created_at = max(now, min_created_at)`.
+pub fn insert_at_min_ts(
+    conn: &Connection,
+    conversation_id: &str,
+    role: MessageRole,
+    content: &str,
+    status: MessageStatus,
+    model_id: Option<&str>,
+    min_created_at: i64,
+) -> AppResult<Message> {
+    let msg = Message {
+        id: new_id(),
+        conversation_id: conversation_id.to_owned(),
+        role,
+        content: content.to_owned(),
+        reasoning_content: None,
+        status,
+        model_id: model_id.map(str::to_owned),
+        usage: None,
+        error: None,
+        tool_calls: Vec::new(),
+        blocks: Vec::new(),
+        sources: Vec::new(),
+        attachments: Vec::new(),
+        project_instruction_revision_id: None,
+        project_instruction_revision: None,
+        created_at: now_ms().max(min_created_at),
+    };
+    conn.execute(
+        "INSERT INTO messages (id, conversation_id, role, content, status, model_id, sources, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
+        params![
+            msg.id,
+            msg.conversation_id,
+            msg.role.as_str(),
+            msg.content,
+            msg.status.as_str(),
+            msg.model_id,
+            msg.created_at
+        ],
+    )
+    .map_err(|e| {
+        map_constraint(
+            e,
+            &format!("conversation {conversation_id}"),
+            "duplicate message id",
+        )
+    })?;
+    Ok(msg)
+}
+
 pub fn delete(conn: &Connection, id: &str) -> AppResult<()> {
     let n = conn.execute("DELETE FROM messages WHERE id = ?1", [id])?;
     expect_affected(n, "message", id)
+}
+
+pub fn delete_many(conn: &Connection, ids: &[String]) -> AppResult<usize> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let placeholders = std::iter::repeat_n("?", ids.len())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!("DELETE FROM messages WHERE id IN ({placeholders})");
+    let affected = conn.execute(&sql, rusqlite::params_from_iter(ids.iter().map(String::as_str)))?;
+    Ok(affected)
 }
 
 #[cfg(test)]

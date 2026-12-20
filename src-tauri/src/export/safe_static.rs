@@ -66,8 +66,27 @@ pub struct SafeStaticResult {
     pub removed_handlers: usize,
 }
 
+const MAX_SAFE_STATIC_DATA_IMG_LEN: usize = 120_000;
+const MAX_PRINT_HTML_DATA_IMG_LEN: usize = 8 * 1024 * 1024;
+
 /// Sanitizes raw HTML into a self-contained static HTML copy with strict CSP meta injected.
 pub fn sanitize_html_copy(raw: &str) -> SafeStaticResult {
+    sanitize_html_with_options(raw, MAX_SAFE_STATIC_DATA_IMG_LEN, true)
+}
+
+/// Sanitizes offline print HTML for offscreen PDF rendering.
+/// Applies the exact same active-element, event-handler, CSS, and external-reference stripping,
+/// while allowing high-resolution embedded raster `data:image/*;base64,` payloads (such as
+/// offscreen-rendered ECharts PNGs) up to 8 MiB each and omitting the safe-static file notice.
+pub fn sanitize_print_html(raw: &str) -> SafeStaticResult {
+    sanitize_html_with_options(raw, MAX_PRINT_HTML_DATA_IMG_LEN, false)
+}
+
+fn sanitize_html_with_options(
+    raw: &str,
+    max_data_img_len: usize,
+    wrap_with_safe_copy_notice: bool,
+) -> SafeStaticResult {
     let mut removed_tags = HashSet::new();
     let mut removed_external_refs = 0usize;
     let mut removed_handlers = 0usize;
@@ -83,16 +102,20 @@ pub fn sanitize_html_copy(raw: &str) -> SafeStaticResult {
         &valid_ids,
         &mut removed_external_refs,
         &mut removed_handlers,
-        true,
+        Some(max_data_img_len),
     );
     working = downgrade_buttons(&working);
 
     let mut tags: Vec<String> = removed_tags.into_iter().collect();
     tags.sort();
 
-    let wrapped = wrap_html_with_csp(&working, &tags, removed_external_refs, removed_handlers);
+    let content = if wrap_with_safe_copy_notice {
+        wrap_html_with_csp(&working, &tags, removed_external_refs, removed_handlers)
+    } else {
+        working
+    };
     SafeStaticResult {
-        content: wrapped,
+        content,
         removed_tags: tags,
         removed_external_refs,
         removed_handlers,
@@ -116,7 +139,7 @@ pub fn sanitize_svg_copy(raw: &str) -> SafeStaticResult {
         &valid_ids,
         &mut removed_external_refs,
         &mut removed_handlers,
-        false,
+        None,
     );
     working = ensure_svg_xmlns(&working);
 
@@ -549,7 +572,7 @@ fn sanitize_tag_attributes(
     valid_ids: &HashSet<String>,
     external_refs: &mut usize,
     removed_handlers: &mut usize,
-    allow_data_img: bool,
+    max_data_img_len: Option<usize>,
 ) -> String {
     let mut out = String::with_capacity(input.len());
     let mut pos = 0usize;
@@ -599,10 +622,14 @@ fn sanitize_tag_attributes(
                     continue;
                 }
                 if lower == "src" {
-                    if allow_data_img && is_safe_data_image(trimmed) {
-                        rebuilt.push_str(" src=\"");
-                        rebuilt.push_str(&escape_attr(trimmed));
-                        rebuilt.push('"');
+                    if let Some(max_len) = max_data_img_len {
+                        if is_safe_data_image(trimmed, max_len) {
+                            rebuilt.push_str(" src=\"");
+                            rebuilt.push_str(&escape_attr(trimmed));
+                            rebuilt.push('"');
+                        } else if !trimmed.is_empty() {
+                            *external_refs += 1;
+                        }
                     } else if !trimmed.is_empty() {
                         *external_refs += 1;
                     }
@@ -814,8 +841,8 @@ fn contains_active_scheme(value: &str) -> bool {
         || lower.contains("data:image/svg")
 }
 
-fn is_safe_data_image(value: &str) -> bool {
-    if value.len() > 120_000 {
+fn is_safe_data_image(value: &str, max_len: usize) -> bool {
+    if value.len() > max_len {
         return false;
     }
     let lower = value.to_ascii_lowercase();

@@ -373,6 +373,81 @@ pub fn artifact_export_png(
     artifact_export(state, png_input)
 }
 
+#[tauri::command]
+pub async fn artifact_export_pdf(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: ArtifactExportInput,
+) -> AppResult<ArtifactExportResult> {
+    let include_sources_markdown = matches!(input.sources_format, ArtifactExportSourcesFormat::Markdown);
+    let include_sources_json = matches!(input.sources_format, ArtifactExportSourcesFormat::Json);
+
+    let (doc, sources, bound_views) = {
+        let conn = lock_db(&state)?;
+        let doc = repo::artifact::read_scoped(
+            &conn,
+            &state.data_dir,
+            &input.conversation_id,
+            &input.artifact_id,
+            input.version_id.as_deref(),
+        )?;
+        if doc.r#type != ArtifactType::Composition {
+            return Err(AppError::invalid("PDF 导出仅适用于组合页面作品"));
+        }
+        let sources = repo::artifact::load_version_sources(&conn, &doc.id, &doc.version_id)?;
+        let bound_views = citations::binding::list_version_sources(&conn, &doc.id, &doc.version_id)?;
+        (doc, sources, bound_views)
+    };
+
+    // Validate destination and sidecar paths before spinning up the offscreen WebView.
+    export::preflight_export_paths(
+        &input.target_path,
+        input.allow_overwrite,
+        include_sources_markdown,
+        include_sources_json,
+    )?;
+
+    let raw_html = input
+        .pdf_html
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| AppError::invalid("PDF 导出缺少待打印的页面内容"))?;
+
+    let pdf_bytes = export::pdf::render_html_to_pdf_bytes(&app, raw_html).await?;
+
+    let manifest_value = if !bound_views.is_empty() {
+        Some(serde_json::to_value(citations::export::to_json_manifest(
+            "artifact",
+            &doc.id,
+            Some(&doc.version_id),
+            &doc.content,
+            &bound_views,
+        ))?)
+    } else {
+        None
+    };
+
+    let outcome = export::export_pdf(
+        &doc,
+        &input.target_path,
+        &pdf_bytes,
+        input.allow_overwrite,
+        include_sources_markdown,
+        include_sources_json,
+        manifest_value,
+        &sources,
+    )?;
+
+    Ok(ArtifactExportResult {
+        path: outcome.written_path,
+        bytes_written: outcome.bytes_written as u64,
+        sha256: outcome.sha256,
+        mode: ArtifactExportMode::Pdf,
+        sidecar_path: outcome.sidecar_paths.into_iter().next(),
+        warnings: outcome.warnings,
+    })
+}
+
 #[cfg(test)]
 pub(crate) fn execute_export(
     doc: &ArtifactDocument,
@@ -485,6 +560,9 @@ pub(crate) fn execute_export_with_bindings(
             manifest_value,
             sources,
         )?,
+        ArtifactExportMode::Pdf => {
+            return Err(AppError::invalid("PDF 导出请通过 artifact_export_pdf 命令调用"));
+        }
     };
 
     Ok(ArtifactExportResult {
@@ -705,6 +783,7 @@ mod tests {
                 sources_format: ArtifactExportSourcesFormat::None,
                 acknowledge_raw_untrusted: false,
                 png_base64: None,
+                pdf_html: None,
             },
         )
         .is_err());
@@ -723,6 +802,7 @@ mod tests {
                 sources_format: ArtifactExportSourcesFormat::None,
                 acknowledge_raw_untrusted: false,
                 png_base64: None,
+                pdf_html: None,
             },
         )
         .unwrap();
@@ -747,6 +827,7 @@ mod tests {
                 sources_format: ArtifactExportSourcesFormat::None,
                 acknowledge_raw_untrusted: false,
                 png_base64: Some(huge_b64),
+                pdf_html: None,
             },
         )
         .unwrap_err()
@@ -810,6 +891,7 @@ mod tests {
                 sources_format: ArtifactExportSourcesFormat::Markdown,
                 acknowledge_raw_untrusted: false,
                 png_base64: None,
+                pdf_html: None,
             },
         )
         .unwrap();
@@ -850,6 +932,7 @@ mod tests {
                 sources_format: ArtifactExportSourcesFormat::Json,
                 acknowledge_raw_untrusted: false,
                 png_base64: None,
+                pdf_html: None,
             },
         )
         .unwrap();
@@ -874,6 +957,10 @@ mod tests {
         assert_eq!(
             sanitize_default_export_file_name(Some("report"), Some(".MD")),
             "report.md"
+        );
+        assert_eq!(
+            sanitize_default_export_file_name(Some("月报-v1"), Some("pdf")),
+            "月报-v1.pdf"
         );
         assert_eq!(
             sanitize_default_export_file_name(None, Some("html")),

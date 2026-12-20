@@ -15,11 +15,11 @@
 
 use crate::auth::codex::codex_access_key;
 use crate::contract::{
-    AppError, AppResult, AttachedSearchSource, AuthMode, CapabilityState, ChatEvent,
-    ChatSendResult, CredentialStore, ErrorKind, FeatureState, FeatureStatus, Message, MessageBlock,
-    MessageRole, MessageStatus, Model, ReasoningSummaryMode, ThinkingSetting,
-    ToolApprovalDecision, ToolApprovalPolicy, ToolAvailability, ToolBlocker, ToolCallStatus,
-    ToolCallSummary, Usage, WebSearchMode,
+    AppError, AppResult, ArtifactEditTargetRef, AttachedSearchSource, AuthMode, CapabilityState,
+    ChatEvent, ChatRollbackResult, ChatSendResult, CredentialStore, ErrorKind, FeatureState,
+    FeatureStatus, Message, MessageBlock, MessageRole, MessageStatus, Model, ReasoningSummaryMode,
+    RestoredMessageAttachment, ThinkingSetting, ToolApprovalDecision, ToolApprovalPolicy,
+    ToolAvailability, ToolBlocker, ToolCallStatus, ToolCallSummary, Usage, WebSearchMode,
 };
 use crate::provider::capabilities::ModelMetaCache;
 use crate::provider::{
@@ -464,10 +464,12 @@ pub fn resolve_effective_tools_with_options(
         };
         if session_web_search_enabled && prefs.web_search_mode != WebSearchMode::Off {
             push_unique(&mut tools, "web.fetch");
+            push_unique(&mut tools, "web.browse");
         }
 
         push_unique(&mut tools, "attachment.read_authorized");
         push_unique(&mut tools, "task.plan");
+        push_unique(&mut tools, "task.update");
         push_unique(&mut tools, "python.exec");
         if tools.is_empty() && blockers.is_empty() {
             blockers.push(ToolBlocker {
@@ -1162,6 +1164,328 @@ pub fn begin_retry_with_caches_and_clock(
     })
 }
 
+/// Ensures no message in `history` currently owns an active stream task and no
+/// staged research run is actively executing for `conversation_id`.
+fn ensure_conversation_idle(
+    conn: &Connection,
+    conversation_id: &str,
+    history: &[Message],
+) -> AppResult<()> {
+    if history.iter().any(|m| is_stream_active(&m.id)) {
+        return Err(AppError::invalid(
+            "当前会话正在生成回复，请先停止生成后再回退或编辑",
+        ));
+    }
+    if repo::task_progress::has_running_research_run(conn, conversation_id)? {
+        return Err(AppError::invalid(
+            "当前会话正在执行专题研究，请先停止后再回退或编辑",
+        ));
+    }
+    Ok(())
+}
+
+/// Atomically truncates `deleted` messages and their conversation-scoped ephemeral
+/// state (tasks, pending memory proposals, pending artifact proposals, search index).
+/// Artifacts and immutable versions are intentionally preserved (their `message_id`
+/// becomes `NULL` via FK `ON DELETE SET NULL`).
+fn truncate_conversation_tail_tx(
+    tx: &Connection,
+    conversation_id: &str,
+    deleted: &[Message],
+) -> AppResult<(Vec<String>, u32)> {
+    if deleted.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    let deleted_ids: Vec<String> = deleted.iter().map(|m| m.id.clone()).collect();
+    let earliest_created_at = deleted.iter().map(|m| m.created_at).min().unwrap_or(0);
+    repo::task_progress::delete_for_assistant_messages(tx, conversation_id, &deleted_ids)?;
+    repo::memory::delete_pending_proposals_for_messages(tx, conversation_id, &deleted_ids)?;
+    let cancelled_proposals =
+        repo::artifact::cancel_pending_proposals_since(tx, conversation_id, earliest_created_at)?;
+    repo::message::delete_many(tx, &deleted_ids)?;
+    for id in &deleted_ids {
+        let _ = crate::local_search::index::delete_message(tx, id);
+    }
+    Ok((deleted_ids, cancelled_proposals))
+}
+
+/// Rewinds `conversation_id` to right before `user_message_id`: deletes that user
+/// message and all subsequent messages in a single transaction, preserves artifacts
+/// and immutable versions, keeps `user_message_id`'s attachments intact for composer
+/// restoration, purges orphan blobs from strictly later deleted turns, and returns
+/// the payload to restore into the composer.
+pub fn rollback_to_user_message(
+    conn: &Connection,
+    data_dir: &std::path::Path,
+    conversation_id: &str,
+    user_message_id: &str,
+) -> AppResult<ChatRollbackResult> {
+    let tx = conn.unchecked_transaction()?;
+    repo::conversation::get(&tx, conversation_id)
+        .map_err(|e| not_found_as(e, "conversation not found"))?;
+    let history = repo::message::list(&tx, conversation_id)?;
+    ensure_conversation_idle(&tx, conversation_id, &history)?;
+    let pos = history
+        .iter()
+        .position(|m| m.id == user_message_id)
+        .ok_or_else(|| AppError::not_found("message not found"))?;
+    let target = &history[pos];
+    if target.role != MessageRole::User {
+        return Err(AppError::invalid("只能对用户消息执行回退"));
+    }
+
+    let restored_content = target.content.clone();
+    let restored_sources = target.sources.clone();
+    let target_attachments = target.attachments.clone();
+    let raw_edit_target = repo::message::get_edit_target_json(&tx, &target.id)?;
+
+    let target_asset_ids: HashSet<String> = target_attachments
+        .iter()
+        .map(|a| a.asset_id.clone())
+        .collect();
+    let later_ids: Vec<String> = history[(pos + 1)..].iter().map(|m| m.id.clone()).collect();
+    let dropped_only_asset_ids: Vec<String> = repo::asset::asset_ids_for_messages(&tx, &later_ids)?
+        .into_iter()
+        .filter(|id| !target_asset_ids.contains(id))
+        .collect();
+
+    let (removed_message_ids, cancelled_proposal_count) =
+        truncate_conversation_tail_tx(&tx, conversation_id, &history[pos..])?;
+    repo::conversation::touch(&tx, conversation_id)?;
+    tx.commit()?;
+
+    // Recompute ref counts for the rolled-back user message's attachments without
+    // unlinking their blobs so the user can immediately resend them from the composer.
+    let mut restored_attachments = Vec::new();
+    for att in target_attachments {
+        let _ = repo::asset::recompute_ref_count(conn, &att.asset_id);
+        if let Ok(asset) =
+            repo::asset::validate_conversation_asset_access(conn, conversation_id, &att.asset_id)
+        {
+            restored_attachments.push(RestoredMessageAttachment {
+                asset,
+                slice: att.slice,
+                selected_for_send: att.selected_for_send,
+            });
+        }
+    }
+
+    if !dropped_only_asset_ids.is_empty() {
+        let _ = repo::asset::purge_assets_by_ids(conn, data_dir, &dropped_only_asset_ids);
+    }
+
+    let restored_edit_target = raw_edit_target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|raw| serde_json::from_str::<ArtifactEditTargetRef>(raw).ok())
+        .filter(|target_ref| {
+            target_ref.conversation_id == conversation_id
+                && repo::artifact::read_scoped(
+                    conn,
+                    data_dir,
+                    conversation_id,
+                    &target_ref.artifact_id,
+                    None,
+                )
+                .map(|doc| doc.version_id == target_ref.version_id)
+                .unwrap_or(false)
+        });
+
+    Ok(ChatRollbackResult {
+        conversation_id: conversation_id.to_owned(),
+        removed_message_ids,
+        restored_content,
+        restored_sources,
+        restored_attachments,
+        restored_edit_target,
+        cancelled_proposal_count,
+    })
+}
+
+/// Resolves a stored targeted-edit reference on `user_message_id` for edit & resend.
+/// Returns `(Some((target, note)), false)` when the target is still fresh and usable,
+/// `(None, true)` when a stored target exists but has become stale (caller should
+/// clear `edit_target_json` instead of blocking the edit), or `(None, false)` when
+/// no target was stored.
+pub fn resolve_stored_edit_target_note_for_user(
+    conn: &Connection,
+    data_dir: &std::path::Path,
+    conversation_id: &str,
+    user_message_id: &str,
+    enabled_tools: &[String],
+) -> AppResult<(Option<(ArtifactEditTargetRef, String)>, bool)> {
+    let msg = repo::message::get(conn, user_message_id)
+        .map_err(|e| not_found_as(e, "message not found"))?;
+    if msg.conversation_id != conversation_id {
+        return Err(AppError::not_found("message not found"));
+    }
+    if msg.role != MessageRole::User {
+        return Err(AppError::invalid("只能编辑用户消息"));
+    }
+    let Some(raw) = repo::message::get_edit_target_json(conn, &msg.id)? else {
+        return Ok((None, false));
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok((None, false));
+    }
+    let Ok(target) = serde_json::from_str::<ArtifactEditTargetRef>(trimmed) else {
+        return Ok((None, true));
+    };
+    match resolve_edit_target_note(conn, data_dir, conversation_id, &target, enabled_tools) {
+        Ok(note) => Ok((Some((target, note)), false)),
+        Err(_) => Ok((None, true)),
+    }
+}
+
+/// Updates `user_message_id` in place, truncates all subsequent messages in the same
+/// SQLite transaction, preserves artifacts and `user_message_id`'s attachments/sources,
+/// and inserts a fresh `streaming` assistant message answering the revised prompt.
+/// Every validation (content, thinking, idle conversation, system-instruction gate,
+/// context budget) runs before any row is mutated so failures leave the DB untouched.
+#[allow(clippy::too_many_arguments)]
+pub fn begin_edit_resend_with_notes_and_clock(
+    conn: &Connection,
+    data_dir: &std::path::Path,
+    conversation_id: &str,
+    user_message_id: &str,
+    target: &ChatTarget,
+    content: &str,
+    thinking: Option<ThinkingSetting>,
+    effective_tools_override: Option<&[String]>,
+    model_meta_cache: Option<&ModelMetaCache>,
+    user_context_notes: Option<&str>,
+    clear_stale_edit_target: bool,
+    clock: &dyn crate::clock::Clock,
+) -> AppResult<PreparedChat> {
+    if content.trim().is_empty() && user_context_notes.is_none_or(|n| n.trim().is_empty()) {
+        return Err(AppError::invalid("message is empty"));
+    }
+    match model_meta_cache {
+        Some(cache) => crate::provider::capabilities::validate_thinking_with_caches(
+            conn,
+            cache,
+            &target.model.id,
+            thinking.as_ref(),
+        )?,
+        None => {
+            crate::provider::capabilities::validate_thinking(conn, &target.model.id, thinking.as_ref())?
+        }
+    }
+
+    let tx = conn.unchecked_transaction()?;
+    let conversation = repo::conversation::get(&tx, conversation_id)
+        .map_err(|e| not_found_as(e, "conversation not found"))?;
+    let mut history = repo::message::list(&tx, conversation_id)?;
+    ensure_conversation_idle(&tx, conversation_id, &history)?;
+    let pos = history
+        .iter()
+        .position(|m| m.id == user_message_id)
+        .ok_or_else(|| AppError::not_found("message not found"))?;
+    if history[pos].role != MessageRole::User {
+        return Err(AppError::invalid("只能编辑用户消息"));
+    }
+
+    let later_messages: Vec<Message> = history[(pos + 1)..].to_vec();
+    let later_ids: Vec<String> = later_messages.iter().map(|m| m.id.clone()).collect();
+    let dropped_asset_ids = repo::asset::asset_ids_for_messages(&tx, &later_ids)?;
+
+    history.truncate(pos + 1);
+    history[pos].content = content.to_owned();
+    let user_created_at = history[pos].created_at;
+
+    let (
+        system_prompt,
+        context_budget,
+        enabled_tools,
+        proj_rev_id,
+        proj_rev,
+        supports_system_instruction,
+    ) = conversation_context_with_caches(
+        &tx,
+        &conversation,
+        &target.model.id,
+        content,
+        effective_tools_override,
+        model_meta_cache,
+    )?;
+
+    let reasoning_summary = repo::settings::get_runtime_preferences(&tx)?.reasoning_summary_mode;
+    let mut request = build_request(&target.model.remote_id, &history);
+    request.system = system_prompt;
+    if supports_system_instruction {
+        let now_snapshot = clock.now();
+        append_system_note(
+            &mut request,
+            &crate::clock::format_time_context_note(&now_snapshot),
+        );
+    }
+    request.thinking = thinking;
+    request.reasoning_summary = reasoning_summary;
+    if let Some(notes) = user_context_notes.map(str::trim).filter(|n| !n.is_empty()) {
+        if let Some(last_user) = request
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|message| message.role == MessageRole::User)
+        {
+            if !last_user.content.is_empty() {
+                last_user.content.push_str("\n\n");
+            }
+            last_user.content.push_str(notes);
+        }
+    }
+    trim_context(&mut request, context_budget)?;
+
+    // All validations passed; now mutate DB atomically.
+    truncate_conversation_tail_tx(&tx, conversation_id, &later_messages)?;
+    repo::message::update_content(&tx, user_message_id, content, MessageStatus::Done)?;
+    if clear_stale_edit_target {
+        repo::message::set_edit_target_json(&tx, user_message_id, None)?;
+    }
+    let _ = crate::local_search::index::upsert_message(&tx, user_message_id);
+    repo::smart::ensure_user_eligible(&tx, conversation_id, user_message_id)?;
+
+    let assistant = repo::message::insert_at_min_ts(
+        &tx,
+        conversation_id,
+        MessageRole::Assistant,
+        "",
+        MessageStatus::Streaming,
+        Some(&target.model.id),
+        user_created_at,
+    )?;
+    if proj_rev_id.is_some() || proj_rev.is_some() {
+        repo::message::set_project_instruction_ref(
+            &tx,
+            &assistant.id,
+            proj_rev_id.as_deref(),
+            proj_rev,
+        )?;
+    }
+    if pos == 0 && is_default_title(&conversation.title) {
+        if let Some(title) = auto_title(content) {
+            repo::conversation::rename(&tx, conversation_id, &title)?;
+        }
+    }
+    repo::conversation::touch(&tx, conversation_id)?;
+    tx.commit()?;
+
+    if !dropped_asset_ids.is_empty() {
+        let _ = repo::asset::purge_assets_by_ids(conn, data_dir, &dropped_asset_ids);
+    }
+
+    Ok(PreparedChat {
+        user_message_id: user_message_id.to_owned(),
+        assistant_message_id: assistant.id,
+        request,
+        enabled_tools,
+        conversation_id: conversation_id.to_owned(),
+        context_budget_tokens: context_budget,
+    })
+}
+
 /// Builds the provider request from chronological history. Keeps user messages and
 /// completed (`done`, non-empty) assistant replies; skips failed/cancelled/in-progress
 /// replies and other roles.
@@ -1312,7 +1636,6 @@ fn conversation_context_with_caches(
     }
     let context_budget = conversation
         .context_budget_tokens
-        .or(prefs.context_budget_tokens)
         .or(capabilities.max_input_tokens)
         .or(capabilities.context_tokens)
         .unwrap_or(DEFAULT_CONTEXT_BUDGET_TOKENS);
@@ -1341,14 +1664,54 @@ fn conversation_context_with_caches(
     if enabled_tools.iter().any(|tool| tool == "web.search") {
         tool_skills.extend(select_research_skills(user_query));
     }
-    if enabled_tools.iter().any(|tool| tool == "web.fetch") {
+    if enabled_tools
+        .iter()
+        .any(|tool| tool == "web.fetch" || tool == "web.browse")
+    {
         tool_skills.push(include_str!("../skills/web-fetch-v1.md"));
     }
     if enabled_tools.iter().any(|tool| tool == "python.exec") {
         tool_skills.push(include_str!("../skills/python-compute-v1.md"));
     }
+    if enabled_tools
+        .iter()
+        .any(|tool| tool == "task.plan" || tool == "task.update")
+    {
+        tool_skills.push(include_str!("../skills/task-progress-v1.md"));
+    }
     let supports_system = capabilities.system_instruction == CapabilityState::Supported;
-    let mut prompt = crate::projects::prompt::attach_builtin_rules(composed.text, &tool_skills);
+    // Style preferences use non-blocking soft degradation: only inject when the model
+    // supports system instructions, while still respecting Replace/Empty session modes.
+    let user_text = if supports_system {
+        let project_style_override = conversation
+            .project_id
+            .as_deref()
+            .and_then(|project_id| crate::projects::repo::get_project(conn, project_id).ok())
+            .and_then(|project| project.style_override);
+        let resolved_style = crate::style::resolve_effective_style(
+            conn,
+            &prefs.style_profile,
+            project_style_override.as_ref(),
+        );
+        let style_block =
+            crate::style::render_style_instructions(&resolved_style.config, resolved_style.scope);
+        let (global_style, project_style) = match resolved_style.scope {
+            crate::style::StyleScope::Global => (style_block.as_deref(), None),
+            crate::style::StyleScope::Project => (None, style_block.as_deref()),
+        };
+        crate::projects::prompt::compose_user_instructions_with_style(
+            global_style,
+            &prefs.global_instructions,
+            project_style,
+            project_instruction.as_ref(),
+            conversation.system_prompt_mode,
+            conversation.system_prompt_override.as_deref(),
+        )
+        .text
+    } else {
+        composed.text
+    };
+    let mut prompt = crate::projects::prompt::attach_builtin_rules(user_text, &tool_skills);
     enabled_tools.retain(|name| name != "memory.propose");
     if supports_system && repo::smart::injection_allowed(conn, &conversation.id) {
         if let Ok(memories) = repo::memory::list(conn) {
@@ -1868,6 +2231,7 @@ pub struct ToolRunContext {
     pub approvals: Arc<ToolApprovalManager>,
     pub approval_policy: ToolApprovalPolicy,
     pub pinned_search: Option<(PinnedSearchProvider, Arc<dyn SearchProvider>)>,
+    pub browser: Option<Arc<dyn crate::tools::web_browser::BrowserBackend>>,
     pub db: Option<Arc<Mutex<Connection>>>,
     pub attachment_excerpts: Vec<String>,
 }
@@ -2350,64 +2714,7 @@ where
                     }
                     ToolApprovalPolicy::Allow => {
                         if descriptor.name == "python.exec" {
-                            // Hard security rule: isolated Python execution ALWAYS requires
-                            // explicit per-call user approval, even under Allow policy.
-                            persist_tool_summary(
-                                store,
-                                assistant_message_id,
-                                &mut summaries,
-                                summary.clone(),
-                            )?;
-                            let (approval_descriptor, presentation) = approval_presentation(
-                                descriptor,
-                                &arguments,
-                                runtime.pinned_search.as_ref().map(|(p, _)| p),
-                                runtime.db.as_ref(),
-                            );
-                            let decision = runtime
-                                .approvals
-                                .request_with_presentation(
-                                    &context,
-                                    &approval_descriptor,
-                                    parameter_names,
-                                    presentation,
-                                    &cancel,
-                                    &mut emit,
-                                )
-                                .await;
-                            let decision = match decision {
-                                Ok(decision) => decision,
-                                Err(_) if cancel.is_cancelled() => {
-                                    summary.status = ToolCallStatus::Cancelled;
-                                    summary.summary = "Cancelled while waiting for approval".into();
-                                    persist_tool_summary(
-                                        store,
-                                        assistant_message_id,
-                                        &mut summaries,
-                                        summary.clone(),
-                                    )?;
-                                    emit_tool_status(&mut emit, &summary);
-                                    break;
-                                }
-                                Err(error) => return Err(error),
-                            };
-                            if decision == ToolApprovalDecision::Deny {
-                                summary.status = ToolCallStatus::Rejected;
-                                summary.summary = "User denied this tool call".into();
-                                persist_tool_summary(
-                                    store,
-                                    assistant_message_id,
-                                    &mut summaries,
-                                    summary.clone(),
-                                )?;
-                                emit_tool_status(&mut emit, &summary);
-                                request.messages.push(tool_result_message(
-                                    &call,
-                                    "The user denied this Python execution. Do not claim it was executed or verified.",
-                                ));
-                                continue;
-                            }
-                            "已按次批准，正在隔离沙箱中执行"
+                            "已按会话策略自动允许，正在隔离沙箱中执行"
                         } else {
                             "已按会话策略自动允许，正在执行"
                         }
@@ -2422,6 +2729,9 @@ where
                         } else if descriptor.name == "task.plan" {
                             // Local checklist metadata only; no external or file side effects.
                             "正在规划任务步骤"
+                        } else if descriptor.name == "task.update" {
+                            // Local checklist metadata only; no external or file side effects.
+                            "正在更新任务进度"
                         } else if stages_draft(&descriptor.name, &arguments) {
                             "已暂存为草稿，保存前会统一确认"
                         } else {
@@ -2490,22 +2800,14 @@ where
                 summary.summary = running_summary_label.into();
                 persist_tool_summary(store, assistant_message_id, &mut summaries, summary.clone())?;
                 emit_tool_status(&mut emit, &summary);
-                if let Some(db) = runtime.db.as_ref() {
-                    emit_task_progress_from_tool(
-                        db,
-                        &runtime.conversation_id,
-                        &runtime.request_id,
-                        &summary,
-                        &mut emit,
-                    );
-                }
                 let pinned_exec = if descriptor.name == "web.search" {
                     runtime.pinned_search.clone()
                 } else {
                     None
                 };
-                let mut pending_web_fetch_snapshot: Option<crate::tools::web_fetch::WebFetchSnapshotData> =
-                    None;
+                let mut pending_web_snapshots: Vec<crate::tools::web_fetch::WebFetchSnapshotData> =
+                    Vec::new();
+                let mut cancelled_during_fallback_approval = false;
                 let execution = if descriptor.name == "web.search" {
                     let query_text = arguments
                         .get("query")
@@ -2553,6 +2855,7 @@ where
                         }
                     }
                 } else if descriptor.name == "web.fetch" {
+                    let args_for_fallback = arguments.clone();
                     let fetched = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => None,
@@ -2563,12 +2866,184 @@ where
                     };
                     match fetched {
                         None => None,
-                        Some(Err(elapsed)) => Some(Err(elapsed)),
-                        Some(Ok(Err(err))) => Some(Ok(Err(err))),
                         Some(Ok(Ok(exec))) => {
-                            pending_web_fetch_snapshot = Some(exec.snapshot);
+                            pending_web_snapshots.push(exec.snapshot);
                             Some(Ok(Ok(exec.output)))
                         }
+                        Some(primary_failure) => {
+                            let primary_err = match primary_failure {
+                                Err(_elapsed) => AppError::new(ErrorKind::Network, "网页读取超时"),
+                                Ok(Err(err)) => err,
+                                Ok(Ok(_)) => unreachable!(),
+                            };
+                            let should_fallback = crate::tools::web_browser::should_fallback_to_browser(
+                                &primary_err,
+                                &cancel,
+                            );
+                            let can_use_browser = should_fallback
+                                && runtime.browser.is_some()
+                                && runtime.enabled_tools.iter().any(|t| t == "web.browse");
+                            if can_use_browser {
+                                let parsed_fetch =
+                                    crate::tools::web_fetch::parse_args(args_for_fallback);
+                                if let (Some(browser), Ok(fetch_args)) =
+                                    (runtime.browser.as_ref(), parsed_fetch)
+                                {
+                                    let fallback_approved = match runtime.approval_policy {
+                                        ToolApprovalPolicy::Allow => Ok(true),
+                                        ToolApprovalPolicy::Deny => Ok(false),
+                                        ToolApprovalPolicy::Ask => {
+                                            summary.status = ToolCallStatus::AwaitingApproval;
+                                            summary.summary =
+                                                "静态抓取失败，等待确认是否改用内部浏览器重试"
+                                                    .into();
+                                            persist_tool_summary(
+                                                store,
+                                                assistant_message_id,
+                                                &mut summaries,
+                                                summary.clone(),
+                                            )?;
+                                            emit_tool_status(&mut emit, &summary);
+
+                                            let browse_desc =
+                                                crate::tools::web_browser::descriptor();
+                                            let fallback_args_json =
+                                                serde_json::json!({ "url": fetch_args.url });
+                                            let (mut approval_desc, mut presentation) =
+                                                approval_presentation(
+                                                    &browse_desc,
+                                                    &fallback_args_json,
+                                                    None,
+                                                    runtime.db.as_ref(),
+                                                );
+                                            approval_desc.target = fetch_args.url.clone();
+                                            presentation.headline =
+                                                Some("静态抓取失败，改用内部浏览器重试？".into());
+                                            presentation.outbound_preview = Some(format!(
+                                                "静态抓取失败（{}），拟改用内部无痕浏览器重新渲染读取：{}",
+                                                safe_summary(&primary_err.message),
+                                                fetch_args.url
+                                            ));
+                                            let decision = runtime
+                                                .approvals
+                                                .request_with_presentation(
+                                                    &context,
+                                                    &approval_desc,
+                                                    vec!["url".to_owned()],
+                                                    presentation,
+                                                    &cancel,
+                                                    &mut emit,
+                                                )
+                                                .await;
+                                            match decision {
+                                                Ok(ToolApprovalDecision::AllowOnce) => Ok(true),
+                                                Ok(ToolApprovalDecision::Deny) => Ok(false),
+                                                Err(_) if cancel.is_cancelled() => Err(()),
+                                                Err(_) => Ok(false),
+                                            }
+                                        }
+                                    };
+
+                                    match fallback_approved {
+                                        Err(()) => {
+                                            cancelled_during_fallback_approval = true;
+                                            None
+                                        }
+                                        Ok(false) => Some(Ok(Err(primary_err))),
+                                        Ok(true) => {
+                                            summary.status = ToolCallStatus::Running;
+                                            summary.summary =
+                                                "静态抓取失败，正在使用内部浏览器重试…".into();
+                                            persist_tool_summary(
+                                                store,
+                                                assistant_message_id,
+                                                &mut summaries,
+                                                summary.clone(),
+                                            )?;
+                                            emit_tool_status(&mut emit, &summary);
+                                            let browsed = tokio::select! {
+                                                biased;
+                                                _ = cancel.cancelled() => None,
+                                                result = tokio::time::timeout(
+                                                    crate::tools::web_browser::REQUEST_TIMEOUT,
+                                                    crate::tools::web_browser::execute_web_browse_fallback(
+                                                        browser.as_ref(),
+                                                        &fetch_args,
+                                                        cancel.clone(),
+                                                    ),
+                                                ) => Some(result),
+                                            };
+                                            match browsed {
+                                                None => None,
+                                                Some(Err(elapsed)) => Some(Err(elapsed)),
+                                                Some(Ok(Err(browse_err))) => Some(Ok(Err(
+                                                    AppError::new(
+                                                        browse_err.kind,
+                                                        format!(
+                                                            "静态抓取失败（{}），内部浏览器回退也失败（{}）",
+                                                            safe_summary(&primary_err.message),
+                                                            safe_summary(&browse_err.message)
+                                                        ),
+                                                    ),
+                                                ))),
+                                                Some(Ok(Ok(exec))) => {
+                                                    pending_web_snapshots.extend(exec.snapshots);
+                                                    Some(Ok(Ok(exec.output)))
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    Some(Ok(Err(primary_err)))
+                                }
+                            } else {
+                                Some(Ok(Err(primary_err)))
+                            }
+                        }
+                    }
+                } else if descriptor.name == "web.browse" {
+                    let query_check =
+                        if let Some(query_text) = arguments.get("query").and_then(Value::as_str) {
+                            let excerpt_refs: Vec<&str> = runtime
+                                .attachment_excerpts
+                                .iter()
+                                .map(String::as_str)
+                                .collect();
+                            crate::attachments::budget::check_search_query_isolated(
+                                query_text,
+                                &excerpt_refs,
+                            )
+                        } else {
+                            Ok(())
+                        };
+                    if let Err(err) = query_check {
+                        Some(Ok(Err(err)))
+                    } else if let Some(browser) = runtime.browser.as_ref() {
+                        let browsed = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => None,
+                            result = tokio::time::timeout(
+                                descriptor.timeout,
+                                crate::tools::web_browser::execute_web_browse(
+                                    browser.as_ref(),
+                                    arguments,
+                                    cancel.clone(),
+                                ),
+                            ) => Some(result),
+                        };
+                        match browsed {
+                            None => None,
+                            Some(Err(elapsed)) => Some(Err(elapsed)),
+                            Some(Ok(Err(err))) => Some(Ok(Err(err))),
+                            Some(Ok(Ok(exec))) => {
+                                pending_web_snapshots.extend(exec.snapshots);
+                                Some(Ok(Ok(exec.output)))
+                            }
+                        }
+                    } else {
+                        Some(Ok(Err(AppError::internal(
+                            "当前运行环境未启用内部浏览器引擎，无法执行 web.browse",
+                        ))))
                     }
                 } else {
                     tokio::select! {
@@ -2583,9 +3058,15 @@ where
                 let tool_result = match execution {
                     None => {
                         summary.status = ToolCallStatus::Cancelled;
-                        summary.side_effect_committed = true;
-                        summary.outcome_uncertain = true;
-                        summary.summary = "执行期间已取消，结果不确定".into();
+                        if cancelled_during_fallback_approval {
+                            summary.side_effect_committed = false;
+                            summary.outcome_uncertain = false;
+                            summary.summary = "等待回退授权期间已取消".into();
+                        } else {
+                            summary.side_effect_committed = true;
+                            summary.outcome_uncertain = true;
+                            summary.summary = "执行期间已取消，结果不确定".into();
+                        }
                         persist_tool_summary(
                             store,
                             assistant_message_id,
@@ -2599,10 +3080,11 @@ where
                         summary.status = ToolCallStatus::Failed;
                         summary.side_effect_committed = false;
                         summary.outcome_uncertain = false;
-                        summary.summary = if descriptor.name == "web.search" {
-                            "联网检索超时，请稍后再试".into()
-                        } else {
-                            "读取作品超时，请稍后再试".into()
+                        summary.summary = match descriptor.name.as_str() {
+                            "web.search" => "联网检索超时，请稍后再试".into(),
+                            "web.fetch" => "网页读取超时，请稍后再试".into(),
+                            "web.browse" => "内部浏览器读取超时，请稍后再试".into(),
+                            _ => "读取作品超时，请稍后再试".into(),
                         };
                         persist_tool_summary(
                             store,
@@ -2697,7 +3179,7 @@ where
                                 }
                             }
                         }
-                        if descriptor.name == "task.plan" {
+                        if matches!(descriptor.name.as_str(), "task.plan" | "task.update") {
                             if let Ok(parsed) = serde_json::from_str::<Value>(&output.content) {
                                 if let Some(task_val) = parsed.get("task") {
                                     if let Ok(task) = serde_json::from_value::<
@@ -2739,16 +3221,18 @@ where
                             summary.outcome_uncertain = false;
                             summary.summary = safe_summary(&output.summary);
                             let mut response = output.content;
-                            if let (Some(snap), Some(db)) =
-                                (pending_web_fetch_snapshot.take(), runtime.db.as_ref())
-                            {
-                                if let Some(label) = persist_web_fetch_source_and_emit(
-                                    db,
-                                    assistant_message_id,
-                                    &snap,
-                                    &mut emit,
-                                ) {
-                                    response = format!("[来源标记: {label}]\n{response}");
+                            if !pending_web_snapshots.is_empty() {
+                                if let Some(db) = runtime.db.as_ref() {
+                                    let labels = persist_web_fetch_sources_and_emit(
+                                        db,
+                                        assistant_message_id,
+                                        &pending_web_snapshots,
+                                        &mut emit,
+                                    );
+                                    if !labels.is_empty() {
+                                        response =
+                                            format!("[来源标记: {}]\n{response}", labels.join(", "));
+                                    }
                                 }
                             }
                             persist_tool_summary(
@@ -2758,15 +3242,6 @@ where
                                 summary.clone(),
                             )?;
                             emit_tool_status(&mut emit, &summary);
-                            if let Some(db) = runtime.db.as_ref() {
-                                emit_task_progress_from_tool(
-                                    db,
-                                    &runtime.conversation_id,
-                                    &runtime.request_id,
-                                    &summary,
-                                    &mut emit,
-                                );
-                            }
                             response
                         }
                     }
@@ -3158,6 +3633,38 @@ fn approval_presentation(
                 "仅抓取公开静态 HTML/纯文本，不转发 Cookie 或授权头；网页内容视为不可信数据。".into(),
             );
         }
+        "web.browse" => {
+            if let Some(query) = arguments
+                .get("query")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let engine = arguments
+                    .get("engine")
+                    .and_then(Value::as_str)
+                    .unwrap_or("bing");
+                displayed.target = format!("内部浏览器搜索 ({engine})");
+                presentation.headline = Some("使用内部浏览器按关键词检索？".into());
+                presentation.recipient = Some(format!("内部无痕浏览器 → {engine}"));
+                presentation.outbound_preview = Some(format!("检索关键词：{query}"));
+                presentation.risk_note = Some(
+                    "将在隐藏的无痕浏览器窗口中加载搜索引擎页面并执行页面脚本；不共享主应用 Cookie 或凭据，不绕过人机验证，返回内容视为不可信数据。".into(),
+                );
+            } else {
+                let url = arguments
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                displayed.target = url.to_owned();
+                presentation.headline = Some("使用内部浏览器渲染读取网页？".into());
+                presentation.recipient = Some(url.to_owned());
+                presentation.outbound_preview = Some(format!("内部无痕浏览器访问：{url}"));
+                presentation.risk_note = Some(
+                    "将在隐藏的无痕浏览器窗口中加载网页并执行页面 JavaScript；窗口无任何应用 IPC 权限、不共享 Cookie 或凭据，不绕过人机验证，返回内容视为不可信数据。".into(),
+                );
+            }
+        }
         "python.exec" => {
             let code = arguments
                 .get("code")
@@ -3172,7 +3679,7 @@ fn approval_presentation(
             presentation.recipient = Some("本机 WASM Python 隔离沙箱（无网络、无文件系统、无环境变量）".into());
             presentation.outbound_preview = Some(format!("输入范围：{input_label}\n\n{preview}"));
             presentation.risk_note = Some(
-                "每次执行均为全新隔离实例，受时间、内存与输出上限约束；需要你按次确认。".into(),
+                "每次执行均为全新隔离实例，受时间、内存与输出上限约束；可在输入框将工具权限切为「自动允许」以免每次确认。".into(),
             );
         }
         "attachment.read_authorized" => {
@@ -3190,6 +3697,10 @@ fn approval_presentation(
         }
         "task.plan" => {
             presentation.headline = Some("创建任务进度清单？".into());
+            presentation.recipient = Some("仅保存在当前会话本地状态".into());
+        }
+        "task.update" => {
+            presentation.headline = Some("更新任务进度状态？".into());
             presentation.recipient = Some("仅保存在当前会话本地状态".into());
         }
         name if name.starts_with("mcp.") => {
@@ -3235,9 +3746,11 @@ fn is_read_only_builtin_tool(name: &str) -> bool {
             | "artifact.read"
             | "web.search"
             | "web.fetch"
+            | "web.browse"
             | "attachment.read_authorized"
             | "memory.propose"
             | "task.plan"
+            | "task.update"
             | "python.exec"
     )
 }
@@ -3252,11 +3765,16 @@ fn read_only_tool_failure_feedback(tool_name: &str, error: &AppError) -> (String
         ("web.fetch", ErrorKind::Network) => "网页抓取网络异常，请稍后再试".to_owned(),
         ("web.fetch", ErrorKind::Invalid) => safe_summary(&error.message),
         ("web.fetch", _) => "无法读取该网页正文".to_owned(),
+        ("web.browse", ErrorKind::Auth) => "目标网页触发人机验证或访问限制".to_owned(),
+        ("web.browse", ErrorKind::Network) => "内部浏览器读取网络异常，请稍后再试".to_owned(),
+        ("web.browse", ErrorKind::Invalid) => safe_summary(&error.message),
+        ("web.browse", _) => "内部浏览器未能读取该页面".to_owned(),
         ("python.exec", _) => safe_summary(&error.message),
         ("attachment.read_authorized", ErrorKind::NotFound) => "找不到指定的已授权附件".to_owned(),
         ("attachment.read_authorized", _) => safe_summary(&error.message),
         ("memory.propose", _) => safe_summary(&error.message),
         ("task.plan", _) => safe_summary(&error.message),
+        ("task.update", _) => safe_summary(&error.message),
         ("artifact.list" | "artifact.read", ErrorKind::NotFound) => {
             "找不到要查看的作品".to_owned()
         }
@@ -3284,7 +3802,11 @@ fn read_only_tool_failure_feedback(tool_name: &str, error: &AppError) -> (String
             "Web search provider returned an error; do not fabricate search results.".to_owned()
         }
         ("web.fetch", _) => format!(
-            "Web fetch failed ({}). Do NOT present search snippets as fetched full-page text.",
+            "Web fetch failed ({}). You may try web.browse if the URL requires JavaScript rendering, or report the limitation honestly. Do NOT present search snippets as fetched full-page text.",
+            safe_summary(&error.message)
+        ),
+        ("web.browse", _) => format!(
+            "Internal browser retrieval failed ({}). Do NOT fabricate webpage or search content, and do NOT attempt to bypass verification gates.",
             safe_summary(&error.message)
         ),
         ("python.exec", _) => format!(
@@ -3303,6 +3825,10 @@ fn read_only_tool_failure_feedback(tool_name: &str, error: &AppError) -> (String
             "Task plan rejected ({}).",
             safe_summary(&error.message)
         ),
+        ("task.update", _) => format!(
+            "Task update rejected ({}).",
+            safe_summary(&error.message)
+        ),
         ("artifact.list" | "artifact.read", _) => {
             "Failed to read local artifact; do not assume its contents.".to_owned()
         }
@@ -3311,91 +3837,93 @@ fn read_only_tool_failure_feedback(tool_name: &str, error: &AppError) -> (String
     (summary, model_msg)
 }
 
-fn persist_web_fetch_source_and_emit(
+fn persist_web_fetch_sources_and_emit(
     db: &Arc<Mutex<Connection>>,
     assistant_message_id: &str,
-    snap: &crate::tools::web_fetch::WebFetchSnapshotData,
+    snapshots: &[crate::tools::web_fetch::WebFetchSnapshotData],
     emit: &mut impl FnMut(ChatEvent),
-) -> Option<String> {
-    let conn = db.lock().ok()?;
+) -> Vec<String> {
+    let Ok(conn) = db.lock() else {
+        return Vec::new();
+    };
     let existing = crate::citations::binding::list_message_sources(&conn, assistant_message_id)
         .unwrap_or_default();
-    let next_index = existing
+    let mut next_index = existing
         .iter()
         .filter_map(|s| s.local_label.strip_prefix('B')?.parse::<usize>().ok())
         .max()
         .unwrap_or(0)
         + 1;
-    let label = format!("B{next_index}");
-    let origin_key = format!("web_fetch:{}:{}", snap.canonical_url, snap.content_version);
-    let snapshot_input = crate::citations::SourceSnapshotInput {
-        kind: crate::citations::SourceKind::Web,
-        origin_key: Some(origin_key),
-        title: snap.title.clone(),
-        safe_url: Some(snap.final_url.clone()),
-        canonical_url: Some(snap.canonical_url.clone()),
-        domain: Some(snap.domain.clone()),
-        retrieved_at: snap.retrieved_at,
-        published_at: None,
-        provider_id: None,
-        provider_display_name: Some("网页正文抓取".to_owned()),
-        provider_kind: None,
-        batch_id: None,
-        run_id: None,
-        query_text: None,
-        snippet: snap.snippet.clone(),
-        snippet_basis: snap.snippet_basis,
-        supports_facts: true,
-        asset_id: None,
-        asset_sha256: None,
-        asset_name: None,
-        locator: None,
-        warnings: snap.warnings.clone(),
-        duplicate_of_source_id: None,
-        republication_of_source_id: None,
-    };
-    let stored = crate::citations::binding::insert_source_snapshot(&conn, &snapshot_input).ok()?;
-    let draft = crate::citations::SourceBindingDraft {
-        source_id: stored.id,
-        local_label: label.clone(),
-        label_group: crate::citations::CitationLabelGroup::AutoBatch,
-        position: Some(existing.len() as i64),
-        anchor: None,
-    };
-    if let Ok(updated) =
-        crate::citations::binding::bind_sources_to_message(&conn, assistant_message_id, &[draft])
-    {
-        emit(ChatEvent::SourcesUpdated {
-            message_id: assistant_message_id.to_owned(),
-            sources: updated,
-        });
-    }
-    Some(label)
-}
+    let base_position = existing.len() as i64;
+    let mut drafts = Vec::new();
+    let mut labels = Vec::new();
 
-fn emit_task_progress_from_tool(
-    db: &Arc<Mutex<Connection>>,
-    conversation_id: &str,
-    request_id: &str,
-    summary: &ToolCallSummary,
-    emit: &mut impl FnMut(ChatEvent),
-) {
-    if summary.tool_name == "task.plan" {
-        return;
+    for (offset, snap) in snapshots.iter().enumerate() {
+        let label = format!("B{next_index}");
+        next_index += 1;
+        let origin_prefix = if snap.origin_prefix.trim().is_empty() {
+            "web_fetch"
+        } else {
+            snap.origin_prefix.as_str()
+        };
+        let origin_key = format!(
+            "{origin_prefix}:{}:{}",
+            snap.canonical_url, snap.content_version
+        );
+        let snapshot_input = crate::citations::SourceSnapshotInput {
+            kind: crate::citations::SourceKind::Web,
+            origin_key: Some(origin_key),
+            title: snap.title.clone(),
+            safe_url: Some(snap.final_url.clone()),
+            canonical_url: Some(snap.canonical_url.clone()),
+            domain: Some(snap.domain.clone()),
+            retrieved_at: snap.retrieved_at,
+            published_at: None,
+            provider_id: None,
+            provider_display_name: snap
+                .provider_display_name
+                .clone()
+                .or_else(|| Some("网页正文抓取".to_owned())),
+            provider_kind: None,
+            batch_id: None,
+            run_id: None,
+            query_text: snap.query_text.clone(),
+            snippet: snap.snippet.clone(),
+            snippet_basis: snap.snippet_basis,
+            supports_facts: snap.snippet_basis != crate::contract::SnippetBasis::LinkLeadOnly,
+            asset_id: None,
+            asset_sha256: None,
+            asset_name: None,
+            locator: None,
+            warnings: snap.warnings.clone(),
+            duplicate_of_source_id: None,
+            republication_of_source_id: None,
+        };
+        if let Ok(stored) =
+            crate::citations::binding::insert_source_snapshot(&conn, &snapshot_input)
+        {
+            drafts.push(crate::citations::SourceBindingDraft {
+                source_id: stored.id,
+                local_label: label.clone(),
+                label_group: crate::citations::CitationLabelGroup::AutoBatch,
+                position: Some(base_position + offset as i64),
+                anchor: None,
+            });
+            labels.push(label);
+        }
     }
-    let Ok(conn) = db.lock() else { return };
-    if let Ok(Some(task)) = repo::task_progress::apply_tool_event(
-        &conn,
-        conversation_id,
-        request_id,
-        &summary.call_id,
-        &summary.tool_name,
-        summary.status,
-        &summary.summary,
-        summary.side_effect_committed,
-    ) {
-        emit(ChatEvent::TaskProgressUpdated { task });
+
+    if !drafts.is_empty() {
+        if let Ok(updated) =
+            crate::citations::binding::bind_sources_to_message(&conn, assistant_message_id, &drafts)
+        {
+            emit(ChatEvent::SourcesUpdated {
+                message_id: assistant_message_id.to_owned(),
+                sources: updated,
+            });
+        }
     }
+    labels
 }
 
 fn safe_summary(value: &str) -> String {
@@ -4338,6 +4866,7 @@ use crate::contract::{
                 approvals: approvals.clone(),
                 approval_policy: ToolApprovalPolicy::Ask,
                 pinned_search: if enabled_tools_for_search { Some((PinnedSearchProvider { id: "fake".into(), kind: crate::contract::SearchProviderKind::Tavily, name: "Fake".into(), revision: 1, credential_ref: "fake".into() }, Arc::new(FakeSearch))) } else { None },
+                browser: None,
                 db: None,
                 attachment_excerpts: Vec::new(),
             }),
@@ -4499,6 +5028,7 @@ use crate::contract::{
                 approvals: Arc::new(ToolApprovalManager::new()),
                 approval_policy: ToolApprovalPolicy::Allow,
                 pinned_search: None,
+                browser: None,
                 db: None,
                 attachment_excerpts: Vec::new(),
             }),
@@ -4772,6 +5302,7 @@ use crate::contract::{
                 approvals: approvals.clone(),
                 approval_policy: ToolApprovalPolicy::Ask,
                 pinned_search: None,
+                browser: None,
                 db: None,
                 attachment_excerpts: Vec::new(),
             }),
@@ -4856,12 +5387,12 @@ use crate::contract::{
     }
 
     #[test]
-    fn db_memory_summary_injects_without_learning_switch_and_respects_incognito() {
+    fn db_memory_summary_respects_master_switch_and_incognito() {
         let f = fixture();
         let conv = f.new_conversation();
         {
             let conn = f.db.lock().unwrap();
-            assert!(repo::smart::injection_allowed(&conn, &conv));
+            assert!(!repo::smart::injection_allowed(&conn, &conv));
             assert!(!repo::smart::learning_allowed(&conn, &conv));
             repo::memory::create(
                 &conn,
@@ -4875,16 +5406,188 @@ use crate::contract::{
             )
             .unwrap();
         }
-        let normal = f.send(&conv, "帮我画一张插图");
-        let normal_sys = normal.request.system.as_deref().unwrap_or("");
-        assert!(normal_sys.contains("用户记忆摘要"));
-        assert!(normal_sys.contains("纯色粗描边插画"));
+        let disabled = f.send(&conv, "帮我画一张插图");
+        let disabled_sys = disabled.request.system.as_deref().unwrap_or("");
+        assert!(!disabled_sys.contains("用户记忆摘要"));
+        assert!(!disabled_sys.contains("纯色粗描边插画"));
+
+        repo::smart::settings(&f.db.lock().unwrap(), None, Some(true)).unwrap();
+        let enabled = f.send(&conv, "再帮我画一张插图");
+        let enabled_sys = enabled.request.system.as_deref().unwrap_or("");
+        assert!(enabled_sys.contains("用户记忆摘要"));
+        assert!(enabled_sys.contains("纯色粗描边插画"));
 
         repo::smart::settings(&f.db.lock().unwrap(), Some(&conv), Some(true)).unwrap();
-        let hidden = f.send(&conv, "再帮我画一张插图");
+        let hidden = f.send(&conv, "第三张插图");
         let hidden_sys = hidden.request.system.as_deref().unwrap_or("");
         assert!(!hidden_sys.contains("用户记忆摘要"));
         assert!(!hidden_sys.contains("纯色粗描边插画"));
+    }
+
+    #[test]
+    fn db_context_budget_ignores_legacy_global_override() {
+        let f = fixture();
+        let conv = f.new_conversation();
+        {
+            let conn = f.db.lock().unwrap();
+            repo::settings::update_runtime_preferences(
+                &conn,
+                &crate::contract::RuntimePreferencesPatch {
+                    context_budget_tokens: Some(12_000),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let prepared = f.send(&conv, "测试上下文长度自动管理");
+        assert_ne!(prepared.context_budget_tokens, 12_000);
+        assert_eq!(prepared.context_budget_tokens, DEFAULT_CONTEXT_BUDGET_TOKENS);
+    }
+
+    #[test]
+    fn style_composition_order_project_override_session_modes_and_soft_degrade() {
+        let f = fixture();
+        let conv = f.new_conversation();
+
+        // 1. Default style injects nothing extra.
+        let baseline = f.send(&conv, "你好");
+        let base_sys = baseline.request.system.as_deref().unwrap_or("");
+        assert!(!base_sys.contains("互动风格偏好"));
+
+        // 2. Global style precedes global_instructions and built-in rules.
+        {
+            let conn = f.db.lock().unwrap();
+            repo::settings::update_runtime_preferences(
+                &conn,
+                &crate::contract::RuntimePreferencesPatch {
+                    global_instructions: Some("GLOBAL_CUSTOM_RULE".into()),
+                    style_profile: Some(crate::contract::StyleProfile {
+                        active_pack_id: Some("builtin:efficient".into()),
+                        config: crate::style::builtin_pack_config("builtin:efficient").unwrap(),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let with_global = f.send(&conv, "总结一下");
+        let sys = with_global.request.system.as_deref().unwrap();
+        let style_pos = sys.find("## 全局互动风格偏好").expect("global style block");
+        let global_pos = sys.find("GLOBAL_CUSTOM_RULE").expect("global rule");
+        let fmt_pos = sys.find("Output formatting").expect("builtin formatting rule");
+        assert!(style_pos < global_pos);
+        assert!(global_pos < fmt_pos);
+        assert!(sys.contains("干练直接"));
+
+        // 3. Project style override replaces global style and sits between global_instructions and project_instruction.
+        let proj_id = {
+            let conn = f.db.lock().unwrap();
+            let pack = repo::style::create(
+                &conn,
+                &crate::contract::CustomStylePackInput {
+                    name: "英文科研".into(),
+                    description: "严谨英文".into(),
+                    config: crate::contract::StyleConfig {
+                        language_style: crate::contract::LanguageStyle::Professional,
+                        reply_language: crate::contract::ReplyLanguage::En,
+                        ..Default::default()
+                    },
+                },
+            )
+            .unwrap();
+            let proj = crate::projects::repo::create(
+                &conn,
+                "Paper Project",
+                None,
+                Some("PROJECT_CUSTOM_RULE"),
+            )
+            .unwrap();
+            crate::projects::repo::update_style_override(
+                &conn,
+                &proj.id,
+                Some(&crate::contract::ProjectStyleOverride::Pack {
+                    pack_id: format!("custom:{}", pack.id),
+                    snapshot: pack.config,
+                }),
+            )
+            .unwrap();
+            crate::projects::repo::move_conversation(&conn, &conv, Some(&proj.id)).unwrap();
+            proj.id
+        };
+
+        let with_project = f.send(&conv, "Draft section 1");
+        let psys = with_project.request.system.as_deref().unwrap();
+        assert!(!psys.contains("## 全局互动风格偏好"));
+        assert!(!psys.contains("干练直接"));
+        let g_pos = psys.find("GLOBAL_CUSTOM_RULE").unwrap();
+        let p_style_pos = psys.find("## 项目互动风格偏好").unwrap();
+        let p_inst_pos = psys.find("PROJECT_CUSTOM_RULE").unwrap();
+        assert!(g_pos < p_style_pos);
+        assert!(p_style_pos < p_inst_pos);
+        assert!(psys.contains("默认回复语言：English"));
+
+        // 4. Replace and Empty session modes suppress both global and project styles.
+        {
+            let conn = f.db.lock().unwrap();
+            repo::conversation::configure(
+                &conn,
+                &conv,
+                SystemPromptMode::Replace,
+                Some("ONLY_SESSION"),
+            )
+            .unwrap();
+        }
+        let replaced = f.send(&conv, "hi");
+        let rsys = replaced.request.system.as_deref().unwrap();
+        assert!(rsys.contains("ONLY_SESSION"));
+        assert!(!rsys.contains("互动风格偏好"));
+        assert!(rsys.contains("Output formatting"));
+
+        {
+            let conn = f.db.lock().unwrap();
+            repo::conversation::configure(&conn, &conv, SystemPromptMode::Empty, None).unwrap();
+        }
+        let emptied = f.send(&conv, "hi");
+        let esys = emptied.request.system.as_deref().unwrap();
+        assert!(!esys.contains("互动风格偏好"));
+        assert!(!esys.contains("GLOBAL_CUSTOM_RULE"));
+        assert!(esys.contains("Output formatting"));
+
+        // 5. Non-blocking soft degradation on unverified gateway model (system_instruction == Unknown).
+        let gateway_model_id = {
+            let conn = f.db.lock().unwrap();
+            repo::settings::update_runtime_preferences(
+                &conn,
+                &crate::contract::RuntimePreferencesPatch {
+                    global_instructions: Some(String::new()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            crate::projects::repo::move_conversation(&conn, &conv, None).unwrap();
+            repo::conversation::configure(&conn, &conv, SystemPromptMode::Inherit, None).unwrap();
+            let gw = repo::provider::create(
+                &conn,
+                &NewProvider {
+                    name: "Relay".into(),
+                    protocol: Protocol::OpenAiChat,
+                    base_url: "https://relay.example.com/v1".into(),
+                    preset_id: None,
+                    api_key: None,
+                    auth_mode: None,
+                },
+            )
+            .unwrap();
+            f.creds.set(&gw.id, "sk-relay").unwrap();
+            let m = repo::model::add(&conn, &gw.id, "gpt-4.1", "Relay GPT").unwrap();
+            let caps = crate::provider::capabilities::for_model(&conn, &m.id).unwrap();
+            assert_eq!(caps.system_instruction, CapabilityState::Unknown);
+            m.id
+        };
+        let gw_target = resolve_target(&f.db.lock().unwrap(), &f.creds, &gateway_model_id).unwrap();
+        let soft = begin_send(&f.db.lock().unwrap(), &conv, &gw_target, "测试软降级").unwrap();
+        assert_eq!(soft.request.system, None);
+        let _ = proj_id;
     }
 
     #[test]
@@ -5816,6 +6519,7 @@ use crate::contract::{ArtifactEditTarget, ArtifactEditTargetRef, ArtifactTargetK
                 approvals: approvals.clone(),
                 approval_policy: ToolApprovalPolicy::Ask,
                 pinned_search: None,
+                browser: None,
                 db: None,
                 attachment_excerpts: Vec::new(),
             }),
@@ -5896,6 +6600,7 @@ use crate::contract::{ArtifactEditTarget, ArtifactEditTargetRef, ArtifactTargetK
                 approvals: approvals.clone(),
                 approval_policy: ToolApprovalPolicy::Allow,
                 pinned_search: None,
+                browser: None,
                 db: None,
                 attachment_excerpts: Vec::new(),
             }),
@@ -5950,6 +6655,7 @@ use crate::contract::{ArtifactEditTarget, ArtifactEditTargetRef, ArtifactTargetK
                 approvals,
                 approval_policy: ToolApprovalPolicy::Deny,
                 pinned_search: None,
+                browser: None,
                 db: None,
                 attachment_excerpts: Vec::new(),
             }),
@@ -5958,6 +6664,316 @@ use crate::contract::{ArtifactEditTarget, ArtifactEditTargetRef, ArtifactTargetK
         .await;
         assert_eq!(deny_outcome.status, MessageStatus::Done);
         assert_eq!(calls.load(Ordering::SeqCst), 1); // still only 1 call from Allow
+        assert!(!deny_events
+            .iter()
+            .any(|e| matches!(e, ChatEvent::ToolApprovalRequired { .. })));
+        assert!(deny_events.iter().any(|e| matches!(
+            e,
+            ChatEvent::ToolStatus {
+                status: ToolCallStatus::Rejected,
+                ..
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn python_exec_respects_allow_ask_and_deny_approval_policies() {
+        struct FakePythonExecTool {
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl crate::tools::AgentTool for FakePythonExecTool {
+            fn descriptor(&self) -> crate::tools::ToolDescriptor {
+                crate::tools::ToolDescriptor {
+                    name: "python.exec".into(),
+                    description: "Test-only isolated Python tool".into(),
+                    input_schema: serde_json::json!({
+                        "type": "object",
+                        "properties": { "code": { "type": "string" } },
+                        "required": ["code"],
+                        "additionalProperties": false
+                    }),
+                    permission: "Local isolated WASM compute sandbox".into(),
+                    target: "local WASM sandbox (no network, no host files)".into(),
+                    outbound_fields: Vec::new(),
+                    result_destination: "current conversation".into(),
+                    timeout: Duration::from_secs(2),
+                    max_result_bytes: 1024,
+                }
+            }
+
+            async fn execute(
+                &self,
+                _context: ToolContext,
+                arguments: Value,
+                _cancel: CancellationToken,
+            ) -> AppResult<crate::tools::ToolOutput> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(crate::tools::ToolOutput {
+                    content: format!(r#"{{"status":"ok","verified":true,"code":{}}}"#, arguments["code"]),
+                    summary: "Python 计算已验证（10 ms）".into(),
+                    side_effect_committed: false,
+                    artifact_id: None,
+                    artifact_version_id: None,
+                    artifact_title: None,
+                    artifact_type: None,
+                    artifact_operation: None,
+                    compute_result: None,
+                })
+            }
+        }
+
+        let registry = Arc::new(ToolRegistry::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        registry
+            .register(Arc::new(FakePythonExecTool {
+                calls: calls.clone(),
+            }))
+            .unwrap();
+        let approvals = Arc::new(ToolApprovalManager::new());
+
+        // 1. Allow policy: executes python.exec directly without prompting.
+        let store_allow = RecordingStore::default();
+        let adapter_allow = ScriptedAdapter::new(vec![
+            vec![
+                Step::Chunk(StreamChunk::ToolCall(ToolCall {
+                    id: "call-py-allow".into(),
+                    name: "mc_python_exec".into(),
+                    arguments: r#"{"code":"print(1 + 1)"}"#.into(),
+                })),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls)),
+            ],
+            vec![
+                delta("2"),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::Stop)),
+            ],
+        ]);
+        let mut req_allow = req();
+        req_allow.tools = registry.definitions_for(&["python.exec".into()]).unwrap();
+        let mut allow_events = Vec::new();
+        let allow_outcome = run_stream_with_tools_retry(
+            &store_allow,
+            &adapter_allow,
+            "assistant-py-allow",
+            req_allow,
+            CancellationToken::new(),
+            None::<fn() -> std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,
+            Some(ToolRunContext {
+                request_id: "req-py-allow".into(),
+                conversation_id: "conv-py".into(),
+                enabled_tools: vec!["python.exec".into()],
+                context_budget_tokens: 24_000,
+                registry: registry.clone(),
+                approvals: approvals.clone(),
+                approval_policy: ToolApprovalPolicy::Allow,
+                pinned_search: None,
+                browser: None,
+                db: None,
+                attachment_excerpts: Vec::new(),
+            }),
+            |ev| allow_events.push(ev),
+        )
+        .await;
+        assert_eq!(allow_outcome.status, MessageStatus::Done);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!allow_events
+            .iter()
+            .any(|e| matches!(e, ChatEvent::ToolApprovalRequired { .. })));
+        assert!(allow_events.iter().any(|e| matches!(
+            e,
+            ChatEvent::ToolStatus {
+                status: ToolCallStatus::Running,
+                summary,
+                ..
+            } if summary == "已按会话策略自动允许，正在隔离沙箱中执行"
+        )));
+        assert!(allow_events.iter().any(|e| matches!(
+            e,
+            ChatEvent::ToolStatus {
+                status: ToolCallStatus::Completed,
+                ..
+            }
+        )));
+
+        // 2. Ask policy -> AllowOnce: prompts once with updated risk_note, then executes.
+        let store_ask_allow = RecordingStore::default();
+        let adapter_ask_allow = ScriptedAdapter::new(vec![
+            vec![
+                Step::Chunk(StreamChunk::ToolCall(ToolCall {
+                    id: "call-py-ask-allow".into(),
+                    name: "mc_python_exec".into(),
+                    arguments: r#"{"code":"print(2 + 2)"}"#.into(),
+                })),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls)),
+            ],
+            vec![
+                delta("4"),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::Stop)),
+            ],
+        ]);
+        let mut req_ask_allow = req();
+        req_ask_allow.tools = registry.definitions_for(&["python.exec".into()]).unwrap();
+        let mut ask_allow_events = Vec::new();
+        let approvals_for_allow = approvals.clone();
+        let ask_allow_outcome = run_stream_with_tools_retry(
+            &store_ask_allow,
+            &adapter_ask_allow,
+            "assistant-py-ask-allow",
+            req_ask_allow,
+            CancellationToken::new(),
+            None::<fn() -> std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,
+            Some(ToolRunContext {
+                request_id: "req-py-ask-allow".into(),
+                conversation_id: "conv-py".into(),
+                enabled_tools: vec!["python.exec".into()],
+                context_budget_tokens: 24_000,
+                registry: registry.clone(),
+                approvals: approvals.clone(),
+                approval_policy: ToolApprovalPolicy::Ask,
+                pinned_search: None,
+                browser: None,
+                db: None,
+                attachment_excerpts: Vec::new(),
+            }),
+            |ev| {
+                if let ChatEvent::ToolApprovalRequired {
+                    ref request_id,
+                    ref call_id,
+                    ref approval_id,
+                    ref tool_name,
+                    ref risk_note,
+                    ..
+                } = ev
+                {
+                    assert_eq!(tool_name, "python.exec");
+                    let note = risk_note.as_deref().unwrap_or_default();
+                    assert!(note.contains("自动允许"));
+                    assert!(!note.contains("需要你按次确认"));
+                    approvals_for_allow
+                        .resolve(request_id, call_id, approval_id, ToolApprovalDecision::AllowOnce)
+                        .unwrap();
+                }
+                ask_allow_events.push(ev);
+            },
+        )
+        .await;
+        assert_eq!(ask_allow_outcome.status, MessageStatus::Done);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(ask_allow_events
+            .iter()
+            .any(|e| matches!(e, ChatEvent::ToolApprovalRequired { .. })));
+
+        // 3. Ask policy -> Deny: prompts once and blocks execution.
+        let store_ask_deny = RecordingStore::default();
+        let adapter_ask_deny = ScriptedAdapter::new(vec![
+            vec![
+                Step::Chunk(StreamChunk::ToolCall(ToolCall {
+                    id: "call-py-ask-deny".into(),
+                    name: "mc_python_exec".into(),
+                    arguments: r#"{"code":"print(3 + 3)"}"#.into(),
+                })),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls)),
+            ],
+            vec![
+                delta("denied"),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::Stop)),
+            ],
+        ]);
+        let mut req_ask_deny = req();
+        req_ask_deny.tools = registry.definitions_for(&["python.exec".into()]).unwrap();
+        let mut ask_deny_events = Vec::new();
+        let approvals_for_deny = approvals.clone();
+        let ask_deny_outcome = run_stream_with_tools_retry(
+            &store_ask_deny,
+            &adapter_ask_deny,
+            "assistant-py-ask-deny",
+            req_ask_deny,
+            CancellationToken::new(),
+            None::<fn() -> std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,
+            Some(ToolRunContext {
+                request_id: "req-py-ask-deny".into(),
+                conversation_id: "conv-py".into(),
+                enabled_tools: vec!["python.exec".into()],
+                context_budget_tokens: 24_000,
+                registry: registry.clone(),
+                approvals: approvals.clone(),
+                approval_policy: ToolApprovalPolicy::Ask,
+                pinned_search: None,
+                browser: None,
+                db: None,
+                attachment_excerpts: Vec::new(),
+            }),
+            |ev| {
+                if let ChatEvent::ToolApprovalRequired {
+                    ref request_id,
+                    ref call_id,
+                    ref approval_id,
+                    ..
+                } = ev
+                {
+                    approvals_for_deny
+                        .resolve(request_id, call_id, approval_id, ToolApprovalDecision::Deny)
+                        .unwrap();
+                }
+                ask_deny_events.push(ev);
+            },
+        )
+        .await;
+        assert_eq!(ask_deny_outcome.status, MessageStatus::Done);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(ask_deny_events.iter().any(|e| matches!(
+            e,
+            ChatEvent::ToolStatus {
+                status: ToolCallStatus::Rejected,
+                ..
+            }
+        )));
+
+        // 4. Deny policy: rejects immediately without prompting or executing.
+        let store_deny = RecordingStore::default();
+        let adapter_deny = ScriptedAdapter::new(vec![
+            vec![
+                Step::Chunk(StreamChunk::ToolCall(ToolCall {
+                    id: "call-py-deny".into(),
+                    name: "mc_python_exec".into(),
+                    arguments: r#"{"code":"print(4 + 4)"}"#.into(),
+                })),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls)),
+            ],
+            vec![
+                delta("policy-denied"),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::Stop)),
+            ],
+        ]);
+        let mut req_deny = req();
+        req_deny.tools = registry.definitions_for(&["python.exec".into()]).unwrap();
+        let mut deny_events = Vec::new();
+        let deny_outcome = run_stream_with_tools_retry(
+            &store_deny,
+            &adapter_deny,
+            "assistant-py-deny",
+            req_deny,
+            CancellationToken::new(),
+            None::<fn() -> std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,
+            Some(ToolRunContext {
+                request_id: "req-py-deny".into(),
+                conversation_id: "conv-py".into(),
+                enabled_tools: vec!["python.exec".into()],
+                context_budget_tokens: 24_000,
+                registry,
+                approvals,
+                approval_policy: ToolApprovalPolicy::Deny,
+                pinned_search: None,
+                browser: None,
+                db: None,
+                attachment_excerpts: Vec::new(),
+            }),
+            |ev| deny_events.push(ev),
+        )
+        .await;
+        assert_eq!(deny_outcome.status, MessageStatus::Done);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert!(!deny_events
             .iter()
             .any(|e| matches!(e, ChatEvent::ToolApprovalRequired { .. })));
@@ -6138,7 +7154,7 @@ use crate::contract::{ArtifactEditTarget, ArtifactEditTargetRef, ArtifactTargetK
                 Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls))]
         };
         let adapter=ScriptedAdapter::new(vec![make("bad",serde_json::json!(42)),make("fixed",serde_json::json!("+42%")),vec![Step::Chunk(StreamChunk::Delta("ok".into())),Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::Stop))]]);
-        let runtime=ToolRunContext{conversation_id:conv.id.clone(),request_id:repo::new_id(),registry,approvals:tool_environment().1,enabled_tools,context_budget_tokens:16000,pinned_search:None,db:None,attachment_excerpts:vec![],approval_policy:ToolApprovalPolicy::Allow};
+        let runtime=ToolRunContext{conversation_id:conv.id.clone(),request_id:repo::new_id(),registry,approvals:tool_environment().1,enabled_tools,context_budget_tokens:16000,pinned_search:None,browser:None,db:None,attachment_excerpts:vec![],approval_policy:ToolApprovalPolicy::Allow};
         let outcome=run_stream_with_tools_and_images(conn.as_ref(),&adapter,&msg.id,request,vec![],CancellationToken::new(),None::<fn()->std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,Some(runtime),|_|{}).await;
         assert_eq!(outcome.status,MessageStatus::Done);
         let seen=adapter.seen.lock().unwrap();
@@ -6174,7 +7190,7 @@ use crate::contract::{ArtifactEditTarget, ArtifactEditTargetRef, ArtifactTargetK
                     vec![Step::Chunk(StreamChunk::Delta("ready".into())),Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::Stop))]]);
                 let mut request=req();
                 request.tools=registry.definitions_for(&["artifact.create".into()]).unwrap();
-                let runtime=ToolRunContext{conversation_id:conv.clone(),request_id:repo::new_id(),registry,approvals:approvals.clone(),enabled_tools:vec!["artifact.create".into()],context_budget_tokens:16000,pinned_search:None,db:None,attachment_excerpts:vec![],approval_policy:ToolApprovalPolicy::Ask};
+                let runtime=ToolRunContext{conversation_id:conv.clone(),request_id:repo::new_id(),registry,approvals:approvals.clone(),enabled_tools:vec!["artifact.create".into()],context_budget_tokens:16000,pinned_search:None,browser:None,db:None,attachment_excerpts:vec![],approval_policy:ToolApprovalPolicy::Ask};
                 let (sender,mut receiver)=tokio::sync::mpsc::unbounded_channel();
                 let fut=run_stream_with_tools_and_images(conn.as_ref(),&adapter,&msg_id,request,vec![],CancellationToken::new(),None::<fn()->std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,Some(runtime),move|event|{let _=sender.send(event);});
                 tokio::pin!(fut);
@@ -6229,7 +7245,7 @@ use crate::contract::{ArtifactEditTarget, ArtifactEditTargetRef, ArtifactTargetK
         let mut request=req();
         request.tools=registry.definitions_for(&enabled).unwrap();
         let approvals=tool_environment().1;
-        let runtime=ToolRunContext{conversation_id:conv.id.clone(),request_id:repo::new_id(),registry:registry.clone(),approvals:approvals.clone(),enabled_tools:enabled,context_budget_tokens:16000,pinned_search:None,db:None,attachment_excerpts:vec![],approval_policy:ToolApprovalPolicy::Ask};
+        let runtime=ToolRunContext{conversation_id:conv.id.clone(),request_id:repo::new_id(),registry:registry.clone(),approvals:approvals.clone(),enabled_tools:enabled,context_budget_tokens:16000,pinned_search:None,browser:None,db:None,attachment_excerpts:vec![],approval_policy:ToolApprovalPolicy::Ask};
         let (sender,mut receiver)=tokio::sync::mpsc::unbounded_channel();
         let fut=run_stream_with_tools_and_images(conn.as_ref(),&adapter,&msg.id,request,vec![],CancellationToken::new(),None::<fn()->std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,Some(runtime),move|event|{let _=sender.send(event);});
         tokio::pin!(fut);
@@ -6307,6 +7323,7 @@ use crate::contract::{ArtifactEditTarget, ArtifactEditTargetRef, ArtifactTargetK
             enabled_tools: vec!["test.lookup".into()],
             context_budget_tokens: 16_000,
             pinned_search: None,
+            browser: None,
             db: None,
             attachment_excerpts: Vec::new(),
             approval_policy: ToolApprovalPolicy::Allow,
@@ -6451,6 +7468,7 @@ use crate::contract::{ArtifactEditTarget, ArtifactEditTargetRef, ArtifactTargetK
             enabled_tools,
             context_budget_tokens: 16_000,
             pinned_search: Some((pinned, Arc::new(FailingWebSearch))),
+            browser: None,
             db: None,
             attachment_excerpts: Vec::new(),
             approval_policy: ToolApprovalPolicy::Allow,
@@ -7358,5 +8376,1027 @@ use crate::contract::{
         inject_edit_target(&mut long_args, "artifact.update", Some(&long_target));
         assert_eq!(long_args["target"]["previewText"].as_str().unwrap().chars().count(), 200);
         crate::tools::validate_arguments(&schema, &long_args).unwrap();
+    }
+
+    #[tokio::test]
+    async fn web_fetch_failure_auto_fallbacks_to_internal_browser_under_allow_policy() {
+        use crate::tools::web_browser::{
+            BrowserBackend, BrowserLoadRequest, BrowserRenderedPage,
+        };
+        use axum::http::header;
+        use axum::routing::get;
+        use axum::Router;
+        use tokio::net::TcpListener;
+
+        struct FakeBrowser {
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl BrowserBackend for FakeBrowser {
+            async fn load_page(
+                &self,
+                request: BrowserLoadRequest,
+                _cancel: CancellationToken,
+            ) -> AppResult<BrowserRenderedPage> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(BrowserRenderedPage {
+                    requested_url: request.url.clone(),
+                    final_url: request.url,
+                    title: "动态渲染后的公告".into(),
+                    html: "<html><head><title>动态渲染后的公告</title></head><body><h1>动态公告</h1><p>内部浏览器成功渲染了原本静态抓取为空壳的单页应用正文内容，包含足够多的有效文本。</p></body></html>".into(),
+                    inner_text: "动态公告 内部浏览器成功渲染了原本静态抓取为空壳的单页应用正文内容。".into(),
+                    search_hits: Vec::new(),
+                    challenge_detected: None,
+                    retrieved_at: 1_765_000_000_000,
+                })
+            }
+        }
+
+        // Local server serving a JS-only SPA shell that static web.fetch rejects.
+        let app = Router::new().route(
+            "/spa",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                    "<html><head><title>Loading</title></head><body><div id='root'></div><script>/* SPA */</script></body></html>",
+                )
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let spa_url = format!("http://127.0.0.1:{}/spa", addr.port());
+
+        let conn = Arc::new(Mutex::new(repo::test_conn()));
+        let provider = repo::provider::create(
+            &conn.lock().unwrap(),
+            &NewProvider {
+                name: "OpenAI".into(),
+                protocol: Protocol::OpenAiChat,
+                base_url: "https://api.openai.com/v1".into(),
+                preset_id: Some("openai".into()),
+                api_key: None,
+                auth_mode: None,
+            },
+        )
+        .unwrap();
+        let model =
+            repo::model::add(&conn.lock().unwrap(), &provider.id, "gpt-4o", "GPT-4o").unwrap();
+        let conv = repo::conversation::create(&conn.lock().unwrap(), "SPA fallback").unwrap();
+        let _user = repo::message::insert(
+            &conn.lock().unwrap(),
+            &conv.id,
+            MessageRole::User,
+            "读取这个 SPA 网页",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        let msg = repo::message::insert(
+            &conn.lock().unwrap(),
+            &conv.id,
+            MessageRole::Assistant,
+            "",
+            MessageStatus::Streaming,
+            Some(&model.id),
+        )
+        .unwrap();
+
+        let registry = Arc::new(ToolRegistry::new());
+        crate::tools::web_fetch::register(&registry).unwrap();
+        crate::tools::web_browser::register_unpinned(&registry).unwrap();
+        let enabled_tools = vec!["web.fetch".to_owned(), "web.browse".to_owned()];
+        let mut request = req();
+        request.tools = registry.definitions_for(&enabled_tools).unwrap();
+
+        let adapter = ScriptedAdapter::new(vec![
+            vec![
+                Step::Chunk(StreamChunk::ToolCall(ToolCall {
+                    id: "call-fetch-spa".into(),
+                    name: "mc_web_fetch".into(),
+                    arguments: serde_json::json!({ "url": spa_url }).to_string(),
+                })),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls)),
+            ],
+            vec![
+                delta("已读取动态渲染内容 [B1]。"),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::Stop)),
+            ],
+        ]);
+
+        let browser_calls = Arc::new(AtomicUsize::new(0));
+        let tool_runtime = ToolRunContext {
+            request_id: "req-spa-allow".into(),
+            conversation_id: conv.id.clone(),
+            enabled_tools,
+            context_budget_tokens: 24_000,
+            registry,
+            approvals: Arc::new(ToolApprovalManager::new()),
+            approval_policy: ToolApprovalPolicy::Allow,
+            pinned_search: None,
+            browser: Some(Arc::new(FakeBrowser {
+                calls: browser_calls.clone(),
+            })),
+            db: Some(conn.clone()),
+            attachment_excerpts: Vec::new(),
+        };
+
+        let mut events = Vec::new();
+        let outcome = run_stream_with_tools_and_images(
+            conn.as_ref(),
+            &adapter,
+            &msg.id,
+            request,
+            Vec::new(),
+            CancellationToken::new(),
+            None::<fn() -> std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,
+            Some(tool_runtime),
+            |ev| events.push(ev),
+        )
+        .await;
+
+        server.abort();
+        assert_eq!(outcome.status, MessageStatus::Done);
+        assert_eq!(browser_calls.load(Ordering::SeqCst), 1);
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, ChatEvent::ToolApprovalRequired { .. })));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ChatEvent::ToolStatus {
+                status: ToolCallStatus::Running,
+                summary,
+                ..
+            } if summary.contains("内部浏览器重试")
+        )));
+        let seen = adapter.seen.lock().unwrap();
+        let tool_reply = &seen[1].messages.last().unwrap().content;
+        assert!(tool_reply.contains("[来源标记: B1]"), "{tool_reply}");
+        assert!(
+            tool_reply.contains("Retrieval Mode: internalBrowserFallback"),
+            "{tool_reply}"
+        );
+        let sources =
+            crate::citations::binding::list_message_sources(&conn.lock().unwrap(), &msg.id)
+                .unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].local_label, "B1");
+    }
+
+    #[tokio::test]
+    async fn web_fetch_failure_prompts_secondary_browser_approval_under_ask_policy() {
+        use crate::tools::web_browser::{
+            BrowserBackend, BrowserLoadRequest, BrowserRenderedPage,
+        };
+        use axum::http::StatusCode;
+        use axum::routing::get;
+        use axum::Router;
+        use tokio::net::TcpListener;
+
+        struct FakeBrowser {
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl BrowserBackend for FakeBrowser {
+            async fn load_page(
+                &self,
+                request: BrowserLoadRequest,
+                _cancel: CancellationToken,
+            ) -> AppResult<BrowserRenderedPage> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(BrowserRenderedPage {
+                    requested_url: request.url.clone(),
+                    final_url: request.url,
+                    title: "浏览器重试成功".into(),
+                    html: "<html><head><title>浏览器重试成功</title></head><body><p>经过用户二次确认后，内部浏览器成功读取到受保护页面的公开正文内容，并保留了完整段落结构用于后续引用与核验。</p></body></html>".into(),
+                    inner_text: String::new(),
+                    search_hits: Vec::new(),
+                    challenge_detected: None,
+                    retrieved_at: 1_765_000_000_000,
+                })
+            }
+        }
+
+        let app = Router::new().route("/blocked", get(|| async { StatusCode::FORBIDDEN }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let blocked_url = format!("http://127.0.0.1:{}/blocked", addr.port());
+
+        for (approve_fallback, expected_browser_calls) in [(true, 1usize), (false, 0usize)] {
+            let store = RecordingStore::default();
+            let registry = Arc::new(ToolRegistry::new());
+            crate::tools::web_fetch::register(&registry).unwrap();
+            crate::tools::web_browser::register_unpinned(&registry).unwrap();
+            let enabled_tools = vec!["web.fetch".to_owned(), "web.browse".to_owned()];
+            let mut request = req();
+            request.tools = registry.definitions_for(&enabled_tools).unwrap();
+
+            let adapter = ScriptedAdapter::new(vec![
+                vec![
+                    Step::Chunk(StreamChunk::ToolCall(ToolCall {
+                        id: "call-fetch-403".into(),
+                        name: "mc_web_fetch".into(),
+                        arguments: serde_json::json!({ "url": blocked_url }).to_string(),
+                    })),
+                    Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls)),
+                ],
+                vec![
+                    delta("done"),
+                    Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::Stop)),
+                ],
+            ]);
+
+            let approvals = Arc::new(ToolApprovalManager::new());
+            let browser_calls = Arc::new(AtomicUsize::new(0));
+            let tool_runtime = ToolRunContext {
+                request_id: "req-ask-fallback".into(),
+                conversation_id: "conv-ask-fallback".into(),
+                enabled_tools,
+                context_budget_tokens: 24_000,
+                registry,
+                approvals: approvals.clone(),
+                approval_policy: ToolApprovalPolicy::Ask,
+                pinned_search: None,
+                browser: Some(Arc::new(FakeBrowser {
+                    calls: browser_calls.clone(),
+                })),
+                db: None,
+                attachment_excerpts: Vec::new(),
+            };
+
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let fut = run_stream_with_tools_retry(
+                &store,
+                &adapter,
+                "assistant-ask-fallback",
+                request,
+                CancellationToken::new(),
+                None::<fn() -> std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,
+                Some(tool_runtime),
+                move |ev| {
+                    let _ = tx.send(ev);
+                },
+            );
+            tokio::pin!(fut);
+
+            let mut approval_tools = Vec::new();
+            let outcome = loop {
+                tokio::select! {
+                    outcome = &mut fut => break outcome,
+                    ev = rx.recv() => {
+                        let Some(ev) = ev else { continue };
+                        if let ChatEvent::ToolApprovalRequired {
+                            request_id,
+                            call_id,
+                            approval_id,
+                            tool_name,
+                            ..
+                        } = ev {
+                            approval_tools.push(tool_name.clone());
+                            let decision = if tool_name == "web.browse" && !approve_fallback {
+                                ToolApprovalDecision::Deny
+                            } else {
+                                ToolApprovalDecision::AllowOnce
+                            };
+                            approvals.resolve(&request_id, &call_id, &approval_id, decision).unwrap();
+                        }
+                    }
+                }
+            };
+
+            assert_eq!(outcome.status, MessageStatus::Done);
+            assert_eq!(
+                approval_tools,
+                vec!["web.fetch".to_owned(), "web.browse".to_owned()],
+                "Ask policy must prompt once for web.fetch and once for web.browse fallback"
+            );
+            assert_eq!(browser_calls.load(Ordering::SeqCst), expected_browser_calls);
+            let seen = adapter.seen.lock().unwrap();
+            assert_eq!(seen.len(), 2, "must not waste an extra LLM round-trip");
+            let tool_reply = &seen[1].messages.last().unwrap().content;
+            if approve_fallback {
+                assert!(tool_reply.contains("浏览器重试成功"), "{tool_reply}");
+            } else {
+                assert!(tool_reply.contains("Web fetch failed"), "{tool_reply}");
+            }
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn web_browse_query_mode_enforces_attachment_isolation_and_binds_multiple_sources() {
+        use crate::tools::web_browser::{
+            BrowserBackend, BrowserLoadRequest, BrowserRenderedPage, BrowserSearchHit,
+        };
+
+        struct FakeSearchBrowser;
+
+        #[async_trait]
+        impl BrowserBackend for FakeSearchBrowser {
+            async fn load_page(
+                &self,
+                request: BrowserLoadRequest,
+                _cancel: CancellationToken,
+            ) -> AppResult<BrowserRenderedPage> {
+                Ok(BrowserRenderedPage {
+                    requested_url: request.url.clone(),
+                    final_url: request.url,
+                    title: "MuseCanvas - Bing".into(),
+                    html: String::new(),
+                    inner_text: String::new(),
+                    search_hits: vec![
+                        BrowserSearchHit {
+                            title: "MuseCanvas 文档".into(),
+                            url: "https://example.com/docs".into(),
+                            snippet: "本地优先的桌面创作工作区文档。".into(),
+                        },
+                        BrowserSearchHit {
+                            title: "Tauri 2 指南".into(),
+                            url: "https://v2.tauri.app/".into(),
+                            snippet: "跨平台桌面应用开发框架。".into(),
+                        },
+                    ],
+                    challenge_detected: None,
+                    retrieved_at: 1_765_000_000_000,
+                })
+            }
+        }
+
+        let conn = Arc::new(Mutex::new(repo::test_conn()));
+        let provider = repo::provider::create(
+            &conn.lock().unwrap(),
+            &NewProvider {
+                name: "OpenAI".into(),
+                protocol: Protocol::OpenAiChat,
+                base_url: "https://api.openai.com/v1".into(),
+                preset_id: Some("openai".into()),
+                api_key: None,
+                auth_mode: None,
+            },
+        )
+        .unwrap();
+        let model =
+            repo::model::add(&conn.lock().unwrap(), &provider.id, "gpt-4o", "GPT-4o").unwrap();
+        let conv = repo::conversation::create(&conn.lock().unwrap(), "Browser search").unwrap();
+        let _user = repo::message::insert(
+            &conn.lock().unwrap(),
+            &conv.id,
+            MessageRole::User,
+            "搜一下 MuseCanvas",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        let msg = repo::message::insert(
+            &conn.lock().unwrap(),
+            &conv.id,
+            MessageRole::Assistant,
+            "",
+            MessageStatus::Streaming,
+            Some(&model.id),
+        )
+        .unwrap();
+
+        let registry = Arc::new(ToolRegistry::new());
+        crate::tools::web_browser::register_unpinned(&registry).unwrap();
+        let enabled_tools = vec!["web.browse".to_owned()];
+        let mut request = req();
+        request.tools = registry.definitions_for(&enabled_tools).unwrap();
+
+        let adapter = ScriptedAdapter::new(vec![
+            vec![
+                Step::Chunk(StreamChunk::ToolCall(ToolCall {
+                    id: "call-browse-q".into(),
+                    name: "mc_web_browse".into(),
+                    arguments: r#"{"query":"MuseCanvas Tauri 2"}"#.into(),
+                })),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls)),
+            ],
+            vec![
+                delta("检索完成 [B1][B2]。"),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::Stop)),
+            ],
+        ]);
+
+        let tool_runtime = ToolRunContext {
+            request_id: "req-browse-q".into(),
+            conversation_id: conv.id.clone(),
+            enabled_tools,
+            context_budget_tokens: 24_000,
+            registry,
+            approvals: Arc::new(ToolApprovalManager::new()),
+            approval_policy: ToolApprovalPolicy::Allow,
+            pinned_search: None,
+            browser: Some(Arc::new(FakeSearchBrowser)),
+            db: Some(conn.clone()),
+            attachment_excerpts: Vec::new(),
+        };
+
+        let outcome = run_stream_with_tools_and_images(
+            conn.as_ref(),
+            &adapter,
+            &msg.id,
+            request,
+            Vec::new(),
+            CancellationToken::new(),
+            None::<fn() -> std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,
+            Some(tool_runtime),
+            |_| {},
+        )
+        .await;
+
+        assert_eq!(outcome.status, MessageStatus::Done);
+        let sources =
+            crate::citations::binding::list_message_sources(&conn.lock().unwrap(), &msg.id)
+                .unwrap();
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].local_label, "B1");
+        assert_eq!(sources[1].local_label, "B2");
+        assert_eq!(
+            sources[0].snapshot.snippet_basis,
+            crate::contract::SnippetBasis::SearchSnippet
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_explicitly_manages_task_progress_without_implicit_tool_ticking() {
+        let conn = Arc::new(Mutex::new(repo::test_conn()));
+        let provider = repo::provider::create(
+            &conn.lock().unwrap(),
+            &NewProvider {
+                name: "OpenAI".into(),
+                protocol: Protocol::OpenAiResponses,
+                base_url: "https://api.openai.com/v1".into(),
+                preset_id: Some("openai".into()),
+                api_key: None,
+                auth_mode: None,
+            },
+        )
+        .unwrap();
+        let model =
+            repo::model::add(&conn.lock().unwrap(), &provider.id, "gpt-4o", "GPT-4o").unwrap();
+        let conv = repo::conversation::create(&conn.lock().unwrap(), "Explicit task").unwrap();
+        let _user = repo::message::insert(
+            &conn.lock().unwrap(),
+            &conv.id,
+            MessageRole::User,
+            "帮我生成并核对作品",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        let msg = repo::message::insert(
+            &conn.lock().unwrap(),
+            &conv.id,
+            MessageRole::Assistant,
+            "",
+            MessageStatus::Streaming,
+            Some(&model.id),
+        )
+        .unwrap();
+
+        let dir = std::env::temp_dir().join(format!("mc-explicit-task-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let registry = Arc::new(ToolRegistry::new());
+        crate::tools::artifact::register(&registry, conn.clone(), dir.clone()).unwrap();
+        crate::tools::task_progress::register(&registry, conn.clone()).unwrap();
+
+        // 1. Effective tools include both task.plan and task.update, and prompt injects task skill.
+        let creds = InMemoryCredentialStore::new();
+        let avail = resolve_effective_tools_full(
+            &conn.lock().unwrap(),
+            &creds,
+            None,
+            &registry,
+            None,
+            &model.id,
+            None,
+        )
+        .unwrap();
+        assert!(avail.effective_tools.iter().any(|t| t == "task.plan"));
+        assert!(avail.effective_tools.iter().any(|t| t == "task.update"));
+
+        let (system_prompt, _, _, _, _, _) = conversation_context_with_caches(
+            &conn.lock().unwrap(),
+            &conv,
+            &model.id,
+            "帮我生成并核对作品",
+            Some(&avail.effective_tools),
+            None,
+        )
+        .unwrap();
+        assert!(system_prompt
+            .as_deref()
+            .unwrap_or_default()
+            .contains("task.update"));
+
+        // 2. Under Ask policy: task.plan -> artifact.guide (must NOT auto-tick) -> task.update -> Stop.
+        let enabled_tools = vec![
+            "task.plan".to_owned(),
+            "task.update".to_owned(),
+            "artifact.guide".to_owned(),
+        ];
+        let mut request = req();
+        request.tools = registry.definitions_for(&enabled_tools).unwrap();
+
+        let adapter = ScriptedAdapter::new(vec![
+            vec![
+                Step::Chunk(StreamChunk::ToolCall(ToolCall {
+                    id: "call-plan".into(),
+                    name: "mc_task_plan".into(),
+                    arguments: r#"{"title":"生成并核对作品","steps":["阅读规范","交付说明"],"activeStep":1}"#.into(),
+                })),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls)),
+            ],
+            vec![
+                Step::Chunk(StreamChunk::ToolCall(ToolCall {
+                    id: "call-guide".into(),
+                    name: "mc_artifact_guide".into(),
+                    arguments: r#"{"type":"html"}"#.into(),
+                })),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls)),
+            ],
+            vec![
+                Step::Chunk(StreamChunk::ToolCall(ToolCall {
+                    id: "call-update".into(),
+                    name: "mc_task_update".into(),
+                    arguments: r#"{"updates":[{"seq":1,"status":"completed","detail":"已阅读 HTML 规范"},{"seq":2,"status":"completed","detail":"已整理结果"}]}"#.into(),
+                })),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls)),
+            ],
+            vec![
+                delta("全部步骤已完成。"),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::Stop)),
+            ],
+        ]);
+
+        let tool_runtime = ToolRunContext {
+            request_id: "req-explicit-task".into(),
+            conversation_id: conv.id.clone(),
+            enabled_tools,
+            context_budget_tokens: 24_000,
+            registry,
+            approvals: Arc::new(ToolApprovalManager::new()),
+            approval_policy: ToolApprovalPolicy::Ask,
+            pinned_search: None,
+            browser: None,
+            db: Some(conn.clone()),
+            attachment_excerpts: Vec::new(),
+        };
+
+        let mut task_events: Vec<crate::contract::ConversationTask> = Vec::new();
+        let mut saw_approval_prompt = false;
+        let outcome = run_stream_with_tools_and_images(
+            conn.as_ref(),
+            &adapter,
+            &msg.id,
+            request,
+            Vec::new(),
+            CancellationToken::new(),
+            None::<fn() -> std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,
+            Some(tool_runtime),
+            |event| match event {
+                ChatEvent::TaskProgressUpdated { task } => task_events.push(task),
+                ChatEvent::ToolApprovalRequired { .. } => saw_approval_prompt = true,
+                _ => {}
+            },
+        )
+        .await;
+
+        assert_eq!(outcome.status, MessageStatus::Done);
+        assert!(
+            !saw_approval_prompt,
+            "task.plan, artifact.guide, and task.update must not prompt under Ask policy"
+        );
+        // Only 2 TaskProgressUpdated events: task.plan + task.update.
+        // artifact.guide must NOT emit or mutate task progress.
+        assert_eq!(task_events.len(), 2);
+        assert_eq!(task_events[0].status, crate::contract::TaskStepStatus::Running);
+        assert_eq!(
+            task_events[0].steps[0].status,
+            crate::contract::TaskStepStatus::Running
+        );
+        assert_eq!(
+            task_events[0].steps[1].status,
+            crate::contract::TaskStepStatus::Pending
+        );
+        assert_eq!(
+            task_events[1].status,
+            crate::contract::TaskStepStatus::Completed
+        );
+        assert_eq!(task_events[1].completed_count, 2);
+        assert_eq!(
+            task_events[1].steps[0].detail.as_deref(),
+            Some("已阅读 HTML 规范")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_to_user_message_truncates_tail_restores_payload_and_preserves_artifacts() {
+        let dir = std::env::temp_dir().join(format!("musecanvas-rollback-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = repo::test_conn();
+        let conv = repo::conversation::create(&conn, "回退测试").unwrap();
+
+        let u1 = repo::message::insert(
+            &conn,
+            &conv.id,
+            MessageRole::User,
+            "第一轮提问",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        let a1 = repo::message::insert(
+            &conn,
+            &conv.id,
+            MessageRole::Assistant,
+            "第一轮回答",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+
+        let src = AttachedSearchSource {
+            id: "S1".into(),
+            title: "参考资料".into(),
+            url: "https://example.com/ref".into(),
+            snippet: "关键摘要".into(),
+            published_at: None,
+            retrieved_at: 100,
+            provider_id: "sp-1".into(),
+            provider_name: "Tavily".into(),
+            query: "测试检索".into(),
+        };
+        let u2 = repo::message::insert_with_sources(
+            &conn,
+            &conv.id,
+            MessageRole::User,
+            "第二轮提问",
+            MessageStatus::Done,
+            None,
+            std::slice::from_ref(&src),
+        )
+        .unwrap();
+        let u2_bytes = b"u2-attachment-content";
+        let u2_stored = crate::attachments::store::store_bytes(
+            &dir,
+            u2_bytes,
+            crate::attachments::sniff::AssetKind::Text,
+        )
+        .unwrap();
+        let u2_asset = repo::asset::upsert_by_sha256(
+            &conn,
+            repo::asset::UpsertAssetInput {
+                sha256: &u2_stored.sha256,
+                original_name: "notes.txt",
+                kind: crate::contract::AssetKind::Text,
+                mime: "text/plain",
+                size_bytes: u2_bytes.len() as u64,
+                relative_path: &u2_stored.relative_path,
+                parse_status: crate::contract::AssetParseStatus::Parsed,
+                parse_error: None,
+                meta: None,
+                confirmed: true,
+            },
+        )
+        .unwrap();
+        let u2_slice = crate::contract::AssetSliceSelector {
+            page_start: None,
+            page_end: None,
+            line_start: Some(1),
+            line_end: Some(20),
+            sheet_name: None,
+            row_start: None,
+            row_end: None,
+            col_start: None,
+            col_end: None,
+            include_as_image: false,
+        };
+        repo::asset::attach_to_message(&conn, &u2.id, &u2_asset.id, Some("F1"), Some(&u2_slice), true)
+            .unwrap();
+
+        let a2 = repo::message::insert(
+            &conn,
+            &conv.id,
+            MessageRole::Assistant,
+            "第二轮回答",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        let artifact = repo::artifact::create(
+            &conn,
+            &dir,
+            &conv.id,
+            crate::contract::ArtifactType::Markdown,
+            "保留的作品",
+            "# 标题\n正文内容",
+            None,
+            "agent",
+            Some(&a2.id),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        repo::task_progress::create_or_replace_plan(
+            &conn,
+            &conv.id,
+            Some("req-a2"),
+            Some(&a2.id),
+            "被截断的任务",
+            &["步骤 1".into()],
+            Some(1),
+        )
+        .unwrap();
+        repo::memory::create_proposal(
+            &conn,
+            &conv.id,
+            Some(&a2.id),
+            crate::contract::MemoryCategory::Preference,
+            "偏爱简洁风格",
+        )
+        .unwrap();
+
+        let u3 = repo::message::insert(
+            &conn,
+            &conv.id,
+            MessageRole::User,
+            "第三轮提问",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        let u3_bytes = b"u3-orphan-content";
+        let u3_stored = crate::attachments::store::store_bytes(
+            &dir,
+            u3_bytes,
+            crate::attachments::sniff::AssetKind::Text,
+        )
+        .unwrap();
+        let u3_asset = repo::asset::upsert_by_sha256(
+            &conn,
+            repo::asset::UpsertAssetInput {
+                sha256: &u3_stored.sha256,
+                original_name: "orphan.txt",
+                kind: crate::contract::AssetKind::Text,
+                mime: "text/plain",
+                size_bytes: u3_bytes.len() as u64,
+                relative_path: &u3_stored.relative_path,
+                parse_status: crate::contract::AssetParseStatus::Parsed,
+                parse_error: None,
+                meta: None,
+                confirmed: true,
+            },
+        )
+        .unwrap();
+        repo::asset::attach_to_message(&conn, &u3.id, &u3_asset.id, Some("F1"), None, true)
+            .unwrap();
+
+        let _ = crate::local_search::index::upsert_message(&conn, &u1.id);
+        let _ = crate::local_search::index::upsert_message(&conn, &u2.id);
+        let _ = crate::local_search::index::upsert_message(&conn, &u3.id);
+
+        let result = rollback_to_user_message(&conn, &dir, &conv.id, &u2.id).unwrap();
+        assert_eq!(result.conversation_id, conv.id);
+        assert_eq!(result.removed_message_ids, vec![u2.id.clone(), a2.id.clone(), u3.id.clone()]);
+        assert_eq!(result.restored_content, "第二轮提问");
+        assert_eq!(result.restored_sources, vec![src]);
+        assert_eq!(result.restored_attachments.len(), 1);
+        assert_eq!(result.restored_attachments[0].asset.id, u2_asset.id);
+        assert_eq!(result.restored_attachments[0].slice, Some(u2_slice));
+
+        let remaining = repo::message::list(&conn, &conv.id).unwrap();
+        let remaining_ids: Vec<_> = remaining.into_iter().map(|m| m.id).collect();
+        assert_eq!(remaining_ids, vec![u1.id.clone(), a1.id.clone()]);
+
+        let doc = repo::artifact::read(&conn, &dir, &artifact.id, None).unwrap();
+        assert_eq!(doc.title, "保留的作品");
+        assert_eq!(doc.message_id, None);
+
+        assert!(repo::task_progress::list_for_conversation(&conn, &conv.id)
+            .unwrap()
+            .is_empty());
+        assert!(repo::memory::list_pending_proposals(&conn, &conv.id)
+            .unwrap()
+            .is_empty());
+
+        assert!(repo::asset::validate_conversation_asset_access(&conn, &conv.id, &u2_asset.id).is_ok());
+        assert_eq!(repo::asset::get(&conn, &u2_asset.id).unwrap().ref_count, 0);
+        assert!(repo::asset::get(&conn, &u3_asset.id).is_err());
+
+        let indexed: Vec<String> = conn
+            .prepare("SELECT entity_id FROM search_index_entries WHERE entity_kind = 'message'")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(indexed, vec![u1.id]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_and_edit_resend_reject_active_stream_non_user_and_wrong_conversation() {
+        let dir = std::env::temp_dir().join(format!("musecanvas-guard-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = repo::test_conn();
+        let provider = repo::provider::create(
+            &conn,
+            &NewProvider {
+                name: "OpenAI".into(),
+                protocol: Protocol::OpenAiResponses,
+                base_url: "https://api.openai.com/v1".into(),
+                preset_id: Some("openai".into()),
+                api_key: None,
+                auth_mode: None,
+            },
+        )
+        .unwrap();
+        let model = repo::model::add(&conn, &provider.id, "gpt-4o", "GPT-4o").unwrap();
+        let target = ChatTarget {
+            model,
+            config: ProviderConfig {
+                protocol: Protocol::OpenAiResponses,
+                base_url: "https://api.openai.com/v1".into(),
+                api_key: "sk-test".into(),
+                auth_mode: AuthMode::ApiKey,
+                account_id: None,
+            },
+        };
+        let c1 = repo::conversation::create(&conn, "C1").unwrap();
+        let c2 = repo::conversation::create(&conn, "C2").unwrap();
+        let u1 = repo::message::insert(&conn, &c1.id, MessageRole::User, "hi", MessageStatus::Done, None).unwrap();
+        let a1 = repo::message::insert(&conn, &c1.id, MessageRole::Assistant, "", MessageStatus::Streaming, Some(&target.model.id)).unwrap();
+
+        assert_eq!(
+            rollback_to_user_message(&conn, &dir, &c2.id, &u1.id)
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            rollback_to_user_message(&conn, &dir, &c1.id, &a1.id)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        );
+        let _guard = ActiveStreamGuard::new(&a1.id);
+        assert_eq!(
+            rollback_to_user_message(&conn, &dir, &c1.id, &u1.id)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        );
+        assert_eq!(
+            begin_edit_resend_with_notes_and_clock(
+                &conn,
+                &dir,
+                &c1.id,
+                &u1.id,
+                &target,
+                "edited",
+                None,
+                None,
+                None,
+                None,
+                false,
+                &crate::clock::SystemClock,
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::Invalid
+        );
+        drop(_guard);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_resend_updates_in_place_truncates_tail_syncs_search_and_smart_memory() {
+        let dir = std::env::temp_dir().join(format!("musecanvas-edit-resend-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = repo::test_conn();
+        let provider = repo::provider::create(
+            &conn,
+            &NewProvider {
+                name: "OpenAI".into(),
+                protocol: Protocol::OpenAiResponses,
+                base_url: "https://api.openai.com/v1".into(),
+                preset_id: Some("openai".into()),
+                api_key: None,
+                auth_mode: None,
+            },
+        )
+        .unwrap();
+        let model = repo::model::add(&conn, &provider.id, "gpt-4o", "GPT-4o").unwrap();
+        let target = ChatTarget {
+            model,
+            config: ProviderConfig {
+                protocol: Protocol::OpenAiResponses,
+                base_url: "https://api.openai.com/v1".into(),
+                api_key: "sk-test".into(),
+                auth_mode: AuthMode::ApiKey,
+                account_id: None,
+            },
+        };
+        let conv = repo::conversation::create(&conn, "编辑重发测试").unwrap();
+
+        let u1 = repo::message::insert(&conn, &conv.id, MessageRole::User, "初始问题", MessageStatus::Done, None).unwrap();
+        let a1 = repo::message::insert(&conn, &conv.id, MessageRole::Assistant, "初始回答", MessageStatus::Done, Some(&target.model.id)).unwrap();
+        let u2 = repo::message::insert(&conn, &conv.id, MessageRole::User, "第二轮追问", MessageStatus::Done, None).unwrap();
+        let a2 = repo::message::insert(&conn, &conv.id, MessageRole::Assistant, "第二轮回答", MessageStatus::Done, Some(&target.model.id)).unwrap();
+
+        repo::message::set_edit_target_json(&conn, &u1.id, Some(r#"{"stale":true}"#)).unwrap();
+        repo::smart::settings(&conn, None, Some(true)).unwrap();
+        let _ = crate::local_search::index::upsert_message(&conn, &u1.id);
+        let _ = crate::local_search::index::upsert_message(&conn, &u2.id);
+
+        assert_eq!(
+            begin_edit_resend_with_notes_and_clock(
+                &conn,
+                &dir,
+                &conv.id,
+                &u1.id,
+                &target,
+                "   ",
+                None,
+                None,
+                None,
+                None,
+                false,
+                &crate::clock::SystemClock,
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::Invalid
+        );
+        assert_eq!(repo::message::list(&conn, &conv.id).unwrap().len(), 4);
+        assert_eq!(repo::message::get(&conn, &u1.id).unwrap().content, "初始问题");
+
+        let prepared = begin_edit_resend_with_notes_and_clock(
+            &conn,
+            &dir,
+            &conv.id,
+            &u1.id,
+            &target,
+            "修改后的全新问题，以后请记住我偏爱极简风",
+            None,
+            None,
+            None,
+            None,
+            true,
+            &crate::clock::SystemClock,
+        )
+        .unwrap();
+
+        assert_eq!(prepared.user_message_id, u1.id);
+        assert_ne!(prepared.assistant_message_id, a1.id);
+        assert_ne!(prepared.assistant_message_id, a2.id);
+        assert_eq!(prepared.request.messages.len(), 1);
+        assert_eq!(
+            prepared.request.messages[0].content,
+            "修改后的全新问题，以后请记住我偏爱极简风"
+        );
+
+        let msgs = repo::message::list(&conn, &conv.id).unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].id, u1.id);
+        assert_eq!(msgs[0].content, "修改后的全新问题，以后请记住我偏爱极简风");
+        assert_eq!(msgs[1].id, prepared.assistant_message_id);
+        assert_eq!(msgs[1].status, MessageStatus::Streaming);
+        assert_eq!(repo::message::get_edit_target_json(&conn, &u1.id).unwrap(), None);
+
+        let queued_user: String = conn
+            .query_row(
+                "SELECT user_id FROM learning_queue WHERE message_id = ?1",
+                [&prepared.assistant_message_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(queued_user, u1.id);
+
+        let indexed: Vec<String> = conn
+            .prepare("SELECT entity_id FROM search_index_entries WHERE entity_kind = 'message'")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(indexed, vec![u1.id]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

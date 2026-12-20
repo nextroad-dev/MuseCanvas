@@ -17,6 +17,7 @@ pub mod project;
 pub mod provider;
 pub mod research;
 pub mod settings;
+pub mod style;
 pub mod task_progress;
 pub mod tools;
 pub mod web_search;

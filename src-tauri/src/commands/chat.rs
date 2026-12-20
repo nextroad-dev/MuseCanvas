@@ -6,8 +6,8 @@ use crate::commands::attachment::SendPreviewSliceInput;
 use crate::commands::web_search::resolve_pinned_search_provider;
 use crate::contract::{
     ActiveArtifactContext, AppError, AppResult, ArtifactEditTargetRef, AssetKind,
-    AttachedSearchSource, AuthMode, ChatEvent, ChatSendResult, ThinkingSetting,
-    ToolApprovalDecision, ToolApprovalPolicy, ToolAvailability,
+    AttachedSearchSource, AuthMode, ChatEvent, ChatRollbackResult, ChatSendResult,
+    ThinkingSetting, ToolApprovalDecision, ToolApprovalPolicy, ToolAvailability,
 };
 use crate::provider::{adapter_for, ChatRequest, ProviderAdapter, ProviderConfig};
 use crate::runtime::{self, PreparedChat};
@@ -72,6 +72,203 @@ pub(super) async fn ensure_oauth_if_needed(state: &AppState, model_id: &str) -> 
     Ok(oauth_provider_id)
 }
 
+struct PreparedTurnAttachments {
+    excerpt_guards: Vec<String>,
+    context_notes: Vec<String>,
+    image_parts: Vec<crate::provider::ImagePart>,
+}
+
+/// Validates and extracts project-scoped context assets plus explicitly selected
+/// per-message attachment slices/images, enforcing vision and token budgets before
+/// any message rows are written or truncated. Shared by `chat_send` and `chat_edit_resend`.
+fn prepare_turn_attachments(
+    conn: &Connection,
+    state: &AppState,
+    conversation_id: &str,
+    target: &runtime::ChatTarget,
+    selected_attachments: &[SendPreviewSliceInput],
+) -> AppResult<PreparedTurnAttachments> {
+    let model_provider = repo::provider::get(conn, &target.model.provider_id)?;
+    let caps = crate::provider::capabilities::for_model_with_caches(
+        conn,
+        &state.model_meta_cache,
+        &target.model.id,
+    )?;
+    // Strict Project A/B isolation: only confirmed, explicitly selected project assets.
+    let project_assets =
+        crate::projects::scope::filter_context_project_assets(conn, conversation_id, None)?;
+    let mut excerpt_guards: Vec<String> = Vec::new();
+    let mut context_notes: Vec<String> = Vec::new();
+    let mut image_parts: Vec<crate::provider::ImagePart> = Vec::new();
+    for asset_ctx in &project_assets {
+        context_notes.push(format!(
+            "[项目资料: {} (sha256={})]",
+            asset_ctx.display_name, asset_ctx.sha256
+        ));
+    }
+    if !selected_attachments.is_empty() {
+        let vision_target = crate::attachments::budget::VisionTarget {
+            protocol: model_provider.protocol,
+            auth_mode: model_provider.auth_mode,
+            preset_id: model_provider.preset_id.clone(),
+            base_url: model_provider.base_url.clone(),
+            remote_model_id: target.model.remote_id.clone(),
+            capability_vision: Some(caps.vision),
+        };
+        let mut items = Vec::new();
+        for entry in selected_attachments {
+            let asset_id = entry.asset_id.trim();
+            if asset_id.is_empty()
+                || asset_id.contains('/')
+                || asset_id.contains('\\')
+                || asset_id.contains("..")
+            {
+                return Err(AppError::invalid("无效的附件 ID"));
+            }
+            let (rec, rel) = crate::repo::asset::get_with_path(conn, asset_id)?;
+            crate::repo::asset::validate_conversation_asset_access(
+                conn,
+                conversation_id,
+                asset_id,
+            )?;
+            if !rec.confirmed {
+                return Err(AppError::invalid(format!(
+                    "附件「{}」尚未确认，无法发送给模型",
+                    rec.original_name
+                )));
+            }
+            let sniff_kind = match rec.kind {
+                AssetKind::Image => match rec.mime.as_str() {
+                    "image/jpeg" => crate::attachments::sniff::AssetKind::Jpeg,
+                    "image/webp" => crate::attachments::sniff::AssetKind::Webp,
+                    _ => crate::attachments::sniff::AssetKind::Png,
+                },
+                AssetKind::Markdown => crate::attachments::sniff::AssetKind::Markdown,
+                AssetKind::Csv => crate::attachments::sniff::AssetKind::Csv,
+                AssetKind::Pdf => crate::attachments::sniff::AssetKind::Pdf,
+                AssetKind::Xlsx => crate::attachments::sniff::AssetKind::Xlsx,
+                AssetKind::Docx => crate::attachments::sniff::AssetKind::Docx,
+                _ => crate::attachments::sniff::AssetKind::Text,
+            };
+            let bytes =
+                crate::attachments::store::read_object_bytes(&state.data_dir, &rel, &rec.sha256)?;
+            let selection = if entry.slice.include_as_image || matches!(rec.kind, AssetKind::Image) {
+                crate::attachments::budget::SliceSelection::ImageFull { detail: None }
+            } else {
+                match sniff_kind {
+                    crate::attachments::sniff::AssetKind::Csv => {
+                        crate::attachments::budget::SliceSelection::CsvRange {
+                            row_start: entry.slice.row_start.unwrap_or(1).max(1) as usize,
+                            row_end: entry.slice.row_end.unwrap_or(50).max(1) as usize,
+                            col_start: entry.slice.col_start.unwrap_or(1).max(1) as usize,
+                            col_end: entry.slice.col_end.unwrap_or(20).max(1) as usize,
+                        }
+                    }
+                    crate::attachments::sniff::AssetKind::Pdf => {
+                        crate::attachments::budget::SliceSelection::PdfPages {
+                            page_start: entry.slice.page_start.unwrap_or(1).max(1) as usize,
+                            page_end: entry.slice.page_end.unwrap_or(5).max(1) as usize,
+                        }
+                    }
+                    crate::attachments::sniff::AssetKind::Xlsx => {
+                        let sheet_index = match entry
+                            .slice
+                            .sheet_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            None => 0,
+                            Some(target_sheet) => {
+                                let prev =
+                                    crate::attachments::parse_xlsx::parse_preview(&bytes, 1, None)?;
+                                prev.sheets
+                                    .iter()
+                                    .find(|s| s.name == target_sheet)
+                                    .map(|s| s.index)
+                                    .or_else(|| {
+                                        target_sheet
+                                            .parse::<usize>()
+                                            .ok()
+                                            .filter(|&i| i < prev.sheets.len())
+                                    })
+                                    .ok_or_else(|| {
+                                        AppError::invalid(format!(
+                                            "找不到指定的工作表「{target_sheet}」"
+                                        ))
+                                    })?
+                            }
+                        };
+                        crate::attachments::budget::SliceSelection::XlsxRange {
+                            sheet_index,
+                            row_start: entry.slice.row_start.unwrap_or(1).max(1) as usize,
+                            row_end: entry.slice.row_end.unwrap_or(50).max(1) as usize,
+                            col_start: entry.slice.col_start.unwrap_or(1).max(1) as usize,
+                            col_end: entry.slice.col_end.unwrap_or(20).max(1) as usize,
+                        }
+                    }
+                    crate::attachments::sniff::AssetKind::Docx => {
+                        crate::attachments::budget::SliceSelection::DocxParagraphs {
+                            para_start: entry.slice.line_start.unwrap_or(1).max(1) as usize,
+                            para_end: entry.slice.line_end.unwrap_or(40).max(1) as usize,
+                        }
+                    }
+                    _ => crate::attachments::budget::SliceSelection::TextLines {
+                        start_line: entry.slice.line_start.unwrap_or(1).max(1) as usize,
+                        end_line: entry.slice.line_end.unwrap_or(200).max(1) as usize,
+                    },
+                }
+            };
+            let extracted = crate::attachments::extract::extract_slice_sync(
+                &bytes,
+                sniff_kind,
+                &rec.original_name,
+                &selection,
+                None,
+            )?;
+            let est =
+                crate::attachments::budget::estimate_tokens_conservative(extracted.char_count);
+            let is_img = matches!(rec.kind, AssetKind::Image) || entry.slice.include_as_image;
+            if is_img {
+                let b64 = crate::attachments::budget::encode_image_base64(&bytes)?;
+                image_parts.push(crate::provider::ImagePart {
+                    mime_type: rec.mime.clone(),
+                    base64_data: b64,
+                    detail: None,
+                    asset_id: Some(rec.id.clone()),
+                });
+            }
+            if let Some(ref text) = extracted.text_content {
+                excerpt_guards.push(text.clone());
+                context_notes.push(format!(
+                    "[已选附件: {} (sha256={})]\n{}",
+                    rec.original_name, rec.sha256, text
+                ));
+            }
+            items.push(crate::attachments::budget::SendPreviewItem {
+                asset_id: rec.id,
+                original_name: rec.original_name,
+                kind: sniff_kind,
+                sha256: rec.sha256,
+                is_image: is_img,
+                locator: extracted.locator,
+                text_content: extracted.text_content,
+                char_count: extracted.char_count,
+                estimated_tokens: est,
+                image_bytes: extracted.image_bytes,
+                warnings: extracted.warnings,
+            });
+        }
+        let preview = crate::attachments::budget::build_send_preview(&vision_target, items, None);
+        crate::commands::attachment::ensure_send_allowed(&preview)?;
+    }
+    Ok(PreparedTurnAttachments {
+        excerpt_guards,
+        context_notes,
+        image_parts,
+    })
+}
+
 /// Inserts the user message (`done`) and an empty assistant message (`streaming`),
 /// then streams the reply. `model_id` is the local `models.id`.
 /// `edit_target` is the "让 AI 修改" target chosen by the user in the artifact workspace;
@@ -102,180 +299,11 @@ pub async fn chat_send(
         let effective_policy = tool_approval_policy.unwrap_or(conv.tool_approval_policy);
         let effective_web_search = web_search_enabled.unwrap_or(conv.web_search_enabled);
         let target = runtime::resolve_target(&conn, &*state.creds, &model_id)?;
-        let model_provider = repo::provider::get(&conn, &target.model.provider_id)?;
-        let caps = crate::provider::capabilities::for_model_with_caches(
-            &conn,
-            &state.model_meta_cache,
-            &target.model.id,
-        )?;
-        // Strict Project A/B isolation: only confirmed, explicitly selected project assets.
-        let project_assets =
-            crate::projects::scope::filter_context_project_assets(&conn, &conversation_id, None)?;
-        let mut excerpt_guards: Vec<String> = Vec::new();
-        let mut context_notes: Vec<String> = Vec::new();
-        let mut image_parts: Vec<crate::provider::ImagePart> = Vec::new();
-        for asset_ctx in &project_assets {
-            context_notes.push(format!(
-                "[项目资料: {} (sha256={})]",
-                asset_ctx.display_name, asset_ctx.sha256
-            ));
-        }
-        if !selected_attachments.is_empty() {
-            let vision_target = crate::attachments::budget::VisionTarget {
-                protocol: model_provider.protocol,
-                auth_mode: model_provider.auth_mode,
-                preset_id: model_provider.preset_id.clone(),
-                base_url: model_provider.base_url.clone(),
-                remote_model_id: target.model.remote_id.clone(),
-                capability_vision: Some(caps.vision),
-            };
-            let mut items = Vec::new();
-            for entry in &selected_attachments {
-                let asset_id = entry.asset_id.trim();
-                if asset_id.is_empty() || asset_id.contains('/') || asset_id.contains('\\') || asset_id.contains("..") {
-                    return Err(AppError::invalid("无效的附件 ID"));
-                }
-                let (rec, rel) = crate::repo::asset::get_with_path(&conn, asset_id)?;
-                crate::repo::asset::validate_conversation_asset_access(
-                    &conn,
-                    &conversation_id,
-                    asset_id,
-                )?;
-                if !rec.confirmed {
-                    return Err(AppError::invalid(format!(
-                        "附件「{}」尚未确认，无法发送给模型",
-                        rec.original_name
-                    )));
-                }
-                let sniff_kind = match rec.kind {
-                    AssetKind::Image => match rec.mime.as_str() {
-                        "image/jpeg" => crate::attachments::sniff::AssetKind::Jpeg,
-                        "image/webp" => crate::attachments::sniff::AssetKind::Webp,
-                        _ => crate::attachments::sniff::AssetKind::Png,
-                    },
-                    AssetKind::Markdown => crate::attachments::sniff::AssetKind::Markdown,
-                    AssetKind::Csv => crate::attachments::sniff::AssetKind::Csv,
-                    AssetKind::Pdf => crate::attachments::sniff::AssetKind::Pdf,
-                    AssetKind::Xlsx => crate::attachments::sniff::AssetKind::Xlsx,
-                    AssetKind::Docx => crate::attachments::sniff::AssetKind::Docx,
-                    _ => crate::attachments::sniff::AssetKind::Text,
-                };
-                let bytes = crate::attachments::store::read_object_bytes(
-                    &state.data_dir,
-                    &rel,
-                    &rec.sha256,
-                )?;
-                let selection = if entry.slice.include_as_image || matches!(rec.kind, AssetKind::Image) {
-                    crate::attachments::budget::SliceSelection::ImageFull { detail: None }
-                } else {
-                    match sniff_kind {
-                        crate::attachments::sniff::AssetKind::Csv => {
-                            crate::attachments::budget::SliceSelection::CsvRange {
-                                row_start: entry.slice.row_start.unwrap_or(1).max(1) as usize,
-                                row_end: entry.slice.row_end.unwrap_or(50).max(1) as usize,
-                                col_start: entry.slice.col_start.unwrap_or(1).max(1) as usize,
-                                col_end: entry.slice.col_end.unwrap_or(20).max(1) as usize,
-                            }
-                        }
-                        crate::attachments::sniff::AssetKind::Pdf => {
-                            crate::attachments::budget::SliceSelection::PdfPages {
-                                page_start: entry.slice.page_start.unwrap_or(1).max(1) as usize,
-                                page_end: entry.slice.page_end.unwrap_or(5).max(1) as usize,
-                            }
-                        }
-                        crate::attachments::sniff::AssetKind::Xlsx => {
-                            let sheet_index = match entry
-                                .slice
-                                .sheet_name
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                None => 0,
-                                Some(target_sheet) => {
-                                    let prev =
-                                        crate::attachments::parse_xlsx::parse_preview(&bytes, 1, None)?;
-                                    prev.sheets
-                                        .iter()
-                                        .find(|s| s.name == target_sheet)
-                                        .map(|s| s.index)
-                                        .or_else(|| {
-                                            target_sheet
-                                                .parse::<usize>()
-                                                .ok()
-                                                .filter(|&i| i < prev.sheets.len())
-                                        })
-                                        .ok_or_else(|| {
-                                            AppError::invalid(format!(
-                                                "找不到指定的工作表「{target_sheet}」"
-                                            ))
-                                        })?
-                                }
-                            };
-                            crate::attachments::budget::SliceSelection::XlsxRange {
-                                sheet_index,
-                                row_start: entry.slice.row_start.unwrap_or(1).max(1) as usize,
-                                row_end: entry.slice.row_end.unwrap_or(50).max(1) as usize,
-                                col_start: entry.slice.col_start.unwrap_or(1).max(1) as usize,
-                                col_end: entry.slice.col_end.unwrap_or(20).max(1) as usize,
-                            }
-                        }
-                        crate::attachments::sniff::AssetKind::Docx => {
-                            crate::attachments::budget::SliceSelection::DocxParagraphs {
-                                para_start: entry.slice.line_start.unwrap_or(1).max(1) as usize,
-                                para_end: entry.slice.line_end.unwrap_or(40).max(1) as usize,
-                            }
-                        }
-                        _ => crate::attachments::budget::SliceSelection::TextLines {
-                            start_line: entry.slice.line_start.unwrap_or(1).max(1) as usize,
-                            end_line: entry.slice.line_end.unwrap_or(200).max(1) as usize,
-                        },
-                    }
-                };
-                let extracted = crate::attachments::extract::extract_slice_sync(
-                    &bytes,
-                    sniff_kind,
-                    &rec.original_name,
-                    &selection,
-                    None,
-                )?;
-                let est =
-                    crate::attachments::budget::estimate_tokens_conservative(extracted.char_count);
-                let is_img = matches!(rec.kind, AssetKind::Image) || entry.slice.include_as_image;
-                if is_img {
-                    let b64 = crate::attachments::budget::encode_image_base64(&bytes)?;
-                    image_parts.push(crate::provider::ImagePart {
-                        mime_type: rec.mime.clone(),
-                        base64_data: b64,
-                        detail: None,
-                        asset_id: Some(rec.id.clone()),
-                    });
-                }
-                if let Some(ref text) = extracted.text_content {
-                    excerpt_guards.push(text.clone());
-                    context_notes.push(format!(
-                        "[已选附件: {} (sha256={})]\n{}",
-                        rec.original_name, rec.sha256, text
-                    ));
-                }
-                items.push(crate::attachments::budget::SendPreviewItem {
-                    asset_id: rec.id,
-                    original_name: rec.original_name,
-                    kind: sniff_kind,
-                    sha256: rec.sha256,
-                    is_image: is_img,
-                    locator: extracted.locator,
-                    text_content: extracted.text_content,
-                    char_count: extracted.char_count,
-                    estimated_tokens: est,
-                    image_bytes: extracted.image_bytes,
-                    warnings: extracted.warnings,
-                });
-            }
-            let preview =
-                crate::attachments::budget::build_send_preview(&vision_target, items, None);
-            crate::commands::attachment::ensure_send_allowed(&preview)?;
-        }
+        let PreparedTurnAttachments {
+            excerpt_guards,
+            mut context_notes,
+            image_parts,
+        } = prepare_turn_attachments(&conn, &state, &conversation_id, &target, &selected_attachments)?;
         let adapter = adapter_for(target.config.clone(), state.http.clone())?;
         let config = target.config.clone();
         let availability = runtime::resolve_effective_tools_with_options(
@@ -553,6 +581,181 @@ pub async fn chat_retry(
     ))
 }
 
+/// Rewinds a conversation to right before `user_message_id`, removing that user
+/// message and all subsequent messages while returning its content, sources,
+/// reusable attachments, and still-valid edit target for composer restoration.
+#[tauri::command]
+pub fn chat_rollback(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    user_message_id: String,
+) -> AppResult<ChatRollbackResult> {
+    let conn = lock_db(&state)?;
+    runtime::rollback_to_user_message(&conn, &state.data_dir, &conversation_id, &user_message_id)
+}
+
+/// Edits `user_message_id` in place, truncates all subsequent messages in the same
+/// transaction, preserves its persisted sources/attachments (re-validated against the
+/// current model), and streams a fresh assistant reply.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn chat_edit_resend(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    conversation_id: String,
+    user_message_id: String,
+    content: String,
+    model_id: String,
+    thinking: Option<ThinkingSetting>,
+    active_artifact: Option<ActiveArtifactContext>,
+    search_provider_id: Option<String>,
+    tool_approval_policy: Option<ToolApprovalPolicy>,
+    web_search_enabled: Option<bool>,
+    on_event: Channel<ChatEvent>,
+) -> AppResult<ChatSendResult> {
+    let oauth_provider_id = ensure_oauth_if_needed(&state, &model_id).await?;
+    let (
+        prepared,
+        adapter,
+        config,
+        pinned_search,
+        attachment_excerpts,
+        message_images,
+        effective_policy,
+        edit_target,
+    ) = {
+        let conn = lock_db(&state)?;
+        let conv = repo::conversation::get(&conn, &conversation_id)?;
+        let effective_policy = tool_approval_policy.unwrap_or(conv.tool_approval_policy);
+        let effective_web_search = web_search_enabled.unwrap_or(conv.web_search_enabled);
+        let target = runtime::resolve_target(&conn, &*state.creds, &model_id)?;
+
+        // Re-extract persisted attachments bound to this user message (both images and text slices).
+        let stored_slices: Vec<SendPreviewSliceInput> =
+            crate::repo::asset::list_for_message(&conn, &user_message_id)?
+                .into_iter()
+                .filter(|att| att.selected_for_send)
+                .map(|att| SendPreviewSliceInput {
+                    asset_id: att.asset_id,
+                    slice: att.slice.unwrap_or_default(),
+                })
+                .collect();
+        let PreparedTurnAttachments {
+            excerpt_guards,
+            mut context_notes,
+            image_parts,
+        } = prepare_turn_attachments(&conn, &state, &conversation_id, &target, &stored_slices)?;
+
+        let adapter = adapter_for(target.config.clone(), state.http.clone())?;
+        let config = target.config.clone();
+        let availability = runtime::resolve_effective_tools_with_options(
+            &conn,
+            &*state.creds,
+            Some(&state.model_meta_cache),
+            &state.tools,
+            None,
+            &model_id,
+            search_provider_id.as_deref(),
+            Some(effective_web_search),
+            Some(effective_policy),
+        )?;
+        let pinned_search = if availability.effective_tools.iter().any(|t| t == "web.search") {
+            let pinned = resolve_pinned_search_provider(&conn, search_provider_id.as_deref())?;
+            let provider = provider_from_record(&pinned, state.creds.clone())?;
+            Some((pinned, provider))
+        } else {
+            None
+        };
+        let (stored_edit, clear_stale_edit_target) = runtime::resolve_stored_edit_target_note_for_user(
+            &conn,
+            &state.data_dir,
+            &conversation_id,
+            &user_message_id,
+            &availability.effective_tools,
+        )?;
+        if content.trim().is_empty() && !image_parts.is_empty() && context_notes.is_empty() {
+            context_notes.push("[已附带图片]".to_owned());
+        }
+        let notes_block = if context_notes.is_empty() {
+            None
+        } else {
+            Some(context_notes.join("\n\n"))
+        };
+        let mut prepared = runtime::begin_edit_resend_with_notes_and_clock(
+            &conn,
+            &state.data_dir,
+            &conversation_id,
+            &user_message_id,
+            &target,
+            &content,
+            thinking,
+            Some(&availability.effective_tools),
+            Some(&state.model_meta_cache),
+            notes_block.as_deref(),
+            clear_stale_edit_target,
+            state.clock.as_ref(),
+        )?;
+        let offered_tools = crate::tools::artifact::with_guide_tool(
+            &state.tools,
+            prepared.enabled_tools.clone(),
+        );
+        prepared.request.tools = state.tools.definitions_for(&offered_tools)?;
+        prepared.enabled_tools = offered_tools;
+        runtime::append_active_artifact_context(
+            &conn,
+            &mut prepared.request,
+            &prepared.conversation_id,
+            active_artifact.as_ref(),
+            &prepared.enabled_tools,
+        );
+        let mut edit_target = None;
+        if let Some((target_ref, note)) = stored_edit {
+            runtime::append_system_note(&mut prepared.request, &note);
+            edit_target = Some(target_ref);
+        }
+        let mut message_images = Vec::new();
+        if !image_parts.is_empty() {
+            if let Some(user_msg) = prepared
+                .request
+                .messages
+                .iter_mut()
+                .rev()
+                .find(|m| m.role == crate::contract::MessageRole::User)
+            {
+                user_msg.images = image_parts;
+            } else {
+                message_images.push(crate::provider::MessageImages {
+                    message_index: prepared.request.messages.len().saturating_sub(1),
+                    images: image_parts,
+                });
+            }
+        }
+        (
+            prepared,
+            adapter,
+            config,
+            pinned_search,
+            excerpt_guards,
+            message_images,
+            effective_policy,
+            edit_target,
+        )
+    };
+    Ok(start(
+        app,
+        &state,
+        prepared,
+        adapter,
+        oauth_provider_id.map(|id| (id, config)),
+        pinned_search,
+        effective_policy,
+        attachment_excerpts,
+        message_images,
+        edit_target,
+        on_event,
+    ))
+}
+
 /// Cancels an in-flight request; unknown ids are a no-op.
 #[tauri::command]
 pub async fn chat_cancel(state: State<'_, AppState>, request_id: String) -> AppResult<()> {
@@ -617,6 +820,7 @@ fn start(
         approvals: state.tool_approvals.clone(),
         approval_policy,
         pinned_search,
+        browser: state.browser.clone(),
         db: Some(state.db.clone()),
         attachment_excerpts,
     });

@@ -1093,6 +1093,7 @@ mod tests {
                 approvals: state.tool_approvals.clone(),
                 approval_policy: crate::contract::ToolApprovalPolicy::Ask,
                 pinned_search: None,
+                browser: None,
                 db: Some(state.db.clone()),
                 attachment_excerpts: Vec::new(),
             };
@@ -1148,6 +1149,7 @@ mod tests {
                 approvals: state.tool_approvals.clone(),
                 approval_policy: crate::contract::ToolApprovalPolicy::Ask,
                 pinned_search: None,
+                browser: None,
                 db: Some(state.db.clone()),
                 attachment_excerpts: Vec::new(),
             };

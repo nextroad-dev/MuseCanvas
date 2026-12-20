@@ -5,7 +5,7 @@ use crate::commands::conversation::lock_db;
 use crate::contract::{
     AppResult, AssetSliceSelector, Conversation, Project, ProjectAssetBinding,
     ProjectDeleteImpact, ProjectDeleteResult, ProjectDetail, ProjectInstructionRevision,
-    ProjectSummary,
+    ProjectStyleOverride, ProjectSummary,
 };
 use crate::projects;
 use crate::AppState;
@@ -75,6 +75,15 @@ pub fn project_set_archived(
     archived: bool,
 ) -> AppResult<Project> {
     projects::repo::set_archived(&*lock_db(&state)?, &project_id, archived)
+}
+
+#[tauri::command]
+pub fn project_update_style_override(
+    state: State<'_, AppState>,
+    project_id: String,
+    style_override: Option<ProjectStyleOverride>,
+) -> AppResult<Project> {
+    projects::repo::update_style_override(&*lock_db(&state)?, &project_id, style_override.as_ref())
 }
 
 #[tauri::command]

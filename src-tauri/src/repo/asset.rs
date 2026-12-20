@@ -770,6 +770,26 @@ pub fn asset_ids_for_conversation(
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// Lists distinct asset IDs referenced by a specific subset of messages.
+/// Call this BEFORE deleting those messages so ref counts and orphan blobs can be maintained.
+pub fn asset_ids_for_messages(conn: &Connection, message_ids: &[String]) -> AppResult<Vec<String>> {
+    if message_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = std::iter::repeat_n("?", message_ids.len())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT DISTINCT asset_id FROM message_assets WHERE message_id IN ({placeholders})"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(
+        rusqlite::params_from_iter(message_ids.iter().map(String::as_str)),
+        |r| r.get::<_, String>(0),
+    )?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Recomputes reference counts for the given assets and purges any that are no
 /// longer referenced by messages, projects, or source snapshots.
 ///

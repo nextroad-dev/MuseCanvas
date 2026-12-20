@@ -2155,6 +2155,23 @@ pub fn proposal_reject(
     proposal_get(conn, conversation_id, proposal_id)
 }
 
+/// Cancels pending artifact edit proposals in `conversation_id` created at or after `since_ms`.
+/// Existing artifacts and already-applied versions remain untouched.
+pub fn cancel_pending_proposals_since(
+    conn: &Connection,
+    conversation_id: &str,
+    since_ms: i64,
+) -> AppResult<u32> {
+    let resolved_at = now_ms();
+    let affected = conn.execute(
+        "UPDATE artifact_edit_proposals
+         SET status = 'cancelled', resolved_at = ?1
+         WHERE conversation_id = ?2 AND status = 'pending' AND created_at >= ?3",
+        params![resolved_at, conversation_id, since_ms],
+    )?;
+    Ok(u32::try_from(affected).unwrap_or(u32::MAX))
+}
+
 /// Applies a pending edit proposal atomically. Marks stale proposals `stale` without overwriting,
 /// skips creating a new version on identical no-op (`status = 'cancelled'`, `result_version_id = NULL`),
 /// stores `edit_target_json` on the new version, and invokes `on_version_written` in the same tx.

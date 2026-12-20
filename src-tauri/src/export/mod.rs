@@ -3,12 +3,14 @@
 
 pub mod format;
 pub mod path_guard;
+pub mod pdf;
 pub mod safe_static;
 
 use crate::contract::{AppError, AppResult, ArtifactDocument, ArtifactType};
 use format::{
     format_attribution_markdown, format_markdown_export, format_source_manifest_json,
-    format_structured_json_export, raw_extension, validate_png_bytes, SourceAttributionEntry,
+    format_structured_json_export, raw_extension, validate_pdf_bytes, validate_png_bytes,
+    SourceAttributionEntry,
 };
 use path_guard::{
     atomic_write_bytes, sanitize_file_stem, sidecar_path_for, validate_export_path,
@@ -263,6 +265,87 @@ pub fn export_png(
         written_path: validated.target_path.to_string_lossy().into_owned(),
         sidecar_paths,
         bytes_written: png_bytes.len(),
+        sha256,
+        mode_label,
+        is_sanitized_copy: true,
+        warnings: Vec::new(),
+        removed_tags: Vec::new(),
+        removed_external_refs: 0,
+        removed_handlers: 0,
+    })
+}
+
+/// Validates target and optional sidecar paths up front before expensive offscreen rendering.
+pub fn preflight_export_paths(
+    target_path: &str,
+    allow_overwrite: bool,
+    include_sources_markdown: bool,
+    include_sources_json: bool,
+) -> AppResult<()> {
+    let validated = validate_export_path(target_path, allow_overwrite)?;
+    if include_sources_markdown {
+        sidecar_path_for(&validated, ".sources.md", allow_overwrite)?;
+    }
+    if include_sources_json {
+        sidecar_path_for(&validated, ".sources.json", allow_overwrite)?;
+    }
+    Ok(())
+}
+
+/// Validates and atomically writes a rendered PDF export for `composition` artifacts,
+/// optionally accompanied by separate source attribution sidecar file(s).
+pub fn export_pdf(
+    doc: &ArtifactDocument,
+    target_path: &str,
+    pdf_bytes: &[u8],
+    allow_overwrite: bool,
+    include_sources_markdown: bool,
+    include_sources_json: bool,
+    sources_manifest: Option<serde_json::Value>,
+    sources: &[SourceAttributionEntry],
+) -> AppResult<ExportOutcome> {
+    if doc.r#type != ArtifactType::Composition {
+        return Err(AppError::invalid("PDF 导出仅适用于组合页面作品"));
+    }
+    validate_pdf_bytes(pdf_bytes)?;
+    let validated = validate_export_path(target_path, allow_overwrite)?;
+    let md_sidecar = if include_sources_markdown {
+        Some(sidecar_path_for(&validated, ".sources.md", allow_overwrite)?)
+    } else {
+        None
+    };
+    let json_sidecar = if include_sources_json {
+        Some(sidecar_path_for(&validated, ".sources.json", allow_overwrite)?)
+    } else {
+        None
+    };
+
+    let mode_label = "PDF 文档".to_owned();
+    let md_sidecar_bytes = md_sidecar
+        .as_ref()
+        .map(|_| format_attribution_markdown(doc, sources, &mode_label).into_bytes());
+    let json_sidecar_bytes = match json_sidecar {
+        Some(_) => Some(format_source_manifest_json(doc, sources_manifest, sources)?.into_bytes()),
+        None => None,
+    };
+
+    let sha256 = sha256_hex(pdf_bytes);
+    atomic_write_bytes(&validated, pdf_bytes, allow_overwrite)?;
+
+    let mut sidecar_paths = Vec::new();
+    if let (Some(sidecar), Some(data)) = (md_sidecar, md_sidecar_bytes) {
+        atomic_write_bytes(&sidecar, &data, allow_overwrite)?;
+        sidecar_paths.push(sidecar.target_path.to_string_lossy().into_owned());
+    }
+    if let (Some(sidecar), Some(data)) = (json_sidecar, json_sidecar_bytes) {
+        atomic_write_bytes(&sidecar, &data, allow_overwrite)?;
+        sidecar_paths.push(sidecar.target_path.to_string_lossy().into_owned());
+    }
+
+    Ok(ExportOutcome {
+        written_path: validated.target_path.to_string_lossy().into_owned(),
+        sidecar_paths,
+        bytes_written: pdf_bytes.len(),
         sha256,
         mode_label,
         is_sanitized_copy: true,
@@ -803,6 +886,101 @@ mod tests {
             &[],
         )
         .unwrap();
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn export_pdf_validates_type_signature_sidecars_and_writes_atomically() {
+        let dir = tmp_dir("pdf");
+        let sources = sample_sources();
+        let report_v1 = include_str!("../../tests/fixtures/artifact/monthly_report.json");
+        let comp_doc = sample_doc(ArtifactType::Composition, "月报", report_v1, None);
+        let md_doc = sample_doc(ArtifactType::Markdown, "文档", "# hi", None);
+        let valid_pdf = b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n";
+
+        // Rejects non-composition artifacts and malformed PDF bytes.
+        assert!(export_pdf(
+            &md_doc,
+            &dir.join("md.pdf").to_string_lossy(),
+            valid_pdf,
+            false,
+            false,
+            false,
+            None,
+            &[],
+        )
+        .is_err());
+        assert!(export_pdf(
+            &comp_doc,
+            &dir.join("bad.pdf").to_string_lossy(),
+            b"not a pdf",
+            false,
+            false,
+            false,
+            None,
+            &[],
+        )
+        .is_err());
+        assert!(export_pdf(
+            &comp_doc,
+            &dir.join("trunc.pdf").to_string_lossy(),
+            b"%PDF-1.4\n1 0 obj<<>>endobj\n",
+            false,
+            false,
+            false,
+            None,
+            &[],
+        )
+        .is_err());
+
+        // Sidecar conflict aborts before writing main PDF.
+        let conflict_pdf = dir.join("conflict.pdf");
+        let conflict_sidecar = dir.join("conflict.sources.md");
+        fs::write(&conflict_sidecar, "existing").unwrap();
+        assert!(export_pdf(
+            &comp_doc,
+            &conflict_pdf.to_string_lossy(),
+            valid_pdf,
+            false,
+            true,
+            false,
+            None,
+            &sources,
+        )
+        .is_err());
+        assert!(!conflict_pdf.exists());
+
+        // Valid write with JSON sidecar succeeds and preserves bytes + SHA-256.
+        let target = dir.join("report.pdf");
+        let out = export_pdf(
+            &comp_doc,
+            &target.to_string_lossy(),
+            valid_pdf,
+            false,
+            false,
+            true,
+            None,
+            &sources,
+        )
+        .unwrap();
+        assert_eq!(out.bytes_written, valid_pdf.len());
+        assert_eq!(fs::read(&target).unwrap(), valid_pdf);
+        assert_eq!(out.sidecar_paths.len(), 1);
+        assert!(fs::read_to_string(&out.sidecar_paths[0])
+            .unwrap()
+            .contains("行业季度公开报告"));
+
+        // Sanitize print HTML preserves large PNG data URLs while stripping scripts and external links.
+        let large_png_data_url = format!("data:image/png;base64,{}", "A".repeat(150_000));
+        let dirty_print = format!(
+            r#"<!doctype html><html><head><script>alert(1)</script></head><body onload="x()"><img src="{large_png_data_url}"><img src="https://evil.example/a.png"></body></html>"#
+        );
+        let cleaned = safe_static::sanitize_print_html(&dirty_print);
+        assert!(!cleaned.content.to_ascii_lowercase().contains("<script"));
+        assert!(!cleaned.content.to_ascii_lowercase().contains("onload="));
+        assert!(!cleaned.content.contains("https://evil.example"));
+        assert!(cleaned.content.contains(&large_png_data_url));
 
         fs::remove_dir_all(dir).unwrap();
     }

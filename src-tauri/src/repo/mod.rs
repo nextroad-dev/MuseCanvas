@@ -16,6 +16,7 @@ pub mod model;
 pub mod provider;
 pub mod search;
 pub mod settings;
+pub mod style;
 pub mod task_progress;
 
 use crate::contract::{AppError, AppResult};

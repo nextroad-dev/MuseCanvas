@@ -153,6 +153,159 @@ text_enum!(ReasoningSummaryMode {
     Detailed => "detailed",
 });
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LanguageStyle {
+    #[default]
+    Default,
+    Direct,
+    Warm,
+    Professional,
+    Candid,
+    Expressive,
+}
+text_enum!(LanguageStyle {
+    Default => "default",
+    Direct => "direct",
+    Warm => "warm",
+    Professional => "professional",
+    Candid => "candid",
+    Expressive => "expressive",
+});
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkStyle {
+    #[default]
+    Default,
+    ActionFirst,
+    ClarifyFirst,
+    Structured,
+    Exploratory,
+}
+text_enum!(WorkStyle {
+    Default => "default",
+    ActionFirst => "actionFirst",
+    ClarifyFirst => "clarifyFirst",
+    Structured => "structured",
+    Exploratory => "exploratory",
+});
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ResponseLength {
+    #[default]
+    Default,
+    Concise,
+    Detailed,
+}
+text_enum!(ResponseLength {
+    Default => "default",
+    Concise => "concise",
+    Detailed => "detailed",
+});
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReplyLanguage {
+    #[default]
+    Auto,
+    ZhCn,
+    En,
+}
+text_enum!(ReplyLanguage {
+    Auto => "auto",
+    ZhCn => "zhCn",
+    En => "en",
+});
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EmojiPolicy {
+    #[default]
+    Default,
+    Minimal,
+    Moderate,
+}
+text_enum!(EmojiPolicy {
+    Default => "default",
+    Minimal => "minimal",
+    Moderate => "moderate",
+});
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StyleConfig {
+    pub language_style: LanguageStyle,
+    pub work_style: WorkStyle,
+    pub response_length: ResponseLength,
+    pub reply_language: ReplyLanguage,
+    pub direct_conclusion: bool,
+    pub proactive_critique: bool,
+    pub emoji_policy: EmojiPolicy,
+    pub extra_note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StyleProfile {
+    pub active_pack_id: Option<String>,
+    pub config: StyleConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomStylePack {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub config: StyleConfig,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomStylePackInput {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub config: StyleConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StylePackDeleteImpact {
+    pub pack_id: String,
+    pub name: String,
+    pub used_by_global: bool,
+    pub project_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StylePackDeleteResult {
+    pub deleted_pack_id: String,
+    pub detached_global: bool,
+    pub detached_project_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "mode")]
+pub enum ProjectStyleOverride {
+    Pack {
+        #[serde(rename = "packId")]
+        pack_id: String,
+        #[serde(default)]
+        snapshot: StyleConfig,
+    },
+    Custom {
+        #[serde(default)]
+        config: StyleConfig,
+    },
+}
+
 fn default_true() -> bool {
     true
 }
@@ -244,6 +397,7 @@ pub struct RuntimePreferences {
     pub web_search_mode: WebSearchMode,
     pub default_search_provider_id: Option<String>,
     pub reasoning_summary_mode: ReasoningSummaryMode,
+    pub style_profile: StyleProfile,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,6 +421,7 @@ pub struct RuntimePreferencesPatch {
     #[serde(default)]
     pub clear_default_search_provider: bool,
     pub reasoning_summary_mode: Option<ReasoningSummaryMode>,
+    pub style_profile: Option<StyleProfile>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1055,6 +1210,26 @@ pub struct ChatSendResult {
     pub assistant_message_id: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoredMessageAttachment {
+    pub asset: AssetRecord,
+    pub slice: Option<AssetSliceSelector>,
+    pub selected_for_send: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatRollbackResult {
+    pub conversation_id: String,
+    pub removed_message_ids: Vec<String>,
+    pub restored_content: String,
+    pub restored_sources: Vec<AttachedSearchSource>,
+    pub restored_attachments: Vec<RestoredMessageAttachment>,
+    pub restored_edit_target: Option<ArtifactEditTargetRef>,
+    pub cancelled_proposal_count: u32,
+}
+
 /// Events streamed over the per-request `Channel<ChatEvent>`.
 /// JSON: `{"type":"delta","text":".."}`, `{"type":"usage","inputTokens":1,"outputTokens":2}`,
 /// `{"type":"done"}`, `{"type":"error","error":{"kind":"auth","message":".."}}`.
@@ -1319,6 +1494,7 @@ pub enum ArtifactExportMode {
     Raw,
     SafeStatic,
     Png,
+    Pdf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1347,6 +1523,8 @@ pub struct ArtifactExportInput {
     pub acknowledge_raw_untrusted: bool,
     #[serde(default)]
     pub png_base64: Option<String>,
+    #[serde(default)]
+    pub pdf_html: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1540,6 +1718,8 @@ pub struct Project {
     pub archived: bool,
     pub current_instruction_revision_id: Option<String>,
     pub current_instruction_revision: Option<u32>,
+    #[serde(default)]
+    pub style_override: Option<ProjectStyleOverride>,
     pub created_at: i64,
     pub updated_at: i64,
 }

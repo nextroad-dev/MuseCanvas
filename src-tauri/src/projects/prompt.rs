@@ -52,7 +52,32 @@ pub fn compose_user_instructions(
     conversation_mode: SystemPromptMode,
     conversation_override: Option<&str>,
 ) -> ComposedUserInstructions {
+    compose_user_instructions_with_style(
+        None,
+        global_instructions,
+        None,
+        project_instruction,
+        conversation_mode,
+        conversation_override,
+    )
+}
+
+/// Composes user instructions together with an optional structured style block:
+/// - Global style (when not overridden by project) comes before `global_instructions`.
+/// - Project style override comes after `global_instructions` and before `project_instruction`.
+/// - `Replace` and `Empty` modes suppress both global and project style blocks just like
+///   their corresponding user instruction layers.
+pub fn compose_user_instructions_with_style(
+    global_style: Option<&str>,
+    global_instructions: &str,
+    project_style: Option<&str>,
+    project_instruction: Option<&ProjectInstructionRef>,
+    conversation_mode: SystemPromptMode,
+    conversation_override: Option<&str>,
+) -> ComposedUserInstructions {
+    let g_style = non_blank(global_style);
     let global = non_blank(Some(global_instructions));
+    let p_style = non_blank(project_style);
     let project_text = project_instruction.and_then(|p| non_blank(Some(p.content.as_str())));
     let conv_text = non_blank(conversation_override);
 
@@ -70,7 +95,7 @@ pub fn compose_user_instructions(
             overrode_project_instructions: project_text.is_some(),
         },
         SystemPromptMode::Inherit => {
-            let text = join_non_empty(&[global, project_text]);
+            let text = join_non_empty(&[g_style, global, p_style, project_text]);
             let (rev_id, rev_num) = project_ref_if_active(project_instruction, project_text);
             ComposedUserInstructions {
                 text,
@@ -80,7 +105,7 @@ pub fn compose_user_instructions(
             }
         }
         SystemPromptMode::Append => {
-            let text = join_non_empty(&[global, project_text, conv_text]);
+            let text = join_non_empty(&[g_style, global, p_style, project_text, conv_text]);
             let (rev_id, rev_num) = project_ref_if_active(project_instruction, project_text);
             ComposedUserInstructions {
                 text,

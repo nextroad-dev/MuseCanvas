@@ -46,6 +46,9 @@ pub struct WebFetchSnapshotData {
     pub warnings: Vec<String>,
     pub block_count: usize,
     pub table_count: usize,
+    pub provider_display_name: Option<String>,
+    pub origin_prefix: String,
+    pub query_text: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -67,7 +70,7 @@ pub fn register(registry: &ToolRegistry) -> AppResult<()> {
     registry.register(Arc::new(WebFetchTool::new()))
 }
 
-fn parse_args(arguments: Value) -> AppResult<WebFetchArgs> {
+pub(crate) fn parse_args(arguments: Value) -> AppResult<WebFetchArgs> {
     let args: WebFetchArgs = serde_json::from_value(arguments)
         .map_err(|_| AppError::invalid("web.fetch 参数无效，仅接受 url、cursor、maxChars"))?;
     let trimmed_url = args.url.trim();
@@ -168,12 +171,42 @@ fn build_execution_from_fetched(
         .unwrap_or_else(|| fetched.final_url.clone());
 
     let extracted = extract_document(&fetched.body_bytes, &fetched.content_type, &fallback_title)?;
+    build_execution_from_extracted(
+        extracted,
+        &fetched.final_url,
+        fetched.retrieved_at,
+        cursor,
+        max_chars,
+        "staticHttpFetch",
+        "网页正文抓取",
+        "web_fetch",
+        "已读取网页",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_execution_from_extracted(
+    extracted: super::web_fetch_html::ExtractedDocument,
+    final_url: &str,
+    retrieved_at: i64,
+    cursor: Option<&str>,
+    max_chars: Option<usize>,
+    retrieval_mode: &str,
+    provider_display_name: &str,
+    origin_prefix: &str,
+    summary_verb: &str,
+) -> AppResult<WebFetchExecution> {
+    let fallback_title = url::Url::parse(final_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .unwrap_or_else(|| final_url.to_owned());
+
     let effective_max = max_chars.unwrap_or(DEFAULT_MAX_CHARS);
     let page = paginate_document(&extracted, cursor, Some(effective_max))?;
 
-    let (canonical_url, domain) = match validate_and_canonicalize(&fetched.final_url) {
+    let (canonical_url, domain) = match validate_and_canonicalize(final_url) {
         Some(v) => (v.canonical_url, v.domain),
-        None => (fetched.final_url.clone(), fallback_title.clone()),
+        None => (final_url.to_owned(), fallback_title),
     };
 
     let warnings_display = if page.warnings.is_empty() {
@@ -189,6 +222,7 @@ fn build_execution_from_fetched(
          Title: {title}\n\
          Final URL: {final_url}\n\
          Domain: {domain}\n\
+         Retrieval Mode: {retrieval_mode}\n\
          Snippet Basis: webPageBody\n\
          Content Version: {version}\n\
          Blocks Returned: {start}..{end} of {total_blocks} (Tables: {tables})\n\
@@ -200,8 +234,9 @@ fn build_execution_from_fetched(
          {body}\n\
          <<<END_UNTRUSTED_WEB_PAGE_DATA>>>",
         title = page.title,
-        final_url = fetched.final_url,
+        final_url = final_url,
         domain = domain,
+        retrieval_mode = retrieval_mode,
         version = page.content_version,
         start = page.start_index + 1,
         end = page.end_index,
@@ -215,12 +250,12 @@ fn build_execution_from_fetched(
 
     let summary = if page.truncated {
         format!(
-            "已读取网页「{}」({}，共 {} 块，当前已返回至第 {} 块，可继续翻页)",
+            "{summary_verb}「{}」({}，共 {} 块，当前已返回至第 {} 块，可继续翻页)",
             page.title, domain, page.block_count, page.end_index
         )
     } else {
         format!(
-            "已读取网页「{}」({}，共 {} 块，{} 张表格)",
+            "{summary_verb}「{}」({}，共 {} 块，{} 张表格)",
             page.title, domain, page.block_count, page.table_count
         )
     };
@@ -239,18 +274,21 @@ fn build_execution_from_fetched(
 
     let snapshot = WebFetchSnapshotData {
         title: page.title,
-        final_url: fetched.final_url,
+        final_url: final_url.to_owned(),
         canonical_url,
         domain,
         snippet: page.snippet,
         snippet_basis: SnippetBasis::WebPageBody,
-        retrieved_at: fetched.retrieved_at,
+        retrieved_at,
         content_version: page.content_version,
         truncated: page.truncated,
         next_cursor: page.next_cursor,
         warnings: page.warnings,
         block_count: page.block_count,
         table_count: page.table_count,
+        provider_display_name: Some(provider_display_name.to_owned()),
+        origin_prefix: origin_prefix.to_owned(),
+        query_text: None,
     };
 
     Ok(WebFetchExecution { output, snapshot })

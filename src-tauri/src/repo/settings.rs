@@ -3,7 +3,7 @@
 use super::non_empty;
 use crate::contract::{
     AppError, AppResult, ReasoningSummaryMode, RuntimePreferences, RuntimePreferencesPatch,
-    SettingEntry, WebSearchMode,
+    SettingEntry, StyleProfile, WebSearchMode,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::BTreeSet;
@@ -19,6 +19,7 @@ pub const KEY_WEB_SEARCH_ENABLED: &str = "web.search.enabled";
 pub const KEY_WEB_SEARCH_MODE: &str = "web.search.mode";
 pub const KEY_DEFAULT_SEARCH_PROVIDER_ID: &str = "web.search.defaultProviderId";
 pub const KEY_REASONING_SUMMARY_MODE: &str = "agent.reasoningSummaryMode";
+pub const KEY_STYLE_PROFILE: &str = "agent.styleProfile";
 
 pub const ARTIFACT_TOOLS: &[&str] = &[
     "artifact.list",
@@ -116,6 +117,9 @@ pub fn get_runtime_preferences(conn: &Connection) -> AppResult<RuntimePreference
             .unwrap_or(ReasoningSummaryMode::Concise),
         None => ReasoningSummaryMode::Concise,
     };
+    let style_profile = get(conn, KEY_STYLE_PROFILE)?
+        .and_then(|raw| serde_json::from_str::<StyleProfile>(&raw).ok())
+        .unwrap_or_default();
     Ok(RuntimePreferences {
         global_instructions,
         context_budget_tokens,
@@ -128,6 +132,7 @@ pub fn get_runtime_preferences(conn: &Connection) -> AppResult<RuntimePreference
         web_search_mode,
         default_search_provider_id,
         reasoning_summary_mode,
+        style_profile,
     })
 }
 
@@ -283,6 +288,11 @@ pub fn update_runtime_preferences(
 
     if let Some(mode) = patch.reasoning_summary_mode {
         set(&tx, KEY_REASONING_SUMMARY_MODE, mode.as_str())?;
+    }
+
+    if let Some(ref style_profile) = patch.style_profile {
+        let validated = crate::style::validate_profile(&tx, style_profile)?;
+        set(&tx, KEY_STYLE_PROFILE, &serde_json::to_string(&validated)?)?;
     }
 
     tx.commit()?;

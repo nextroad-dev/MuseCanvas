@@ -489,6 +489,33 @@ pub fn reject_proposal(conn: &Connection, proposal_id: &str) -> AppResult<Memory
     get_proposal(conn, proposal_id)
 }
 
+/// Deletes pending memory proposals linked to truncated messages in `conversation_id`.
+/// Already-confirmed user memories are intentionally preserved.
+pub fn delete_pending_proposals_for_messages(
+    conn: &Connection,
+    conversation_id: &str,
+    message_ids: &[String],
+) -> AppResult<usize> {
+    if message_ids.is_empty() {
+        return Ok(0);
+    }
+    let placeholders = std::iter::repeat_n("?", message_ids.len())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "DELETE FROM memory_proposals
+         WHERE conversation_id = ?1
+           AND status = 'pending'
+           AND message_id IN ({placeholders})"
+    );
+    let mut values: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(message_ids.len() + 1);
+    values.push(&conversation_id);
+    for id in message_ids {
+        values.push(id);
+    }
+    Ok(conn.execute(&sql, values.as_slice())?)
+}
+
 fn push_unique_candidate(
     out: &mut Vec<(MemoryCategory, String)>,
     category: MemoryCategory,

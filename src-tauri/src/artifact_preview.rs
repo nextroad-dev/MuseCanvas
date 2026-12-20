@@ -30,12 +30,32 @@ pub const ARTIFACT_PREVIEW_SCHEME: &str = "musecanvas-artifact";
 /// resources are allowed on purpose (user-approved); same-origin access is not.
 pub const ARTIFACT_PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' https:; style-src 'unsafe-inline' https:; img-src https: data: blob:; font-src https: data:; media-src https: data: blob:; connect-src https:; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
 
+/// Strict zero-script, zero-network CSP used exclusively for offline PDF print rendering.
+pub const ARTIFACT_STATIC_PRINT_CSP: &str = "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src 'none'; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
+
 const MAX_ENTRIES: usize = 64;
 const MAX_HTML_BYTES: usize = 8 * 1024 * 1024;
+const MAX_STATIC_PRINT_HTML_BYTES: usize = 24 * 1024 * 1024;
 const ENTRY_TTL: Duration = Duration::from_secs(30 * 60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryPolicy {
+    Preview,
+    StaticPrint,
+}
+
+impl EntryPolicy {
+    fn csp(self) -> &'static str {
+        match self {
+            Self::Preview => ARTIFACT_PREVIEW_CSP,
+            Self::StaticPrint => ARTIFACT_STATIC_PRINT_CSP,
+        }
+    }
+}
 
 struct Entry {
     html: String,
+    policy: EntryPolicy,
     created_at: Instant,
 }
 
@@ -47,10 +67,29 @@ pub struct Registry {
 
 impl Registry {
     pub fn register(&mut self, html: String, now: Instant) -> AppResult<String> {
+        self.register_with_policy(html, EntryPolicy::Preview, MAX_HTML_BYTES, now)
+    }
+
+    pub fn register_static_print(&mut self, html: String, now: Instant) -> AppResult<String> {
+        self.register_with_policy(
+            html,
+            EntryPolicy::StaticPrint,
+            MAX_STATIC_PRINT_HTML_BYTES,
+            now,
+        )
+    }
+
+    fn register_with_policy(
+        &mut self,
+        html: String,
+        policy: EntryPolicy,
+        max_bytes: usize,
+        now: Instant,
+    ) -> AppResult<String> {
         if html.trim().is_empty() {
             return Err(AppError::invalid("预览内容为空。"));
         }
-        if html.len() > MAX_HTML_BYTES {
+        if html.len() > max_bytes {
             return Err(AppError::invalid("预览内容过大，无法在内存中预览。"));
         }
         self.prune_expired(now);
@@ -62,6 +101,7 @@ impl Registry {
             id.clone(),
             Entry {
                 html,
+                policy,
                 created_at: now,
             },
         );
@@ -84,8 +124,14 @@ impl Registry {
         let Some(id) = id_from_uri(request.uri()) else {
             return text_response(StatusCode::NOT_FOUND, "not found");
         };
-        match self.lookup(&id, now) {
-            Some(html) => build_response(StatusCode::OK, html.into_bytes(), "text/html; charset=utf-8"),
+        self.prune_expired(now);
+        match self.entries.get(&id) {
+            Some(entry) => build_response_with_csp(
+                StatusCode::OK,
+                entry.html.as_bytes().to_vec(),
+                "text/html; charset=utf-8",
+                entry.policy.csp(),
+            ),
             None => text_response(StatusCode::NOT_FOUND, "not found"),
         }
     }
@@ -122,6 +168,11 @@ fn with_registry<T>(f: impl FnOnce(&mut Registry) -> T) -> AppResult<T> {
 /// Registers a preview document and returns the id used by the preview URL.
 pub fn register(html: String) -> AppResult<String> {
     with_registry(|registry| registry.register(html, Instant::now()))?
+}
+
+/// Registers an offline, zero-script print document for temporary PDF rendering.
+pub fn register_static_print(html: String) -> AppResult<String> {
+    with_registry(|registry| registry.register_static_print(html, Instant::now()))?
 }
 
 /// Address the preview iframe must load for `id` on the current platform.
@@ -165,10 +216,19 @@ fn id_from_uri(uri: &Uri) -> Option<String> {
 }
 
 fn build_response(status: StatusCode, body: Vec<u8>, content_type: &'static str) -> Response<Vec<u8>> {
+    build_response_with_csp(status, body, content_type, ARTIFACT_PREVIEW_CSP)
+}
+
+fn build_response_with_csp(
+    status: StatusCode,
+    body: Vec<u8>,
+    content_type: &'static str,
+    csp: &'static str,
+) -> Response<Vec<u8>> {
     Response::builder()
         .status(status)
         .header("content-type", content_type)
-        .header("content-security-policy", ARTIFACT_PREVIEW_CSP)
+        .header("content-security-policy", csp)
         .header("x-content-type-options", "nosniff")
         .header("referrer-policy", "no-referrer")
         .header("cache-control", "no-store")
@@ -219,6 +279,28 @@ mod tests {
         assert_eq!(header_value(&response, "x-content-type-options"), "nosniff");
         assert_eq!(header_value(&response, "referrer-policy"), "no-referrer");
         assert_eq!(header_value(&response, "cache-control"), "no-store");
+    }
+
+    #[test]
+    fn static_print_document_is_served_with_strict_zero_script_csp() {
+        let mut registry = Registry::default();
+        let now = Instant::now();
+        let html = "<!doctype html><html><body><h1>报告</h1></body></html>".to_owned();
+        let id = registry.register_static_print(html.clone(), now).expect("registers");
+
+        let response = registry.respond(
+            &request(Method::GET, &format!("musecanvas-artifact://localhost/{id}")),
+            now,
+        );
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.body(), html.as_bytes());
+        assert_eq!(
+            header_value(&response, "content-security-policy"),
+            ARTIFACT_STATIC_PRINT_CSP
+        );
+        assert!(header_value(&response, "content-security-policy").contains("script-src 'none'"));
+        assert!(header_value(&response, "content-security-policy").contains("connect-src 'none'"));
     }
 
     #[test]

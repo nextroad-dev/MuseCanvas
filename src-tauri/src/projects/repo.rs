@@ -13,7 +13,7 @@ use crate::contract::{
     AppError, AppResult, AssetKind, AssetParseStatus, AssetRecord, AssetSliceSelector,
     ArtifactType, Conversation, LibraryArtifactItem, Project, ProjectAssetBinding,
     ProjectDeleteImpact, ProjectDeleteResult, ProjectDetail, ProjectInstructionRevision,
-    ProjectSummary, SystemPromptMode, ToolApprovalPolicy,
+    ProjectStyleOverride, ProjectSummary, SystemPromptMode, ToolApprovalPolicy,
 };
 use crate::repo::{new_id, now_ms};
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -71,6 +71,10 @@ fn validate_instructions(content: &str) -> AppResult<()> {
 fn project_from_row(row: &Row<'_>) -> rusqlite::Result<Project> {
     let archived_int: i64 = row.get(4)?;
     let rev_num: Option<i64> = row.get(6)?;
+    let raw_style_override: Option<String> = row.get(7)?;
+    let style_override = raw_style_override
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<ProjectStyleOverride>(raw).ok());
     Ok(Project {
         id: row.get(0)?,
         name: row.get(1)?,
@@ -79,8 +83,9 @@ fn project_from_row(row: &Row<'_>) -> rusqlite::Result<Project> {
         archived: archived_int != 0,
         current_instruction_revision_id: row.get(5)?,
         current_instruction_revision: rev_num.and_then(|v| u32::try_from(v).ok()),
-        created_at: row.get(7)?,
-        updated_at: row.get(8)?,
+        style_override,
+        created_at: row.get(8)?,
+        updated_at: row.get(9)?,
     })
 }
 
@@ -125,7 +130,7 @@ fn conversation_from_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
 pub fn list(conn: &Connection, include_archived: bool) -> AppResult<Vec<ProjectSummary>> {
     let sql = if include_archived {
         "SELECT p.id, p.name, p.description, p.icon, p.archived, p.current_instruction_revision_id,
-                r.revision, p.created_at, p.updated_at,
+                r.revision, p.style_override_json, p.created_at, p.updated_at,
                 (SELECT COUNT(*) FROM conversations c WHERE c.project_id = p.id),
                 (SELECT COUNT(*) FROM artifacts a JOIN conversations c ON c.id = a.conversation_id WHERE c.project_id = p.id),
                 (SELECT COUNT(*) FROM project_assets pa WHERE pa.project_id = p.id)
@@ -134,7 +139,7 @@ pub fn list(conn: &Connection, include_archived: bool) -> AppResult<Vec<ProjectS
          ORDER BY p.archived ASC, p.updated_at DESC, p.id DESC"
     } else {
         "SELECT p.id, p.name, p.description, p.icon, p.archived, p.current_instruction_revision_id,
-                r.revision, p.created_at, p.updated_at,
+                r.revision, p.style_override_json, p.created_at, p.updated_at,
                 (SELECT COUNT(*) FROM conversations c WHERE c.project_id = p.id),
                 (SELECT COUNT(*) FROM artifacts a JOIN conversations c ON c.id = a.conversation_id WHERE c.project_id = p.id),
                 (SELECT COUNT(*) FROM project_assets pa WHERE pa.project_id = p.id)
@@ -146,9 +151,9 @@ pub fn list(conn: &Connection, include_archived: bool) -> AppResult<Vec<ProjectS
     let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map([], |row| {
         let project = project_from_row(row)?;
-        let convs: i64 = row.get(9)?;
-        let arts: i64 = row.get(10)?;
-        let assets: i64 = row.get(11)?;
+        let convs: i64 = row.get(10)?;
+        let arts: i64 = row.get(11)?;
+        let assets: i64 = row.get(12)?;
         Ok(ProjectSummary {
             project,
             conversation_count: u32::try_from(convs.max(0)).unwrap_or(u32::MAX),
@@ -162,7 +167,7 @@ pub fn list(conn: &Connection, include_archived: bool) -> AppResult<Vec<ProjectS
 pub fn get_project(conn: &Connection, project_id: &str) -> AppResult<Project> {
     conn.query_row(
         "SELECT p.id, p.name, p.description, p.icon, p.archived, p.current_instruction_revision_id,
-                r.revision, p.created_at, p.updated_at
+                r.revision, p.style_override_json, p.created_at, p.updated_at
          FROM projects p
          LEFT JOIN project_instruction_revisions r ON r.id = p.current_instruction_revision_id
          WHERE p.id = ?1",
@@ -293,6 +298,30 @@ pub fn set_archived(conn: &Connection, project_id: &str, archived: bool) -> AppR
     let affected = conn.execute(
         "UPDATE projects SET archived = ?1, updated_at = ?2 WHERE id = ?3",
         params![if archived { 1 } else { 0 }, now, project_id],
+    )?;
+    if affected == 0 {
+        return Err(AppError::not_found(format!("project {project_id} not found")));
+    }
+    get_project(conn, project_id)
+}
+
+/// Sets or clears (`None` = inherit global) the project-level style override.
+pub fn update_style_override(
+    conn: &Connection,
+    project_id: &str,
+    style_override: Option<&ProjectStyleOverride>,
+) -> AppResult<Project> {
+    let serialized = match style_override {
+        Some(ov) => {
+            let validated = crate::style::validate_project_override(conn, ov)?;
+            Some(serde_json::to_string(&validated)?)
+        }
+        None => None,
+    };
+    let now = now_ms();
+    let affected = conn.execute(
+        "UPDATE projects SET style_override_json = ?1, updated_at = ?2 WHERE id = ?3",
+        params![serialized, now, project_id],
     )?;
     if affected == 0 {
         return Err(AppError::not_found(format!("project {project_id} not found")));

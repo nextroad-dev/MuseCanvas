@@ -42,15 +42,27 @@ pub fn settings(c: &Connection, session: Option<&str>, value: Option<bool>) -> A
     })
 }
 pub fn injection_allowed(c: &Connection, id: &str) -> bool {
-    c.query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM private_sessions WHERE id=?)",
-        [id],
-        |r| r.get(0),
-    )
-    .unwrap_or(false)
+    learning_allowed(c, id)
 }
 pub fn learning_allowed(c: &Connection, id: &str) -> bool {
     c.query_row("SELECT enabled AND NOT EXISTS(SELECT 1 FROM private_sessions WHERE id=?) FROM smart_settings",[id],|r|r.get(0)).unwrap_or(false)
+}
+
+/// Ensures an edited user message is marked eligible for background learning when
+/// smart learning is currently enabled for this non-private conversation.
+pub fn ensure_user_eligible(
+    c: &Connection,
+    conversation_id: &str,
+    user_message_id: &str,
+) -> AppResult<()> {
+    c.execute(
+        "INSERT OR IGNORE INTO eligible_users(id)
+         SELECT ?1
+         WHERE (SELECT enabled FROM smart_settings) = 1
+           AND NOT EXISTS (SELECT 1 FROM private_sessions WHERE id = ?2)",
+        params![user_message_id, conversation_id],
+    )?;
+    Ok(())
 }
 fn any(s: &str, keys: &[&str]) -> bool {
     keys.iter().any(|k| s.contains(k))
@@ -476,9 +488,11 @@ mod memory_tests {
             [],
         )
         .unwrap();
-        assert!(injection_allowed(&c, "s"));
+        assert!(!injection_allowed(&c, "s"));
         assert!(!learning_allowed(&c, "s"));
         settings(&c, None, Some(true)).unwrap();
+        assert!(injection_allowed(&c, "s"));
+        assert!(learning_allowed(&c, "s"));
         turn(&c, "a");
         c
     }
@@ -517,7 +531,7 @@ mod memory_tests {
         apply(&c, "b", prepare(&c, "b").unwrap(), ADD).unwrap();
         crate::backup::snapshot::scrub_snapshot_db(&c).unwrap();
         assert!(changes(&c, "s").unwrap().is_empty());
-        assert!(injection_allowed(&c, "s"));
+        assert!(!injection_allowed(&c, "s"));
         assert!(!learning_allowed(&c, "s"));
         assert!(memory::list(&c).unwrap().is_empty());
     }
@@ -556,8 +570,11 @@ mod memory_tests {
         assert_eq!(prepare(&c, "c").unwrap().items.len(), 1);
         settings(&c, None, Some(false)).unwrap();
         assert!(!learning_allowed(&c, "s"));
-        assert!(injection_allowed(&c, "s"));
+        assert!(!injection_allowed(&c, "s"));
         assert!(prepare(&c, "c").is_err());
+        settings(&c, None, Some(true)).unwrap();
+        assert!(injection_allowed(&c, "s"));
+        assert!(learning_allowed(&c, "s"));
         settings(&c, Some("s"), Some(true)).unwrap();
         assert!(!injection_allowed(&c, "s"));
         assert!(!learning_allowed(&c, "s"));

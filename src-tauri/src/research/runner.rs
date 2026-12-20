@@ -20,7 +20,9 @@ use crate::contract::{
     SourceVerificationStatus, ThinkingSetting, WebSearchResult,
 };
 use crate::provider::{ChatMessage, ChatRequest, ProviderAdapter};
-use crate::projects::prompt::{compose_user_instructions, ProjectInstructionRef};
+use crate::projects::prompt::{
+    compose_user_instructions, compose_user_instructions_with_style, ProjectInstructionRef,
+};
 use crate::repo;
 use crate::research::{
     begin_batch_dispatch, compute_query_hash, finish_batch, get_run, get_run_detail,
@@ -613,10 +615,41 @@ fn prepare_generation(
                 "当前模型不支持系统指令，无法携带项目/全局指令；请在会话指令中改为「不使用指令」，或清除对应指令，或切换已验证支持系统指令的模型。",
             ));
         }
+        let system = if capabilities.system_instruction == CapabilityState::Supported {
+            let project_style_override = conversation
+                .project_id
+                .as_deref()
+                .and_then(|project_id| crate::projects::repo::get_project(c, project_id).ok())
+                .and_then(|project| project.style_override);
+            let resolved_style = crate::style::resolve_effective_style(
+                c,
+                &prefs.style_profile,
+                project_style_override.as_ref(),
+            );
+            let style_block = crate::style::render_style_instructions(
+                &resolved_style.config,
+                resolved_style.scope,
+            );
+            let (global_style, project_style) = match resolved_style.scope {
+                crate::style::StyleScope::Global => (style_block.as_deref(), None),
+                crate::style::StyleScope::Project => (None, style_block.as_deref()),
+            };
+            compose_user_instructions_with_style(
+                global_style,
+                &prefs.global_instructions,
+                project_style,
+                project_instruction.as_ref(),
+                conversation.system_prompt_mode,
+                conversation.system_prompt_override.as_deref(),
+            )
+            .text
+        } else {
+            composed.text
+        };
         let model = repo::model::get(c, model_id)?;
         Ok(PreparedGeneration {
             remote_model_id: model.remote_id,
-            system: composed.text,
+            system,
             reasoning_summary: prefs.reasoning_summary_mode,
             project_instruction_revision_id: composed.project_instruction_revision_id,
             project_instruction_revision: composed.project_instruction_revision,

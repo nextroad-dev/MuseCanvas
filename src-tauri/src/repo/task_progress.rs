@@ -7,9 +7,17 @@
 use super::{expect_affected, map_constraint, new_id, now_ms, text_enum_col};
 use crate::contract::{
     AppError, AppResult, ConversationTask, TaskProgressStep, TaskResumeContext, TaskStepStatus,
-    ToolCallStatus,
 };
 use rusqlite::{params, Connection, OptionalExtension, Row};
+use std::collections::HashSet;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepStatusUpdate {
+    pub seq: u32,
+    pub status: TaskStepStatus,
+    pub detail: Option<String>,
+    pub side_effect_committed: Option<bool>,
+}
 
 pub const MAX_TITLE_CHARS: usize = 120;
 pub const MAX_STEP_CHARS: usize = 120;
@@ -125,25 +133,28 @@ fn compute_aggregate_status(steps: &[TaskProgressStep]) -> TaskStepStatus {
     if steps.is_empty() {
         return TaskStepStatus::Pending;
     }
-    if steps.iter().all(|s| s.status == TaskStepStatus::Completed) {
-        return TaskStepStatus::Completed;
-    }
-    if steps.iter().any(|s| s.status == TaskStepStatus::Failed) {
-        return TaskStepStatus::Failed;
-    }
     if steps.iter().any(|s| s.status == TaskStepStatus::Running) {
         return TaskStepStatus::Running;
     }
-    if steps.iter().any(|s| s.status == TaskStepStatus::Pending)
-        && steps.iter().any(|s| s.status == TaskStepStatus::Completed)
-    {
-        return TaskStepStatus::Running;
+    let has_pending = steps.iter().any(|s| s.status == TaskStepStatus::Pending);
+    if has_pending {
+        return if steps.iter().all(|s| s.status == TaskStepStatus::Pending) {
+            TaskStepStatus::Pending
+        } else {
+            TaskStepStatus::Running
+        };
     }
     if steps
         .iter()
         .any(|s| s.status == TaskStepStatus::Interrupted)
     {
         return TaskStepStatus::Interrupted;
+    }
+    if steps.iter().any(|s| s.status == TaskStepStatus::Failed) {
+        return TaskStepStatus::Failed;
+    }
+    if steps.iter().any(|s| s.status == TaskStepStatus::Completed) {
+        return TaskStepStatus::Completed;
     }
     if steps.iter().any(|s| s.status == TaskStepStatus::Cancelled) {
         return TaskStepStatus::Cancelled;
@@ -182,6 +193,7 @@ pub fn create_or_replace_plan(
     assistant_message_id: Option<&str>,
     title: &str,
     step_titles: &[String],
+    active_step: Option<u32>,
 ) -> AppResult<ConversationTask> {
     if has_active_research_run(conn, conversation_id)? {
         return Err(AppError::invalid(
@@ -193,6 +205,14 @@ pub fn create_or_replace_plan(
         return Err(AppError::invalid(format!(
             "steps must contain between 1 and {MAX_STEPS} items"
         )));
+    }
+    if let Some(active) = active_step {
+        if active == 0 || (active as usize) > step_titles.len() {
+            return Err(AppError::invalid(format!(
+                "activeStep must be between 1 and {}",
+                step_titles.len()
+            )));
+        }
     }
     let validated_steps: Vec<String> = step_titles
         .iter()
@@ -240,11 +260,16 @@ pub fn create_or_replace_plan(
     for (idx, step_title) in validated_steps.iter().enumerate() {
         let step_id = new_id();
         let seq = (idx + 1) as i64;
+        let initial_status = if active_step == Some((idx + 1) as u32) {
+            TaskStepStatus::Running.as_str()
+        } else {
+            TaskStepStatus::Pending.as_str()
+        };
         tx.execute(
             "INSERT INTO conversation_task_steps
                (id, task_id, seq, title, status, detail, tool_call_id, side_effect_committed, updated_at)
-             VALUES (?1, ?2, ?3, ?4, 'pending', NULL, NULL, 0, ?5)",
-            params![step_id, task_id, seq, step_title, now],
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, 0, ?6)",
+            params![step_id, task_id, seq, step_title, initial_status, now],
         )?;
     }
 
@@ -288,121 +313,148 @@ pub fn get_active_for_conversation(
     task_id.map(|id| hydrate_task(conn, &id)).transpose()
 }
 
-/// Applies a real tool lifecycle event to the conversation's active task checklist.
-/// Idempotent for duplicate `(tool_call_id, status)` events.
-#[allow(clippy::too_many_arguments)]
-pub fn apply_tool_event(
+fn find_updatable_for_conversation(
     conn: &Connection,
     conversation_id: &str,
-    request_id: &str,
-    tool_call_id: &str,
-    tool_name: &str,
-    status: ToolCallStatus,
-    summary: &str,
-    side_effect_committed: bool,
-) -> AppResult<Option<ConversationTask>> {
-    if tool_name == "task.plan" {
-        return get_active_for_conversation(conn, conversation_id);
+) -> AppResult<ConversationTask> {
+    let latest_id: Option<String> = conn
+        .query_row(
+            "SELECT id FROM conversation_tasks
+             WHERE conversation_id = ?1
+             ORDER BY updated_at DESC, id DESC
+             LIMIT 1",
+            [conversation_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(task_id) = latest_id else {
+        return Err(AppError::invalid(
+            "当前会话没有任务清单，请先调用 task.plan 创建任务计划",
+        ));
+    };
+    let task = hydrate_task(conn, &task_id)?;
+    if matches!(
+        task.status,
+        TaskStepStatus::Completed | TaskStepStatus::Cancelled
+    ) {
+        return Err(AppError::invalid(
+            "当前会话没有进行中的任务清单，请先调用 task.plan 创建新的任务计划",
+        ));
     }
-    let Some(mut task) = get_active_for_conversation(conn, conversation_id)? else {
-        return Ok(None);
+    Ok(task)
+}
+
+/// Explicitly updates one or more steps on a conversation task as requested by the Agent.
+/// `side_effect_committed` is monotonic (once `true`, never cleared back to `false`).
+pub fn update_steps(
+    conn: &Connection,
+    conversation_id: &str,
+    request_id: Option<&str>,
+    task_id: Option<&str>,
+    updates: &[StepStatusUpdate],
+) -> AppResult<ConversationTask> {
+    if updates.is_empty() || updates.len() > MAX_STEPS {
+        return Err(AppError::invalid(format!(
+            "updates must contain between 1 and {MAX_STEPS} items"
+        )));
+    }
+    let mut seen_seqs = HashSet::with_capacity(updates.len());
+    for update in updates {
+        if !seen_seqs.insert(update.seq) {
+            return Err(AppError::invalid(format!(
+                "duplicate step seq {} in updates",
+                update.seq
+            )));
+        }
+        if update.status == TaskStepStatus::Interrupted {
+            return Err(AppError::invalid(
+                "interrupted status is managed by the system and cannot be set directly",
+            ));
+        }
+    }
+
+    let mut task = match task_id {
+        Some(id) => {
+            let trimmed = id.trim();
+            if trimmed.is_empty() {
+                return Err(AppError::invalid("taskId must not be empty"));
+            }
+            let hydrated = hydrate_task(conn, trimmed)?;
+            if hydrated.conversation_id != conversation_id {
+                return Err(AppError::not_found(format!("task {trimmed} not found")));
+            }
+            if matches!(
+                hydrated.status,
+                TaskStepStatus::Completed | TaskStepStatus::Cancelled
+            ) {
+                return Err(AppError::invalid(
+                    "该任务已结束，无法继续更新；如需新计划请调用 task.plan",
+                ));
+            }
+            hydrated
+        }
+        None => find_updatable_for_conversation(conn, conversation_id)?,
     };
 
-    let detail_opt = {
-        let trimmed = summary.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(truncate_chars(trimmed, MAX_DETAIL_CHARS))
+    for update in updates {
+        if update.seq == 0 || update.seq > task.total_count {
+            return Err(AppError::invalid(format!(
+                "step seq {} out of range (1..={})",
+                update.seq, task.total_count
+            )));
         }
-    };
+    }
 
-    let (target_status, target_detail) = match status {
-        ToolCallStatus::Running => (TaskStepStatus::Running, detail_opt),
-        ToolCallStatus::AwaitingApproval => (TaskStepStatus::Running, Some("等待授权".to_owned())),
-        ToolCallStatus::Completed => (TaskStepStatus::Completed, detail_opt),
-        ToolCallStatus::Failed => (TaskStepStatus::Failed, detail_opt),
-        ToolCallStatus::Cancelled | ToolCallStatus::Rejected => {
-            (TaskStepStatus::Cancelled, detail_opt)
-        }
-    };
+    let now = now_ms();
+    let tx = conn.unchecked_transaction()?;
 
-    let matched_idx = task
-        .steps
-        .iter()
-        .position(|s| s.tool_call_id.as_deref() == Some(tool_call_id));
-
-    if let Some(idx) = matched_idx {
-        let step = &task.steps[idx];
-        let next_committed = step.side_effect_committed || side_effect_committed;
-        if step.status == target_status && step.side_effect_committed == next_committed {
-            // Strictly idempotent: duplicate status events do not mutate state.
-            return Ok(Some(task));
-        }
-        let now = now_ms();
-        let next_detail = target_detail.or_else(|| step.detail.clone());
-        conn.execute(
+    for update in updates {
+        let Some(step) = task.steps.iter_mut().find(|s| s.seq == update.seq) else {
+            return Err(AppError::invalid(format!(
+                "step seq {} not found in task",
+                update.seq
+            )));
+        };
+        let next_detail = match update.detail.as_deref() {
+            None => step.detail.clone(),
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(truncate_chars(trimmed, MAX_DETAIL_CHARS))
+                }
+            }
+        };
+        let next_committed = step.side_effect_committed || update.side_effect_committed.unwrap_or(false);
+        tx.execute(
             "UPDATE conversation_task_steps
              SET status = ?1, detail = ?2, side_effect_committed = ?3, updated_at = ?4
              WHERE id = ?5",
             params![
-                target_status.as_str(),
+                update.status.as_str(),
                 next_detail,
                 if next_committed { 1i64 } else { 0i64 },
                 now,
                 step.id
             ],
         )?;
-        task.steps[idx].status = target_status;
-        task.steps[idx].detail = next_detail;
-        task.steps[idx].side_effect_committed = next_committed;
-        task.steps[idx].updated_at = now;
-    } else {
-        // Bind unmatched tool_call_id to the first running step, or the next pending step.
-        let bind_idx = task
-            .steps
-            .iter()
-            .position(|s| s.status == TaskStepStatus::Running && s.tool_call_id.is_none())
-            .or_else(|| {
-                task.steps
-                    .iter()
-                    .position(|s| s.status == TaskStepStatus::Pending)
-            });
-        let Some(idx) = bind_idx else {
-            return Ok(Some(task));
-        };
-        let now = now_ms();
-        let step_id = task.steps[idx].id.clone();
-        let next_committed = task.steps[idx].side_effect_committed || side_effect_committed;
-        conn.execute(
-            "UPDATE conversation_task_steps
-             SET status = ?1, detail = ?2, tool_call_id = ?3, side_effect_committed = ?4, updated_at = ?5
-             WHERE id = ?6",
-            params![
-                target_status.as_str(),
-                target_detail,
-                tool_call_id,
-                if next_committed { 1i64 } else { 0i64 },
-                now,
-                step_id
-            ],
-        )?;
-        task.steps[idx].status = target_status;
-        task.steps[idx].detail = target_detail;
-        task.steps[idx].tool_call_id = Some(tool_call_id.to_owned());
-        task.steps[idx].side_effect_committed = next_committed;
-        task.steps[idx].updated_at = now;
+        step.status = update.status;
+        step.detail = next_detail;
+        step.side_effect_committed = next_committed;
+        step.updated_at = now;
     }
 
     let next_task_status = compute_aggregate_status(&task.steps);
-    let now = now_ms();
-    conn.execute(
+    let next_request_id = request_id.or(task.request_id.as_deref());
+    tx.execute(
         "UPDATE conversation_tasks
          SET status = ?1, request_id = ?2, updated_at = ?3
          WHERE id = ?4",
-        params![next_task_status.as_str(), request_id, now, task.id],
+        params![next_task_status.as_str(), next_request_id, now, task.id],
     )?;
-    Ok(Some(hydrate_task(conn, &task.id)?))
+    tx.commit()?;
+    hydrate_task(conn, &task.id)
 }
 
 /// Finalizes an active task linked to `request_id` when the chat request ends.
@@ -434,6 +486,13 @@ pub fn mark_request_finished(
     let now = now_ms();
     let tx = conn.unchecked_transaction()?;
 
+    let has_unfinished_steps = task.steps.iter().any(|s| {
+        matches!(
+            s.status,
+            TaskStepStatus::Pending | TaskStepStatus::Running | TaskStepStatus::Interrupted
+        )
+    });
+
     let next_status = if cancelled {
         tx.execute(
             "UPDATE conversation_task_steps
@@ -450,12 +509,8 @@ pub fn mark_request_finished(
             params![now, task_id],
         )?;
         TaskStepStatus::Failed
-    } else if task
-        .steps
-        .iter()
-        .all(|s| s.status == TaskStepStatus::Completed)
-    {
-        TaskStepStatus::Completed
+    } else if !has_unfinished_steps {
+        compute_aggregate_status(&task.steps)
     } else {
         tx.execute(
             "UPDATE conversation_task_steps
@@ -610,6 +665,10 @@ pub fn prepare_resume(
         lines.push(String::new());
     }
 
+    lines.push(format!(
+        "当前任务清单已保留（任务 ID：{}），继续推进时请直接调用 task.update 按步骤编号更新状态，无需重新调用 task.plan 覆盖已有进度。",
+        task.id
+    ));
     lines.push("后续需要调用工具时，仍按当前会话授权策略执行。".to_owned());
     let resume_prompt = lines.join("\n");
 
@@ -628,12 +687,53 @@ pub fn prepare_resume(
     })
 }
 
+/// Returns `true` when the conversation currently has an actively executing `research_runs` row.
+pub fn has_running_research_run(conn: &Connection, conversation_id: &str) -> AppResult<bool> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM research_runs
+             WHERE conversation_id = ?1
+               AND stage IN ('searching', 'synthesizing', 'generating')
+             LIMIT 1",
+            [conversation_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(exists.is_some())
+}
+
 pub fn dismiss_task(conn: &Connection, conversation_id: &str, task_id: &str) -> AppResult<()> {
     let n = conn.execute(
         "DELETE FROM conversation_tasks WHERE id = ?1 AND conversation_id = ?2",
         params![task_id, conversation_id],
     )?;
     expect_affected(n, "task", task_id)
+}
+
+/// Removes task checklists bound to any truncated assistant message in `conversation_id`.
+/// `conversation_task_steps` cascade-deletes automatically.
+pub fn delete_for_assistant_messages(
+    conn: &Connection,
+    conversation_id: &str,
+    assistant_message_ids: &[String],
+) -> AppResult<usize> {
+    if assistant_message_ids.is_empty() {
+        return Ok(0);
+    }
+    let placeholders = std::iter::repeat_n("?", assistant_message_ids.len())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "DELETE FROM conversation_tasks
+         WHERE conversation_id = ?1
+           AND assistant_message_id IN ({placeholders})"
+    );
+    let mut values: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(assistant_message_ids.len() + 1);
+    values.push(&conversation_id);
+    for id in assistant_message_ids {
+        values.push(id);
+    }
+    Ok(conn.execute(&sql, values.as_slice())?)
 }
 
 #[cfg(test)]
@@ -666,7 +766,7 @@ mod tests {
     }
 
     #[test]
-    fn create_replace_and_research_guard() {
+    fn create_replace_active_step_and_research_guard() {
         let conn = test_conn();
         let conv = conversation::create(&conn, "Task test").unwrap();
 
@@ -677,6 +777,7 @@ mod tests {
             None,
             "重构导出模块",
             &steps(&["分析代码", "编写补丁", "运行测试"]),
+            None,
         )
         .unwrap();
         assert_eq!(first.status, TaskStepStatus::Running);
@@ -687,7 +788,7 @@ mod tests {
             .iter()
             .all(|s| s.status == TaskStepStatus::Pending));
 
-        // Replacing cancels the previous active task.
+        // Replacing cancels the previous active task and can mark activeStep running.
         let second = create_or_replace_plan(
             &conn,
             &conv.id,
@@ -695,11 +796,27 @@ mod tests {
             None,
             "生成报告",
             &steps(&["收集数据", "撰写摘要"]),
+            Some(1),
         )
         .unwrap();
         let reloaded_first = get(&conn, &first.id).unwrap();
         assert_eq!(reloaded_first.status, TaskStepStatus::Cancelled);
         assert_eq!(second.status, TaskStepStatus::Running);
+        assert_eq!(second.steps[0].status, TaskStepStatus::Running);
+        assert_eq!(second.steps[1].status, TaskStepStatus::Pending);
+
+        // Out-of-range activeStep is rejected.
+        let range_err = create_or_replace_plan(
+            &conn,
+            &conv.id,
+            None,
+            None,
+            "越界",
+            &steps(&["一步"]),
+            Some(2),
+        )
+        .unwrap_err();
+        assert_eq!(range_err.kind, ErrorKind::Invalid);
 
         // Active research run blocks task.plan creation.
         conn.execute(
@@ -708,94 +825,267 @@ mod tests {
             params![new_id(), conv.id, now_ms()],
         )
         .unwrap();
-        let err = create_or_replace_plan(&conn, &conv.id, None, None, "冲突任务", &steps(&["a"]))
-            .unwrap_err();
+        let err = create_or_replace_plan(
+            &conn,
+            &conv.id,
+            None,
+            None,
+            "冲突任务",
+            &steps(&["a"]),
+            None,
+        )
+        .unwrap_err();
         assert_eq!(err.kind, ErrorKind::Invalid);
     }
 
     #[test]
-    fn cross_turn_tool_updates_and_idempotency() {
+    fn explicit_batch_updates_detail_and_monotonic_side_effect() {
         let conn = test_conn();
-        let conv = conversation::create(&conn, "Cross turn").unwrap();
+        let conv = conversation::create(&conn, "Explicit updates").unwrap();
         let task = create_or_replace_plan(
             &conn,
             &conv.id,
             Some("req-1"),
             None,
             "创建页面",
-            &steps(&["搜索资料", "生成 HTML"]),
+            &steps(&["搜索资料", "生成 HTML", "整理交付"]),
+            Some(1),
         )
         .unwrap();
 
-        // Awaiting approval sets running with 等待授权 detail.
-        let t1 = apply_tool_event(
+        // Batch update: complete step 1 with detail, start step 2.
+        let t1 = update_steps(
             &conn,
             &conv.id,
-            "req-1",
-            "call-1",
-            "web.search",
-            ToolCallStatus::AwaitingApproval,
-            "搜索",
-            false,
+            Some("req-1"),
+            None,
+            &[
+                StepStatusUpdate {
+                    seq: 1,
+                    status: TaskStepStatus::Completed,
+                    detail: Some("找到 5 条来源".into()),
+                    side_effect_committed: None,
+                },
+                StepStatusUpdate {
+                    seq: 2,
+                    status: TaskStepStatus::Running,
+                    detail: Some("调用 artifact.create 中".into()),
+                    side_effect_committed: None,
+                },
+            ],
         )
-        .unwrap()
         .unwrap();
-        assert_eq!(t1.steps[0].status, TaskStepStatus::Running);
-        assert_eq!(t1.steps[0].detail.as_deref(), Some("等待授权"));
-        assert_eq!(t1.steps[1].status, TaskStepStatus::Pending);
+        assert_eq!(t1.status, TaskStepStatus::Running);
+        assert_eq!(t1.completed_count, 1);
+        assert_eq!(t1.steps[0].status, TaskStepStatus::Completed);
+        assert_eq!(t1.steps[0].detail.as_deref(), Some("找到 5 条来源"));
+        assert_eq!(t1.steps[1].status, TaskStepStatus::Running);
+        assert_eq!(t1.steps[1].detail.as_deref(), Some("调用 artifact.create 中"));
+        assert_eq!(t1.steps[2].status, TaskStepStatus::Pending);
 
-        // Completing call-1 marks only step 1 completed; task stays running.
-        let t2 = apply_tool_event(
+        // Omitting detail preserves existing detail; side_effect_committed is monotonic.
+        let t2 = update_steps(
             &conn,
             &conv.id,
-            "req-1",
-            "call-1",
-            "web.search",
-            ToolCallStatus::Completed,
-            "找到 5 条来源",
-            false,
+            Some("req-2"),
+            Some(&task.id),
+            &[StepStatusUpdate {
+                seq: 2,
+                status: TaskStepStatus::Completed,
+                detail: None,
+                side_effect_committed: Some(true),
+            }],
         )
-        .unwrap()
         .unwrap();
-        assert_eq!(t2.steps[0].status, TaskStepStatus::Completed);
-        assert_eq!(t2.steps[1].status, TaskStepStatus::Pending);
-        assert_eq!(t2.completed_count, 1);
-        assert_eq!(t2.status, TaskStepStatus::Running);
+        assert_eq!(t2.steps[1].detail.as_deref(), Some("调用 artifact.create 中"));
+        assert!(t2.steps[1].side_effect_committed);
 
-        // Duplicate completed event is strictly idempotent.
-        let updated_before = t2.steps[0].updated_at;
-        let t2_dup = apply_tool_event(
+        // Clearing detail via empty string works; passing false never clears side_effect_committed.
+        let t3 = update_steps(
             &conn,
             &conv.id,
-            "req-1",
-            "call-1",
-            "web.search",
-            ToolCallStatus::Completed,
-            "重复事件",
-            false,
+            Some("req-2"),
+            None,
+            &[
+                StepStatusUpdate {
+                    seq: 2,
+                    status: TaskStepStatus::Completed,
+                    detail: Some("   ".into()),
+                    side_effect_committed: Some(false),
+                },
+                StepStatusUpdate {
+                    seq: 3,
+                    status: TaskStepStatus::Cancelled,
+                    detail: Some("无需额外说明".into()),
+                    side_effect_committed: None,
+                },
+            ],
         )
-        .unwrap()
         .unwrap();
-        assert_eq!(t2_dup.steps[0].updated_at, updated_before);
-        assert_eq!(t2_dup.steps[0].detail.as_deref(), Some("找到 5 条来源"));
-
-        // Second turn binds call-2 with side_effect_committed = true and completes task.
-        let t3 = apply_tool_event(
-            &conn,
-            &conv.id,
-            "req-2",
-            "call-2",
-            "artifact.create",
-            ToolCallStatus::Completed,
-            "已创建页面",
-            true,
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(t3.id, task.id);
+        assert_eq!(t3.steps[1].detail, None);
+        assert!(t3.steps[1].side_effect_committed);
+        // Completed + Cancelled (skipped) settles the task as Completed.
         assert_eq!(t3.status, TaskStepStatus::Completed);
         assert_eq!(t3.completed_count, 2);
-        assert!(t3.steps[1].side_effect_committed);
+
+        // Completed task rejects further updates without a new task.plan.
+        let err = update_steps(
+            &conn,
+            &conv.id,
+            Some("req-3"),
+            None,
+            &[StepStatusUpdate {
+                seq: 1,
+                status: TaskStepStatus::Running,
+                detail: None,
+                side_effect_committed: None,
+            }],
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+    }
+
+    #[test]
+    fn failed_step_with_active_fallback_stays_running_and_validations_hold() {
+        let conn = test_conn();
+        let conv = conversation::create(&conn, "Fallback").unwrap();
+        let task = create_or_replace_plan(
+            &conn,
+            &conv.id,
+            Some("req-1"),
+            None,
+            "获取数据并绘图",
+            &steps(&["静态抓取网页", "浏览器回退抓取", "生成图表"]),
+            Some(1),
+        )
+        .unwrap();
+
+        // Step 1 fails while step 2 starts as fallback -> overall task remains Running.
+        let t1 = update_steps(
+            &conn,
+            &conv.id,
+            Some("req-1"),
+            None,
+            &[
+                StepStatusUpdate {
+                    seq: 1,
+                    status: TaskStepStatus::Failed,
+                    detail: Some("页面需要 JS 渲染".into()),
+                    side_effect_committed: None,
+                },
+                StepStatusUpdate {
+                    seq: 2,
+                    status: TaskStepStatus::Running,
+                    detail: None,
+                    side_effect_committed: None,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(t1.status, TaskStepStatus::Running);
+        assert_eq!(t1.steps[0].status, TaskStepStatus::Failed);
+        assert_eq!(t1.steps[1].status, TaskStepStatus::Running);
+
+        // Duplicate seq, out-of-range seq, and interrupted status are rejected.
+        assert_eq!(
+            update_steps(
+                &conn,
+                &conv.id,
+                Some("req-1"),
+                None,
+                &[
+                    StepStatusUpdate {
+                        seq: 2,
+                        status: TaskStepStatus::Completed,
+                        detail: None,
+                        side_effect_committed: None,
+                    },
+                    StepStatusUpdate {
+                        seq: 2,
+                        status: TaskStepStatus::Failed,
+                        detail: None,
+                        side_effect_committed: None,
+                    },
+                ],
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::Invalid
+        );
+        assert_eq!(
+            update_steps(
+                &conn,
+                &conv.id,
+                Some("req-1"),
+                None,
+                &[StepStatusUpdate {
+                    seq: 4,
+                    status: TaskStepStatus::Completed,
+                    detail: None,
+                    side_effect_committed: None,
+                }],
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::Invalid
+        );
+        assert_eq!(
+            update_steps(
+                &conn,
+                &conv.id,
+                Some("req-1"),
+                None,
+                &[StepStatusUpdate {
+                    seq: 2,
+                    status: TaskStepStatus::Interrupted,
+                    detail: None,
+                    side_effect_committed: None,
+                }],
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::Invalid
+        );
+
+        // Once all remaining steps finish, an unresolved failed step settles the task to Failed.
+        let t2 = update_steps(
+            &conn,
+            &conv.id,
+            Some("req-1"),
+            Some(&task.id),
+            &[
+                StepStatusUpdate {
+                    seq: 2,
+                    status: TaskStepStatus::Completed,
+                    detail: None,
+                    side_effect_committed: None,
+                },
+                StepStatusUpdate {
+                    seq: 3,
+                    status: TaskStepStatus::Completed,
+                    detail: None,
+                    side_effect_committed: Some(true),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(t2.status, TaskStepStatus::Failed);
+
+        // Agent can still repair a failed step on a failed task (e.g., mark step 1 cancelled/superseded).
+        let t3 = update_steps(
+            &conn,
+            &conv.id,
+            Some("req-1"),
+            None,
+            &[StepStatusUpdate {
+                seq: 1,
+                status: TaskStepStatus::Cancelled,
+                detail: Some("已由步骤 2 替代".into()),
+                side_effect_committed: None,
+            }],
+        )
+        .unwrap();
+        assert_eq!(t3.status, TaskStepStatus::Completed);
     }
 
     #[test]
@@ -809,29 +1099,29 @@ mod tests {
             None,
             "发布方案",
             &steps(&["写入草稿", "校验格式"]),
+            None,
         )
         .unwrap();
 
-        apply_tool_event(
+        update_steps(
             &conn,
             &conv.id,
-            "req-1",
-            "call-1",
-            "artifact.create",
-            ToolCallStatus::Completed,
-            "草稿已写入",
-            true,
-        )
-        .unwrap();
-        apply_tool_event(
-            &conn,
-            &conv.id,
-            "req-1",
-            "call-2",
-            "code.run",
-            ToolCallStatus::Running,
-            "校验中",
-            false,
+            Some("req-1"),
+            None,
+            &[
+                StepStatusUpdate {
+                    seq: 1,
+                    status: TaskStepStatus::Completed,
+                    detail: Some("草稿已写入".into()),
+                    side_effect_committed: Some(true),
+                },
+                StepStatusUpdate {
+                    seq: 2,
+                    status: TaskStepStatus::Running,
+                    detail: Some("校验中".into()),
+                    side_effect_committed: None,
+                },
+            ],
         )
         .unwrap();
 
@@ -849,6 +1139,26 @@ mod tests {
         assert!(resumed.resume_prompt.contains("已产生外部副作用"));
         assert!(resumed.resume_prompt.contains("写入草稿"));
         assert!(resumed.resume_prompt.contains("校验格式"));
+        assert!(resumed.resume_prompt.contains("task.update"));
+        assert!(resumed.resume_prompt.contains(&task.id));
+
+        // Agent can resume with task.update directly on the preserved pending task.
+        let continued = update_steps(
+            &conn,
+            &conv.id,
+            Some("req-2"),
+            None,
+            &[StepStatusUpdate {
+                seq: 2,
+                status: TaskStepStatus::Completed,
+                detail: Some("校验通过".into()),
+                side_effect_committed: None,
+            }],
+        )
+        .unwrap();
+        assert_eq!(continued.id, task.id);
+        assert_eq!(continued.status, TaskStepStatus::Completed);
+        assert_eq!(continued.request_id.as_deref(), Some("req-2"));
     }
 
     #[test]
@@ -862,6 +1172,7 @@ mod tests {
             None,
             "清理",
             &steps(&["步骤 A", "步骤 B"]),
+            None,
         )
         .unwrap();
 
@@ -882,6 +1193,7 @@ mod tests {
             None,
             "级联删除验证",
             &steps(&["唯一一步"]),
+            None,
         )
         .unwrap();
         conversation::delete(&conn, &conv.id).unwrap();
@@ -915,18 +1227,21 @@ mod tests {
             None,
             "部分完成",
             &steps(&["步骤 1", "步骤 2"]),
+            None,
         )
         .unwrap();
 
-        apply_tool_event(
+        update_steps(
             &conn,
             &conv.id,
-            "req-1",
-            "call-1",
-            "web.search",
-            ToolCallStatus::Completed,
-            "ok",
-            false,
+            Some("req-1"),
+            None,
+            &[StepStatusUpdate {
+                seq: 1,
+                status: TaskStepStatus::Completed,
+                detail: Some("ok".into()),
+                side_effect_committed: None,
+            }],
         )
         .unwrap();
 

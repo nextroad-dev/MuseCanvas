@@ -17,6 +17,7 @@ pub mod provider;
 pub mod repo;
 pub mod research;
 pub mod runtime;
+pub mod style;
 pub mod tools;
 mod windows_launch;
 
@@ -49,6 +50,8 @@ pub struct AppState {
     pub model_meta_cache: Arc<provider::capabilities::ModelMetaCache>,
     /// Replaceable device clock supplying dynamic local date/time per chat request.
     pub clock: Arc<dyn clock::Clock>,
+    /// Platform headless WebView backend powering `web.browse` and `web.fetch` fallback.
+    pub browser: Option<Arc<dyn tools::web_browser::BrowserBackend>>,
 }
 
 impl AppState {
@@ -69,6 +72,11 @@ impl AppState {
 
     pub fn with_clock(mut self, clock: Arc<dyn clock::Clock>) -> Self {
         self.clock = clock;
+        self
+    }
+
+    pub fn with_browser(mut self, browser: Arc<dyn tools::web_browser::BrowserBackend>) -> Self {
+        self.browser = Some(browser);
         self
     }
 
@@ -100,6 +108,7 @@ impl AppState {
             tools::attachment::register(&tools, db.clone(), data_dir.clone())?;
             tools::web_search::register_unpinned(&tools)?;
             tools::web_fetch::register(&tools)?;
+            tools::web_browser::register_unpinned(&tools)?;
             tools::memory::register(&tools, db.clone())?;
             tools::task_progress::register(&tools, db.clone())?;
             if compute::platform_compute_status().available {
@@ -119,6 +128,7 @@ impl AppState {
             tool_approvals: Arc::new(tools::ToolApprovalManager::new()),
             model_meta_cache: Arc::new(provider::capabilities::ModelMetaCache::new()),
             clock: Arc::new(clock::SystemClock),
+            browser: None,
         })
     }
 }
@@ -153,7 +163,13 @@ pub fn run() {
             std::fs::create_dir_all(&dir)?;
             let conn = db::open(&dir.join("musecanvas.db"))?;
             let creds = Arc::new(credential::KeyringCredentialStore::new(CREDENTIAL_SERVICE));
-            app.manage(AppState::new_with_data_dir(conn, creds, dir)?);
+            let browser_backend = Arc::new(tools::web_browser::TauriWebviewBrowserBackend::new(
+                app.handle().clone(),
+                dir.join("browser_sandbox"),
+            ));
+            app.manage(
+                AppState::new_with_data_dir(conn, creds, dir)?.with_browser(browser_backend),
+            );
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -173,6 +189,7 @@ pub fn run() {
             commands::project::project_rename,
             commands::project::project_update_description,
             commands::project::project_set_archived,
+            commands::project::project_update_style_override,
             commands::project::project_delete_impact,
             commands::project::project_delete,
             commands::project::project_update_instructions,
@@ -202,6 +219,7 @@ pub fn run() {
             commands::artifact::artifact_proposal_reject,
             commands::artifact::artifact_export,
             commands::artifact::artifact_export_png,
+            commands::artifact::artifact_export_pdf,
             commands::artifact::artifact_pick_export_path,
             commands::attachment::attachment_import,
             commands::attachment::attachment_import_bytes,
@@ -252,6 +270,8 @@ pub fn run() {
             commands::backup::backup_restore_confirm,
             commands::chat::chat_send,
             commands::chat::chat_retry,
+            commands::chat::chat_rollback,
+            commands::chat::chat_edit_resend,
             commands::chat::chat_cancel,
             commands::component_chat::component_ask,
             commands::component_chat::component_history,
@@ -280,6 +300,11 @@ pub fn run() {
             commands::settings::settings_get_all,
             commands::settings::runtime_preferences_get,
             commands::settings::runtime_preferences_update,
+            commands::style::style_pack_list,
+            commands::style::style_pack_create,
+            commands::style::style_pack_update,
+            commands::style::style_pack_delete_impact,
+            commands::style::style_pack_delete,
             commands::codex::open_external_url,
             commands::codex::codex_login_start,
             commands::codex::codex_login_status,

@@ -24,6 +24,71 @@ export type ToolApprovalPolicy = 'ask' | 'allow' | 'deny'
 
 export type ReasoningSummaryMode = 'off' | 'concise' | 'detailed'
 
+export type LanguageStyle = 'default' | 'direct' | 'warm' | 'professional' | 'candid' | 'expressive'
+
+export type WorkStyle = 'default' | 'actionFirst' | 'clarifyFirst' | 'structured' | 'exploratory'
+
+export type ResponseLength = 'default' | 'concise' | 'detailed'
+
+export type ReplyLanguage = 'auto' | 'zhCn' | 'en'
+
+export type EmojiPolicy = 'default' | 'minimal' | 'moderate'
+
+export interface StyleConfig {
+  languageStyle: LanguageStyle
+  workStyle: WorkStyle
+  responseLength: ResponseLength
+  replyLanguage: ReplyLanguage
+  directConclusion: boolean
+  proactiveCritique: boolean
+  emojiPolicy: EmojiPolicy
+  extraNote: string
+}
+
+export interface StyleProfile {
+  activePackId: string | null
+  config: StyleConfig
+}
+
+export interface CustomStylePack {
+  id: string
+  name: string
+  description: string
+  config: StyleConfig
+  createdAt: number
+  updatedAt: number
+}
+
+export interface CustomStylePackInput {
+  name: string
+  description: string
+  config: StyleConfig
+}
+
+export interface StylePackDeleteImpact {
+  packId: string
+  name: string
+  usedByGlobal: boolean
+  projectNames: string[]
+}
+
+export interface StylePackDeleteResult {
+  deletedPackId: string
+  detachedGlobal: boolean
+  detachedProjectCount: number
+}
+
+export type ProjectStyleOverride =
+  | {
+      mode: 'pack'
+      packId: string
+      snapshot: StyleConfig
+    }
+  | {
+      mode: 'custom'
+      config: StyleConfig
+    }
+
 export type SearchProviderKind = 'tavily' | 'exa' | 'brave'
 
 export type SearchTestStatus = 'ok' | 'authFailed' | 'rateLimited' | 'error'
@@ -74,6 +139,7 @@ export interface RuntimePreferences {
   webSearchMode: WebSearchMode
   defaultSearchProviderId: string | null
   reasoningSummaryMode: ReasoningSummaryMode
+  styleProfile: StyleProfile
 }
 
 export interface RuntimePreferencesPatch {
@@ -91,6 +157,7 @@ export interface RuntimePreferencesPatch {
   defaultSearchProviderId?: string | null
   clearDefaultSearchProvider?: boolean
   reasoningSummaryMode?: ReasoningSummaryMode
+  styleProfile?: StyleProfile
 }
 
 export interface Conversation {
@@ -529,6 +596,22 @@ export interface ChatSendResult {
   assistantMessageId: string
 }
 
+export interface RestoredMessageAttachment {
+  asset: AssetRecord
+  slice: AssetSliceSelector | null
+  selectedForSend: boolean
+}
+
+export interface ChatRollbackResult {
+  conversationId: string
+  removedMessageIds: string[]
+  restoredContent: string
+  restoredSources: AttachedSearchSource[]
+  restoredAttachments: RestoredMessageAttachment[]
+  restoredEditTarget: ArtifactEditTargetRef | null
+  cancelledProposalCount: number
+}
+
 /** Streamed over the per-request channel. `done` also follows a cancellation. */
 export type ToolApprovalDecision = 'allowOnce' | 'deny'
 
@@ -715,7 +798,7 @@ export interface ArtifactDiff {
   toContent: string
 }
 
-export type ArtifactExportMode = 'raw' | 'safeStatic' | 'png'
+export type ArtifactExportMode = 'raw' | 'safeStatic' | 'png' | 'pdf'
 
 export type ArtifactExportSourcesFormat = 'none' | 'markdown' | 'json'
 
@@ -729,6 +812,7 @@ export interface ArtifactExportInput {
   sourcesFormat?: ArtifactExportSourcesFormat
   acknowledgeRawUntrusted?: boolean
   pngBase64?: string | null
+  pdfHtml?: string | null
 }
 
 export interface ArtifactExportResult {
@@ -857,6 +941,7 @@ export interface Project {
   archived: boolean
   currentInstructionRevisionId: string | null
   currentInstructionRevision: number | null
+  styleOverride: ProjectStyleOverride | null
   createdAt: number
   updatedAt: number
 }

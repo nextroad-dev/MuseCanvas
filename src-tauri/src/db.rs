@@ -32,6 +32,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0017_source_snapshot_web_fetch.sql"),
     include_str!("../migrations/0018_conversation_task_progress.sql"),
     include_str!("../migrations/0019_smart_memory.sql"),
+    include_str!("../migrations/0020_personalization_styles.sql"),
 ];
 
 pub fn open(path: &Path) -> Result<Connection, DbError> {
@@ -1114,5 +1115,65 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM conversation_task_steps WHERE id = 'ts1'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(step_count, 0);
+    }
+
+    #[test]
+    fn migration_0020_adds_style_packs_and_project_style_override() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        for (i, sql) in MIGRATIONS.iter().take(19).enumerate() {
+            let toggle = sql.contains("-- requires-foreign-keys-off");
+            if toggle {
+                conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+            }
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(sql).unwrap();
+            tx.pragma_update(None, "user_version", (i + 1) as i64)
+                .unwrap();
+            tx.commit().unwrap();
+            if toggle {
+                conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+            }
+        }
+        conn.execute(
+            "INSERT INTO projects (id, name, description, icon, archived, created_at, updated_at)
+             VALUES ('p-style', 'Legacy Project', 'desc', 'folder', 0, 100, 100)",
+            [],
+        )
+        .unwrap();
+
+        migrate(&mut conn).unwrap();
+        migrate(&mut conn).unwrap();
+        assert_eq!(schema_version(&conn).unwrap(), MIGRATIONS.len() as i64);
+
+        let override_json: Option<String> = conn
+            .query_row(
+                "SELECT style_override_json FROM projects WHERE id = 'p-style'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(override_json, None);
+
+        conn.execute(
+            "INSERT INTO style_packs (id, name, description, config_json, created_at, updated_at)
+             VALUES ('sp-1', '周报模式', '简洁正式', '{\"languageStyle\":\"professional\"}', 200, 200)",
+            [],
+        )
+        .unwrap();
+        let pack_name: String = conn
+            .query_row("SELECT name FROM style_packs WHERE id = 'sp-1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(pack_name, "周报模式");
+
+        let fk_violations: i64 = conn
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .query_map([], |_| Ok(1i64))
+            .unwrap()
+            .count() as i64;
+        assert_eq!(fk_violations, 0);
     }
 }

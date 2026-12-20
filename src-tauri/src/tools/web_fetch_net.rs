@@ -238,7 +238,7 @@ fn origin_tuple(url: &Url) -> (String, String, u16) {
     (scheme, host, port)
 }
 
-fn parse_and_validate_url(raw: &str) -> AppResult<Url> {
+pub(crate) fn parse_and_validate_url(raw: &str) -> AppResult<Url> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_URL_BYTES {
         return Err(AppError::invalid("网页 URL 为空或超过 2048 字节限制"));

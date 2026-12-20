@@ -7,6 +7,7 @@ pub mod mcp;
 pub mod memory;
 pub mod python;
 pub mod task_progress;
+pub mod web_browser;
 pub mod web_fetch;
 pub mod web_fetch_html;
 pub mod web_fetch_net;

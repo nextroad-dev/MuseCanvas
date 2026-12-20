@@ -97,6 +97,42 @@ export function isSupersededArtifactFailure(
     )
 }
 
+/**
+ * Returns true only for an in-flight, latest completed draft step of an artifact that has not
+ * yet been superseded by a later completed draft revision or final committed save.
+ * Historical/reloaded drafts, superseded intermediate drafts, and rejected/failed drafts return false.
+ */
+export function isActiveArtifactDraft(
+  call: ToolCallSummary,
+  toolCalls: readonly ToolCallSummary[],
+  live: boolean,
+): boolean {
+  if (
+    !live ||
+    call.status !== 'completed' ||
+    call.outcomeUncertain ||
+    call.artifactOperation !== 'draft'
+  ) {
+    return false
+  }
+  const idx = toolCalls.findIndex((item) => item === call || item.callId === call.callId)
+  if (idx < 0) return true
+  const rest = toolCalls.slice(idx + 1)
+  if (call.artifactId) {
+    return !rest.some(
+      (next) => next.status === 'completed' && next.artifactId === call.artifactId,
+    )
+  }
+  return !rest.some(
+    (next) =>
+      next.status === 'completed' &&
+      isArtifactToolName(next.toolName) &&
+      (next.artifactOperation === 'draft' ||
+        next.artifactOperation === 'create' ||
+        next.artifactOperation === 'update'),
+  )
+}
+
 export function isProminentToolCall(call: ToolCallSummary): boolean {
   return (
     call.outcomeUncertain ||
@@ -105,12 +141,39 @@ export function isProminentToolCall(call: ToolCallSummary): boolean {
     call.status === 'failed' ||
     call.status === 'cancelled' ||
     call.status === 'rejected' ||
-    call.artifactOperation === 'draft' ||
     Boolean(call.computeResult) ||
     (call.status === 'completed' &&
       call.sideEffectCommitted &&
       (call.artifactOperation === 'create' || call.artifactOperation === 'update'))
   )
+}
+
+export function toolSummaryText(call: ToolCallSummary, isActiveDraft = false): string {
+  if (isActiveDraft) return '正在整理作品，尚未保存。'
+  if (isArtifactToolName(call.toolName) && call.outcomeUncertain) {
+    return call.toolName === 'artifact.read' || call.toolName === 'artifact.list'
+      ? '暂时无法查看作品，请稍后重试。'
+      : '暂时无法确认是否已保存，请先查看作品列表。'
+  }
+  return safeString(call.summary)
+}
+
+export function toolStatusLabel(call: ToolCallSummary, isActiveDraft = false): string {
+  if (isArtifactToolName(call.toolName)) {
+    if (isActiveDraft) return '编排中'
+    if (call.outcomeUncertain) return '待确认'
+    if (call.status === 'failed') return '未完成'
+  }
+  if (call.outcomeUncertain) return '结果不确定'
+  switch (call.status) {
+    case 'awaitingApproval': return '等待授权'
+    case 'running': return '执行中'
+    case 'completed': return '已完成'
+    case 'rejected': return '已拒绝'
+    case 'failed': return '失败'
+    case 'cancelled': return '已取消'
+    default: return '处理中'
+  }
 }
 
 export function shouldRenderToolCallBlock(

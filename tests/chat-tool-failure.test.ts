@@ -4,10 +4,13 @@ import { join } from 'node:path'
 import type { ChatEvent, ComputeResultDetail, Conversation, Message, Model, Provider, ToolCallSummary } from '@/lib/contract'
 import {
   hasVisibleMessageContent,
+  isActiveArtifactDraft,
   isProminentToolCall,
   isSupersededArtifactFailure,
   resolveMessageBlocks,
   shouldRenderToolCallBlock,
+  toolStatusLabel,
+  toolSummaryText,
 } from '@/features/chat/message-blocks'
 import {
   __setStoreApiForTest,
@@ -269,21 +272,103 @@ describe('tool status continuity across state transitions (defect 3 regression)'
     expect(hasVisibleMessageContent(blocks, new Map([['c1', completed]]), [completed], new Set())).toBe(true)
   })
 
-  it('treats artifact.patch draft stage as prominent and excludes draft from completed checkmark display', () => {
-    const draftCall = makeToolCall({
-      callId: 'c-draft',
-      toolName: 'artifact.patch',
+  it('handles active, superseded, historical, rejected, and failed artifact drafts accurately', () => {
+    // 1. Live single-step active draft
+    const draftStep1 = makeToolCall({
+      callId: 'c-draft-1',
+      toolName: 'artifact.create',
       status: 'completed',
-      summary: '已暂存草稿',
+      summary: '已编排「六月月报」草稿 · 1',
+      artifactId: 'art-comp-1',
       artifactOperation: 'draft',
       sideEffectCommitted: false,
     })
-    const blocks: Message['blocks'] = [{ type: 'toolCall', callId: 'c-draft' }]
-    expect(isProminentToolCall(draftCall)).toBe(true)
-    expect(shouldRenderToolCallBlock(draftCall, blocks, 0, [draftCall], false)).toBe(true)
+    expect(isActiveArtifactDraft(draftStep1, [draftStep1], true)).toBe(true)
+    expect(shouldRenderToolCallBlock(draftStep1, [{ type: 'toolCall', callId: 'c-draft-1' }], 0, [draftStep1], false)).toBe(true)
+    expect(toolStatusLabel(draftStep1, true)).toBe('编排中')
+    expect(toolSummaryText(draftStep1, true)).toBe('正在整理作品，尚未保存。')
 
+    // 2. Live multi-step draft: earlier step turns into concise completed row while latest step stays active;
+    //    a separate artifact's draft in the same turn stays independent.
+    const draftStep2 = makeToolCall({
+      callId: 'c-draft-2',
+      toolName: 'artifact.patch',
+      status: 'completed',
+      summary: '已编排「六月月报」草稿 · 2',
+      artifactId: 'art-comp-1',
+      artifactOperation: 'draft',
+      sideEffectCommitted: false,
+    })
+    const otherArtifactDraft = makeToolCall({
+      callId: 'c-draft-other',
+      toolName: 'artifact.create',
+      status: 'completed',
+      summary: '已编排「附图」草稿 · 1',
+      artifactId: 'art-comp-2',
+      artifactOperation: 'draft',
+      sideEffectCommitted: false,
+    })
+    const multiStepCalls = [draftStep1, otherArtifactDraft, draftStep2]
+    expect(isActiveArtifactDraft(draftStep1, multiStepCalls, true)).toBe(false)
+    expect(isProminentToolCall(draftStep1)).toBe(false)
+    expect(toolSummaryText(draftStep1, false)).toBe('已编排「六月月报」草稿 · 1')
+    expect(isActiveArtifactDraft(draftStep2, multiStepCalls, true)).toBe(true)
+    expect(isActiveArtifactDraft(otherArtifactDraft, multiStepCalls, true)).toBe(true)
+
+    // 3. Committed or historical (non-live) draft no longer displays '编排中'
+    const committedFinal = makeToolCall({
+      callId: 'c-draft-2',
+      toolName: 'artifact.patch',
+      status: 'completed',
+      summary: '已保存「六月月报」',
+      artifactId: 'art-comp-1',
+      artifactVersionId: 'ver-1',
+      artifactOperation: 'create',
+      sideEffectCommitted: true,
+    })
+    expect(isActiveArtifactDraft(draftStep1, [draftStep1, committedFinal], true)).toBe(false)
+    expect(isActiveArtifactDraft(draftStep1, [draftStep1], false)).toBe(false)
+    expect(toolSummaryText(draftStep1, false)).toBe('已编排「六月月报」草稿 · 1')
+
+    // 4. Rejected draft (backend keeps artifactOperation: 'draft') preserves real status and rejection summary
+    const rejectedDraft = makeToolCall({
+      callId: 'c-draft-rej',
+      toolName: 'artifact.patch',
+      status: 'rejected',
+      summary: '用户未批准保存，草稿已放弃',
+      artifactId: 'art-comp-1',
+      artifactOperation: 'draft',
+      sideEffectCommitted: false,
+    })
+    expect(isActiveArtifactDraft(rejectedDraft, [rejectedDraft], true)).toBe(false)
+    expect(isActiveArtifactDraft(rejectedDraft, [rejectedDraft], false)).toBe(false)
+    expect(isProminentToolCall(rejectedDraft)).toBe(true)
+    expect(toolStatusLabel(rejectedDraft, false)).toBe('已拒绝')
+    expect(toolSummaryText(rejectedDraft, false)).toBe('用户未批准保存，草稿已放弃')
+
+    // 5. Failed draft (backend keeps artifactOperation: 'draft') preserves '未完成' and real error summary
+    const failedDraft = makeToolCall({
+      callId: 'c-draft-fail',
+      toolName: 'artifact.patch',
+      status: 'failed',
+      summary: '「六月月报」未保存：图表数据格式有误',
+      artifactId: 'art-comp-1',
+      artifactOperation: 'draft',
+      sideEffectCommitted: false,
+    })
+    expect(isActiveArtifactDraft(failedDraft, [failedDraft], true)).toBe(false)
+    expect(isActiveArtifactDraft(failedDraft, [failedDraft], false)).toBe(false)
+    expect(isProminentToolCall(failedDraft)).toBe(true)
+    expect(toolStatusLabel(failedDraft, false)).toBe('未完成')
+    expect(toolSummaryText(failedDraft, false)).toBe('「六月月报」未保存：图表数据格式有误')
+
+    // Wiring invariant in chat-pane.tsx
     const chatPane = readFileSync(join(process.cwd(), 'src', 'features', 'chat', 'chat-pane.tsx'), 'utf8')
-    expect(chatPane).toContain("call.artifactOperation !== 'draft'")
+    expect(chatPane).toContain('const isActiveDraft = isActiveArtifactDraft(call, toolCalls, live)')
+    expect(chatPane).toContain('const isProminent = isProminentToolCall(call) || isActiveDraft')
+    expect(chatPane).toContain('toolSummaryText(call, isActiveDraft)')
+    expect(chatPane).toContain('toolStatusLabel(call, isActiveDraft)')
+    expect(chatPane).toContain('!isActiveDraft')
   })
 
   it('propagates computeResult in real-time toolStatus events and transitions approveTool smoothly without race regression', async () => {

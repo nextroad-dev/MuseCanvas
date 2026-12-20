@@ -1055,6 +1055,15 @@ export async function deleteConversation(id: string) {
         stableMessageKeys.delete(m.id)
         streamTpsTrackers.delete(m.id)
       }
+      let inflightChanged = false
+      const inflight = { ...s.inflight }
+      for (const [mid, entry] of Object.entries(inflight)) {
+        if (entry.conversationId === id) {
+          delete inflight[mid]
+          streamTpsTrackers.delete(mid)
+          inflightChanged = true
+        }
+      }
       const drafts = { ...s.drafts }
       delete drafts[id]
       const artifactDrafts = { ...s.artifactDrafts }
@@ -1075,6 +1084,7 @@ export async function deleteConversation(id: string) {
         researchProgress,
         pendingArtifactTarget,
         pendingToolApprovals,
+        ...(inflightChanged ? { inflight } : {}),
         activeId: next,
       }
     })
@@ -1621,6 +1631,9 @@ export async function retry(
     )
     adopt(conversationId, ref, null, r)
   } catch (e) {
+    streamBuffers.delete(ref.id)
+    streamTpsTrackers.delete(ref.id)
+    cancelScheduledStreamFlushIfEmpty()
     if (previous) {
       patchMessage(conversationId, assistantId, () => ({
         content: previous.content,

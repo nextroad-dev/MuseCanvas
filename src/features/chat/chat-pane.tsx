@@ -124,12 +124,15 @@ import {
 import { MarkdownView } from './markdown'
 import {
   hasVisibleMessageContent,
+  isActiveArtifactDraft,
   isArtifactToolName,
   isProminentToolCall,
   resolveMessageBlocks,
   safeString,
   safeToolCalls,
   shouldRenderToolCallBlock,
+  toolStatusLabel,
+  toolSummaryText,
 } from './message-blocks'
 import { ModelPicker } from './model-picker'
 import { MemoryPill, refreshMemory } from './smart-memory'
@@ -699,28 +702,45 @@ export function ChatPane({
         cancelOuterScrollAnim()
         return
       }
+      if (outerWasHiddenRef.current) {
+        outerWasHiddenRef.current = false
+        if (outerResizeRafRef.current !== null) {
+          cancelAnimationFrame(outerResizeRafRef.current)
+          outerResizeRafRef.current = null
+        }
+        if (highlightMessageIdRef.current) return
+        if (stickRef.current) {
+          pinOuterToBottom(el)
+        } else {
+          const maxScrollTop = Math.max(0, el.scrollHeight - el.clientHeight)
+          const targetTop = Math.min(outerLastScrollTopRef.current, maxScrollTop)
+          el.scrollTop = targetTop
+          const applied = el.scrollTop
+          outerLastScrollTopRef.current = applied
+          outerLastScrollHeightRef.current = el.scrollHeight
+          outerProgrammaticScrollTopRef.current = applied
+          const dist = distanceFromBottom({
+            scrollTop: applied,
+            scrollHeight: el.scrollHeight,
+            clientHeight: el.clientHeight,
+          })
+          setShowScrollToBottom(
+            dist >= OUTER_BOTTOM_THRESHOLD && el.scrollHeight > el.clientHeight + OUTER_BOTTOM_THRESHOLD,
+          )
+        }
+        return
+      }
       if (outerResizeRafRef.current !== null) return
       outerResizeRafRef.current = requestAnimationFrame(() => {
         outerResizeRafRef.current = null
         if (highlightMessageIdRef.current) return
         const node = scrollRef.current
         if (!node || node.clientHeight === 0) return
-        const restoredFromHidden = outerWasHiddenRef.current
-        outerWasHiddenRef.current = false
         if (stickRef.current) {
           if (outerScrollFrameRef.current === null) {
             pinOuterToBottom(node)
           }
         } else {
-          if (restoredFromHidden) {
-            const maxScrollTop = Math.max(0, node.scrollHeight - node.clientHeight)
-            const targetTop = Math.min(outerLastScrollTopRef.current, maxScrollTop)
-            node.scrollTop = targetTop
-            const applied = node.scrollTop
-            outerLastScrollTopRef.current = applied
-            outerLastScrollHeightRef.current = node.scrollHeight
-            outerProgrammaticScrollTopRef.current = applied
-          }
           const dist = distanceFromBottom({
             scrollTop: node.scrollTop,
             scrollHeight: node.scrollHeight,
@@ -2440,13 +2460,14 @@ function AssistantMessageItem({
           }
           const call = toolCallById.get(block.callId)
           if (!call || !shouldRenderToolCallBlock(call, blocks, idx, toolCalls, false)) return null
-          const isProminent = isProminentToolCall(call)
+          const isActiveDraft = isActiveArtifactDraft(call, toolCalls, live)
+          const isProminent = isProminentToolCall(call) || isActiveDraft
           const hasArtifactAction = Boolean(call.artifactId && call.sideEffectCommitted && onOpenWorkspace)
-          const summaryText = toolSummaryText(call).trim()
+          const summaryText = toolSummaryText(call, isActiveDraft).trim()
           const isCompleted =
             call.status === 'completed' &&
             !call.outcomeUncertain &&
-            call.artifactOperation !== 'draft'
+            !isActiveDraft
           const isWarn = call.outcomeUncertain || call.status === 'failed'
           const prevBlock = idx > 0 ? blocks[idx - 1] : null
           const nextBlock = idx + 1 < blocks.length ? blocks[idx + 1] : null
@@ -2512,7 +2533,7 @@ function AssistantMessageItem({
                     >
                       <WrenchIcon className={cn(iconSize.xs, 'shrink-0')} aria-hidden="true" />
                       <span>
-                        {toolStatusLabel(call)} · {friendlyToolLabel(call.toolName)}
+                        {toolStatusLabel(call, isActiveDraft)} · {friendlyToolLabel(call.toolName)}
                       </span>
                     </span>
                     {summaryText && <span className="min-w-0 break-words">{summaryText}</span>}
@@ -2715,34 +2736,6 @@ function friendlyToolLabel(name: string | null | undefined): string {
   }
 }
 
-function toolSummaryText(call: Message['toolCalls'][number]) {
-  if (call.artifactOperation === 'draft') return '正在整理作品，尚未保存。'
-  if (isArtifactToolName(call.toolName) && call.outcomeUncertain) {
-    return call.toolName === 'artifact.read' || call.toolName === 'artifact.list'
-      ? '暂时无法查看作品，请稍后重试。'
-      : '暂时无法确认是否已保存，请先查看作品列表。'
-  }
-  return safeString(call.summary)
-}
-
-function toolStatusLabel(call: Message['toolCalls'][number]): string {
-  if (isArtifactToolName(call.toolName)) {
-    if (call.artifactOperation === 'draft') return '编排中'
-    if (call.outcomeUncertain) return '待确认'
-    if (call.status === 'failed') return '未完成'
-  }
-  if (call.outcomeUncertain) return '结果不确定'
-  switch (call.status) {
-    case 'awaitingApproval': return '等待授权'
-    case 'running': return '执行中'
-    case 'completed': return '已完成'
-    case 'rejected': return '已拒绝'
-    case 'failed': return '失败'
-    case 'cancelled': return '已取消'
-    default: return '处理中'
-  }
-}
-
 function formatTps(tps: number, estimated = false): string {
   return `${estimated ? '~' : ''}${tps.toFixed(1)} tok/s`
 }
@@ -2862,6 +2855,7 @@ const ThinkingBlock = memo(function ThinkingBlock({
   const displayTokens = useAnimatedNumber(targetTokens)
   const scrollRef = useRef<HTMLDivElement>(null)
   const stickToBottomRef = useRef(true)
+  const wasHiddenRef = useRef(false)
   const scrollFrameRef = useRef<number | null>(null)
   const lastScrollTopRef = useRef(0)
   const lastScrollHeightRef = useRef(0)
@@ -2879,27 +2873,37 @@ const ThinkingBlock = memo(function ThinkingBlock({
     }
   }, [])
 
+  const pinToBottom = useCallback((el: HTMLDivElement) => {
+    if (el.clientHeight === 0) return
+    const prevTop = el.scrollTop
+    const goal = Math.max(0, el.scrollHeight - el.clientHeight)
+    el.scrollTop = goal
+    const applied = el.scrollTop
+    lastScrollTopRef.current = applied
+    lastScrollHeightRef.current = el.scrollHeight
+    if (Math.abs(applied - prevTop) > 0.01) {
+      programmaticScrollTopRef.current = applied
+    }
+  }, [])
+
   const armAutoScroll = useCallback(() => {
     const el = scrollRef.current
     if (!el || el.clientHeight === 0 || !openRef.current || !stickToBottomRef.current) return
     if (prefersReducedMotion()) {
       cancelAutoScroll()
-      const prevTop = el.scrollTop
-      const goal = Math.max(0, el.scrollHeight - el.clientHeight)
-      el.scrollTop = goal
-      const applied = el.scrollTop
-      lastScrollTopRef.current = applied
-      lastScrollHeightRef.current = el.scrollHeight
-      if (Math.abs(applied - prevTop) > 0.01) {
-        programmaticScrollTopRef.current = applied
-      }
+      pinToBottom(el)
       return
     }
     // A running loop already tracks the live bottom, so only arm it when idle.
     if (scrollFrameRef.current !== null) return
     const step = () => {
       const node = scrollRef.current
-      if (!node || node.clientHeight === 0 || !stickToBottomRef.current || !openRef.current) {
+      if (!node || !stickToBottomRef.current || !openRef.current) {
+        scrollFrameRef.current = null
+        return
+      }
+      if (node.clientHeight === 0) {
+        wasHiddenRef.current = true
         scrollFrameRef.current = null
         return
       }
@@ -2951,36 +2955,62 @@ const ThinkingBlock = memo(function ThinkingBlock({
     const justOpened = open && !wasOpenRef.current
     wasOpenRef.current = open
     if (!open) {
+      wasHiddenRef.current = false
       cancelAutoScroll()
       programmaticScrollTopRef.current = null
       return
     }
     const el = scrollRef.current
     if (justOpened) {
-      lastScrollTopRef.current = el?.scrollTop ?? 0
-      lastScrollHeightRef.current = el?.scrollHeight ?? 0
+      lastScrollTopRef.current = el && el.clientHeight > 0 ? el.scrollTop : 0
+      lastScrollHeightRef.current = el && el.clientHeight > 0 ? el.scrollHeight : 0
       programmaticScrollTopRef.current = null
       if (isThinking) {
         stickToBottomRef.current = true
       }
+    }
+    if (el && el.clientHeight === 0) {
+      wasHiddenRef.current = true
+      cancelAutoScroll()
+      return
     }
     if (!isThinking || !stickToBottomRef.current) return
     armAutoScroll()
   }, [open, isThinking, reasoning, armAutoScroll, cancelAutoScroll])
 
   useEffect(() => {
-    if (!open || !isThinking || typeof ResizeObserver === 'undefined') return
+    if (!open || typeof ResizeObserver === 'undefined') return
     const el = scrollRef.current
     if (!el) return
     const observer = new ResizeObserver(() => {
-      if (el.clientHeight === 0) return
+      if (el.clientHeight === 0) {
+        wasHiddenRef.current = true
+        cancelAutoScroll()
+        return
+      }
+      if (wasHiddenRef.current) {
+        wasHiddenRef.current = false
+        cancelAutoScroll()
+        if (stickToBottomRef.current) {
+          pinToBottom(el)
+        } else {
+          const maxScrollTop = Math.max(0, el.scrollHeight - el.clientHeight)
+          const targetTop = Math.min(lastScrollTopRef.current, maxScrollTop)
+          el.scrollTop = targetTop
+          const applied = el.scrollTop
+          lastScrollTopRef.current = applied
+          lastScrollHeightRef.current = el.scrollHeight
+          programmaticScrollTopRef.current = applied
+        }
+        return
+      }
       if (stickToBottomRef.current && isThinkingRef.current) {
         armAutoScroll()
       }
     })
     observer.observe(el)
     return () => observer.disconnect()
-  }, [open, isThinking, armAutoScroll])
+  }, [open, armAutoScroll, cancelAutoScroll, pinToBottom])
 
   useEffect(() => cancelAutoScroll, [cancelAutoScroll])
 
@@ -3016,7 +3046,7 @@ const ThinkingBlock = memo(function ThinkingBlock({
 
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     const el = scrollRef.current
-    if (!el) return
+    if (!el || el.clientHeight === 0) return
     const metrics = {
       scrollTop: el.scrollTop,
       scrollHeight: el.scrollHeight,

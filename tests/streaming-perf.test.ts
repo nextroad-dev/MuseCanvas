@@ -282,11 +282,110 @@ describe('store rAF batching, flush ordering, adoption, and cross-conversation i
     expect(afterState.inflight).toBe(inflightBefore)
     expect(afterState.messages[bgId]?.find((m) => m.id === 'a-bg-1')?.content).toContain('bg-9')
 
-    // Queue more background deltas, then delete bgId before frame flushes: no error or resurrection.
+    // Queue more background deltas, then delete bgId before frame flushes: no error, no inflight leak, no resurrection.
     bgOnEvent!({ type: 'delta', text: '-after-delete' })
     await store.deleteConversation(bgId)
+    expect(Object.values(store.getState().inflight).some((f) => f.conversationId === bgId)).toBe(false)
     flushFrame()
     expect(store.getState().messages[bgId]).toBeUndefined()
+    expect(Object.values(store.getState().inflight).some((f) => f.conversationId === bgId)).toBe(false)
+  })
+
+  it('discards buffered deltas from a failed retry attempt before restoring the previous message', async () => {
+    const store = await import('@/state/store')
+    const rafQueue = new Map<number, FrameRequestCallback>()
+    let nextRafId = 1
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      const id = nextRafId++
+      rafQueue.set(id, cb)
+      return id
+    }) as typeof requestAnimationFrame
+    globalThis.cancelAnimationFrame = ((id: number) => {
+      rafQueue.delete(id)
+    }) as typeof cancelAnimationFrame
+
+    const convId = `perf-retry-${Date.now()}`
+    const existingAssistant = {
+      id: 'real-a-retry-1',
+      conversationId: convId,
+      role: 'assistant' as const,
+      content: '原始历史回复内容',
+      reasoningContent: '原始历史思考',
+      status: 'cancelled' as const,
+      modelId: TEST_MODEL.id,
+      usage: null,
+      error: null,
+      toolCalls: [],
+      blocks: [
+        { type: 'thinking' as const, text: '原始历史思考' },
+        { type: 'text' as const, text: '原始历史回复内容' },
+      ],
+      sources: [],
+      createdAt: 2,
+    }
+
+    let loadCount = 0
+    store.__setStoreApiForTest({
+      conversationList: async () => [makeConversation(convId)],
+      messageList: async () => {
+        loadCount += 1
+        return [
+          {
+            id: 'real-u-retry-1',
+            conversationId: convId,
+            role: 'user',
+            content: '请重试',
+            reasoningContent: null,
+            status: 'done',
+            modelId: null,
+            usage: null,
+            error: null,
+            toolCalls: [],
+            blocks: [],
+            sources: [],
+            createdAt: 1,
+          },
+          loadCount === 1
+            ? existingAssistant
+            : { ...existingAssistant, status: 'streaming', content: '', reasoningContent: null, blocks: [] },
+        ]
+      },
+      providerList: async () => [TEST_PROVIDER],
+      modelList: async () => [TEST_MODEL],
+      memoryProposalList: async () => [],
+      taskProgressList: async () => [],
+      chatRetry: async (_aid, _mid, _thinking, onEvent) => {
+        // Emit partial deltas into the rAF buffer, then fail before adopt().
+        onEvent({ type: 'reasoningDelta', text: '失败尝试思考碎片' })
+        onEvent({ type: 'delta', text: '失败尝试正文碎片' })
+        throw { kind: 'network', message: '连接重置' }
+      },
+    })
+
+    await store.loadProviders()
+    await store.loadConversations()
+    store.selectConversation(convId)
+    store.selectModel(TEST_MODEL.id)
+    if (!store.getState().messages[convId]?.length) {
+      await store.loadMessages(convId)
+    }
+    expect(store.getState().messages[convId]?.find((m) => m.id === existingAssistant.id)?.content).toBe(
+      '原始历史回复内容',
+    )
+
+    await store.retry(convId, existingAssistant.id)
+
+    // Flush any remaining scheduled rAF ticks to ensure failed chunks never leak later either.
+    for (const cb of [...rafQueue.values()]) cb(16.67)
+    rafQueue.clear()
+
+    const restored = store.getState().messages[convId]?.find((m) => m.id === existingAssistant.id)
+    expect(restored?.status).toBe('error')
+    expect(restored?.error?.message).toBe('连接重置')
+    expect(restored?.content).toBe('原始历史回复内容')
+    expect(restored?.reasoningContent).toBe('原始历史思考')
+    expect(restored?.blocks).toEqual(existingAssistant.blocks)
+    expect(store.getState().inflight[existingAssistant.id]).toBeUndefined()
   })
 })
 
@@ -315,7 +414,7 @@ describe('rendering performance & window-resize source invariants', () => {
     expect(chatPane).toContain('computeUserMessageTruncationImpact(messagesRef.current, message.id)')
   })
 
-  it('keeps ChatPane mounted via CSS hidden during artifact fullscreen and protects hidden scroll state', () => {
+  it('keeps ChatPane mounted via CSS hidden during artifact fullscreen and synchronously restores outer and thinking scroll state', () => {
     expect(app).toContain("showPanel && expanded\n                      ? 'hidden'")
     expect(app).not.toContain('{(!showPanel || !expanded) && (')
     expect(app).toContain('const activeArtifactContext = useMemo<ActiveArtifactContext | null>(')
@@ -324,6 +423,24 @@ describe('rendering performance & window-resize source invariants', () => {
     expect(app).toContain('if (isResizing) return\n    localStorage.setItem(SPLIT_STORAGE_KEY')
     expect(chatPane).toContain('if (!el || el.clientHeight === 0) return')
     expect(chatPane).toContain('outerWasHiddenRef.current = true')
+
+    // Outer ChatPane ResizeObserver must restore synchronously on unhide BEFORE scheduling outerResizeRafRef.
+    const unhideIdx = chatPane.indexOf('if (outerWasHiddenRef.current) {')
+    const outerRafIdx = chatPane.indexOf('outerResizeRafRef.current = requestAnimationFrame(', unhideIdx)
+    expect(unhideIdx).toBeGreaterThan(-1)
+    expect(outerRafIdx).toBeGreaterThan(unhideIdx)
+    const unhideBlock = chatPane.slice(unhideIdx, outerRafIdx)
+    expect(unhideBlock).toContain('pinOuterToBottom(el)')
+    expect(unhideBlock).toContain('outerProgrammaticScrollTopRef.current = applied')
+
+    // Inner ThinkingBlock must track hidden state and synchronously resync scrollTop & refs on unhide.
+    const thinkingStart = chatPane.indexOf('const ThinkingBlock = memo(')
+    const thinkingSrc = chatPane.slice(thinkingStart)
+    expect(thinkingSrc).toContain('const wasHiddenRef = useRef(false)')
+    expect(thinkingSrc).toContain('wasHiddenRef.current = true')
+    expect(thinkingSrc).toContain('if (wasHiddenRef.current) {')
+    expect(thinkingSrc).toContain('pinToBottom(el)')
+    expect(thinkingSrc).toContain('programmaticScrollTopRef.current = applied')
   })
 
   it('throttles titlebar onResized and ECharts ResizeObserver with requestAnimationFrame', () => {

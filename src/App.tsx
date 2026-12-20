@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, MotionConfig, motion } from 'motion/react'
 import { Titlebar } from '@/components/layout/titlebar'
 import { ErrorBoundary } from '@/components/ui/error-boundary'
@@ -170,8 +170,9 @@ export function App() {
   }, [])
 
   useEffect(() => {
+    if (isResizing) return
     localStorage.setItem(SPLIT_STORAGE_KEY, JSON.stringify(splits))
-  }, [splits])
+  }, [splits, isResizing])
 
   useEffect(() => {
     localStorage.setItem(ARTIFACT_UI_KEY, JSON.stringify(artifactUi))
@@ -526,12 +527,35 @@ export function App() {
     [key],
   )
 
-  const activeArtifactContext: ActiveArtifactContext | null = activeId && currentArtifact
-    ? {
-        artifactId: currentArtifact.id,
-        displayedVersionId: displayedArtifact?.versionId ?? currentArtifact.versionId,
-      }
-    : null
+  const displayedVersionId = displayedArtifact?.versionId ?? currentArtifact?.versionId ?? null
+  const activeArtifactContext = useMemo<ActiveArtifactContext | null>(
+    () =>
+      activeId && currentArtifact
+        ? {
+            artifactId: currentArtifact.id,
+            displayedVersionId,
+          }
+        : null,
+    [activeId, currentArtifact, displayedVersionId],
+  )
+
+  const handleClearHighlightMessage = useCallback(() => {
+    setHighlightMessageId(null)
+  }, [])
+
+  const handleOpenSources = useCallback(
+    (sources: SourceBindingView[], selectedLabel?: string | null) => {
+      setSourcePanelState({ open: true, sources, selectedLabel: selectedLabel ?? null })
+    },
+    [],
+  )
+
+  const handleOpenArtifactSource = useCallback(
+    (label: string) => {
+      setSourcePanelState({ open: true, sources: artifactSources, selectedLabel: label })
+    },
+    [artifactSources],
+  )
 
   const activeStreaming = useStore((s) => (activeId ? isStreaming(s, activeId) : false))
   const backgroundStreamingCount = useStore((s) => {
@@ -647,29 +671,32 @@ export function App() {
                 exit="exit"
                 className="flex min-h-0 min-w-0 flex-1 overflow-hidden"
               >
-                {(!showPanel || !expanded) && (
-                  <div className="flex h-full min-h-0 min-w-0 flex-1 overflow-hidden rounded-workspace-panel bg-workspace-panel">
-                    <ErrorBoundary
-                      variant="panel"
-                      title="对话区域渲染出现异常"
-                      resetKey={activeId}
-                      className="bg-workspace-panel"
-                    >
-                      <ChatPane
-                        artifactCount={loadedFor === activeId ? artifacts.length : 0}
-                        panelOpen={showPanel}
-                        hasUnreadArtifactUpdate={activeId ? Boolean(unreadUpdates[activeId]) : false}
-                        activeArtifactContext={activeArtifactContext}
-                        onOpenWorkspace={openWorkspace}
-                        highlightMessageId={highlightMessageId}
-                        onClearHighlightMessage={() => setHighlightMessageId(null)}
-                        onOpenSources={(sources, selectedLabel) =>
-                          setSourcePanelState({ open: true, sources, selectedLabel: selectedLabel ?? null })
-                        }
-                      />
-                    </ErrorBoundary>
-                  </div>
-                )}
+                <div
+                  className={
+                    showPanel && expanded
+                      ? 'hidden'
+                      : 'flex h-full min-h-0 min-w-0 flex-1 overflow-hidden rounded-workspace-panel bg-workspace-panel'
+                  }
+                  aria-hidden={showPanel && expanded ? true : undefined}
+                >
+                  <ErrorBoundary
+                    variant="panel"
+                    title="对话区域渲染出现异常"
+                    resetKey={activeId}
+                    className="bg-workspace-panel"
+                  >
+                    <ChatPane
+                      artifactCount={loadedFor === activeId ? artifacts.length : 0}
+                      panelOpen={showPanel}
+                      hasUnreadArtifactUpdate={activeId ? Boolean(unreadUpdates[activeId]) : false}
+                      activeArtifactContext={activeArtifactContext}
+                      onOpenWorkspace={openWorkspace}
+                      highlightMessageId={highlightMessageId}
+                      onClearHighlightMessage={handleClearHighlightMessage}
+                      onOpenSources={handleOpenSources}
+                    />
+                  </ErrorBoundary>
+                </div>
                 <AnimatePresence initial={false}>
                   {(showPanel || draft) && (
                     <motion.div
@@ -751,9 +778,7 @@ export function App() {
                                 return null
                               }
                             }}
-                            onOpenSource={(label) =>
-                              setSourcePanelState({ open: true, sources: artifactSources, selectedLabel: label })
-                            }
+                            onOpenSource={handleOpenArtifactSource}
                             agentStreaming={activeStreaming}
                           />
                         </ErrorBoundary>

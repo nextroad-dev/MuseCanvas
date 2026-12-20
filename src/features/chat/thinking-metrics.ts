@@ -20,12 +20,7 @@ function isCjkCodePoint(code: number): boolean {
   return CJK_RANGES.some(([start, end]) => code >= start && code <= end)
 }
 
-/**
- * Rough token estimate for streaming reasoning text: CJK / full-width characters count
- * one token each, other non-whitespace characters count one token per four characters.
- * Real tokenizers differ, so the UI always marks this value with `≈`.
- */
-export function estimateTokens(text: string): number {
+function countTokenUnits(text: string): { cjk: number; other: number } {
   let cjk = 0
   let other = 0
   for (const character of text) {
@@ -34,7 +29,55 @@ export function estimateTokens(text: string): number {
     if (isCjkCodePoint(code)) cjk += 1
     else if (!/\s/.test(character)) other += 1
   }
+  return { cjk, other }
+}
+
+/**
+ * Rough token estimate for streaming reasoning text: CJK / full-width characters count
+ * one token each, other non-whitespace characters count one token per four characters.
+ * Real tokenizers differ, so the UI always marks this value with `≈`.
+ */
+export function estimateTokens(text: string): number {
+  const { cjk, other } = countTokenUnits(text)
   return cjk + Math.ceil(other / 4)
+}
+
+export interface TokenEstimateCache {
+  text: string
+  cjk: number
+  other: number
+  tokens: number
+}
+
+/**
+ * Prefix-incremental token estimator for streaming reasoning text.
+ * Scans only the newly appended suffix when `text` extends `previous.text`, avoiding
+ * O(N^2) full rescans across streaming chunks while matching `estimateTokens(text)` exactly.
+ */
+export function estimateTokensIncremental(
+  text: string,
+  previous: TokenEstimateCache | null,
+): TokenEstimateCache {
+  if (previous && previous.text === text) {
+    return previous
+  }
+  if (
+    previous &&
+    previous.text.length > 0 &&
+    text.length > previous.text.length &&
+    text.startsWith(previous.text)
+  ) {
+    const lastUnit = previous.text.charCodeAt(previous.text.length - 1)
+    const endsWithHighSurrogate = lastUnit >= 0xd800 && lastUnit <= 0xdbff
+    if (!endsWithHighSurrogate) {
+      const delta = countTokenUnits(text.slice(previous.text.length))
+      const cjk = previous.cjk + delta.cjk
+      const other = previous.other + delta.other
+      return { text, cjk, other, tokens: cjk + Math.ceil(other / 4) }
+    }
+  }
+  const { cjk, other } = countTokenUnits(text)
+  return { text, cjk, other, tokens: cjk + Math.ceil(other / 4) }
 }
 
 /**
@@ -87,50 +130,101 @@ export function easeScrollTop(
   return Math.abs(target - next) < SCROLL_SNAP_DISTANCE ? target : next
 }
 
+/** Exponential smoothing time constant (ms) for frame-rate-independent number tracking. */
+export const ANIMATED_NUMBER_TAU_MS = 90
+
+/** Threshold below which the smoothed value snaps directly to the target. */
+export const ANIMATED_NUMBER_SNAP_EPSILON = 0.5
+
+/** Maximum single-frame dt (ms) integrated under normal playback. */
+const ANIMATED_NUMBER_MAX_DT_MS = 100
+
+/** Frame gap (ms) above which we assume background resume and converge immediately. */
+const ANIMATED_NUMBER_JUMP_DT_MS = 500
+
+export interface AnimatedNumberStep {
+  value: number
+  settled: boolean
+}
+
 /**
- * Number that eases toward `target` instead of jumping. While a tween is running a new
- * target simply retargets it, so streaming updates never restart the animation.
+ * Pure frame-rate-independent exponential approach step.
+ * Uses only the rAF delta `dtMs` (never mixed with `performance.now()`), preserves
+ * fractional progress across frames, and snaps cleanly once within 0.5 of `target`
+ * or after a long background/minimized pause.
+ */
+export function stepAnimatedNumber(
+  current: number,
+  target: number,
+  dtMs: number,
+): AnimatedNumberStep {
+  if (!Number.isFinite(target)) {
+    return { value: Number.isFinite(current) ? current : 0, settled: true }
+  }
+  if (!Number.isFinite(current) || Math.abs(target - current) < ANIMATED_NUMBER_SNAP_EPSILON) {
+    return { value: target, settled: true }
+  }
+  if (Number.isFinite(dtMs) && dtMs > ANIMATED_NUMBER_JUMP_DT_MS) {
+    return { value: target, settled: true }
+  }
+  const clampedDt = Number.isFinite(dtMs)
+    ? Math.min(ANIMATED_NUMBER_MAX_DT_MS, Math.max(1, dtMs))
+    : 16.67
+  const alpha = 1 - Math.exp(-clampedDt / ANIMATED_NUMBER_TAU_MS)
+  const next = current + (target - current) * alpha
+  if (Math.abs(target - next) < ANIMATED_NUMBER_SNAP_EPSILON) {
+    return { value: target, settled: true }
+  }
+  return { value: next, settled: false }
+}
+
+/**
+ * Number that smoothly approaches `target` instead of jumping.
+ * Keeps a continuous floating-point internal value driven strictly by rAF frame deltas
+ * so streaming target updates never reset progress or stall at rounded integers.
  * With reduced motion enabled the value follows the target immediately.
  */
 export function useAnimatedNumber(target: number): number {
   const [display, setDisplay] = useState(target)
-  const displayRef = useRef(target)
+  const currentRef = useRef(target)
+  const targetRef = useRef(target)
+  const lastDisplayRef = useRef(target)
+  const lastTimeRef = useRef<number | null>(null)
   const frameRef = useRef<number | null>(null)
-  const tweenRef = useRef<{ from: number; to: number; startAt: number; duration: number } | null>(
-    null,
-  )
 
   useEffect(() => {
-    const from = displayRef.current
-    const delta = target - from
-    if (prefersReducedMotion() || Math.abs(delta) < 1) {
-      tweenRef.current = null
-      displayRef.current = target
-      setDisplay(target)
+    targetRef.current = target
+    if (
+      prefersReducedMotion() ||
+      Math.abs(target - currentRef.current) < ANIMATED_NUMBER_SNAP_EPSILON
+    ) {
+      if (frameRef.current !== null) {
+        cancelAnimationFrame(frameRef.current)
+        frameRef.current = null
+      }
+      lastTimeRef.current = null
+      currentRef.current = target
+      const rounded = Math.round(target)
+      if (rounded !== lastDisplayRef.current) {
+        lastDisplayRef.current = rounded
+        setDisplay(rounded)
+      }
       return
-    }
-    tweenRef.current = {
-      from,
-      to: target,
-      startAt: performance.now(),
-      duration: tweenDurationMs(delta),
     }
     if (frameRef.current !== null) return
     const step = (timestamp: number) => {
-      const tween = tweenRef.current
-      if (!tween) {
-        frameRef.current = null
-        return
-      }
-      const progress =
-        tween.duration <= 0 ? 1 : Math.min(1, Math.max(0, (timestamp - tween.startAt) / tween.duration))
-      const value = progress >= 1 ? tween.to : tweenValue(tween.from, tween.to, progress)
+      const rawDt = lastTimeRef.current === null ? 16.67 : timestamp - lastTimeRef.current
+      lastTimeRef.current = timestamp
+      const { value, settled } = stepAnimatedNumber(currentRef.current, targetRef.current, rawDt)
+      currentRef.current = value
       const rounded = Math.round(value)
-      displayRef.current = rounded
-      setDisplay(rounded)
-      if (progress >= 1) {
-        tweenRef.current = null
+      if (rounded !== lastDisplayRef.current) {
+        lastDisplayRef.current = rounded
+        setDisplay(rounded)
+      }
+      if (settled) {
         frameRef.current = null
+        lastTimeRef.current = null
         return
       }
       frameRef.current = requestAnimationFrame(step)
@@ -142,7 +236,7 @@ export function useAnimatedNumber(target: number): number {
     () => () => {
       if (frameRef.current !== null) cancelAnimationFrame(frameRef.current)
       frameRef.current = null
-      tweenRef.current = null
+      lastTimeRef.current = null
     },
     [],
   )

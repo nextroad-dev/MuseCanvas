@@ -592,24 +592,33 @@ export function EChartsRenderer({ spec, height = 280, className, headerSlot }: E
     }
 
     ensureAndRender()
+    let resizeRaf: number | null = null
     const ro = new ResizeObserver(() => {
-      if (disposed || !el || el.clientWidth === 0 || el.clientHeight === 0) return
-      try {
-        if (!chartRef.current) {
-          chartRef.current = echarts.getInstanceByDom(el) ?? echarts.init(el, undefined, { renderer: 'canvas' })
-          chartRef.current.setOption(option(), { notMerge: true })
-        } else {
-          chartRef.current.resize()
+      if (disposed || resizeRaf !== null) return
+      resizeRaf = requestAnimationFrame(() => {
+        resizeRaf = null
+        if (disposed || !el || el.clientWidth === 0 || el.clientHeight === 0) return
+        try {
+          if (!chartRef.current) {
+            chartRef.current = echarts.getInstanceByDom(el) ?? echarts.init(el, undefined, { renderer: 'canvas' })
+            chartRef.current.setOption(option(), { notMerge: true })
+          } else {
+            chartRef.current.resize()
+          }
+          setRenderError(null)
+        } catch (err) {
+          setRenderError(err instanceof Error ? err.message : '图表渲染失败')
         }
-        setRenderError(null)
-      } catch (err) {
-        setRenderError(err instanceof Error ? err.message : '图表渲染失败')
-      }
+      })
     })
     ro.observe(el)
 
     return () => {
       disposed = true
+      if (resizeRaf !== null) {
+        cancelAnimationFrame(resizeRaf)
+        resizeRaf = null
+      }
       ro.disconnect()
       if (chartRef.current) {
         try {

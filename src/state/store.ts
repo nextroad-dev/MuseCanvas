@@ -2,7 +2,14 @@
 // `useSyncExternalStore`; no state library needed at this size.
 
 import { useSyncExternalStore } from 'react'
-import { api } from '@/lib/backend'
+import { api as defaultApi, type Api } from '@/lib/backend'
+
+let api: Api = defaultApi
+
+/** @internal Test hook to override backend API methods without global module mocks. */
+export function __setStoreApiForTest(override: Partial<Api> | null) {
+  api = override ? ({ ...defaultApi, ...override } as Api) : defaultApi
+}
 import type {
   ActiveArtifactContext,
   AgentToolInfo,
@@ -59,28 +66,172 @@ function estimateChunkTokens(text: string): number {
   return est
 }
 
-function noteStreamToken(mid: string, text: string) {
-  if (!text) return
-  const entry = state.inflight[mid]
-  if (!entry) return
+type BufferedStreamChunk =
+  | { kind: 'delta'; text: string }
+  | { kind: 'reasoningDelta'; text: string }
+
+interface BufferedStreamEntry {
+  conversationId: string
+  chunks: BufferedStreamChunk[]
+  tokenEstimateDelta: number
+}
+
+interface StreamTpsTracker {
+  firstTokenAt: number | null
+  estimatedTokens: number
+}
+
+const streamBuffers = new Map<string, BufferedStreamEntry>()
+const streamTpsTrackers = new Map<string, StreamTpsTracker>()
+const stableMessageKeys = new Map<string, string>()
+let streamFlushScheduled = false
+let streamFlushRafId: number | null = null
+
+/** Stable client render key that survives `adopt()` replacing a temp `local-*` id with the real id. */
+export function getStableMessageKey(messageId: string): string {
+  return stableMessageKeys.get(messageId) ?? messageId
+}
+
+function cancelScheduledStreamFlushIfEmpty() {
+  if (streamBuffers.size > 0) return
+  if (streamFlushRafId !== null && typeof globalThis.cancelAnimationFrame === 'function') {
+    globalThis.cancelAnimationFrame(streamFlushRafId)
+  }
+  streamFlushRafId = null
+  streamFlushScheduled = false
+}
+
+function flushBufferedEntries(entries: Array<[string, BufferedStreamEntry]>) {
+  if (entries.length === 0) return
   const now = Date.now()
-  const firstTokenAt = entry.firstTokenAt ?? now
-  const estimatedTokens = entry.estimatedTokens + estimateChunkTokens(text)
-  const elapsedSec = (now - firstTokenAt) / 1000
-  const liveTps =
-    elapsedSec >= 0.25 && estimatedTokens >= 1
-      ? Math.round((estimatedTokens / elapsedSec) * 10) / 10
-      : entry.liveTps
-  set((s) => {
-    const cur = s.inflight[mid]
-    if (!cur) return {}
-    return {
-      inflight: {
-        ...s.inflight,
-        [mid]: { ...cur, firstTokenAt, estimatedTokens, liveTps },
-      },
+  let nextMessages: Record<string, Message[]> | null = null
+  let nextInflight: Record<string, Inflight> | null = null
+
+  for (const [mid, entry] of entries) {
+    const currentMessages = nextMessages ?? state.messages
+    const list = currentMessages[entry.conversationId]
+    if (list) {
+      let found = false
+      const updatedList = list.map((m) => {
+        if (m.id !== mid) return m
+        found = true
+        let content = m.content
+        let reasoningContent = m.reasoningContent ?? null
+        let blocks = m.blocks
+        for (const chunk of entry.chunks) {
+          if (chunk.kind === 'delta') {
+            content += chunk.text
+            blocks = appendTextBlock(blocks, chunk.text)
+          } else {
+            const { blocks: appended, startedNew } = appendThinkingBlock(blocks, chunk.text)
+            const sep = startedNew && reasoningContent ? '\n\n' : ''
+            reasoningContent = (reasoningContent ?? '') + sep + chunk.text
+            blocks = appended
+          }
+        }
+        return { ...m, content, reasoningContent, blocks, status: 'streaming' as const }
+      })
+      if (found) {
+        if (!nextMessages) nextMessages = { ...state.messages }
+        nextMessages[entry.conversationId] = updatedList
+      }
     }
-  })
+
+    const curInflight = (nextInflight ?? state.inflight)[mid]
+    if (curInflight && entry.tokenEstimateDelta > 0) {
+      const tracker = streamTpsTrackers.get(mid) ?? {
+        firstTokenAt: curInflight.firstTokenAt,
+        estimatedTokens: curInflight.estimatedTokens,
+      }
+      if (tracker.firstTokenAt === null) tracker.firstTokenAt = now
+      tracker.estimatedTokens += entry.tokenEstimateDelta
+      streamTpsTrackers.set(mid, tracker)
+      const elapsedSec = (now - tracker.firstTokenAt) / 1000
+      const liveTps =
+        elapsedSec >= 0.25 && tracker.estimatedTokens >= 1
+          ? Math.round((tracker.estimatedTokens / elapsedSec) * 10) / 10
+          : curInflight.liveTps
+      if (liveTps !== curInflight.liveTps) {
+        if (!nextInflight) nextInflight = { ...state.inflight }
+        nextInflight[mid] = {
+          ...curInflight,
+          firstTokenAt: tracker.firstTokenAt,
+          estimatedTokens: tracker.estimatedTokens,
+          liveTps,
+        }
+      }
+    }
+  }
+
+  if (!nextMessages && !nextInflight) return
+  const patch: Partial<State> = {}
+  if (nextMessages) patch.messages = nextMessages
+  if (nextInflight) patch.inflight = nextInflight
+  set(patch)
+}
+
+function flushAllStreamBuffers() {
+  if (streamBuffers.size === 0) return
+  const entries = [...streamBuffers.entries()]
+  streamBuffers.clear()
+  flushBufferedEntries(entries)
+}
+
+function flushStreamBuffer(mid: string) {
+  const entry = streamBuffers.get(mid)
+  if (!entry) return
+  streamBuffers.delete(mid)
+  cancelScheduledStreamFlushIfEmpty()
+  flushBufferedEntries([[mid, entry]])
+}
+
+function clearStreamBuffersForConversation(conversationId: string) {
+  for (const [mid, entry] of streamBuffers) {
+    if (entry.conversationId === conversationId) {
+      streamBuffers.delete(mid)
+    }
+  }
+  cancelScheduledStreamFlushIfEmpty()
+}
+
+function scheduleStreamFlush() {
+  if (streamFlushScheduled) return
+  streamFlushScheduled = true
+  if (typeof globalThis.requestAnimationFrame === 'function') {
+    streamFlushRafId = globalThis.requestAnimationFrame(() => {
+      streamFlushRafId = null
+      streamFlushScheduled = false
+      flushAllStreamBuffers()
+    })
+  } else {
+    queueMicrotask(() => {
+      if (!streamFlushScheduled) return
+      streamFlushScheduled = false
+      flushAllStreamBuffers()
+    })
+  }
+}
+
+function enqueueStreamDelta(
+  conversationId: string,
+  mid: string,
+  kind: 'delta' | 'reasoningDelta',
+  text: string,
+) {
+  if (!text) return
+  let entry = streamBuffers.get(mid)
+  if (!entry) {
+    entry = { conversationId, chunks: [], tokenEstimateDelta: 0 }
+    streamBuffers.set(mid, entry)
+  }
+  const last = entry.chunks[entry.chunks.length - 1]
+  if (last && last.kind === kind) {
+    last.text += text
+  } else {
+    entry.chunks.push({ kind, text })
+  }
+  entry.tokenEstimateDelta += estimateChunkTokens(text)
+  scheduleStreamFlush()
 }
 
 type ToolApprovalEvent = Extract<ChatEvent, { type: 'toolApprovalRequired' }>
@@ -245,14 +396,13 @@ function set(patch: Partial<State> | ((s: State) => Partial<State>)) {
 
 export const getState = () => state
 
+export function subscribeStore(listener: () => void): () => void {
+  listeners.add(listener)
+  return () => listeners.delete(listener)
+}
+
 export function useStore<T>(selector: (s: State) => T): T {
-  return useSyncExternalStore(
-    (l) => {
-      listeners.add(l)
-      return () => listeners.delete(l)
-    },
-    () => selector(state),
-  )
+  return useSyncExternalStore(subscribeStore, () => selector(state))
 }
 
 export function toAppError(e: unknown): AppError {
@@ -302,6 +452,22 @@ export function effectiveModelId(
 
 export function isStreaming(s: Pick<State, 'inflight'>, conversationId: string | null) {
   return !!conversationId && Object.values(s.inflight).some((f) => f.conversationId === conversationId)
+}
+
+/** Active conversation's live streaming message id (primitive selector for fine-grained subscriptions). */
+export function selectActiveLiveId(s: Pick<State, 'activeId' | 'inflight'>): string | undefined {
+  const activeId = s.activeId
+  if (!activeId) return undefined
+  for (const mid in s.inflight) {
+    if (s.inflight[mid]?.conversationId === activeId) return mid
+  }
+  return undefined
+}
+
+/** Active conversation's live TPS readout (primitive selector immune to background streaming). */
+export function selectActiveLiveTps(s: Pick<State, 'activeId' | 'inflight'>): number | null {
+  const liveId = selectActiveLiveId(s)
+  return liveId ? (s.inflight[liveId]?.liveTps ?? null) : null
 }
 
 // ---- navigation
@@ -867,17 +1033,28 @@ export async function renameConversation(id: string, title: string) {
 }
 
 export async function deleteConversation(id: string) {
-  for (const [mid, f] of Object.entries(state.inflight)) if (f.conversationId === id) void cancel(mid)
+  clearStreamBuffersForConversation(id)
+  for (const [mid, f] of Object.entries(state.inflight)) {
+    if (f.conversationId === id) {
+      streamTpsTrackers.delete(mid)
+      void cancel(mid)
+    }
+  }
   try {
     await api.conversationDelete(id)
     localStorage.removeItem(MODEL_KEY + ':' + id)
+    clearStreamBuffersForConversation(id)
     set((s) => {
       const conversations = s.conversations.filter((c) => c.id !== id)
       const messages = { ...s.messages }
       const removedMessages = messages[id] ?? []
       delete messages[id]
       const messageSources = { ...s.messageSources }
-      for (const m of removedMessages) delete messageSources[m.id]
+      for (const m of removedMessages) {
+        delete messageSources[m.id]
+        stableMessageKeys.delete(m.id)
+        streamTpsTrackers.delete(m.id)
+      }
       const drafts = { ...s.drafts }
       delete drafts[id]
       const artifactDrafts = { ...s.artifactDrafts }
@@ -1000,27 +1177,13 @@ function upsertToolCall(message: Message, summary: ToolCallSummary): Message {
 function eventHandler(conversationId: string, ref: { id: string }) {
   return (e: ChatEvent) => {
     const mid = ref.id
+    if (e.type === 'delta' || e.type === 'reasoningDelta') {
+      enqueueStreamDelta(conversationId, mid, e.type, e.text)
+      return
+    }
+    // Always flush buffered streaming text before any non-delta event to preserve strict ordering.
+    flushStreamBuffer(mid)
     switch (e.type) {
-      case 'delta':
-        noteStreamToken(mid, e.text)
-        patchMessage(conversationId, mid, (m) => ({
-          content: m.content + e.text,
-          blocks: appendTextBlock(m.blocks, e.text),
-          status: 'streaming',
-        }))
-        break
-      case 'reasoningDelta':
-        noteStreamToken(mid, e.text)
-        patchMessage(conversationId, mid, (m) => {
-          const { blocks, startedNew } = appendThinkingBlock(m.blocks, e.text)
-          const sep = startedNew && m.reasoningContent ? '\n\n' : ''
-          return {
-            reasoningContent: (m.reasoningContent ?? '') + sep + e.text,
-            blocks,
-            status: 'streaming',
-          }
-        })
-        break
       case 'usage':
         patchMessage(conversationId, mid, () => ({
           usage: {
@@ -1046,13 +1209,22 @@ function eventHandler(conversationId: string, ref: { id: string }) {
           artifactType: null,
           artifactOperation: null,
         }
-        patchMessage(conversationId, mid, (message) => upsertToolCall(message, summary))
-        set((s) => ({
-          pendingToolApprovals: [
-            ...s.pendingToolApprovals.filter((approval) => approval.event.callId !== e.callId),
-            { conversationId, assistantMessageId: mid, event: e, submitting: false },
-          ],
-        }))
+        set((s) => {
+          const list = s.messages[conversationId]
+          const nextMessages = list
+            ? {
+                ...s.messages,
+                [conversationId]: list.map((m) => (m.id === mid ? upsertToolCall(m, summary) : m)),
+              }
+            : s.messages
+          return {
+            messages: nextMessages,
+            pendingToolApprovals: [
+              ...s.pendingToolApprovals.filter((approval) => approval.event.callId !== e.callId),
+              { conversationId, assistantMessageId: mid, event: e, submitting: false },
+            ],
+          }
+        })
         break
       }
       case 'toolStatus': {
@@ -1068,25 +1240,35 @@ function eventHandler(conversationId: string, ref: { id: string }) {
           artifactTitle: e.artifactTitle,
           artifactType: e.artifactType,
           artifactOperation: e.artifactOperation,
+          computeResult: e.computeResult ?? null,
         }
-        patchMessage(conversationId, mid, (message) => upsertToolCall(message, summary))
         const isArtifactWrite =
           e.status === 'completed' &&
           e.sideEffectCommitted &&
           Boolean(e.artifactId) &&
           (e.artifactOperation === 'create' || e.artifactOperation === 'update')
-        set((s) => ({
-          pendingToolApprovals: s.pendingToolApprovals.filter((approval) => approval.event.callId !== e.callId),
-          lastArtifactEvent: isArtifactWrite && e.artifactId
+        set((s) => {
+          const list = s.messages[conversationId]
+          const nextMessages = list
             ? {
-                seq: (s.lastArtifactEvent?.seq ?? 0) + 1,
-                conversationId,
-                artifactId: e.artifactId,
-                versionId: e.artifactVersionId,
-                operation: e.artifactOperation === 'create' ? 'create' : 'update',
+                ...s.messages,
+                [conversationId]: list.map((m) => (m.id === mid ? upsertToolCall(m, summary) : m)),
               }
-            : s.lastArtifactEvent,
-        }))
+            : s.messages
+          return {
+            messages: nextMessages,
+            pendingToolApprovals: s.pendingToolApprovals.filter((approval) => approval.event.callId !== e.callId),
+            lastArtifactEvent: isArtifactWrite && e.artifactId
+              ? {
+                  seq: (s.lastArtifactEvent?.seq ?? 0) + 1,
+                  conversationId,
+                  artifactId: e.artifactId,
+                  versionId: e.artifactVersionId,
+                  operation: e.artifactOperation === 'create' ? 'create' : 'update',
+                }
+              : s.lastArtifactEvent,
+          }
+        })
         break
       }
       case 'researchProgress':
@@ -1191,6 +1373,8 @@ export function artifactChanged(
 }
 
 function finish(conversationId: string, mid: string) {
+  flushStreamBuffer(mid)
+  streamTpsTrackers.delete(mid)
   if (!state.inflight[mid]) return
   set((s) => {
     const inflight = { ...s.inflight }
@@ -1213,17 +1397,43 @@ function finish(conversationId: string, mid: string) {
 function adopt(conversationId: string, ref: { id: string }, userTemp: string | null, r: ChatSendResult) {
   const old = ref.id
   const real = r.assistantMessageId
+  flushStreamBuffer(old)
+  if (old !== real) {
+    const assistantKey = stableMessageKeys.get(old) ?? old
+    stableMessageKeys.set(real, assistantKey)
+    stableMessageKeys.delete(old)
+    const tracker = streamTpsTrackers.get(old)
+    if (tracker) {
+      streamTpsTrackers.set(real, tracker)
+      streamTpsTrackers.delete(old)
+    }
+  }
+  if (userTemp && userTemp !== r.userMessageId) {
+    const userKey = stableMessageKeys.get(userTemp) ?? userTemp
+    stableMessageKeys.set(r.userMessageId, userKey)
+    stableMessageKeys.delete(userTemp)
+  }
   ref.id = real
-  updateMessages(conversationId, (list) =>
-    list.map((m) => (m.id === old ? { ...m, id: real } : userTemp && m.id === userTemp ? { ...m, id: r.userMessageId } : m)),
-  )
   set((s) => {
+    const list = s.messages[conversationId]
+    const messages = list
+      ? {
+          ...s.messages,
+          [conversationId]: list.map((m) =>
+            m.id === old
+              ? { ...m, id: real }
+              : userTemp && m.id === userTemp
+                ? { ...m, id: r.userMessageId }
+                : m,
+          ),
+        }
+      : s.messages
     const inflight = { ...s.inflight }
     const f = inflight[old]
     delete inflight[old]
     if (f) inflight[real] = { ...f, requestId: r.requestId }
     const pendingToolApprovals = migratePendingApprovals(s.pendingToolApprovals, old, real)
-    return { inflight, pendingToolApprovals }
+    return { messages, inflight, pendingToolApprovals }
   })
   const f = state.inflight[real]
   if (f?.cancelRequested) void api.chatCancel(r.requestId).catch(() => {})
@@ -1235,6 +1445,7 @@ function adopt(conversationId: string, ref: { id: string }, userTemp: string | n
 }
 
 function failStart(conversationId: string, ref: { id: string }, e: unknown) {
+  flushStreamBuffer(ref.id)
   patchMessage(conversationId, ref.id, () => ({ status: 'error', error: toAppError(e) }))
   finish(conversationId, ref.id)
 }
@@ -1444,7 +1655,10 @@ export async function rollbackUserMessage(
     const removedIds = list.slice(pos).map((m) => m.id)
     set((s) => {
       const nextSources = { ...s.messageSources }
-      for (const id of removedIds) delete nextSources[id]
+      for (const id of removedIds) {
+        delete nextSources[id]
+        stableMessageKeys.delete(id)
+      }
       return {
         messages: { ...s.messages, [conversationId]: list.slice(0, pos) },
         messageSources: nextSources,
@@ -1464,7 +1678,10 @@ export async function rollbackUserMessage(
   const removedSet = new Set(result.removedMessageIds)
   set((s) => {
     const nextSources = { ...s.messageSources }
-    for (const id of result.removedMessageIds) delete nextSources[id]
+    for (const id of result.removedMessageIds) {
+      delete nextSources[id]
+      stableMessageKeys.delete(id)
+    }
     return {
       messages: {
         ...s.messages,
@@ -1590,7 +1807,10 @@ export async function editAndResendUserMessage(
     adopt(conversationId, ref, null, r)
     set((s) => {
       const nextSources = { ...s.messageSources }
-      for (const id of removedIds) delete nextSources[id]
+      for (const id of removedIds) {
+        delete nextSources[id]
+        stableMessageKeys.delete(id)
+      }
       return {
         messageSources: nextSources,
         lastTimelineReset: {
@@ -1602,6 +1822,9 @@ export async function editAndResendUserMessage(
     void loadMemoryProposals(conversationId)
     void loadConversationTasks(conversationId)
   } catch (e) {
+    streamBuffers.delete(ref.id)
+    streamTpsTrackers.delete(ref.id)
+    cancelScheduledStreamFlushIfEmpty()
     set((s) => {
       const inflight = { ...s.inflight }
       delete inflight[ref.id]
@@ -1618,6 +1841,7 @@ export async function editAndResendUserMessage(
 }
 
 export async function cancel(assistantId: string) {
+  flushStreamBuffer(assistantId)
   const f = state.inflight[assistantId]
   if (!f) return
   set((s) => ({ inflight: { ...s.inflight, [assistantId]: { ...f, cancelRequested: true } } }))
@@ -1639,9 +1863,45 @@ export async function approveTool(approvalId: string, decision: ToolApprovalDeci
       pending.event.approvalId,
       decision,
     )
-    set((s) => ({
-      pendingToolApprovals: s.pendingToolApprovals.filter((approval) => approval.event.approvalId !== approvalId),
-    }))
+    set((s) => {
+      // Re-read the latest pending entry in case `adopt()` migrated `assistantMessageId` while awaiting IPC.
+      const latestPending = s.pendingToolApprovals.find(
+        (approval) => approval.event.approvalId === approvalId,
+      )
+      const targetConversationId = latestPending?.conversationId ?? pending.conversationId
+      const targetMessageId = latestPending?.assistantMessageId ?? pending.assistantMessageId
+      const targetCallId = latestPending?.event.callId ?? pending.event.callId
+      const nextApprovals = s.pendingToolApprovals.filter(
+        (approval) => approval.event.approvalId !== approvalId,
+      )
+      const convMessages = s.messages[targetConversationId]
+      if (!convMessages) {
+        return { pendingToolApprovals: nextApprovals }
+      }
+      let messageChanged = false
+      const nextConvMessages = convMessages.map((m) => {
+        if (m.id !== targetMessageId) return m
+        const calls = Array.isArray(m.toolCalls) ? m.toolCalls : []
+        let callChanged = false
+        const nextCalls = calls.map((call) => {
+          // Only advance from awaitingApproval so a backend toolStatus that arrived first is never regressed.
+          if (call.callId !== targetCallId || call.status !== 'awaitingApproval') return call
+          callChanged = true
+          return decision === 'allowOnce'
+            ? { ...call, status: 'running' as const, summary: '已批准，正在执行' }
+            : { ...call, status: 'rejected' as const, summary: '已拒绝' }
+        })
+        if (!callChanged) return m
+        messageChanged = true
+        return { ...m, toolCalls: nextCalls }
+      })
+      return messageChanged
+        ? {
+            pendingToolApprovals: nextApprovals,
+            messages: { ...s.messages, [targetConversationId]: nextConvMessages },
+          }
+        : { pendingToolApprovals: nextApprovals }
+    })
   } catch (error) {
     set((s) => ({
       pendingToolApprovals: s.pendingToolApprovals.map((approval) => approval.event.approvalId === approvalId

@@ -46,15 +46,22 @@ export function WindowCaptionControls({ className }: { className?: string }) {
     const win = getCurrentWindow()
     let active = true
     let unlisten: (() => void) | undefined
+    let resizeRaf: number | null = null
 
-    void win.isMaximized().then((m) => {
-      if (active) setMaximized(m)
-    })
+    const syncMaximized = () => {
+      void win.isMaximized().then((m) => {
+        if (active) setMaximized((prev) => (prev === m ? prev : m))
+      })
+    }
+
+    syncMaximized()
 
     void win
       .onResized(() => {
-        void win.isMaximized().then((m) => {
-          if (active) setMaximized(m)
+        if (resizeRaf !== null) return
+        resizeRaf = requestAnimationFrame(() => {
+          resizeRaf = null
+          if (active) syncMaximized()
         })
       })
       .then((fn) => {
@@ -64,6 +71,10 @@ export function WindowCaptionControls({ className }: { className?: string }) {
 
     return () => {
       active = false
+      if (resizeRaf !== null) {
+        cancelAnimationFrame(resizeRaf)
+        resizeRaf = null
+      }
       unlisten?.()
     }
   }, [inTauri])

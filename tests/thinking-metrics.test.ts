@@ -5,10 +5,13 @@ import {
   easeOutCubic,
   easeScrollTop,
   estimateTokens,
+  estimateTokensIncremental,
   resolveBlockReasoningTokens,
   SCROLL_FOLLOW_FACTOR,
+  stepAnimatedNumber,
   tweenDurationMs,
   tweenValue,
+  type TokenEstimateCache,
 } from '@/features/chat/thinking-metrics'
 
 const chatPane = readFileSync(join(process.cwd(), 'src', 'features', 'chat', 'chat-pane.tsx'), 'utf8')
@@ -113,5 +116,111 @@ describe('multi-step thinking block token deduplication', () => {
     expect(resolveBlockReasoningTokens(1, 0)).toBeNull()
     expect(resolveBlockReasoningTokens(1, null)).toBeNull()
     expect(resolveBlockReasoningTokens(1, undefined)).toBeNull()
+  })
+})
+
+describe('streaming animated number (anti-stall regression)', () => {
+  it('advances monotonically across 60Hz/120Hz/144Hz/240Hz and 25ms stutter frames without stalling at 1', () => {
+    const frameIntervals = [16.67, 8.33, 6.94, 4.17, 25]
+    const chunkIntervals = [10, 16]
+
+    for (const dtMs of frameIntervals) {
+      for (const chunkMs of chunkIntervals) {
+        let current = 1
+        let target = 1
+        let elapsed = 0
+        let lastDisplay = 1
+        let maxDisplay = 1
+
+        // 800ms of continuous +1 token streaming starting from 1 token.
+        while (elapsed < 800) {
+          elapsed += dtMs
+          target = 1 + Math.floor(elapsed / chunkMs)
+          const step = stepAnimatedNumber(current, target, dtMs)
+          expect(Number.isFinite(step.value)).toBe(true)
+          expect(step.value).toBeGreaterThanOrEqual(current)
+          current = step.value
+          const display = Math.round(current)
+          expect(display).toBeGreaterThanOrEqual(lastDisplay)
+          lastDisplay = display
+          maxDisplay = Math.max(maxDisplay, display)
+        }
+
+        // Must never stall at 1 token and must keep up well into the stream.
+        expect(maxDisplay).toBeGreaterThan(Math.floor(target * 0.6))
+
+        // After streaming stops, converges cleanly to the exact final target.
+        let settled = false
+        for (let i = 0; i < 200 && !settled; i += 1) {
+          const step = stepAnimatedNumber(current, target, dtMs)
+          expect(step.value).toBeGreaterThanOrEqual(current)
+          current = step.value
+          settled = step.settled
+        }
+        expect(settled).toBe(true)
+        expect(current).toBe(target)
+      }
+    }
+  })
+
+  it('guards against non-positive dt, NaN dt, and long background resume pauses', () => {
+    // Non-positive dt (clock jitter / duplicate rAF timestamp): still advances monotonically without NaN or stall.
+    const zeroDt = stepAnimatedNumber(1, 10, 0)
+    expect(Number.isFinite(zeroDt.value)).toBe(true)
+    expect(zeroDt.value).toBeGreaterThan(1)
+    expect(zeroDt.value).toBeLessThanOrEqual(10)
+
+    const negDt = stepAnimatedNumber(1, 10, -18.8)
+    expect(Number.isFinite(negDt.value)).toBe(true)
+    expect(negDt.value).toBeGreaterThan(1)
+
+    const nanDt = stepAnimatedNumber(1, 10, Number.NaN)
+    expect(Number.isFinite(nanDt.value)).toBe(true)
+    expect(nanDt.value).toBeGreaterThan(1)
+
+    // Background tab / minimized resume (dt = 5000ms): snaps straight to target without lag or NaN.
+    const resumed = stepAnimatedNumber(1, 420, 5000)
+    expect(resumed).toEqual({ value: 420, settled: true })
+  })
+})
+
+describe('incremental token estimation parity', () => {
+  it('matches full estimateTokens on every chunk of mixed CJK, ASCII, whitespace, and emoji streams', () => {
+    const chunks = [
+      '思',
+      '考过程：',
+      'analyzing ',
+      'token ',
+      'streaming',
+      '性能问题，',
+      '包含 12345 与 ',
+      '🚀',
+      '🎉',
+      ' 以及多行\n\t缩进文本',
+      'abcdefg',
+      '中文混合XYZ!',
+    ]
+    let full = ''
+    let cache: TokenEstimateCache | null = null
+    for (const chunk of chunks) {
+      full += chunk
+      cache = estimateTokensIncremental(full, cache)
+      expect(cache.tokens).toBe(estimateTokens(full))
+    }
+
+    // Identical input returns cached object in O(1).
+    const same = estimateTokensIncremental(full, cache)
+    expect(same).toBe(cache)
+
+    // Replaced non-prefix text falls back cleanly and matches full estimateTokens.
+    const resetText = '全新的思考文本 hello'
+    const resetCache = estimateTokensIncremental(resetText, cache)
+    expect(resetCache.tokens).toBe(estimateTokens(resetText))
+
+    // Split UTF-16 surrogate pair across chunk boundary still produces exact parity.
+    const rocket = '🚀'
+    const hiCache = estimateTokensIncremental(rocket.slice(0, 1), null)
+    const fullRocketCache = estimateTokensIncremental(rocket, hiCache)
+    expect(fullRocketCache.tokens).toBe(estimateTokens(rocket))
   })
 })

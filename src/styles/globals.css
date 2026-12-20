@@ -1444,12 +1444,14 @@ textarea,
 .composer-frame {
   position: relative;
   border-radius: var(--radius-workspace-composer);
+  contain: layout style;
 }
 
 .composer-stream-halo {
   position: absolute;
   inset: -2px;
   border-radius: calc(var(--radius-workspace-composer) + 2px);
+  contain: layout style;
   background: conic-gradient(
     from var(--composer-border-angle),
     var(--composer-stream-c1),
@@ -1520,6 +1522,8 @@ textarea,
 .composer-frame[data-streaming='true'] .composer-stream-halo {
   opacity: var(--composer-stream-halo-opacity);
   animation: mc-composer-border-rotate 3.8s linear infinite;
+  will-change: opacity, transform;
+  transform: translateZ(0);
 }
 .composer-frame[data-streaming='true'] .composer-shell {
   border-color: transparent;
@@ -1540,6 +1544,7 @@ textarea,
 .composer-frame[data-streaming='true'] .composer-shell::before {
   opacity: 1;
   animation: mc-composer-border-rotate 3.8s linear infinite;
+  will-change: opacity;
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -105,6 +105,8 @@ export function isProminentToolCall(call: ToolCallSummary): boolean {
     call.status === 'failed' ||
     call.status === 'cancelled' ||
     call.status === 'rejected' ||
+    call.artifactOperation === 'draft' ||
+    Boolean(call.computeResult) ||
     (call.status === 'completed' &&
       call.sideEffectCommitted &&
       (call.artifactOperation === 'create' || call.artifactOperation === 'update'))
@@ -121,7 +123,11 @@ export function shouldRenderToolCallBlock(
   if (hasPendingApproval) return true
   if (!call) return false
   if (isSupersededArtifactFailure(call, toolCalls)) return false
-  return isProminentToolCall(call) || isBetweenThinkingBlocks(blocks, blockIdx)
+  return (
+    call.status === 'completed' ||
+    isProminentToolCall(call) ||
+    isBetweenThinkingBlocks(blocks, blockIdx)
+  )
 }
 
 export function hasVisibleMessageContent(

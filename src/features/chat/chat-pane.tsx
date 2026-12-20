@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
 import {
   ArrowClockwiseIcon,
@@ -78,7 +78,7 @@ import {
   editAndResendUserMessage,
   effectiveModelId,
   EMPTY_DRAFT,
-  isStreaming,
+  getStableMessageKey,
   loadMessages,
   NEW_DRAFT_KEY,
   openSettings,
@@ -86,6 +86,8 @@ import {
   resumeConversationTask,
   retry,
   rollbackUserMessage,
+  selectActiveLiveId,
+  selectActiveLiveTps,
   selectModel,
   send,
   setConversationToolApprovalPolicy,
@@ -134,7 +136,13 @@ import { MemoryPill, refreshMemory } from './smart-memory'
 import { MemoryProposalCard } from './memory-proposal-card'
 import { PythonResultCard } from './python-result-card'
 import { TaskProgressCard } from './task-progress-card'
-import { easeScrollTop, estimateTokens, resolveBlockReasoningTokens, useAnimatedNumber } from './thinking-metrics'
+import {
+  easeScrollTop,
+  estimateTokensIncremental,
+  resolveBlockReasoningTokens,
+  useAnimatedNumber,
+  type TokenEstimateCache,
+} from './thinking-metrics'
 import {
   AnimatedGlobeIcon,
   AnimatedThinkingBulb,
@@ -233,7 +241,8 @@ export function ChatPane({
   const [loadingPreview, setLoadingPreview] = useState(false)
   const [attachmentNotice, setAttachmentNotice] = useState<string | null>(null)
   const messages = useStore((s) => (s.activeId ? s.messages[s.activeId] : undefined)) ?? EMPTY
-  const inflight = useStore((s) => s.inflight)
+  const liveId = useStore(selectActiveLiveId)
+  const liveTps = useStore(selectActiveLiveTps)
   const pendingToolApprovals = useStore((s) => s.pendingToolApprovals)
   const providers = useStore((s) => s.providers)
   const models = useStore((s) => s.models)
@@ -272,9 +281,11 @@ export function ChatPane({
   const groups = useMemo(() => availableModels({ providers, models }), [providers, models])
   const allModels = useMemo(() => Object.values(models).flat(), [models])
   const modelId = useStore(effectiveModelId)
-  const streaming = isStreaming({ inflight }, activeId)
-  const liveId = Object.entries(inflight).find(([, f]) => f.conversationId === activeId)?.[0]
-  const liveInflight = liveId ? inflight[liveId] : undefined
+  const streaming = Boolean(liveId)
+  const liveInflight = useMemo(
+    () => (liveId ? { liveTps } : undefined),
+    [liveId, liveTps],
+  )
   const approvalsByMessageId = useMemo(() => {
     const map = new Map<string, PendingToolApproval[]>()
     for (const approval of pendingToolApprovals) {
@@ -464,6 +475,8 @@ export function ChatPane({
   const highlightMessageIdRef = useRef(highlightMessageId)
   highlightMessageIdRef.current = highlightMessageId
   const outerScrollFrameRef = useRef<number | null>(null)
+  const outerResizeRafRef = useRef<number | null>(null)
+  const outerWasHiddenRef = useRef(false)
   const outerLastScrollTopRef = useRef(0)
   const outerLastScrollHeightRef = useRef(0)
   const outerProgrammaticScrollTopRef = useRef<number | null>(null)
@@ -477,6 +490,7 @@ export function ChatPane({
   }, [])
 
   const pinOuterToBottom = useCallback((el: HTMLDivElement) => {
+    if (el.clientHeight === 0) return
     const prevTop = el.scrollTop
     const goal = Math.max(0, el.scrollHeight - el.clientHeight)
     el.scrollTop = goal
@@ -491,7 +505,7 @@ export function ChatPane({
 
   const armOuterSmoothToBottom = useCallback(() => {
     const el = scrollRef.current
-    if (!el) return
+    if (!el || el.clientHeight === 0) return
     if (prefersReducedMotion()) {
       cancelOuterScrollAnim()
       pinOuterToBottom(el)
@@ -500,7 +514,7 @@ export function ChatPane({
     if (outerScrollFrameRef.current !== null) return
     const step = () => {
       const node = scrollRef.current
-      if (!node || !stickRef.current || highlightMessageIdRef.current) {
+      if (!node || node.clientHeight === 0 || !stickRef.current || highlightMessageIdRef.current) {
         outerScrollFrameRef.current = null
         return
       }
@@ -554,7 +568,7 @@ export function ChatPane({
 
   const onScroll = useCallback(() => {
     const el = scrollRef.current
-    if (!el) return
+    if (!el || el.clientHeight === 0) return
     const metrics = {
       scrollTop: el.scrollTop,
       scrollHeight: el.scrollHeight,
@@ -589,7 +603,7 @@ export function ChatPane({
   const onWheel = useCallback(
     (e: React.WheelEvent<HTMLDivElement>) => {
       const el = scrollRef.current
-      if (!el) return
+      if (!el || el.clientHeight === 0) return
       if (hasScrollableDescendantInDirection(e.target, el, e.deltaY)) return
       const metrics = {
         scrollTop: el.scrollTop,
@@ -618,7 +632,7 @@ export function ChatPane({
 
   const scrollToBottom = useCallback(() => {
     const el = scrollRef.current
-    if (!el) return
+    if (!el || el.clientHeight === 0) return
     stickRef.current = true
     setShowScrollToBottom(false)
     outerLastScrollTopRef.current = el.scrollTop
@@ -629,12 +643,16 @@ export function ChatPane({
   useLayoutEffect(() => {
     cancelOuterScrollAnim()
     outerProgrammaticScrollTopRef.current = null
+    outerWasHiddenRef.current = false
     stickRef.current = !highlightMessageId
     if (!highlightMessageId) setShowScrollToBottom(false)
     const el = scrollRef.current
-    if (el) {
+    if (el && el.clientHeight > 0) {
       outerLastScrollTopRef.current = el.scrollTop
       outerLastScrollHeightRef.current = el.scrollHeight
+    } else {
+      outerLastScrollTopRef.current = 0
+      outerLastScrollHeightRef.current = 0
     }
   }, [activeId, highlightMessageId, cancelOuterScrollAnim])
 
@@ -642,6 +660,10 @@ export function ChatPane({
     if (highlightMessageId) return
     const el = scrollRef.current
     if (!el) return
+    if (el.clientHeight === 0) {
+      outerWasHiddenRef.current = true
+      return
+    }
     if (stickRef.current) {
       if (outerScrollFrameRef.current === null) {
         pinOuterToBottom(el)
@@ -666,28 +688,60 @@ export function ChatPane({
     if (!viewport) return
     const list = messageListRef.current
     const observer = new ResizeObserver(() => {
-      if (highlightMessageIdRef.current) return
       const el = scrollRef.current
       if (!el) return
-      if (stickRef.current) {
-        if (outerScrollFrameRef.current === null) {
-          pinOuterToBottom(el)
+      if (el.clientHeight === 0) {
+        outerWasHiddenRef.current = true
+        if (outerResizeRafRef.current !== null) {
+          cancelAnimationFrame(outerResizeRafRef.current)
+          outerResizeRafRef.current = null
         }
-      } else {
-        const dist = distanceFromBottom({
-          scrollTop: el.scrollTop,
-          scrollHeight: el.scrollHeight,
-          clientHeight: el.clientHeight,
-        })
-        setShowScrollToBottom(
-          dist >= OUTER_BOTTOM_THRESHOLD && el.scrollHeight > el.clientHeight + OUTER_BOTTOM_THRESHOLD,
-        )
+        cancelOuterScrollAnim()
+        return
       }
+      if (outerResizeRafRef.current !== null) return
+      outerResizeRafRef.current = requestAnimationFrame(() => {
+        outerResizeRafRef.current = null
+        if (highlightMessageIdRef.current) return
+        const node = scrollRef.current
+        if (!node || node.clientHeight === 0) return
+        const restoredFromHidden = outerWasHiddenRef.current
+        outerWasHiddenRef.current = false
+        if (stickRef.current) {
+          if (outerScrollFrameRef.current === null) {
+            pinOuterToBottom(node)
+          }
+        } else {
+          if (restoredFromHidden) {
+            const maxScrollTop = Math.max(0, node.scrollHeight - node.clientHeight)
+            const targetTop = Math.min(outerLastScrollTopRef.current, maxScrollTop)
+            node.scrollTop = targetTop
+            const applied = node.scrollTop
+            outerLastScrollTopRef.current = applied
+            outerLastScrollHeightRef.current = node.scrollHeight
+            outerProgrammaticScrollTopRef.current = applied
+          }
+          const dist = distanceFromBottom({
+            scrollTop: node.scrollTop,
+            scrollHeight: node.scrollHeight,
+            clientHeight: node.clientHeight,
+          })
+          setShowScrollToBottom(
+            dist >= OUTER_BOTTOM_THRESHOLD && node.scrollHeight > node.clientHeight + OUTER_BOTTOM_THRESHOLD,
+          )
+        }
+      })
     })
     observer.observe(viewport)
     if (list) observer.observe(list)
-    return () => observer.disconnect()
-  }, [hasMessages, pinOuterToBottom])
+    return () => {
+      observer.disconnect()
+      if (outerResizeRafRef.current !== null) {
+        cancelAnimationFrame(outerResizeRafRef.current)
+        outerResizeRafRef.current = null
+      }
+    }
+  }, [hasMessages, pinOuterToBottom, cancelOuterScrollAnim])
 
   useEffect(() => cancelOuterScrollAnim, [cancelOuterScrollAnim])
 
@@ -1004,6 +1058,15 @@ export function ChatPane({
   )
 
   const timelineBusy = streaming || executing || submitting || editingSubmitting || rollingBackId !== null
+  // Keep latest list/draft/edit values in refs so per-row callbacks stay referentially stable for React.memo(MessageItem).
+  const messagesRef = useRef(messages)
+  messagesRef.current = messages
+  const draftRef = useRef(draft)
+  draftRef.current = draft
+  const stagedAssetsRef = useRef(stagedAssets)
+  stagedAssetsRef.current = stagedAssets
+  const editingDraftRef = useRef(editingDraft)
+  editingDraftRef.current = editingDraft
 
   const performRollback = useCallback(
     async (conversationId: string, messageId: string) => {
@@ -1080,9 +1143,12 @@ export function ChatPane({
   const handleRequestRollback = useCallback(
     (message: Message) => {
       if (!activeId || timelineBusy) return
-      const impact = computeUserMessageTruncationImpact(messages, message.id)
+      const impact = computeUserMessageTruncationImpact(messagesRef.current, message.id)
+      const currentDraft = draftRef.current
       const willReplaceDraft =
-        draft.text.trim().length > 0 || draft.sources.length > 0 || stagedAssets.length > 0
+        currentDraft.text.trim().length > 0 ||
+        currentDraft.sources.length > 0 ||
+        stagedAssetsRef.current.length > 0
       if (needsRollbackConfirm(impact, willReplaceDraft)) {
         setPendingConfirm({
           kind: 'rollback',
@@ -1095,7 +1161,7 @@ export function ChatPane({
         void performRollback(activeId, message.id)
       }
     },
-    [activeId, timelineBusy, messages, draft.text, draft.sources.length, stagedAssets.length, performRollback],
+    [activeId, timelineBusy, performRollback],
   )
 
   const handleStartEditMessage = useCallback(
@@ -1162,21 +1228,22 @@ export function ChatPane({
         setEditingError('请先选择可用模型后再重新发送。')
         return
       }
-      if (!canSubmitEditedUserMessage(editingDraft, message)) {
+      const currentEditingDraft = editingDraftRef.current
+      if (!canSubmitEditedUserMessage(currentEditingDraft, message)) {
         setEditingError('消息内容不能为空。')
         return
       }
-      const impact = computeUserMessageTruncationImpact(messages, message.id)
+      const impact = computeUserMessageTruncationImpact(messagesRef.current, message.id)
       if (impact.needsEditConfirm) {
         setPendingConfirm({
           kind: 'editResend',
           conversationId: activeId,
           messageId: message.id,
-          content: editingDraft,
+          content: currentEditingDraft,
           impact,
         })
       } else {
-        void performEditResend(activeId, message.id, editingDraft)
+        void performEditResend(activeId, message.id, currentEditingDraft)
       }
     },
     [
@@ -1186,8 +1253,6 @@ export function ChatPane({
       editingSubmitting,
       rollingBackId,
       modelId,
-      editingDraft,
-      messages,
       performEditResend,
     ],
   )
@@ -1262,47 +1327,51 @@ export function ChatPane({
           ) : (
             <ol ref={messageListRef} className="mx-auto flex max-w-reading flex-col gap-(--space-message-gap) px-6 py-5 select-text">
               <AnimatePresence initial={false}>
-                {messages.map((m, i) => (
-                  <MessageItem
-                    key={m.id}
-                    message={m}
-                    models={allModels}
-                    live={m.id === liveId}
-                    reasoningSummaryMode={preferences.reasoningSummaryMode}
-                    thinkingIntensity={thinkingIntensity}
-                    approvals={approvalsByMessageId.get(m.id) ?? EMPTY_APPROVALS}
-                    boundSources={messageSources[m.id] ?? EMPTY_SOURCES}
-                    highlighted={highlightMessageId === m.id}
-                    canRetry={!streaming && !!modelId && i === messages.length - 1}
-                    userActionsDisabled={timelineBusy}
-                    userActionsDisabledHint={
-                      streaming
-                        ? '请先停止当前生成'
-                        : executing
-                          ? '专题研究进行中，请稍候或先停止'
-                          : '正在处理中…'
-                    }
-                    isEditing={m.role === 'user' && editingMessageId === m.id}
-                    editingDraft={editingDraft}
-                    editingError={editingError}
-                    editingSubmitting={editingSubmitting}
-                    editingAfterCount={editingMessageId === m.id ? (editingImpact?.afterCount ?? 0) : 0}
-                    canSubmitEdit={
-                      Boolean(modelId) &&
-                      !editingSubmitting &&
-                      canSubmitEditedUserMessage(editingDraft, m)
-                    }
-                    isRollingBack={rollingBackId === m.id}
-                    onStartEdit={handleStartEditMessage}
-                    onChangeEditDraft={setEditingDraft}
-                    onCancelEdit={handleCancelEditMessage}
-                    onSubmitEdit={handleRequestSubmitEdit}
-                    onRollback={handleRequestRollback}
-                    onOpenWorkspace={onOpenWorkspace}
-                    onOpenSources={onOpenSources}
-                    onRetry={handleRetryMessage}
-                  />
-                ))}
+                {messages.map((m, i) => {
+                  const isRowEditing = m.role === 'user' && editingMessageId === m.id
+                  return (
+                    <MessageItem
+                      key={getStableMessageKey(m.id)}
+                      message={m}
+                      models={allModels}
+                      live={m.id === liveId}
+                      reasoningSummaryMode={preferences.reasoningSummaryMode}
+                      thinkingIntensity={thinkingIntensity}
+                      approvals={approvalsByMessageId.get(m.id) ?? EMPTY_APPROVALS}
+                      boundSources={messageSources[m.id] ?? EMPTY_SOURCES}
+                      highlighted={highlightMessageId === m.id}
+                      canRetry={!streaming && !!modelId && i === messages.length - 1}
+                      userActionsDisabled={timelineBusy}
+                      userActionsDisabledHint={
+                        streaming
+                          ? '请先停止当前生成'
+                          : executing
+                            ? '专题研究进行中，请稍候或先停止'
+                            : '正在处理中…'
+                      }
+                      isEditing={isRowEditing}
+                      editingDraft={isRowEditing ? editingDraft : ''}
+                      editingError={isRowEditing ? editingError : null}
+                      editingSubmitting={isRowEditing && editingSubmitting}
+                      editingAfterCount={isRowEditing ? (editingImpact?.afterCount ?? 0) : 0}
+                      canSubmitEdit={
+                        isRowEditing &&
+                        Boolean(modelId) &&
+                        !editingSubmitting &&
+                        canSubmitEditedUserMessage(editingDraft, m)
+                      }
+                      isRollingBack={rollingBackId === m.id}
+                      onStartEdit={handleStartEditMessage}
+                      onChangeEditDraft={setEditingDraft}
+                      onCancelEdit={handleCancelEditMessage}
+                      onSubmitEdit={handleRequestSubmitEdit}
+                      onRollback={handleRequestRollback}
+                      onOpenWorkspace={onOpenWorkspace}
+                      onOpenSources={onOpenSources}
+                      onRetry={handleRetryMessage}
+                    />
+                  )
+                })}
               </AnimatePresence>
             </ol>
           )}
@@ -1965,7 +2034,7 @@ interface MessageItemProps {
   onRetry: (conversationId: string, messageId: string) => void
 }
 
-function MessageItem(props: MessageItemProps) {
+const MessageItem = memo(function MessageItem(props: MessageItemProps) {
   const { message: m } = props
   return (
     <ErrorBoundary
@@ -1998,7 +2067,7 @@ function MessageItem(props: MessageItemProps) {
       )}
     </ErrorBoundary>
   )
-}
+})
 
 function UserMessageItem({
   message: m,
@@ -2291,6 +2360,12 @@ function AssistantMessageItem({
     },
     [],
   )
+  const handleOpenSource = useCallback(
+    (label: string) => {
+      onOpenSources?.(boundSources, label)
+    },
+    [onOpenSources, boundSources],
+  )
   const handleCopy = () => {
     void navigator.clipboard
       .writeText(copyText)
@@ -2349,7 +2424,7 @@ function AssistantMessageItem({
                 key={`text-${idx}`}
                 text={text}
                 sources={boundSources}
-                onOpenSource={onOpenSources ? (label) => onOpenSources(boundSources, label) : undefined}
+                onOpenSource={onOpenSources ? handleOpenSource : undefined}
               />
             )
           }
@@ -2368,7 +2443,10 @@ function AssistantMessageItem({
           const isProminent = isProminentToolCall(call)
           const hasArtifactAction = Boolean(call.artifactId && call.sideEffectCommitted && onOpenWorkspace)
           const summaryText = toolSummaryText(call).trim()
-          const isCompleted = call.status === 'completed' && !call.outcomeUncertain
+          const isCompleted =
+            call.status === 'completed' &&
+            !call.outcomeUncertain &&
+            call.artifactOperation !== 'draft'
           const isWarn = call.outcomeUncertain || call.status === 'failed'
           const prevBlock = idx > 0 ? blocks[idx - 1] : null
           const nextBlock = idx + 1 < blocks.length ? blocks[idx + 1] : null
@@ -2755,7 +2833,7 @@ function ToolApprovalCard({
   )
 }
 
-function ThinkingBlock({
+const ThinkingBlock = memo(function ThinkingBlock({
   reasoning,
   isThinking,
   mode,
@@ -2773,7 +2851,12 @@ function ThinkingBlock({
   const autoOpen = isThinking && mode !== 'off'
   const open = userExpanded ?? autoOpen
   const safeReasoning = safeString(reasoning)
-  const estimatedTokens = useMemo(() => estimateTokens(safeReasoning), [safeReasoning])
+  const tokenEstimateCacheRef = useRef<TokenEstimateCache | null>(null)
+  const estimatedTokens = useMemo(() => {
+    const next = estimateTokensIncremental(safeReasoning, tokenEstimateCacheRef.current)
+    tokenEstimateCacheRef.current = next
+    return next.tokens
+  }, [safeReasoning])
   const hasRealTokens = !isThinking && typeof reasoningTokens === 'number' && reasoningTokens > 0
   const targetTokens = hasRealTokens ? reasoningTokens : estimatedTokens
   const displayTokens = useAnimatedNumber(targetTokens)
@@ -2798,7 +2881,7 @@ function ThinkingBlock({
 
   const armAutoScroll = useCallback(() => {
     const el = scrollRef.current
-    if (!el || !openRef.current || !stickToBottomRef.current) return
+    if (!el || el.clientHeight === 0 || !openRef.current || !stickToBottomRef.current) return
     if (prefersReducedMotion()) {
       cancelAutoScroll()
       const prevTop = el.scrollTop
@@ -2816,7 +2899,7 @@ function ThinkingBlock({
     if (scrollFrameRef.current !== null) return
     const step = () => {
       const node = scrollRef.current
-      if (!node || !stickToBottomRef.current || !openRef.current) {
+      if (!node || node.clientHeight === 0 || !stickToBottomRef.current || !openRef.current) {
         scrollFrameRef.current = null
         return
       }
@@ -2890,6 +2973,7 @@ function ThinkingBlock({
     const el = scrollRef.current
     if (!el) return
     const observer = new ResizeObserver(() => {
+      if (el.clientHeight === 0) return
       if (stickToBottomRef.current && isThinkingRef.current) {
         armAutoScroll()
       }
@@ -2902,7 +2986,7 @@ function ThinkingBlock({
 
   const handleScroll = () => {
     const el = scrollRef.current
-    if (!el) return
+    if (!el || el.clientHeight === 0) return
     const metrics = {
       scrollTop: el.scrollTop,
       scrollHeight: el.scrollHeight,
@@ -2987,7 +3071,7 @@ function ThinkingBlock({
       </AnimatedDisclosure>
     </div>
   )
-}
+})
 
 function ThinkingPicker({
   options,

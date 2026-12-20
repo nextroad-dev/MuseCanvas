@@ -1,14 +1,45 @@
-import { describe, expect, it } from 'bun:test'
+import { afterEach, describe, expect, it } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import type { Message, ToolCallSummary } from '@/lib/contract'
+import type { ChatEvent, ComputeResultDetail, Conversation, Message, Model, Provider, ToolCallSummary } from '@/lib/contract'
 import {
   hasVisibleMessageContent,
+  isProminentToolCall,
   isSupersededArtifactFailure,
   resolveMessageBlocks,
   shouldRenderToolCallBlock,
 } from '@/features/chat/message-blocks'
-import { mergeLoadedMessages, migratePendingApprovals, type PendingToolApproval } from '@/state/store'
+import {
+  __setStoreApiForTest,
+  approveTool,
+  getState,
+  loadConversations,
+  loadProviders,
+  mergeLoadedMessages,
+  migratePendingApprovals,
+  selectConversation,
+  selectModel,
+  send,
+  type PendingToolApproval,
+} from '@/state/store'
+
+if (typeof globalThis.localStorage === 'undefined') {
+  const map = new Map<string, string>()
+  globalThis.localStorage = {
+    get length() {
+      return map.size
+    },
+    clear: () => map.clear(),
+    getItem: (k: string) => map.get(k) ?? null,
+    key: (i: number) => [...map.keys()][i] ?? null,
+    removeItem: (k: string) => {
+      map.delete(k)
+    },
+    setItem: (k: string, v: string) => {
+      map.set(k, v)
+    },
+  } as Storage
+}
 
 function makeMessage(overrides: Partial<Message> = {}): Message {
   return {
@@ -184,5 +215,260 @@ describe('store approval adoption and reload merge protection', () => {
     expect(merged[0]?.reasoningContent).toBe('失败前已经输出的完整思考')
     expect(merged[0]?.blocks).toEqual(localError.blocks)
     expect(merged[0]?.error?.message).toBe('disk full')
+  })
+})
+
+describe('tool status continuity across state transitions (defect 3 regression)', () => {
+  afterEach(() => {
+    __setStoreApiForTest(null)
+  })
+
+  it('keeps non-artifact tools visible across running -> completed -> next thinking -> text without disappearing', () => {
+    const toolNames = ['web.search', 'web.fetch', 'python.exec', 'task.plan', 'artifact.read', 'mcp.custom']
+    for (const toolName of toolNames) {
+      const runningCall = makeToolCall({
+        callId: `c-${toolName}`,
+        toolName,
+        status: 'running',
+        summary: '正在执行',
+      })
+      const completedCall = makeToolCall({
+        callId: `c-${toolName}`,
+        toolName,
+        status: 'completed',
+        summary: '执行完成',
+      })
+
+      // Stage 1: running after initial thinking
+      const blocksBeforeNextThinking: Message['blocks'] = [
+        { type: 'thinking', text: '先查一下资料' },
+        { type: 'toolCall', callId: runningCall.callId },
+      ]
+      expect(shouldRenderToolCallBlock(runningCall, blocksBeforeNextThinking, 1, [runningCall], false)).toBe(true)
+
+      // Stage 2: completed BEFORE next thinking arrives (previously vanished here!)
+      expect(shouldRenderToolCallBlock(completedCall, blocksBeforeNextThinking, 1, [completedCall], false)).toBe(true)
+
+      // Stage 3: next thinking and final text arrive
+      const blocksAfter: Message['blocks'] = [
+        { type: 'thinking', text: '先查一下资料' },
+        { type: 'toolCall', callId: completedCall.callId },
+        { type: 'thinking', text: '整理结论' },
+        { type: 'text', text: '这是最终答案。' },
+      ]
+      expect(shouldRenderToolCallBlock(completedCall, blocksAfter, 1, [completedCall], false)).toBe(true)
+    }
+  })
+
+  it('does not regress to waiting dots when a message has only a toolCall block transitioning running -> completed', () => {
+    const blocks: Message['blocks'] = [{ type: 'toolCall', callId: 'c1' }]
+    const running = makeToolCall({ callId: 'c1', toolName: 'web.search', status: 'running', summary: '检索中' })
+    const completed = makeToolCall({ callId: 'c1', toolName: 'web.search', status: 'completed', summary: '已检索 5 条结果' })
+
+    expect(hasVisibleMessageContent(blocks, new Map([['c1', running]]), [running], new Set())).toBe(true)
+    expect(hasVisibleMessageContent(blocks, new Map([['c1', completed]]), [completed], new Set())).toBe(true)
+  })
+
+  it('treats artifact.patch draft stage as prominent and excludes draft from completed checkmark display', () => {
+    const draftCall = makeToolCall({
+      callId: 'c-draft',
+      toolName: 'artifact.patch',
+      status: 'completed',
+      summary: '已暂存草稿',
+      artifactOperation: 'draft',
+      sideEffectCommitted: false,
+    })
+    const blocks: Message['blocks'] = [{ type: 'toolCall', callId: 'c-draft' }]
+    expect(isProminentToolCall(draftCall)).toBe(true)
+    expect(shouldRenderToolCallBlock(draftCall, blocks, 0, [draftCall], false)).toBe(true)
+
+    const chatPane = readFileSync(join(process.cwd(), 'src', 'features', 'chat', 'chat-pane.tsx'), 'utf8')
+    expect(chatPane).toContain("call.artifactOperation !== 'draft'")
+  })
+
+  it('propagates computeResult in real-time toolStatus events and transitions approveTool smoothly without race regression', async () => {
+    const convId = `tool-continuity-${Date.now()}`
+    const provider: Provider = {
+      id: 'tool-prov-1',
+      presetId: null,
+      name: 'Tool Prov',
+      protocol: 'openai-chat',
+      baseUrl: 'https://example.invalid/v1',
+      authMode: 'api-key',
+      accountMeta: null,
+      enabled: true,
+      hasKey: true,
+      createdAt: 1,
+    }
+    const model: Model = {
+      id: 'tool-model-1',
+      providerId: provider.id,
+      remoteId: 'tool-model',
+      name: 'Tool Model',
+    }
+    const conv: Conversation = {
+      id: convId,
+      title: '工具连续性测试',
+      projectId: null,
+      systemPromptMode: 'inherit',
+      systemPromptOverride: null,
+      contextBudgetTokens: null,
+      preferredModelId: model.id,
+      toolApprovalPolicy: 'ask',
+      webSearchEnabled: true,
+      createdAt: 1,
+      updatedAt: 1,
+    }
+
+    let capturedOnEvent: ((e: ChatEvent) => void) | null = null
+    let resolveSend!: (r: { requestId: string; userMessageId: string; assistantMessageId: string }) => void
+    const sendPromise = new Promise<{ requestId: string; userMessageId: string; assistantMessageId: string }>((r) => {
+      resolveSend = r
+    })
+    let resolveApprove1!: () => void
+    const approvePromise1 = new Promise<void>((r) => {
+      resolveApprove1 = r
+    })
+    let approveCallCount = 0
+
+    __setStoreApiForTest({
+      conversationList: async () => [conv],
+      messageList: async () => [],
+      providerList: async () => [provider],
+      modelList: async () => [model],
+      memoryProposalList: async () => [],
+      taskProgressList: async () => [],
+      chatSend: (_cid, _mid, _content, _thinking, onEvent) => {
+        capturedOnEvent = onEvent
+        return sendPromise
+      },
+      chatApproveTool: async () => {
+        approveCallCount += 1
+        if (approveCallCount === 1) return approvePromise1
+      },
+    })
+
+    await loadProviders()
+    await loadConversations()
+    selectConversation(convId)
+    selectModel(model.id)
+
+    const sendTask = send('运行 Python 并校验授权过渡')
+    expect(capturedOnEvent).not.toBeNull()
+
+    // 1. Approval arrives before adopt(); user clicks allowOnce while adopt() migrates the temp id.
+    capturedOnEvent!({
+      type: 'toolApprovalRequired',
+      requestId: 'req-t1',
+      callId: 'call-py-1',
+      approvalId: 'apr-py-1',
+      toolName: 'python.exec',
+      permission: 'compute',
+      summary: '执行 Python 计算',
+      target: 'sandbox',
+      outboundFields: [],
+      parameterNames: ['code'],
+      resultDestination: 'model',
+    })
+
+    const approveTask = approveTool('apr-py-1', 'allowOnce')
+    // adopt() completes while chatApproveTool IPC is in flight!
+    resolveSend({
+      requestId: 'req-t1',
+      userMessageId: 'real-u-t1',
+      assistantMessageId: 'real-a-t1',
+    })
+    await sendTask
+
+    // Now chatApproveTool resolves: must target migrated real-a-t1 and transition directly to 'running'.
+    resolveApprove1()
+    await approveTask
+
+    const msgAfterApprove = getState().messages[convId]?.find((m) => m.id === 'real-a-t1')
+    const pyCallAfterApprove = msgAfterApprove?.toolCalls.find((c) => c.callId === 'call-py-1')
+    expect(pyCallAfterApprove?.status).toBe('running')
+    expect(pyCallAfterApprove?.summary).toBe('已批准，正在执行')
+    expect(getState().pendingToolApprovals.some((a) => a.event.approvalId === 'apr-py-1')).toBe(false)
+
+    // 2. Backend emits completed toolStatus with computeResult -> store preserves computeResult and marks prominent.
+    const computeDetail: ComputeResultDetail = {
+      code: 'print(2 + 2)',
+      stdout: '4\n',
+      stderr: '',
+      exitCode: 0,
+      timedOut: false,
+      durationMs: 12,
+      truncated: false,
+      outputFiles: [],
+    }
+    capturedOnEvent!({
+      type: 'toolStatus',
+      callId: 'call-py-1',
+      toolName: 'python.exec',
+      status: 'completed',
+      summary: 'Python 计算完成',
+      sideEffectCommitted: false,
+      outcomeUncertain: false,
+      artifactId: null,
+      artifactVersionId: null,
+      artifactTitle: null,
+      artifactType: null,
+      artifactOperation: null,
+      computeResult: computeDetail,
+    })
+
+    const msgAfterCompute = getState().messages[convId]?.find((m) => m.id === 'real-a-t1')
+    const pyCallDone = msgAfterCompute?.toolCalls.find((c) => c.callId === 'call-py-1')
+    expect(pyCallDone?.computeResult).toEqual(computeDetail)
+    expect(isProminentToolCall(pyCallDone!)).toBe(true)
+
+    // 3. Race protection: if backend toolStatus(completed) arrives BEFORE approveTool IPC resolves,
+    // approveTool must NOT regress status back to 'running'.
+    let resolveLateApprove!: () => void
+    __setStoreApiForTest({
+      conversationList: async () => [conv],
+      messageList: async () => [],
+      chatApproveTool: () => new Promise<void>((r) => {
+        resolveLateApprove = r
+      }),
+    })
+    capturedOnEvent!({
+      type: 'toolApprovalRequired',
+      requestId: 'req-t1',
+      callId: 'call-race-2',
+      approvalId: 'apr-race-2',
+      toolName: 'web.search',
+      permission: 'search',
+      summary: '联网检索',
+      target: 'tavily',
+      outboundFields: ['query'],
+      parameterNames: ['query'],
+      resultDestination: 'model',
+    })
+    const lateApproveTask = approveTool('apr-race-2', 'allowOnce')
+    capturedOnEvent!({
+      type: 'toolStatus',
+      callId: 'call-race-2',
+      toolName: 'web.search',
+      status: 'completed',
+      summary: '已检索 3 条结果',
+      sideEffectCommitted: false,
+      outcomeUncertain: false,
+      artifactId: null,
+      artifactVersionId: null,
+      artifactTitle: null,
+      artifactType: null,
+      artifactOperation: null,
+    })
+    resolveLateApprove()
+    await lateApproveTask
+
+    const raceCall = getState().messages[convId]
+      ?.find((m) => m.id === 'real-a-t1')
+      ?.toolCalls.find((c) => c.callId === 'call-race-2')
+    expect(raceCall?.status).toBe('completed')
+    expect(raceCall?.summary).toBe('已检索 3 条结果')
+
+    capturedOnEvent!({ type: 'done' })
   })
 })

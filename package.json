@@ -1,7 +1,7 @@
 {
   "name": "musecanvas",
   "private": true,
-  "version": "0.0.1",
+  "version": "0.0.2",
   "type": "module",
   "packageManager": "bun@1.4.5",
   "scripts": {

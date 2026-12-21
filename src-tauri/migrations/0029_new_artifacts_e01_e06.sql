@@ -5,7 +5,10 @@
 CREATE TABLE artifacts_v29 (
   id                 TEXT PRIMARY KEY,
   conversation_id    TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
-  type               TEXT NOT NULL CHECK (length(trim(type)) > 0),
+  type               TEXT NOT NULL CHECK (
+    type IN ('markdown', 'code', 'html', 'svg', 'chart', 'composition', 'image', 'sheet', 'slides')
+    OR type LIKE 'custom:%'
+  ),
   title              TEXT NOT NULL,
   current_version_id TEXT,
   created_at         INTEGER NOT NULL,

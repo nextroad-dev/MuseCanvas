@@ -631,7 +631,7 @@ export interface CompositionRendererProps {
   spec: CompositionSpec
   selectedNodeIds?: string[]
   stylePatch?: Record<string, unknown> | null
-  onSelectNodes?: (nodeIds: string[]) => void
+  onSelectionChange?: (nodeIds: string[]) => void
   onApplyVisualPatch?: (patch: CompositionVisualPatch) => void
 }
 
@@ -639,7 +639,7 @@ export function CompositionRenderer({
   spec,
   selectedNodeIds = [],
   stylePatch = null,
-  onSelectNodes,
+  onSelectionChange,
 }: CompositionRendererProps) {
   const [variant, setVariant] = useState('')
   const preview = spec.variants?.get(variant)
@@ -652,7 +652,7 @@ export function CompositionRenderer({
       data-selected-nodes={selectionAttr}
       data-style-patch-tone={patchTone}
       onClick={(e) => {
-        if (!onSelectNodes) return
+        if (!onSelectionChange) return
         const target = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-node-id]')
         const id = target?.dataset.nodeId
         if (!id) return
@@ -661,7 +661,7 @@ export function CompositionRenderer({
             ? selectedNodeIds.filter((n) => n !== id)
             : [...selectedNodeIds, id]
           : [id]
-        onSelectNodes(next)
+        onSelectionChange(next)
       }}
     >
       <RenderNode node={active.root} />

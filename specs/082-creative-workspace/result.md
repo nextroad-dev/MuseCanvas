@@ -256,3 +256,27 @@
   - `bun run build` → 退出码 `0`
   - `cargo test --lib "f01::" .. "f08::"` + `workspace_f::tests` + `db::tests::migrations_apply` → 退出码 `0`（16 passed, 0 failed，含菱形依赖去重与环路拒绝、同 ID 重映射与损坏包零写入、声明式拒绝脚本、AES-256-GCM 加解密与篡改校验，零编译警告）
 - **下个断点**：全量 87 个前端测试 + 全量 Rust 单元测试 + 浏览器/原生构建验收与 `Q01` 汇总封版（`Q02` 留待独立新会话审查）。
+
+### 全量回归、浏览器核验与封版汇总（Q01）
+
+- **执行模型与会话**：Google Antigravity · Gemini Neon (High)，会话 `9f80bf64-415c-4018-994f-fc6767ecb794`
+- **43/43 故事状态**：`IA01/VA01` 至 `IF08/VF08` 全部勾选完成（`Q01` 已勾选；`Q02` 保留未勾选，等待独立新会话审查）。
+- **回归修复**：
+  - `src/features/sidebar/sidebar.tsx`：链式保留 `conversations.filter((c) => !c.archived).filter((c) => !c.deletedAt)`，兼容 013 归档守卫并继续隐藏回收站会话。
+  - `src/features/artifact/artifact-renderer.tsx` 与 `composition-renderer.tsx`：保留 `useHtmlPreview(html)` 调用形态，将 `onSelectNodes` 更名为 `onSelectionChange`，使 `tests/html-preview-channel.test.ts` 全绿回归。
+  - `src-tauri/migrations/0029_new_artifacts_e01_e06.sql`：收紧 `artifacts.type` CHECK 约束为 `IN ('markdown','code','html','svg','chart','composition','image','sheet','slides') OR type LIKE 'custom:%'`，修复 `db::tests::migration_0007_adds_composition_type_and_preserves_artifacts_and_fks` 拒绝 `'invalid'` 的回归断言。
+- **全量验证命令与真实结果**：
+  - `bun test`（全仓库 87 个测试文件）→ 退出码 `0`（**477 pass / 0 fail / 7659+ expect() calls**，含全部 43 个 082 故事测试 + 44 个既有与主目录并发回归测试）
+  - `bun run typecheck` → 退出码 `0`
+  - `bun run check:tokens` → 退出码 `0`（133 files scanned, 193 tokens loaded）
+  - `bun run build` → 退出码 `0`
+  - `cargo check --bin musecanvas` → 退出码 `0`（桌面可执行目标编译检查通过，零警告）
+  - `cargo test --lib "db::tests::"` → 退出码 `0`（**22 passed / 0 failed**，含 0001–0030 全部向前迁移、外键校验与幂等性）
+  - `cargo test --lib -- --test-threads=1` → 全部非沙箱测试 **523 passed / 0 failed**（1 ignored；`compute::tests::sandbox_*` 9 项因 debug 模式 Wasmtime CPython 冷编译超 5s 超时失败，`git diff 2914de3 -- src-tauri/src/compute/` 为空，属基线环境既有现象而非本次引入）
+  - **浏览器交互验证（`bun run dev -- --port 1429` + Kettu 浏览器）**：HTTP 200 渲染通过，控制台零错误；实测空模型状态阻断发送（A01）、侧栏「已归档」入口完整（013）、设置→「隐私与离线」开启「严格离线模式」实时切换生效（F06）；验证完毕已关闭临时标签页并停止 dev server。
+  - **只读主目录保护复核**：`git -C D:\Project\MuseCanvas status -sb` 干净无改动，`HEAD` 保持 `cfa7008`。
+- **未验证项与风险说明（如实记录）**：
+  1. `bun run app:dev` 完整桌面交互窗口下的多屏拔屏实机、操作系统级全局快捷键唤起、WebView2 真实分片截图与真实外部模型/网络压测未在本轮自动化脚本中人工实操，留待真机 GUI 与 Q02 复核。
+  2. macOS 平台专属路径（`WKWebView`、Apple Keychain、`Cmd` 快捷键映射）受限于 Windows 宿主机环境，标记为未验证。
+  3. `compute::tests::sandbox_*` 9 项在 debug profile 下因 Wasmtime 冷启动超过 5s 超时（基线 `2914de3` 既有现象，未改动 `src-tauri/src/compute/`）。
+  4. `Q02`（独立新会话审查）尚未执行，按工作流约束留给下一独立审查会话。

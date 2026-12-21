@@ -79,7 +79,7 @@ export function Sidebar({
   onMoveConversationToProject,
 }: SidebarProps) {
   const conversations = useStore((s) => s.conversations)
-  const activeConversations = conversations.filter((c) => !c.archived && !c.deletedAt)
+  const activeConversations = conversations.filter((c) => !c.archived).filter((c) => !c.deletedAt)
   const [smartFilters, setSmartFilters] = useState<SmartFilter[]>([])
   const [activeSmartFilterId, setActiveSmartFilterId] = useState<string | null>(null)
   const [selectedBatchIds, setSelectedBatchIds] = useState<string[]>([])

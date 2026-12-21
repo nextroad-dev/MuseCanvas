@@ -278,7 +278,7 @@ function ManagedHtmlArtifactPreview({
 /** Standalone HTML preview for callers without a panel recovery controller (e.g. compare/proposal modals). */
 function HtmlArtifactPreview({
   title,
-  html,
+  html: rawHtml,
   attemptKey,
   paneId = 'primary',
   slowThresholdMs = PREVIEW_SLOW_THRESHOLD_MS,
@@ -298,11 +298,11 @@ function HtmlArtifactPreview({
   const [pane, setPane] = useState<PreviewPaneState>(() =>
     createPreviewPaneState(paneId, 'desktop', 'system'),
   )
-  const scopedHtml = useMemo(() => {
+  const html = useMemo(() => {
     const css = buildScopedThemeStyle(pane.theme, pane.paneId)
-    return css ? injectPreviewStyle(html, css) : html
-  }, [html, pane.theme, pane.paneId])
-  const preview = useHtmlPreview(scopedHtml)
+    return css ? injectPreviewStyle(rawHtml, css) : rawHtml
+  }, [rawHtml, pane.theme, pane.paneId])
+  const preview = useHtmlPreview(html)
   const [iframeLoaded, setIframeLoaded] = useState(false)
   const [slow, setSlow] = useState(false)
   const [waitingDismissed, setWaitingDismissed] = useState(false)

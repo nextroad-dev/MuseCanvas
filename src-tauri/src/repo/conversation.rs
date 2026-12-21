@@ -30,6 +30,7 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
         tags: Vec::new(),
         deleted_at: row.get(11)?,
         original_project_id: row.get(12)?,
+        ephemeral: false,
         created_at: row.get(13)?,
         updated_at: row.get(14)?,
     })
@@ -110,6 +111,7 @@ pub fn create(conn: &Connection, title: &str) -> AppResult<Conversation> {
         tags: Vec::new(),
         deleted_at: None,
         original_project_id: None,
+        ephemeral: false,
         created_at: now,
         updated_at: now,
     };
@@ -233,6 +235,7 @@ pub fn create_or_reuse_empty(
         tags: Vec::new(),
         deleted_at: None,
         original_project_id: None,
+        ephemeral: false,
         created_at: now,
         updated_at: now,
     };

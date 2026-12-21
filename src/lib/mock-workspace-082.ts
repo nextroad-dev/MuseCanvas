@@ -4,17 +4,27 @@
  */
 import type {
   AppError,
+  ArtifactTabLayout,
+  ContextPlan,
   Conversation,
   ConversationBatchInput,
   ConversationBatchResult,
   ConversationPurgeInput,
+  LocalTemplate,
+  MentionKind,
+  MentionReference,
   Message,
+  ProjectBrandDiffPreview,
+  ProjectBrandProfile,
+  RedactedRequestPreview,
   ScreenCaptureAnnotation,
   ScreenCaptureCommitResult,
   ScreenCaptureRequest,
   ScreenCaptureStageResult,
   ShortcutBinding,
   SmartFilter,
+  TemplateRenderResult,
+  TemplateSaveInput,
   WindowBounds,
   WindowWorkspaceState,
 } from './contract'
@@ -35,6 +45,11 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
   const batchCache = new Map<string, ConversationBatchResult>()
   const windowStates: WindowWorkspaceState[] = []
   const stagedCaptures = new Map<string, ScreenCaptureStageResult>()
+  const tabLayouts = new Map<string, ArtifactTabLayout>()
+  const projectBrands = new Map<string, ProjectBrandProfile>()
+  const templates: LocalTemplate[] = []
+  const contextPlans = new Map<string, ContextPlan>()
+  const ephemeralSessions = new Map<string, Conversation>()
 
   return {
     // ---- A08 shortcuts
@@ -237,6 +252,298 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
     captureCancelTemp: (tempId: string) => {
       const existed = stagedCaptures.delete(tempId)
       return ctx.later(existed, 10)
+    },
+
+    // ---- B01 artifact tab layouts
+    artifactTabsGet: (conversationId: string) =>
+      ctx.later(
+        tabLayouts.get(conversationId) ?? {
+          conversationId,
+          tabIds: [],
+          pinned: [],
+          split: false,
+          activeId: null,
+          expanded: false,
+        },
+        10,
+      ),
+    artifactTabsSave: (layout: ArtifactTabLayout) => {
+      tabLayouts.set(layout.conversationId, structuredClone(layout))
+      return ctx.later(structuredClone(layout), 10)
+    },
+
+    // ---- B02 message branching
+    chatBranchRetry: (
+      conversationId: string,
+      parentMessageId: string,
+      modelId: string,
+      content: string | null = null,
+    ) => {
+      const variant: Message = {
+        id: ctx.newId(),
+        conversationId,
+        role: 'assistant',
+        content: content ?? '',
+        reasoningContent: null,
+        status: content ? 'done' : 'pending',
+        modelId,
+        usage: null,
+        error: null,
+        toolCalls: [],
+        blocks: [],
+        sources: [],
+        attachments: [],
+        favorite: false,
+        parentMessageId,
+        variantId: ctx.newId(),
+        createdAt: Date.now(),
+      }
+      ctx.messages.push(variant)
+      return ctx.later(variant, 10)
+    },
+    messageSelectVariant: (conversationId: string, parentMessageId: string, variantId: string) => {
+      const found = ctx.messages.find(
+        (m) => m.conversationId === conversationId && m.parentMessageId === parentMessageId && m.variantId === variantId,
+      )
+      if (!found) return ctx.fail(err('notFound', '分支变体不存在'))
+      return ctx.later({ ...found }, 10)
+    },
+
+    // ---- B03 @-mentions
+    mentionSearchCandidates: (
+      conversationId: string,
+      query: string,
+      kind: MentionKind | null = null,
+    ): Promise<MentionReference[]> => {
+      const q = query.trim().toLowerCase()
+      const items: MentionReference[] = ctx.conversations
+        .filter((c) => (!kind || kind === 'conversation') && (!q || c.title.toLowerCase().includes(q)))
+        .map((c) => ({
+          kind: 'conversation',
+          id: c.id,
+          versionId: null,
+          scope: `conversation:${conversationId}`,
+          excerptHash: `hash-${c.id}`,
+          label: `${c.title} (${c.id.slice(0, 8)})`,
+          valid: !c.deletedAt,
+          error: c.deletedAt ? '会话已移入回收站' : null,
+        }))
+      return ctx.later(items, 10)
+    },
+    mentionResolveAndVerify: (_conversationId: string, mentions: MentionReference[]) =>
+      ctx.later(mentions.map((m) => ({ ...m, valid: m.valid ?? true, error: m.error ?? null })), 10),
+
+    // ---- B04 project brands
+    projectBrandGet: (projectId: string) =>
+      ctx.later(
+        projectBrands.get(projectId) ?? {
+          projectId,
+          palette: {},
+          fontRefs: [],
+          assetIds: [],
+          missingFonts: [],
+          updatedAt: 0,
+        },
+        10,
+      ),
+    projectBrandSave: (
+      projectId: string,
+      palette: Record<string, unknown>,
+      fontRefs: string[],
+      assetIds: string[],
+    ) => {
+      const profile: ProjectBrandProfile = {
+        projectId,
+        palette: structuredClone(palette),
+        fontRefs: [...fontRefs],
+        assetIds: [...assetIds],
+        missingFonts: [],
+        updatedAt: Date.now(),
+      }
+      projectBrands.set(projectId, profile)
+      return ctx.later(structuredClone(profile), 10)
+    },
+    projectBrandPreviewDiff: (
+      projectId: string,
+      _palette: Record<string, unknown>,
+      fontRefs: string[],
+      _assetIds: string[],
+    ): Promise<ProjectBrandDiffPreview> =>
+      ctx.later({
+        projectId,
+        changes: ['品牌色板与字体规范预览已更新'],
+        fontFallbacks: fontRefs
+          .filter((f) => f && !['Google Sans', 'Noto Sans SC', 'sans-serif'].includes(f))
+          .map((f) => `缺少字体「${f}」，将回退至 Google Sans / Noto Sans SC`),
+      }, 10),
+
+    // ---- B05 local templates
+    templateList: () => ctx.later(structuredClone(templates), 10),
+    templateSave: (input: TemplateSaveInput) => {
+      const now = Date.now()
+      const tpl: LocalTemplate = {
+        id: input.id ?? ctx.newId(),
+        name: input.name.trim(),
+        schemaVersion: 1,
+        artifactType: input.artifactType,
+        content: input.content,
+        params: input.params ?? [],
+        defaults: input.defaults ?? {},
+        assetHashes: input.assetHashes ?? [],
+        createdAt: now,
+        updatedAt: now,
+      }
+      const idx = templates.findIndex((t) => t.id === tpl.id)
+      if (idx >= 0) templates[idx] = tpl
+      else templates.unshift(tpl)
+      return ctx.later(structuredClone(tpl), 10)
+    },
+    templateRender: (id: string, values: Record<string, string>): Promise<TemplateRenderResult> => {
+      const tpl = templates.find((t) => t.id === id)
+      if (!tpl) return ctx.fail(err('notFound', '模板不存在'))
+      let out = tpl.content
+      const escaped: Record<string, string> = {}
+      for (const p of tpl.params) {
+        const raw = values[p.key] ?? tpl.defaults[p.key] ?? p.defaultValue ?? ''
+        if (p.required && !raw.trim()) return ctx.fail(err('invalid', `缺少必填模板参数：${p.key}`))
+        escaped[p.key] = raw
+        out = out.replaceAll(`{{${p.key}}}`, raw)
+      }
+      return ctx.later({ content: out, artifactType: tpl.artifactType, escapedParams: escaped }, 10)
+    },
+    templateExport: (id: string) => {
+      const tpl = templates.find((t) => t.id === id)
+      if (!tpl) return ctx.fail(err('notFound', '模板不存在'))
+      return ctx.later(JSON.stringify(tpl, null, 2), 10)
+    },
+    templateImport: (rawJson: string) => {
+      const parsed = JSON.parse(rawJson) as LocalTemplate
+      const collision = templates.some((t) => t.name.toLowerCase() === parsed.name.toLowerCase())
+      const copy: LocalTemplate = {
+        ...parsed,
+        id: ctx.newId(),
+        name: collision ? `${parsed.name} (导入副本)` : parsed.name,
+        updatedAt: Date.now(),
+      }
+      templates.unshift(copy)
+      return ctx.later(structuredClone(copy), 10)
+    },
+
+    // ---- B06 context control
+    contextPlanInspect: (conversationId: string) =>
+      ctx.later(
+        contextPlans.get(conversationId) ?? {
+          conversationId,
+          budgetTokens: 24000,
+          tokenEstimate: 0,
+          pinned: [],
+          excluded: [],
+          summaryRevision: 1,
+          summaryText: '',
+          blockedReason: null,
+          items: [],
+        },
+        10,
+      ),
+    contextItemSetPolicy: (
+      conversationId: string,
+      itemId: string,
+      itemKind: string,
+      pinned: boolean,
+      excluded: boolean,
+      tokenEstimate: number | null = null,
+    ) => {
+      const plan: ContextPlan = contextPlans.get(conversationId) ?? {
+        conversationId,
+        budgetTokens: 24000,
+        tokenEstimate: 0,
+        pinned: [],
+        excluded: [],
+        summaryRevision: 1,
+        summaryText: '',
+        blockedReason: null,
+        items: [],
+      }
+      const effPinned = excluded ? false : pinned
+      const rest = plan.items.filter((i) => i.itemId !== itemId)
+      const nextItems = [...rest, { itemId, itemKind, pinned: effPinned, excluded, tokenEstimate: tokenEstimate ?? 256 }]
+      const pinnedIds = nextItems.filter((i) => i.pinned && !i.excluded).map((i) => i.itemId)
+      const excludedIds = nextItems.filter((i) => i.excluded).map((i) => i.itemId)
+      const est = nextItems.filter((i) => !i.excluded).reduce((a, b) => a + b.tokenEstimate, 0)
+      const pinnedTok = nextItems.filter((i) => i.pinned && !i.excluded).reduce((a, b) => a + b.tokenEstimate, 0)
+      const updated: ContextPlan = {
+        ...plan,
+        items: nextItems,
+        pinned: pinnedIds,
+        excluded: excludedIds,
+        tokenEstimate: est,
+        blockedReason: pinnedTok > plan.budgetTokens ? '固定项已超出预算上限' : null,
+      }
+      contextPlans.set(conversationId, updated)
+      return ctx.later(structuredClone(updated), 10)
+    },
+    contextSummaryUpdate: (conversationId: string, summaryText: string, _undo = false) => {
+      const plan = contextPlans.get(conversationId) ?? {
+        conversationId,
+        budgetTokens: 24000,
+        tokenEstimate: 0,
+        pinned: [],
+        excluded: [],
+        summaryRevision: 1,
+        summaryText: '',
+        blockedReason: null,
+        items: [],
+      }
+      const updated: ContextPlan = {
+        ...plan,
+        summaryRevision: plan.summaryRevision + 1,
+        summaryText,
+      }
+      contextPlans.set(conversationId, updated)
+      return ctx.later(structuredClone(updated), 10)
+    },
+
+    // ---- B07 ephemeral sessions & redacted preview
+    ephemeralSessionCreate: (title: string | null = null) => {
+      const now = Date.now()
+      const conv: Conversation = {
+        id: `ephemeral-${ctx.newId()}`,
+        title: title?.trim() || '临时会话（零落盘）',
+        projectId: null,
+        systemPromptMode: 'inherit',
+        systemPromptOverride: null,
+        contextBudgetTokens: null,
+        preferredModelId: null,
+        toolApprovalPolicy: 'ask',
+        webSearchEnabled: false,
+        archived: false,
+        archivedAt: null,
+        ephemeral: true,
+        createdAt: now,
+        updatedAt: now,
+      }
+      ephemeralSessions.set(conv.id, conv)
+      return ctx.later(conv, 10)
+    },
+    ephemeralSessionClose: (conversationId: string) =>
+      ctx.later(ephemeralSessions.delete(conversationId), 10),
+    chatPreviewRedactedRequest: (
+      conversationId: string,
+      modelId: string,
+      draftContent: string,
+      ephemeral = false,
+    ): Promise<RedactedRequestPreview> => {
+      const clean = draftContent.replace(/\bsk-[A-Za-z0-9_-]+\b/g, '[已脱敏]')
+      const payload = { modelId, ephemeral, messages: [{ role: 'user', content: clean }] }
+      return ctx.later({
+        requestId: ctx.newId(),
+        conversationId,
+        ephemeral,
+        modelId,
+        redactedPreview: payload,
+        redactedSegments: clean === draftContent ? 0 : 1,
+        estimatedBytes: JSON.stringify(payload).length,
+      }, 10)
     },
   }
 }

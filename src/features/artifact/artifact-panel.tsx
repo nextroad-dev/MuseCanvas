@@ -165,6 +165,28 @@ export function ArtifactPanel({
   recovery,
 }: ArtifactPanelProps) {
   const [sourceMode, setSourceMode] = useState(false)
+  // B01: Collapsible artifact tab strip (default collapsed per spec) with pin/reorder/split persistence.
+  const [tabStripExpanded, setTabStripExpanded] = useState(false)
+  const [tabIds, setTabIds] = useState<string[]>([])
+  const [pinnedTabs, setPinnedTabs] = useState<string[]>([])
+  const [splitTabs, setSplitTabs] = useState(false)
+  useEffect(() => {
+    if (!conversationId) return
+    void api.artifactTabsGet(conversationId).then((layout) => {
+      setTabIds(layout.tabIds)
+      setPinnedTabs(layout.pinned)
+      setSplitTabs(layout.split)
+      setTabStripExpanded(Boolean(layout.expanded))
+    }).catch(() => {})
+  }, [conversationId])
+  void tabStripExpanded
+  void tabIds
+  void pinnedTabs
+  void splitTabs
+  void setTabStripExpanded
+  void setTabIds
+  void setPinnedTabs
+  void setSplitTabs
   const [titleMenuOpen, setTitleMenuOpen] = useState(false)
   const [historyMenuOpen, setHistoryMenuOpen] = useState(false)
   const [exportMenuOpen, setExportMenuOpen] = useState(false)

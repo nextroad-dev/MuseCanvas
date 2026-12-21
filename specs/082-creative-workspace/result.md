@@ -180,3 +180,18 @@
   - `bun run build` → 退出码 `0`
   - `cargo test --lib "a08::" .. "a13::"` + `tools::conversation::` + `db::tests::migrations_apply` → 退出码 `0`（14 passed, 0 failed，零编译警告）
 - **下个断点**：批次 4（`B01–B07`：画布标签页、消息分支重答、7 类 @ 引用、项目品牌规范、本地安全模板、上下文控制摘要、零落盘临时会话与脱敏请求预览）。
+
+### 批次 4：B01–B07（画布标签页、消息分支重答、7 类 @ 引用、项目品牌规范、安全本地模板、上下文控制摘要、零落盘临时会话与脱敏预览）
+
+- **故事与动作**：`IB01`/`VB01`、`IB02`/`VB02`、`IB03`/`VB03`、`IB04`/`VB04`、`IB05`/`VB05`、`IB06`/`VB06`、`IB07`/`VB07`
+- **主要改动**：
+  - `src-tauri/migrations/0026_creative_assets_b01_b07.sql` + `src-tauri/src/db.rs`：新增 `artifact_tab_layouts`、`messages.{parent_message_id, variant_id}`、`message_mentions`、`project_brands`、`local_templates`、`conversation_context_items`、`context_summaries`。
+  - `src-tauri/src/repo/templates.rs`、`src-tauri/src/commands/workspace_b.rs`、`src-tauri/src/runtime.rs`、`src-tauri/src/lib.rs`：注册全部 20 条 B01–B07 命令（画布标签默认收起与排序固定并排持久化、不改全局手选的分支换模重答、7 类 @ 引用 ID 消歧与发送前权限/过期重验、按项目隔离的品牌色板/字体缺省提示、禁止表达式执行且按目标安全转义的本地模板引擎、排除优先于固定且固定超限阻断的上下文计划与可撤回摘要修订、纯内存零落盘临时会话与脱敏请求白名单投影 `build_redacted_request_preview`）。
+  - 前端新增 `src/features/projects/brand.tsx`、`src/features/library/templates.tsx`、`src/features/chat/context.tsx`，并更新 `artifact-panel.tsx`、`chat-pane.tsx`、`contract.ts`、`api.ts`、`mock-workspace-082.ts`。
+- **验证命令与结果**：
+  - `bun test tests/B01.test.ts .. tests/B07.test.ts` → 退出码 `0`（**14 pass / 0 fail / 106 expect() calls**）
+  - `bun run typecheck` → 退出码 `0`
+  - `bun run check:tokens` → 退出码 `0`（120 files scanned, 193 tokens loaded）
+  - `bun run build` → 退出码 `0`
+  - `cargo test --lib "b01::" .. "b07::"` + `db::tests::migrations_apply` → 退出码 `0`（10 passed, 0 failed，含 B05 缺参拒发/HTML 转义/禁表达式/撞名导入副本行为核验，零编译警告）
+- **下个断点**：批次 5（`C01–C04`：Composition 多选可视化补丁、节点拖排/调尺寸/复制/删除/锁定防环、区域批注与批量提案分项取舍冲突保护、隔离 HTML/SVG 源码映射与一次性 nonce 安全回写）。

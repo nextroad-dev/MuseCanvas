@@ -127,6 +127,7 @@ fn conversation_from_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
         tags: Vec::new(),
         deleted_at: None,
         original_project_id: None,
+        ephemeral: false,
         created_at: row.get(11)?,
         updated_at: row.get(12)?,
     })

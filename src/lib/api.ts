@@ -20,6 +20,7 @@ import type {
   ArtifactMultiCompareResult,
   ArtifactPreviewRegistration,
   ArtifactSummary,
+  ArtifactTabLayout,
   ArtifactTargetResolved,
   ArtifactType,
   ArtifactVersion,
@@ -44,6 +45,7 @@ import type {
   CodexAuthStart,
   CodexAuthStatus,
   ComputePlatformStatus,
+  ContextPlan,
   Conversation,
   ConversationAssetItem,
   ConversationBatchInput,
@@ -68,8 +70,11 @@ import type {
   LocalSearchQuery,
   LocalSearchRebuildResult,
   LocalSearchResult,
+  LocalTemplate,
   MemoryCategory, MemoryChange, SmartSettings,
   MemoryProposal,
+  MentionKind,
+  MentionReference,
   Message,
   MessageCursor,
   MessagePage,
@@ -84,6 +89,8 @@ import type {
   OutboundAuditEntry,
   Project,
   ProjectAssetBinding,
+  ProjectBrandDiffPreview,
+  ProjectBrandProfile,
   ProjectDeleteImpact,
   ProjectDeleteResult,
   ProjectDetail,
@@ -92,6 +99,7 @@ import type {
   ProjectSummary,
   Provider,
   ProviderPatch,
+  RedactedRequestPreview,
   RemoteModel,
   ResearchRun,
   ResearchRunDetail,
@@ -116,6 +124,8 @@ import type {
   StylePackDeleteResult,
   SystemPromptMode,
   TaskResumeContext,
+  TemplateRenderResult,
+  TemplateSaveInput,
   ThinkingSetting,
   ToolApprovalDecision,
   ToolApprovalPolicy,
@@ -1221,3 +1231,148 @@ export const captureCommitAnnotated = (
 
 export const captureCancelTemp = (tempId: string) =>
   invoke<boolean>('capture_cancel_temp', { tempId })
+
+// ---- creative assets: tabs, message branching, @-mentions, brands, templates, context & ephemeral (B01-B07)
+
+export const artifactTabsGet = (conversationId: string) =>
+  invoke<ArtifactTabLayout>('artifact_tabs_get', { conversationId })
+
+export const artifactTabsSave = (layout: ArtifactTabLayout) =>
+  invoke<ArtifactTabLayout>('artifact_tabs_save', { layout })
+
+export const chatBranchRetry = (
+  conversationId: string,
+  parentMessageId: string,
+  modelId: string,
+  content: string | null = null,
+) =>
+  invoke<Message>('chat_branch_retry', {
+    conversationId,
+    parentMessageId,
+    modelId,
+    content,
+  })
+
+export const messageSelectVariant = (
+  conversationId: string,
+  parentMessageId: string,
+  variantId: string,
+) =>
+  invoke<Message>('message_select_variant', {
+    conversationId,
+    parentMessageId,
+    variantId,
+  })
+
+export const mentionSearchCandidates = (
+  conversationId: string,
+  query: string,
+  kind: MentionKind | null = null,
+) =>
+  invoke<MentionReference[]>('mention_search_candidates', {
+    conversationId,
+    query,
+    kind,
+  })
+
+export const mentionResolveAndVerify = (
+  conversationId: string,
+  mentions: MentionReference[],
+) =>
+  invoke<MentionReference[]>('mention_resolve_and_verify', {
+    conversationId,
+    mentions,
+  })
+
+export const projectBrandGet = (projectId: string) =>
+  invoke<ProjectBrandProfile>('project_brand_get', { projectId })
+
+export const projectBrandSave = (
+  projectId: string,
+  palette: Record<string, unknown>,
+  fontRefs: string[],
+  assetIds: string[],
+) =>
+  invoke<ProjectBrandProfile>('project_brand_save', {
+    projectId,
+    palette,
+    fontRefs,
+    assetIds,
+  })
+
+export const projectBrandPreviewDiff = (
+  projectId: string,
+  palette: Record<string, unknown>,
+  fontRefs: string[],
+  assetIds: string[],
+) =>
+  invoke<ProjectBrandDiffPreview>('project_brand_preview_diff', {
+    projectId,
+    palette,
+    fontRefs,
+    assetIds,
+  })
+
+export const templateList = () => invoke<LocalTemplate[]>('template_list')
+
+export const templateSave = (input: TemplateSaveInput) =>
+  invoke<LocalTemplate>('template_save', { input })
+
+export const templateRender = (id: string, values: Record<string, string>) =>
+  invoke<TemplateRenderResult>('template_render', { id, values })
+
+export const templateExport = (id: string) =>
+  invoke<string>('template_export', { id })
+
+export const templateImport = (rawJson: string) =>
+  invoke<LocalTemplate>('template_import', { rawJson })
+
+export const contextPlanInspect = (conversationId: string) =>
+  invoke<ContextPlan>('context_plan_inspect', { conversationId })
+
+export const contextItemSetPolicy = (
+  conversationId: string,
+  itemId: string,
+  itemKind: string,
+  pinned: boolean,
+  excluded: boolean,
+  tokenEstimate: number | null = null,
+) =>
+  invoke<ContextPlan>('context_item_set_policy', {
+    conversationId,
+    itemId,
+    itemKind,
+    pinned,
+    excluded,
+    tokenEstimate,
+  })
+
+export const contextSummaryUpdate = (
+  conversationId: string,
+  summaryText: string,
+  undo = false,
+) =>
+  invoke<ContextPlan>('context_summary_update', {
+    conversationId,
+    summaryText,
+    undo,
+  })
+
+export const ephemeralSessionCreate = (title: string | null = null) =>
+  invoke<Conversation>('ephemeral_session_create', { title })
+
+export const ephemeralSessionClose = (conversationId: string) =>
+  invoke<boolean>('ephemeral_session_close', { conversationId })
+
+export const chatPreviewRedactedRequest = (
+  conversationId: string,
+  modelId: string,
+  draftContent: string,
+  ephemeral = false,
+) =>
+  invoke<RedactedRequestPreview>('chat_preview_redacted_request', {
+    conversationId,
+    modelId,
+    draftContent,
+    ephemeral,
+  })

@@ -384,7 +384,32 @@ export function ChatPane({
     },
     [],
   )
+  const handleBranchRetryWithModel = useCallback(
+    async (parentMessageId: string, branchModelId: string) => {
+      if (!activeId) return null
+      return api.chatBranchRetry(activeId, parentMessageId, branchModelId)
+    },
+    [activeId],
+  )
+  const handleSearchMentions = useCallback(
+    async (query: string) => {
+      if (!activeId) return []
+      return api.mentionSearchCandidates(activeId, query)
+    },
+    [activeId],
+  )
+  const handleInspectRedactedPreview = useCallback(
+    async (draftContent: string, ephemeral = false) => {
+      if (!activeId || !modelId) return null
+      const preview = await api.chatPreviewRedactedRequest(activeId, modelId, draftContent, ephemeral)
+      return preview.redactedPreview
+    },
+    [activeId, modelId],
+  )
   void handleStartScreenCapture
+  void handleBranchRetryWithModel
+  void handleSearchMentions
+  void handleInspectRedactedPreview
   const instructionScopes =
     activeConversation && capabilities?.systemInstruction && capabilities.systemInstruction !== 'supported'
       ? activeInstructionScopes({

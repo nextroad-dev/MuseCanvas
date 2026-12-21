@@ -11,7 +11,7 @@ pub const DEFAULT_MESSAGE_PAGE_LIMIT: usize = 100;
 pub const MAX_MESSAGE_PAGE_LIMIT: usize = 500;
 
 const COLS: &str =
-    "id, conversation_id, role, content, reasoning_content, status, model_id, usage, error, tool_calls, blocks, sources, project_instruction_revision_id, project_instruction_revision, COALESCE(favorite, 0), created_at";
+    "id, conversation_id, role, content, reasoning_content, status, model_id, usage, error, tool_calls, blocks, sources, project_instruction_revision_id, project_instruction_revision, COALESCE(favorite, 0), parent_message_id, variant_id, created_at";
 
 fn from_row(row: &Row<'_>) -> rusqlite::Result<Message> {
     let rev: Option<i64> = row.get(13)?;
@@ -33,7 +33,9 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<Message> {
         project_instruction_revision_id: row.get(12)?,
         project_instruction_revision: rev.and_then(|v| u32::try_from(v).ok()),
         favorite: fav_raw != 0,
-        created_at: row.get(15)?,
+        parent_message_id: row.get(15)?,
+        variant_id: row.get(16)?,
+        created_at: row.get(17)?,
     })
 }
 
@@ -314,6 +316,8 @@ pub fn insert_with_sources(
         project_instruction_revision_id: None,
         project_instruction_revision: None,
         favorite: false,
+        parent_message_id: None,
+        variant_id: None,
         created_at: now_ms(),
     };
     conn.execute(
@@ -462,6 +466,8 @@ pub fn insert_at_min_ts(
         project_instruction_revision_id: None,
         project_instruction_revision: None,
         favorite: false,
+        parent_message_id: None,
+        variant_id: None,
         created_at: now_ms().max(min_created_at),
     };
     conn.execute(
@@ -525,7 +531,7 @@ pub fn list_favorites(conn: &Connection, project_id: Option<&str>) -> AppResult<
                 "SELECT m.id, m.conversation_id, m.role, m.content, m.reasoning_content, m.status, m.model_id,
                         m.usage, m.error, m.tool_calls, m.blocks, m.sources,
                         m.project_instruction_revision_id, m.project_instruction_revision,
-                        COALESCE(m.favorite, 0), m.created_at
+                        COALESCE(m.favorite, 0), m.parent_message_id, m.variant_id, m.created_at
                  FROM messages m
                  JOIN conversations c ON c.id = m.conversation_id
                  WHERE COALESCE(m.favorite, 0) = 1
@@ -541,7 +547,7 @@ pub fn list_favorites(conn: &Connection, project_id: Option<&str>) -> AppResult<
                 "SELECT m.id, m.conversation_id, m.role, m.content, m.reasoning_content, m.status, m.model_id,
                         m.usage, m.error, m.tool_calls, m.blocks, m.sources,
                         m.project_instruction_revision_id, m.project_instruction_revision,
-                        COALESCE(m.favorite, 0), m.created_at
+                        COALESCE(m.favorite, 0), m.parent_message_id, m.variant_id, m.created_at
                  FROM messages m
                  JOIN conversations c ON c.id = m.conversation_id
                  WHERE COALESCE(m.favorite, 0) = 1

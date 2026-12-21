@@ -306,6 +306,7 @@ export interface Conversation {
   tags?: string[]
   deletedAt?: number | null
   originalProjectId?: string | null
+  ephemeral?: boolean
   createdAt: number
   updatedAt: number
 }
@@ -663,7 +664,120 @@ export interface Message {
   projectInstructionRevisionId?: string | null
   projectInstructionRevision?: number | null
   favorite?: boolean
+  parentMessageId?: string | null
+  variantId?: string | null
   createdAt: number
+}
+
+export interface ArtifactTabLayout {
+  conversationId: string
+  tabIds: string[]
+  pinned: string[]
+  split: boolean
+  activeId?: string | null
+  expanded?: boolean
+}
+
+export type MentionKind =
+  | 'artifactVersion'
+  | 'file'
+  | 'conversation'
+  | 'project'
+  | 'message'
+  | 'source'
+  | 'memory'
+
+export interface MentionReference {
+  kind: MentionKind
+  id: string
+  versionId?: string | null
+  scope: string
+  excerptHash: string
+  label?: string
+  valid?: boolean
+  error?: string | null
+}
+
+export interface ProjectBrandProfile {
+  projectId: string
+  palette: Record<string, unknown>
+  fontRefs: string[]
+  assetIds: string[]
+  missingFonts?: string[]
+  updatedAt: number
+}
+
+export interface ProjectBrandDiffPreview {
+  projectId: string
+  changes: string[]
+  fontFallbacks: string[]
+}
+
+export interface TemplateParamDef {
+  key: string
+  label: string
+  kind: string
+  required?: boolean
+  defaultValue?: string | null
+}
+
+export interface LocalTemplate {
+  id: string
+  name: string
+  schemaVersion: number
+  artifactType: string
+  content: string
+  params: TemplateParamDef[]
+  defaults: Record<string, string>
+  assetHashes: string[]
+  createdAt: number
+  updatedAt: number
+}
+
+export interface TemplateSaveInput {
+  id?: string | null
+  name: string
+  artifactType: string
+  content: string
+  params?: TemplateParamDef[]
+  defaults?: Record<string, string>
+  assetHashes?: string[]
+}
+
+export interface TemplateRenderResult {
+  content: string
+  artifactType: string
+  escapedParams: Record<string, string>
+}
+
+export interface ContextItemPolicy {
+  itemId: string
+  itemKind: string
+  pinned: boolean
+  excluded: boolean
+  tokenEstimate: number
+}
+
+export interface ContextPlan {
+  conversationId: string
+  budgetTokens: number
+  tokenEstimate: number
+  pinned: string[]
+  excluded: string[]
+  summaryRevision: number
+  summaryText: string
+  blockedReason?: string | null
+  items: ContextItemPolicy[]
+}
+
+export interface RedactedRequestPreview {
+  requestId: string
+  conversationId: string
+  ephemeral: boolean
+  modelId: string
+  redactedPreview: Record<string, unknown>
+  redactedSegments: number
+  estimatedBytes: number
 }
 
 export interface MessageCursor {

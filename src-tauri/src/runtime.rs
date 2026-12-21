@@ -125,6 +125,68 @@ impl PreparedChat {
     }
 }
 
+/// Builds a whitelisted, redacted preview of the outbound request payload (B07).
+/// Masks API keys, bearer tokens, emails, and secret prefixes before display; never writes ephemeral sessions to disk.
+pub fn build_redacted_request_preview(
+    conversation_id: &str,
+    model_id: &str,
+    messages: &[Message],
+    ephemeral: bool,
+) -> crate::contract::RedactedRequestPreview {
+    let mut redacted_segments = 0u32;
+    let projected: Vec<Value> = messages
+        .iter()
+        .map(|m| {
+            let (clean, count) = redact_sensitive_text(&m.content);
+            redacted_segments = redacted_segments.saturating_add(count);
+            serde_json::json!({
+                "role": m.role.as_str(),
+                "content": clean,
+                "attachmentCount": m.attachments.len(),
+                "sourceCount": m.sources.len(),
+            })
+        })
+        .collect();
+    let payload = serde_json::json!({
+        "modelId": model_id,
+        "ephemeral": ephemeral,
+        "messages": projected,
+    });
+    let estimated_bytes = serde_json::to_vec(&payload).map(|v| v.len() as u64).unwrap_or(0);
+    crate::contract::RedactedRequestPreview {
+        request_id: repo::new_id(),
+        conversation_id: conversation_id.to_owned(),
+        ephemeral,
+        model_id: model_id.to_owned(),
+        redacted_preview: payload,
+        redacted_segments,
+        estimated_bytes,
+    }
+}
+
+fn redact_sensitive_text(input: &str) -> (String, u32) {
+    let mut out = String::with_capacity(input.len());
+    let mut count = 0u32;
+    for token in input.split_inclusive(char::is_whitespace) {
+        let trimmed = token.trim_end_matches(char::is_whitespace);
+        let ws = &token[trimmed.len()..];
+        let lower = trimmed.to_ascii_lowercase();
+        let is_secret = lower.starts_with("sk-")
+            || lower.starts_with("bearer ")
+            || lower.starts_with("ghp_")
+            || lower.starts_with("xoxb-")
+            || (trimmed.contains('@') && trimmed.contains('.') && trimmed.len() >= 5);
+        if is_secret {
+            out.push_str("[已脱敏]");
+            out.push_str(ws);
+            count += 1;
+        } else {
+            out.push_str(token);
+        }
+    }
+    (out, count)
+}
+
 /// Checks Strict Offline mode before any outbound network operation and writes a sanitized audit entry when blocked.
 pub fn ensure_outbound_allowed(
     conn: &Connection,
@@ -5421,6 +5483,8 @@ use crate::contract::{
             project_instruction_revision_id: None,
             project_instruction_revision: None,
             favorite: false,
+            parent_message_id: None,
+            variant_id: None,
             created_at: 0,
         };
         let history = vec![

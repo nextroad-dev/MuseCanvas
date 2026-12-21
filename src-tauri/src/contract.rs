@@ -712,6 +712,8 @@ pub struct Conversation {
     pub deleted_at: Option<i64>,
     #[serde(default)]
     pub original_project_id: Option<String>,
+    #[serde(default)]
+    pub ephemeral: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -1287,7 +1289,146 @@ pub struct Message {
     pub project_instruction_revision: Option<u32>,
     #[serde(default)]
     pub favorite: bool,
+    #[serde(default)]
+    pub parent_message_id: Option<String>,
+    #[serde(default)]
+    pub variant_id: Option<String>,
     pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactTabLayout {
+    pub conversation_id: String,
+    pub tab_ids: Vec<String>,
+    pub pinned: Vec<String>,
+    pub split: bool,
+    #[serde(default)]
+    pub active_id: Option<String>,
+    #[serde(default)]
+    pub expanded: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MentionKind {
+    ArtifactVersion,
+    File,
+    Conversation,
+    Project,
+    Message,
+    Source,
+    Memory,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MentionReference {
+    pub kind: MentionKind,
+    pub id: String,
+    #[serde(default)]
+    pub version_id: Option<String>,
+    pub scope: String,
+    pub excerpt_hash: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default = "default_true")]
+    pub valid: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectBrandProfile {
+    pub project_id: String,
+    pub palette: serde_json::Value,
+    pub font_refs: Vec<String>,
+    pub asset_ids: Vec<String>,
+    #[serde(default)]
+    pub missing_fonts: Vec<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectBrandDiffPreview {
+    pub project_id: String,
+    pub changes: Vec<String>,
+    pub font_fallbacks: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TemplateParamDef {
+    pub key: String,
+    pub label: String,
+    pub kind: String,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub default_value: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalTemplate {
+    pub id: String,
+    pub name: String,
+    pub schema_version: u32,
+    pub artifact_type: String,
+    pub content: String,
+    pub params: Vec<TemplateParamDef>,
+    pub defaults: std::collections::BTreeMap<String, String>,
+    pub asset_hashes: Vec<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TemplateRenderResult {
+    pub content: String,
+    pub artifact_type: String,
+    pub escaped_params: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextItemPolicy {
+    pub item_id: String,
+    pub item_kind: String,
+    pub pinned: bool,
+    pub excluded: bool,
+    pub token_estimate: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextPlan {
+    pub conversation_id: String,
+    pub budget_tokens: u32,
+    pub token_estimate: u32,
+    pub pinned: Vec<String>,
+    pub excluded: Vec<String>,
+    pub summary_revision: u32,
+    pub summary_text: String,
+    #[serde(default)]
+    pub blocked_reason: Option<String>,
+    #[serde(default)]
+    pub items: Vec<ContextItemPolicy>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedactedRequestPreview {
+    pub request_id: String,
+    pub conversation_id: String,
+    pub ephemeral: bool,
+    pub model_id: String,
+    pub redacted_preview: serde_json::Value,
+    pub redacted_segments: u32,
+    pub estimated_bytes: u64,
 }
 
 /// Stable composite cursor for keyset message pagination (`created_at`, `id`).

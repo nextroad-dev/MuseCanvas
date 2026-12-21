@@ -280,3 +280,66 @@
   2. macOS 平台专属路径（`WKWebView`、Apple Keychain、`Cmd` 快捷键映射）受限于 Windows 宿主机环境，标记为未验证。
   3. `compute::tests::sandbox_*` 9 项在 debug profile 下因 Wasmtime 冷启动超过 5s 超时（基线 `2914de3` 既有现象，未改动 `src-tauri/src/compute/`）。
   4. `Q02`（独立新会话审查）尚未执行，按工作流约束留给下一独立审查会话。
+
+
+---
+
+## 二轮端到端加固与实测记录（Pass 2 · 2026-12-21）
+
+- **执行模型与会话**：Google Antigravity · Gemini Neon (High)，会话 `9f80bf64-415c-4018-994f-fc6767ecb794`
+- **触发原因**：针对首轮交接排查出的实质缺口（13 个 082 UI 组件未在宿主页面导入渲染、多处 `void ...` 死处理函数、`simulate_fail_id` / `simulate_partial_fail_index` / `simulated_remote_conflicts` 等生产模拟开关、截图占位灰图与尺寸为 0、表格缺少 `parse_xlsx` 导入、`compute::tests::sandbox_*` 超时、未做隔离原生 `app:dev` 冒烟），执行严格 TDD（先写失败复现测试 `tests/082-e2e-wiring-and-no-stubs.test.ts`，首跑 `0 pass / 4 fail` 确认红灯），随后分批彻底修复并验证。
+
+### 加固批次 A（提交 `7eb0ec1`）：Sidebar / Chat / Artifact 交互接入与真实 Windows GDI 截屏
+
+- **改动**：
+  - `src-tauri/Cargo.toml` & `src-tauri/src/attachments/capture.rs`（A13）：启用 `windows-sys` `Win32_Graphics_Gdi`，实现原生 Win32 `GetDC`/`CreateCompatibleDC`/`BitBlt`/`GetDIBits` 区域截屏（支持多屏负坐标）；`commit_annotated_capture` 解码真实暂存 PNG 像素执行打码扁平化并返回真实 `(width, height)`，提交/取消立即清理临时图。
+  - `src/features/sidebar/sidebar.tsx`（A09/A10/A11）：移除全部 `void` 死代码，接入智能筛选栏（保存/切换）、批量管理多选栏（归档/打标/导出并回显 `itemResults`）、独立回收站抽屉（移入回收站/恢复/二次确认彻底清除），并继续保留 013 `conversations.filter((c) => !c.archived)` 归档守卫。
+  - `src/features/chat/chat-pane.tsx`（A13/B02/B03/B06/B07/D02/D03/D04/D05）：导入并渲染 `ContextControlPanel`、`ParallelComparePanel`、`TaskEditor`、`EvidencePanel`，接入主动截图标注打码、`@` 引用搜索插入、分支换模重答（不改全局手选）、临时会话与脱敏请求预览。
+  - `src/features/artifact/{artifact-panel,artifact-renderer,proposal-preview-card}.tsx`（A02/A03/A04/A05/B01/C03/C04）：移除全部 `void` 死代码，接入默认收起的可展开画布标签栏（固定/排序/缺失关闭/并排切换）、版本派生分支按钮、HTML 预览视口预设/旋转/独立面板主题/溢出检查工具栏（保持 `useHtmlPreview(html)` 与严格沙箱）、批量提案逐项接受/拒绝/保留提交控制。
+- **验证**：`bun run typecheck`、`bun run check:tokens`、`bun run build` 退出码 `0`；`cargo test --lib attachments::capture::tests` **2 passed / 0 failed**（含 Windows 原生 GDI 实采 PNG 与像素级打码校验）。
+
+### 加固批次 B（提交 `0e1699f`）：Settings / Projects / Library 界面接入、清零 `simulate_*` 与真实 HTTP/XLSX 执行
+
+- **改动**：
+  - `src/features/settings/settings-modal.tsx`（D01/F04/F08）：在「模型」总览挂载 `TaskRoutingPanel`，在「数据与备份」挂载 `StorageSettingsPanel` 与 `CrossDeviceSyncPanel`（与「隐私与离线」`PrivacySettings` 共同覆盖全部设置入口）。
+  - `src/features/projects/projects-view.tsx`（B04/F01/F02/F03/F05）：扩展项目页签挂载 `ProjectBoardView`、`ProjectBrandPanel`、`ProjectWorkflowPanel`、`DependencyImpactPanel`、`ProjectTransferPanel`。
+  - `src/features/library/library-view.tsx`（B05/F07）：新增「作品 / 本地模板 / 自定义类型」分区切换，挂载 `TemplatesPanel` 与声明式自定义类型注册/卸载管理，并补齐图片/表格/演示文稿筛选选项。
+  - **彻底移除全部生产模拟开关**：清理 `contract.rs`/`contract.ts`/`api.ts`/`mock-workspace-082.ts`/`workspace_f.rs`/`provider/image.rs`/`commands/sync.rs` 中的 `simulate_fail_id`、`simulate_partial_fail_index`、`simulated_remote_conflicts` 等字段与参数。
+  - `src-tauri/src/commands/sheet.rs`（E03）：接入 `crate::attachments::parse_xlsx::{parse_preview, extract_sheet_slice}` 实现真实 `.xlsx` 多工作表导入（仅读缓存值、防公式注入、保留预警）与导出回读闭环。
+  - `src-tauri/src/provider/image.rs` & `commands/image.rs`（E01）：改用真实异步 `reqwest::Client` 请求提供商图片接口，先验参考图授权与 F06 严格离线，逐候选容忍部分失败并支持单独重试。
+  - `src-tauri/src/commands/workspace_d.rs`（D02/D05）：实现异步 `reqwest::Client` + `join_all` 真实并行模型比较（按状态码分类 401/403/429，单路失败保留其余候选）与在线来源真实 HTTP 重抓（严格离线自动回退保留旧快照）。
+  - `src-tauri/src/commands/workspace_f.rs`（F02/F03）：F02 按真实 SQLite 活跃状态校验目标作品（目标被移入回收站或失效时自然保留旧 `pinned_version_id`）；F03 改为逐步骤参数渲染、记录检查点并仅续跑未完成步骤。
+  - `src-tauri/src/commands/sync.rs`（F08）：实现真实异步 `reqwest::Client` 端到端加密同步（仅上传 `ring::aead::AES_256_GCM` 密文包，严禁包含聊天/来源/记忆/凭据）、HTTP 409 双版冲突保留及 `DELETE` 远端删除回执核验。
+- **本地受控 `axum` 回环 HTTP 实测（零付费外部调用）**：
+  - `provider::image::e01::real_http_loopback_image_generation_partial_failure_consent_and_strict_offline` → **PASS**（未授权 0 请求、严格离线 0 请求、HTTP 503 部分失败与单候选重试）
+  - `commands::sheet::e03::xlsx_roundtrip_export_and_reimport_via_parse_xlsx` → **PASS**（真实 OOXML `.xlsx` 导出→`parse_xlsx` 回读→分组透视总计 `400.0`）
+  - `commands::workspace_d::tests::d02_real_http_loopback_parallel_compare_partial_failure_and_offline_guard` → **PASS**（并行双路其中一路 429 限流，另一路保留内容与用量）
+  - `commands::workspace_f::tests` → **5 passed / 0 failed**（含 F02 真实回收站目标保旧指针、F03 断点续跑不重放）
+  - `commands::sync::f08::real_http_loopback_e2e_encrypted_sync_conflict_delete_receipt_and_offline_zero_hit` → **PASS**（严格离线 0 请求、服务端密文零明文泄漏、HTTP 409 保留双版、`DELETE` 回执核验）
+
+### Wasmtime Python 沙箱超时根因定位与全量套件重跑
+
+- **根因定位**：`src-tauri/src/compute/tests.rs` 单元测试未调用 `set_cache_dir`，导致 `resolve_or_precompile_cwasm()` 每次返回 `None`，未优化的 debug 版 `musecanvas_pyworker.exe` 在 10s 脚本超时内重复冷编译 20MB `python.wasm`。在 `require_runtime()` 补齐与生产 `lib.rs` 一致的临时 `.cwasm` AOT 预编译缓存路径（零削弱任何安全/功能断言）后：
+  - `cargo test --lib "compute::tests::" -- --test-threads=1` → **14 passed / 0 failed**（全部 14 项沙箱隔离与功能测试全绿！）
+- **全仓库最终自动化门禁**：
+  - `bun run typecheck` → 退出码 `0`
+  - `bun run check:tokens` → 退出码 `0`（133 files scanned, 193 tokens loaded）
+  - `bun run build` → 退出码 `0`
+  - `bun test`（全部 88 个测试文件，含 `tests/082-e2e-wiring-and-no-stubs.test.ts`）→ 退出码 `0`（**481 pass / 0 fail / 7708 expect() calls**）
+  - `cargo check --bin musecanvas` → 退出码 `0`（零编译警告）
+  - `cargo test --lib -- --test-threads=1` → 退出码 `0`（**539 passed / 0 failed / 1 ignored**）
+
+### 浏览器全入口巡检与 Windows 隔离原生桌面冒烟实测
+
+- **浏览器巡检（`bun run dev -- --port 1429` + Kettu 浏览器）**：
+  - 逐一点击并核验：主聊天空模型阻断（A01）+ 侧栏批量管理/回收站/智能筛选/已归档；聊天工作区抽屉（并行比较/上下文/证据核查/截图标注/@引用/分支重答/脱敏预览）；作品库「本地模板」（`TemplatesPanel`）与「自定义类型」注册；新建项目 `082验证项目` 并切换核验「自由画布 / 品牌规范 / 流程 / 依赖影响 / 迁移导出」全部 5 个新增项目页签；设置弹窗「模型 → 按任务选模与备用授权」「隐私与离线」「数据与备份 → 存储空间去重与保留 + 自选跨设备加密同步」。检查完毕后已关闭临时标签页并停止 dev server。
+- **Windows 原生桌面冒烟（隔离 `MUSECANVAS_DATA_DIR`）**：
+  - 使用临时配置在独立端口 `1431` + 隔离目录 `C:\Users\judej\AppData\Local\Temp\musecanvas-smoke-082-isolated` 启动 `bun run tauri dev --config ...`，实测成功编译并拉起本工作树原生可执行文件 `src-tauri\target\debug\musecanvas.exe`（窗口标题 `MuseCanvas`，有效窗口句柄 `MainWindowHandle`），未干扰用户宿主机已有端口 1420 或真实数据库。
+  - 使用 `bun:sqlite` 核验隔离 `musecanvas.db`：`PRAGMA user_version == 30`、`PRAGMA foreign_key_check == 0`、`PRAGMA integrity_check == "ok"`、`64` 张表完整落盘；验证后已安全停止隔离进程并清理临时目录。
+- **只读主目录复核**：`git -C D:\Project\MuseCanvas status -sb` 干净无改动，`HEAD` 仍为 `cfa7008`。
+
+### 诚实未验证项（保留未勾选 / 明确标注）
+
+1. **`VA12`（在 `tasks.md` 保持未勾选 `[ ]`）**：独立窗口分离/拔屏坐标找回 (`window_reclaim_bounds`)、单实例唤起 (`window_summon_main`) 与 `Esc` 逐层退出已通过单元/前端测试覆盖，但物理双显示器实时热插拔及操作系统级全局热键唤醒需人工双屏实机手工操作，未由自动化脚本冒充通过。
+2. **macOS 平台专属路径**：`WKWebView`、Apple Keychain、`Cmd` 快捷键映射受限于当前 Windows 宿主机环境，标记为未验证。
+3. **`Q02`（在 `tasks.md` 保持未勾选 `[ ]`）**：独立 Gemini Neon 新会话审查留待工作流后续步骤执行。

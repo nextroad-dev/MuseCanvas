@@ -87,6 +87,9 @@ fn require_runtime() -> bool {
         );
         return false;
     }
+    // Enable AOT .cwasm precompilation cache (matching production app setup in lib.rs)
+    // so cold Cranelift JIT of CPython 3.15.3 does not consume the 10s script timeout.
+    super::set_cache_dir(std::env::temp_dir().join("musecanvas-test-wasm-cache"));
     true
 }
 

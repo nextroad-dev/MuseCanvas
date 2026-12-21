@@ -60,12 +60,16 @@ import type {
   AssetSliceSelector,
   AttachedSearchSource,
   ErrorKind,
+  EvidenceClaimCheck,
   Message,
   ModelCapabilities,
+  ParallelCompareRun,
   ReasoningSummaryMode,
+  ScreenCaptureStageResult,
   SearchProviderInfo,
   SendPreviewSliceInput,
   SourceBindingView,
+  SourceRefreshPreview,
   ThinkingOption,
   ToolApprovalPolicy,
   ToolAvailability,
@@ -80,6 +84,10 @@ import {
   type TargetModelSummary,
 } from '@/features/attachments'
 import { ResearchProgressWidget } from '@/features/sources/research-progress-widget'
+import { EvidencePanel } from '@/features/sources/evidence'
+import { ContextControlPanel } from './context'
+import { ParallelComparePanel } from './compare'
+import { TaskEditor } from './task-editor'
 import {
   approveTool,
   availableModels,
@@ -374,42 +382,90 @@ export function ChatPane({
   const activeProject = activeConversation?.projectId
     ? projects.find((item) => item.project.id === activeConversation.projectId) ?? null
     : null
+  const [workspaceToolDrawer, setWorkspaceToolDrawer] = useState<
+    null | 'context' | 'compare' | 'evidence' | 'capture' | 'mentions' | 'redacted' | 'branch'
+  >(null)
+  const [taskEditorOpen, setTaskEditorOpen] = useState(false)
+  const [compareRun, setCompareRun] = useState<ParallelCompareRun | null>(null)
+  const [compareSelectedModels, setCompareSelectedModels] = useState<string[]>([])
+  const [compareBudget, setCompareBudget] = useState(8000)
+  const [evidenceChecks, setEvidenceChecks] = useState<EvidenceClaimCheck[]>([])
+  const [refreshPreview, setRefreshPreview] = useState<SourceRefreshPreview | null>(null)
+  const [stagedCapture, setStagedCapture] = useState<ScreenCaptureStageResult | null>(null)
+  const [captureNotice, setCaptureNotice] = useState<string | null>(null)
+  const [mentionQuery, setMentionQuery] = useState('')
+  const [mentionResults, setMentionResults] = useState<Awaited<ReturnType<typeof api.mentionSearchCandidates>>>([])
+  const [ephemeralMode, setEphemeralMode] = useState(false)
+  const [redactedPreview, setRedactedPreview] = useState<Record<string, unknown> | null>(null)
+  const [branchModelId, setBranchModelId] = useState<string>('')
+  const [workspaceToolNotice, setWorkspaceToolNotice] = useState<string | null>(null)
+  const availableModelList = useMemo(() => groups.flatMap((g) => g.models), [groups])
+
   const handleStartScreenCapture = useCallback(
     async (width = 640, height = 360) => {
+      setCaptureNotice(null)
       const staged = await api.captureScreenRegion({
         region: { x: 0, y: 0, width, height },
         includeCursor: false,
       })
+      setStagedCapture(staged)
       return staged
     },
     [],
   )
   const handleBranchRetryWithModel = useCallback(
-    async (parentMessageId: string, branchModelId: string) => {
+    async (parentMessageId: string, nextModelId: string) => {
       if (!activeId) return null
-      return api.chatBranchRetry(activeId, parentMessageId, branchModelId)
+      const res = await api.chatBranchRetry(activeId, parentMessageId, nextModelId)
+      setWorkspaceToolNotice(`已基于消息创建分支变体（模型：${nextModelId}），未改动全局手选模型`)
+      return res
     },
     [activeId],
   )
   const handleSearchMentions = useCallback(
     async (query: string) => {
       if (!activeId) return []
-      return api.mentionSearchCandidates(activeId, query)
+      const items = await api.mentionSearchCandidates(activeId, query)
+      setMentionResults(items)
+      return items
     },
     [activeId],
   )
   const handleInspectRedactedPreview = useCallback(
-    async (draftContent: string, ephemeral = false) => {
+    async (draftContent: string, ephemeral = ephemeralMode) => {
       if (!activeId || !modelId) return null
       const preview = await api.chatPreviewRedactedRequest(activeId, modelId, draftContent, ephemeral)
+      setRedactedPreview(preview.redactedPreview)
       return preview.redactedPreview
     },
-    [activeId, modelId],
+    [activeId, modelId, ephemeralMode],
   )
-  void handleStartScreenCapture
-  void handleBranchRetryWithModel
-  void handleSearchMentions
-  void handleInspectRedactedPreview
+  const handleStartParallelCompare = useCallback(async () => {
+    if (!activeId) return
+    const chosen = compareSelectedModels.length >= 2
+      ? compareSelectedModels
+      : availableModelList.slice(0, 2).map((m) => m.id)
+    if (chosen.length < 2) {
+      setWorkspaceToolNotice('并行比较至少需要 2 个可用模型')
+      return
+    }
+    try {
+      const run = await api.compareRunStart(activeId, chosen, compareBudget)
+      setCompareRun(run)
+      setWorkspaceToolNotice(null)
+    } catch (err) {
+      setWorkspaceToolNotice(toAppError(err).message)
+    }
+  }, [activeId, compareSelectedModels, compareBudget, availableModelList])
+  const handleRunEvidenceVerify = useCallback(async () => {
+    if (!activeId) return
+    const latestAssistant = [...messages].reverse().find((m) => m.role === 'assistant')
+    const claimText = latestAssistant?.content.slice(0, 120) || '当前回答主张'
+    const checks = await api.evidenceVerifyClaims(activeId, [
+      { claimId: `claim-${Date.now()}`, claimText, snapshotIds: [] },
+    ])
+    setEvidenceChecks(checks)
+  }, [activeId, messages])
   const instructionScopes =
     activeConversation && capabilities?.systemInstruction && capabilities.systemInstruction !== 'supported'
       ? activeInstructionScopes({
@@ -1498,27 +1554,45 @@ export function ChatPane({
     >
       <section aria-label="对话" className="flex h-full min-w-0 flex-1 flex-col bg-workspace-panel">
       {activeTask && activeId && (
-        <div className="mx-auto w-full max-w-reading shrink-0 px-6 pt-3 pb-1">
-          <TaskProgressCard
-            key={activeTask.id}
-            task={activeTask}
-            defaultExpanded={false}
-            onCancel={(taskId) => {
-              void cancelConversationTask(activeId, taskId).catch((err) =>
-                setSendError(toAppError(err).message),
-              )
-            }}
-            onResume={(taskId) => {
-              void resumeConversationTask(activeId, taskId).catch((err) =>
-                setSendError(toAppError(err).message),
-              )
-            }}
-            onDismiss={(taskId) => {
-              void dismissConversationTask(activeId, taskId).catch((err) =>
-                setSendError(toAppError(err).message),
-              )
-            }}
-          />
+        <div className="mx-auto flex w-full max-w-reading shrink-0 flex-col gap-2 px-6 pt-3 pb-1">
+          <div className="flex items-center justify-end">
+            <button
+              type="button"
+              onClick={() => setTaskEditorOpen((v) => !v)}
+              className={buttonClass(taskEditorOpen ? 'tonal' : 'ghost', 'sm')}
+            >
+              {taskEditorOpen ? '收起步骤控制' : '任务步骤控制'}
+            </button>
+          </div>
+          {taskEditorOpen ? (
+            <TaskEditor
+              task={activeTask}
+              onUpdated={() => {
+                setWorkspaceToolNotice('已更新任务步骤状态')
+              }}
+            />
+          ) : (
+            <TaskProgressCard
+              key={activeTask.id}
+              task={activeTask}
+              defaultExpanded={false}
+              onCancel={(taskId) => {
+                void cancelConversationTask(activeId, taskId).catch((err) =>
+                  setSendError(toAppError(err).message),
+                )
+              }}
+              onResume={(taskId) => {
+                void resumeConversationTask(activeId, taskId).catch((err) =>
+                  setSendError(toAppError(err).message),
+                )
+              }}
+              onDismiss={(taskId) => {
+                void dismissConversationTask(activeId, taskId).catch((err) =>
+                  setSendError(toAppError(err).message),
+                )
+              }}
+            />
+          )}
         </div>
       )}
       <div className="relative flex min-h-0 flex-1 flex-col">
@@ -1992,6 +2066,268 @@ export function ChatPane({
         ) : <span />}
         focusKey={`${activeId ?? ''}:${composerFocusSeq}:${focusRequestSeq}`}
       />
+      {workspaceToolDrawer && (
+        <div
+          aria-label="创作工作区抽屉"
+          className="mx-auto mb-2 flex w-full max-w-reading shrink-0 flex-col gap-2 px-6"
+        >
+          {workspaceToolNotice && (
+            <div role="status" className="rounded-control bg-tonal px-3 py-1.5 text-xs text-foreground">
+              {workspaceToolNotice}
+            </div>
+          )}
+          {workspaceToolDrawer === 'context' && activeId && (
+            <ContextControlPanel conversationId={activeId} />
+          )}
+          {workspaceToolDrawer === 'compare' && (
+            <div className="flex flex-col gap-2 rounded-card border border-border bg-surface p-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium text-foreground">多模型并行比较</span>
+                <div className="flex items-center gap-2">
+                  <label className="text-muted-foreground">
+                    预算 Tokens
+                    <input
+                      type="number"
+                      min={1000}
+                      step={500}
+                      value={compareBudget}
+                      onChange={(e) => setCompareBudget(Number(e.target.value) || 4000)}
+                      className="ml-1.5 w-24 rounded-control border border-border bg-tonal/50 px-2 py-0.5 text-foreground"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => void handleStartParallelCompare()}
+                    className={buttonClass('primary', 'sm')}
+                  >
+                    发起并行比较
+                  </button>
+                </div>
+              </div>
+              {availableModelList.length > 0 && (
+                <div className="flex flex-wrap gap-1">
+                  {availableModelList.slice(0, 6).map((m) => {
+                    const picked = compareSelectedModels.includes(m.id)
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() =>
+                          setCompareSelectedModels((prev) =>
+                            picked ? prev.filter((id) => id !== m.id) : [...prev, m.id],
+                          )
+                        }
+                        className={buttonClass(picked ? 'primary' : 'ghost', 'sm')}
+                      >
+                        {m.name}
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
+              {compareRun && (
+                <ParallelComparePanel run={compareRun} onUpdate={setCompareRun} />
+              )}
+            </div>
+          )}
+          {workspaceToolDrawer === 'evidence' && (
+            <div className="flex flex-col gap-2">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-medium text-foreground">来源证据与核查</span>
+                <button
+                  type="button"
+                  onClick={() => void handleRunEvidenceVerify()}
+                  className={buttonClass('tonal', 'sm')}
+                >
+                  核查当前回答依据
+                </button>
+              </div>
+              <EvidencePanel
+                checks={evidenceChecks}
+                refreshPreview={refreshPreview}
+                onRefreshUpdated={setRefreshPreview}
+              />
+            </div>
+          )}
+          {workspaceToolDrawer === 'capture' && (
+            <div className="flex flex-col gap-2 rounded-card border border-border bg-surface p-3 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-foreground">主动区域截图标注与打码</span>
+                <button
+                  type="button"
+                  onClick={() => void handleStartScreenCapture(640, 360)}
+                  className={buttonClass('primary', 'sm')}
+                >
+                  捕获屏幕区域
+                </button>
+              </div>
+              {captureNotice && <p className="m-0 text-muted-foreground">{captureNotice}</p>}
+              {stagedCapture && (
+                <div className="flex flex-col gap-2 rounded-control border border-border bg-tonal/40 p-2">
+                  <div className="flex items-center justify-between text-muted-foreground">
+                    <span>暂存截图：{stagedCapture.width}×{stagedCapture.height}</span>
+                    <div className="flex gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void api
+                            .captureCommitAnnotated({
+                              tempId: stagedCapture.tempId,
+                              strokes: [],
+                              redactions: [{ x: 8, y: 8, width: 48, height: 24 }],
+                            })
+                            .then((res) => {
+                              setStagedCapture(null)
+                              setCaptureNotice(`已打码扁平化并附加（附件 ${res.attachmentId.slice(0, 8)}）`)
+                            })
+                        }
+                        className={buttonClass('primary', 'sm')}
+                      >
+                        确认打码并附加
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void api.captureCancelTemp(stagedCapture.tempId).then(() => {
+                            setStagedCapture(null)
+                            setCaptureNotice('已取消并清理临时截图')
+                          })
+                        }
+                        className={buttonClass('tonal', 'sm')}
+                      >
+                        取消并清理
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+          {workspaceToolDrawer === 'mentions' && (
+            <div className="flex flex-col gap-2 rounded-card border border-border bg-surface p-3 text-xs">
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={mentionQuery}
+                  onChange={(e) => setMentionQuery(e.target.value)}
+                  placeholder="输入关键词检索作品/文件/会话/项目/消息/来源/记忆…"
+                  className="min-w-0 flex-1 rounded-control border border-border bg-tonal/50 px-2.5 py-1 text-foreground"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleSearchMentions(mentionQuery)}
+                  className={buttonClass('primary', 'sm')}
+                >
+                  检索 @ 引用
+                </button>
+              </div>
+              {mentionResults.length > 0 && (
+                <ul className="m-0 flex list-none flex-col gap-1 p-0">
+                  {mentionResults.map((cand) => {
+                    const label = cand.label ?? cand.id
+                    const blocked = cand.valid === false
+                    return (
+                      <li key={`${cand.kind}-${cand.id}`} className="flex items-center justify-between gap-2 rounded-sm bg-tonal/50 px-2 py-1">
+                        <span className="truncate text-foreground">
+                          [{cand.kind}] {label} ({cand.id.slice(0, 8)})
+                        </span>
+                        <button
+                          type="button"
+                          disabled={blocked}
+                          onClick={() => updateDraftText(draftKey, `${draft.text} @[${label}](${cand.kind}:${cand.id}) `)}
+                          className={buttonClass('tonal', 'sm')}
+                        >
+                          {blocked ? (cand.error ?? '不可用') : '插入引用'}
+                        </button>
+                      </li>
+                    )
+                  })}
+                </ul>
+              )}
+            </div>
+          )}
+          {workspaceToolDrawer === 'redacted' && (
+            <div className="flex flex-col gap-2 rounded-card border border-border bg-surface p-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="inline-flex items-center gap-1.5 text-foreground">
+                  <input
+                    type="checkbox"
+                    checked={ephemeralMode}
+                    onChange={(e) => setEphemeralMode(e.target.checked)}
+                  />
+                  临时会话模式（关闭后零落盘）
+                </label>
+                <button
+                  type="button"
+                  onClick={() => void handleInspectRedactedPreview(draft.text || '预览当前请求', ephemeralMode)}
+                  className={buttonClass('primary', 'sm')}
+                >
+                  查看脱敏请求载荷
+                </button>
+              </div>
+              {redactedPreview && (
+                <pre className="m-0 max-h-36 overflow-auto rounded-sm border border-border bg-tonal/40 p-2 font-mono text-xs text-foreground">
+                  {JSON.stringify(redactedPreview, null, 2)}
+                </pre>
+              )}
+            </div>
+          )}
+          {workspaceToolDrawer === 'branch' && (
+            <div className="flex flex-col gap-2 rounded-card border border-border bg-surface p-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium text-foreground">分支对话与换模型重答（不改全局手选）</span>
+                <div className="flex items-center gap-1.5">
+                  <select
+                    aria-label="选择分支重答模型"
+                    value={branchModelId || modelId || ''}
+                    onChange={(e) => setBranchModelId(e.target.value)}
+                    className="rounded-control border border-border bg-tonal/50 px-2 py-1 text-foreground"
+                  >
+                    {availableModelList.map((m) => (
+                      <option key={m.id} value={m.id}>{m.name}</option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={messages.length === 0 || !(branchModelId || modelId)}
+                    onClick={() => {
+                      const lastUser = [...messages].reverse().find((m) => m.role === 'user') ?? messages[messages.length - 1]
+                      if (lastUser) void handleBranchRetryWithModel(lastUser.id, branchModelId || modelId || '')
+                    }}
+                    className={buttonClass('primary', 'sm')}
+                  >
+                    以此模型分支重答
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      <div className="mx-auto flex w-full max-w-reading shrink-0 flex-wrap items-center gap-1 px-6 pb-1 text-xs">
+        {(
+          [
+            { id: 'context' as const, label: '上下文' },
+            { id: 'compare' as const, label: '并行比较' },
+            { id: 'evidence' as const, label: '证据核查' },
+            { id: 'capture' as const, label: '截图标注' },
+            { id: 'mentions' as const, label: '@引用' },
+            { id: 'branch' as const, label: '分支重答' },
+            { id: 'redacted' as const, label: ephemeralMode ? '临时·脱敏' : '脱敏预览' },
+          ] as const
+        ).map((tool) => (
+          <button
+            key={tool.id}
+            type="button"
+            onClick={() => setWorkspaceToolDrawer((cur) => (cur === tool.id ? null : tool.id))}
+            className={buttonClass(workspaceToolDrawer === tool.id ? 'tonal' : 'ghost', 'sm')}
+          >
+            {tool.label}
+          </button>
+        ))}
+      </div>
+
       <AttachmentPreviewModal
         open={previewLocalId !== null}
         item={stagedAssets.find((a) => a.localId === previewLocalId) ?? null}

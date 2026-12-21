@@ -10,6 +10,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react
 import { ArrowClockwiseIcon, CodeIcon, PencilSimpleIcon } from '@/components/icons/muse'
 import { buttonClass } from '@/components/ui/button'
 import { iconSize } from '@/components/ui/size'
+import { api } from '@/lib/backend'
 import type {
   ArtifactDocument,
   ArtifactEditTargetRef,
@@ -306,12 +307,25 @@ function HtmlArtifactPreview({
   const [iframeLoaded, setIframeLoaded] = useState(false)
   const [slow, setSlow] = useState(false)
   const [waitingDismissed, setWaitingDismissed] = useState(false)
-  const _presetSizes = DEVICE_VIEWPORT_PRESETS
-  const _rotate = () => setPane((p) => ({ ...p, ...rotateViewport(p) }))
-  const _setTheme = (theme: PreviewPaneTheme) => setPane((p) => ({ ...p, theme }))
-  void _presetSizes
-  void _rotate
-  void _setTheme
+  const [overflowNotice, setOverflowNotice] = useState<string | null>(null)
+  const presetEntries = Object.entries(DEVICE_VIEWPORT_PRESETS) as Array<[
+    keyof typeof DEVICE_VIEWPORT_PRESETS,
+    (typeof DEVICE_VIEWPORT_PRESETS)[keyof typeof DEVICE_VIEWPORT_PRESETS],
+  ]>
+  const handleRotate = () => setPane((p) => ({ ...p, ...rotateViewport(p) }))
+  const handleThemeChange = (theme: PreviewPaneTheme) => setPane((p) => ({ ...p, theme }))
+  const handleMeasureOverflow = async () => {
+    try {
+      const result = await api.artifactPreviewMeasure(rawHtml, pane.width, pane.height)
+      setOverflowNotice(
+        result.overflowRects.length > 0
+          ? `检测到 ${result.overflowRects.length} 处横向溢出（整页高 ${result.fullHeight}px）`
+          : `布局正常（整页高 ${result.fullHeight}px，无横向溢出）`,
+      )
+    } catch {
+      setOverflowNotice('当前预览不支持布局测量')
+    }
+  }
 
   useEffect(() => {
     if (preview.error || iframeLoaded) return
@@ -330,7 +344,48 @@ function HtmlArtifactPreview({
   const showStatus = !preview.error && !iframeLoaded
 
   return (
-    <div className="flex h-full flex-col bg-surface">
+    <div className="flex h-full flex-col bg-surface" data-pane-id={pane.paneId} data-pane-theme={pane.theme}>
+      <div
+        role="toolbar"
+        aria-label="预览视口与主题"
+        className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/70 bg-tonal/40 px-3 py-1 text-xs"
+      >
+        <div className="flex items-center gap-1">
+          {presetEntries.map(([key, spec]) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setPane((p) => ({ ...p, width: spec.width, height: spec.height }))}
+              className={buttonClass(pane.width === spec.width && pane.height === spec.height ? 'primary' : 'ghost', 'sm')}
+            >
+              {spec.label}
+            </button>
+          ))}
+          <button type="button" onClick={handleRotate} className={buttonClass('ghost', 'sm')}>
+            旋转 ({pane.width}×{pane.height})
+          </button>
+          <button type="button" onClick={() => void handleMeasureOverflow()} className={buttonClass('ghost', 'sm')}>
+            溢出检查
+          </button>
+        </div>
+        <div className="flex items-center gap-1">
+          {(['system', 'light', 'dark'] as const).map((t) => (
+            <button
+              key={t}
+              type="button"
+              onClick={() => handleThemeChange(t)}
+              className={buttonClass(pane.theme === t ? 'tonal' : 'ghost', 'sm')}
+            >
+              {t === 'system' ? '跟随' : t === 'light' ? '浅色' : '深色'}
+            </button>
+          ))}
+        </div>
+      </div>
+      {overflowNotice && (
+        <div role="status" className="border-b border-border/60 bg-tonal/60 px-3 py-1 text-xs text-muted-foreground">
+          {overflowNotice}
+        </div>
+      )}
       {showStatus && (
         <PreviewStatusBanner
           slow={slow && !waitingDismissed}
@@ -536,7 +591,6 @@ export function ArtifactRenderer({
   const effectiveAttemptKey = previewAttemptKey ?? `${artifact.id}:${artifact.versionId}`
   const isolatedFingerprint = selectedIsolatedNode?.nodeFingerprint ?? undefined
   const overlayNonceValid = overlayNonce ? verifyOverlayMessageNonce(overlayNonce, overlayNonce) : false
-  void overlayNonceValid
   const chartParsed = useMemo(
     () => (artifact.type === 'chart' ? parseChartSpec(artifact.content) : null),
     [artifact.type, artifact.content],
@@ -570,6 +624,7 @@ export function ArtifactRenderer({
     <div
       className="flex h-full min-h-0 flex-col bg-surface"
       data-isolated-fingerprint={isolatedFingerprint}
+      data-overlay-nonce-valid={overlayNonceValid ? 'true' : 'false'}
     >
       <div className="min-h-0 flex-1 overflow-hidden">{body}</div>
       {sources && sources.length > 0 && (

@@ -170,6 +170,7 @@ export function ArtifactPanel({
   const [tabIds, setTabIds] = useState<string[]>([])
   const [pinnedTabs, setPinnedTabs] = useState<string[]>([])
   const [splitTabs, setSplitTabs] = useState(false)
+  const [branchNotice, setBranchNotice] = useState<string | null>(null)
   useEffect(() => {
     if (!conversationId) return
     void api.artifactTabsGet(conversationId).then((layout) => {
@@ -179,14 +180,33 @@ export function ArtifactPanel({
       setTabStripExpanded(Boolean(layout.expanded))
     }).catch(() => {})
   }, [conversationId])
-  void tabStripExpanded
-  void tabIds
-  void pinnedTabs
-  void splitTabs
-  void setTabStripExpanded
-  void setTabIds
-  void setPinnedTabs
-  void setSplitTabs
+
+  const effectiveTabIds = useMemo(() => {
+    const existing = tabIds.length > 0 ? tabIds : artifacts.map((a) => a.id)
+    const missing = artifacts.map((a) => a.id).filter((id) => !existing.includes(id))
+    return [...existing, ...missing]
+  }, [tabIds, artifacts])
+
+  const persistTabLayout = useCallback(
+    (nextIds: string[], nextPinned: string[], nextSplit: boolean, nextExpanded: boolean) => {
+      setTabIds(nextIds)
+      setPinnedTabs(nextPinned)
+      setSplitTabs(nextSplit)
+      setTabStripExpanded(nextExpanded)
+      if (!conversationId) return
+      void api
+        .artifactTabsSave({
+          conversationId,
+          tabIds: nextIds,
+          pinned: nextPinned,
+          split: nextSplit,
+          activeId: activeId ?? null,
+          expanded: nextExpanded,
+        })
+        .catch(() => {})
+    },
+    [conversationId, activeId],
+  )
   const [titleMenuOpen, setTitleMenuOpen] = useState(false)
   const [historyMenuOpen, setHistoryMenuOpen] = useState(false)
   const [exportMenuOpen, setExportMenuOpen] = useState(false)
@@ -986,24 +1006,38 @@ export function ArtifactPanel({
                           </span>
                           <span className="flex items-center gap-1 text-muted-foreground tabular-nums">
                             {conversationId && displayed && (
-                              <span
-                                role="button"
-                                tabIndex={0}
-                                aria-label={ver.milestone ? '取消里程碑标星' : '标记为里程碑'}
-                                onClick={(ev) => {
-                                  ev.stopPropagation()
-                                  void api.artifactSetVersionMeta(
-                                    conversationId,
-                                    displayed.id,
-                                    ver.id,
-                                    null,
-                                    false,
-                                    !ver.milestone,
-                                  )
-                                }}
-                                onKeyDown={(ev) => {
-                                  if (ev.key === 'Enter' || ev.key === ' ') {
-                                    ev.preventDefault()
+                              <>
+                                <span
+                                  role="button"
+                                  tabIndex={0}
+                                  aria-label="从此版本派生分支"
+                                  title="从此版本派生新方案分支"
+                                  onClick={(ev) => {
+                                    ev.stopPropagation()
+                                    void api
+                                      .artifactBranch(conversationId, displayed.id, ver.id, `branch-${Date.now()}`, `v${ver.versionNumber}-分支`)
+                                      .then((b) => setBranchNotice(`已从 v${ver.versionNumber} 派生分支 v${b.versionNumber}`))
+                                      .catch(() => {})
+                                  }}
+                                  onKeyDown={(ev) => {
+                                    if (ev.key === 'Enter' || ev.key === ' ') {
+                                      ev.preventDefault()
+                                      ev.stopPropagation()
+                                      void api
+                                        .artifactBranch(conversationId, displayed.id, ver.id, `branch-${Date.now()}`, `v${ver.versionNumber}-分支`)
+                                        .then((b) => setBranchNotice(`已从 v${ver.versionNumber} 派生分支 v${b.versionNumber}`))
+                                        .catch(() => {})
+                                    }
+                                  }}
+                                  className="inline-flex items-center rounded-sm px-1 text-muted-foreground hover:bg-tonal-hover hover:text-foreground"
+                                >
+                                  分支
+                                </span>
+                                <span
+                                  role="button"
+                                  tabIndex={0}
+                                  aria-label={ver.milestone ? '取消里程碑标星' : '标记为里程碑'}
+                                  onClick={(ev) => {
                                     ev.stopPropagation()
                                     void api.artifactSetVersionMeta(
                                       conversationId,
@@ -1013,15 +1047,29 @@ export function ArtifactPanel({
                                       false,
                                       !ver.milestone,
                                     )
-                                  }
-                                }}
-                                className="inline-flex items-center rounded-sm p-0.5 hover:bg-tonal-hover"
-                              >
-                                <StarIcon
-                                  className={cn(iconSize.xs, ver.milestone ? 'text-warning' : 'text-muted-foreground')}
-                                  aria-hidden="true"
-                                />
-                              </span>
+                                  }}
+                                  onKeyDown={(ev) => {
+                                    if (ev.key === 'Enter' || ev.key === ' ') {
+                                      ev.preventDefault()
+                                      ev.stopPropagation()
+                                      void api.artifactSetVersionMeta(
+                                        conversationId,
+                                        displayed.id,
+                                        ver.id,
+                                        null,
+                                        false,
+                                        !ver.milestone,
+                                      )
+                                    }
+                                  }}
+                                  className="inline-flex items-center rounded-sm p-0.5 hover:bg-tonal-hover"
+                                >
+                                  <StarIcon
+                                    className={cn(iconSize.xs, ver.milestone ? 'text-warning' : 'text-muted-foreground')}
+                                    aria-hidden="true"
+                                  />
+                                </span>
+                              </>
                             )}
                             {new Date(ver.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                             {isSelected && <CheckIcon className={iconSize.xs} aria-hidden="true" />}
@@ -1316,6 +1364,20 @@ export function ArtifactPanel({
 
               <button
                 type="button"
+                onClick={() => persistTabLayout(effectiveTabIds, pinnedTabs, splitTabs, !tabStripExpanded)}
+                aria-label={tabStripExpanded ? '收起画布标签栏' : '展开画布标签栏'}
+                aria-expanded={tabStripExpanded}
+                title={tabStripExpanded ? '收起画布标签栏' : '展开画布标签栏'}
+                className={cn(
+                  'artifact-compact-text-btn inline-flex h-(--control-xs) items-center gap-1 rounded-control px-2 text-xs motion-press hover:bg-tonal-hover',
+                  tabStripExpanded ? 'bg-tonal-selected text-foreground' : 'text-muted-foreground',
+                )}
+              >
+                <span>标签({effectiveTabIds.length})</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={onToggleExpand}
                 aria-label={expanded ? '退出全屏展开' : '全屏展开面板'}
                 title={expanded ? '退出全屏展开' : '全屏展开面板'}
@@ -1341,6 +1403,104 @@ export function ArtifactPanel({
           </button>
         </div>
       </header>
+
+      {/* B01: Collapsible Canvas Tab Strip (default collapsed per spec) */}
+      {tabStripExpanded && !isEmptyCanvas && (
+        <div
+          role="tablist"
+          aria-label="画布标签栏"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-b border-workspace-divider bg-tonal/40 px-3 py-1.5 text-xs"
+        >
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
+            {effectiveTabIds.map((tid, idx) => {
+              const item = artifacts.find((a) => a.id === tid)
+              const isPinned = pinnedTabs.includes(tid)
+              const isActive = tid === activeId
+              return (
+                <div
+                  key={tid}
+                  role="tab"
+                  aria-selected={isActive}
+                  className={cn(
+                    'inline-flex items-center gap-1 rounded-control border px-2 py-1',
+                    isActive
+                      ? 'border-accent bg-surface font-medium text-foreground'
+                      : 'border-border bg-tonal/60 text-muted-foreground hover:text-foreground',
+                  )}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (item && item.id !== activeId) requestLeave(() => onSelect(item.id))
+                    }}
+                    className="max-w-32 truncate text-left"
+                  >
+                    {isPinned ? '★ ' : ''}
+                    {item ? item.title : `已缺失(${tid.slice(0, 6)})`}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={isPinned ? '取消固定标签' : '固定标签'}
+                    title={isPinned ? '取消固定' : '固定标签'}
+                    onClick={() => {
+                      const nextPinned = isPinned
+                        ? pinnedTabs.filter((id) => id !== tid)
+                        : [...pinnedTabs, tid]
+                      persistTabLayout(effectiveTabIds, nextPinned, splitTabs, true)
+                    }}
+                    className="rounded-sm px-0.5 text-muted-foreground hover:text-foreground"
+                  >
+                    {isPinned ? '解固' : '固定'}
+                  </button>
+                  {idx > 0 && (
+                    <button
+                      type="button"
+                      aria-label="左移标签"
+                      onClick={() => {
+                        const next = [...effectiveTabIds]
+                        ;[next[idx - 1], next[idx]] = [next[idx], next[idx - 1]]
+                        persistTabLayout(next, pinnedTabs, splitTabs, true)
+                      }}
+                      className="rounded-sm px-0.5 text-muted-foreground hover:text-foreground"
+                    >
+                      ←
+                    </button>
+                  )}
+                  {!item && (
+                    <button
+                      type="button"
+                      aria-label="关闭缺失标签"
+                      onClick={() => {
+                        const next = effectiveTabIds.filter((id) => id !== tid)
+                        persistTabLayout(next, pinnedTabs.filter((id) => id !== tid), splitTabs, true)
+                      }}
+                      className="rounded-sm px-0.5 text-danger hover:bg-danger-soft"
+                    >
+                      ×
+                    </button>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+          <button
+            type="button"
+            onClick={() => persistTabLayout(effectiveTabIds, pinnedTabs, !splitTabs, true)}
+            className={buttonClass(splitTabs ? 'primary' : 'ghost', 'sm')}
+          >
+            {splitTabs ? '退出并排' : '并排对比'}
+          </button>
+        </div>
+      )}
+
+      {branchNotice && (
+        <div role="status" className="flex items-center justify-between gap-2 border-b border-border bg-tonal px-3 py-1 text-xs text-foreground">
+          <span>{branchNotice}</span>
+          <button type="button" onClick={() => setBranchNotice(null)} className="text-muted-foreground hover:text-foreground">
+            关闭
+          </button>
+        </div>
+      )}
 
       {/* Truly blank canvas when confirmed empty */}
       {isEmptyCanvas ? (

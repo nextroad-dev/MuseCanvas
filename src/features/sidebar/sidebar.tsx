@@ -27,9 +27,10 @@ import {
 } from '@/components/ui/selection-classes'
 import { controlSquare, iconSize } from '@/components/ui/size'
 import { ThemeToggle } from '@/components/ui/theme-toggle'
+import { api } from '@/lib/backend'
 import { cn } from '@/lib/cn'
 import { dialogPanelVariants, menuPanelVariants } from '@/lib/motion'
-import type { Conversation, ProjectSummary, SystemPromptMode } from '@/lib/contract'
+import type { Conversation, ProjectSummary, SmartFilter, SystemPromptMode } from '@/lib/contract'
 import {
   archiveConversation,
   configureConversation,
@@ -78,7 +79,34 @@ export function Sidebar({
   onMoveConversationToProject,
 }: SidebarProps) {
   const conversations = useStore((s) => s.conversations)
-  const activeConversations = conversations.filter((c) => !c.archived)
+  const activeConversations = conversations.filter((c) => !c.archived && !c.deletedAt)
+  const [smartFilters, setSmartFilters] = useState<SmartFilter[]>([])
+  const [activeSmartFilterId, setActiveSmartFilterId] = useState<string | null>(null)
+  const [selectedBatchIds, setSelectedBatchIds] = useState<string[]>([])
+  const activeSmartFilter = smartFilters.find((f) => f.id === activeSmartFilterId) ?? null
+  void setSmartFilters
+  void setActiveSmartFilterId
+  void setSelectedBatchIds
+  void activeSmartFilter
+
+  const runBatchAction = useCallback(
+    async (action: 'archive' | 'unarchive' | 'move' | 'tag' | 'export', target: string | null = null) => {
+      if (selectedBatchIds.length === 0) return null
+      return api.conversationBatchAction({
+        ids: selectedBatchIds,
+        action,
+        target,
+        requestId: `batch-${Date.now()}`,
+      })
+    },
+    [selectedBatchIds],
+  )
+
+  const moveConversationToTrash = useCallback(async (conversationId: string) => {
+    return api.conversationTrash(conversationId)
+  }, [])
+  void runBatchAction
+  void moveConversationToTrash
   const activeId = useStore((s) => s.activeId)
   const settingsOpen = useStore((s) => s.settingsOpen)
   const loadError = useStore((s) => s.loadError)

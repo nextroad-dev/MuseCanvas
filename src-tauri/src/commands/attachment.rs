@@ -788,3 +788,41 @@ pub fn ensure_send_allowed(
 ) -> AppResult<()> {
     enforce_send_preview(preview)
 }
+
+#[tauri::command]
+pub fn capture_screen_region(
+    state: tauri::State<'_, AppState>,
+    request: crate::contract::ScreenCaptureRequest,
+) -> AppResult<crate::contract::ScreenCaptureStageResult> {
+    crate::attachments::capture::stage_capture_region(
+        &state.data_dir,
+        &request.region,
+        request.png_base64.as_deref(),
+    )
+}
+
+#[tauri::command]
+pub fn capture_commit_annotated(
+    state: tauri::State<'_, AppState>,
+    annotation: crate::contract::ScreenCaptureAnnotation,
+    flattened_png_base64: Option<String>,
+) -> AppResult<crate::contract::ScreenCaptureCommitResult> {
+    let conn = state
+        .db
+        .lock()
+        .map_err(|_| AppError::internal("database lock poisoned"))?;
+    crate::attachments::capture::commit_annotated_capture(
+        &conn,
+        &state.data_dir,
+        &annotation,
+        flattened_png_base64.as_deref(),
+    )
+}
+
+#[tauri::command]
+pub fn capture_cancel_temp(
+    state: tauri::State<'_, AppState>,
+    temp_id: String,
+) -> AppResult<bool> {
+    crate::attachments::capture::cancel_temp_capture(&state.data_dir, &temp_id)
+}

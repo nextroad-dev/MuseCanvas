@@ -124,6 +124,9 @@ fn conversation_from_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
         web_search_enabled: web_search_raw != 0,
         archived: archived_raw != 0,
         archived_at: row.get(10)?,
+        tags: Vec::new(),
+        deleted_at: None,
+        original_project_id: None,
         created_at: row.get(11)?,
         updated_at: row.get(12)?,
     })

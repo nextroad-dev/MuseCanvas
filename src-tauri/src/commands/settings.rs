@@ -3,6 +3,7 @@
 use super::conversation::lock_db;
 use crate::contract::{
     AppResult, OutboundAuditEntry, RuntimePreferences, RuntimePreferencesPatch, SettingEntry,
+    ShortcutBinding,
 };
 use crate::repo;
 use crate::AppState;
@@ -100,6 +101,42 @@ pub fn outbound_audit_list(
 #[tauri::command]
 pub fn outbound_audit_clear(state: State<'_, AppState>) -> AppResult<u64> {
     repo::settings::clear_outbound_audit(&*lock_db(&state)?)
+}
+
+const KEY_SHORTCUT_BINDINGS: &str = "shortcuts.bindings.v1";
+
+#[tauri::command]
+pub fn shortcut_bindings_get(state: State<'_, AppState>) -> AppResult<Vec<ShortcutBinding>> {
+    let conn = lock_db(&state)?;
+    let raw = repo::settings::get(&conn, KEY_SHORTCUT_BINDINGS)?;
+    Ok(raw
+        .and_then(|s| serde_json::from_str::<Vec<ShortcutBinding>>(&s).ok())
+        .unwrap_or_default())
+}
+
+#[tauri::command]
+pub fn shortcut_bindings_set(
+    state: State<'_, AppState>,
+    bindings: Vec<ShortcutBinding>,
+) -> AppResult<Vec<ShortcutBinding>> {
+    let mut normalized = bindings;
+    // Detect chord conflicts within the same scope.
+    for i in 0..normalized.len() {
+        let mut conflict = None;
+        for j in 0..normalized.len() {
+            if i != j
+                && normalized[i].scope == normalized[j].scope
+                && normalized[i].chord.eq_ignore_ascii_case(&normalized[j].chord)
+            {
+                conflict = Some(normalized[j].command_id.clone());
+                break;
+            }
+        }
+        normalized[i].conflict_with = conflict;
+    }
+    let raw = serde_json::to_string(&normalized)?;
+    repo::settings::set(&*lock_db(&state)?, KEY_SHORTCUT_BINDINGS, &raw)?;
+    Ok(normalized)
 }
 
 fn get_all(state: &AppState) -> AppResult<Vec<SettingEntry>> {

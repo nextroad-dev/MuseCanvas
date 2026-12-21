@@ -10,6 +10,7 @@ import { monthlyReportJson, monthlyReportBarJson } from './monthly-report-demo'
 import chartAllKindsRaw from '../../src-tauri/tests/fixtures/artifact/chart_all_kinds.json?raw'
 import mockSvgInfographic from '../../src-tauri/tests/fixtures/artifact/architecture_infographic.svg?raw'
 import type { Api } from './backend'
+import { createWorkspace082Mock } from './mock-workspace-082'
 import type {
   ActiveArtifactContext,
   AgentToolInfo,
@@ -457,7 +458,14 @@ export function createMockApi(): Api {
 
   let learning = false
   const privateSessions = new Set<string>()
-  const mock: Omit<Api, keyof typeof extendedMock | 'memoryList' | 'memoryCreate' | 'memoryUpdate' | 'memoryDelete' | 'memoryClearAll' | 'memoryProposalList' | 'memoryProposalConfirm' | 'memoryProposalReject' | 'taskProgressList' | 'taskProgressCancel' | 'taskProgressPrepareResume' | 'taskProgressDismiss' | 'attachmentListConversation' | 'attachmentRevokeConversation' | 'attachmentPickFiles' | 'computePlatformStatus' | 'strictOfflineSet' | 'outboundAuditList' | 'outboundAuditClear' | 'artifactSetVersionMeta' | 'artifactBranch' | 'artifactCompareMulti' | 'artifactPreviewMeasure' | 'artifactExportPreview' | 'artifactExportZip'> = {
+  const workspace082Mock = createWorkspace082Mock({
+    conversations,
+    messages,
+    newId: id,
+    later,
+    fail,
+  })
+  const mock: Omit<Api, keyof typeof extendedMock | keyof typeof workspace082Mock | 'memoryList' | 'memoryCreate' | 'memoryUpdate' | 'memoryDelete' | 'memoryClearAll' | 'memoryProposalList' | 'memoryProposalConfirm' | 'memoryProposalReject' | 'taskProgressList' | 'taskProgressCancel' | 'taskProgressPrepareResume' | 'taskProgressDismiss' | 'attachmentListConversation' | 'attachmentRevokeConversation' | 'attachmentPickFiles' | 'computePlatformStatus' | 'strictOfflineSet' | 'outboundAuditList' | 'outboundAuditClear' | 'artifactSetVersionMeta' | 'artifactBranch' | 'artifactCompareMulti' | 'artifactPreviewMeasure' | 'artifactExportPreview' | 'artifactExportZip'> = {
     smartSettings: async (session, value) => {
       if (value != null) {
         if (!session) learning = value
@@ -3170,6 +3178,7 @@ export function createMockApi(): Api {
   const completeMock: Api = {
     ...mock,
     ...extendedMock,
+    ...workspace082Mock,
     memoryList: async () => [...mockMemories],
     memoryCreate: async (input: UserMemoryInput, sourceConversationId?: string | null) => {
       const nowMs = Date.now()

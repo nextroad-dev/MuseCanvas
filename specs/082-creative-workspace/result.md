@@ -163,3 +163,20 @@
   - `bun run build` → 退出码 `0`
   - `cargo test --lib "a02::" .. "a07::"` + `db::tests::migrations_apply` → 退出码 `0`（12 passed, 0 failed，零编译警告）
 - **下个断点**：批次 3（`A08–A13`：命令面板快捷键、收藏智能筛选、批量归档移动标签导出、回收站恢复、专注全屏独立窗口、主动截图标注打码）。
+
+### 批次 3：A08–A13（命令面板与快捷键、消息收藏与智能筛选、幂等批处理、独立回收站、专注全屏与独立窗口、主动截图标注打码）
+
+- **故事与动作**：`IA08`/`VA08`、`IA09`/`VA09`、`IA10`/`VA10`、`IA11`/`VA11`、`IA12`/`VA12`、`IA13`/`VA13`
+- **主要改动**：
+  - `src-tauri/migrations/0025_favorites_filters_tags_trash.sql` + `src-tauri/src/db.rs`：新增 `messages.favorite`、`smart_filters`、`conversation_tags`、`conversation_batch_requests`（幂等缓存）及 `conversations.deleted_at`/`original_project_id`。
+  - `src-tauri/src/commands/settings.rs`、`src/features/commands/command-palette.tsx`、`src/App.tsx`：新增 `CommandPalette`（`Mod+K` 唤起、搜索作品、重绑快捷键、冲突检测与撤销、IME `isComposing` 守卫）、`shortcut_bindings_get/set`、专注/全屏 `focusMode`/`viewMode` 与 `Esc` 逐层退出（全屏→专注→正常）。
+  - `src-tauri/src/repo/message.rs`、`repo/conversation.rs`、`commands/conversation.rs`、`tools/conversation.rs`、`src/features/sidebar/sidebar.tsx`：新增 `message_set_favorite`、`smart_filter_list/save/delete`、`conversation_batch_action`（`requestId` 幂等重放与逐项 `itemResults`）、`conversation_trash`/`restore`/`purge`（`purgeConfirmed` 二次确认；回收站会话在主列表、本地搜索与 `conversation.search/read` 工具中均严格隐藏）。
+  - `src-tauri/src/commands/window.rs`、`attachments/capture.rs`、`commands/attachment.rs`、`src/features/chat/chat-pane.tsx`：新增 `window_detach_conversation`、`window_reclaim_bounds`（拔屏钳回主屏安全区域）、`window_summon_main`；新增主动截图暂存、本地 RGBA 像素扁平化打码与取消清理临时图（`capture_screen_region`/`capture_commit_annotated`/`capture_cancel_temp`）。
+  - `src/lib/mock-workspace-082.ts`：模块化承接 082 浏览器模拟后端实现。
+- **验证命令与结果**：
+  - `bun test tests/A08.test.ts .. tests/A13.test.ts` → 退出码 `0`（**12 pass / 0 fail / 84 expect() calls**）
+  - `bun run typecheck` → 退出码 `0`
+  - `bun run check:tokens` → 退出码 `0`（117 files scanned, 193 tokens loaded）
+  - `bun run build` → 退出码 `0`
+  - `cargo test --lib "a08::" .. "a13::"` + `tools::conversation::` + `db::tests::migrations_apply` → 退出码 `0`（14 passed, 0 failed，零编译警告）
+- **下个断点**：批次 4（`B01–B07`：画布标签页、消息分支重答、7 类 @ 引用、项目品牌规范、本地安全模板、上下文控制摘要、零落盘临时会话与脱敏请求预览）。

@@ -138,6 +138,7 @@ fn load_non_private_meta(conn: &Connection, conversation_id: &str) -> AppResult<
          FROM conversations c
          LEFT JOIN projects p ON p.id = c.project_id
          WHERE c.id = ?1
+           AND c.deleted_at IS NULL
            AND NOT EXISTS (SELECT 1 FROM private_sessions ps WHERE ps.id = c.id)",
         [conversation_id],
         |r| {
@@ -382,7 +383,8 @@ impl AgentTool for ConversationSearchTool {
                 "SELECT c.id, c.title, c.archived, c.archived_at, c.project_id, p.name, c.updated_at
                  FROM conversations c
                  LEFT JOIN projects p ON p.id = c.project_id
-                 WHERE NOT EXISTS (SELECT 1 FROM private_sessions ps WHERE ps.id = c.id)
+                 WHERE c.deleted_at IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM private_sessions ps WHERE ps.id = c.id)
                    AND (?1 = 1 OR c.archived = 0)
                    AND (?2 = 1 OR c.id != ?3)
                    AND (?4 IS NULL OR c.project_id = ?4)

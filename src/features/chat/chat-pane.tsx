@@ -374,6 +374,17 @@ export function ChatPane({
   const activeProject = activeConversation?.projectId
     ? projects.find((item) => item.project.id === activeConversation.projectId) ?? null
     : null
+  const handleStartScreenCapture = useCallback(
+    async (width = 640, height = 360) => {
+      const staged = await api.captureScreenRegion({
+        region: { x: 0, y: 0, width, height },
+        includeCursor: false,
+      })
+      return staged
+    },
+    [],
+  )
+  void handleStartScreenCapture
   const instructionScopes =
     activeConversation && capabilities?.systemInstruction && capabilities.systemInstruction !== 'supported'
       ? activeInstructionScopes({

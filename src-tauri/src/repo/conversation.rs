@@ -1,11 +1,15 @@
 //! `conversations` table.
 
 use super::{expect_affected, new_id, non_empty, now_ms, text_enum_col};
-use crate::contract::{AppError, AppResult, Conversation, SystemPromptMode, ToolApprovalPolicy};
+use crate::contract::{
+    AppError, AppResult, Conversation, ConversationBatchInput, ConversationBatchItemResult,
+    ConversationBatchResult, SystemPromptMode, ToolApprovalPolicy,
+};
 use rusqlite::{params, Connection, OptionalExtension, Row};
+use std::collections::HashMap;
 
 const COLS: &str =
-    "id, title, project_id, system_prompt_mode, system_prompt_override, context_budget_tokens, preferred_model_id, tool_approval_policy, web_search_enabled, archived, archived_at, created_at, updated_at";
+    "id, title, project_id, system_prompt_mode, system_prompt_override, context_budget_tokens, preferred_model_id, tool_approval_policy, web_search_enabled, archived, archived_at, deleted_at, original_project_id, created_at, updated_at";
 
 fn from_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
     let budget: Option<i64> = row.get(5)?;
@@ -23,30 +27,69 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
         web_search_enabled: web_search_raw != 0,
         archived: archived_raw != 0,
         archived_at: row.get(10)?,
-        created_at: row.get(11)?,
-        updated_at: row.get(12)?,
+        tags: Vec::new(),
+        deleted_at: row.get(11)?,
+        original_project_id: row.get(12)?,
+        created_at: row.get(13)?,
+        updated_at: row.get(14)?,
     })
+}
+
+fn hydrate_tags(conn: &Connection, convs: &mut [Conversation]) -> AppResult<()> {
+    if convs.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT conversation_id, tag FROM conversation_tags ORDER BY tag ASC",
+    )?;
+    let mut by_id: HashMap<String, Vec<String>> = HashMap::new();
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    for row in rows {
+        let (cid, tag) = row?;
+        by_id.entry(cid).or_default().push(tag);
+    }
+    for conv in convs {
+        if let Some(tags) = by_id.remove(&conv.id) {
+            conv.tags = tags;
+        }
+    }
+    Ok(())
 }
 
 pub fn is_default_title(title: &str) -> bool {
     matches!(title.trim(), "新会话" | "New chat")
 }
 
-/// All conversations, most recently updated first.
+/// All non-trashed conversations, most recently updated first.
 pub fn list(conn: &Connection) -> AppResult<Vec<Conversation>> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT {COLS} FROM conversations ORDER BY updated_at DESC, id DESC"
+        "SELECT {COLS} FROM conversations WHERE deleted_at IS NULL ORDER BY updated_at DESC, id DESC"
     ))?;
     let rows = stmt.query_map([], from_row)?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let mut list: Vec<Conversation> = rows.collect::<rusqlite::Result<_>>()?;
+    hydrate_tags(conn, &mut list)?;
+    Ok(list)
+}
+
+/// All trashed conversations awaiting restore or confirmed purge (A11).
+pub fn list_trash(conn: &Connection) -> AppResult<Vec<Conversation>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {COLS} FROM conversations WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC, id DESC"
+    ))?;
+    let rows = stmt.query_map([], from_row)?;
+    let mut list: Vec<Conversation> = rows.collect::<rusqlite::Result<_>>()?;
+    hydrate_tags(conn, &mut list)?;
+    Ok(list)
 }
 
 pub fn get(conn: &Connection, id: &str) -> AppResult<Conversation> {
-    Ok(conn.query_row(
+    let mut conv = conn.query_row(
         &format!("SELECT {COLS} FROM conversations WHERE id = ?1"),
         [id],
         from_row,
-    )?)
+    )?;
+    hydrate_tags(conn, std::slice::from_mut(&mut conv))?;
+    Ok(conv)
 }
 
 pub fn create(conn: &Connection, title: &str) -> AppResult<Conversation> {
@@ -64,6 +107,9 @@ pub fn create(conn: &Connection, title: &str) -> AppResult<Conversation> {
         web_search_enabled: true,
         archived: false,
         archived_at: None,
+        tags: Vec::new(),
+        deleted_at: None,
+        original_project_id: None,
         created_at: now,
         updated_at: now,
     };
@@ -89,6 +135,7 @@ pub fn create(conn: &Connection, title: &str) -> AppResult<Conversation> {
 fn find_reusable_empty_id(conn: &Connection, project_id: Option<&str>) -> AppResult<Option<String>> {
     let base = "SELECT c.id FROM conversations c
          WHERE c.archived = 0
+           AND c.deleted_at IS NULL
            AND c.title IN ('新会话', 'New chat')
            AND c.system_prompt_mode = 'inherit'
            AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id)
@@ -183,6 +230,9 @@ pub fn create_or_reuse_empty(
         web_search_enabled: true,
         archived: false,
         archived_at: None,
+        tags: Vec::new(),
+        deleted_at: None,
+        original_project_id: None,
         created_at: now,
         updated_at: now,
     };
@@ -316,6 +366,175 @@ pub fn touch(conn: &Connection, id: &str) -> AppResult<()> {
         params![now_ms(), id],
     )?;
     expect_affected(n, "conversation", id)
+}
+
+/// Moves a conversation into the recycle bin distinct from archive (A11).
+/// Removes it from local search index so search & history tools hide it while trashed.
+pub fn trash(conn: &Connection, id: &str) -> AppResult<Conversation> {
+    let current = get(conn, id)?;
+    let now = now_ms();
+    conn.execute(
+        "UPDATE conversations
+         SET deleted_at = ?1, original_project_id = COALESCE(original_project_id, project_id)
+         WHERE id = ?2",
+        params![now, id],
+    )?;
+    let _ = crate::local_search::index::delete_conversation(conn, id);
+    let mut updated = get(conn, id)?;
+    if updated.original_project_id.is_none() {
+        updated.original_project_id = current.project_id;
+    }
+    Ok(updated)
+}
+
+/// Restores a trashed conversation, optionally redirecting to `fallback_project_id` when original project was deleted.
+pub fn restore(
+    conn: &Connection,
+    id: &str,
+    fallback_project_id: Option<&str>,
+) -> AppResult<Conversation> {
+    let conv = get(conn, id)?;
+    let target_project = if let Some(explicit) = fallback_project_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
+            [explicit],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Err(AppError::not_found("目标项目不存在"));
+        }
+        Some(explicit.to_owned())
+    } else if let Some(ref orig) = conv.original_project_id {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
+            [orig],
+            |r| r.get(0),
+        )?;
+        if exists { Some(orig.clone()) } else { None }
+    } else {
+        conv.project_id.clone()
+    };
+    conn.execute(
+        "UPDATE conversations
+         SET deleted_at = NULL, project_id = ?1, original_project_id = NULL
+         WHERE id = ?2",
+        params![target_project, id],
+    )?;
+    let _ = crate::local_search::index::sync_conversation_title(conn, id);
+    get(conn, id)
+}
+
+/// Idempotent batch action across conversations: archive, unarchive, move, tag, untag, export (A10).
+pub fn batch_action(conn: &Connection, input: &ConversationBatchInput) -> AppResult<ConversationBatchResult> {
+    let req_id = non_empty(&input.request_id, "requestId")?;
+    if let Some(cached_json) = conn
+        .query_row(
+            "SELECT result_json FROM conversation_batch_requests WHERE request_id = ?1",
+            [&req_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        if let Ok(mut cached) = serde_json::from_str::<ConversationBatchResult>(&cached_json) {
+            cached.idempotent_replay = true;
+            return Ok(cached);
+        }
+    }
+
+    let action = input.action.trim().to_ascii_lowercase();
+    let mut item_results: Vec<ConversationBatchItemResult> = Vec::with_capacity(input.ids.len());
+    for cid in &input.ids {
+        let res: AppResult<()> = match action.as_str() {
+            "archive" => set_archived(conn, cid, true).map(|_| ()),
+            "unarchive" => set_archived(conn, cid, false).map(|_| ()),
+            "move" => {
+                let target_pid = input.target.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                if let Some(pid) = target_pid {
+                    let exists: bool = conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1 AND archived = 0)",
+                        [pid],
+                        |r| r.get(0),
+                    )?;
+                    if !exists {
+                        Err(AppError::invalid(format!("目标项目 {pid} 不可用或无写入权限")))
+                    } else {
+                        let n = conn.execute(
+                            "UPDATE conversations SET project_id = ?1 WHERE id = ?2 AND deleted_at IS NULL",
+                            params![pid, cid],
+                        )?;
+                        expect_affected(n, "conversation", cid)
+                    }
+                } else {
+                    let n = conn.execute(
+                        "UPDATE conversations SET project_id = NULL WHERE id = ?1 AND deleted_at IS NULL",
+                        [cid],
+                    )?;
+                    expect_affected(n, "conversation", cid)
+                }
+            }
+            "tag" => {
+                let tag = input
+                    .target
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| AppError::invalid("标签名称不能为空"))?;
+                get(conn, cid)?;
+                conn.execute(
+                    "INSERT OR IGNORE INTO conversation_tags (conversation_id, tag, created_at) VALUES (?1, ?2, ?3)",
+                    params![cid, tag, now_ms()],
+                )?;
+                Ok(())
+            }
+            "untag" => {
+                let tag = input
+                    .target
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| AppError::invalid("标签名称不能为空"))?;
+                conn.execute(
+                    "DELETE FROM conversation_tags WHERE conversation_id = ?1 AND tag = ?2",
+                    params![cid, tag],
+                )?;
+                Ok(())
+            }
+            "export" => {
+                let conv = get(conn, cid)?;
+                if conv.deleted_at.is_some() {
+                    Err(AppError::invalid("已移入回收站的会话无法导出"))
+                } else {
+                    Ok(())
+                }
+            }
+            other => Err(AppError::invalid(format!("不支持的批处理动作：{other}"))),
+        };
+        match res {
+            Ok(()) => item_results.push(ConversationBatchItemResult {
+                id: cid.clone(),
+                ok: true,
+                error: None,
+            }),
+            Err(e) => item_results.push(ConversationBatchItemResult {
+                id: cid.clone(),
+                ok: false,
+                error: Some(e.message),
+            }),
+        }
+    }
+
+    let result = ConversationBatchResult {
+        request_id: req_id.clone(),
+        idempotent_replay: false,
+        item_results,
+    };
+    let result_json = serde_json::to_string(&result)?;
+    conn.execute(
+        "INSERT OR REPLACE INTO conversation_batch_requests (request_id, action, result_json, created_at)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![req_id, action, result_json, now_ms()],
+    )?;
+    Ok(result)
 }
 
 #[cfg(test)]

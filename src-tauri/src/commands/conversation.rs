@@ -1,7 +1,8 @@
 //! Conversation and message commands.
 
 use crate::contract::{
-    AppError, AppResult, Conversation, Message, MessageCursor, MessagePage, SystemPromptMode,
+    AppError, AppResult, Conversation, ConversationBatchInput, ConversationBatchResult,
+    ConversationPurgeInput, Message, MessageCursor, MessagePage, SmartFilter, SystemPromptMode,
     ToolApprovalPolicy,
 };
 use crate::repo;
@@ -112,6 +113,85 @@ pub fn conversation_rename(
 #[tauri::command]
 pub fn conversation_delete(state: State<'_, AppState>, id: String) -> AppResult<()> {
     delete_conversation(&state, &id)
+}
+
+#[tauri::command]
+pub fn message_set_favorite(
+    state: State<'_, AppState>,
+    message_id: String,
+    favorite: bool,
+) -> AppResult<Message> {
+    repo::message::set_favorite(&*lock_db(&state)?, &message_id, favorite)
+}
+
+#[tauri::command]
+pub fn smart_filter_list(
+    state: State<'_, AppState>,
+    project_id: Option<String>,
+) -> AppResult<Vec<SmartFilter>> {
+    repo::message::smart_filter_list(&*lock_db(&state)?, project_id.as_deref())
+}
+
+#[tauri::command]
+pub fn smart_filter_save(
+    state: State<'_, AppState>,
+    id: Option<String>,
+    name: String,
+    project_id: Option<String>,
+    filter_ast: serde_json::Value,
+) -> AppResult<SmartFilter> {
+    repo::message::smart_filter_save(
+        &*lock_db(&state)?,
+        id.as_deref(),
+        &name,
+        project_id.as_deref(),
+        &filter_ast,
+    )
+}
+
+#[tauri::command]
+pub fn smart_filter_delete(state: State<'_, AppState>, id: String) -> AppResult<()> {
+    repo::message::smart_filter_delete(&*lock_db(&state)?, &id)
+}
+
+#[tauri::command]
+pub fn conversation_batch_action(
+    state: State<'_, AppState>,
+    input: ConversationBatchInput,
+) -> AppResult<ConversationBatchResult> {
+    repo::conversation::batch_action(&*lock_db(&state)?, &input)
+}
+
+#[tauri::command]
+pub fn conversation_trash(
+    state: State<'_, AppState>,
+    conversation_id: String,
+) -> AppResult<Conversation> {
+    repo::conversation::trash(&*lock_db(&state)?, &conversation_id)
+}
+
+#[tauri::command]
+pub fn conversation_restore(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    fallback_project_id: Option<String>,
+) -> AppResult<Conversation> {
+    repo::conversation::restore(
+        &*lock_db(&state)?,
+        &conversation_id,
+        fallback_project_id.as_deref(),
+    )
+}
+
+#[tauri::command]
+pub fn conversation_purge(
+    state: State<'_, AppState>,
+    input: ConversationPurgeInput,
+) -> AppResult<()> {
+    if !input.purge_confirmed {
+        return Err(AppError::invalid("永久删除会话前必须完成二次确认 (purgeConfirmed=true)"));
+    }
+    delete_conversation(&state, &input.conversation_id)
 }
 
 fn delete_conversation(state: &AppState, id: &str) -> AppResult<()> {

@@ -15,6 +15,7 @@ import {
 import { sanitizeArtifact } from '@/features/artifact/sanitize'
 import { ArchivedView } from '@/features/archive/archived-view'
 import { ChatPane } from '@/features/chat/chat-pane'
+import { CommandPalette, type CommandPaletteAction } from '@/features/commands/command-palette'
 import { LibraryView } from '@/features/library/library-view'
 import { SearchView } from '@/features/library/search-view'
 import { ProjectsView } from '@/features/projects/projects-view'
@@ -136,6 +137,32 @@ export function App() {
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(initialSidebarUi.selectedProjectId)
   const [collapsed, setCollapsed] = useState(initialSidebarUi.collapsed)
   const [expanded, setExpanded] = useState(false)
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false)
+  const [focusMode, setFocusMode] = useState(false)
+  const [viewMode, setViewMode] = useState<'normal' | 'focus' | 'fullscreen'>('normal')
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setCommandPaletteOpen((v) => !v)
+        return
+      }
+      if (e.key === 'Escape' && !commandPaletteOpen) {
+        if (viewMode === 'fullscreen') {
+          e.preventDefault()
+          setViewMode(focusMode ? 'focus' : 'normal')
+        } else if (focusMode) {
+          e.preventDefault()
+          setFocusMode(false)
+          setViewMode('normal')
+        }
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [commandPaletteOpen, focusMode, viewMode])
   const [isResizing, setIsResizing] = useState(false)
   const [artifactUi, setArtifactUi] = useState<ArtifactUiState>(loadArtifactUi)
   const [unreadUpdates, setUnreadUpdates] = useState<Record<string, boolean>>({})
@@ -1025,6 +1052,48 @@ export function App() {
         </div>
       </div>
       <SettingsModal />
+      <CommandPalette
+        open={commandPaletteOpen}
+        artifacts={artifacts}
+        actions={[
+          {
+            id: 'conversation.new',
+            label: '新建会话',
+            category: '会话',
+            defaultChord: 'Mod+N',
+            onRun: () => void newConversation(),
+          },
+          {
+            id: 'workspace.toggleFocus',
+            label: focusMode ? '退出专注模式' : '进入专注模式',
+            category: '视图',
+            defaultChord: 'Mod+Shift+F',
+            onRun: () => {
+              setFocusMode((prev) => {
+                const next = !prev
+                setViewMode(next ? 'focus' : 'normal')
+                return next
+              })
+            },
+          },
+          {
+            id: 'workspace.toggleFullscreen',
+            label: viewMode === 'fullscreen' ? '退出全屏' : '进入全屏',
+            category: '视图',
+            defaultChord: 'F11',
+            onRun: () => setViewMode((cur) => (cur === 'fullscreen' ? (focusMode ? 'focus' : 'normal') : 'fullscreen')),
+          },
+          {
+            id: 'settings.open',
+            label: '打开设置',
+            category: '应用',
+            defaultChord: 'Mod+,',
+            onRun: () => toggleSettings(),
+          },
+        ] satisfies CommandPaletteAction[]}
+        onOpenArtifact={(artId) => selectArtifact(artId)}
+        onClose={() => setCommandPaletteOpen(false)}
+      />
     </div>
     </MotionConfig>
   )

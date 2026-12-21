@@ -46,6 +46,9 @@ import type {
   ComputePlatformStatus,
   Conversation,
   ConversationAssetItem,
+  ConversationBatchInput,
+  ConversationBatchResult,
+  ConversationPurgeInput,
   ConversationTask,
   CustomStylePack,
   CustomStylePackInput,
@@ -95,6 +98,10 @@ import type {
   ResearchStage,
   RuntimePreferences,
   RuntimePreferencesPatch,
+  ScreenCaptureAnnotation,
+  ScreenCaptureCommitResult,
+  ScreenCaptureRequest,
+  ScreenCaptureStageResult,
   SearchProviderCreateInput,
   SearchProviderInfo,
   SearchProviderTestPreview,
@@ -102,6 +109,8 @@ import type {
   SearchProviderUpdateInput,
   SendPreviewSliceInput,
   SettingEntry,
+  ShortcutBinding,
+  SmartFilter,
   SourceBindingView,
   StylePackDeleteImpact,
   StylePackDeleteResult,
@@ -115,6 +124,8 @@ import type {
   UserMemoryPatch,
   VisionTarget,
   WebSearchResult,
+  WindowBounds,
+  WindowWorkspaceState,
 } from './contract'
 
 // ---- conversations
@@ -1128,3 +1139,85 @@ export const artifactExportZip = (
     allowOverwrite,
     localAssets,
   })
+
+// ---- shortcuts, favorites, smart filters, batch ops, trash, detached windows & screen capture (A08-A13)
+
+export const shortcutBindingsGet = () =>
+  invoke<ShortcutBinding[]>('shortcut_bindings_get')
+
+export const shortcutBindingsSet = (bindings: ShortcutBinding[]) =>
+  invoke<ShortcutBinding[]>('shortcut_bindings_set', { bindings })
+
+export const messageSetFavorite = (messageId: string, favorite: boolean) =>
+  invoke<Message>('message_set_favorite', { messageId, favorite })
+
+export const smartFilterList = (projectId: string | null = null) =>
+  invoke<SmartFilter[]>('smart_filter_list', { projectId })
+
+export const smartFilterSave = (
+  name: string,
+  filterAst: Record<string, unknown>,
+  projectId: string | null = null,
+  id: string | null = null,
+) =>
+  invoke<SmartFilter>('smart_filter_save', { id, name, projectId, filterAst })
+
+export const smartFilterDelete = (id: string) =>
+  invoke<void>('smart_filter_delete', { id })
+
+export const conversationBatchAction = (input: ConversationBatchInput) =>
+  invoke<ConversationBatchResult>('conversation_batch_action', { input })
+
+export const conversationTrash = (conversationId: string) =>
+  invoke<Conversation>('conversation_trash', { conversationId })
+
+export const conversationRestore = (
+  conversationId: string,
+  fallbackProjectId: string | null = null,
+) =>
+  invoke<Conversation>('conversation_restore', { conversationId, fallbackProjectId })
+
+export const conversationPurge = (input: ConversationPurgeInput) =>
+  invoke<void>('conversation_purge', { input })
+
+export const windowDetachConversation = (
+  conversationId: string,
+  viewMode: string | null = null,
+  bounds: WindowBounds | null = null,
+) =>
+  invoke<WindowWorkspaceState>('window_detach_conversation', {
+    conversationId,
+    viewMode,
+    bounds,
+  })
+
+export const windowReclaimBounds = (
+  windowId: string,
+  bounds: WindowBounds,
+  screenWidth: number | null = null,
+  screenHeight: number | null = null,
+) =>
+  invoke<WindowWorkspaceState>('window_reclaim_bounds', {
+    windowId,
+    bounds,
+    screenWidth,
+    screenHeight,
+  })
+
+export const windowSummonMain = () =>
+  invoke<WindowWorkspaceState>('window_summon_main')
+
+export const captureScreenRegion = (request: ScreenCaptureRequest) =>
+  invoke<ScreenCaptureStageResult>('capture_screen_region', { request })
+
+export const captureCommitAnnotated = (
+  annotation: ScreenCaptureAnnotation,
+  flattenedPngBase64: string | null = null,
+) =>
+  invoke<ScreenCaptureCommitResult>('capture_commit_annotated', {
+    annotation,
+    flattenedPngBase64,
+  })
+
+export const captureCancelTemp = (tempId: string) =>
+  invoke<boolean>('capture_cancel_temp', { tempId })

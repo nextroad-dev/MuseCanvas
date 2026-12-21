@@ -5420,6 +5420,7 @@ use crate::contract::{
             attachments: Vec::new(),
             project_instruction_revision_id: None,
             project_instruction_revision: None,
+            favorite: false,
             created_at: 0,
         };
         let history = vec![

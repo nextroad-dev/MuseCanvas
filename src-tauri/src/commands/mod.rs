@@ -22,6 +22,7 @@ pub mod task_progress;
 pub mod tools;
 pub mod web_fetch;
 pub mod web_search;
+pub mod window;
 #[cfg(test)]
 mod image;
 #[cfg(test)]

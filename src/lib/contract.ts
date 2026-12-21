@@ -303,8 +303,114 @@ export interface Conversation {
   webSearchEnabled: boolean
   archived: boolean
   archivedAt: number | null
+  tags?: string[]
+  deletedAt?: number | null
+  originalProjectId?: string | null
   createdAt: number
   updatedAt: number
+}
+
+export interface ShortcutBinding {
+  commandId: string
+  scope: string
+  chord: string
+  conflictWith?: string | null
+}
+
+export interface SmartFilter {
+  id: string
+  name: string
+  projectId?: string | null
+  filterAst: Record<string, unknown>
+  createdAt: number
+  updatedAt: number
+}
+
+export interface ConversationBatchInput {
+  ids: string[]
+  action: 'archive' | 'unarchive' | 'move' | 'tag' | 'untag' | 'export' | string
+  target?: string | null
+  requestId: string
+}
+
+export interface ConversationBatchItemResult {
+  id: string
+  ok: boolean
+  error?: string | null
+}
+
+export interface ConversationBatchResult {
+  requestId: string
+  idempotentReplay: boolean
+  itemResults: ConversationBatchItemResult[]
+}
+
+export interface ConversationPurgeInput {
+  conversationId: string
+  purgeConfirmed: boolean
+}
+
+export interface WindowBounds {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export interface WindowWorkspaceState {
+  windowId: string
+  viewMode: 'normal' | 'focus' | 'fullscreen' | 'detached' | string
+  bounds: WindowBounds
+  conversationId?: string | null
+  revision: number
+}
+
+export interface CaptureRegion {
+  x: number
+  y: number
+  width: number
+  height: number
+  displayId?: string | null
+}
+
+export interface ScreenCaptureRequest {
+  region: CaptureRegion
+  includeCursor?: boolean
+  pngBase64?: string | null
+}
+
+export interface ScreenCaptureStageResult {
+  tempId: string
+  previewBase64: string
+  width: number
+  height: number
+  sha256: string
+}
+
+export interface CaptureStroke {
+  points: Array<[number, number]>
+  color: string
+  width: number
+}
+
+export interface CaptureRedaction {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export interface ScreenCaptureAnnotation {
+  tempId: string
+  strokes: CaptureStroke[]
+  redactions: CaptureRedaction[]
+}
+
+export interface ScreenCaptureCommitResult {
+  attachmentId: string
+  sha256: string
+  width: number
+  height: number
 }
 
 export interface AgentConfig {
@@ -556,6 +662,7 @@ export interface Message {
   attachments?: MessageAssetSummary[]
   projectInstructionRevisionId?: string | null
   projectInstructionRevision?: number | null
+  favorite?: boolean
   createdAt: number
 }
 

@@ -3700,8 +3700,6 @@ pub struct DependencyUpdateInput {
     pub from_version: String,
     pub to_version: String,
     pub update_set: Vec<String>,
-    #[serde(default)]
-    pub simulate_fail_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

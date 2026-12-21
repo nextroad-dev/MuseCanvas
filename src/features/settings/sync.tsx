@@ -44,7 +44,7 @@ export function CrossDeviceSyncPanel() {
   const handleRun = async () => {
     setError(null)
     try {
-      const s = await api.syncRunOnce(null)
+      const s = await api.syncRunOnce()
       setState(s)
     } catch (e) {
       setError(e instanceof Error ? e.message : '同步执行失败')

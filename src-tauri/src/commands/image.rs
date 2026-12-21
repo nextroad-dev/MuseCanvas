@@ -178,12 +178,44 @@ pub fn transform_rgba_image(
 }
 
 #[tauri::command]
-pub fn image_generate_candidates(
+pub async fn image_generate_candidates(
     state: State<'_, AppState>,
     input: ImageGenerateInput,
 ) -> AppResult<ImageGenerateResult> {
+    let (endpoint_url, api_key) = {
+        let conn = lock_db(&state)?;
+        let provider_row: Option<(String, Option<String>)> = conn
+            .query_row(
+                "SELECT p.id, p.base_url
+                 FROM models m
+                 JOIN providers p ON p.id = m.provider_id
+                 WHERE m.id = ?1",
+                [&input.model_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (provider_id, base_url) = provider_row
+            .ok_or_else(|| AppError::invalid("未找到所选图片生成模型对应的提供商配置"))?;
+        let base = base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .ok_or_else(|| AppError::invalid("图片模型提供商未配置有效的接口地址 (baseUrl)"))?;
+        let endpoint = if base.ends_with("/images/generations") {
+            base.to_owned()
+        } else {
+            format!("{}/images/generations", base.trim_end_matches('/'))
+        };
+        crate::provider::image::validate_image_generation_input(&conn, &input, &endpoint)?;
+        let key = state.creds.get(&provider_id).ok().flatten();
+        (endpoint, key)
+    };
+
+    let result =
+        crate::provider::image::generate_candidates_http(&input, &endpoint_url, api_key.as_deref())
+            .await?;
+
     let conn = lock_db(&state)?;
-    let result = crate::provider::image::generate_candidates(&conn, &input, None)?;
     let now = repo::now_ms();
     let refs_json = serde_json::to_string(&input.reference_ids)?;
     for cand in &result.candidates {

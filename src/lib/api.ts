@@ -156,7 +156,6 @@ import type {
   StorageBlobEntry,
   StorageCleanupPreview,
   SyncConfig,
-  SyncConflictEntry,
   SyncScopePreview,
   SyncState,
   SyncTombstone,
@@ -1922,8 +1921,8 @@ export const syncEnable = (
     pairedDeviceId,
   })
 
-export const syncRunOnce = (simulatedRemoteConflicts: SyncConflictEntry[] | null = null) =>
-  invoke<SyncState>('sync_run_once', { simulatedRemoteConflicts })
+export const syncRunOnce = () =>
+  invoke<SyncState>('sync_run_once', {})
 
 export const syncDisableAndRevoke = () => invoke<SyncConfig>('sync_disable_and_revoke')
 

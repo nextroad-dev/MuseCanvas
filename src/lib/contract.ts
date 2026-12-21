@@ -2361,7 +2361,6 @@ export interface DependencyUpdateInput {
   fromVersion: string
   toVersion: string
   updateSet: string[]
-  simulateFailId?: string | null
 }
 
 export interface DependencyUpdateResult {

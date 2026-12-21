@@ -11,7 +11,9 @@ use crate::contract::{
 use crate::repo;
 use crate::AppState;
 use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::time::Duration;
 use tauri::State;
 
 // ---------------------------------------------------------------- D01: Task Routing & Fallback
@@ -184,8 +186,100 @@ fn read_compare_run(conn: &Connection, id: &str) -> AppResult<ParallelCompareRun
     .ok_or_else(|| AppError::not_found(format!("compare run {id} not found")))
 }
 
+/// Executes parallel compare branches over real OpenAI-compatible HTTP chat endpoints,
+/// isolating per-branch HTTP/network failures so surviving branches remain readable for synthesis.
+pub async fn execute_compare_branches_http(
+    prompt: &str,
+    targets: Vec<(String, String, String, Option<String>)>, // (run_id, model_id, endpoint_url, api_key)
+) -> Vec<ParallelCompareBranch> {
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return targets
+                .into_iter()
+                .map(|(run_id, model_id, _, _)| ParallelCompareBranch {
+                    run_id,
+                    model_id,
+                    status: "failed".into(),
+                    content: None,
+                    usage_tokens: 0,
+                    error: Some(format!("创建 HTTP 客户端失败：{e}")),
+                })
+                .collect();
+        }
+    };
+
+    let futs = targets.into_iter().map(|(run_id, model_id, url, api_key)| {
+        let client = client.clone();
+        let prompt = prompt.to_owned();
+        async move {
+            let mut req = client.post(&url).json(&json!({
+                "model": model_id,
+                "messages": [{ "role": "user", "content": prompt }],
+                "stream": false,
+            }));
+            if let Some(key) = api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+                req = req.bearer_auth(key);
+            }
+            match req.send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    let body: serde_json::Value = resp.json().await.unwrap_or_else(|_| json!({}));
+                    let text = body
+                        .pointer("/choices/0/message/content")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    let tokens = body
+                        .pointer("/usage/total_tokens")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or((text.len() as u64 / 4).max(1));
+                    ParallelCompareBranch {
+                        run_id,
+                        model_id,
+                        status: "done".into(),
+                        content: Some(text),
+                        usage_tokens: tokens,
+                        error: None,
+                    }
+                }
+                Ok(resp) => {
+                    let code = resp.status().as_u16();
+                    let msg = if code == 401 || code == 403 {
+                        format!("认证失败 (HTTP {code})")
+                    } else if code == 429 {
+                        format!("限流 (HTTP {code})")
+                    } else {
+                        format!("模型接口返回错误 HTTP {code}")
+                    };
+                    ParallelCompareBranch {
+                        run_id,
+                        model_id,
+                        status: "failed".into(),
+                        content: None,
+                        usage_tokens: 0,
+                        error: Some(msg),
+                    }
+                }
+                Err(e) => ParallelCompareBranch {
+                    run_id,
+                    model_id,
+                    status: "failed".into(),
+                    content: None,
+                    usage_tokens: 0,
+                    error: Some(format!("网络传输失败：{e}")),
+                },
+            }
+        }
+    });
+
+    futures_util::future::join_all(futs).await
+}
+
 #[tauri::command]
-pub fn compare_run_start(
+pub async fn compare_run_start(
     state: State<'_, AppState>,
     conversation_id: String,
     model_ids: Vec<String>,
@@ -196,49 +290,108 @@ pub fn compare_run_start(
     if model_ids.len() < 2 {
         return Err(AppError::invalid("并行比较至少需要选择 2 个模型"));
     }
-    let conn = lock_db(&state)?;
-    crate::runtime::ensure_outbound_allowed(&conn, "https://compare.local", "model", Some(&conversation_id), None)?;
 
-    let per_run = per_run_estimate.unwrap_or(2_000);
-    let synth = synthesis_reserve.unwrap_or(1_500);
-    let required = per_run
-        .saturating_mul(model_ids.len() as u64)
-        .saturating_add(synth);
-    if required > budget_tokens {
-        return Err(AppError::invalid(format!(
-            "并行比较与综合预留用量 ({required} tokens) 超出预算上限 ({budget_tokens} tokens)，已阻止发起"
-        )));
+    let (id, prompt_text, http_targets) = {
+        let conn = lock_db(&state)?;
+        let per_run = per_run_estimate.unwrap_or(2_000);
+        let synth = synthesis_reserve.unwrap_or(1_500);
+        let required = per_run
+            .saturating_mul(model_ids.len() as u64)
+            .saturating_add(synth);
+        if required > budget_tokens {
+            return Err(AppError::invalid(format!(
+                "并行比较与综合预留用量 ({required} tokens) 超出预算上限 ({budget_tokens} tokens)，已阻止发起"
+            )));
+        }
+        crate::runtime::ensure_outbound_allowed(
+            &conn,
+            "https://compare.local",
+            "model",
+            Some(&conversation_id),
+            None,
+        )?;
+
+        let prompt_text: String = conn
+            .query_row(
+                "SELECT content FROM messages WHERE conversation_id = ?1 AND role = 'user' ORDER BY seq DESC LIMIT 1",
+                [&conversation_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| "请比较不同方案并给出建议".into());
+
+        let now = repo::now_ms();
+        let id = repo::new_id();
+        let mut run_ids = Vec::with_capacity(model_ids.len());
+        let mut branches = Vec::with_capacity(model_ids.len());
+        let mut targets = Vec::new();
+
+        for model_id in &model_ids {
+            let rid = repo::new_id();
+            run_ids.push(rid.clone());
+            branches.push(ParallelCompareBranch {
+                run_id: rid.clone(),
+                model_id: model_id.clone(),
+                status: "running".into(),
+                content: None,
+                usage_tokens: 0,
+                error: None,
+            });
+            let prov: Option<(String, Option<String>)> = conn
+                .query_row(
+                    "SELECT p.id, p.base_url FROM models m JOIN providers p ON p.id = m.provider_id WHERE m.id = ?1",
+                    [model_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((pid, Some(base_url))) = prov {
+                let clean = base_url.trim();
+                if !clean.is_empty() {
+                    let url = if clean.ends_with("/chat/completions") {
+                        clean.to_owned()
+                    } else {
+                        format!("{}/chat/completions", clean.trim_end_matches('/'))
+                    };
+                    let key = state.creds.get(&pid).ok().flatten();
+                    targets.push((rid, model_id.clone(), url, key));
+                }
+            }
+        }
+
+        conn.execute(
+            "INSERT INTO parallel_compare_runs
+             (id, conversation_id, run_ids_json, budget_tokens, reserved_tokens, used_tokens, synthesis_id, status, branches_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, NULL, 'running', ?6, ?7, ?7)",
+            params![
+                id,
+                conversation_id,
+                serde_json::to_string(&run_ids)?,
+                budget_tokens as i64,
+                required as i64,
+                serde_json::to_string(&branches)?,
+                now,
+            ],
+        )?;
+        (id, prompt_text, targets)
+    };
+
+    if !http_targets.is_empty() {
+        let completed_branches = execute_compare_branches_http(&prompt_text, http_targets).await;
+        let used: u64 = completed_branches.iter().map(|b| b.usage_tokens).sum();
+        let conn = lock_db(&state)?;
+        let now = repo::now_ms();
+        conn.execute(
+            "UPDATE parallel_compare_runs SET branches_json = ?1, used_tokens = ?2, updated_at = ?3 WHERE id = ?4",
+            params![
+                serde_json::to_string(&completed_branches)?,
+                used as i64,
+                now,
+                id,
+            ],
+        )?;
     }
-    let now = repo::now_ms();
-    let id = repo::new_id();
-    let mut run_ids = Vec::with_capacity(model_ids.len());
-    let mut branches = Vec::with_capacity(model_ids.len());
-    for model_id in model_ids {
-        let rid = repo::new_id();
-        run_ids.push(rid.clone());
-        branches.push(ParallelCompareBranch {
-            run_id: rid,
-            model_id,
-            status: "running".into(),
-            content: None,
-            usage_tokens: 0,
-            error: None,
-        });
-    }
-    conn.execute(
-        "INSERT INTO parallel_compare_runs
-         (id, conversation_id, run_ids_json, budget_tokens, reserved_tokens, used_tokens, synthesis_id, status, branches_json, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, 0, NULL, 'running', ?6, ?7, ?7)",
-        params![
-            id,
-            conversation_id,
-            serde_json::to_string(&run_ids)?,
-            budget_tokens as i64,
-            required as i64,
-            serde_json::to_string(&branches)?,
-            now,
-        ],
-    )?;
+
+    let conn = lock_db(&state)?;
     read_compare_run(&conn, &id)
 }
 
@@ -565,31 +718,64 @@ fn diff_lines(old_text: &str, new_text: &str) -> Vec<SourceRefreshDiffLine> {
     out
 }
 
+/// Fetches source URL text over HTTP when online (bounded timeout, no credentials leaked).
+pub async fn fetch_source_text_http(url: &str) -> Option<String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .ok()?;
+    let resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.text().await.ok()
+}
+
 #[tauri::command]
-pub fn source_snapshot_refresh(
+pub async fn source_snapshot_refresh(
     state: State<'_, AppState>,
     binding_id: String,
     old_snapshot_id: String,
     fetched_content: Option<String>,
 ) -> AppResult<SourceRefreshPreview> {
+    let (old_snippet, safe_url, offline_blocked) = {
+        let conn = lock_db(&state)?;
+        let old_row: Option<(String, Option<String>)> = conn
+            .query_row(
+                "SELECT snippet, safe_url FROM source_snapshots WHERE id = ?1",
+                [&old_snapshot_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (old_snippet, safe_url) =
+            old_row.ok_or_else(|| AppError::not_found("旧来源快照不存在"))?;
+        let target_url = safe_url.as_deref().unwrap_or("https://source.local");
+        let blocked =
+            crate::runtime::ensure_outbound_allowed(&conn, target_url, "fetch", None, None)
+                .is_err();
+        (old_snippet, safe_url, blocked)
+    };
+
+    let resolved_content = if offline_blocked {
+        None
+    } else if fetched_content.is_some() {
+        fetched_content
+    } else if let Some(ref url) = safe_url {
+        if url.starts_with("http://") || url.starts_with("https://") {
+            fetch_source_text_http(url).await
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let conn = lock_db(&state)?;
-    let old_row: Option<(String, Option<String>)> = conn
-        .query_row(
-            "SELECT snippet, safe_url FROM source_snapshots WHERE id = ?1",
-            [&old_snapshot_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let (old_snippet, safe_url) = old_row.ok_or_else(|| AppError::not_found("旧来源快照不存在"))?;
     let old_hash = sha256_str(&old_snippet);
     let now = repo::now_ms();
     let record_id = repo::new_id();
 
-    // Respect F06 strict offline mode: keep old snapshot readable offline without remote fetch.
-    let target_url = safe_url.as_deref().unwrap_or("https://source.local");
-    let offline_blocked =
-        crate::runtime::ensure_outbound_allowed(&conn, target_url, "fetch", None, None).is_err();
-    if offline_blocked || fetched_content.is_none() {
+    if offline_blocked || resolved_content.is_none() {
         conn.execute(
             "INSERT INTO source_refresh_records
              (id, binding_id, old_snapshot_id, new_snapshot_id, old_hash, new_hash, diff_json, changed, confirmed, offline_fallback, created_at)
@@ -608,7 +794,7 @@ pub fn source_snapshot_refresh(
         });
     }
 
-    let next_text = fetched_content.unwrap_or_default();
+    let next_text = resolved_content.unwrap_or_default();
     let new_hash = sha256_str(&next_text);
     let changed = new_hash != old_hash;
     let diff = if changed {
@@ -746,5 +932,72 @@ mod tests {
             repo::settings::get(&conn, "model.manual_id").unwrap().as_deref(),
             Some("manual-alpha")
         );
+    }
+
+    #[tokio::test]
+    async fn d02_real_http_loopback_parallel_compare_partial_failure_and_offline_guard() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_ok = hits.clone();
+        let hits_fail = hits.clone();
+        let app = Router::new()
+            .route(
+                "/ok/chat/completions",
+                post(move || {
+                    let c = hits_ok.clone();
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "choices": [{ "message": { "content": "方案A：清晰简洁" } }],
+                                "usage": { "total_tokens": 120 }
+                            })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/fail/chat/completions",
+                post(move || {
+                    let c = hits_fail.clone();
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            Json(json!({ "error": "rate limit" })),
+                        )
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let branches = execute_compare_branches_http(
+            "请比较两版标题",
+            vec![
+                ("r1".into(), "model-a".into(), format!("http://{addr}/ok/chat/completions"), Some("k1".into())),
+                ("r2".into(), "model-b".into(), format!("http://{addr}/fail/chat/completions"), Some("k2".into())),
+            ],
+        )
+        .await;
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(branches.len(), 2);
+        assert_eq!(branches[0].status, "done");
+        assert_eq!(branches[0].content.as_deref(), Some("方案A：清晰简洁"));
+        assert_eq!(branches[0].usage_tokens, 120);
+        assert_eq!(branches[1].status, "failed");
+        assert!(branches[1].error.as_deref().unwrap_or("").contains("429"));
+
+        handle.abort();
     }
 }

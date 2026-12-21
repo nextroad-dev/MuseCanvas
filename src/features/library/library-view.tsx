@@ -12,15 +12,18 @@ import { SegmentedControl } from '@/components/ui/segmented-control'
 import { Select } from '@/components/ui/select'
 import { controlSquare, iconSize } from '@/components/ui/size'
 import { ArtifactTypeGlyph } from '@/features/artifact/icon-map'
+import { api } from '@/lib/backend'
 import { cn } from '@/lib/cn'
 import type {
   ArtifactType,
   Conversation,
+  CustomArtifactTypeDefinition,
   LibraryArtifactItem,
   SearchScope,
 } from '@/lib/contract'
 import { CopyArtifactDialog, type CopyArtifactTarget } from './copy-artifact-dialog'
 import { defaultLibraryClient, type LibraryClient } from './library-client'
+import { TemplatesView as TemplatesPanel } from './templates'
 import {
   artifactTypeLabel,
   formatShortTimestamp,
@@ -53,6 +56,9 @@ export function LibraryView({
   onOpenArtifact,
   onArtifactCopied,
 }: LibraryViewProps) {
+  const [librarySection, setLibrarySection] = useState<'artifacts' | 'templates' | 'types'>('artifacts')
+  const [customTypes, setCustomTypes] = useState<CustomArtifactTypeDefinition[]>([])
+  const [newTypeKey, setNewTypeKey] = useState('')
   const [scope, setScope] = useState<SearchScope>('all')
   const [typeFilter, setTypeFilter] = useState<LibraryTypeFilter>('all')
   const [timeRange, setTimeRange] = useState<TimeRangePreset>('all')
@@ -107,6 +113,31 @@ export function LibraryView({
     void load(0, false)
   }, [load])
 
+  useEffect(() => {
+    if (librarySection !== 'types') return
+    void api.customArtifactTypeList().then(setCustomTypes).catch(() => {})
+  }, [librarySection])
+
+  const handleRegisterCustomType = async () => {
+    const key = newTypeKey.trim().toLowerCase()
+    if (!key) return
+    setError(null)
+    try {
+      const created = await api.customArtifactTypeRegister({
+        typeKey: key,
+        schemaVersion: 1,
+        renderer: { layout: 'card', fields: ['title', 'summary', 'notes'] },
+        exportModes: ['raw'],
+        active: true,
+      })
+      setCustomTypes((prev) => [...prev.filter((t) => t.typeKey !== created.typeKey), created])
+      setNewTypeKey('')
+      setStatusNote(`已注册声明式自定义作品类型「${created.typeKey}」`)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '注册自定义类型失败')
+    }
+  }
+
   const handleCopy = async (
     sourceArtifactId: string,
     sourceVersionId: string | null,
@@ -125,8 +156,21 @@ export function LibraryView({
     <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto bg-workspace-panel">
       <div className="mx-auto flex min-h-full w-full max-w-workspace-wide flex-col px-7 py-8">
         <header className="flex shrink-0 flex-col gap-5 pb-5">
-          <div className="flex items-center justify-between gap-3">
-            <h1 className="text-section text-foreground">作品库</h1>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <h1 className="text-section text-foreground">作品库</h1>
+              <SegmentedControl<'artifacts' | 'templates' | 'types'>
+                aria-label="作品库分区"
+                size="toolbar"
+                value={librarySection}
+                onChange={setLibrarySection}
+                options={[
+                  { value: 'artifacts', label: '作品' },
+                  { value: 'templates', label: '本地模板' },
+                  { value: 'types', label: '自定义类型' },
+                ]}
+              />
+            </div>
             <button
               type="button"
               onClick={() => void load(0, false)}
@@ -199,6 +243,9 @@ export function LibraryView({
                     { value: 'svg', label: 'SVG' },
                     { value: 'chart', label: '图表' },
                     { value: 'composition', label: '组合页面' },
+                    { value: 'image', label: '图片' },
+                    { value: 'sheet', label: '表格' },
+                    { value: 'slides', label: '演示文稿' },
                   ]}
                 />
               </div>
@@ -235,6 +282,58 @@ export function LibraryView({
           )}
         </header>
 
+        {librarySection === 'templates' ? (
+          <TemplatesPanel />
+        ) : librarySection === 'types' ? (
+          <div className="flex flex-col gap-4 rounded-card border border-border bg-surface p-4 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                value={newTypeKey}
+                onChange={(e) => setNewTypeKey(e.target.value)}
+                placeholder="输入声明式类型键，例如 storyboard_card"
+                className="min-w-56 flex-1 rounded-control border border-border bg-canvas px-2.5 py-1.5 text-foreground"
+              />
+              <button
+                type="button"
+                onClick={() => void handleRegisterCustomType()}
+                className={buttonClass('primary', 'sm')}
+              >
+                注册自定义类型
+              </button>
+            </div>
+            {customTypes.length === 0 ? (
+              <p className="m-0 text-muted-foreground">暂无已注册的自定义作品类型。</p>
+            ) : (
+              <ul className="m-0 flex list-none flex-col gap-2 p-0">
+                {customTypes.map((ct) => (
+                  <li key={ct.typeKey} className="flex items-center justify-between gap-2 rounded-control border border-border bg-canvas px-3 py-2">
+                    <span className="font-mono text-foreground">
+                      custom:{ct.typeKey} (v{ct.schemaVersion}) · {ct.active ? '已启用' : '已卸载（原数据只读保留）'}
+                    </span>
+                    {ct.active && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void api.customArtifactTypeUnregister(ct.typeKey).then(() =>
+                            setCustomTypes((prev) =>
+                              prev.map((item) =>
+                                item.typeKey === ct.typeKey ? { ...item, active: false } : item,
+                              ),
+                            ),
+                          )
+                        }
+                        className={buttonClass('tonal', 'sm')}
+                      >
+                        卸载类型
+                      </button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        ) : (
         <div className="flex min-h-0 flex-1 flex-col">
           {items.length === 0 ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-2.5 py-16 text-center">
@@ -322,6 +421,7 @@ export function LibraryView({
             </div>
           )}
         </div>
+        )}
       </div>
 
       <CopyArtifactDialog

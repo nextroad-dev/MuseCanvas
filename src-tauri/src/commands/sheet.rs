@@ -8,6 +8,7 @@ use crate::contract::{
 };
 use crate::repo;
 use crate::AppState;
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -165,6 +166,85 @@ fn encode_csv_rows(rows: &[Vec<String>]) -> String {
     out
 }
 
+/// Parses raw CSV, XLSX (base64 or bytes), or workbook JSON into a structured `SheetWorkbookSpec`.
+pub fn parse_sheet_input(format: &str, raw_content: &str) -> AppResult<SheetWorkbookSpec> {
+    match format.to_ascii_lowercase().as_str() {
+        "csv" => {
+            let (rows, _) = crate::attachments::parse_csv::parse_records(raw_content, ',', None)?;
+            let column_types = infer_column_types(&rows);
+            let tab = SheetTabSpec {
+                name: "Sheet1".into(),
+                column_types: column_types.clone(),
+                cells: rows.clone(),
+            };
+            Ok(SheetWorkbookSpec {
+                sheets: vec![tab],
+                column_types,
+                cells: rows,
+                warnings: Vec::new(),
+            })
+        }
+        "xlsx" => {
+            let trimmed = raw_content.trim();
+            let xlsx_bytes = if Path::new(trimmed).is_file() {
+                std::fs::read(trimmed)
+                    .map_err(|e| AppError::invalid(format!("读取 XLSX 文件失败：{e}")))?
+            } else {
+                let stripped = trimmed
+                    .strip_prefix("data:application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;base64,")
+                    .unwrap_or(trimmed);
+                BASE64_STANDARD
+                    .decode(stripped)
+                    .map_err(|_| AppError::invalid("XLSX 内容既不是有效本地路径，也不是合法 Base64"))?
+            };
+            let preview = crate::attachments::parse_xlsx::parse_preview(&xlsx_bytes, 1, None)?;
+            let mut tabs = Vec::with_capacity(preview.sheets.len());
+            let mut warnings = preview.warnings;
+            for meta in &preview.sheets {
+                if meta.row_count == 0 || meta.col_count == 0 {
+                    tabs.push(SheetTabSpec {
+                        name: meta.name.clone(),
+                        column_types: Vec::new(),
+                        cells: Vec::new(),
+                    });
+                    continue;
+                }
+                let slice = crate::attachments::parse_xlsx::extract_sheet_slice(
+                    &xlsx_bytes,
+                    meta.index,
+                    1,
+                    meta.row_count,
+                    1,
+                    meta.col_count,
+                    None,
+                )?;
+                let col_types = infer_column_types(&slice.rows);
+                for w in slice.warnings {
+                    if !warnings.contains(&w) {
+                        warnings.push(w);
+                    }
+                }
+                tabs.push(SheetTabSpec {
+                    name: meta.name.clone(),
+                    column_types: col_types,
+                    cells: slice.rows,
+                });
+            }
+            let first_types = tabs.first().map(|t| t.column_types.clone()).unwrap_or_default();
+            let first_cells = tabs.first().map(|t| t.cells.clone()).unwrap_or_default();
+            Ok(SheetWorkbookSpec {
+                sheets: tabs,
+                column_types: first_types,
+                cells: first_cells,
+                warnings,
+            })
+        }
+        "json" => serde_json::from_str::<SheetWorkbookSpec>(raw_content)
+            .map_err(|e| AppError::invalid(format!("工作簿 JSON 无效：{e}"))),
+        other => Err(AppError::invalid(format!("不支持的表格导入格式：{other}"))),
+    }
+}
+
 #[tauri::command]
 pub fn sheet_import_file(
     state: State<'_, AppState>,
@@ -174,46 +254,8 @@ pub fn sheet_import_file(
     raw_content: String,
 ) -> AppResult<ArtifactDocument> {
     let conn = lock_db(&state)?;
-    let (rows, warnings) = match format.to_ascii_lowercase().as_str() {
-        "csv" => {
-            let (rows, _) = crate::attachments::parse_csv::parse_records(&raw_content, ',', None)?;
-            (rows, Vec::new())
-        }
-        "json" => {
-            let parsed: SheetWorkbookSpec = serde_json::from_str(&raw_content)
-                .map_err(|e| AppError::invalid(format!("工作簿 JSON 无效：{e}")))?;
-            let content = serde_json::to_string_pretty(&parsed)?;
-            return repo::artifact::create(
-                &conn,
-                &state.data_dir,
-                &conversation_id,
-                ArtifactType::Sheet,
-                &title,
-                &content,
-                None,
-                "user",
-                Some("导入多表工作簿"),
-                None,
-                None,
-                None,
-            );
-        }
-        other => {
-            return Err(AppError::invalid(format!("不支持的表格导入格式：{other}")));
-        }
-    };
-    let column_types = infer_column_types(&rows);
-    let tab = SheetTabSpec {
-        name: "Sheet1".into(),
-        column_types: column_types.clone(),
-        cells: rows.clone(),
-    };
-    let workbook = SheetWorkbookSpec {
-        sheets: vec![tab],
-        column_types,
-        cells: rows,
-        warnings,
-    };
+    let workbook = parse_sheet_input(&format, &raw_content)?;
+    let summary = format!("导入 {} 表格（{} 个工作表）", format.to_ascii_uppercase(), workbook.sheets.len());
     repo::artifact::create(
         &conn,
         &state.data_dir,
@@ -223,7 +265,7 @@ pub fn sheet_import_file(
         &serde_json::to_string_pretty(&workbook)?,
         None,
         "user",
-        Some("导入 CSV 表格"),
+        Some(&summary),
         None,
         None,
         None,
@@ -581,5 +623,96 @@ mod e03 {
         assert_eq!(res.total, 450.0);
         assert_eq!(res.pivot_rows.len(), 2);
         assert_eq!(neutralize_formula_cell("=CMD|' /C calc'!A0"), "'=CMD|' /C calc'!A0");
+    }
+
+    #[test]
+    fn xlsx_roundtrip_export_and_reimport_via_parse_xlsx() {
+        let dir = std::env::temp_dir().join(format!("musecanvas-e03-xlsx-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let xlsx_path = dir.join("sales.xlsx");
+
+        let spec = SheetWorkbookSpec {
+            sheets: vec![
+                SheetTabSpec {
+                    name: "销售汇总".into(),
+                    column_types: vec!["text".into(), "number".into()],
+                    cells: vec![
+                        vec!["区域".into(), "销售额".into()],
+                        vec!["华东".into(), "120".into()],
+                        vec!["华南".into(), "280".into()],
+                    ],
+                },
+                SheetTabSpec {
+                    name: "备注表".into(),
+                    column_types: vec!["text".into()],
+                    cells: vec![
+                        vec!["说明".into()],
+                        vec!["=SUM(A1:A2)".into()],
+                    ],
+                },
+            ],
+            column_types: vec!["text".into(), "number".into()],
+            cells: Vec::new(),
+            warnings: Vec::new(),
+        };
+
+        // Write real OOXML XLSX package
+        let mut entries: BTreeMap<String, crate::backup::archive::ArchiveSource> = BTreeMap::new();
+        entries.insert(
+            "[Content_Types].xml".to_owned(),
+            crate::backup::archive::ArchiveSource::Bytes(
+                br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>"#.to_vec(),
+            ),
+        );
+        entries.insert(
+            "_rels/.rels".to_owned(),
+            crate::backup::archive::ArchiveSource::Bytes(
+                br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#.to_vec(),
+            ),
+        );
+        let mut sheets_xml = String::new();
+        let mut rels_xml = String::new();
+        for (idx, tab) in spec.sheets.iter().enumerate() {
+            let n = idx + 1;
+            sheets_xml.push_str(&format!("<sheet name=\"{}\" sheetId=\"{n}\" r:id=\"rId{n}\"/>", tab.name));
+            rels_xml.push_str(&format!("<Relationship Id=\"rId{n}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet{n}.xml\"/>"));
+            let mut rows_xml = String::new();
+            for (ri, row) in tab.cells.iter().enumerate() {
+                rows_xml.push_str(&format!("<row r=\"{}\">", ri + 1));
+                for cell in row {
+                    let safe = neutralize_formula_cell(cell);
+                    rows_xml.push_str(&format!("<c t=\"inlineStr\"><is><t>{safe}</t></is></c>"));
+                }
+                rows_xml.push_str("</row>");
+            }
+            let ws = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>{rows_xml}</sheetData></worksheet>");
+            entries.insert(format!("xl/worksheets/sheet{n}.xml"), crate::backup::archive::ArchiveSource::Bytes(ws.into_bytes()));
+        }
+        entries.insert("xl/workbook.xml".into(), crate::backup::archive::ArchiveSource::Bytes(format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets>{sheets_xml}</sheets></workbook>").into_bytes()));
+        entries.insert("xl/_rels/workbook.xml.rels".into(), crate::backup::archive::ArchiveSource::Bytes(format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{rels_xml}</Relationships>").into_bytes()));
+        crate::backup::archive::write_zip_archive_with_overwrite(&xlsx_path, &entries, crate::backup::archive::ArchiveLimits::default(), true).unwrap();
+
+        // Re-import via REAL parse_xlsx path
+        let reimported = parse_sheet_input("xlsx", xlsx_path.to_str().unwrap()).unwrap();
+        assert_eq!(reimported.sheets.len(), 2);
+        assert_eq!(reimported.sheets[0].name, "销售汇总");
+        assert_eq!(reimported.sheets[1].name, "备注表");
+        assert_eq!(reimported.sheets[1].cells[1][0], "'=SUM(A1:A2)");
+
+        let query = query_sheet_workbook(
+            &reimported,
+            &SheetQueryInput {
+                sheet_name: Some("销售汇总".into()),
+                filters: Vec::new(),
+                pivot: Some(SheetPivotSpec {
+                    group_by: 0,
+                    value_column: 1,
+                    agg: "sum".into(),
+                }),
+            },
+        )
+        .unwrap();
+        assert_eq!(query.total, 400.0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

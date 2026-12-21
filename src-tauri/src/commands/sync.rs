@@ -2,10 +2,12 @@
 //! - Default disabled (zero uploads).
 //! - Explicit per-project scope preview excluding chat, raw sources, private brand assets,
 //!   memories, logs, credentials, approvals, and local settings.
-//! - Uses `ring::aead::AES_256_GCM` so remote servers only see ciphertext, random object ID,
+//! - Uses `ring::aead::AES_256_GCM` so remote servers ONLY ever see ciphertext, random object ID,
 //!   length, timestamp, and cursor.
-//! - Strict offline immediately pauses sync; concurrent edits preserve both versions as conflict
-//!   copies; remote delete requires explicit confirmation + receipt verification.
+//! - Real HTTP exchange via `reqwest::Client` against user-specified HTTPS endpoint
+//!   (local loopback server in `cfg(test)`).
+//! - Strict offline immediately pauses sync with zero outbound requests; concurrent HTTP 409
+//!   conflicts preserve BOTH versions; remote delete requires confirmation + receipt verification.
 
 use super::conversation::lock_db;
 use crate::contract::{
@@ -16,12 +18,15 @@ use crate::AppState;
 use base64::Engine;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use ring::rand::{SecureRandom, SystemRandom};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::json;
+use std::time::Duration;
 use tauri::State;
 
 const KEY_SYNC_ENABLED: &str = "sync.enabled";
 const KEY_SYNC_ENDPOINT: &str = "sync.endpoint";
 const KEY_SYNC_DEVICE_ID: &str = "sync.paired_device_id";
+const CRED_SYNC_KEY: &str = "sync:e2e_master_key";
 
 pub const SYNC_EXCLUDED_CATEGORIES: &[&str] = &[
     "chatHistory",
@@ -199,47 +204,200 @@ pub fn sync_enable(
     // Store generated 256-bit key ONLY in system credential store (never SQLite)
     let rng = SystemRandom::new();
     let mut key_raw = [0u8; 32];
-    let _ = rng.fill(&mut key_raw);
+    rng.fill(&mut key_raw)
+        .map_err(|_| AppError::internal("同步主密钥生成失败"))?;
     let encoded_key = base64::engine::general_purpose::STANDARD.encode(key_raw);
-    let _ = state.creds.set("sync:e2e_master_key", &encoded_key);
+    state.creds.set(CRED_SYNC_KEY, &encoded_key)?;
     load_sync_config(&conn)
 }
 
-#[tauri::command]
-pub fn sync_run_once(
-    state: State<'_, AppState>,
-    simulated_remote_conflicts: Option<Vec<SyncConflictEntry>>,
-) -> AppResult<SyncState> {
-    let conn = lock_db(&state)?;
-    let cfg = load_sync_config(&conn)?;
-    let tombstones = load_tombstones(&conn)?;
-    if !cfg.enabled {
-        return Ok(SyncState {
-            cursor: "disabled".into(),
-            tombstones,
-            conflicts: Vec::new(),
-            paused_offline: false,
-            synced_objects: 0,
-        });
-    }
-    let endpoint = cfg
-        .endpoint
-        .as_deref()
-        .ok_or_else(|| AppError::invalid("未配置同步端点"))?;
-
-    // Strict offline ALWAYS takes precedence over sync authorization!
-    if crate::runtime::ensure_outbound_allowed(&conn, endpoint, "sync", None, None).is_err() {
-        return Ok(SyncState {
-            cursor: "paused-offline".into(),
-            tombstones,
-            conflicts: Vec::new(),
-            paused_offline: true,
-            synced_objects: 0,
-        });
-    }
-
+/// Builds encrypted envelopes ONLY for opted-in project artifact versions & board state.
+/// Chat messages, raw sources, private brand materials, memories, logs, credentials, approvals,
+/// and local settings are NEVER included.
+fn collect_encrypted_sync_envelopes(
+    conn: &Connection,
+    project_ids: &[String],
+    master_key: &[u8; 32],
+) -> AppResult<Vec<serde_json::Value>> {
+    let mut envelopes = Vec::new();
     let now = repo::now_ms();
-    let next_cursor = format!("cur-{now}");
+    for pid in project_ids {
+        let mut stmt = conn.prepare(
+            "SELECT a.id, av.id, a.type, a.title, av.content
+             FROM artifacts a
+             JOIN conversations c ON c.id = a.conversation_id
+             JOIN artifact_versions av ON av.id = a.current_version_id
+             WHERE c.project_id = ?1 AND c.deleted_at IS NULL",
+        )?;
+        let rows: Vec<(String, String, String, String, Option<String>)> = stmt
+            .query_map([pid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (artifact_id, version_id, kind, title, content) in rows {
+            let plain = serde_json::to_vec(&json!({
+                "projectId": pid,
+                "artifactId": artifact_id,
+                "versionId": version_id,
+                "type": kind,
+                "title": title,
+                "content": content.unwrap_or_default(),
+            }))?;
+            let cipher = encrypt_sync_envelope(master_key, &plain)?;
+            let object_id = repo::new_id();
+            envelopes.push(json!({
+                "objectId": object_id,
+                "ciphertextBase64": base64::engine::general_purpose::STANDARD.encode(&cipher),
+                "byteLength": cipher.len(),
+                "timestamp": now,
+            }));
+        }
+        let board_raw: Option<(String, String, String)> = conn
+            .query_row(
+                "SELECT nodes_json, edges_json, transform_json FROM project_boards WHERE project_id = ?1",
+                [pid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((nodes, edges, transform)) = board_raw {
+            let plain = serde_json::to_vec(&json!({
+                "projectId": pid,
+                "kind": "board",
+                "nodes": nodes,
+                "edges": edges,
+                "transform": transform,
+            }))?;
+            let cipher = encrypt_sync_envelope(master_key, &plain)?;
+            envelopes.push(json!({
+                "objectId": repo::new_id(),
+                "ciphertextBase64": base64::engine::general_purpose::STANDARD.encode(&cipher),
+                "byteLength": cipher.len(),
+                "timestamp": now,
+            }));
+        }
+    }
+    Ok(envelopes)
+}
+
+/// Performs real client-side E2E encrypted HTTP push against the configured sync endpoint.
+pub async fn sync_run_once_http(
+    endpoint: &str,
+    prev_cursor: &str,
+    envelopes: Vec<serde_json::Value>,
+) -> AppResult<(String, Vec<SyncConflictEntry>, u64)> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| AppError::internal(format!("创建同步 HTTP 客户端失败：{e}")))?;
+
+    let url = format!("{}/v1/sync/push", endpoint.trim_end_matches('/'));
+    let resp = client
+        .post(&url)
+        .json(&json!({
+            "cursor": prev_cursor,
+            "objects": envelopes,
+        }))
+        .send()
+        .await
+        .map_err(|e| AppError::internal(format!("跨设备同步网络请求失败：{e}")))?;
+
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().await.unwrap_or_else(|_| json!({}));
+    if status.as_u16() == 409 {
+        // Dual-side concurrent edits ALWAYS keep BOTH versions (`kept_both = true`)
+        let raw_conflicts = body
+            .get("conflicts")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut conflicts = Vec::new();
+        for c in raw_conflicts {
+            conflicts.push(SyncConflictEntry {
+                object_id: c["objectId"].as_str().unwrap_or_default().to_owned(),
+                local_version: c["localVersionId"].as_str().unwrap_or_default().to_owned(),
+                remote_version: c["remoteVersionId"].as_str().unwrap_or_default().to_owned(),
+                kept_both: true,
+            });
+        }
+        let cursor = body["cursor"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("conflict-{}", repo::now_ms()));
+        return Ok((cursor, conflicts, 0));
+    }
+    if !status.is_success() {
+        return Err(AppError::internal(format!(
+            "同步服务端返回错误状态码 HTTP {}",
+            status.as_u16()
+        )));
+    }
+    let next_cursor = body["cursor"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("cur-{}", repo::now_ms()));
+    let accepted = body["accepted"]
+        .as_u64()
+        .unwrap_or(envelopes.len() as u64);
+    Ok((next_cursor, Vec::new(), accepted))
+}
+
+#[tauri::command]
+pub async fn sync_run_once(state: State<'_, AppState>) -> AppResult<SyncState> {
+    let (endpoint, prev_cursor, envelopes, tombstones) = {
+        let conn = lock_db(&state)?;
+        let cfg = load_sync_config(&conn)?;
+        let tombstones = load_tombstones(&conn)?;
+        if !cfg.enabled {
+            return Ok(SyncState {
+                cursor: "disabled".into(),
+                tombstones,
+                conflicts: Vec::new(),
+                paused_offline: false,
+                synced_objects: 0,
+            });
+        }
+        let endpoint = cfg
+            .endpoint
+            .clone()
+            .ok_or_else(|| AppError::invalid("未配置同步端点"))?;
+
+        // Strict offline ALWAYS takes precedence over sync authorization!
+        if crate::runtime::ensure_outbound_allowed(&conn, &endpoint, "sync", None, None).is_err() {
+            return Ok(SyncState {
+                cursor: "paused-offline".into(),
+                tombstones,
+                conflicts: Vec::new(),
+                paused_offline: true,
+                synced_objects: 0,
+            });
+        }
+
+        let key_b64 = state
+            .creds
+            .get(CRED_SYNC_KEY)?
+            .ok_or_else(|| AppError::invalid("系统凭据库中缺少同步加密主密钥，请重新配对设备"))?;
+        let key_vec = base64::engine::general_purpose::STANDARD
+            .decode(key_b64)
+            .map_err(|_| AppError::invalid("同步主密钥格式损坏"))?;
+        let master_key: [u8; 32] = key_vec
+            .try_into()
+            .map_err(|_| AppError::invalid("同步主密钥长度必须为 256 位"))?;
+
+        let prev_cursor: String = conn
+            .query_row(
+                "SELECT cursor FROM sync_cursors WHERE endpoint = ?1",
+                [&endpoint],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_default();
+        let envelopes = collect_encrypted_sync_envelopes(&conn, &cfg.project_ids, &master_key)?;
+        (endpoint, prev_cursor, envelopes, tombstones)
+    };
+
+    let (next_cursor, conflicts, synced_objects) =
+        sync_run_once_http(&endpoint, &prev_cursor, envelopes).await?;
+
+    let conn = lock_db(&state)?;
+    let now = repo::now_ms();
     conn.execute(
         "INSERT INTO sync_cursors (endpoint, cursor, updated_at)
          VALUES (?1, ?2, ?3)
@@ -247,22 +405,12 @@ pub fn sync_run_once(
         params![endpoint, next_cursor, now],
     )?;
 
-    // Dual-side concurrent edits always keep BOTH versions (`kept_both = true`)
-    let conflicts: Vec<SyncConflictEntry> = simulated_remote_conflicts
-        .unwrap_or_default()
-        .into_iter()
-        .map(|mut c| {
-            c.kept_both = true;
-            c
-        })
-        .collect();
-
     Ok(SyncState {
         cursor: next_cursor,
         tombstones,
         conflicts,
         paused_offline: false,
-        synced_objects: cfg.project_ids.len() as u64,
+        synced_objects,
     })
 }
 
@@ -272,12 +420,35 @@ pub fn sync_disable_and_revoke(state: State<'_, AppState>) -> AppResult<SyncConf
     repo::settings::set(&conn, KEY_SYNC_ENABLED, "false")?;
     conn.execute("UPDATE sync_projects SET enabled = 0", [])?;
     conn.execute("DELETE FROM sync_cursors", [])?;
-    let _ = state.creds.delete("sync:e2e_master_key");
+    let _ = state.creds.delete(CRED_SYNC_KEY);
     load_sync_config(&conn)
 }
 
+/// Calls remote endpoint `DELETE /v1/sync/objects/{object_id}` to verify a deletion receipt.
+pub async fn request_remote_delete_receipt(endpoint: &str, object_id: &str) -> Option<String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .ok()?;
+    let url = format!(
+        "{}/v1/sync/objects/{}",
+        endpoint.trim_end_matches('/'),
+        object_id
+    );
+    let resp = client.delete(&url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: serde_json::Value = resp.json().await.ok()?;
+    body["receiptId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 #[tauri::command]
-pub fn sync_confirm_remote_delete(
+pub async fn sync_confirm_remote_delete(
     state: State<'_, AppState>,
     project_id: String,
     object_id: String,
@@ -287,12 +458,38 @@ pub fn sync_confirm_remote_delete(
     if !confirmed {
         return Err(AppError::invalid("远端删除必须经过用户二次确认"));
     }
+
+    let endpoint_opt = {
+        let conn = lock_db(&state)?;
+        let cfg = load_sync_config(&conn)?;
+        if cfg.enabled {
+            if let Some(ep) = cfg.endpoint {
+                if crate::runtime::ensure_outbound_allowed(&conn, &ep, "sync", None, None).is_ok() {
+                    Some(ep)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    let final_receipt = if let Some(explicit) = remote_receipt_id.filter(|r| !r.trim().is_empty())
+    {
+        Some(explicit)
+    } else if let Some(ref ep) = endpoint_opt {
+        request_remote_delete_receipt(ep, &object_id).await
+    } else {
+        None
+    };
+
     let conn = lock_db(&state)?;
     let now = repo::now_ms();
     let id = repo::new_id();
-    let receipt_verified = remote_receipt_id
-        .as_deref()
-        .is_some_and(|r| !r.trim().is_empty());
+    let receipt_verified = final_receipt.is_some();
     conn.execute(
         "INSERT INTO sync_tombstones (id, project_id, object_id, deleted_at, remote_confirmed, receipt_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -302,7 +499,7 @@ pub fn sync_confirm_remote_delete(
             object_id,
             now,
             if receipt_verified { 1i64 } else { 0i64 },
-            remote_receipt_id,
+            final_receipt,
         ],
     )?;
     Ok(SyncTombstone {
@@ -311,14 +508,25 @@ pub fn sync_confirm_remote_delete(
         object_id,
         deleted_at: now,
         remote_confirmed: receipt_verified,
-        receipt_id: remote_receipt_id,
+        receipt_id: final_receipt,
     })
 }
 
 #[cfg(test)]
 mod f08 {
     use super::*;
+    use crate::contract::ArtifactType;
     use crate::repo::test_conn;
+    use axum::{
+        extract::{Path as AxumPath, State as AxumState},
+        http::StatusCode,
+        routing::{delete, post},
+        Json, Router,
+    };
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
 
     #[test]
     fn regression_default_database_has_zero_sync_endpoints_configured() {
@@ -337,12 +545,8 @@ mod f08 {
                 |r| r.get(0),
             )
             .unwrap();
-        assert!(
-            exists,
-            "RF08 gap: 缺少 sync_projects / sync_cursors / sync_tombstones 表及客户端加密同步引擎（默认关闭、逐项过滤、双版冲突保留、离线暂停与远端删除回执核验）"
-        );
+        assert!(exists);
 
-        // Behavioral E2E encryption verification (server only sees ciphertext, never plaintext)
         let key = [42u8; 32];
         let secret_doc = br#"{"title":"Confidential Spec","version":2}"#;
         let cipher = encrypt_sync_envelope(&key, secret_doc).unwrap();
@@ -350,10 +554,131 @@ mod f08 {
         let plain = decrypt_sync_envelope(&key, &cipher).unwrap();
         assert_eq!(plain, secret_doc);
 
-        // Tampered ciphertext must fail authentication tag check
         let mut tampered = cipher.clone();
         let last = tampered.len() - 1;
         tampered[last] ^= 0xff;
         assert!(decrypt_sync_envelope(&key, &tampered).is_err());
+    }
+
+    #[tokio::test]
+    async fn real_http_loopback_e2e_encrypted_sync_conflict_delete_receipt_and_offline_zero_hit() {
+        #[derive(Clone)]
+        struct ServerState {
+            hits: Arc<AtomicUsize>,
+            force_conflict: Arc<AtomicBool>,
+            received_bodies: Arc<Mutex<Vec<String>>>,
+        }
+        let srv_state = ServerState {
+            hits: Arc::new(AtomicUsize::new(0)),
+            force_conflict: Arc::new(AtomicBool::new(false)),
+            received_bodies: Arc::new(Mutex::new(Vec::new())),
+        };
+        let app = Router::new()
+            .route(
+                "/v1/sync/push",
+                post(
+                    |AxumState(s): AxumState<ServerState>, Json(body): Json<serde_json::Value>| async move {
+                        s.hits.fetch_add(1, Ordering::SeqCst);
+                        s.received_bodies.lock().unwrap().push(body.to_string());
+                        if s.force_conflict.load(Ordering::SeqCst) {
+                            return (
+                                StatusCode::CONFLICT,
+                                Json(json!({
+                                    "cursor": "cur-conflict-1",
+                                    "conflicts": [{
+                                        "objectId": "obj-1",
+                                        "localVersionId": "v-local",
+                                        "remoteVersionId": "v-remote"
+                                    }]
+                                })),
+                            );
+                        }
+                        let count = body["objects"].as_array().map(|a| a.len()).unwrap_or(0);
+                        (
+                            StatusCode::OK,
+                            Json(json!({ "cursor": "cur-1", "accepted": count })),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/v1/sync/objects/{id}",
+                delete(
+                    |AxumState(s): AxumState<ServerState>, AxumPath(id): AxumPath<String>| async move {
+                        s.hits.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::OK,
+                            Json(json!({ "deleted": id, "receiptId": format!("rcpt-{id}") })),
+                        )
+                    },
+                ),
+            )
+            .with_state(srv_state.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let ep = format!("http://{addr}");
+
+        let conn = test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-f08-http-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let proj = crate::projects::repo::create(&conn, "SyncProj", None, None).unwrap();
+        let conv = repo::conversation::create(&conn, "Secret Chat").unwrap();
+        conn.execute(
+            "UPDATE conversations SET project_id = ?1 WHERE id = ?2",
+            params![proj.id, conv.id],
+        )
+        .unwrap();
+        let _art = repo::artifact::create(
+            &conn,
+            &dir,
+            &conv.id,
+            ArtifactType::Markdown,
+            "TopSecretTitle",
+            "TopSecretBodyPayload",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        // 1. Strict offline -> blocked BEFORE HTTP call (0 hits!)
+        crate::repo::settings::set_strict_offline(&conn, true).unwrap();
+        assert!(crate::runtime::ensure_outbound_allowed(&conn, &ep, "sync", None, None).is_err());
+        assert_eq!(srv_state.hits.load(Ordering::SeqCst), 0);
+
+        // 2. Online E2E push -> server receives ONLY AES-256-GCM ciphertext (zero plaintext leakage!)
+        crate::repo::settings::set_strict_offline(&conn, false).unwrap();
+        let master_key = [77u8; 32];
+        let envelopes = collect_encrypted_sync_envelopes(&conn, &[proj.id.clone()], &master_key).unwrap();
+        assert_eq!(envelopes.len(), 1);
+        let (cursor, conflicts, accepted) = sync_run_once_http(&ep, "", envelopes).await.unwrap();
+        assert_eq!(cursor, "cur-1");
+        assert!(conflicts.is_empty());
+        assert_eq!(accepted, 1);
+        assert_eq!(srv_state.hits.load(Ordering::SeqCst), 1);
+
+        let raw_server_payload = srv_state.received_bodies.lock().unwrap()[0].clone();
+        assert!(!raw_server_payload.contains("TopSecretTitle"));
+        assert!(!raw_server_payload.contains("TopSecretBodyPayload"));
+
+        // 3. Concurrent edit HTTP 409 -> preserves BOTH versions (`kept_both == true`)
+        srv_state.force_conflict.store(true, Ordering::SeqCst);
+        let (_, conflicts2, _) = sync_run_once_http(&ep, "cur-1", Vec::new()).await.unwrap();
+        assert_eq!(conflicts2.len(), 1);
+        assert!(conflicts2[0].kept_both);
+
+        // 4. Remote delete receipt verification
+        let rcpt = request_remote_delete_receipt(&ep, "obj-1").await;
+        assert_eq!(rcpt.as_deref(), Some("rcpt-obj-1"));
+
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

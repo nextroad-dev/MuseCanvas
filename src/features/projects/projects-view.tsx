@@ -75,8 +75,23 @@ import {
   validateAttachmentBatch,
 } from '@/features/attachments/attachment-helpers'
 import { ProjectAssetList } from '@/features/attachments'
+import { ProjectBoardView } from './board'
+import { ProjectBrandPanel } from './brand'
+import { ProjectWorkflowPanel } from './workflow'
+import { DependencyImpactPanel } from './impact'
+import { ProjectTransferPanel } from './transfer'
+import type { DependencyImpactPreview } from '@/lib/contract'
 
-type ProjectTab = 'conversations' | 'artifacts' | 'assets' | 'instructions'
+type ProjectTab =
+  | 'conversations'
+  | 'artifacts'
+  | 'assets'
+  | 'instructions'
+  | 'board'
+  | 'brand'
+  | 'workflow'
+  | 'impact'
+  | 'transfer'
 
 export interface ProjectsViewProps {
   allConversations: Conversation[]
@@ -129,6 +144,8 @@ export function ProjectsView({
   const [moreMenuOpen, setMoreMenuOpen] = useState(false)
   const [cardMenuProjectId, setCardMenuProjectId] = useState<string | null>(null)
   const [importingAsset, setImportingAsset] = useState(false)
+  const [impactArtifactId, setImpactArtifactId] = useState<string>('')
+  const [impactPreview, setImpactPreview] = useState<DependencyImpactPreview | null>(null)
   const assetInputRef = useRef<HTMLInputElement | null>(null)
   const moreMenuRef = useRef<HTMLDivElement | null>(null)
   const activeCardMenuRef = useRef<HTMLDivElement | null>(null)
@@ -970,7 +987,7 @@ export function ProjectsView({
                   <div
                     role="tablist"
                     aria-label="项目内容视图"
-                    className="-mb-px flex items-center gap-5"
+                    className="-mb-px flex flex-wrap items-center gap-4"
                   >
                     {(
                       [
@@ -978,6 +995,11 @@ export function ProjectsView({
                         { value: 'artifacts', label: '作品' },
                         { value: 'assets', label: '资料' },
                         { value: 'instructions', label: '指令与风格' },
+                        { value: 'board', label: '自由画布' },
+                        { value: 'brand', label: '品牌规范' },
+                        { value: 'workflow', label: '流程' },
+                        { value: 'impact', label: '依赖影响' },
+                        { value: 'transfer', label: '迁移导出' },
                       ] as const
                     ).map((item) => {
                       const selected = tab === item.value
@@ -1393,6 +1415,88 @@ export function ProjectsView({
                             )}
                           </div>
                         </div>
+                      )}
+
+                      {tab === 'board' && (
+                        <ProjectBoardView
+                          projectId={detail.project.id}
+                          onSendSelectionToAi={(payload) => {
+                            setStatusNote(
+                              `已准备将画布选中的 ${payload.selection.length} 个元素交给 AI（需发送前授权确认）`,
+                            )
+                          }}
+                        />
+                      )}
+
+                      {tab === 'brand' && (
+                        <ProjectBrandPanel
+                          projectId={detail.project.id}
+                          projectName={detail.project.name}
+                        />
+                      )}
+
+                      {tab === 'workflow' && (
+                        <ProjectWorkflowPanel projectId={detail.project.id} />
+                      )}
+
+                      {tab === 'impact' && (
+                        <div className="flex flex-col gap-3">
+                          <div className="flex flex-wrap items-center gap-2 text-xs">
+                            <select
+                              aria-label="选择要分析依赖影响的作品"
+                              value={impactArtifactId || detail.artifacts[0]?.artifactId || ''}
+                              onChange={(e) => setImpactArtifactId(e.target.value)}
+                              className="rounded-control border border-border bg-surface px-2.5 py-1.5 text-foreground"
+                            >
+                              {detail.artifacts.length === 0 ? (
+                                <option value="">当前项目暂无作品</option>
+                              ) : (
+                                detail.artifacts.map((art) => (
+                                  <option key={art.artifactId} value={art.artifactId}>
+                                    {art.title}
+                                  </option>
+                                ))
+                              )}
+                            </select>
+                            <button
+                              type="button"
+                              disabled={detail.artifacts.length === 0}
+                              onClick={() => {
+                                const chosen =
+                                  detail.artifacts.find((a) => a.artifactId === impactArtifactId) ??
+                                  detail.artifacts[0]
+                                if (!chosen) return
+                                void api
+                                  .artifactDependencyImpact(
+                                    chosen.artifactId,
+                                    chosen.currentVersionId,
+                                    `${chosen.currentVersionId}-next`,
+                                  )
+                                  .then(setImpactPreview)
+                                  .catch((err) =>
+                                    setError(err instanceof Error ? err.message : '分析依赖影响失败'),
+                                  )
+                              }}
+                              className={buttonClass('primary', 'sm')}
+                            >
+                              分析依赖影响
+                            </button>
+                          </div>
+                          {impactPreview ? (
+                            <DependencyImpactPanel
+                              artifactId={impactArtifactId || detail.artifacts[0]?.artifactId || ''}
+                              preview={impactPreview}
+                            />
+                          ) : (
+                            <p className="m-0 text-xs text-muted-foreground">
+                              选择作品后点击「分析依赖影响」，可预览下游受影响范围并按需勾选更新。
+                            </p>
+                          )}
+                        </div>
+                      )}
+
+                      {tab === 'transfer' && (
+                        <ProjectTransferPanel projectId={detail.project.id} />
                       )}
                     </motion.div>
                   </AnimatePresence>

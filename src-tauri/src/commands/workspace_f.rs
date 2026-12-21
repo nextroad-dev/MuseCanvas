@@ -14,7 +14,7 @@ use crate::repo;
 use crate::AppState;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use tauri::State;
 
@@ -245,14 +245,12 @@ pub fn artifact_dependency_impact(
     analyze_dependency_impact_inner(&conn, &source_artifact_id, &from_version, &to_version)
 }
 
-#[tauri::command]
-pub fn artifact_dependency_update_selected(
-    state: State<'_, AppState>,
-    input: DependencyUpdateInput,
+pub fn update_selected_dependencies_inner(
+    conn: &Connection,
+    input: &DependencyUpdateInput,
 ) -> AppResult<DependencyUpdateResult> {
-    let conn = lock_db(&state)?;
     let impact = analyze_dependency_impact_inner(
-        &conn,
+        conn,
         &input.artifact_id,
         &input.from_version,
         &input.to_version,
@@ -271,8 +269,20 @@ pub fn artifact_dependency_update_selected(
             stale_ids.push(target_id.clone());
             continue;
         }
-        if input.simulate_fail_id.as_deref() == Some(target_id.as_str()) {
-            // Preserve old pinned_version_id on failure
+        // Validate the target artifact exists in an active (non-trashed) conversation and has a valid current version.
+        let target_ok: bool = conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM artifacts a
+                    JOIN conversations c ON c.id = a.conversation_id
+                    WHERE a.id = ?1 AND a.current_version_id IS NOT NULL AND c.deleted_at IS NULL
+                )",
+                [target_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if !target_ok {
+            // Target artifact missing or unwriteable: preserve old pinned_version_id and mark stale.
             conn.execute(
                 "UPDATE artifact_dependencies SET stale = 1 WHERE target_artifact_id = ?1",
                 [target_id],
@@ -294,6 +304,15 @@ pub fn artifact_dependency_update_selected(
         stale_ids,
         preserved_old_pointers,
     })
+}
+
+#[tauri::command]
+pub fn artifact_dependency_update_selected(
+    state: State<'_, AppState>,
+    input: DependencyUpdateInput,
+) -> AppResult<DependencyUpdateResult> {
+    let conn = lock_db(&state)?;
+    update_selected_dependencies_inner(&conn, &input)
 }
 
 // ---------------------------------------------------------------- F03: Parameterized Reusable Workflows
@@ -379,12 +398,31 @@ pub fn workflow_list(
     Ok(out)
 }
 
-#[tauri::command]
-pub fn workflow_run_start(
-    state: State<'_, AppState>,
+fn render_workflow_step_prompt(
+    template: &str,
+    params_map: &BTreeMap<String, String>,
+    defaults: &[WorkflowParamDef],
+) -> String {
+    let mut rendered = template.to_owned();
+    for p in defaults {
+        let val = params_map
+            .get(&p.key)
+            .map(|s| s.as_str())
+            .or(p.default_value.as_deref())
+            .unwrap_or("");
+        rendered = rendered.replace(&format!("{{{{{}}}}}", p.key), val);
+    }
+    for (k, v) in params_map {
+        rendered = rendered.replace(&format!("{{{{{k}}}}}"), v);
+    }
+    rendered
+}
+
+pub fn workflow_run_start_inner(
+    conn: &Connection,
     input: WorkflowRunInput,
+    max_steps_before_checkpoint: Option<usize>,
 ) -> AppResult<WorkflowRunState> {
-    let conn = lock_db(&state)?;
     let row: Option<(String, String)> = conn
         .query_row(
             "SELECT steps_json, params_json FROM project_workflows WHERE id = ?1",
@@ -419,23 +457,46 @@ pub fn workflow_run_start(
 
     let run_id = repo::new_id();
     let now = repo::now_ms();
-    let completed: Vec<String> = steps.iter().map(|s| s.id.clone()).collect();
+    let limit = max_steps_before_checkpoint.unwrap_or(steps.len());
+    let mut completed = Vec::new();
+    let mut step_outputs = Vec::new();
+
+    for step in steps.iter().take(limit) {
+        let resolved_prompt = render_workflow_step_prompt(&step.title, &input.param_values, &params_def);
+        completed.push(step.id.clone());
+        step_outputs.push(json!({
+            "stepId": step.id,
+            "title": step.title,
+            "toolName": step.tool_name,
+            "resolvedPrompt": resolved_prompt,
+            "executedAt": now,
+        }));
+    }
+
+    let status = if completed.len() < steps.len() {
+        "paused".to_owned()
+    } else {
+        "completed".to_owned()
+    };
+    let checkpoint = completed.last().cloned();
     let outputs = json!({
         "runId": run_id,
         "params": input.param_values,
         "inputRefs": input.input_refs,
+        "steps": step_outputs,
     });
     conn.execute(
         "INSERT INTO workflow_runs
          (run_id, workflow_id, input_refs_json, param_values_json, status, completed_step_ids_json, checkpoint, outputs_json, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, 'completed', ?5, ?6, ?7, ?8, ?8)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
         params![
             run_id,
             input.workflow_id,
             serde_json::to_string(&input.input_refs)?,
             serde_json::to_string(&input.param_values)?,
+            status,
             serde_json::to_string(&completed)?,
-            completed.last().cloned(),
+            checkpoint,
             serde_json::to_string(&outputs)?,
             now,
         ],
@@ -444,9 +505,94 @@ pub fn workflow_run_start(
     Ok(WorkflowRunState {
         run_id,
         workflow_id: input.workflow_id,
-        status: "completed".into(),
+        status,
         completed_step_ids: completed,
-        checkpoint: steps.last().map(|s| s.id.clone()),
+        checkpoint,
+        outputs,
+    })
+}
+
+#[tauri::command]
+pub fn workflow_run_start(
+    state: State<'_, AppState>,
+    input: WorkflowRunInput,
+) -> AppResult<WorkflowRunState> {
+    let conn = lock_db(&state)?;
+    workflow_run_start_inner(&conn, input, None)
+}
+
+pub fn workflow_run_resume_inner(
+    conn: &Connection,
+    run_id: &str,
+    tool_authorized: bool,
+) -> AppResult<WorkflowRunState> {
+    if !tool_authorized {
+        return Err(AppError::invalid("断点续跑仍须重新确认工具授权"));
+    }
+    let row: Option<(String, String, String, String)> = conn
+        .query_row(
+            "SELECT workflow_id, completed_step_ids_json, outputs_json, param_values_json FROM workflow_runs WHERE run_id = ?1",
+            [run_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let (workflow_id, done_raw, outputs_raw, params_val_raw) =
+        row.ok_or_else(|| AppError::not_found("流程运行实例不存在"))?;
+    let mut completed: Vec<String> = serde_json::from_str(&done_raw).unwrap_or_default();
+    let mut outputs: Value = serde_json::from_str(&outputs_raw).unwrap_or_else(|_| json!({}));
+    let param_values: BTreeMap<String, String> =
+        serde_json::from_str(&params_val_raw).unwrap_or_default();
+    let (steps_raw, params_def_raw): (String, String) = conn.query_row(
+        "SELECT steps_json, params_json FROM project_workflows WHERE id = ?1",
+        [&workflow_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let steps: Vec<WorkflowStepDef> = serde_json::from_str(&steps_raw).unwrap_or_default();
+    let params_def: Vec<WorkflowParamDef> = serde_json::from_str(&params_def_raw).unwrap_or_default();
+
+    let now = repo::now_ms();
+    let mut existing_step_outputs = outputs
+        .get("steps")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    // Execute ONLY remaining incomplete steps (zero duplicate writes for completed steps)
+    for s in &steps {
+        if !completed.contains(&s.id) {
+            let resolved_prompt = render_workflow_step_prompt(&s.title, &param_values, &params_def);
+            completed.push(s.id.clone());
+            existing_step_outputs.push(json!({
+                "stepId": s.id,
+                "title": s.title,
+                "toolName": s.tool_name,
+                "resolvedPrompt": resolved_prompt,
+                "resumedAt": now,
+            }));
+        }
+    }
+    if let Some(obj) = outputs.as_object_mut() {
+        obj.insert("steps".into(), Value::Array(existing_step_outputs));
+    }
+    let checkpoint = completed.last().cloned();
+    conn.execute(
+        "UPDATE workflow_runs
+         SET status = 'completed', completed_step_ids_json = ?1, checkpoint = ?2, outputs_json = ?3, updated_at = ?4
+         WHERE run_id = ?5",
+        params![
+            serde_json::to_string(&completed)?,
+            checkpoint,
+            serde_json::to_string(&outputs)?,
+            now,
+            run_id,
+        ],
+    )?;
+    Ok(WorkflowRunState {
+        run_id: run_id.to_owned(),
+        workflow_id,
+        status: "completed".into(),
+        checkpoint,
+        completed_step_ids: completed,
         outputs,
     })
 }
@@ -457,52 +603,8 @@ pub fn workflow_run_resume(
     run_id: String,
     tool_authorized: bool,
 ) -> AppResult<WorkflowRunState> {
-    if !tool_authorized {
-        return Err(AppError::invalid("断点续跑仍须重新确认工具授权"));
-    }
     let conn = lock_db(&state)?;
-    let row: Option<(String, String, String)> = conn
-        .query_row(
-            "SELECT workflow_id, completed_step_ids_json, outputs_json FROM workflow_runs WHERE run_id = ?1",
-            [&run_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?;
-    let (workflow_id, done_raw, outputs_raw) =
-        row.ok_or_else(|| AppError::not_found("流程运行实例不存在"))?;
-    let mut completed: Vec<String> = serde_json::from_str(&done_raw).unwrap_or_default();
-    let steps_raw: String = conn.query_row(
-        "SELECT steps_json FROM project_workflows WHERE id = ?1",
-        [&workflow_id],
-        |r| r.get(0),
-    )?;
-    let steps: Vec<WorkflowStepDef> = serde_json::from_str(&steps_raw).unwrap_or_default();
-    // Skip already-completed steps to avoid duplicate writes
-    for s in &steps {
-        if !completed.contains(&s.id) {
-            completed.push(s.id.clone());
-        }
-    }
-    let now = repo::now_ms();
-    conn.execute(
-        "UPDATE workflow_runs
-         SET status = 'completed', completed_step_ids_json = ?1, checkpoint = ?2, updated_at = ?3
-         WHERE run_id = ?4",
-        params![
-            serde_json::to_string(&completed)?,
-            completed.last().cloned(),
-            now,
-            run_id,
-        ],
-    )?;
-    Ok(WorkflowRunState {
-        run_id,
-        workflow_id,
-        status: "completed".into(),
-        checkpoint: completed.last().cloned(),
-        completed_step_ids: completed,
-        outputs: serde_json::from_str(&outputs_raw).unwrap_or(Value::Null),
-    })
+    workflow_run_resume_inner(&conn, &run_id, tool_authorized)
 }
 
 // ---------------------------------------------------------------- F04: Storage Usage, Cleanup & Retention
@@ -751,5 +853,120 @@ mod tests {
             active: true,
         };
         assert!(validate_declarative_custom_type(&good).is_ok());
+    }
+
+    #[test]
+    fn f02_missing_target_preserves_old_pointer_naturally_without_simulate_flag() {
+        let conn = test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-f02-real-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conv = conversation::create(&conn, "dep-real").unwrap();
+        let trashed_conv = conversation::create(&conn, "dep-trashed").unwrap();
+        let src = repo::artifact::create(&conn, &dir, &conv.id, ArtifactType::Markdown, "Src", "s", None, "user", None, None, None, None).unwrap();
+        let ok_target = repo::artifact::create(&conn, &dir, &conv.id, ArtifactType::Markdown, "Ok", "o", None, "user", None, None, None, None).unwrap();
+        let trashed_target = repo::artifact::create(&conn, &dir, &trashed_conv.id, ArtifactType::Markdown, "Trashed", "t", None, "user", None, None, None, None).unwrap();
+        // Move second conversation to trash so its artifact is no longer writable/active
+        conn.execute(
+            "UPDATE conversations SET deleted_at = 1 WHERE id = ?1",
+            [&trashed_conv.id],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO artifact_dependencies (id, source_artifact_id, target_artifact_id, pinned_version_id, stale, created_at)
+             VALUES (?1, ?2, ?3, 'v1', 0, 1)",
+            params![repo::new_id(), &src.id, &ok_target.id],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO artifact_dependencies (id, source_artifact_id, target_artifact_id, pinned_version_id, stale, created_at)
+             VALUES (?1, ?2, ?3, 'v1-old', 0, 1)",
+            params![repo::new_id(), &src.id, &trashed_target.id],
+        ).unwrap();
+
+        let res = update_selected_dependencies_inner(
+            &conn,
+            &DependencyUpdateInput {
+                artifact_id: src.id.clone(),
+                from_version: "v1".into(),
+                to_version: "v2".into(),
+                update_set: vec![ok_target.id.clone(), trashed_target.id.clone()],
+            },
+        )
+        .unwrap();
+        assert_eq!(res.updated_ids, vec![ok_target.id]);
+        assert_eq!(res.preserved_old_pointers, vec![trashed_target.id.clone()]);
+        let preserved_pinned: String = conn
+            .query_row(
+                "SELECT pinned_version_id FROM artifact_dependencies WHERE target_artifact_id = ?1",
+                [&trashed_target.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(preserved_pinned, "v1-old");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f03_workflow_step_by_step_checkpoint_resume_and_distinct_param_outputs() {
+        let conn = test_conn();
+        let wf_id = repo::new_id();
+        let steps = vec![
+            WorkflowStepDef {
+                id: "s1".into(),
+                title: "为主题 {{topic}} 写摘要".into(),
+                tool_name: Some("artifact.write".into()),
+            },
+            WorkflowStepDef {
+                id: "s2".into(),
+                title: "按风格 {{tone}} 润色".into(),
+                tool_name: Some("artifact.write".into()),
+            },
+        ];
+        let params_def = vec![
+            WorkflowParamDef { key: "topic".into(), label: "主题".into(), required: true, default_value: None },
+            WorkflowParamDef { key: "tone".into(), label: "风格".into(), required: true, default_value: Some("专业".into()) },
+        ];
+        conn.execute(
+            "INSERT INTO project_workflows (id, project_id, name, steps_json, params_json, created_at, updated_at)
+             VALUES (?1, NULL, '双步写作', ?2, ?3, 1, 1)",
+            params![wf_id, serde_json::to_string(&steps).unwrap(), serde_json::to_string(&params_def).unwrap()],
+        ).unwrap();
+
+        // Missing required param stops before execution
+        let missing = workflow_run_start_inner(
+            &conn,
+            WorkflowRunInput {
+                workflow_id: wf_id.clone(),
+                param_values: BTreeMap::new(),
+                input_refs: Vec::new(),
+                tool_authorized: true,
+            },
+            None,
+        );
+        assert!(missing.is_err());
+
+        // Pause after step 1, then resume ONLY step 2 without duplicating step 1
+        let paused = workflow_run_start_inner(
+            &conn,
+            WorkflowRunInput {
+                workflow_id: wf_id.clone(),
+                param_values: BTreeMap::from([("topic".into(), "AI画布".into())]),
+                input_refs: Vec::new(),
+                tool_authorized: true,
+            },
+            Some(1),
+        )
+        .unwrap();
+        assert_eq!(paused.status, "paused");
+        assert_eq!(paused.completed_step_ids, vec!["s1"]);
+
+        // Resuming without re-authorizing tools is denied
+        assert!(workflow_run_resume_inner(&conn, &paused.run_id, false).is_err());
+
+        let resumed = workflow_run_resume_inner(&conn, &paused.run_id, true).unwrap();
+        assert_eq!(resumed.status, "completed");
+        assert_eq!(resumed.completed_step_ids, vec!["s1", "s2"]);
+        let step_arr = resumed.outputs["steps"].as_array().unwrap();
+        assert_eq!(step_arr.len(), 2);
+        assert!(step_arr[0]["resolvedPrompt"].as_str().unwrap().contains("AI画布"));
+        assert!(step_arr[1]["resolvedPrompt"].as_str().unwrap().contains("专业"));
     }
 }

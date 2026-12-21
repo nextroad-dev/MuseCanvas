@@ -64,7 +64,6 @@ import type {
   StorageBlobEntry,
   StorageCleanupPreview,
   SyncConfig,
-  SyncConflictEntry,
   SyncScopePreview,
   SyncState,
   SyncTombstone,
@@ -1446,13 +1445,11 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       syncConfig = { enabled: true, endpoint, projectIds, pairedDeviceId }
       return ctx.later(structuredClone(syncConfig), 10)
     },
-    syncRunOnce: (
-      simulatedRemoteConflicts: SyncConflictEntry[] | null = null,
-    ): Promise<SyncState> =>
+    syncRunOnce: (): Promise<SyncState> =>
       ctx.later({
         cursor: syncConfig.enabled ? `cur-${Date.now()}` : 'disabled',
         tombstones: structuredClone(syncTombstones),
-        conflicts: (simulatedRemoteConflicts ?? []).map((c) => ({ ...c, keptBoth: true })),
+        conflicts: [],
         pausedOffline: false,
         syncedObjects: syncConfig.enabled ? syncConfig.projectIds.length : 0,
       }, 10),

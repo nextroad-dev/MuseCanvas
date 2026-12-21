@@ -409,3 +409,189 @@
 - **未完成/未验证项如实保留**：
   - `VA12` 在 `tasks.md` 继续保持未勾选 `[ ]`：虽已通过 Windows Win32 `RegisterHotKey` 实测、多屏离屏坐标单元实测、浏览器独立窗口与专注/Esc 实测及隔离原生桌面启动冒烟，但**物理外接双显示器实时热拔插**与**跨应用真实物理按键触发最小化唤醒**受限于无人值守自动化环境未做真机手操，macOS 平台路径亦未在 Windows 宿主机验证，均如实留空不虚报。
   - `Q02` 在 `tasks.md` 保持未勾选 `[ ]`，留待独立新会话审查。
+
+
+---
+
+## 阶段四：Q02 独立审查结果（Gemini Neon · 结论：返工）
+
+- **审查角色与模型**：用户指定独立审查者 · Google Antigravity · Gemini Neon (High)
+- **独立审查会话**：`70dae583-fc06-4a89-ba60-db98cb5bf0ca`
+- **审查环境与仓库**：Windows PowerShell 7（未启用 WSL），工作树 `D:\Project\MuseCanvas-worktrees\kettu-musecanvas-codex-g-4e2641b9`，分支 `kettu/musecanvas-codex-google-antigravity`
+- **审查提交范围**：`0302d52..f462ec2`（测试提交 `2914de3`，最新交付提交 `f462ec2`）
+- **基线规范与文档核对**：已完整读取主目录只读 `D:\Project\MuseCanvas\AGENTS.md`、工作树 `.specify/memory/{constitution,design,design-system}.md`、`specs/082-creative-workspace/{spec,plan,tasks,result}.md`
+- **最终判定**：**返工（Rework Required）**
+
+---
+
+### 一、独立验证命令与实测结果
+
+#### 1. 自动化构建与测试门禁（均在工作树独立复跑）
+
+| 类别 | 命令 | 退出码 | 实测结果 |
+|---|---|---:|---|
+| 前端类型检查 | `bun run typecheck` | `0` | 严格 TypeScript 零错误 |
+| 设计令牌守卫 | `bun run check:tokens` | `0` | `133 files scanned, 193 tokens loaded` |
+| 前端生产构建 | `bun run build` | `0` | Vite 构建通过（1513 modules） |
+| 前端全量测试 | `bun test` | `0` | `484 pass / 0 fail / 7735 expect() calls` across 89 files |
+| 聚焦回归测试 | `bun test tests/A01.test.ts tests/F06.test.ts tests/model-selection.test.ts tests/conversation-archive-and-search.test.ts tests/new-chat-and-session-policy.test.ts tests/html-preview-channel.test.ts tests/svg-preview.test.ts tests/icon-library-guard.test.ts` | `0` | `67 pass / 0 fail / 1877 expect() calls` |
+| Rust 编译检查 | `cd src-tauri && cargo check` | `0` | 零错误、零警告 |
+| Rust 全量测试 | `cd src-tauri && cargo test -- --test-threads=1` | `0` | `556 passed / 0 failed / 4 ignored`（lib 543 + mcp_client 4 + updater_signature 2 + upgrade_backup_rollback 4 + ws5_rollback_retention 3） |
+
+#### 2. 关键成功与失败路径独立实测
+
+| 验证项 | 实测方式 | 结果与发现 |
+|---|---|---|
+| 0001–0030 迁移完整性 | `bun:sqlite` 内存库依次执行全部 30 份 SQL 迁移并查 `PRAGMA` | `MIGRATIONS_APPLIED=30`、`user_version=30`、`foreign_key_check=[]`、`integrity_check=ok` |
+| B03 原生 `@` 引用 SQL 复现 | 对迁移后库执行 `src-tauri/src/commands/workspace_b.rs:274` 原始 SQL | **实测崩溃**：`no such column: url`（表 `source_snapshots` 实为 `safe_url`/`retrieved_at`，无 `url`/`content_sha256`/`fetched_at`） |
+| D05 来源换绑 SQL 复现 | 对迁移后库执行 `src-tauri/src/commands/workspace_d.rs:880` 原始 SQL | **实测报错**：`no such table: source_bindings`（生产代码以 `let _ =` 静默吞错） |
+| 浏览器真实交互验证 | `bun run dev -- --port 1435 --host 127.0.0.1` + Kettu 浏览器逐页点击 | 1) 主页 HTTP 200、空模型禁用发送（A01 正常）、侧栏「已归档」入口正常；<br>2) **实测复现 D01 缺陷**：进入「设置 → 模型」未勾选任何授权直接点「验证回退」，页面状态条弹出 `任务「writing」限流时将切换至已授权备用模型：[object Object]`；<br>3) **实测复现 F08 缺陷**：「设置 → 数据与备份」同步区无项目勾选列表；<br>4) 「隐私与离线」面板渲染正常；<br>5) 验证后已关闭临时标签页并停止 Vite 服务 |
+| 隔离原生可执行文件冒烟 | 临时 `MUSECANVAS_DATA_DIR` 拉起 `src-tauri\target\debug\musecanvas.exe` | 成功启动并创建窗口（`title='MuseCanvas'`、`hwnd=58001534`），落盘 `musecanvas.db` 核验 `user_version=30`、`foreign_key_check=[]`、`integrity_check=ok`、`64` 张表；验证后已强停并清理临时目录 |
+| 只读主目录与受保护文件核对 | 对比 `D:\Project\MuseCanvas`（只读）与工作树 7 项受保护文件 SHA-256 | 主目录干净无改动（`HEAD` 维持 `cfa7008`）；6 项完全一致，`src-tauri/src/tools/conversation.rs` 仅合规追加 `AND c.deleted_at IS NULL` 以屏蔽回收站会话 |
+
+#### 3. 明确区分：未验证项
+
+1. **VA12（在 `tasks.md` 保持未勾 `[ ]`）**：物理外接双显示器实时热插拔、跨应用物理热键唤醒最小化主窗口未在实机手工验证。
+2. **macOS 平台专属路径**：WKWebView 分片捕获、Apple Keychain、`Cmd` 快捷键映射受限于 Windows 宿主机，未验证。
+3. **真实外部商业 API 联调**：OpenAI / Anthropic / Gemini / 图片生成 / 同步服务端均未连接真实外部生产服务或真实用户库（遵守离线与不外发数据约束）。
+4. **PowerPoint / Excel 桌面端实开回读**：未调用 Microsoft Office 桌面端实开导出的 `.pptx` / `.xlsx`，但静态 OOXML 结构审查已发现 `.pptx` 缺失 `slideMaster`/`slideLayout` 与 `slideN.xml.rels -> notesSlide` 关联。
+
+---
+
+### 二、专项维度独立审计结论
+
+1. **测试质量（不达标，必须整改）**：
+   - 扫描全部 43 份 `tests/[A-F]??.test.ts`：**37/43（86%）完全没有 import 任何运行时业务模块或调用 API**（`runtimeImport=False`），仅通过 `readFileSync` + 正则匹配字段名/命令名/文件名来“通过”；即便 Pass 3 新增的 `tests/082-api-ui-reachability.test.ts` 也只是全文正则检查符号名出现，导致大量传参颠倒、假 nonce、对象拼接 `[object Object]`、SQL 缺列崩溃、死表未写入等问题全部漏网。
+   - **与 `result.md` 历史宣称矛盾**：`result.md` 阶段二宣称 Rust 侧“无 `include_str!` 自匹配假绿”，实际代码库中至少存在 **10 处** Rust `#[cfg(test)]` 测试仍使用 `include_str!` 自检源码字符串（`src-tauri/src/lib.rs:487,502`、`artifact_preview.rs:848,907`、`artifact_spec.rs:1152`、`runtime.rs:11421`、`attachments/mod.rs:66`、`backup/mod.rs:63,83`、`commands/image.rs:373`、`export/mod.rs:1119`、`export/safe_static.rs:1128`、`repo/component_chat.rs:204`）。
+2. **安全与隔离（存在 P0 阻塞漏洞）**：
+   - 主窗口 `tauri.conf.json` CSP 未放宽，SVG 静态 `sandbox=""` 与 HTML 独立源 `sandbox="allow-scripts"` 基线保持完好（`html-preview-channel.test.ts` / `svg-preview.test.ts` 通过）。
+   - **但存在 5 处明确安全漏洞**：(a) **F06 严格离线存在多个绕过出口**（`commands/chat.rs:58-73` OAuth 刷新先于离线校验、`commands/research.rs:450+` `manual_search_with_snapshot` 无离线检查、`commands/codex.rs:155` `open_external_url` 无离线检查、`tools/web_{search,fetch,browser}.rs` 与 `runtime.rs:resolve_effective_tools_with_options` 缺少离线拦截）；(b) **C04 `artifact_isolated_apply_edits` 允许空字符串 `nonce` 直接跳过验证**，且 `apply_isolated_source_edits` 的 `setattr` 未校验属性名字符集可注入 `onclick`；(c) **B07 `redact_sensitive_text` 对按空白拆分后的 token 判 `starts_with("bearer ")` 永不命中**，Bearer Token 完整泄漏；(d) **E03 `sheet_import_file` 未经路径边界检查直接 `std::fs::read` 任意本机路径**；(e) **D02/D05/E01/F08 新增 `reqwest::Client` 未禁用重定向且 D05 缺少 SSRF 内网地址阻断**。
+3. **迁移与回退（Schema 达标，但业务数据迁移 F05 严重残缺）**：
+   - `0022`–`0030` 全部仅向前迁移，`db.rs` 列表与嵌入同步，0022 与主目录一致，`PRAGMA foreign_key_check` 通过。
+   - 但 `backup/project_transfer.rs`（F05）导入时完全丢弃 `board_json` 与 `workflows_json`，且导出阶段就漏掉附件资产、来源快照、版本 `label`/`milestone`/`branch_id` 以及落盘大体积作品文件（`file_path`）。
+4. **并发保护与数据副作用（多处断链/假闭环）**：
+   - `C03` 批量提案未包入单一事务，连续 accept 两条在版本推进后必失败且留下半成品；
+   - `B02`/`B03`/`B06`/`B07`/`D01` 新增表与命令未接入核心 `chat_send` / `runtime.rs` 执行链（`message_mentions` 全库零写入；`conversation_context_items`/`context_summaries`/`EPHEMERAL_SESSIONS`/`task_routing_rules`/`parent_message_id` 均未在真实发送上下文装配与流式执行中使用）；
+   - `A10` 批量导出、`E04` Python 分析、`F03` 参数化流程均为“未执行真实副作用的空/假实现”。
+5. **归档、搜索、选模回归（A01 与 013 主干守住，A11 存在原生断裂）**：
+   - `A01`（`store.ts` 旧空会话不回退全局、手选甲→乙→回甲→新建取乙、禁用乙阻断发送、已有会话各自独立、逐会话搜索开关独立）以及主目录 `0022` 归档、`conversation.search/read` 工具与单次启动全局工具策略均回归通过。
+   - 但 `A11` 因 `repo/conversation.rs:65` `list()` 过滤了 `deleted_at IS NULL` 且未向前端暴露 `list_trash` 命令，导致原生模式下回收站抽屉恒为空。
+
+---
+
+### 三、全量 43 故事逐项审查结论
+
+| 编号 | 结论 | 独立核对摘要与缺口定位 |
+|---|---|---|
+| **A01** | **通过** | `src/state/store.ts:624-640,683-700,1722-1752` 与 `src-tauri/src/repo/conversation.rs` 正确实现手选延续、无有效选择留空拒发、旧空会话不回退全局、逐会话搜索隔离；前端/Rust 行为测试均真实覆盖。 |
+| **A02** | **有条件通过** | 后端 `artifact_set_version_meta`（`repo/artifact.rs`）与 `diff_versions_contract` 多段摘要逻辑完整；但 `tests/A02.test.ts` 为纯静态源码匹配，需补真实行为/持久化测试。 |
+| **A03** | **有条件通过** | 后端 `artifact_branch` / `artifact_compare_multi` 逻辑可用；但 `tests/A03.test.ts` 仅做静态源码检查，缺少多方案并看切换基准与恢复后三案可读的行为测试。 |
+| **A04** | **返工** | `src/features/artifact/artifact-renderer.tsx:180-270`：主面板 `ManagedHtmlArtifactPreview` **未渲染**设备视口预设/旋转/独立面板主题工具栏（仅在独立 `HtmlArtifactPreview` 中存在），主工作区不可达。 |
+| **A05** | **返工** | 1) `src/features/artifact/artifact-panel.tsx:661-671` 前端 PNG 导出硬编码仅允许 `svg`/`chart`，对 `html` 直接抛错拒导；2) `src-tauri/src/artifact_preview.rs:253-322` `measure_html_layout` 仅做文本正则扫 `width:`/`height:`，无法测真实三屏渲染布局与溢出；3) 缺原生分片长截图拼接。 |
+| **A06** | **返工** | 1) `src/features/artifact/artifact-panel.tsx:672-674` PDF 导出硬编码拒绝非 `composition` 类型；2) `export/mod.rs::inspect_export_preview` 仅按 `page_breaks.len()+1` 估算页数，与真实渲染分页无共享候选产物复用；3) `tests/A06.test.ts` 为纯静态检查且 Rust `a06` 含 `include_str!` 自检。 |
+| **A07** | **返工** | **致命功能缺陷**：`src-tauri/src/export/safe_static.rs:1043-1054` 在改写 `<img src="assets/<hash>-name">` 后调用 `sanitize_html_copy`，后者（line 633-644）把所有非 `data:image` 的 `src` 全部剥除并注入 `SAFE_STATIC_CSP`（`img-src data:`），导致解压离线 ZIP 后**本地图片全部丢失不可显示**；且 `App.tsx:807` 传 `localAssets=null` 从未打包项目本地图片。 |
+| **A08** | **返工** | `src/features/commands/command-palette.tsx` 与 `src/App.tsx:222,421`：重绑快捷键仅写入设置，全局键盘监听未读取自定义绑定，**重绑后旧键仍生效、新键不触发**。 |
+| **A09** | **返工** | `src/features/sidebar/sidebar.tsx` 智能筛选保存硬编码 `{ favoriteOnly: true }` 而过滤仅按 `projectId`/`query`，未实现“收藏消息 + 项目与标签交集查找”及跨项目隔离行为验证。 |
+| **A10** | **返工** | `src-tauri/src/repo/conversation.rs:495-502` 批处理 `action="export"` 未写出任何导出文件仅返回 `Ok(())`；且未对跨项目移动做预检拒绝越权项的前端完整闭环。 |
+| **A11** | **返工** | **原生模式致命缺陷**：`src-tauri/src/repo/conversation.rs:65` `conversation::list` 过滤 `deleted_at IS NULL` 且 `list_trash` 未注册为 Tauri 命令，导致 `sidebar.tsx` 回收站抽屉在原生端恒为空，移入回收站后**无法找回、无法恢复、无法永久删除**。 |
+| **A12** | **返工** | `VA12` 如实保留未勾（物理双屏热插拔与跨应用物理热键唤醒未实机验证）；Rust 侧 `a12` 测试含 `include_str!("lib.rs")` 自检（`lib.rs:502`），`tests/A12.test.ts` 全为静态源码检查。 |
+| **A13** | **返工** | `src/features/chat/chat-pane.tsx` 截屏按钮使用固定宽高 `640×360` 且无真实双屏框选交互与可视化涂抹/打码标注画布；`attachments/mod.rs:66` 含 `include_str!` 自检，前端 `tests/A13.test.ts` 为纯静态检查。 |
+| **B01** | **返工** | `src/features/artifact/artifact-panel.tsx:160-200` 虽加载/保存 `artifactTabs`，但未真正渲染并排双画布视图（`splitTabs` 未驱动双作品并排展示），也未提供拖曳排序交互与真实行为测试。 |
+| **B02** | **返工** | `src-tauri/src/commands/workspace_b.rs:92-128` `chat_branch_retry` **未调用任何模型 Provider 生成兄弟回复**（仅插入空 `pending` 或直写明文）；`src-tauri/src/runtime.rs` 续聊未按 `parent_message_id`/`variant_id` 路径过滤历史消息。 |
+| **B03** | **返工** | **实测运行时崩溃**：`src-tauri/src/commands/workspace_b.rs:274` 查询 `source_snapshots` 不存在的列 `url`/`content_sha256`/`fetched_at` 必抛 `no such column: url`；`MentionKind::Message` 未校验跨项目/回收站/无痕隔离；`message_mentions` 表全库零写入且未接入发送请求。 |
+| **B04** | **返工** | `project_brands` 未在资产删除前参与引用计数保护（引用中品牌资源可被误删），且无“应用品牌到作品并预览实际视觉差异”的真实闭环；`tests/B04.test.ts` 为纯静态检查。 |
+| **B05** | **有条件通过** | Rust `repo/templates.rs` 实现了必填参数校验、按目标转义、禁止表达式、导入撞名另存及行为测试；但前端 `tests/B05.test.ts` 全为静态源码扫描，且缺少导入后实际渲染一致性的端到端断言。 |
+| **B06** | **返工** | `conversation_context_items` 与 `context_summaries` 仅由 `workspace_b.rs` 读写，**完全未接入 `runtime.rs` / `commands/chat.rs` 实际请求构造**，固定项超限无法阻止真实发送、排除项仍会进入上下文。 |
+| **B07** | **返工** | 1) **安全缺陷**：`src-tauri/src/runtime.rs:166-184` `redact_sensitive_text` 按空白分词后检查 `starts_with("bearer ")` 永不命中，Bearer Token 未脱敏；2) `EPHEMERAL_SESSIONS` 未接入 `commands/chat.rs`/`runtime.rs`，临时会话无法真实发消息（或误落盘）；3) `chat-pane.tsx` 调用 `ephemeralSessionCreate(modelId)` 将模型 ID 误作标题传入。 |
+| **C01** | **返工** | 后端 `apply_visual_patch` 已实现白名单属性校验，但前端 `artifact-panel.tsx` 仅提供手动输入 `nodeId` 文本框，缺乏缩放下的可视化点选/框选及图片资产修改交互。 |
+| **C02** | **返工** | 后端 `apply_visual_node_ops` 实现了锁定与防环校验，但前端无真实拖排、缩放手柄与撤销/重做闭环；`repo/component_chat.rs:204` 含 `include_str!` 自检，`tests/C02.test.ts` 为纯静态检查。 |
+| **C03** | **返工** | 1) `src-tauri/src/commands/workspace_c.rs:205-260` `artifact_proposal_resolve_batch` **未包入单一事务**，连续 `accept` 第二条提案会因版本已推进而失败并留半成品；2) `artifact-panel.tsx:1828-1834` 提交区域批注硬编码固定坐标且 `proposedFragment: null` 无法生成提案，且操作后未刷新作品状态。 |
+| **C04** | **返工** | 1) **安全漏洞**：`src-tauri/src/commands/workspace_c.rs:287-292` 允许空 `nonce` 跳过一次性校验；`src-tauri/src/artifact_preview.rs:475-497` `setattr` 未校验 `attr_name` 白名单，可注入事件处理器；2) **前端必败 Bug**：`src/features/artifact/artifact-panel.tsx:1808` 传伪造 `nonce-${Date.now()}`，在原生端点击编辑 100% 被后端拒绝；3) `inspect_isolated_source_tree` 不处理同名嵌套标签闭合。 |
+| **D01** | **返工** | 1) **前端实测 Bug**：`src/features/settings/routing.tsx:66` 将 `RoutingFallbackDecision` 对象直接插值输出 `[object Object]` 并在未授权时误报成功，且无备用模型选择器；2) **后端断链**：`task_routing_rules` 未接入 `commands/chat.rs` / `runtime.rs`，真实对话 429 限流不会触发路由与备用切换。 |
+| **D02** | **返工** | 1) `src-tauri/src/commands/workspace_d.rs:286-315` 硬编码 OpenAI Chat 格式绕过 `ProviderAdapter`、将本地 UUID `model.id` 误作远端 `model` 名发送、离线审计写入假目标 `compare.local`、未校验 provider 启用状态、未禁用 HTTP redirect；2) `compare_run_synthesize` 未实际调用模型综合，仅生成假 ID 落库。 |
+| **D03** | **返工** | `repo/task_progress.rs` 虽有步骤状态持久化，但修改/补充步骤、暂停检查点与保存中间产物未真正驱动 Agent Runtime 执行循环与防副作用重放，前端 `tests/D03.test.ts` 为纯静态检查。 |
+| **D04** | **返工** | 1) `src-tauri/src/commands/workspace_d.rs:582-593` `evidence_verify_claims` 只要两份快照内容不等即一律判冲突，单份快照即使 `claim_text` 未在原文出现也判 `verified`；2) `src/features/sources/evidence.tsx:86` 将说明文案 `item.detail` 误作原文 `quote` 传给 `evidenceLocateQuote`。 |
+| **D05** | **返工** | 1) **实测 SQL 失败被吞错**：`src-tauri/src/commands/workspace_d.rs:880` 执行 `UPDATE source_bindings ...` 引用不存在的表并以 `let _ =` 吞错，确认换绑毫无持久化副作用；2) `fetch_source_text_http` 未禁用重定向且无 SSRF 内网地址阻断。 |
+| **E01** | **返工** | 1) **前端传参颠倒必败**：`src/features/artifact/image.tsx:72-76` 调用 `api.imageCommitCandidate(conversationId, artifact.title, candidateId)` 将 `title` 与 `candidateId` 传反（对照 `api.ts:1633`）；2) `src/features/artifact/artifact-panel.tsx:661-671` PNG 导出拒绝 `image` 类型；3) `provider/image.rs` 传本地 `model.id`、未传真实参考图内容、未禁重定向。 |
+| **E02** | **返工** | 1) `src-tauri/src/commands/image.rs:58-72` `decode_rgba_png` 忽略 PNG 扫描行滤波类型（filter!=0 真实 PNG 解码花屏）；2) 蒙版重绘仅固定改中心矩形色值、抠图仅清空 1px 外边框；3) `src/features/artifact/image.tsx:148-168` 「前后对比」开关未影响渲染内容，且缺少裁剪操作控件。 |
+| **E03** | **返工** | 1) **安全缺陷**：`src-tauri/src/commands/sheet.rs:175` `parse_sheet_input("xlsx", ...)` 未校验路径边界直接 `std::fs::read` 任意文件；2) **前端原生必败**：`src/features/artifact/sheet.tsx:86-93` 导出 CSV/XLSX 传入相对文件名而非 `artifactPickExportPath` 授权绝对路径，原生必拒。 |
+| **E04** | **返工** | **假实现**：`src-tauri/src/commands/sheet.rs:454-482` `sheet_run_python_analysis` 完全未调用 `crate::compute` Wasmtime Python 沙箱，仅对 `script` 算哈希后直接运行 Rust 透视并硬编码返回 `isolated: true`，无脚本执行、无超时终止、无授权校验。 |
+| **E05** | **有条件通过** | `commands/slides.rs` 与 `slides.tsx` 实现了缩略图重排备注跟随、播放隐藏讲稿与单页重做哈希隔离；但无主题切换 UI 控件与单页 AI 重做真实调用，且 `tests/E05.test.ts` 为纯静态检查。 |
+| **E06** | **返工** | 1) `src/features/artifact/artifact-panel.tsx:672-674` PDF 导出拒绝 `slides` 类型；2) `src-tauri/src/export/slides.rs` 生成的 `.pptx` 缺少 `ppt/slides/_rels/slideN.xml.rels`（无法关联 `notesSlide`）及 `slideMaster`/`slideLayout` 部件，外部演示软件无法正常读取备注与编辑。 |
+| **F01** | **返工** | `src/features/projects/board.tsx` 仅以 flexbox 按钮列表呈现便签，无世界坐标渲染、无缩放/平移/拖拽、无添加素材与连线交互、无框选矩形，且 `projects-view.tsx:1423` `onSendSelectionToAi` 仅设置提示文字未交 AI。 |
+| **F02** | **返工** | `src-tauri/src/commands/workspace_f.rs:265` 更新 `artifact_dependencies` 时仅按 `WHERE target_artifact_id = ?2` 未过滤 `source_artifact_id`，多上游依赖会相互覆写指针；且更新仅改关系表字段未触发下游作品内容更新。 |
+| **F03** | **返工** | **假实现**：`src-tauri/src/commands/workspace_f.rs:463-475,557-570` 仅对 `step.title` 做模板替换写入 JSON 即标记完成，未实际执行任何工具或 Agent；UI 亦无暂停点可触发真实断点续跑。 |
+| **F04** | **有条件通过** | `src-tauri/src/backup/storage.rs` 实现了去重统计、零引用隔离预检提交与保留最近备份；但未计入回收站/历史版本/品牌引用，且 `backup/mod.rs:63,83` 含 `include_str!` 自检、`tests/F04.test.ts` 为纯静态检查。 |
+| **F05** | **返工** | **数据丢失**：`src-tauri/src/backup/project_transfer.rs:287-395` 导入时完全未写回 `project_boards` 与 `project_workflows`；导出/导入均缺失附件资产、来源快照、版本 `label`/`milestone`/`branch_id` 及落盘大体积作品文件（`file_path`）。 |
+| **F06** | **返工** | **安全漏口**：虽已完成设置持久化、审计表、预览离线 CSP 切换及部分命令拦截，但存在多处未拦截出口：`commands/chat.rs:58-73`（`ensure_oauth_if_needed` 先于 `resolve_target` 执行）、`commands/research.rs:450+`（`manual_search_with_snapshot` 无离线检查）、`commands/codex.rs:155`（`open_external_url` 无离线检查）、`tools/web_{search,fetch,browser}.rs` 与 `runtime.rs:resolve_effective_tools_with_options` 未阻断联网工具；`apply_strict_offline_runtime` 未取消在途研究/并行比较。 |
+| **F07** | **有条件通过** | `workspace_f.rs` 声明式注册拒脚本、卸载保留原数据为只读与 `artifact-renderer.tsx` 降级渲染已落库；但 `validate_declarative_custom_type` 依赖黑名单关键字过滤而非严格白名单 schema 校验，且 `tests/F07.test.ts` 为纯静态检查。 |
+| **F08** | **返工** | 1) `src/features/settings/sync.tsx:41,72` 无项目勾选 UI，预览硬编码 `'default'` 在原生端必报不存在，启用时 `projectIds` 恒为空；2) `src-tauri/src/commands/sync.rs:222-246` 无视所选版本、漏掉依赖资源与落盘大作品、每次生成新随机 `objectId` 无法重连去重、仅有单向 push 无拉取/解密/本地冲突副本保存、未禁 HTTP 重定向、无真实新设备密钥配对导入。 |
+
+---
+
+### 四、核心缺口清单（文件行号、复现、影响与修复条件）
+
+#### P0 · 安全、数据丢失与必崩阻塞项（必须先修）
+
+1. **Q02-01（F06 严格离线多出口漏拦截）**
+   - **位置**：`src-tauri/src/commands/chat.rs:58-73,294`；`src-tauri/src/commands/research.rs:450-510`；`src-tauri/src/commands/codex.rs:155-160`；`src-tauri/src/runtime.rs:460-540`；`src-tauri/src/tools/web_{search,fetch,browser}.rs`；`src-tauri/src/commands/settings.rs:55-77`
+   - **复现**：开启严格离线模式后，(a) 使用过期 Codex OAuth 模型触发 `chat_send` 或 `component_ask`，在进入 `resolve_target` 前即调用 `ensure_valid_codex_token` 发起网络刷新；(b) 调用 `manual_search_with_snapshot` 直接触发联网搜索；(c) Agent 已开启 `web.fetch`/`web.browse`/`web.search` 时在 `resolve_effective_tools_with_options` 中未被过滤；(d) 调用 `open_external_url` 仍调起外部浏览器。
+   - **影响**：违背 F06「模型、检索、MCP、登录、预览、同步和后台均零新外连」P0 安全契约。
+   - **修复条件**：在全部 Rust 出站底层入口与 `ensure_oauth_if_needed`、`manual_search_with_snapshot`、`open_external_url`、`web.search/fetch/browse` 执行前统一调用 `ensure_outbound_allowed`；在 `resolve_effective_tools_with_options` 中于离线态禁用全部联网/MCP 工具；在 `apply_strict_offline_runtime` 中一并取消在途研究与并行比较任务；新增本地回环 HTTP 0-hit 行为测试覆盖全部出口。
+
+2. **Q02-02（C04 隔离编辑安全绕过 + 属性注入 + 前端伪造 nonce 必败）**
+   - **位置**：`src-tauri/src/commands/workspace_c.rs:287-292`；`src-tauri/src/artifact_preview.rs:475-497`；`src/features/artifact/artifact-panel.tsx:1808`
+   - **复现**：(a) 后端调用 `artifact_isolated_apply_edits` 传 `nonce: ""` 直接跳过 nonce 校验；(b) `setattr` 传 `attrName: "data-x=\"1\" onclick=\"alert(1)\""` 绕过 `starts_with("on")` 向 HTML 注入脚本事件；(c) 在原生端点击 `artifact-panel.tsx` 的隔离编辑按钮，前端传 `nonce-${Date.now()}` 100% 报错被拒。
+   - **影响**：安全校验可被空值绕过且存在 XSS 属性注入，正常前端交互却必败。
+   - **修复条件**：注册后端签发一次性 nonce 的命令（或由 `artifact_isolated_inspect_tree` 签发），`artifact_isolated_apply_edits` 强制拒绝空/伪造/重放 nonce；`setattr` 强制用严格白名单正则校验属性名（仅允许 `[a-zA-Z][a-zA-Z0-9_-]*` 且禁用所有事件与危险属性）；前端消费后端签发的一次性 nonce 并刷新作品状态；补齐正反例单测与原生回环测试。
+
+3. **Q02-03（B07 脱敏 Bearer Token 永不命中 + 临时会话未接入发送链路）**
+   - **位置**：`src-tauri/src/runtime.rs:166-184`；`src-tauri/src/commands/workspace_b.rs:762-877`；`src/features/chat/chat-pane.tsx`
+   - **复现**：(a) 调用 `build_redacted_request_preview` 输入 `"Authorization: Bearer eyJhbGciOi..."`，因先按空白分词，`"bearer "` 永不匹配，输出原样保留完整 JWT；(b) 开启临时会话后发送消息，仍走持久化 `chat_send` 写入 SQLite（或因 `ephemeral-*` 不在 DB 而失败）。
+   - **影响**：敏感凭据在脱敏预览中明文泄漏，且临时会话无法做到真正可用且零落盘。
+   - **修复条件**：改为正则/状态机匹配 `(?i)Bearer\s+\S+`、`Authorization:\s*\S+`、`sk-*`、`ghp_*`、邮箱、私钥块等；在 `commands/chat.rs`/`runtime.rs` 实现真正的内存级临时会话发送流（绕过 DB、日志、搜索索引、记忆与备份），修正 `chat-pane.tsx` 传参（标题与模型分离）并验证关闭后 DB/搜索/日志/备份零残留。
+
+4. **Q02-04（B03 `@` 引用原生 SQL 必崩 + 死表 + 越权未校验）**
+   - **位置**：`src-tauri/src/commands/workspace_b.rs:274,342`
+   - **复现**：在真实 SQLite 库（0030）中调用 `mention_search_candidates(convId, "", None)` 或 `kind=Source`，即刻抛出 `no such column: url`。
+   - **影响**：原生应用 `@` 引用搜索完全不可用，且引用未落盘 `message_mentions` 也未在发送时随上下文注入与重验跨项目/无痕/回收站权限。
+   - **修复条件**：修正 SQL 为 `SELECT id, title, safe_url, snippet, retrieved_at FROM source_snapshots ORDER BY retrieved_at DESC LIMIT 50`（并计算摘要哈希）；`MentionKind::Message` 与 `Source` 严格校验归属/回收站/无痕权限；将冻结引用写入 `message_mentions` 并在 `chat_send` 发送前重验。
+
+5. **Q02-05（A07 离线便携 ZIP 剥除已打包本地图片）**
+   - **位置**：`src-tauri/src/export/safe_static.rs:26,633-644,1043-1054`；`src/App.tsx:807`
+   - **复现**：使用含 `<img src="assets/logo.png">` 的 HTML 调用 `package_offline_zip`，解压查看 `index.html`：`src="assets/<hash>-logo.png"` 已被 `sanitize_html_copy` 删除，且 `<meta CSP>` 为 `img-src data:`。
+   - **影响**：离线 ZIP 解压后所有本地图片均丢失不可读，且 UI 导出未传入本地资源。
+   - **修复条件**：为离线 ZIP 提供专用净化模式与 CSP（允许相对路径 `assets/*` 且禁止外链/脚本/路径穿越），由后端按安全边界自动解析打包授权本地资源，并在测试中解压校验 `index.html` 保留改写后的唯一相对路径且零外链。
+
+6. **Q02-06（D05 来源换绑引用不存在的表 `source_bindings` 并静默吞错 + SSRF 风险）**
+   - **位置**：`src-tauri/src/commands/workspace_d.rs:647-656,880`
+   - **复现**：调用 `source_binding_confirm_update` 确认换绑，line 880 执行 `UPDATE source_bindings ...` 失败（`no such table: source_bindings`）被 `let _ =` 忽略却返回 `confirmed: true`。
+   - **影响**：用户确认更新来源绑定后实际未更新任何真实绑定表（`message_sources` / `artifact_version_sources`），且 `fetch_source_text_http` 无重定向拦截与私有地址防护。
+   - **修复条件**：改用真实表 `message_sources` / `artifact_version_sources` 并校验更新行数（禁止 `let _ =` 吞错）；复用 `tools/web_fetch_net.rs` 的安全 HTTP 客户端（禁重定向 + 禁内网 SSRF）。
+
+7. **Q02-07（A11 原生回收站恒为空 + E01 传参颠倒 + E03 相对路径导出必败与任意文件读 + F05 迁移丢数据）**
+   - **位置**：`src-tauri/src/repo/conversation.rs:65-80`（未暴露 `conversation_list_trash`）；`src/features/artifact/image.tsx:72-76`（`title` 与 `candidateId` 颠倒）；`src-tauri/src/commands/sheet.rs:175`（任意路径读）与 `src/features/artifact/sheet.tsx:86-93`（传相对路径导出）；`src-tauri/src/backup/project_transfer.rs:287-395`（导入丢弃画布/流程/附件/来源/落盘大作品）
+   - **复现**：按上述位置直接操作或单测即可 100% 复现。
+   - **影响**：回收站不可恢复、图片候选无法采用、表格无法原生导出且存在任意文件读漏洞、项目迁移丢失核心资产。
+   - **修复条件**：注册 `conversation_list_trash` 并在 `sidebar.tsx` 加载回收站与原项目已删时的目标项目选择器；修正 `image.tsx` 传参顺序；`sheet_import_file` 禁用任意路径直读（仅接受 Base64/字节流或经路径授权的对话附件）且 `sheet.tsx` 导出前调用 `artifactPickExportPath`；补全 `project_transfer.rs` 对画布、流程、附件、来源、版本元数据及落盘大文件的完整导出/重映射导入与逐项回归测试。
+
+#### P1 · 核心业务断链、假实现与 UI 缺陷
+
+8. **Q02-08（E04 Python 分析未执行 Python 沙箱）**
+   - **位置**：`src-tauri/src/commands/sheet.rs:454-482`
+   - **影响**：用户 Python 脚本从未在 Wasmtime 隔离沙箱执行，违背 E04 规格。
+   - **修复条件**：接入 `crate::compute` 执行授权选区副本的真实 Python 脚本，支持超时强制终止且原表不变，并用真实脚本/超时用例断言。
+
+9. **Q02-09（B02 / B06 / D01 / D02 / D03 / F03 核心运行链路未接入真实 Runtime / ProviderAdapter）**
+   - **位置**：`workspace_b.rs:92-128`（B02 无模型调用）、`runtime.rs`（未按 `parent_message_id` 装配、未消费 `conversation_context_items`/`context_summaries`、未接入 `task_routing_rules`）、`workspace_d.rs:286-375`（D02 硬编码 OpenAI 协议/传 UUID/假综合）、`workspace_f.rs:463-570`（F03 仅字符串替换未执行步骤工具）、`routing.tsx:66`（渲染 `[object Object]` 且无备用模型选择）
+   - **修复条件**：统一经 `ProviderAdapter` 与 `runtime.rs` 贯通 B02 分支重答与父链上下文、B06 固定/排除/超限阻断、D01 按任务选模与 429 获准备用切换、D02 多协议并行与真实模型综合、F03 真实步骤工具调度与检查点续跑；修复 `routing.tsx` 状态展示与备用模型多选配置。
+
+10. **Q02-10（A04/A05/A06/A08/A10/C01–C03/E02/E06/F01/F02/F08 交互与导出闭环缺陷）**
+    - **位置**：`artifact-renderer.tsx:180-270`（主面板 HTML 缺视口/主题工具栏）；`artifact-panel.tsx:661-681`（PNG 拒 `html`/`image`、PDF 拒 `slides`/`html`）；`App.tsx:222,421`（A08 重绑快捷键未生效）；`repo/conversation.rs:495-502`（A10 批量导出未写文件）；`workspace_c.rs:205-260`（C03 非事务批处理）；`commands/image.rs:58-169` & `image.tsx:148-168`（E02 PNG 反滤波缺失、假蒙版/假抠图、无裁剪与对比视图）；`export/slides.rs`（E06 缺 OOXML `slideN.xml.rels`/母版）；`board.tsx`（F01 非画布坐标系且无连线/框选）；`workspace_f.rs:265`（F02 SQL 缺 `source_artifact_id` 过滤）；`sync.tsx` & `commands/sync.rs`（F08 无项目选择、无拉取与本地冲突副本、随机 `objectId` 无法去重）。
+    - **修复条件**：逐项按 `spec.md` 与 `plan.md` 补齐真实交互与后端副作用，避免仅以参数透传或状态文本替代真实功能。
+
+#### P2 · 测试质量与验证证据补齐
+
+11. **Q02-11（替换 37 份纯静态源码扫描前端测试与 10+ 处 Rust `include_str!` 自检）**
+    - **位置**：`tests/A02.test.ts`–`tests/F08.test.ts`（除 A01/A04/A05/A08/C01/C04 外的 37 份测试）及上述 10 处 Rust `#[cfg(test)]` 模块。
+    - **修复条件**：将所有源码字符串匹配替换为真实组件/状态/SQLite/IPC/本地回环行为断言，覆盖 6 组扩展用例（正常幂等、取消并发失败、重启持久化、0021/0022/0030 迁移回退、离线 0-hit、越权拒绝），完成后重新提交独立 Q02 复审。

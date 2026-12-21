@@ -1788,8 +1788,43 @@ export function createMockApi(): Api {
     const approvalId = id()
     const toolName = plan.operation === 'create' ? 'artifact.create' : 'artifact.update'
 
+    await new Promise((r) => setTimeout(r, 80))
+    if (flag.cancelled) {
+      msg.status = 'cancelled'
+      inflight.delete(requestId)
+      onEvent({ type: 'done' })
+      return
+    }
+    onEvent({
+      type: 'toolStatus',
+      callId,
+      toolName,
+      status: 'preparing',
+      summary: '正在准备调用参数，稍后确认授权',
+      sideEffectCommitted: false,
+      outcomeUncertain: false,
+      artifactId: null,
+      artifactVersionId: null,
+      artifactTitle: null,
+      artifactType: null,
+      artifactOperation: plan.operation,
+    })
     await new Promise((r) => setTimeout(r, 120))
     if (flag.cancelled) {
+      onEvent({
+        type: 'toolStatus',
+        callId,
+        toolName,
+        status: 'cancelled',
+        summary: '已取消工具调用',
+        sideEffectCommitted: false,
+        outcomeUncertain: false,
+        artifactId: null,
+        artifactVersionId: null,
+        artifactTitle: null,
+        artifactType: null,
+        artifactOperation: plan.operation,
+      })
       msg.status = 'cancelled'
       inflight.delete(requestId)
       onEvent({ type: 'done' })
@@ -1843,6 +1878,29 @@ export function createMockApi(): Api {
       msg.content = '已按你的选择取消创建或修改作品。需要的话可以告诉我具体调整方式。'
       onEvent({ type: 'delta', text: msg.content })
       msg.status = 'done'
+      inflight.delete(requestId)
+      onEvent({ type: 'done' })
+      return
+    }
+
+    const runningSummary = {
+      callId,
+      toolName,
+      status: 'running' as const,
+      summary: plan.operation === 'create' ? '正在创建作品…' : '正在更新作品…',
+      sideEffectCommitted: false,
+      outcomeUncertain: false,
+      artifactId: null,
+      artifactVersionId: null,
+      artifactTitle: plan.title,
+      artifactType: plan.operation === 'create' ? plan.artifactType : null,
+      artifactOperation: plan.operation,
+    }
+    msg.toolCalls = [...msg.toolCalls.filter((c) => c.callId !== callId), runningSummary]
+    onEvent({ type: 'toolStatus', ...runningSummary })
+    await new Promise((r) => setTimeout(r, 120))
+    if (flag.cancelled) {
+      msg.status = 'cancelled'
       inflight.delete(requestId)
       onEvent({ type: 'done' })
       return

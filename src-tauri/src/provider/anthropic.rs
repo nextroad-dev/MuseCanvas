@@ -255,31 +255,40 @@ impl SseHandler for AnthropicStream {
                 Ok(Flow::default())
             }
             "content_block_start" => {
+                let mut flow = Flow::default();
                 if self.track_tools {
                     let index = v.get("index").and_then(Value::as_u64).unwrap_or(0);
                     if let Some(block) = v.get("content_block").filter(|block| block.is_object()) {
                         self.blocks.insert(index, block.clone());
                         if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                            let id = block
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned();
+                            let name = block
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned();
+                            if !id.is_empty() && !name.is_empty() {
+                                flow.chunks.push(StreamChunk::ToolCallStart {
+                                    id: id.clone(),
+                                    name: name.clone(),
+                                });
+                            }
                             self.partial_calls.insert(
                                 index,
                                 PartialCall {
-                                    id: block
-                                        .get("id")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or_default()
-                                        .to_owned(),
-                                    name: block
-                                        .get("name")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or_default()
-                                        .to_owned(),
+                                    id,
+                                    name,
                                     arguments: String::new(),
                                 },
                             );
                         }
                     }
                 }
-                Ok(Flow::default())
+                Ok(flow)
             }
             "content_block_delta" => {
                 let delta = v.get("delta");
@@ -585,5 +594,41 @@ mod tests {
     fn encodes_query_values() {
         assert_eq!(encode_query("claude-3.5_x~"), "claude-3.5_x~");
         assert_eq!(encode_query("a b/c"), "a%20b%2Fc");
+    }
+
+    #[test]
+    fn anthropic_stream_emits_tool_call_start_on_content_block_start() {
+        let mut handler = AnthropicStream {
+            usage: None,
+            blocks: BTreeMap::new(),
+            partial_calls: BTreeMap::new(),
+            finish_reason: None,
+            continuation: Arc::new(Mutex::new(None)),
+            track_tools: true,
+            emit_reasoning: false,
+        };
+        let started = handler
+            .on_event(SseEvent {
+                event: Some("content_block_start".into()),
+                data: json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": "toolu_1",
+                        "name": "mc_python_exec",
+                        "input": {}
+                    }
+                })
+                .to_string(),
+            })
+            .unwrap();
+        assert_eq!(
+            started.chunks,
+            vec![StreamChunk::ToolCallStart {
+                id: "toolu_1".into(),
+                name: "mc_python_exec".into(),
+            }]
+        );
     }
 }

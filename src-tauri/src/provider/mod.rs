@@ -163,6 +163,7 @@ pub struct ProviderConfig {
 pub enum StreamChunk {
     Delta(String),
     ReasoningDelta(String),
+    ToolCallStart { id: String, name: String },
     ToolCall(ToolCall),
     TurnComplete(TurnFinishReason),
     Usage(Usage),

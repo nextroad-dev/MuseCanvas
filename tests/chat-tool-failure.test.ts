@@ -3,12 +3,16 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { ChatEvent, ComputeResultDetail, Conversation, Message, Model, Provider, ToolCallSummary } from '@/lib/contract'
 import {
+  friendlyToolLabel,
   hasVisibleMessageContent,
   isActiveArtifactDraft,
+  isActiveToolCall,
   isProminentToolCall,
   isSupersededArtifactFailure,
   resolveMessageBlocks,
   shouldRenderToolCallBlock,
+  toolActiveDetail,
+  toolActiveHeading,
   toolStatusLabel,
   toolSummaryText,
 } from '@/features/chat/message-blocks'
@@ -555,5 +559,122 @@ describe('tool status continuity across state transitions (defect 3 regression)'
     expect(raceCall?.summary).toBe('已检索 3 条结果')
 
     capturedOnEvent!({ type: 'done' })
+  })
+
+  it('exits unknown waiting state immediately on preparing toolStatus, formats active tool labels/MCP names, and cleans up dangling preparing calls on error', async () => {
+    const preparingSearch = makeToolCall({
+      callId: 'c-prep-1',
+      toolName: 'web.search',
+      status: 'preparing',
+      summary: '正在准备联网检索…',
+    })
+    const blocks: Message['blocks'] = [{ type: 'toolCall', callId: 'c-prep-1' }]
+    expect(hasVisibleMessageContent(blocks, new Map([['c-prep-1', preparingSearch]]), [preparingSearch], new Set())).toBe(true)
+    expect(isActiveToolCall(preparingSearch, false)).toBe(true)
+    expect(isProminentToolCall(preparingSearch)).toBe(true)
+    expect(toolStatusLabel(preparingSearch)).toBe('准备中')
+    expect(toolActiveHeading(preparingSearch)).toBe('正在使用 联网检索')
+    expect(toolActiveDetail(preparingSearch)).toBe('')
+
+    const preparingAsk = makeToolCall({
+      callId: 'c-prep-ask',
+      toolName: 'web.search',
+      status: 'preparing',
+      summary: '正在准备调用参数，稍后确认授权',
+    })
+    expect(toolActiveHeading(preparingAsk)).toBe('正在准备 联网检索')
+    expect(toolActiveDetail(preparingAsk)).toBe('正在准备调用参数，稍后确认授权')
+
+    const runningMcp = makeToolCall({
+      callId: 'c-mcp-1',
+      toolName: 'mcp.deadbeef12345678.feedface87654321',
+      toolDisplayName: 'Docs Server / search_docs',
+      status: 'running',
+      summary: '正在调用外部工具…',
+    })
+    expect(friendlyToolLabel(runningMcp.toolName, runningMcp.toolDisplayName)).toBe('Docs Server / search_docs')
+    expect(friendlyToolLabel(runningMcp.toolName, null)).toBe('外部工具')
+    expect(toolActiveHeading(runningMcp)).toBe('正在使用 Docs Server / search_docs')
+    expect(toolActiveDetail(runningMcp)).toBe('正在调用外部工具…')
+
+    const convId = `tool-prep-cleanup-${Date.now()}`
+    const provider: Provider = {
+      id: 'prep-prov-1',
+      presetId: null,
+      name: 'Prep Prov',
+      protocol: 'openai-chat',
+      baseUrl: 'https://example.invalid/v1',
+      authMode: 'api-key',
+      accountMeta: null,
+      enabled: true,
+      hasKey: true,
+      createdAt: 1,
+    }
+    const model: Model = {
+      id: 'prep-model-1',
+      providerId: provider.id,
+      remoteId: 'prep-model',
+      name: 'Prep Model',
+    }
+    const conv: Conversation = {
+      id: convId,
+      title: '准备态收敛测试',
+      projectId: null,
+      systemPromptMode: 'inherit',
+      systemPromptOverride: null,
+      contextBudgetTokens: null,
+      preferredModelId: model.id,
+      toolApprovalPolicy: 'allow',
+      webSearchEnabled: true,
+      createdAt: 1,
+      updatedAt: 1,
+    }
+    let capturedOnEvent: ((e: ChatEvent) => void) | null = null
+    __setStoreApiForTest({
+      conversationList: async () => [conv],
+      messageList: async () => [],
+      providerList: async () => [provider],
+      modelList: async () => [model],
+      memoryProposalList: async () => [],
+      taskProgressList: async () => [],
+      chatSend: async (_cid, _mid, _content, _thinking, onEvent) => {
+        capturedOnEvent = onEvent
+        return {
+          requestId: 'req-prep-1',
+          userMessageId: 'u-prep-1',
+          assistantMessageId: 'a-prep-1',
+        }
+      },
+    })
+    await loadProviders()
+    await loadConversations()
+    selectConversation(convId)
+    selectModel(model.id)
+
+    await send('帮我查资料')
+    capturedOnEvent!({
+      type: 'toolStatus',
+      callId: 'c-dangling',
+      toolName: 'mcp.deadbeef.feedface',
+      toolDisplayName: 'Docs / query',
+      status: 'preparing',
+      summary: '正在准备调用外部工具…',
+      sideEffectCommitted: false,
+      outcomeUncertain: false,
+      artifactId: null,
+      artifactVersionId: null,
+      artifactTitle: null,
+      artifactType: null,
+      artifactOperation: null,
+    })
+    const liveMsg = getState().messages[convId]?.find((m) => m.id === 'a-prep-1')
+    expect(liveMsg?.toolCalls[0]?.status).toBe('preparing')
+    expect(liveMsg?.toolCalls[0]?.toolDisplayName).toBe('Docs / query')
+
+    // Stream errors without a backend cleanup event -> store must still finalize preparing call.
+    capturedOnEvent!({ type: 'error', error: { kind: 'network', message: 'connection dropped' } })
+    const erroredMsg = getState().messages[convId]?.find((m) => m.id === 'a-prep-1')
+    expect(erroredMsg?.toolCalls[0]?.status).toBe('failed')
+    expect(erroredMsg?.toolCalls[0]?.sideEffectCommitted).toBe(false)
   })
 })

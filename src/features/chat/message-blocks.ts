@@ -12,6 +12,70 @@ export function isArtifactToolName(toolName: string | null | undefined): boolean
   return typeof toolName === 'string' && toolName.startsWith('artifact.')
 }
 
+export function friendlyToolLabel(
+  name: string | null | undefined,
+  displayName?: string | null,
+): string {
+  const custom = safeString(displayName).trim()
+  if (custom.length > 0) return custom
+  switch (name) {
+    case 'artifact.create': return '创建作品'
+    case 'artifact.patch': return '编排作品'
+    case 'artifact.commit': return '保存作品修改'
+    case 'artifact.update': return '更新作品'
+    case 'artifact.read': return '读取作品'
+    case 'artifact.list': return '查看作品列表'
+    case 'artifact.guide': return '作品使用指南'
+    case 'web.search': return '联网检索'
+    case 'web.fetch': return '读取网页'
+    case 'web.browse': return '内部浏览器'
+    case 'python.exec': return 'Python 计算'
+    case 'memory.propose': return '记忆整理'
+    case 'attachment.read_authorized': return '读取附件'
+    case 'task.plan': return '规划任务'
+    case 'task.update': return '更新任务进度'
+    default: {
+      const raw = safeString(name).trim()
+      if (!raw) return '工具'
+      if (raw.startsWith('mcp.')) return '外部工具'
+      return raw
+    }
+  }
+}
+
+export function isActiveToolCall(call: ToolCallSummary, isActiveDraft = false): boolean {
+  return call.status === 'preparing' || call.status === 'running' || isActiveDraft
+}
+
+export function toolActiveHeading(call: ToolCallSummary, isActiveDraft = false): string {
+  const label = friendlyToolLabel(call.toolName, call.toolDisplayName)
+  if (isActiveDraft) return '正在编排作品'
+  if (call.status === 'preparing') {
+    const summary = safeString(call.summary)
+    if (summary.includes('确认授权')) return `正在准备 ${label}`
+    return `正在使用 ${label}`
+  }
+  if (call.status === 'running') {
+    return `正在使用 ${label}`
+  }
+  return `${toolStatusLabel(call, isActiveDraft)} · ${label}`
+}
+
+export function toolActiveDetail(call: ToolCallSummary, isActiveDraft = false): string {
+  const text = toolSummaryText(call, isActiveDraft).trim()
+  if (!text) return ''
+  const label = friendlyToolLabel(call.toolName, call.toolDisplayName)
+  const normalized = text.replace(/[….\s]/g, '')
+  if (
+    normalized === `正在${label}` ||
+    normalized === `正在使用${label}` ||
+    normalized === `正在准备${label}`
+  ) {
+    return ''
+  }
+  return text
+}
+
 export function resolveMessageBlocks(m: Message): MessageBlock[] {
   const toolCalls = safeToolCalls(m.toolCalls)
   if (Array.isArray(m.blocks) && m.blocks.length > 0) {
@@ -136,6 +200,7 @@ export function isActiveArtifactDraft(
 export function isProminentToolCall(call: ToolCallSummary): boolean {
   return (
     call.outcomeUncertain ||
+    call.status === 'preparing' ||
     call.status === 'awaitingApproval' ||
     call.status === 'running' ||
     call.status === 'failed' ||
@@ -166,8 +231,9 @@ export function toolStatusLabel(call: ToolCallSummary, isActiveDraft = false): s
   }
   if (call.outcomeUncertain) return '结果不确定'
   switch (call.status) {
+    case 'preparing': return '准备中'
     case 'awaitingApproval': return '等待授权'
-    case 'running': return '执行中'
+    case 'running': return '使用中'
     case 'completed': return '已完成'
     case 'rejected': return '已拒绝'
     case 'failed': return '失败'

@@ -231,6 +231,8 @@ struct PartialToolCall {
     id: String,
     name: String,
     arguments: String,
+    announced_id: String,
+    announced_name: String,
 }
 
 fn merge_stream_identifier(slot: &mut String, incoming: &str) {
@@ -368,6 +370,18 @@ impl SseHandler for OpenAiStream {
                             {
                                 partial.arguments.push_str(arguments);
                             }
+                        }
+                        if !partial.id.is_empty()
+                            && !partial.name.is_empty()
+                            && (partial.announced_id != partial.id
+                                || partial.announced_name != partial.name)
+                        {
+                            partial.announced_id = partial.id.clone();
+                            partial.announced_name = partial.name.clone();
+                            flow.chunks.push(StreamChunk::ToolCallStart {
+                                id: partial.id.clone(),
+                                name: partial.name.clone(),
+                            });
                         }
                     }
                 }
@@ -514,16 +528,24 @@ mod stream_tests {
             ..Default::default()
         };
         // Gateway repeats full id & name on every delta chunk and ends with finish_reason="stop".
-        handler
+        let first = handler
             .on_event(sse(json!({
                 "choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_1", "function": {"name": "mc_web_search", "arguments": "{\"query\":"}}]}, "finish_reason": null}]
             })))
             .unwrap();
-        handler
+        assert_eq!(
+            first.chunks,
+            vec![StreamChunk::ToolCallStart {
+                id: "call_1".into(),
+                name: "mc_web_search".into(),
+            }]
+        );
+        let second = handler
             .on_event(sse(json!({
                 "choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_1", "function": {"name": "mc_web_search", "arguments": "\"rust\"}"}}]}, "finish_reason": "stop"}]
             })))
             .unwrap();
+        assert!(second.chunks.is_empty());
         let chunks = handler.on_end();
         assert_eq!(
             chunks,

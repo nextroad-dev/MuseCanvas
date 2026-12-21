@@ -1919,13 +1919,38 @@ function appendToolCallBlock(blocks: MessageBlock[] | undefined, callId: string)
 function upsertToolCall(message: Message, summary: ToolCallSummary): Message {
   const currentCalls = Array.isArray(message.toolCalls) ? message.toolCalls : []
   const previous = currentCalls.find((call) => call.callId === summary.callId)
+  const merged: ToolCallSummary = {
+    ...summary,
+    toolDisplayName: summary.toolDisplayName ?? previous?.toolDisplayName ?? null,
+  }
   return {
     ...message,
     toolCalls: previous
-      ? currentCalls.map((call) => call.callId === summary.callId ? summary : call)
-      : [...currentCalls, summary],
+      ? currentCalls.map((call) => call.callId === summary.callId ? merged : call)
+      : [...currentCalls, merged],
     blocks: appendToolCallBlock(message.blocks, summary.callId),
   }
+}
+
+function finalizePreparingToolCalls(
+  toolCalls: readonly ToolCallSummary[] | undefined,
+  terminalStatus: 'failed' | 'cancelled',
+  fallbackSummary: string,
+): ToolCallSummary[] | undefined {
+  if (!Array.isArray(toolCalls) || !toolCalls.some((call) => call.status === 'preparing')) {
+    return undefined
+  }
+  return toolCalls.map((call) =>
+    call.status === 'preparing'
+      ? {
+          ...call,
+          status: terminalStatus,
+          summary: fallbackSummary,
+          sideEffectCommitted: false,
+          outcomeUncertain: false,
+        }
+      : call,
+  )
 }
 
 function eventHandler(conversationId: string, ref: { id: string }, lifecycle: ConversationLifecycle) {
@@ -1954,6 +1979,7 @@ function eventHandler(conversationId: string, ref: { id: string }, lifecycle: Co
         const summary: ToolCallSummary = {
           callId: e.callId,
           toolName: e.toolName,
+          toolDisplayName: e.toolName.startsWith('mcp.') && e.target.trim().length > 0 ? e.target.trim() : null,
           status: 'awaitingApproval',
           summary: '等待授权',
           sideEffectCommitted: false,
@@ -1986,6 +2012,7 @@ function eventHandler(conversationId: string, ref: { id: string }, lifecycle: Co
         const summary: ToolCallSummary = {
           callId: e.callId,
           toolName: e.toolName,
+          toolDisplayName: e.toolDisplayName ?? null,
           status: e.status,
           summary: e.summary,
           sideEffectCommitted: e.sideEffectCommitted,
@@ -2098,14 +2125,31 @@ function eventHandler(conversationId: string, ref: { id: string }, lifecycle: Co
         }))
         break
       case 'error':
-        patchMessage(conversationId, mid, () => ({ status: 'error', error: e.error }))
+        patchMessage(conversationId, mid, (m) => {
+          const toolCalls = finalizePreparingToolCalls(m.toolCalls, 'failed', '工具调用生成中断')
+          return toolCalls
+            ? { status: 'error', error: e.error, toolCalls }
+            : { status: 'error', error: e.error }
+        })
         finish(conversationId, mid, lifecycle)
         break
       case 'done': {
         const cancelled = state.inflight[mid]?.cancelRequested
-        patchMessage(conversationId, mid, (m) =>
-          m.status === 'error' || m.status === 'cancelled' ? {} : { status: cancelled ? 'cancelled' : 'done' },
-        )
+        patchMessage(conversationId, mid, (m) => {
+          const toolCalls = finalizePreparingToolCalls(
+            m.toolCalls,
+            'cancelled',
+            cancelled ? '已取消工具调用' : '未继续执行该工具',
+          )
+          const nextStatus =
+            m.status === 'error' || m.status === 'cancelled'
+              ? undefined
+              : (cancelled ? 'cancelled' : 'done')
+          if (nextStatus && toolCalls) return { status: nextStatus, toolCalls }
+          if (nextStatus) return { status: nextStatus }
+          if (toolCalls) return { toolCalls }
+          return {}
+        })
         finish(conversationId, mid, lifecycle)
         break
       }

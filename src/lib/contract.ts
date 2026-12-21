@@ -469,11 +469,12 @@ export interface Usage {
   tps?: number | null
 }
 
-export type ToolCallStatus = 'awaitingApproval' | 'running' | 'completed' | 'rejected' | 'failed' | 'cancelled'
+export type ToolCallStatus = 'preparing' | 'awaitingApproval' | 'running' | 'completed' | 'rejected' | 'failed' | 'cancelled'
 
 export interface ToolCallSummary {
   callId: string
   toolName: string
+  toolDisplayName?: string | null
   status: ToolCallStatus
   summary: string
   sideEffectCommitted: boolean
@@ -776,6 +777,7 @@ export type ChatEvent =
       type: 'toolStatus'
       callId: string
       toolName: string
+      toolDisplayName?: string | null
       status: ToolCallStatus
       summary: string
       sideEffectCommitted: boolean

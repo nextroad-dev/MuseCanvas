@@ -5,18 +5,28 @@ import {
   ArrowDownIcon,
   ArrowUUpLeftIcon,
   ArrowUpIcon,
+  BookOpenIcon,
+  BrainIcon,
+  CanvasIcon,
   CaretRightIcon,
   CheckIcon,
+  CircleNotchIcon,
   CopyIcon,
+  FileTextIcon,
   GearSixIcon,
   GlobeIcon,
   LinkSimpleIcon,
+  ListBulletsIcon,
+  MonitorIcon,
+  PaperclipIcon,
   PencilSimpleIcon,
+  PlugIcon,
   ShieldCheckIcon,
   ShieldSlashIcon,
   SquaresFourIcon,
   StopIcon,
   TelescopeIcon,
+  TerminalWindowIcon,
   ToolboxIcon,
   WarningCircleIcon,
   WrenchIcon,
@@ -129,14 +139,18 @@ import {
 } from './auto-scroll'
 import { MarkdownView } from './markdown'
 import {
+  friendlyToolLabel,
   hasVisibleMessageContent,
   isActiveArtifactDraft,
+  isActiveToolCall,
   isArtifactToolName,
   isProminentToolCall,
   resolveMessageBlocks,
   safeString,
   safeToolCalls,
   shouldRenderToolCallBlock,
+  toolActiveDetail,
+  toolActiveHeading,
   toolStatusLabel,
   toolSummaryText,
 } from './message-blocks'
@@ -342,7 +356,9 @@ export function ChatPane({
     if (researchProgress?.stage === 'searching') return true
     if (!liveMessage) return false
     return safeToolCalls(liveMessage.toolCalls).some(
-      (call) => call.status === 'running' && call.toolName.toLowerCase().includes('search'),
+      (call) =>
+        (call.status === 'preparing' || call.status === 'running') &&
+        call.toolName.toLowerCase().includes('search'),
     )
   }, [researchProgress?.stage, liveMessage])
 
@@ -2559,6 +2575,17 @@ function AssistantMessageItem({
   )
   const interrupted = isInterruptedAssistantMessage(m, live)
   const waiting = live && !hasVisibleBlock
+  const hasActiveTool = useMemo(
+    () => toolCalls.some((call) => isActiveToolCall(call, isActiveArtifactDraft(call, toolCalls, live))),
+    [toolCalls, live],
+  )
+  const lastBlock = blocks.length > 0 ? blocks[blocks.length - 1] : null
+  const showPostToolContinuation =
+    live &&
+    !waiting &&
+    approvals.length === 0 &&
+    !hasActiveTool &&
+    lastBlock?.type === 'toolCall'
   const committedArtifactCalls = toolCalls.filter(
     (call) =>
       call.status === 'completed' &&
@@ -2673,9 +2700,11 @@ function AssistantMessageItem({
           const call = toolCallById.get(block.callId)
           if (!call || !shouldRenderToolCallBlock(call, blocks, idx, toolCalls, false)) return null
           const isActiveDraft = isActiveArtifactDraft(call, toolCalls, live)
+          const isActive = live && isActiveToolCall(call, isActiveDraft)
           const isProminent = isProminentToolCall(call) || isActiveDraft
           const hasArtifactAction = Boolean(call.artifactId && call.sideEffectCommitted && onOpenWorkspace)
           const summaryText = toolSummaryText(call, isActiveDraft).trim()
+          const activeDetailText = isActive ? toolActiveDetail(call, isActiveDraft) : ''
           const isCompleted =
             call.status === 'completed' &&
             !call.outcomeUncertain &&
@@ -2719,7 +2748,13 @@ function AssistantMessageItem({
                     aria-hidden="true"
                     className={cn(
                       'pointer-events-none absolute top-2 left-1 h-1.5 w-1.5 rounded-pill',
-                      isWarn ? 'bg-warning' : isCompleted ? 'bg-accent/70' : 'bg-border-control',
+                      isWarn
+                        ? 'bg-warning'
+                        : isActive
+                          ? 'bg-accent motion-typing-dot'
+                          : isCompleted
+                            ? 'bg-accent/70'
+                            : 'bg-border-control',
                     )}
                   />
                 </>
@@ -2729,6 +2764,26 @@ function AssistantMessageItem({
                   <span className="inline-flex min-w-0 items-center gap-1.5 text-muted-foreground">
                     <CheckIcon className={cn(iconSize.xs, 'shrink-0 text-accent')} aria-hidden="true" />
                     <span className="min-w-0 break-words">{summaryText}</span>
+                  </span>
+                ) : isActive ? (
+                  <span
+                    role="status"
+                    aria-live="polite"
+                    className="inline-flex min-w-0 flex-wrap items-center gap-1.5 rounded-control bg-tonal px-2.5 py-1 text-foreground"
+                  >
+                    <ToolGlyph
+                      toolName={call.toolName}
+                      active
+                      className={cn(iconSize.xs, 'shrink-0 text-accent')}
+                    />
+                    <span className="font-medium">{toolActiveHeading(call, isActiveDraft)}</span>
+                    {activeDetailText && (
+                      <span className="min-w-0 break-words text-muted-foreground">· {activeDetailText}</span>
+                    )}
+                    <CircleNotchIcon
+                      className={cn(iconSize.xs, 'shrink-0 text-muted-foreground motion-spin')}
+                      aria-hidden="true"
+                    />
                   </span>
                 ) : (
                   <>
@@ -2743,9 +2798,9 @@ function AssistantMessageItem({
                             : 'text-muted-foreground',
                       )}
                     >
-                      <WrenchIcon className={cn(iconSize.xs, 'shrink-0')} aria-hidden="true" />
+                      <ToolGlyph toolName={call.toolName} className={cn(iconSize.xs, 'shrink-0')} />
                       <span>
-                        {toolStatusLabel(call, isActiveDraft)} · {friendlyToolLabel(call.toolName)}
+                        {toolStatusLabel(call, isActiveDraft)} · {friendlyToolLabel(call.toolName, call.toolDisplayName)}
                       </span>
                     </span>
                     {summaryText && <span className="min-w-0 break-words">{summaryText}</span>}
@@ -2786,6 +2841,18 @@ function AssistantMessageItem({
             </div>
           )
         })
+      )}
+
+      {showPostToolContinuation && (
+        <div className="flex h-6 items-center gap-1.5 pl-0.5" role="status" aria-label="正在整理回复">
+          {[0, 1, 2].map((i) => (
+            <span
+              key={i}
+              className="motion-typing-dot h-1.5 w-1.5 rounded-pill bg-muted-foreground"
+              style={{ animationDelay: `${i * 140}ms` }}
+            />
+          ))}
+        </div>
       )}
 
       {m.status === 'error' && (
@@ -2927,24 +2994,51 @@ function artifactTypeShortLabel(type: Message['toolCalls'][number]['artifactType
   }
 }
 
-function friendlyToolLabel(name: string | null | undefined): string {
-  switch (name) {
-    case 'artifact.create': return '创建作品'
-    case 'artifact.patch': return '编排作品'
-    case 'artifact.commit': return '保存作品修改'
-    case 'artifact.update': return '更新作品'
-    case 'artifact.read': return '读取作品'
-    case 'artifact.list': return '查看作品列表'
-    case 'artifact.guide': return '阅读使用指南'
-    case 'web.search': return '联网检索'
-    case 'web.fetch': return '读取网页正文'
-    case 'web.browse': return '内部浏览器读取'
-    case 'python.exec': return 'Python 计算'
-    case 'memory.propose': return '整理记忆建议'
-    case 'attachment.read_authorized': return '读取已授权附件'
-    case 'task.plan': return '规划任务步骤'
-    case 'task.update': return '更新任务进度'
-    default: return safeString(name) || '工具'
+function ToolGlyph({
+  toolName,
+  active = false,
+  className,
+}: {
+  toolName: string | null | undefined
+  active?: boolean
+  className?: string
+}) {
+  if (toolName === 'web.search') {
+    return (
+      <span className={cn('inline-flex items-center justify-center', active && 'muse-searching')} aria-hidden="true">
+        <GlobeIcon className={className} />
+      </span>
+    )
+  }
+  switch (toolName) {
+    case 'web.fetch':
+      return <LinkSimpleIcon className={className} aria-hidden="true" />
+    case 'web.browse':
+      return <MonitorIcon className={className} aria-hidden="true" />
+    case 'python.exec':
+      return <TerminalWindowIcon className={className} aria-hidden="true" />
+    case 'artifact.create':
+    case 'artifact.patch':
+    case 'artifact.update':
+    case 'artifact.commit':
+      return <CanvasIcon className={className} aria-hidden="true" />
+    case 'artifact.guide':
+      return <BookOpenIcon className={className} aria-hidden="true" />
+    case 'artifact.read':
+    case 'artifact.list':
+      return <FileTextIcon className={className} aria-hidden="true" />
+    case 'memory.propose':
+      return <BrainIcon className={className} aria-hidden="true" />
+    case 'task.plan':
+    case 'task.update':
+      return <ListBulletsIcon className={className} aria-hidden="true" />
+    case 'attachment.read_authorized':
+      return <PaperclipIcon className={className} aria-hidden="true" />
+    default:
+      if (typeof toolName === 'string' && toolName.startsWith('mcp.')) {
+        return <PlugIcon className={className} aria-hidden="true" />
+      }
+      return <WrenchIcon className={className} aria-hidden="true" />
   }
 }
 
@@ -2977,7 +3071,11 @@ function ToolApprovalCard({
     >
       <div>
         <h3 className="font-medium text-foreground">
-          {event.headline ?? `需要授权：${friendlyToolLabel(event.toolName)}`}
+          {event.headline ??
+            `需要授权：${friendlyToolLabel(
+              event.toolName,
+              event.toolName.startsWith('mcp.') ? event.target : null,
+            )}`}
         </h3>
         {event.recipient && (
           <p className="mt-1 text-xs text-muted-foreground">接收方：{event.recipient}</p>

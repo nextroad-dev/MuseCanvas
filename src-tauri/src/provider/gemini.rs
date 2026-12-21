@@ -257,6 +257,7 @@ struct PartialFunctionCall {
     id: String,
     name: String,
     arguments: String,
+    announced: bool,
 }
 
 struct GeminiStream {
@@ -366,12 +367,26 @@ impl SseHandler for GeminiStream {
                                 .map(str::to_owned)
                                 .or_else(|| self.calls.get(&part_index).map(|call| call.id.clone()))
                                 .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+                            let already_announced = self
+                                .calls
+                                .get(&part_index)
+                                .is_some_and(|call| call.announced && call.id == id && call.name == name);
+                            let announced = if !id.is_empty() && !name.is_empty() && !already_announced {
+                                flow.chunks.push(StreamChunk::ToolCallStart {
+                                    id: id.clone(),
+                                    name: name.clone(),
+                                });
+                                true
+                            } else {
+                                already_announced
+                            };
                             self.calls.insert(
                                 part_index,
                                 PartialFunctionCall {
                                     id,
                                     name,
                                     arguments: arguments.to_string(),
+                                    announced,
                                 },
                             );
                             if let Some(content) = candidate.get("content") {
@@ -589,5 +604,56 @@ impl ProviderAdapter for GeminiAdapter {
             }
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    #[test]
+    fn gemini_stream_emits_tool_call_start_with_matching_call_id() {
+        let mut handler = GeminiStream {
+            usage: None,
+            continuation: Arc::new(Mutex::new(None)),
+            track_tools: true,
+            emit_reasoning: false,
+            calls: BTreeMap::new(),
+            candidate_content: None,
+            finish_reason: None,
+        };
+        let flow = handler
+            .on_event(SseEvent {
+                event: None,
+                data: json!({
+                    "candidates": [{
+                        "index": 0,
+                        "content": {
+                            "role": "model",
+                            "parts": [{
+                                "functionCall": {
+                                    "name": "mc_web_fetch",
+                                    "args": { "url": "https://example.com" }
+                                }
+                            }]
+                        }
+                    }]
+                })
+                .to_string(),
+            })
+            .unwrap();
+        let start_id = match flow.chunks.as_slice() {
+            [StreamChunk::ToolCallStart { id, name }] => {
+                assert_eq!(name, "mc_web_fetch");
+                assert!(!id.is_empty());
+                id.clone()
+            }
+            other => panic!("expected ToolCallStart, got {other:?}"),
+        };
+        let end_chunks = handler.on_end();
+        assert!(matches!(
+            end_chunks.first(),
+            Some(StreamChunk::ToolCall(call)) if call.id == start_id && call.name == "mc_web_fetch"
+        ));
     }
 }

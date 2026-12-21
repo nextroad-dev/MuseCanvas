@@ -417,6 +417,7 @@ async fn probe_model(
                     }
                 }
                 crate::provider::StreamChunk::ReasoningDelta(_)
+                | crate::provider::StreamChunk::ToolCallStart { .. }
                 | crate::provider::StreamChunk::Usage(_) => {}
                 crate::provider::StreamChunk::ToolCall(_) => {
                     return Err(AppError::new(

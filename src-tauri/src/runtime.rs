@@ -2499,6 +2499,7 @@ where
             };
             let mut stream = initial;
             let mut turn_calls = Vec::new();
+            let mut announced_stream_calls: Vec<(String, String, Option<String>)> = Vec::new();
             let mut turn_text = String::new();
             let mut turn_usage = None;
             let mut finish_reason = None;
@@ -2556,13 +2557,88 @@ where
                             last_persist = Instant::now();
                         }
                     }
+                    Some(Ok(StreamChunk::ToolCallStart { id, name })) => {
+                        if id.trim().is_empty()
+                            || id.len() > 256
+                            || seen_call_ids.contains(&id)
+                            || announced_stream_calls
+                                .iter()
+                                .any(|(existing_id, _, _)| existing_id == &id)
+                        {
+                            continue;
+                        }
+                        if request.tools.is_empty() {
+                            continue;
+                        }
+                        let Some(runtime) = tool_runtime.as_ref() else {
+                            continue;
+                        };
+                        let resolved = runtime
+                            .registry
+                            .resolve_model_tool_name(&name)
+                            .ok()
+                            .filter(|registered| {
+                                runtime
+                                    .enabled_tools
+                                    .iter()
+                                    .any(|enabled| enabled == &registered.descriptor.name)
+                            });
+                        let Some(registered) = resolved else {
+                            continue;
+                        };
+                        if turn_first_token_at.is_none() {
+                            turn_first_token_at = Some(Instant::now());
+                        }
+                        let display_name = tool_display_name(&registered.descriptor);
+                        let preparing = ToolCallSummary {
+                            call_id: id.clone(),
+                            tool_name: registered.descriptor.name.clone(),
+                            tool_display_name: display_name.clone(),
+                            status: ToolCallStatus::Preparing,
+                            summary: tool_preparing_summary(
+                                &registered.descriptor.name,
+                                runtime.approval_policy,
+                            )
+                            .into(),
+                            side_effect_committed: false,
+                            outcome_uncertain: false,
+                            artifact_id: None,
+                            artifact_version_id: None,
+                            artifact_title: None,
+                            artifact_type: None,
+                            artifact_operation: None,
+                            compute_result: None,
+                        };
+                        announced_stream_calls.push((
+                            id,
+                            registered.descriptor.name.clone(),
+                            display_name,
+                        ));
+                        emit_tool_status(&mut emit, &preparing);
+                    }
                     Some(Ok(StreamChunk::Usage(usage))) => turn_usage = Some(usage),
                     Some(Ok(StreamChunk::ToolCall(call))) => turn_calls.push(call),
                     Some(Ok(StreamChunk::TurnComplete(reason))) => finish_reason = Some(reason),
-                    Some(Err(error)) => return Err(error),
+                    Some(Err(error)) => {
+                        finalize_announced_calls(
+                            &mut emit,
+                            &announced_stream_calls,
+                            &HashSet::new(),
+                            ToolCallStatus::Failed,
+                            "工具调用生成中断",
+                        );
+                        return Err(error);
+                    }
                 }
             }
             if cancel.is_cancelled() {
+                finalize_announced_calls(
+                    &mut emit,
+                    &announced_stream_calls,
+                    &HashSet::new(),
+                    ToolCallStatus::Cancelled,
+                    "已取消工具调用",
+                );
                 break;
             }
             let turn_finished_at = Instant::now();
@@ -2584,6 +2660,13 @@ where
                 emit(ChatEvent::Usage(merged));
             }
             if turn_calls.is_empty() {
+                finalize_announced_calls(
+                    &mut emit,
+                    &announced_stream_calls,
+                    &HashSet::new(),
+                    ToolCallStatus::Cancelled,
+                    "模型未继续发起该工具调用",
+                );
                 break;
             }
             if finish_reason != Some(TurnFinishReason::ToolCalls) {
@@ -2593,29 +2676,72 @@ where
                     ToolFailureCategory::ProtocolFinishReason,
                     false,
                 );
-                let message = if finish_reason == Some(TurnFinishReason::Length) {
-                    "provider truncated tool call arguments at max output length; no tool was executed"
+                let (message, user_summary) = if finish_reason == Some(TurnFinishReason::Length) {
+                    (
+                        "provider truncated tool call arguments at max output length; no tool was executed",
+                        "输出达到长度上限，工具调用未执行",
+                    )
                 } else {
-                    "provider returned tool calls without a complete tool-call finish reason"
+                    (
+                        "provider returned tool calls without a complete tool-call finish reason",
+                        "工具调用未完整结束，未执行",
+                    )
                 };
+                finalize_announced_calls(
+                    &mut emit,
+                    &announced_stream_calls,
+                    &HashSet::new(),
+                    ToolCallStatus::Failed,
+                    user_summary,
+                );
                 return Err(AppError::new(ErrorKind::Provider, message));
             }
             if request.tools.is_empty() || tool_runtime.is_none() {
+                finalize_announced_calls(
+                    &mut emit,
+                    &announced_stream_calls,
+                    &HashSet::new(),
+                    ToolCallStatus::Failed,
+                    "工具当前未启用",
+                );
                 return Err(AppError::new(
                     ErrorKind::Provider,
                     "provider requested a tool that is not enabled for this model and assistant",
                 ));
             }
             let runtime = tool_runtime.as_ref().expect("checked above");
+            let completed_turn_ids: HashSet<String> =
+                turn_calls.iter().map(|call| call.id.clone()).collect();
+            finalize_announced_calls(
+                &mut emit,
+                &announced_stream_calls,
+                &completed_turn_ids,
+                ToolCallStatus::Cancelled,
+                "模型未继续发起该工具调用",
+            );
             let mut validated: Vec<PreparedToolCall> = Vec::with_capacity(turn_calls.len());
             for mut call in turn_calls {
                 if call.id.trim().is_empty() || call.id.len() > 256 {
+                    finalize_announced_calls(
+                        &mut emit,
+                        &announced_stream_calls,
+                        &HashSet::new(),
+                        ToolCallStatus::Failed,
+                        "工具调用标识无效",
+                    );
                     return Err(AppError::new(
                         ErrorKind::Provider,
                         "provider returned an invalid tool-call id",
                     ));
                 }
                 if !seen_call_ids.insert(call.id.clone()) {
+                    finalize_announced_calls(
+                        &mut emit,
+                        &announced_stream_calls,
+                        &HashSet::new(),
+                        ToolCallStatus::Failed,
+                        "工具调用标识重复，未执行",
+                    );
                     return Err(AppError::new(
                         ErrorKind::Provider,
                         "provider returned a duplicate tool-call id; no tool was executed",
@@ -2773,6 +2899,7 @@ where
                         let summary = ToolCallSummary {
                             call_id: call.id.clone(),
                             tool_name: requested_name.clone(),
+                            tool_display_name: None,
                             status: ToolCallStatus::Failed,
                             summary: "请求了当前不可用的工具".into(),
                             side_effect_committed: false,
@@ -2834,6 +2961,7 @@ where
                 let mut summary = ToolCallSummary {
                     call_id: call.id.clone(),
                     tool_name: descriptor.name.clone(),
+                    tool_display_name: tool_display_name(descriptor),
                     status: ToolCallStatus::AwaitingApproval,
                     summary: "等待授权".into(),
                     side_effect_committed: false,
@@ -2974,7 +3102,7 @@ where
                         if descriptor.name == "python.exec" {
                             "已按会话策略自动允许，正在隔离沙箱中执行"
                         } else {
-                            "已按会话策略自动允许，正在执行"
+                            tool_running_summary(&descriptor.name)
                         }
                     }
                     ToolApprovalPolicy::Ask => {
@@ -2991,7 +3119,7 @@ where
                             // Local checklist metadata only; no external or file side effects.
                             "正在更新任务进度"
                         } else if stages_draft(&descriptor.name, &arguments) {
-                            "已暂存为草稿，保存前会统一确认"
+                            "正在编排作品草稿…"
                         } else {
                         persist_tool_summary(
                             store,
@@ -3075,7 +3203,7 @@ where
                             ));
                             continue;
                         }
-                        "已批准，正在执行"
+                        tool_running_summary(&descriptor.name)
                         }
                     }
                 };
@@ -4497,10 +4625,103 @@ fn persist_tool_summary(
     store.save_tool_calls(message_id, calls)
 }
 
+fn tool_display_name(descriptor: &ToolDescriptor) -> Option<String> {
+    if descriptor.name.starts_with("mcp.") {
+        let target = descriptor.target.trim();
+        if !target.is_empty() {
+            return Some(target.to_owned());
+        }
+    }
+    None
+}
+
+fn tool_requires_approval_in_ask(tool_name: &str) -> bool {
+    !matches!(
+        tool_name,
+        "artifact.guide" | "memory.propose" | "task.plan" | "task.update"
+    )
+}
+
+fn tool_preparing_summary(tool_name: &str, policy: ToolApprovalPolicy) -> &'static str {
+    if policy == ToolApprovalPolicy::Ask && tool_requires_approval_in_ask(tool_name) {
+        return "正在准备调用参数，稍后确认授权";
+    }
+    match tool_name {
+        "artifact.create" => "正在编写作品内容…",
+        "artifact.patch" => "正在编排作品修改…",
+        "artifact.update" => "正在编写作品更新…",
+        "artifact.read" => "正在准备读取作品…",
+        "artifact.list" => "正在准备查看作品列表…",
+        "artifact.guide" => "正在阅读作品使用指南…",
+        "web.search" => "正在准备联网检索…",
+        "web.fetch" => "正在准备读取网页…",
+        "web.browse" => "正在准备使用内部浏览器…",
+        "python.exec" => "正在编写 Python 计算代码…",
+        "memory.propose" => "正在整理记忆建议…",
+        "task.plan" => "正在规划任务步骤…",
+        "task.update" => "正在更新任务进度…",
+        "attachment.read_authorized" => "正在准备读取附件…",
+        name if name.starts_with("mcp.") => "正在准备调用外部工具…",
+        _ => "正在准备调用参数…",
+    }
+}
+
+fn tool_running_summary(tool_name: &str) -> &'static str {
+    match tool_name {
+        "artifact.create" => "正在创建作品…",
+        "artifact.patch" => "正在编排作品草稿…",
+        "artifact.update" => "正在更新作品…",
+        "artifact.read" => "正在读取作品内容…",
+        "artifact.list" => "正在查看作品列表…",
+        "artifact.guide" => "正在阅读作品使用指南…",
+        "web.search" => "正在检索相关网页…",
+        "web.fetch" => "正在读取网页正文…",
+        "web.browse" => "正在使用内部浏览器读取网页…",
+        "python.exec" => "正在隔离沙箱中运行计算…",
+        "memory.propose" => "正在整理待确认的记忆建议…",
+        "task.plan" => "正在规划任务步骤…",
+        "task.update" => "正在更新任务进度…",
+        "attachment.read_authorized" => "正在读取已授权附件…",
+        name if name.starts_with("mcp.") => "正在调用外部工具…",
+        _ => "正在执行…",
+    }
+}
+
+fn finalize_announced_calls(
+    emit: &mut impl FnMut(ChatEvent),
+    announced: &[(String, String, Option<String>)],
+    handled_ids: &HashSet<String>,
+    status: ToolCallStatus,
+    summary_text: &str,
+) {
+    for (call_id, tool_name, display_name) in announced {
+        if handled_ids.contains(call_id) {
+            continue;
+        }
+        let summary = ToolCallSummary {
+            call_id: call_id.clone(),
+            tool_name: tool_name.clone(),
+            tool_display_name: display_name.clone(),
+            status,
+            summary: summary_text.to_owned(),
+            side_effect_committed: false,
+            outcome_uncertain: false,
+            artifact_id: None,
+            artifact_version_id: None,
+            artifact_title: None,
+            artifact_type: None,
+            artifact_operation: None,
+            compute_result: None,
+        };
+        emit_tool_status(emit, &summary);
+    }
+}
+
 fn emit_tool_status(emit: &mut impl FnMut(ChatEvent), summary: &ToolCallSummary) {
     emit(ChatEvent::ToolStatus {
         call_id: summary.call_id.clone(),
         tool_name: summary.tool_name.clone(),
+        tool_display_name: summary.tool_display_name.clone(),
         status: summary.status,
         summary: summary.summary.clone(),
         side_effect_committed: summary.side_effect_committed,
@@ -10404,5 +10625,328 @@ use crate::contract::{
             .any(|e| matches!(e, ChatEvent::ToolApprovalRequired { .. })));
         // Circuit breaker stops at MAX_CONSECUTIVE_VALIDATION_FAILURES + 1 (5th consecutive error).
         assert_eq!(adapter.seen.lock().unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn runtime_emits_preparing_status_on_tool_call_start_and_filters_unregistered() {
+        let (registry, approvals, calls) = tool_environment();
+        let adapter = ScriptedAdapter::new(vec![
+            vec![
+                Step::Chunk(StreamChunk::ToolCallStart {
+                    id: "call-disabled".into(),
+                    name: "mc_not_enabled".into(),
+                }),
+                Step::Chunk(StreamChunk::ToolCallStart {
+                    id: "call-live-1".into(),
+                    name: "mc_test_lookup".into(),
+                }),
+                Step::Chunk(StreamChunk::ToolCall(ToolCall {
+                    id: "call-live-1".into(),
+                    name: "mc_test_lookup".into(),
+                    arguments: r#"{"query":"muse"}"#.into(),
+                })),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls)),
+            ],
+            vec![
+                delta("Done."),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::Stop)),
+            ],
+        ]);
+        let store = RecordingStore::default();
+        let (outcome, events) = run_scripted_tools(
+            &store,
+            &adapter,
+            registry,
+            approvals,
+            CancellationToken::new(),
+            Some(ToolApprovalDecision::AllowOnce),
+        )
+        .await;
+        assert_eq!(outcome.status, MessageStatus::Done);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let statuses: Vec<(String, String, ToolCallStatus)> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                ChatEvent::ToolStatus {
+                    call_id,
+                    tool_name,
+                    status,
+                    ..
+                } => Some((call_id.clone(), tool_name.clone(), *status)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !statuses.iter().any(|(id, _, _)| id == "call-disabled"),
+            "unregistered/disabled tool must never emit Preparing status"
+        );
+        assert_eq!(
+            statuses,
+            vec![
+                (
+                    "call-live-1".into(),
+                    "test.lookup".into(),
+                    ToolCallStatus::Preparing
+                ),
+                (
+                    "call-live-1".into(),
+                    "test.lookup".into(),
+                    ToolCallStatus::Running
+                ),
+                (
+                    "call-live-1".into(),
+                    "test.lookup".into(),
+                    ToolCallStatus::Completed
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_finalizes_preparing_tool_on_length_truncation_without_persisting_dirty_row() {
+        let (registry, approvals, calls) = tool_environment();
+        let adapter = ScriptedAdapter::new(vec![vec![
+            Step::Chunk(StreamChunk::ToolCallStart {
+                id: "call-cut-1".into(),
+                name: "mc_test_lookup".into(),
+            }),
+            Step::Chunk(StreamChunk::ToolCall(ToolCall {
+                id: "call-cut-1".into(),
+                name: "mc_test_lookup".into(),
+                arguments: r#"{"query":"half"#.into(),
+            })),
+            Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::Length)),
+        ]]);
+        let store = RecordingStore::default();
+        let (outcome, events) = run_scripted_tools(
+            &store,
+            &adapter,
+            registry,
+            approvals,
+            CancellationToken::new(),
+            Some(ToolApprovalDecision::AllowOnce),
+        )
+        .await;
+        assert_eq!(outcome.status, MessageStatus::Error);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let statuses: Vec<ToolCallStatus> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                ChatEvent::ToolStatus {
+                    call_id, status, ..
+                } if call_id == "call-cut-1" => Some(*status),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            statuses,
+            vec![ToolCallStatus::Preparing, ToolCallStatus::Failed]
+        );
+        // Transient preparing call must not be persisted to store.
+        assert!(store.tool_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn runtime_finalizes_preparing_tool_on_midstream_cancel() {
+        let (registry, approvals, calls) = tool_environment();
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        let adapter = FakeAdapter::new(vec![
+            Step::Chunk(StreamChunk::ToolCallStart {
+                id: "call-cancel-1".into(),
+                name: "mc_test_lookup".into(),
+            }),
+            Step::Sleep(Duration::from_secs(5)),
+        ]);
+        let store = RecordingStore::default();
+        let enabled_tools = vec!["test.lookup".to_owned()];
+        let mut request = req();
+        request.messages.push(ChatMessage {
+            role: MessageRole::User,
+            content: "question".into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_call_name: None,
+            images: Vec::new(),
+        });
+        request.tools = registry.definitions_for(&enabled_tools).unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            cancel_trigger.cancel();
+        });
+        let mut events = Vec::new();
+        let outcome = run_stream_with_tools_retry(
+            &store,
+            &adapter,
+            "assistant-cancel",
+            request,
+            cancel,
+            None::<fn() -> std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,
+            Some(ToolRunContext {
+                request_id: "req-cancel".into(),
+                conversation_id: "conv-cancel".into(),
+                enabled_tools,
+                context_budget_tokens: 24_000,
+                registry,
+                approvals,
+                approval_policy: ToolApprovalPolicy::Allow,
+                pinned_search: None,
+                browser: None,
+                fetch_pipeline: None,
+                db: None,
+                attachment_excerpts: Vec::new(),
+            }),
+            |ev| events.push(ev),
+        )
+        .await;
+        assert_eq!(outcome.status, MessageStatus::Cancelled);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let statuses: Vec<ToolCallStatus> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                ChatEvent::ToolStatus {
+                    call_id, status, ..
+                } if call_id == "call-cancel-1" => Some(*status),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            statuses,
+            vec![ToolCallStatus::Preparing, ToolCallStatus::Cancelled]
+        );
+        assert!(store.tool_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn runtime_populates_mcp_tool_display_name_across_lifecycle() {
+        struct FakeMcpTool;
+        #[async_trait::async_trait]
+        impl crate::tools::AgentTool for FakeMcpTool {
+            fn descriptor(&self) -> ToolDescriptor {
+                ToolDescriptor {
+                    name: "mcp.deadbeef12345678.feedface87654321".into(),
+                    description: "MCP test tool".into(),
+                    input_schema: serde_json::json!({
+                        "type": "object",
+                        "properties": { "q": { "type": "string" } },
+                        "required": ["q"],
+                        "additionalProperties": false
+                    }),
+                    permission: "mcp.call".into(),
+                    target: "Docs Server / search_docs".into(),
+                    outbound_fields: vec!["q".into()],
+                    result_destination: "model".into(),
+                    timeout: Duration::from_secs(5),
+                    max_result_bytes: 4096,
+                }
+            }
+
+            async fn execute(
+                &self,
+                _context: ToolContext,
+                _arguments: Value,
+                _cancel: CancellationToken,
+            ) -> AppResult<crate::tools::ToolOutput> {
+                Ok(crate::tools::ToolOutput {
+                    content: "ok".into(),
+                    summary: "MCP search_docs completed".into(),
+                    side_effect_committed: false,
+                    artifact_id: None,
+                    artifact_version_id: None,
+                    artifact_title: None,
+                    artifact_type: None,
+                    artifact_operation: None,
+                    compute_result: None,
+                })
+            }
+        }
+
+        let registry = Arc::new(ToolRegistry::new());
+        registry.register(Arc::new(FakeMcpTool)).unwrap();
+        let mcp_name = "mcp.deadbeef12345678.feedface87654321".to_owned();
+        let wire = registry
+            .definitions_for(std::slice::from_ref(&mcp_name))
+            .unwrap()[0]
+            .name
+            .clone();
+        let approvals = Arc::new(ToolApprovalManager::new());
+        let adapter = ScriptedAdapter::new(vec![
+            vec![
+                Step::Chunk(StreamChunk::ToolCallStart {
+                    id: "call-mcp-1".into(),
+                    name: wire.clone(),
+                }),
+                Step::Chunk(StreamChunk::ToolCall(ToolCall {
+                    id: "call-mcp-1".into(),
+                    name: wire,
+                    arguments: r#"{"q":"tauri"}"#.into(),
+                })),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls)),
+            ],
+            vec![
+                delta("Found."),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::Stop)),
+            ],
+        ]);
+        let store = RecordingStore::default();
+        let mut request = req();
+        request.messages.push(ChatMessage {
+            role: MessageRole::User,
+            content: "search docs".into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_call_name: None,
+            images: Vec::new(),
+        });
+        request.tools = registry
+            .definitions_for(std::slice::from_ref(&mcp_name))
+            .unwrap();
+        let runtime_cfg = ToolRunContext {
+            conversation_id: "conv-mcp".into(),
+            request_id: "req-mcp".into(),
+            registry,
+            approvals,
+            enabled_tools: vec![mcp_name],
+            approval_policy: ToolApprovalPolicy::Allow,
+            context_budget_tokens: 24_000,
+            pinned_search: None,
+            fetch_pipeline: None,
+            browser: None,
+            db: None,
+            attachment_excerpts: Vec::new(),
+        };
+        let mut events = Vec::new();
+        let outcome = run_stream_with_tools_retry(
+            &store,
+            &adapter,
+            "assistant-mcp",
+            request,
+            CancellationToken::new(),
+            None::<fn() -> std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,
+            Some(runtime_cfg),
+            |ev| events.push(ev),
+        )
+        .await;
+        assert_eq!(outcome.status, MessageStatus::Done);
+        let display_names: Vec<Option<String>> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                ChatEvent::ToolStatus {
+                    call_id,
+                    tool_display_name,
+                    ..
+                } if call_id == "call-mcp-1" => Some(tool_display_name.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            display_names,
+            vec![
+                Some("Docs Server / search_docs".into()),
+                Some("Docs Server / search_docs".into()),
+                Some("Docs Server / search_docs".into()),
+            ]
+        );
     }
 }

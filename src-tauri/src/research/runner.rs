@@ -96,7 +96,8 @@ impl ResearchGeneratePort for AdapterGeneratePort {
             match chunk? {
                 crate::provider::StreamChunk::Delta(text) => answer.push_str(&text),
                 crate::provider::StreamChunk::ReasoningDelta(_) => {}
-                crate::provider::StreamChunk::ToolCall(_) => {}
+                crate::provider::StreamChunk::ToolCallStart { .. }
+                | crate::provider::StreamChunk::ToolCall(_) => {}
                 crate::provider::StreamChunk::TurnComplete(_) | crate::provider::StreamChunk::Usage(_) => {}
             }
         }

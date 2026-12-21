@@ -996,6 +996,7 @@ pub struct Usage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ToolCallStatus {
+    Preparing,
     AwaitingApproval,
     Running,
     Completed,
@@ -1009,6 +1010,8 @@ pub enum ToolCallStatus {
 pub struct ToolCallSummary {
     pub call_id: String,
     pub tool_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_display_name: Option<String>,
     pub status: ToolCallStatus,
     pub summary: String,
     #[serde(default)]
@@ -1530,6 +1533,8 @@ pub enum ChatEvent {
     ToolStatus {
         call_id: String,
         tool_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_display_name: Option<String>,
         status: ToolCallStatus,
         summary: String,
         side_effect_committed: bool,
@@ -2887,6 +2892,7 @@ mod tests {
         let e = ChatEvent::ToolStatus {
             call_id: "call-1".into(),
             tool_name: "artifact.create".into(),
+            tool_display_name: None,
             status: ToolCallStatus::Completed,
             summary: "done".into(),
             side_effect_committed: true,
@@ -2913,6 +2919,39 @@ mod tests {
                 "artifactTitle": "Demo",
                 "artifactType": "html",
                 "artifactOperation": "create"
+            })
+        );
+        let preparing = ChatEvent::ToolStatus {
+            call_id: "call-2".into(),
+            tool_name: "mcp.abc.def".into(),
+            tool_display_name: Some("Docs / search".into()),
+            status: ToolCallStatus::Preparing,
+            summary: "正在准备调用外部工具…".into(),
+            side_effect_committed: false,
+            outcome_uncertain: false,
+            artifact_id: None,
+            artifact_version_id: None,
+            artifact_title: None,
+            artifact_type: None,
+            artifact_operation: None,
+            compute_result: None,
+        };
+        assert_eq!(
+            serde_json::to_value(preparing).unwrap(),
+            json!({
+                "type": "toolStatus",
+                "callId": "call-2",
+                "toolName": "mcp.abc.def",
+                "toolDisplayName": "Docs / search",
+                "status": "preparing",
+                "summary": "正在准备调用外部工具…",
+                "sideEffectCommitted": false,
+                "outcomeUncertain": false,
+                "artifactId": null,
+                "artifactVersionId": null,
+                "artifactTitle": null,
+                "artifactType": null,
+                "artifactOperation": null
             })
         );
         let e = ChatEvent::ArtifactDraft {

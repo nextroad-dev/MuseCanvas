@@ -312,26 +312,35 @@ impl SseHandler for ResponsesStream {
                 Ok(flow)
             }
             "response.output_item.added" if self.track_tools => {
+                let mut flow = Flow::default();
                 if let Some(item) = v.get("item") {
                     if item.get("type").and_then(Value::as_str) == Some("function_call") {
                         let idx = v.get("output_index").and_then(Value::as_u64).unwrap_or(self.pending_calls.len() as u64) as usize;
+                        let call_id = item
+                            .get("call_id")
+                            .and_then(Value::as_str)
+                            .or_else(|| item.get("id").and_then(Value::as_str))
+                            .unwrap_or_default()
+                            .to_owned();
+                        let name = item.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
+                        if !call_id.is_empty() && !name.is_empty() {
+                            flow.chunks.push(StreamChunk::ToolCallStart {
+                                id: call_id.clone(),
+                                name: name.clone(),
+                            });
+                        }
                         self.pending_calls.insert(
                             idx,
                             PendingFunctionCall {
                                 item_id: item.get("id").and_then(Value::as_str).unwrap_or_default().to_owned(),
-                                call_id: item
-                                    .get("call_id")
-                                    .and_then(Value::as_str)
-                                    .or_else(|| item.get("id").and_then(Value::as_str))
-                                    .unwrap_or_default()
-                                    .to_owned(),
-                                name: item.get("name").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                                call_id,
+                                name,
                                 arguments: item.get("arguments").and_then(Value::as_str).unwrap_or_default().to_owned(),
                             },
                         );
                     }
                 }
-                Ok(Flow::default())
+                Ok(flow)
             }
             "response.function_call_arguments.delta" if self.track_tools => {
                 if let Some(delta) = v.get("delta").and_then(Value::as_str) {
@@ -647,5 +656,59 @@ impl ProviderAdapter for OpenAiResponsesAdapter {
         )
         .await?;
         parse_remote_models_for_auth(&v, self.cfg.auth_mode)
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    fn sse(payload: Value) -> SseEvent {
+        SseEvent {
+            event: None,
+            data: payload.to_string(),
+        }
+    }
+
+    #[test]
+    fn responses_stream_emits_tool_call_start_on_output_item_added() {
+        let mut handler = ResponsesStream {
+            usage: None,
+            continuation: Arc::new(Mutex::new(None)),
+            track_tools: true,
+            emit_reasoning: false,
+            has_reasoning_part: false,
+            completion_emitted: false,
+            pending_calls: std::collections::BTreeMap::new(),
+            completed_items: Vec::new(),
+        };
+        let added = handler
+            .on_event(sse(json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {
+                    "id": "fc_1",
+                    "type": "function_call",
+                    "call_id": "call_resp_1",
+                    "name": "mc_artifact_create",
+                    "arguments": ""
+                }
+            })))
+            .unwrap();
+        assert_eq!(
+            added.chunks,
+            vec![StreamChunk::ToolCallStart {
+                id: "call_resp_1".into(),
+                name: "mc_artifact_create".into(),
+            }]
+        );
+        let delta = handler
+            .on_event(sse(json!({
+                "type": "response.function_call_arguments.delta",
+                "output_index": 0,
+                "delta": "{\"type\":\"markdown\"}"
+            })))
+            .unwrap();
+        assert!(delta.chunks.is_empty());
     }
 }

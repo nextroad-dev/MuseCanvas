@@ -627,6 +627,7 @@ mod tests {
         let summary = ToolCallSummary {
             call_id: "call-1".into(),
             tool_name: "artifact.create".into(),
+            tool_display_name: None,
             status: crate::contract::ToolCallStatus::Completed,
             summary: "已创建 Markdown 作品「Plan」".into(),
             side_effect_committed: true,

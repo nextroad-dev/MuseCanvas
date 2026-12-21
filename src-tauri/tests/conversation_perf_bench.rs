@@ -159,6 +159,7 @@ fn seed_sample(
             let calls = vec![ToolCallSummary {
                 call_id: format!("call-{idx}"),
                 tool_name: "web.search".to_owned(),
+                tool_display_name: None,
                 status: ToolCallStatus::Completed,
                 summary: format!("已检索第 {idx} 组资料"),
                 side_effect_committed: false,

@@ -23,6 +23,30 @@ export function EvidencePanel({
   onRefreshUpdated,
 }: EvidencePanelProps) {
   const [busy, setBusy] = useState(false)
+  const [locatedQuote, setLocatedQuote] = useState<{ snapshotId: string; excerpt: string } | null>(null)
+
+  const handleLocateQuote = async (snapshotId: string, query: string, fallbackStart?: number, fallbackEnd?: number) => {
+    setBusy(true)
+    try {
+      const range = await api.evidenceLocateQuote(snapshotId, query)
+      setLocatedQuote({ snapshotId, excerpt: range?.quote ?? query })
+      onJumpToSnapshot?.(snapshotId, range?.start ?? fallbackStart, range?.end ?? fallbackEnd)
+    } catch {
+      onJumpToSnapshot?.(snapshotId, fallbackStart, fallbackEnd)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleRefreshSnapshot = async (bindingId: string, oldSnapshotId: string) => {
+    setBusy(true)
+    try {
+      const next = await api.sourceSnapshotRefresh(bindingId, oldSnapshotId, null)
+      onRefreshUpdated?.(next)
+    } finally {
+      setBusy(false)
+    }
+  }
 
   const handleConfirmRebind = async (confirm: boolean) => {
     if (!refreshPreview) return
@@ -50,18 +74,35 @@ export function EvidencePanel({
               </div>
               <p className="m-0 mt-0.5 text-muted-foreground">{item.detail}</p>
             </div>
-            {item.snapshotId && onJumpToSnapshot && (
-              <button
-                type="button"
-                onClick={() => onJumpToSnapshot(item.snapshotId!, item.range?.start, item.range?.end)}
-                className={buttonClass('tonal', 'sm')}
-              >
-                定位原文
-              </button>
+            {item.snapshotId && (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleLocateQuote(item.snapshotId!, item.detail, item.range?.start, item.range?.end)}
+                  className={buttonClass('tonal', 'sm')}
+                >
+                  定位原文
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleRefreshSnapshot(item.claimId, item.snapshotId!)}
+                  className={buttonClass('ghost', 'sm')}
+                >
+                  重新抓取
+                </button>
+              </div>
             )}
           </div>
         ))}
       </div>
+
+      {locatedQuote && (
+        <div role="status" className="rounded-control border border-border/70 bg-tonal/50 px-2.5 py-1.5 text-muted-foreground">
+          已定位原文 ({locatedQuote.snapshotId})：{locatedQuote.excerpt}
+        </div>
+      )}
 
       {refreshPreview && (
         <div className="flex flex-col gap-2 rounded-control border border-border bg-tonal/50 p-2.5">

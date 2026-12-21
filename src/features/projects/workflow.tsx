@@ -12,10 +12,28 @@ import type { ProjectWorkflow, WorkflowRunState } from '@/lib/contract'
 
 export function ProjectWorkflowPanel({ projectId }: { projectId: string | null }) {
   const [workflows, setWorkflows] = useState<ProjectWorkflow[]>([])
+  const [newName, setNewName] = useState('')
   const [paramValues, setParamValues] = useState<Record<string, string>>({})
   const [toolAuthorized, setToolAuthorized] = useState(false)
   const [lastRun, setLastRun] = useState<WorkflowRunState | null>(null)
   const [error, setError] = useState<string | null>(null)
+
+  const handleSaveFromSession = async () => {
+    const name = newName.trim() || `项目流程 ${workflows.length + 1}`
+    setError(null)
+    try {
+      const saved = await api.workflowSaveFromSession(
+        projectId,
+        name,
+        [{ id: 'step-1', title: '生成作品初稿', toolName: 'artifact.create' }],
+        [{ key: 'topic', label: '主题', required: true, defaultValue: null }],
+      )
+      setWorkflows((prev) => [saved, ...prev])
+      setNewName('')
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '保存创作流程失败')
+    }
+  }
 
   useEffect(() => {
     void api.workflowList(projectId).then(setWorkflows)
@@ -48,6 +66,19 @@ export function ProjectWorkflowPanel({ projectId }: { projectId: string | null }
           />
           本次运行重新确认工具授权
         </label>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2">
+        <input
+          type="text"
+          value={newName}
+          onChange={(e) => setNewName(e.target.value)}
+          placeholder="新流程名称（从当前会话过程沉淀）"
+          className="min-w-0 flex-1 rounded-control border border-border bg-tonal/50 px-2 py-1 text-foreground"
+        />
+        <button type="button" onClick={() => void handleSaveFromSession()} className={buttonClass('tonal', 'sm')}>
+          保存当前流程
+        </button>
       </div>
 
       {error && (

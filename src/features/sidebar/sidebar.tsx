@@ -309,14 +309,28 @@ export function Sidebar({
                   全部
                 </button>
                 {smartFilters.map((sf) => (
-                  <button
-                    key={sf.id}
-                    type="button"
-                    onClick={() => setActiveSmartFilterId(sf.id === activeSmartFilterId ? null : sf.id)}
-                    className={buttonClass(activeSmartFilterId === sf.id ? 'primary' : 'ghost', 'sm')}
-                  >
-                    {sf.name}
-                  </button>
+                  <span key={sf.id} className="inline-flex items-center gap-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setActiveSmartFilterId(sf.id === activeSmartFilterId ? null : sf.id)}
+                      className={buttonClass(activeSmartFilterId === sf.id ? 'primary' : 'ghost', 'sm')}
+                    >
+                      {sf.name}
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`删除筛选 ${sf.name}`}
+                      onClick={() => {
+                        void api.smartFilterDelete(sf.id).then(() => {
+                          setSmartFilters((prev) => prev.filter((item) => item.id !== sf.id))
+                          if (activeSmartFilterId === sf.id) setActiveSmartFilterId(null)
+                        })
+                      }}
+                      className="rounded-sm px-1 text-xs text-muted-foreground hover:bg-tonal-hover hover:text-danger"
+                    >
+                      ×
+                    </button>
+                  </span>
                 ))}
               </div>
             )}

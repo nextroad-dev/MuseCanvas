@@ -396,8 +396,10 @@ export function ChatPane({
   const [mentionQuery, setMentionQuery] = useState('')
   const [mentionResults, setMentionResults] = useState<Awaited<ReturnType<typeof api.mentionSearchCandidates>>>([])
   const [ephemeralMode, setEphemeralMode] = useState(false)
+  const [ephemeralSessionId, setEphemeralSessionId] = useState<string | null>(null)
   const [redactedPreview, setRedactedPreview] = useState<Record<string, unknown> | null>(null)
   const [branchModelId, setBranchModelId] = useState<string>('')
+  const [favoriteMessageIds, setFavoriteMessageIds] = useState<Record<string, boolean>>({})
   const [workspaceToolNotice, setWorkspaceToolNotice] = useState<string | null>(null)
   const availableModelList = useMemo(() => groups.flatMap((g) => g.models), [groups])
 
@@ -431,6 +433,54 @@ export function ChatPane({
     },
     [activeId],
   )
+  const handleToggleEphemeralMode = useCallback(
+    async (enabled: boolean) => {
+      if (enabled) {
+        const created = await api.ephemeralSessionCreate(modelId ?? null)
+        setEphemeralSessionId(created.id)
+        setEphemeralMode(true)
+        setWorkspaceToolNotice(`已开启临时会话 (${created.id.slice(0, 8)})，关闭后零落盘`)
+      } else {
+        if (ephemeralSessionId) {
+          await api.ephemeralSessionClose(ephemeralSessionId).catch(() => {})
+        }
+        setEphemeralSessionId(null)
+        setEphemeralMode(false)
+        setWorkspaceToolNotice('已关闭并清空临时会话内存')
+      }
+    },
+    [ephemeralSessionId, modelId],
+  )
+
+  const handleToggleMessageFavorite = useCallback(async (messageId: string, nextFav: boolean) => {
+    await api.messageSetFavorite(messageId, nextFav)
+    setFavoriteMessageIds((prev) => ({ ...prev, [messageId]: nextFav }))
+    setWorkspaceToolNotice(nextFav ? '已收藏该消息' : '已取消消息收藏')
+  }, [])
+
+  const handleSelectMessageVariant = useCallback(
+    async (parentMessageId: string, variantId: string) => {
+      if (!activeId) return
+      await api.messageSelectVariant(activeId, parentMessageId, variantId)
+      setWorkspaceToolNotice(`已切换至对话分支变体 ${variantId.slice(0, 8)}`)
+    },
+    [activeId],
+  )
+
+  const handleVerifyAndInsertMention = useCallback(
+    async (cand: Awaited<ReturnType<typeof api.mentionSearchCandidates>>[number]) => {
+      if (!activeId) return
+      const verified = await api.mentionResolveAndVerify(activeId, [cand])
+      const checked = verified[0]
+      if (!checked || !checked.valid) {
+        setWorkspaceToolNotice(`引用校验拦截：${checked?.error ?? '无权限或已过期'}`)
+        return
+      }
+      updateDraftText(draftKey, `${draft.text} @[${checked.label}](${checked.kind}:${checked.id}) `)
+    },
+    [activeId, draft.text, draftKey],
+  )
+
   const handleInspectRedactedPreview = useCallback(
     async (draftContent: string, ephemeral = ephemeralMode) => {
       if (!activeId || !modelId) return null
@@ -2234,10 +2284,10 @@ export function ChatPane({
                         <button
                           type="button"
                           disabled={blocked}
-                          onClick={() => updateDraftText(draftKey, `${draft.text} @[${label}](${cand.kind}:${cand.id}) `)}
+                          onClick={() => void handleVerifyAndInsertMention(cand)}
                           className={buttonClass('tonal', 'sm')}
                         >
-                          {blocked ? (cand.error ?? '不可用') : '插入引用'}
+                          {blocked ? (cand.error ?? '不可用') : '校验并插入'}
                         </button>
                       </li>
                     )
@@ -2253,7 +2303,7 @@ export function ChatPane({
                   <input
                     type="checkbox"
                     checked={ephemeralMode}
-                    onChange={(e) => setEphemeralMode(e.target.checked)}
+                    onChange={(e) => void handleToggleEphemeralMode(e.target.checked)}
                   />
                   临时会话模式（关闭后零落盘）
                 </label>
@@ -2275,8 +2325,8 @@ export function ChatPane({
           {workspaceToolDrawer === 'branch' && (
             <div className="flex flex-col gap-2 rounded-card border border-border bg-surface p-3 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-medium text-foreground">分支对话与换模型重答（不改全局手选）</span>
-                <div className="flex items-center gap-1.5">
+                <span className="font-medium text-foreground">分支对话与消息收藏（不改全局手选）</span>
+                <div className="flex flex-wrap items-center gap-1.5">
                   <select
                     aria-label="选择分支重答模型"
                     value={branchModelId || modelId || ''}
@@ -2298,6 +2348,30 @@ export function ChatPane({
                   >
                     以此模型分支重答
                   </button>
+                  {messages.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const target = messages[messages.length - 1]
+                        if (!target) return
+                        const curFav = favoriteMessageIds[target.id] ?? Boolean(target.favorite)
+                        void handleToggleMessageFavorite(target.id, !curFav)
+                      }}
+                      className={buttonClass('tonal', 'sm')}
+                    >
+                      {favoriteMessageIds[messages[messages.length - 1]?.id ?? ''] ? '取消收藏末条' : '收藏末条消息'}
+                    </button>
+                  )}
+                  {messages.filter((m) => m.variantId && m.parentMessageId).map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => void handleSelectMessageVariant(m.parentMessageId!, m.variantId!)}
+                      className={buttonClass('ghost', 'sm')}
+                    >
+                      切分支 {m.variantId!.slice(0, 6)}
+                    </button>
+                  ))}
                 </div>
               </div>
             </div>

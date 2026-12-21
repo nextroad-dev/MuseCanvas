@@ -8,7 +8,7 @@ import { CheckIcon, ImageIcon, SlidersHorizontalIcon } from '@/components/icons/
 import { buttonClass } from '@/components/ui/button'
 import { iconSize } from '@/components/ui/size'
 import { api } from '@/lib/backend'
-import type { ArtifactDocument, ImageCapabilities } from '@/lib/contract'
+import type { ArtifactDocument, ImageCapabilities, ImageGenerateResult } from '@/lib/contract'
 
 interface ImageArtifactData {
   prompt?: string
@@ -44,6 +44,48 @@ export function ImageArtifactView({
   })
   const [busy, setBusy] = useState(false)
   const [compareBefore, setCompareBefore] = useState(false)
+  const [genPrompt, setGenPrompt] = useState(data.prompt ?? '')
+  const [genResult, setGenResult] = useState<ImageGenerateResult | null>(null)
+  const [error, setError] = useState<string | null>(null)
+
+  const handleGenerateCandidates = async () => {
+    if (!genPrompt.trim()) return
+    setBusy(true)
+    setError(null)
+    try {
+      const res = await api.imageGenerateCandidates({
+        conversationId: artifact.conversationId,
+        prompt: genPrompt.trim(),
+        referenceIds: [],
+        count: 3,
+        seed: data.seed ?? null,
+        modelId: data.modelId ?? 'default-image',
+      })
+      setGenResult(res)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '图片候选生成失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleCommitCandidate = async (candidateId: string) => {
+    setBusy(true)
+    setError(null)
+    try {
+      const doc = await api.imageCommitCandidate(
+        artifact.conversationId,
+        artifact.title,
+        candidateId,
+      )
+      setGenResult(null)
+      onUpdated?.(doc)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '保存候选图片失败')
+    } finally {
+      setBusy(false)
+    }
+  }
 
   useEffect(() => {
     void api.imageCapabilitiesGet(data.modelId ?? null).then(setCaps)
@@ -139,6 +181,58 @@ export function ImageArtifactView({
           <span className="text-muted-foreground">暂无可预览的图像数据</span>
         )}
       </div>
+
+      {error && (
+        <div role="alert" className="rounded-control bg-danger-soft px-3 py-1.5 text-danger">
+          {error}
+        </div>
+      )}
+
+      <div className="flex flex-wrap items-center gap-2 rounded-control border border-border/70 bg-tonal/40 p-2">
+        <input
+          type="text"
+          value={genPrompt}
+          onChange={(e) => setGenPrompt(e.target.value)}
+          placeholder="输入新提示词生成多候选图（支持参考图）"
+          className="min-w-0 flex-1 rounded-control border border-border bg-surface px-2 py-1 text-foreground"
+        />
+        <button
+          type="button"
+          disabled={busy || !genPrompt.trim()}
+          onClick={() => void handleGenerateCandidates()}
+          className={buttonClass('primary', 'sm')}
+        >
+          生成多候选
+        </button>
+      </div>
+
+      {genResult && genResult.candidates.length > 0 && (
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+          {genResult.candidates.map((cand) => (
+            <div key={cand.id} className="flex flex-col gap-1.5 rounded-control border border-border bg-tonal/30 p-2">
+              {cand.pngBase64 ? (
+                <img
+                  src={`data:image/png;base64,${cand.pngBase64}`}
+                  alt={`候选 ${cand.index + 1}`}
+                  className="h-24 w-full rounded-sm object-contain"
+                />
+              ) : (
+                <div className="flex h-24 items-center justify-center text-danger">
+                  {cand.error ?? '生成失败'}
+                </div>
+              )}
+              <button
+                type="button"
+                disabled={busy || !cand.pngBase64}
+                onClick={() => void handleCommitCandidate(cand.id)}
+                className={buttonClass('tonal', 'sm')}
+              >
+                采用候选 #{cand.index + 1}
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
 
       {data.prompt && (
         <div className="flex items-center gap-1.5 text-muted-foreground">

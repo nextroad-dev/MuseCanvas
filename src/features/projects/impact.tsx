@@ -17,7 +17,24 @@ export function DependencyImpactPanel({
 }) {
   const [selected, setSelected] = useState<string[]>(preview.affectedIds)
   const [result, setResult] = useState<DependencyUpdateResult | null>(null)
+  const [targetId, setTargetId] = useState('')
+  const [linkNotice, setLinkNotice] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+
+  const addDependencyLink = async () => {
+    if (!targetId.trim()) return
+    setBusy(true)
+    setLinkNotice(null)
+    try {
+      await api.artifactDependencyLink(artifactId, targetId.trim(), preview.toVersion)
+      setLinkNotice(`已关联上游依赖 ${targetId.trim()}`)
+      setTargetId('')
+    } catch (e) {
+      setLinkNotice(e instanceof Error ? e.message : '关联依赖失败')
+    } finally {
+      setBusy(false)
+    }
+  }
 
   const toggle = (id: string) => {
     setSelected((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
@@ -70,6 +87,25 @@ export function DependencyImpactPanel({
           </label>
         ))}
       </div>
+
+      <div className="flex items-center gap-2 border-t border-border/60 pt-2">
+        <input
+          type="text"
+          value={targetId}
+          onChange={(e) => setTargetId(e.target.value)}
+          placeholder="输入下游作品 ID 建立依赖"
+          className="min-w-0 flex-1 rounded-control border border-border bg-tonal/50 px-2 py-1 text-foreground"
+        />
+        <button
+          type="button"
+          disabled={busy || !targetId.trim()}
+          onClick={() => void addDependencyLink()}
+          className={buttonClass('tonal', 'sm')}
+        >
+          关联依赖
+        </button>
+      </div>
+      {linkNotice && <div className="text-muted-foreground">{linkNotice}</div>}
 
       {result && (
         <div className="rounded-control bg-tonal px-2.5 py-1.5 text-muted-foreground">

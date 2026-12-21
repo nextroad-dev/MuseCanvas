@@ -279,6 +279,12 @@ export function ArtifactPanel({
   const [exportError, setExportError] = useState<string | null>(null)
   const [exportResult, setExportResult] = useState<ArtifactExportResult | null>(null)
   const [proposalBusyId, setProposalBusyId] = useState<string | null>(null)
+  const [visualEditOpen, setVisualEditOpen] = useState(false)
+  const [visualNodeId, setVisualNodeId] = useState('')
+  const [visualTextPatch, setVisualTextPatch] = useState('')
+  const [regionNote, setRegionNote] = useState('')
+  const [isolatedNodes, setIsolatedNodes] = useState<Awaited<ReturnType<typeof api.artifactIsolatedInspectTree>>>([])
+  const [visualStatus, setVisualStatus] = useState<string | null>(null)
 
   const titleWrapRef = useRef<HTMLDivElement>(null)
   const titleBtnRef = useRef<HTMLButtonElement>(null)
@@ -1694,6 +1700,168 @@ export function ArtifactPanel({
             </div>
           )}
 
+          {/* Collapsible C01-C04 Visual Editing & Region Annotation Studio */}
+          {editingCurrent && current && conversationId && (
+            <div className="border-b border-border bg-tonal/40 px-4 py-1.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setVisualEditOpen((v) => !v)}
+                  className="font-medium text-muted-foreground hover:text-foreground"
+                >
+                  {visualEditOpen ? '收起可视化编辑与批注' : '可视化编辑与区域批注'}
+                </button>
+                {visualStatus && <span className="truncate text-muted-foreground">{visualStatus}</span>}
+              </div>
+              {visualEditOpen && (
+                <div className="mt-2 flex flex-col gap-2">
+                  {current.type === 'composition' && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <input
+                        type="text"
+                        value={visualNodeId}
+                        onChange={(e) => setVisualNodeId(e.target.value)}
+                        placeholder="节点 ID"
+                        className="w-28 rounded-control border border-border bg-surface px-2 py-1 text-foreground"
+                      />
+                      <input
+                        type="text"
+                        value={visualTextPatch}
+                        onChange={(e) => setVisualTextPatch(e.target.value)}
+                        placeholder="修改文案"
+                        className="min-w-0 flex-1 rounded-control border border-border bg-surface px-2 py-1 text-foreground"
+                      />
+                      <button
+                        type="button"
+                        disabled={!visualNodeId.trim()}
+                        onClick={() => {
+                          void api
+                            .artifactApplyVisualPatch(
+                              conversationId,
+                              current.id,
+                              current.versionId,
+                              {
+                                nodeIds: [visualNodeId.trim()],
+                                text: visualTextPatch || null,
+                                stylePatch: {},
+                                assetId: null,
+                              },
+                            )
+                            .then(() => setVisualStatus(`已应用节点 ${visualNodeId.trim()} 样式与文本补丁`))
+                            .catch((e) => setVisualStatus(e instanceof Error ? e.message : '补丁失败'))
+                        }}
+                        className={buttonClass('tonal', 'sm')}
+                      >
+                        应用属性补丁
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!visualNodeId.trim()}
+                        onClick={() => {
+                          void api
+                            .artifactApplyNodeOps(
+                              conversationId,
+                              current.id,
+                              current.versionId,
+                              [
+                                {
+                                  op: 'duplicate',
+                                  nodeId: visualNodeId.trim(),
+                                  parentId: null,
+                                  index: null,
+                                  rect: null,
+                                  locked: null,
+                                },
+                              ],
+                            )
+                            .then(() => setVisualStatus(`已复制节点 ${visualNodeId.trim()} 并生成新 ID`))
+                            .catch((e) => setVisualStatus(e instanceof Error ? e.message : '节点操作失败'))
+                        }}
+                        className={buttonClass('ghost', 'sm')}
+                      >
+                        复制节点
+                      </button>
+                    </div>
+                  )}
+                  {(current.type === 'html' || current.type === 'svg') && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void api
+                            .artifactIsolatedInspectTree(current.id, current.versionId)
+                            .then((nodes) => {
+                              setIsolatedNodes(nodes)
+                              setVisualStatus(`解析到 ${nodes.length} 个隔离源码节点`)
+                            })
+                            .catch((e) => setVisualStatus(e instanceof Error ? e.message : '解析失败'))
+                        }}
+                        className={buttonClass('tonal', 'sm')}
+                      >
+                        解析隔离节点树
+                      </button>
+                      {isolatedNodes.slice(0, 3).map((node) => (
+                        <button
+                          key={node.nodeFingerprint}
+                          type="button"
+                          disabled={node.dynamicReadonly}
+                          onClick={() => {
+                            void api
+                              .artifactIsolatedApplyEdits({
+                                conversationId,
+                                artifactId: current.id,
+                                baseVersionId: current.versionId,
+                                sourceRange: node.sourceRange,
+                                nodeFingerprint: node.nodeFingerprint,
+                                nonce: `nonce-${Date.now()}`,
+                                operations: [{ op: 'setText', text: visualTextPatch || node.tag }],
+                              })
+                              .then(() => setVisualStatus(`已安全更新隔离节点 ${node.tag}`))
+                              .catch((e) => setVisualStatus(e instanceof Error ? e.message : '隔离编辑失败'))
+                          }}
+                          className={buttonClass('ghost', 'sm')}
+                        >
+                          编辑 &lt;{node.tag}&gt;{node.dynamicReadonly ? ' (只读)' : ''}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={regionNote}
+                      onChange={(e) => setRegionNote(e.target.value)}
+                      placeholder="输入区域批注生成批量修改提案…"
+                      className="min-w-0 flex-1 rounded-control border border-border bg-surface px-2 py-1 text-foreground"
+                    />
+                    <button
+                      type="button"
+                      disabled={!regionNote.trim()}
+                      onClick={() => {
+                        void api
+                          .artifactRegionAnnotationsBatch(conversationId, current.id, current.versionId, [
+                            {
+                              region: { x: 0, y: 0, width: 320, height: 120 },
+                              note: regionNote.trim(),
+                              proposedFragment: null,
+                            },
+                          ])
+                          .then((created) => {
+                            setRegionNote('')
+                            setVisualStatus(`已生成 ${created.length} 条批注提案`)
+                          })
+                          .catch((e) => setVisualStatus(e instanceof Error ? e.message : '创建批注提案失败'))
+                      }}
+                      className={buttonClass('primary', 'sm')}
+                    >
+                      提交区域批注
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Pending targeted edit proposals (require explicit single approval);
               multiple consecutive proposals are stacked so each can be approved or rejected. */}
           <AnimatePresence initial={false}>
@@ -1711,6 +1879,26 @@ export function ArtifactPanel({
                       proposal={proposal}
                       currentDoc={current}
                       busy={proposalBusyId !== null}
+                      batchProposals={pendingProposals}
+                      onResolveBatch={
+                        conversationId
+                          ? async (decisions) => {
+                              setProposalBusyId(proposal.id)
+                              try {
+                                await api.artifactProposalResolveBatch({
+                                  conversationId,
+                                  artifactId: current.id,
+                                  baseVersionId: current.versionId,
+                                  proposalIds: decisions.map((d) => d.proposalId),
+                                  decisions,
+                                })
+                                setVisualStatus('已完成批量提案逐项取舍')
+                              } finally {
+                                setProposalBusyId(null)
+                              }
+                            }
+                          : undefined
+                      }
                       onApprove={async (id) => {
                         setProposalBusyId(id)
                         try {

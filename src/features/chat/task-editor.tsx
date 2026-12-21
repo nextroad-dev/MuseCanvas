@@ -16,6 +16,8 @@ export interface TaskEditorProps {
 
 export function TaskEditor({ task, onUpdated }: TaskEditorProps) {
   const [supplement, setSupplement] = useState('')
+  const [editingStepId, setEditingStepId] = useState<string | null>(null)
+  const [editingTitle, setEditingTitle] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -70,12 +72,39 @@ export function TaskEditor({ task, onUpdated }: TaskEditorProps) {
         {task.steps.map((step) => (
           <li key={step.id} className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-border/60 bg-tonal/40 px-2.5 py-1.5">
             <div className="min-w-0 flex-1">
-              <span className="font-medium text-foreground">
-                {step.seq}. {step.title}
-              </span>
-              <span className="ml-2 text-muted-foreground">
-                [{step.status} · r{step.revision ?? 1}]
-              </span>
+              {editingStepId === step.id ? (
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={editingTitle}
+                    onChange={(e) => setEditingTitle(e.target.value)}
+                    className="min-w-0 flex-1 rounded-control border border-border bg-surface px-2 py-0.5 text-foreground"
+                  />
+                  <button
+                    type="button"
+                    disabled={busy || !editingTitle.trim()}
+                    onClick={() => {
+                      const nextTitle = editingTitle.trim()
+                      setEditingStepId(null)
+                      void runAction(() =>
+                        api.taskProgressEditSteps(task.conversationId, task.id, [[step.id, nextTitle]]),
+                      )
+                    }}
+                    className={buttonClass('primary', 'sm')}
+                  >
+                    保存
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <span className="font-medium text-foreground">
+                    {step.seq}. {step.title}
+                  </span>
+                  <span className="ml-2 text-muted-foreground">
+                    [{step.status} · r{step.revision ?? 1}]
+                  </span>
+                </>
+              )}
               {step.outputVersionId && (
                 <span className="ml-2 font-mono text-accent-strong dark:text-accent">
                   中间产物 {step.outputVersionId}
@@ -83,6 +112,19 @@ export function TaskEditor({ task, onUpdated }: TaskEditorProps) {
               )}
             </div>
             <div className="flex items-center gap-1">
+              {step.status !== 'completed' && !step.sideEffectCommitted && editingStepId !== step.id && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    setEditingStepId(step.id)
+                    setEditingTitle(step.title)
+                  }}
+                  className={buttonClass('ghost', 'sm')}
+                >
+                  编辑
+                </button>
+              )}
               {step.status !== 'completed' && !step.sideEffectCommitted && (
                 <button
                   type="button"

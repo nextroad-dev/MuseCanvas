@@ -18,9 +18,11 @@ import { OverlayPortalProvider } from '@/components/ui/overlay-portal'
 import { SegmentedControl } from '@/components/ui/segmented-control'
 import { Select } from '@/components/ui/select'
 import { controlSquare, iconSize } from '@/components/ui/size'
+import { api } from '@/lib/backend'
 import type {
   ArtifactDiff,
   ArtifactDocument,
+  ArtifactMultiCompareResult,
   ArtifactNodeDiff,
   ArtifactVersion,
 } from '@/lib/contract'
@@ -114,6 +116,23 @@ export function VersionCompareModal({
   const [visualLayout, setVisualLayout] = useState<'sideBySide' | 'toggle'>('sideBySide')
   const [toggleSide, setToggleSide] = useState<'from' | 'to'>('to')
   const [showUnchangedNodes, setShowUnchangedNodes] = useState(false)
+  const [multiCompare, setMultiCompare] = useState<ArtifactMultiCompareResult | null>(null)
+  const [multiBusy, setMultiBusy] = useState(false)
+
+  const handleRunMultiCompare = async () => {
+    const convId = toDoc?.conversationId ?? fromDoc?.conversationId
+    const artId = toDoc?.id ?? fromDoc?.id
+    if (!convId || !artId) return
+    const targets = versions.filter((v) => v.id !== fromVersionId).slice(0, 3).map((v) => v.id)
+    if (targets.length === 0) return
+    setMultiBusy(true)
+    try {
+      const res = await api.artifactCompareMulti(convId, artId, fromVersionId, targets)
+      setMultiCompare(res)
+    } finally {
+      setMultiBusy(false)
+    }
+  }
 
   useEffect(() => {
     if (open) {
@@ -229,6 +248,16 @@ export function VersionCompareModal({
                 多方案对比 ({activeCompareIds.length})
               </span>
             )}
+            {versions.length >= 2 && (
+              <button
+                type="button"
+                disabled={multiBusy}
+                onClick={() => void handleRunMultiCompare()}
+                className={buttonClass('tonal', 'sm')}
+              >
+                {multiBusy ? '对比中…' : '多方案对比'}
+              </button>
+            )}
             <SegmentedControl<CompareViewMode>
               aria-label="对比视图模式"
               value={viewMode}
@@ -265,6 +294,33 @@ export function VersionCompareModal({
             标题变化：<span className="line-through text-muted-foreground">{diff.fromTitle}</span>
             {' → '}
             <span className="font-medium">{diff.toTitle}</span>
+          </div>
+        )}
+
+        {multiCompare && multiCompare.diffs.length > 0 && (
+          <div className="shrink-0 border-b border-border bg-tonal/60 px-4 py-2 text-xs">
+            <div className="mb-1 flex items-center justify-between">
+              <span className="font-medium text-foreground">
+                多方案同看结果（基准 {multiCompare.baseVersionId} · 共 {multiCompare.diffs.length} 案）
+              </span>
+              <button
+                type="button"
+                onClick={() => setMultiCompare(null)}
+                className="text-muted-foreground hover:text-foreground"
+              >
+                收起
+              </button>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {multiCompare.diffs.map((cmp, idx) => (
+                <div key={idx} className="rounded-control border border-border bg-surface px-2.5 py-1 text-foreground">
+                  <span className="font-medium">{cmp.toTitle}</span>
+                  <span className="ml-1.5 text-muted-foreground">
+                    {cmp.identical ? '一致' : `${cmp.lines.filter((l) => l.kind !== 'context').length} 行变更`}
+                  </span>
+                </div>
+              ))}
+            </div>
           </div>
         )}
 

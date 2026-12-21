@@ -9,7 +9,7 @@ import { CheckIcon, ShieldCheckIcon, WarningCircleIcon, XIcon } from '@/componen
 import { buttonClass } from '@/components/ui/button'
 import { iconSize } from '@/components/ui/size'
 import { api } from '@/lib/backend'
-import type { SyncConfig, SyncState } from '@/lib/contract'
+import type { SyncConfig, SyncScopePreview, SyncState } from '@/lib/contract'
 
 export function CrossDeviceSyncPanel() {
   const [config, setConfig] = useState<SyncConfig>({
@@ -20,6 +20,10 @@ export function CrossDeviceSyncPanel() {
   })
   const [endpoint, setEndpoint] = useState('')
   const [deviceId, setDeviceId] = useState('')
+  const [scopePreview, setScopePreview] = useState<SyncScopePreview | null>(null)
+  const [deleteObjectId, setDeleteObjectId] = useState('')
+  const [deleteReceiptId, setDeleteReceiptId] = useState('')
+  const [deleteNotice, setDeleteNotice] = useState<string | null>(null)
   const [state, setState] = useState<SyncState | null>(null)
   const [error, setError] = useState<string | null>(null)
 
@@ -30,6 +34,39 @@ export function CrossDeviceSyncPanel() {
       setDeviceId(cfg.pairedDeviceId ?? '')
     })
   }, [])
+
+  const handlePreviewScope = async () => {
+    setError(null)
+    try {
+      const targetProjectId = config.projectIds[0] ?? 'default'
+      const preview = await api.syncPreviewScope(targetProjectId, [], true)
+      setScopePreview(preview)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '预览同步范围失败')
+    }
+  }
+
+  const handleConfirmRemoteDelete = async () => {
+    if (!deleteObjectId.trim()) return
+    setError(null)
+    setDeleteNotice(null)
+    try {
+      const targetProjectId = config.projectIds[0] ?? 'default'
+      const res = await api.syncConfirmRemoteDelete(
+        targetProjectId,
+        deleteObjectId.trim(),
+        true,
+        deleteReceiptId.trim() || null,
+      )
+      setDeleteNotice(
+        res.remoteConfirmed
+          ? `远端对象 ${res.objectId} 删除回执已核验 (${res.receiptId ?? 'ok'})`
+          : '警告：无法核验远端删除回执，可能存在残留',
+      )
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '远端删除确认失败')
+    }
+  }
 
   const handleEnable = async () => {
     setError(null)
@@ -101,7 +138,10 @@ export function CrossDeviceSyncPanel() {
         />
       </div>
 
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <button type="button" onClick={() => void handlePreviewScope()} className={buttonClass('tonal', 'sm')}>
+          预览同步清单
+        </button>
         <button type="button" onClick={() => void handleEnable()} className={buttonClass('primary', 'sm')}>
           <CheckIcon className={iconSize.xs} aria-hidden="true" />
           {config.enabled ? '更新同步配置' : '启用加密同步'}
@@ -112,6 +152,40 @@ export function CrossDeviceSyncPanel() {
           </button>
         )}
       </div>
+
+      {scopePreview && (
+        <div className="rounded-control border border-border/70 bg-tonal/40 p-2 text-muted-foreground">
+          待同步作品版本：{scopePreview.includedVersions.length} · 排除敏感类别：{scopePreview.excludedCategories.join('、') || '默认全排除'}
+          {scopePreview.missingDependencies.length > 0 && (
+            <div className="mt-1 text-warning">缺少依赖：{scopePreview.missingDependencies.join(', ')}</div>
+          )}
+        </div>
+      )}
+
+      <div className="flex flex-wrap items-center gap-2 border-t border-border/60 pt-2">
+        <input
+          type="text"
+          value={deleteObjectId}
+          onChange={(e) => setDeleteObjectId(e.target.value)}
+          placeholder="远端对象 ID"
+          className="rounded-control border border-border bg-tonal/50 px-2 py-1 text-foreground"
+        />
+        <input
+          type="text"
+          value={deleteReceiptId}
+          onChange={(e) => setDeleteReceiptId(e.target.value)}
+          placeholder="回执 ID（可选）"
+          className="rounded-control border border-border bg-tonal/50 px-2 py-1 text-foreground"
+        />
+        <button type="button" onClick={() => void handleConfirmRemoteDelete()} className={buttonClass('ghost', 'sm')}>
+          确认远端删除
+        </button>
+      </div>
+      {deleteNotice && (
+        <div role="status" className="rounded-control bg-tonal/60 px-2.5 py-1.5 text-muted-foreground">
+          {deleteNotice}
+        </div>
+      )}
 
       {state && (
         <div className="rounded-control bg-tonal/60 p-2 text-muted-foreground">

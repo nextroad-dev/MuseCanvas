@@ -19,6 +19,7 @@ export function TaskRoutingPanel({ models }: { models: Model[] }) {
   const [rules, setRules] = useState<TaskRoutingRule[]>([])
   const [saving, setSaving] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
+  const [fallbackTestMsg, setFallbackTestMsg] = useState<string | null>(null)
 
   useEffect(() => {
     void api.routingRulesGet().then((loaded) => {
@@ -55,6 +56,24 @@ export function TaskRoutingPanel({ models }: { models: Model[] }) {
     }
   }
 
+  const handleTestFallback = async (taskKind: string) => {
+    setFallbackTestMsg(null)
+    try {
+      const resolved = await api.routingResolveFallback(
+        taskKind,
+        'rateLimit',
+        models.map((m) => m.id),
+      )
+      setFallbackTestMsg(
+        resolved
+          ? `任务「${taskKind}」限流时将切换至已授权备用模型：${resolved}`
+          : `任务「${taskKind}」未授权或无可用备用模型，将停止且不改全局手选`,
+      )
+    } catch (e) {
+      setFallbackTestMsg(e instanceof Error ? e.message : '回退检查失败')
+    }
+  }
+
   return (
     <section aria-label="按任务选模与备用授权" className="flex flex-col gap-3 rounded-control border border-border bg-surface p-4 text-sm">
       <div className="flex items-center justify-between gap-2">
@@ -79,6 +98,12 @@ export function TaskRoutingPanel({ models }: { models: Model[] }) {
         <div role="status" className="flex items-center gap-1.5 rounded-control bg-accent-soft px-3 py-1.5 text-xs text-accent-strong dark:text-accent">
           <WarningCircleIcon className={iconSize.xs} aria-hidden="true" />
           {notice}
+        </div>
+      )}
+
+      {fallbackTestMsg && (
+        <div role="status" className="rounded-control bg-tonal px-3 py-1.5 text-xs text-muted-foreground">
+          {fallbackTestMsg}
         </div>
       )}
 
@@ -108,6 +133,13 @@ export function TaskRoutingPanel({ models }: { models: Model[] }) {
                   />
                   授权限流切换备用
                 </label>
+                <button
+                  type="button"
+                  onClick={() => void handleTestFallback(rule.taskKind)}
+                  className={buttonClass('ghost', 'sm')}
+                >
+                  验证回退
+                </button>
               </div>
             </div>
           )

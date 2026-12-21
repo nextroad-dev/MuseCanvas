@@ -26,8 +26,44 @@ export function SlidesArtifactView({
 
   const [activeIdx, setActiveIdx] = useState(0)
   const [presenting, setPresenting] = useState(false)
+  const [draftNotes, setDraftNotes] = useState<string | null>(null)
+  const [draftScript, setDraftScript] = useState<string | null>(null)
   const pages = deck?.pages ?? []
   const current = pages[activeIdx] ?? null
+
+  const moveSlide = async (idx: number, delta: -1 | 1) => {
+    const target = idx + delta
+    if (target < 0 || target >= pages.length) return
+    const nextOrder = pages.map((p) => p.id)
+    const [moved] = nextOrder.splice(idx, 1)
+    nextOrder.splice(target, 0, moved)
+    const next = await api.slidesReorder(
+      artifact.conversationId,
+      artifact.id,
+      artifact.versionId,
+      nextOrder,
+    )
+    setActiveIdx(target)
+    onUpdated?.(next)
+  }
+
+  const saveActivePage = async () => {
+    if (!current) return
+    const next = await api.slidesUpdatePage(
+      artifact.conversationId,
+      artifact.id,
+      artifact.versionId,
+      {
+        ...current,
+        notes: draftNotes ?? current.notes,
+        script: draftScript ?? current.script,
+      },
+      deck?.theme ?? null,
+    )
+    setDraftNotes(null)
+    setDraftScript(null)
+    onUpdated?.(next)
+  }
 
   const redoActive = async () => {
     if (!current) return
@@ -68,16 +104,39 @@ export function SlidesArtifactView({
 
       <div className="flex min-h-0 flex-1 gap-3">
         {!presenting && (
-          <aside aria-label="幻灯片缩略图" className="flex w-36 shrink-0 flex-col gap-1.5 overflow-auto">
+          <aside aria-label="幻灯片缩略图" className="flex w-44 shrink-0 flex-col gap-1.5 overflow-auto">
             {pages.map((p, idx) => (
-              <button
-                key={p.id}
-                type="button"
-                onClick={() => setActiveIdx(idx)}
-                className={buttonClass(idx === activeIdx ? 'primary' : 'tonal', 'sm', 'justify-start truncate')}
-              >
-                {idx + 1}. {p.title}
-              </button>
+              <div key={p.id} className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveIdx(idx)
+                    setDraftNotes(null)
+                    setDraftScript(null)
+                  }}
+                  className={buttonClass(idx === activeIdx ? 'primary' : 'tonal', 'sm', 'min-w-0 flex-1 justify-start truncate')}
+                >
+                  {idx + 1}. {p.title}
+                </button>
+                <button
+                  type="button"
+                  disabled={idx === 0}
+                  aria-label={`上移第 ${idx + 1} 页`}
+                  onClick={() => void moveSlide(idx, -1)}
+                  className="rounded-sm px-1 text-xs text-muted-foreground hover:bg-tonal-hover disabled:opacity-40"
+                >
+                  ↑
+                </button>
+                <button
+                  type="button"
+                  disabled={idx === pages.length - 1}
+                  aria-label={`下移第 ${idx + 1} 页`}
+                  onClick={() => void moveSlide(idx, 1)}
+                  className="rounded-sm px-1 text-xs text-muted-foreground hover:bg-tonal-hover disabled:opacity-40"
+                >
+                  ↓
+                </button>
+              </div>
             ))}
           </aside>
         )}
@@ -94,15 +153,34 @@ export function SlidesArtifactView({
                 </div>
               </div>
               {!presenting && (
-                <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
-                  <div className="rounded-control border border-border/70 bg-tonal/40 p-2">
-                    <div className="font-medium text-muted-foreground">演讲者备注</div>
-                    <p className="m-0 mt-1 text-foreground">{current.notes || '无备注'}</p>
+                <div className="flex flex-col gap-2">
+                  <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+                    <div className="rounded-control border border-border/70 bg-tonal/40 p-2">
+                      <div className="font-medium text-muted-foreground">演讲者备注</div>
+                      <textarea
+                        rows={2}
+                        value={draftNotes ?? current.notes}
+                        onChange={(e) => setDraftNotes(e.target.value)}
+                        className="mt-1 w-full rounded-sm border border-border bg-surface p-1.5 text-foreground"
+                      />
+                    </div>
+                    <div className="rounded-control border border-border/70 bg-tonal/40 p-2">
+                      <div className="font-medium text-muted-foreground">讲稿（播放时隐藏）</div>
+                      <textarea
+                        rows={2}
+                        value={draftScript ?? current.script}
+                        onChange={(e) => setDraftScript(e.target.value)}
+                        className="mt-1 w-full rounded-sm border border-border bg-surface p-1.5 text-foreground"
+                      />
+                    </div>
                   </div>
-                  <div className="rounded-control border border-border/70 bg-tonal/40 p-2">
-                    <div className="font-medium text-muted-foreground">讲稿（播放时隐藏）</div>
-                    <p className="m-0 mt-1 text-foreground">{current.script || '无讲稿'}</p>
-                  </div>
+                  {(draftNotes !== null || draftScript !== null) && (
+                    <div className="flex justify-end">
+                      <button type="button" onClick={() => void saveActivePage()} className={buttonClass('primary', 'sm')}>
+                        保存当前页备注与讲稿
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
             </>

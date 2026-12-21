@@ -10,6 +10,8 @@ export function TemplatesView() {
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [paramValues, setParamValues] = useState<Record<string, string>>({})
   const [renderedPreview, setRenderedPreview] = useState<string | null>(null)
+  const [importOpen, setImportOpen] = useState(false)
+  const [importPayload, setImportPayload] = useState('')
   const [error, setError] = useState<string | null>(null)
 
   const refresh = useCallback(async () => {
@@ -50,6 +52,20 @@ export function TemplatesView() {
     }
   }
 
+  const handleImport = async () => {
+    if (!importPayload.trim()) return
+    setError(null)
+    try {
+      const imported = await api.templateImport(importPayload.trim())
+      setImportPayload('')
+      setImportOpen(false)
+      await refresh()
+      setSelectedId(imported.id)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '导入模板 JSON 失败')
+    }
+  }
+
   const handleCreateQuick = async () => {
     setError(null)
     try {
@@ -78,11 +94,36 @@ export function TemplatesView() {
           <h2 className="text-title text-foreground">本地模板</h2>
           <p className="text-xs text-muted-foreground">受限安全占位符替换（禁止表达式执行），支持导入导出与撞名另存。</p>
         </div>
-        <button type="button" onClick={() => void handleCreateQuick()} className={buttonClass('primary', 'sm')}>
-          <PlusIcon className={iconSize.xs} aria-hidden="true" />
-          <span>新建模板</span>
-        </button>
+        <div className="flex items-center gap-2">
+          <button type="button" onClick={() => setImportOpen((v) => !v)} className={buttonClass('tonal', 'sm')}>
+            <span>导入 JSON</span>
+          </button>
+          <button type="button" onClick={() => void handleCreateQuick()} className={buttonClass('primary', 'sm')}>
+            <PlusIcon className={iconSize.xs} aria-hidden="true" />
+            <span>新建模板</span>
+          </button>
+        </div>
       </div>
+
+      {importOpen && (
+        <div className="flex flex-col gap-2 rounded-card border border-border bg-surface p-3">
+          <textarea
+            value={importPayload}
+            onChange={(e) => setImportPayload(e.target.value)}
+            rows={4}
+            placeholder="粘贴导出的模板 JSON，撞名时将自动另存"
+            className={inputClass}
+          />
+          <div className="flex justify-end gap-2">
+            <button type="button" onClick={() => setImportOpen(false)} className={buttonClass('ghost', 'sm')}>
+              取消
+            </button>
+            <button type="button" onClick={() => void handleImport()} className={buttonClass('primary', 'sm')}>
+              确认导入
+            </button>
+          </div>
+        </div>
+      )}
 
       {error && (
         <div role="alert" className="flex items-center gap-1.5 rounded-control bg-danger-soft px-3 py-2 text-xs text-danger">

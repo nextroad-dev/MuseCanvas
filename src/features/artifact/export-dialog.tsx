@@ -181,7 +181,9 @@ export function ExportDialog({
   }, [open, onClose])
 
   const isComposition = activeArtifact?.type === 'composition'
+  const isSlides = activeArtifact?.type === 'slides'
   const supportsSafeStatic = activeArtifact?.type === 'html' || activeArtifact?.type === 'svg'
+  const supportsZip = activeArtifact?.type === 'html' || activeArtifact?.type === 'svg' || activeArtifact?.type === 'markdown'
   const supportsPng = activeArtifact?.type === 'svg' || activeArtifact?.type === 'chart'
   const needsRawAck = supportsSafeStatic && mode === 'raw' && !acknowledgeRaw
   const needsUnsavedChoice = draftDirty && !unsavedAcknowledged
@@ -376,6 +378,46 @@ export function ExportDialog({
                     </span>
                   </div>
                 </label>
+                {supportsZip && (
+                  <label className={cn(
+                    'flex cursor-pointer items-start gap-2.5 rounded-control border p-2.5 text-xs',
+                    mode === 'zip' ? 'border-border bg-tonal-selected' : 'border-border hover:bg-surface-hover',
+                  )}>
+                    <input
+                      type="radio"
+                      name="export-mode"
+                      checked={mode === 'zip'}
+                      onChange={() => setMode('zip')}
+                      className="mt-0.5"
+                    />
+                    <div className="flex flex-col gap-0.5">
+                      <span className="font-medium text-foreground">离线便携 ZIP 包 (.zip)</span>
+                      <span className="text-muted-foreground">
+                        本地化静态资源、去外链并附带资源清单，断网解压可读。
+                      </span>
+                    </div>
+                  </label>
+                )}
+                {isSlides && (
+                  <label className={cn(
+                    'flex cursor-pointer items-start gap-2.5 rounded-control border p-2.5 text-xs',
+                    mode === 'pptx' ? 'border-border bg-tonal-selected' : 'border-border hover:bg-surface-hover',
+                  )}>
+                    <input
+                      type="radio"
+                      name="export-mode"
+                      checked={mode === 'pptx'}
+                      onChange={() => setMode('pptx')}
+                      className="mt-0.5"
+                    />
+                    <div className="flex flex-col gap-0.5">
+                      <span className="font-medium text-foreground">可编辑演示文稿 (.pptx)</span>
+                      <span className="text-muted-foreground">
+                        导出原生 OOXML 幻灯片，保留可编辑文本框、形状与演讲者备注。
+                      </span>
+                    </div>
+                  </label>
+                )}
                 {supportsPng && (
                   <label className={cn(
                     'flex cursor-pointer items-start gap-2.5 rounded-control border p-2.5 text-xs',

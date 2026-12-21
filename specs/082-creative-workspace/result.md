@@ -343,3 +343,69 @@
 1. **`VA12`（在 `tasks.md` 保持未勾选 `[ ]`）**：独立窗口分离/拔屏坐标找回 (`window_reclaim_bounds`)、单实例唤起 (`window_summon_main`) 与 `Esc` 逐层退出已通过单元/前端测试覆盖，但物理双显示器实时热插拔及操作系统级全局热键唤醒需人工双屏实机手工操作，未由自动化脚本冒充通过。
 2. **macOS 平台专属路径**：`WKWebView`、Apple Keychain、`Cmd` 快捷键映射受限于当前 Windows 宿主机环境，标记为未验证。
 3. **`Q02`（在 `tasks.md` 保持未勾选 `[ ]`）**：独立 Gemini Neon 新会话审查留待工作流后续步骤执行。
+
+
+---
+
+## 三轮 A12 原生窗口/全局热键补全与 `api.ts` 全量 UI 可达性闭环（Pass 3 · 2026-12-21）
+
+- **执行模型与会话**：Google Antigravity · Gemini Neon (High)，会话 `9f80bf64-415c-4018-994f-fc6767ecb794`
+- **触发原因**：交接核对发现 A12 缺少生产 UI 入口与真实原生实现（`windowDetachConversation` / `windowSummonMain` 未在 UI 调用，Rust 未调用 `WebviewWindowBuilder` 与 Win32 `RegisterHotKey`），且全量扫描 `src/lib/api.ts` 相对于基线 `61fa7f4` 新增的 110 个导出方法发现共 37 个仅在 `api.ts`/`mock-workspace-082.ts` 中出现而未从生产 UI 可达。
+- **TDD 失败复现（红灯）**：
+  - 扩展 `tests/A12.test.ts` 并新增全量门禁 `tests/082-api-ui-reachability.test.ts`；首跑真实失败：`tests/A12.test.ts` 1 pass / 3 fail（缺 `GlobalShortcutConfig`、`WebviewWindowBuilder`、`RegisterHotKey`/`UnregisterHotKey`、`detachedConversationId`、`windowConflict`、`detached-*` capabilities）；`tests/082-api-ui-reachability.test.ts` 0 pass / 1 fail（精确检出 37 个不可达新增 API 方法）。
+
+### 批次 1：A12 完整原生窗口、专注/全屏、Esc 逐层退出、双窗冲突、拔屏找回与 Windows `RegisterHotKey`
+
+- **Rust 原生实现**：
+  - `src-tauri/Cargo.toml`：为 `windows-sys` 启用 `Win32_UI_Input_KeyboardAndMouse` 特性。
+  - `src-tauri/capabilities/default.json`：将窗口权限范围扩展至 `["main", "detached-*"]`，并按最小需要补齐 `allow-set-fullscreen`、`allow-is-fullscreen`、`allow-set-position`、`allow-set-size`、`allow-outer-position`、`allow-outer-size`、`allow-unminimize`、`allow-show`、`allow-set-focus`。
+  - `src-tauri/src/contract.rs` & `src-tauri/src/lib.rs`：新增 `GlobalShortcutConfig` 契约与 `AppState.global_hotkey: Mutex<GlobalHotkeyManager>`，注册 `window_global_shortcut_get` / `window_global_shortcut_set`，仅在用户此前主动启用时于启动期安全恢复（默认关闭，绝不静默占用系统快捷键）。
+  - `src-tauri/src/commands/window.rs`：
+    - `window_detach_conversation`：校验会话存在后使用 `tauri::WebviewWindowBuilder` 真实创建/聚焦标签为 `detached-{conversationId}`、路由为 `index.html?detachedConversationId={id}` 的独立原生窗口并持久化边界。
+    - `reclaim_bounds_against_monitors` + `current_monitor_rects`：基于 `app.available_monitors()` / `app.primary_monitor()` 校验可见交集，外接屏拔出导致坐标离屏时自动找回主屏安全区并更新实时原生窗口位置与尺寸。
+    - `window_summon_main` / `summon_main_window`：取消最小化、找回离屏坐标、展示并聚焦同一 `main` 实例。
+    - `GlobalHotkeyManager`：基于 Windows Win32 `RegisterHotKey` / `UnregisterHotKey` + 专用消息循环线程（`PeekMessageW`/`GetMessageW`/`WM_HOTKEY`/`PostThreadMessageW(WM_QUIT)`）实现用户主动启用的全局快捷唤起；遇 `ERROR_HOTKEY_ALREADY_REGISTERED` 安全返回冲突错误且不破坏既有状态，关闭/替换/退出时干净注销。
+    - 新增 4 项 Rust 原生测试（`commands::window::a12_tests`），含真实 Windows OS 级 `RegisterHotKey` 冲突检测与 `UnregisterHotKey` 释放重注册实测（使用不干扰用户桌面的 `Ctrl+Alt+Shift+F24`）。
+- **前端 UI 与双窗协同**：
+  - `src/App.tsx`、`src/components/layout/titlebar.tsx`、`src/features/settings/appearance-settings.tsx`、`src/lib/{contract,api,mock-workspace-082}.ts`：
+    - 解析 `?detachedConversationId=<id>` 进入独立会话窗口模式（隐藏侧栏、显示「独立窗口」徽标及「回到主窗口」菜单项）。
+    - 专注模式真实隐藏侧栏干扰元素，全屏模式联动原生 `getCurrentWindow().setFullscreen(...)`（浏览器回退 Fullscreen API），严格保持 `Esc` 逐层退出顺序（弹窗/命令面板 → 先退全屏 → 再退专注 → 普通模式）。
+    - 双窗并发编辑冲突检测（跨窗 `storage` 事件同步 + 后端版本冲突错误拦截）展示 `role="alert"` 冲突横幅并提供「重新加载最新」操作。
+    - 设置 → 「外观与阅读」新增「窗口与快捷唤起」卡片（默认未启用，支持主动开关、组合键编辑、冲突报错提示、唤起主窗口与找回窗口位置），命令面板同步注册独立窗口/找回位置/唤起主窗口动作。
+
+### 批次 2：`src/lib/api.ts` 全量 34 个剩余新增方法生产 UI 可达性闭环
+
+- 补齐其余全部 34 个新增 `api.ts` 方法在生产 `.tsx` 界面的真实交互入口（`082-api-ui-reachability.test.ts` 检出不可达列表归零 `[]`，112/112 新增方法全部可达）：
+  - **A03 / A07 / E06**：`version-compare-modal.tsx` 接入 `artifactCompareMulti` 多方案同看结果；`export-dialog.tsx` & `App.tsx` 接入 `artifactExportZip`（离线便携 ZIP）与 `artifactExportPptx`（可编辑 PPTX）。
+  - **A09 / B02 / B03 / B07**：`sidebar.tsx` 接入 `smartFilterDelete`；`chat-pane.tsx` 接入 `messageSetFavorite`（收藏/取消收藏）、`messageSelectVariant`（切换对话分支变体）、`mentionResolveAndVerify`（插入前校验权限与有效性）、`ephemeralSessionCreate`/`ephemeralSessionClose`（临时会话真实生命周期）。
+  - **B05**：`templates.tsx` 接入 `templateImport` JSON 导入。
+  - **C01–C04**：`artifact-panel.tsx` 新增可折叠「可视化编辑与区域批注」工作条，接入 `artifactApplyVisualPatch`、`artifactApplyNodeOps`、`artifactIsolatedInspectTree`、`artifactIsolatedApplyEdits`、`artifactRegionAnnotationsBatch` 及 `ProposalPreviewCard` 批量取舍 `artifactProposalResolveBatch`（严格保持 `composition-renderer.tsx` 既有守卫）。
+  - **D01 / D03 / D04 / D05**：`routing.tsx` 接入 `routingResolveFallback` 限流回退验证；`task-editor.tsx` 接入 `taskProgressEditSteps` 步骤编辑；`evidence.tsx` 接入 `evidenceLocateQuote` 原文定位与 `sourceSnapshotRefresh` 重新抓取对比。
+  - **E01–E05**：`image.tsx` 接入 `imageGenerateCandidates`/`imageCommitCandidate` 多候选生成与采用；`sheet.tsx` 接入 `sheetImportFile`、`sheetUpdateCells`、`sheetExportFile`、`sheetRunPythonAnalysis`、`chartBindDataset`；`echarts-renderer.tsx` 接入 `chartRecomputeBinding`；`slides.tsx` 接入 `slidesReorder` 缩略图上下重排与 `slidesUpdatePage` 备注/讲稿保存。
+  - **F02 / F03 / F08**：`impact.tsx` 接入 `artifactDependencyLink`；`workflow.tsx` 接入 `workflowSaveFromSession`；`sync.tsx` 接入 `syncPreviewScope` 同步清单预览与 `syncConfirmRemoteDelete` 远端删除回执核验。
+
+### Pass 3 全量验证命令与真实结果
+
+- `bun run typecheck` → 退出码 `0`
+- `bun run check:tokens` → 退出码 `0`（133 files scanned, 193 tokens loaded）
+- `bun run build` → 退出码 `0`
+- `bun test`（全仓库 89 个测试文件，含 `tests/A12.test.ts` 与 `tests/082-api-ui-reachability.test.ts`）→ 退出码 `0`（**484 pass / 0 fail / 7735 expect() calls**）
+- `cargo check`（全工作区含桌面 bin）→ 退出码 `0`（零警告）
+- `cargo test -- --test-threads=1`（在 `src-tauri` 下执行全量单元与集成测试）→ 退出码 `0`：
+  - `musecanvas_lib` 单元测试：**543 passed / 0 failed / 1 ignored**（含 `commands::window::a12_tests` 4/4 通过，真实覆盖 Windows Win32 `RegisterHotKey` 冲突错误与 `UnregisterHotKey` 释放重注册、多屏离屏坐标找回）
+  - `tests/mcp_client.rs`：**4 passed / 0 failed**
+  - `tests/updater_signature.rs`：**2 passed / 0 failed**
+  - `tests/upgrade_backup_rollback.rs`：**4 passed / 0 failed**
+  - `tests/ws5_rollback_retention.rs`：**3 passed / 0 failed**
+  - `tests/conversation_perf_bench.rs`：3 ignored（基准测试）
+  - 合计：**556 passed / 0 failed**
+- **浏览器新增界面交互验证（`bun run dev -- --port 1432` + Kettu 浏览器）**：
+  - 实测会话菜单「进入专注模式」隐藏侧栏并展示「专注模式」徽标，按 `Escape` 退出恢复侧栏；
+  - 实测设置 → 「外观与阅读」展示「窗口与快捷唤起」卡片（默认未启用），主动勾选启用反馈 `已注册系统全局唤起快捷键 Ctrl+Alt+M`；
+  - 实测设置 → 「数据与备份」展示 `预览同步清单`、`远端对象 ID`、`确认远端删除`；
+  - 实测独立窗口路由 `/?detachedConversationId=demo-conv` 隐藏侧栏、展示「独立窗口」徽标及会话菜单「回到主窗口」项；验证完毕已关闭标签页并停止 dev server。
+- **Windows 隔离原生桌面冒烟（`MUSECANVAS_DATA_DIR` 临时目录 + 端口 `1433`）**：
+  - 成功构建并拉起工作树原生可执行程序 `src-tauri\target\debug\musecanvas.exe`（`PID=30844`，`Title=MuseCanvas`，`HWND=37491548`，`DB_EXISTS=True`），未干扰宿主机既有实例与真实数据目录，验证后已清理进程与临时目录。
+- **未完成/未验证项如实保留**：
+  - `VA12` 在 `tasks.md` 继续保持未勾选 `[ ]`：虽已通过 Windows Win32 `RegisterHotKey` 实测、多屏离屏坐标单元实测、浏览器独立窗口与专注/Esc 实测及隔离原生桌面启动冒烟，但**物理外接双显示器实时热拔插**与**跨应用真实物理按键触发最小化唤醒**受限于无人值守自动化环境未做真机手操，macOS 平台路径亦未在 Windows 宿主机验证，均如实留空不虚报。
+  - `Q02` 在 `tasks.md` 保持未勾选 `[ ]`，留待独立新会话审查。

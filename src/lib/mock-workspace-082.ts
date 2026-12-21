@@ -4,12 +4,19 @@
  */
 import type {
   AppError,
+  ArtifactDocument,
+  ArtifactProposalBatchDecisionInput,
+  ArtifactProposalBatchDecisionResult,
+  ArtifactRegionAnnotation,
   ArtifactTabLayout,
+  CompositionVisualPatch,
   ContextPlan,
   Conversation,
   ConversationBatchInput,
   ConversationBatchResult,
   ConversationPurgeInput,
+  IsolatedNodeSelection,
+  IsolatedVisualEditInput,
   LocalTemplate,
   MentionKind,
   MentionReference,
@@ -17,6 +24,7 @@ import type {
   ProjectBrandDiffPreview,
   ProjectBrandProfile,
   RedactedRequestPreview,
+  RegionAnnotationDraft,
   ScreenCaptureAnnotation,
   ScreenCaptureCommitResult,
   ScreenCaptureRequest,
@@ -25,6 +33,7 @@ import type {
   SmartFilter,
   TemplateRenderResult,
   TemplateSaveInput,
+  VisualNodeOperation,
   WindowBounds,
   WindowWorkspaceState,
 } from './contract'
@@ -543,6 +552,119 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
         redactedPreview: payload,
         redactedSegments: clean === draftContent ? 0 : 1,
         estimatedBytes: JSON.stringify(payload).length,
+      }, 10)
+    },
+
+    // ---- C01-C04 visual editing
+    artifactApplyVisualPatch: (
+      conversationId: string,
+      artifactId: string,
+      baseVersionId: string,
+      patch: CompositionVisualPatch,
+    ): Promise<ArtifactDocument> => {
+      if (patch.nodeIds.length === 0) return ctx.fail(err('invalid', '至少选择一个节点'))
+      const now = Date.now()
+      return ctx.later({
+        id: artifactId,
+        conversationId,
+        messageId: null,
+        type: 'composition',
+        title: '视觉编辑作品',
+        language: null,
+        content: JSON.stringify({ schemaVersion: 1, root: { id: 'page-1', type: 'Page', children: [] } }),
+        versionId: ctx.newId(),
+        versionNumber: 2,
+        versionCount: 2,
+        source: 'user',
+        sha256: 'mock-sha256-visual-patch',
+        changeSummary: '可视化选区编辑',
+        parentVersionId: baseVersionId,
+        revertedFromVersionId: null,
+        createdAt: now,
+        updatedAt: now,
+      }, 10)
+    },
+    artifactApplyNodeOps: (
+      conversationId: string,
+      artifactId: string,
+      baseVersionId: string,
+      operations: VisualNodeOperation[],
+    ): Promise<ArtifactDocument> => {
+      if (operations.length === 0) return ctx.fail(err('invalid', '操作列表不能为空'))
+      const now = Date.now()
+      return ctx.later({
+        id: artifactId,
+        conversationId,
+        messageId: null,
+        type: 'composition',
+        title: '视觉编辑作品',
+        language: null,
+        content: JSON.stringify({ schemaVersion: 1, root: { id: 'page-1', type: 'Page', children: [] } }),
+        versionId: ctx.newId(),
+        versionNumber: 2,
+        versionCount: 2,
+        source: 'user',
+        sha256: 'mock-sha256-node-ops',
+        changeSummary: '画布节点布局调整',
+        parentVersionId: baseVersionId,
+        revertedFromVersionId: null,
+        createdAt: now,
+        updatedAt: now,
+      }, 10)
+    },
+    artifactRegionAnnotationsBatch: (
+      _conversationId: string,
+      artifactId: string,
+      baseVersionId: string,
+      items: RegionAnnotationDraft[],
+    ): Promise<ArtifactRegionAnnotation[]> =>
+      ctx.later(
+        items.map((it) => ({
+          id: ctx.newId(),
+          artifactId,
+          baseVersionId,
+          region: it.region,
+          note: it.note,
+          proposalId: it.proposedFragment ? ctx.newId() : null,
+          status: 'open',
+        })),
+        10,
+      ),
+    artifactProposalResolveBatch: (
+      input: ArtifactProposalBatchDecisionInput,
+    ): Promise<ArtifactProposalBatchDecisionResult> =>
+      ctx.later({
+        appliedVersionId: input.decisions.some((d) => d.decision === 'accept') ? ctx.newId() : null,
+        acceptedIds: input.decisions.filter((d) => d.decision === 'accept').map((d) => d.proposalId),
+        rejectedIds: input.decisions.filter((d) => d.decision === 'reject').map((d) => d.proposalId),
+        keptIds: input.decisions.filter((d) => d.decision === 'keep').map((d) => d.proposalId),
+      }, 10),
+    artifactIsolatedInspectTree: (
+      _conversationId: string,
+      _artifactId: string,
+      _versionId: string | null = null,
+    ): Promise<IsolatedNodeSelection[]> =>
+      ctx.later([], 10),
+    artifactIsolatedApplyEdits: (input: IsolatedVisualEditInput): Promise<ArtifactDocument> => {
+      const now = Date.now()
+      return ctx.later({
+        id: input.artifactId,
+        conversationId: input.conversationId,
+        messageId: null,
+        type: 'html',
+        title: '隔离编辑作品',
+        language: null,
+        content: '<main><p>Updated</p></main>',
+        versionId: ctx.newId(),
+        versionNumber: 2,
+        versionCount: 2,
+        source: 'user',
+        sha256: 'mock-sha256-isolated-edit',
+        changeSummary: '隔离可视化编辑',
+        parentVersionId: input.baseVersionId,
+        revertedFromVersionId: null,
+        createdAt: now,
+        updatedAt: now,
       }, 10)
     },
   }

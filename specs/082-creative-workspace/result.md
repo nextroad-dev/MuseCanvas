@@ -195,3 +195,18 @@
   - `bun run build` → 退出码 `0`
   - `cargo test --lib "b01::" .. "b07::"` + `db::tests::migrations_apply` → 退出码 `0`（10 passed, 0 failed，含 B05 缺参拒发/HTML 转义/禁表达式/撞名导入副本行为核验，零编译警告）
 - **下个断点**：批次 5（`C01–C04`：Composition 多选可视化补丁、节点拖排/调尺寸/复制/删除/锁定防环、区域批注与批量提案分项取舍冲突保护、隔离 HTML/SVG 源码映射与一次性 nonce 安全回写）。
+
+### 批次 5：C01–C04（Composition 多选可视化补丁、节点几何/锁定/防环操作、区域批注与批量提案冲突保护、隔离 HTML/SVG 安全回写）
+
+- **故事与动作**：`IC01`/`VC01`、`IC02`/`VC02`、`IC03`/`VC03`、`IC04`/`VC04`
+- **主要改动**：
+  - `src-tauri/migrations/0027_visual_editing_c01_c04.sql` + `src-tauri/src/db.rs`：新增 `artifact_region_annotations` 表及 `(artifact_id, base_version_id)` 索引。
+  - `src-tauri/src/artifact_spec.rs`、`src-tauri/src/repo/component_chat.rs`、`src-tauri/src/artifact_preview.rs`、`src-tauri/src/commands/workspace_c.rs`、`src-tauri/src/lib.rs`：实现并注册 6 条 C01–C04 命令（`artifact_apply_visual_patch` 仅改选区白名单属性并拒绝危险/未知键；`artifact_apply_node_ops` 支持锁定保护、新 UUID v7 复制、尺寸校验、删除及防环形嵌套；`artifact_region_annotations_batch` 与 `artifact_proposal_resolve_batch` 支持逐项 accept/reject/keep 并校验 `baseVersionId` 拒绝过期并发写入；`artifact_isolated_inspect_tree` 与 `artifact_isolated_apply_edits` 支持隔离 HTML/SVG 源码指纹映射、动态节点只读保护、一次性覆盖层 nonce 校验与 SVG 强制重净化）。
+  - 前端更新 `composition-renderer.tsx`（`selectedNodeIds` / `stylePatch` 选区支持）、`target-locator.ts`（`detectCircularNesting`）、`proposal-preview-card.tsx`（分项 `decisions` 批处理支持）、`artifact-renderer.tsx`（`verifyOverlayMessageNonce` 与 `nodeFingerprint`）、`contract.ts`、`api.ts`、`mock-workspace-082.ts`。
+- **验证命令与结果**：
+  - `bun test tests/C01.test.ts .. tests/C04.test.ts tests/artifact-spec.test.ts` → 退出码 `0`（**16 pass / 0 fail / 96 expect() calls**）
+  - `bun run typecheck` → 退出码 `0`
+  - `bun run check:tokens` → 退出码 `0`
+  - `bun run build` → 退出码 `0`
+  - `cargo test --lib "c01::" .. "c04::"` + `db::tests::migrations_apply` + `artifact_spec::tests::` → 退出码 `0`（10 passed, 0 failed，零编译警告）
+- **下个断点**：批次 6（`D01–D05`：按任务选模与授权备用、并行比较与原子预算、任务暂停/恢复/跳过/重试/中途补充/编辑步骤、引用原文定位与矛盾时效核查、来源重抓去重差异与确认换绑）。

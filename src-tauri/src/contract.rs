@@ -1431,6 +1431,138 @@ pub struct RedactedRequestPreview {
     pub estimated_bytes: u64,
 }
 
+// ---------------------------------------------------------------- C01-C04: Visual editing
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompositionVisualPatch {
+    pub node_ids: Vec<String>,
+    #[serde(default)]
+    pub style_patch: Option<serde_json::Value>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub asset_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VisualNodeRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VisualNodeOperation {
+    pub op: String,
+    pub node_id: String,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub index: Option<usize>,
+    #[serde(default)]
+    pub rect: Option<VisualNodeRect>,
+    #[serde(default)]
+    pub locked: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnotationRegion {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactRegionAnnotation {
+    pub id: String,
+    pub artifact_id: String,
+    pub base_version_id: String,
+    pub region: AnnotationRegion,
+    pub note: String,
+    #[serde(default)]
+    pub proposal_id: Option<String>,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProposalDecisionEntry {
+    pub proposal_id: String,
+    pub decision: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactProposalBatchDecisionInput {
+    pub conversation_id: String,
+    pub artifact_id: String,
+    pub base_version_id: String,
+    pub proposal_ids: Vec<String>,
+    pub decisions: Vec<ProposalDecisionEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactProposalBatchDecisionResult {
+    #[serde(default)]
+    pub applied_version_id: Option<String>,
+    pub accepted_ids: Vec<String>,
+    pub rejected_ids: Vec<String>,
+    pub kept_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceByteRange {
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IsolatedNodeSelection {
+    pub tag: String,
+    #[serde(default)]
+    pub id_attr: Option<String>,
+    pub source_range: SourceByteRange,
+    pub node_fingerprint: String,
+    pub dynamic_readonly: bool,
+    pub text_preview: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IsolatedEditOp {
+    pub op: String,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub attr_name: Option<String>,
+    #[serde(default)]
+    pub attr_value: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IsolatedVisualEditInput {
+    pub conversation_id: String,
+    pub artifact_id: String,
+    pub base_version_id: String,
+    pub source_range: SourceByteRange,
+    pub node_fingerprint: String,
+    pub nonce: String,
+    pub operations: Vec<IsolatedEditOp>,
+}
+
 /// Stable composite cursor for keyset message pagination (`created_at`, `id`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

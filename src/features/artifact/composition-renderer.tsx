@@ -12,6 +12,7 @@ import { MarkdownView } from '@/features/chat/markdown'
 import { TOKEN_CLASS_MAP, tokenizeCodeLine } from './code-highlight'
 import { resolveArtifactIcon } from './icon-map'
 import type { CompositionNode, CompositionSpec } from './spec'
+import type { CompositionVisualPatch } from '@/lib/contract'
 import { ChatScope, ComponentChat } from './component-chat'
 import { HTML_PREVIEW_SANDBOX, injectPreviewStyle, useHtmlPreview } from './html-preview'
 import { SvgPreview } from './svg-preview'
@@ -626,11 +627,46 @@ function RenderNode({ node }: { node: CompositionNode }) {
   }
 }
 
-export function CompositionRenderer({ spec }: { spec: CompositionSpec }) {
+export interface CompositionRendererProps {
+  spec: CompositionSpec
+  selectedNodeIds?: string[]
+  stylePatch?: Record<string, unknown> | null
+  onSelectNodes?: (nodeIds: string[]) => void
+  onApplyVisualPatch?: (patch: CompositionVisualPatch) => void
+}
+
+export function CompositionRenderer({
+  spec,
+  selectedNodeIds = [],
+  stylePatch = null,
+  onSelectNodes,
+}: CompositionRendererProps) {
   const [variant, setVariant] = useState('')
   const preview = spec.variants?.get(variant)
   const active = preview ?? spec
-  const tree = <RenderNode node={active.root} />
+  const selectionAttr = selectedNodeIds.length > 0 ? selectedNodeIds.join(',') : undefined
+  const patchTone =
+    stylePatch && typeof stylePatch.tone === 'string' ? stylePatch.tone : undefined
+  const tree = (
+    <div
+      data-selected-nodes={selectionAttr}
+      data-style-patch-tone={patchTone}
+      onClick={(e) => {
+        if (!onSelectNodes) return
+        const target = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-node-id]')
+        const id = target?.dataset.nodeId
+        if (!id) return
+        const next = e.shiftKey
+          ? selectedNodeIds.includes(id)
+            ? selectedNodeIds.filter((n) => n !== id)
+            : [...selectedNodeIds, id]
+          : [id]
+        onSelectNodes(next)
+      }}
+    >
+      <RenderNode node={active.root} />
+    </div>
+  )
   const t = active.theme
   if (!t) return tree
   return (

@@ -24,6 +24,179 @@ pub fn append(conn: &Connection, aid: &str, cid: &str, q: &str, a: &str, v: &str
     Ok(())
 }
 
+fn contains_descendant(node: &Value, target_id: &str) -> bool {
+    if node.get("id").and_then(Value::as_str) == Some(target_id) {
+        return true;
+    }
+    node.get("children")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|c| contains_descendant(c, target_id)))
+}
+
+fn find_node<'a>(node: &'a Value, target_id: &str) -> Option<&'a Value> {
+    if node.get("id").and_then(Value::as_str) == Some(target_id) {
+        return Some(node);
+    }
+    node.get("children")
+        .and_then(Value::as_array)?
+        .iter()
+        .find_map(|c| find_node(c, target_id))
+}
+
+fn find_node_mut<'a>(node: &'a mut Value, target_id: &str) -> Option<&'a mut Value> {
+    if node.get("id").and_then(Value::as_str) == Some(target_id) {
+        return Some(node);
+    }
+    node.get_mut("children")
+        .and_then(Value::as_array_mut)?
+        .iter_mut()
+        .find_map(|c| find_node_mut(c, target_id))
+}
+
+fn remove_node(node: &mut Value, target_id: &str) -> Option<Value> {
+    let arr = node.get_mut("children")?.as_array_mut()?;
+    if let Some(pos) = arr.iter().position(|c| c.get("id").and_then(Value::as_str) == Some(target_id)) {
+        return Some(arr.remove(pos));
+    }
+    arr.iter_mut().find_map(|c| remove_node(c, target_id))
+}
+
+fn clone_with_fresh_ids(node: &Value) -> Value {
+    let mut copy = node.clone();
+    if let Some(obj) = copy.as_object_mut() {
+        obj.insert("id".into(), Value::String(crate::repo::new_id()));
+        if let Some(children) = obj.get_mut("children").and_then(Value::as_array_mut) {
+            for child in children.iter_mut() {
+                *child = clone_with_fresh_ids(child);
+            }
+        }
+    }
+    copy
+}
+
+/// Applies drag-reorder, resize, duplicate (fresh UUID v7 ID), delete, and lock/unlock operations
+/// on a Composition JSON tree while enforcing lock protection and forbidding circular nesting (C02).
+pub fn apply_visual_node_ops(
+    content: &str,
+    ops: &[crate::contract::VisualNodeOperation],
+) -> AppResult<String> {
+    if ops.is_empty() {
+        return Err(crate::contract::AppError::invalid("节点操作列表不能为空"));
+    }
+    let mut doc: Value = serde_json::from_str(content)
+        .map_err(|e| crate::contract::AppError::invalid(format!("Composition JSON 无效：{e}")))?;
+    let root_key = if doc.get("layout").is_some() { "layout" } else { "root" };
+    let mut locked_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(arr) = doc.get("_lockedNodeIds").and_then(Value::as_array) {
+        for v in arr {
+            if let Some(s) = v.as_str() {
+                locked_ids.insert(s.to_owned());
+            }
+        }
+    }
+
+    for op in ops {
+        let action = op.op.trim().to_ascii_lowercase();
+        if action == "lock" || action == "unlock" {
+            let lock_state = op.locked.unwrap_or(action == "lock");
+            if lock_state {
+                locked_ids.insert(op.node_id.clone());
+            } else {
+                locked_ids.remove(&op.node_id);
+            }
+            continue;
+        }
+        if locked_ids.contains(&op.node_id) {
+            return Err(crate::contract::AppError::invalid(format!(
+                "节点「{}」已锁定，禁止移动、调整尺寸或删除",
+                op.node_id
+            )));
+        }
+        let root = doc
+            .get_mut(root_key)
+            .ok_or_else(|| crate::contract::AppError::invalid("缺少画布根节点"))?;
+        match action.as_str() {
+            "move" => {
+                let target_parent = op
+                    .parent_id
+                    .as_deref()
+                    .ok_or_else(|| crate::contract::AppError::invalid("move 操作需要 parentId"))?;
+                if op.node_id == target_parent {
+                    return Err(crate::contract::AppError::invalid("禁止环形嵌套：不能将节点移入自身"));
+                }
+                if let Some(moving_node) = find_node(root, &op.node_id) {
+                    if contains_descendant(moving_node, target_parent) {
+                        return Err(crate::contract::AppError::invalid("禁止环形嵌套：不能将父节点移入其子节点"));
+                    }
+                }
+                let removed = remove_node(root, &op.node_id)
+                    .ok_or_else(|| crate::contract::AppError::not_found(format!("未找到节点 {}", op.node_id)))?;
+                let parent = find_node_mut(root, target_parent)
+                    .ok_or_else(|| crate::contract::AppError::not_found(format!("未找到目标容器 {target_parent}")))?;
+                let children = parent
+                    .get_mut("children")
+                    .and_then(Value::as_array_mut)
+                    .ok_or_else(|| crate::contract::AppError::invalid("目标节点不是容器"))?;
+                let idx = op.index.unwrap_or(children.len()).min(children.len());
+                children.insert(idx, removed);
+            }
+            "duplicate" => {
+                let source = find_node(root, &op.node_id)
+                    .ok_or_else(|| crate::contract::AppError::not_found(format!("未找到节点 {}", op.node_id)))?
+                    .clone();
+                let duplicated = clone_with_fresh_ids(&source);
+                let target_parent = op
+                    .parent_id
+                    .as_deref()
+                    .or_else(|| root.get("id").and_then(Value::as_str))
+                    .unwrap_or("root")
+                    .to_owned();
+                let parent = find_node_mut(root, &target_parent)
+                    .ok_or_else(|| crate::contract::AppError::not_found("未找到复制目标容器"))?;
+                let children = parent
+                    .get_mut("children")
+                    .and_then(Value::as_array_mut)
+                    .ok_or_else(|| crate::contract::AppError::invalid("复制目标不是容器"))?;
+                let idx = op.index.unwrap_or(children.len()).min(children.len());
+                children.insert(idx, duplicated);
+            }
+            "delete" => {
+                if remove_node(root, &op.node_id).is_none() {
+                    return Err(crate::contract::AppError::not_found(format!("未找到节点 {}", op.node_id)));
+                }
+            }
+            "resize" => {
+                let rect = op
+                    .rect
+                    .as_ref()
+                    .ok_or_else(|| crate::contract::AppError::invalid("resize 操作需要 rect 参数"))?;
+                if rect.width <= 0.0 || rect.height <= 0.0 {
+                    return Err(crate::contract::AppError::invalid("尺寸宽高必须大于 0"));
+                }
+                let node = find_node_mut(root, &op.node_id)
+                    .ok_or_else(|| crate::contract::AppError::not_found(format!("未找到节点 {}", op.node_id)))?;
+                if let Some(obj) = node.as_object_mut() {
+                    obj.insert("rect".into(), serde_json::to_value(rect)?);
+                }
+            }
+            other => {
+                return Err(crate::contract::AppError::invalid(format!("不支持的节点操作：{other}")));
+            }
+        }
+    }
+
+    if let Some(obj) = doc.as_object_mut() {
+        if locked_ids.is_empty() {
+            obj.remove("_lockedNodeIds");
+        } else {
+            let mut sorted: Vec<String> = locked_ids.into_iter().collect();
+            sorted.sort();
+            obj.insert("_lockedNodeIds".into(), serde_json::to_value(sorted)?);
+        }
+    }
+    Ok(serde_json::to_string_pretty(&doc)?)
+}
+
 #[cfg(test)]
 mod c02 {
     #[test]

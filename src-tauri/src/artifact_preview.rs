@@ -23,8 +23,10 @@ use tauri::http::{Method, Request, Response, StatusCode, Uri};
 use uuid::Uuid;
 
 use crate::contract::{
-    AppError, AppResult, ArtifactPreviewViewport, HtmlCaptureMetrics, OverflowRect,
+    AppError, AppResult, ArtifactPreviewViewport, HtmlCaptureMetrics, IsolatedEditOp,
+    IsolatedNodeSelection, OverflowRect, SourceByteRange,
 };
+use sha2::{Digest, Sha256};
 
 pub const ARTIFACT_PREVIEW_SCHEME: &str = "musecanvas-artifact";
 
@@ -322,6 +324,202 @@ pub fn measure_html_layout(
         requires_tiling,
         tile_count,
         overflow_rects,
+    }
+}
+
+fn overlay_nonces() -> &'static Mutex<std::collections::HashSet<String>> {
+    static NONCES: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    NONCES.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Issues a single-use nonce for trusted outer-layer visual selection overlays (C04).
+pub fn issue_overlay_nonce() -> String {
+    let nonce = Uuid::now_v7().to_string();
+    if let Ok(mut guard) = overlay_nonces().lock() {
+        if guard.len() > 256 {
+            guard.clear();
+        }
+        guard.insert(nonce.clone());
+    }
+    nonce
+}
+
+/// Verifies and consumes a single-use overlay message nonce; forged or replayed messages return false.
+pub fn verify_overlay_message_nonce(nonce: &str) -> bool {
+    let trimmed = nonce.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    overlay_nonces()
+        .lock()
+        .map(|mut guard| guard.remove(trimmed))
+        .unwrap_or(false)
+}
+
+fn slice_fingerprint(slice: &str) -> String {
+    format!("{:x}", Sha256::digest(slice.as_bytes()))
+}
+
+/// Parses static HTML or SVG source elements with deterministic byte ranges and SHA-256 node fingerprints (C04).
+/// Script tags and dynamic/ambiguous elements are marked `dynamic_readonly = true`.
+pub fn inspect_isolated_source_tree(source: &str, is_svg: bool) -> Vec<IsolatedNodeSelection> {
+    let mut nodes = Vec::new();
+    let allowed_tags: &[&str] = if is_svg {
+        &["rect", "circle", "ellipse", "line", "text", "g", "path", "polygon"]
+    } else {
+        &["h1", "h2", "h3", "p", "div", "span", "section", "button", "a", "img", "script"]
+    };
+    let lower = source.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while pos < source.len() && nodes.len() < 128 {
+        let Some(rel) = source[pos..].find('<') else { break };
+        let start = pos + rel;
+        if source[start..].starts_with("</") || source[start..].starts_with("<!") || source[start..].starts_with("<?") {
+            pos = start + 2;
+            continue;
+        }
+        let Some(end_rel) = source[start..].find('>') else { break };
+        let tag_end = start + end_rel + 1;
+        let header = &source[start + 1..tag_end - 1];
+        let tag_name = header
+            .split(|c: char| c.is_whitespace() || c == '/')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !allowed_tags.contains(&tag_name.as_str()) {
+            pos = tag_end;
+            continue;
+        }
+        let self_closing = header.trim_end().ends_with('/');
+        let full_end = if self_closing {
+            tag_end
+        } else {
+            let close_pat = format!("</{tag_name}>");
+            if let Some(close_rel) = lower[tag_end..].find(&close_pat) {
+                tag_end + close_rel + close_pat.len()
+            } else {
+                tag_end
+            }
+        };
+        let slice = &source[start..full_end];
+        let dynamic_readonly = tag_name == "script"
+            || slice.to_ascii_lowercase().contains("data-dynamic")
+            || slice.to_ascii_lowercase().contains("onclick=");
+        let id_attr = extract_attr(header, "id");
+        let text_preview = slice.chars().take(60).collect();
+        nodes.push(IsolatedNodeSelection {
+            tag: tag_name,
+            id_attr,
+            source_range: SourceByteRange { start, end: full_end },
+            node_fingerprint: slice_fingerprint(slice),
+            dynamic_readonly,
+            text_preview,
+        });
+        pos = tag_end;
+    }
+    nodes
+}
+
+fn extract_attr(header: &str, name: &str) -> Option<String> {
+    let lower = header.to_ascii_lowercase();
+    let needle = format!("{name}=");
+    let idx = lower.find(&needle)?;
+    let rest = header[idx + needle.len()..].trim_start();
+    let q = rest.as_bytes().first().copied()?;
+    if q == b'"' || q == b'\'' {
+        let qc = q as char;
+        rest[1..].split(qc).next().map(ToOwned::to_owned)
+    } else {
+        rest.split_whitespace().next().map(ToOwned::to_owned)
+    }
+}
+
+/// Applies verified edits to a static HTML/SVG source range using `node_fingerprint` verification.
+/// Refuses edits to dynamic/script nodes or stale fingerprints; re-sanitizes SVG output so saved SVG stays script-free.
+pub fn apply_isolated_source_edits(
+    source: &str,
+    is_svg: bool,
+    source_range: &SourceByteRange,
+    node_fingerprint: &str,
+    operations: &[IsolatedEditOp],
+) -> AppResult<String> {
+    if source_range.start >= source_range.end
+        || source_range.end > source.len()
+        || !source.is_char_boundary(source_range.start)
+        || !source.is_char_boundary(source_range.end)
+    {
+        return Err(AppError::invalid("源码编辑字节范围无效"));
+    }
+    let target_slice = &source[source_range.start..source_range.end];
+    if slice_fingerprint(target_slice) != node_fingerprint {
+        return Err(AppError::invalid("节点指纹不匹配，文档已变更或消息无效，已拒绝覆盖"));
+    }
+    let target_lower = target_slice.to_ascii_lowercase();
+    if target_lower.starts_with("<script") || target_lower.contains("data-dynamic") {
+        return Err(AppError::invalid("脚本生成或动态节点为只读状态，不可直接可视化编辑"));
+    }
+
+    let mut edited = target_slice.to_owned();
+    for op in operations {
+        match op.op.trim().to_ascii_lowercase().as_str() {
+            "settext" => {
+                let new_text = op
+                    .text
+                    .as_deref()
+                    .ok_or_else(|| AppError::invalid("setText 需要 text 参数"))?;
+                let escaped = new_text
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;");
+                if let (Some(open_end), Some(close_start)) = (edited.find('>'), edited.rfind("</")) {
+                    if open_end < close_start {
+                        edited = format!(
+                            "{}{}{}",
+                            &edited[..=open_end],
+                            escaped,
+                            &edited[close_start..]
+                        );
+                    }
+                }
+            }
+            "setattr" => {
+                let attr_name = op
+                    .attr_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| AppError::invalid("setAttr 需要 attrName"))?;
+                let attr_lower = attr_name.to_ascii_lowercase();
+                if attr_lower.starts_with("on")
+                    || matches!(attr_lower.as_str(), "href" | "xlink:href" | "srcdoc" | "formaction")
+                {
+                    return Err(AppError::invalid(format!("禁止写入危险属性：{attr_name}")));
+                }
+                let val = op.attr_value.as_deref().unwrap_or("");
+                if val.to_ascii_lowercase().contains("javascript:") {
+                    return Err(AppError::invalid("禁止在属性中使用 javascript: 协议"));
+                }
+                if let Some(gt) = edited.find('>') {
+                    let safe_val = val.replace('"', "&quot;");
+                    let insert_pos = if edited[..gt].ends_with('/') { gt - 1 } else { gt };
+                    edited.insert_str(insert_pos, &format!(" {attr_name}=\"{safe_val}\""));
+                }
+            }
+            other => {
+                return Err(AppError::invalid(format!("不支持的隔离编辑操作：{other}")));
+            }
+        }
+    }
+
+    let mut full = String::with_capacity(source.len() + edited.len());
+    full.push_str(&source[..source_range.start]);
+    full.push_str(&edited);
+    full.push_str(&source[source_range.end..]);
+
+    if is_svg {
+        Ok(crate::export::safe_static::sanitize_svg_copy(&full).content)
+    } else {
+        Ok(full)
     }
 }
 

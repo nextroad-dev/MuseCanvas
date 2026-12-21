@@ -1964,6 +1964,106 @@ export interface TaskResumeContext {
   resumePrompt: string
 }
 
+// ---------------------------------------------------------------- Visual Editing (C01-C04)
+
+export interface CompositionVisualPatch {
+  nodeIds: string[]
+  stylePatch?: Record<string, unknown> | null
+  text?: string | null
+  assetId?: string | null
+}
+
+export interface VisualNodeRect {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export interface VisualNodeOperation {
+  op: 'move' | 'resize' | 'duplicate' | 'delete' | 'lock' | 'unlock'
+  nodeId: string
+  parentId?: string | null
+  index?: number | null
+  rect?: VisualNodeRect | null
+  locked?: boolean | null
+}
+
+export interface AnnotationRegion {
+  x: number
+  y: number
+  width: number
+  height: number
+  label?: string | null
+}
+
+export interface RegionAnnotationDraft {
+  region: AnnotationRegion
+  note: string
+  proposedFragment?: string | null
+}
+
+export interface ArtifactRegionAnnotation {
+  id: string
+  artifactId: string
+  baseVersionId: string
+  region: AnnotationRegion
+  note: string
+  proposalId?: string | null
+  status: string
+}
+
+export interface ProposalDecisionEntry {
+  proposalId: string
+  decision: 'accept' | 'reject' | 'keep'
+}
+
+export interface ArtifactProposalBatchDecisionInput {
+  conversationId: string
+  artifactId: string
+  baseVersionId: string
+  proposalIds: string[]
+  decisions: ProposalDecisionEntry[]
+}
+
+export interface ArtifactProposalBatchDecisionResult {
+  appliedVersionId?: string | null
+  acceptedIds: string[]
+  rejectedIds: string[]
+  keptIds: string[]
+}
+
+export interface SourceByteRange {
+  start: number
+  end: number
+}
+
+export interface IsolatedNodeSelection {
+  tag: string
+  idAttr?: string | null
+  sourceRange: SourceByteRange
+  nodeFingerprint: string
+  dynamicReadonly: boolean
+  textPreview: string
+}
+
+export interface IsolatedEditOp {
+  op: 'setText' | 'setAttr'
+  text?: string | null
+  attrName?: string | null
+  attrValue?: string | null
+}
+
+export interface IsolatedVisualEditInput {
+  conversationId: string
+  artifactId: string
+  baseVersionId: string
+  sourceRange: SourceByteRange
+  nodeFingerprint: string
+  nonce: string
+  operations: IsolatedEditOp[]
+}
+
 export function isAppError(e: unknown): e is AppError {
   return typeof e === 'object' && e !== null && 'kind' in e && 'message' in e
 }

@@ -222,6 +222,31 @@ export function findCompositionNodeById(spec: CompositionSpec, nodeId: string): 
   return walk(spec.root)
 }
 
+/**
+ * Returns true if moving `nodeId` under `newParentId` would create a cycle
+ * (moving a node into itself or any of its descendants).
+ */
+export function detectCircularNesting(
+  root: CompositionNode,
+  nodeId: string,
+  newParentId: string,
+): boolean {
+  if (nodeId === newParentId) return true
+  function findNode(node: CompositionNode, targetId: string): CompositionNode | null {
+    if (node.id === targetId) return node
+    if ('children' in node && Array.isArray(node.children)) {
+      for (const child of node.children) {
+        const hit = findNode(child, targetId)
+        if (hit) return hit
+      }
+    }
+    return null
+  }
+  const subtree = findNode(root, nodeId)
+  if (!subtree) return false
+  return findNode(subtree, newParentId) !== null
+}
+
 /** Human-readable label for a composition node. */
 export function compositionNodeLabel(node: CompositionNode): string {
   const typeLabels: Record<CompositionNode['type'], string> = {

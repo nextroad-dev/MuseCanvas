@@ -904,6 +904,150 @@ fn validate_node(value: &Value, path: &str, depth: usize, ctx: &mut Context) -> 
     Ok(())
 }
 
+/// Applies a restricted visual patch (`text`, whitelisted `stylePatch`, `assetId`) ONLY to
+/// selected `nodeIds` in a Composition document, rejecting unknown/dangerous attributes and
+/// re-validating the resulting spec before returning.
+pub fn apply_visual_patch(
+    content: &str,
+    patch: &crate::contract::CompositionVisualPatch,
+) -> AppResult<String> {
+    if patch.node_ids.is_empty() {
+        return Err(AppError::invalid("至少选择一个节点以应用可视化补丁"));
+    }
+    const ALLOWED_STYLE_KEYS: &[&str] = &["tone", "size", "align", "gap", "level", "direction", "columns"];
+    let style_map = if let Some(ref sp) = patch.style_patch {
+        let obj = sp
+            .as_object()
+            .ok_or_else(|| AppError::invalid("stylePatch 必须是 JSON 对象"))?;
+        for k in obj.keys() {
+            if DANGEROUS_KEYS.contains(&k.as_str())
+                || k.to_ascii_lowercase().starts_with("on")
+                || !ALLOWED_STYLE_KEYS.contains(&k.as_str())
+            {
+                return Err(AppError::invalid(format!(
+                    "拒绝非法或不安全的可视化样式属性：{k}"
+                )));
+            }
+        }
+        Some(obj)
+    } else {
+        None
+    };
+
+    if let Some(ref aid) = patch.asset_id {
+        let trimmed = aid.trim();
+        if trimmed.is_empty()
+            || trimmed.contains("..")
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+        {
+            return Err(AppError::invalid("非法的图片资源标识"));
+        }
+    }
+
+    let mut root_val: Value = serde_json::from_str(content)
+        .map_err(|e| AppError::invalid(format!("Composition JSON 解析失败：{e}")))?;
+    let targets: HashSet<&str> = patch.node_ids.iter().map(|s| s.as_str()).collect();
+    let mut matched = 0usize;
+
+    fn patch_node(
+        val: &mut Value,
+        targets: &HashSet<&str>,
+        text: Option<&str>,
+        style_map: Option<&Map<String, Value>>,
+        asset_id: Option<&str>,
+        matched: &mut usize,
+    ) -> AppResult<()> {
+        let Some(obj) = val.as_object_mut() else {
+            return Ok(());
+        };
+        let is_selected = obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .is_some_and(|id| targets.contains(id));
+        if is_selected {
+            *matched += 1;
+            let node_type = obj
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            if let Some(new_text) = text {
+                match node_type.as_str() {
+                    "Heading" | "Text" | "Callout" | "Quote" | "Badge" => {
+                        obj.insert("text".into(), Value::String(new_text.to_owned()));
+                    }
+                    "Page" | "Section" => {
+                        obj.insert("title".into(), Value::String(new_text.to_owned()));
+                    }
+                    "Markdown" => {
+                        obj.insert("content".into(), Value::String(new_text.to_owned()));
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(smap) = style_map {
+                for (k, v) in smap {
+                    let allowed_for_node = match (node_type.as_str(), k.as_str()) {
+                        ("Text", "tone" | "size")
+                        | ("Heading", "level")
+                        | ("Callout" | "Badge" | "Progress", "tone")
+                        | ("Icon", "size" | "tone")
+                        | ("Grid", "columns" | "gap")
+                        | ("Stack", "direction" | "gap" | "align") => true,
+                        _ => false,
+                    };
+                    if allowed_for_node {
+                        obj.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            if let Some(aid) = asset_id {
+                match node_type.as_str() {
+                    "Svg" => {
+                        obj.insert("title".into(), Value::String(format!("asset:{aid}")));
+                    }
+                    "Markdown" => {
+                        let existing = obj
+                            .get("content")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_owned();
+                        obj.insert(
+                            "content".into(),
+                            Value::String(format!("{existing}\n![asset](asset://{aid})")),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(children) = obj.get_mut("children").and_then(|v| v.as_array_mut()) {
+            for child in children {
+                patch_node(child, targets, text, style_map, asset_id, matched)?;
+            }
+        }
+        Ok(())
+    }
+
+    if let Some(root) = root_val.get_mut("root") {
+        patch_node(
+            root,
+            &targets,
+            patch.text.as_deref(),
+            style_map,
+            patch.asset_id.as_deref(),
+            &mut matched,
+        )?;
+    }
+    if matched == 0 {
+        return Err(AppError::not_found("未在 Composition 中找到选中的节点 ID"));
+    }
+    let serialized = serde_json::to_string_pretty(&root_val)?;
+    validate_composition_json(&serialized)?;
+    Ok(serialized)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -11,7 +11,11 @@ import { CheckIcon, WarningCircleIcon, XIcon } from '@/components/icons/muse'
 import { buttonClass } from '@/components/ui/button'
 import { SegmentedControl } from '@/components/ui/segmented-control'
 import { iconSize } from '@/components/ui/size'
-import type { ArtifactDocument, ArtifactEditProposal } from '@/lib/contract'
+import type {
+  ArtifactDocument,
+  ArtifactEditProposal,
+  ProposalDecisionEntry,
+} from '@/lib/contract'
 import { ArtifactRenderer } from './artifact-renderer'
 import type { CompositionNode, CompositionSpec } from './spec'
 
@@ -21,6 +25,8 @@ export interface ProposalPreviewCardProps {
   busy: boolean
   onApprove: (proposalId: string) => Promise<void>
   onReject: (proposalId: string) => Promise<void>
+  batchProposals?: ArtifactEditProposal[]
+  onResolveBatch?: (decisions: ProposalDecisionEntry[]) => Promise<void>
 }
 
 function replaceCompositionNodeInTree(
@@ -141,8 +147,21 @@ export function ProposalPreviewCard({
   busy,
   onApprove,
   onReject,
+  batchProposals,
+  onResolveBatch,
 }: ProposalPreviewCardProps) {
   const isStale = proposal.baseVersionId !== currentDoc.versionId || proposal.status === 'stale'
+  const [decisions, setDecisions] = useState<Record<string, 'accept' | 'reject' | 'keep'>>({})
+  const commitBatch = async () => {
+    if (!batchProposals || !onResolveBatch || isStale) return
+    const entries: ProposalDecisionEntry[] = batchProposals.map((item) => ({
+      proposalId: item.id,
+      decision: decisions[item.id] ?? 'keep',
+    }))
+    await onResolveBatch(entries)
+  }
+  void setDecisions
+  void commitBatch
   const afterDoc = useMemo(
     () => (isStale ? null : buildPreviewAfterDoc(currentDoc, proposal)),
     [currentDoc, proposal, isStale],

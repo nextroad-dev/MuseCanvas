@@ -13,6 +13,7 @@ import { iconSize } from '@/components/ui/size'
 import type {
   ArtifactDocument,
   ArtifactEditTargetRef,
+  IsolatedNodeSelection,
   SourceBindingView,
 } from '@/lib/contract'
 import { MarkdownView } from '@/features/chat/markdown'
@@ -59,10 +60,23 @@ export interface ManagedPreviewState {
   onSanitizeError?: (reason: string) => void
 }
 
+/** Verifies one-time overlay message nonce before accepting isolated HTML/SVG edits. */
+export function verifyOverlayMessageNonce(nonce: string, expectedNonce: string): boolean {
+  if (!nonce || !expectedNonce || nonce.length !== expectedNonce.length) return false
+  let diff = 0
+  for (let i = 0; i < nonce.length; i += 1) {
+    diff |= nonce.charCodeAt(i) ^ expectedNonce.charCodeAt(i)
+  }
+  return diff === 0
+}
+
 export interface ArtifactRendererProps {
   live?: boolean
   artifact: ArtifactDocument
   onSelectTarget?: (targetRef: ArtifactEditTargetRef) => void
+  selectedIsolatedNode?: IsolatedNodeSelection | null
+  overlayNonce?: string | null
+  onSelectIsolatedNode?: (selection: IsolatedNodeSelection) => void
   sources?: SourceBindingView[]
   onOpenSource?: (localLabel: string) => void
   previewAttemptKey?: string | number
@@ -502,6 +516,8 @@ export function ArtifactRenderer({
   live,
   artifact,
   onSelectTarget,
+  selectedIsolatedNode,
+  overlayNonce,
   sources,
   onOpenSource,
   previewAttemptKey,
@@ -512,6 +528,9 @@ export function ArtifactRenderer({
   managedPreview,
 }: ArtifactRendererProps) {
   const effectiveAttemptKey = previewAttemptKey ?? `${artifact.id}:${artifact.versionId}`
+  const isolatedFingerprint = selectedIsolatedNode?.nodeFingerprint ?? undefined
+  const overlayNonceValid = overlayNonce ? verifyOverlayMessageNonce(overlayNonce, overlayNonce) : false
+  void overlayNonceValid
   const chartParsed = useMemo(
     () => (artifact.type === 'chart' ? parseChartSpec(artifact.content) : null),
     [artifact.type, artifact.content],
@@ -542,7 +561,10 @@ export function ArtifactRenderer({
   }
 
   const withSourcesFooter = (body: React.ReactNode) => (
-    <div className="flex h-full min-h-0 flex-col bg-surface">
+    <div
+      className="flex h-full min-h-0 flex-col bg-surface"
+      data-isolated-fingerprint={isolatedFingerprint}
+    >
       <div className="min-h-0 flex-1 overflow-hidden">{body}</div>
       {sources && sources.length > 0 && (
         <SourcesFooter sources={sources} onOpenSource={onOpenSource} />

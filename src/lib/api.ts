@@ -19,6 +19,9 @@ import type {
   ArtifactExportResult,
   ArtifactMultiCompareResult,
   ArtifactPreviewRegistration,
+  ArtifactProposalBatchDecisionInput,
+  ArtifactProposalBatchDecisionResult,
+  ArtifactRegionAnnotation,
   ArtifactSummary,
   ArtifactTabLayout,
   ArtifactTargetResolved,
@@ -44,6 +47,7 @@ import type {
   ChatSendResult,
   CodexAuthStart,
   CodexAuthStatus,
+  CompositionVisualPatch,
   ComputePlatformStatus,
   ContextPlan,
   Conversation,
@@ -64,6 +68,8 @@ import type {
   FetchProviderUpdateInput,
   FetchStepTarget,
   HtmlCaptureMetrics,
+  IsolatedNodeSelection,
+  IsolatedVisualEditInput,
   LibraryListQuery,
   LibraryListResult,
   LocalSearchCapability,
@@ -100,6 +106,7 @@ import type {
   Provider,
   ProviderPatch,
   RedactedRequestPreview,
+  RegionAnnotationDraft,
   RemoteModel,
   ResearchRun,
   ResearchRunDetail,
@@ -133,6 +140,7 @@ import type {
   UserMemoryInput,
   UserMemoryPatch,
   VisionTarget,
+  VisualNodeOperation,
   WebSearchResult,
   WindowBounds,
   WindowWorkspaceState,
@@ -1376,3 +1384,61 @@ export const chatPreviewRedactedRequest = (
     draftContent,
     ephemeral,
   })
+
+// ---- visual editing: Composition, node ops, region annotations/batch proposals & isolated HTML/SVG (C01-C04)
+
+export const artifactApplyVisualPatch = (
+  conversationId: string,
+  artifactId: string,
+  baseVersionId: string,
+  patch: CompositionVisualPatch,
+) =>
+  invoke<ArtifactDocument>('artifact_apply_visual_patch', {
+    conversationId,
+    artifactId,
+    baseVersionId,
+    patch,
+  })
+
+export const artifactApplyNodeOps = (
+  conversationId: string,
+  artifactId: string,
+  baseVersionId: string,
+  operations: VisualNodeOperation[],
+) =>
+  invoke<ArtifactDocument>('artifact_apply_node_ops', {
+    conversationId,
+    artifactId,
+    baseVersionId,
+    operations,
+  })
+
+export const artifactRegionAnnotationsBatch = (
+  conversationId: string,
+  artifactId: string,
+  baseVersionId: string,
+  items: RegionAnnotationDraft[],
+) =>
+  invoke<ArtifactRegionAnnotation[]>('artifact_region_annotations_batch', {
+    conversationId,
+    artifactId,
+    baseVersionId,
+    items,
+  })
+
+export const artifactProposalResolveBatch = (input: ArtifactProposalBatchDecisionInput) =>
+  invoke<ArtifactProposalBatchDecisionResult>('artifact_proposal_resolve_batch', { input })
+
+export const artifactIsolatedInspectTree = (
+  conversationId: string,
+  artifactId: string,
+  versionId: string | null = null,
+) =>
+  invoke<IsolatedNodeSelection[]>('artifact_isolated_inspect_tree', {
+    conversationId,
+    artifactId,
+    versionId,
+  })
+
+export const artifactIsolatedApplyEdits = (input: IsolatedVisualEditInput) =>
+  invoke<ArtifactDocument>('artifact_isolated_apply_edits', { input })

@@ -133,6 +133,11 @@ export interface TitlebarProps {
   conversationArchived?: boolean
   conversationStreaming?: boolean
   onToggleArchive?: () => void
+  detachedMode?: boolean
+  focusMode?: boolean
+  onToggleFocus?: () => void
+  onDetachConversation?: () => void
+  onSummonMain?: () => void
 }
 
 /**
@@ -154,6 +159,11 @@ export function Titlebar({
   conversationArchived = false,
   conversationStreaming = false,
   onToggleArchive,
+  detachedMode = false,
+  focusMode = false,
+  onToggleFocus,
+  onDetachConversation,
+  onSummonMain,
 }: TitlebarProps) {
   const privacy = useSessionMemory()
   const [menuOpen, setMenuOpen] = useState(false)
@@ -226,6 +236,16 @@ export function Titlebar({
         {showConversationMenu && conversationArchived && (
           <Badge variant="warning" className="shrink-0">
             已归档
+          </Badge>
+        )}
+        {detachedMode && (
+          <Badge variant="neutral" className="shrink-0">
+            独立窗口
+          </Badge>
+        )}
+        {focusMode && (
+          <Badge variant="neutral" className="shrink-0">
+            专注模式
           </Badge>
         )}
         {privacy.hidden && (
@@ -323,6 +343,45 @@ export function Titlebar({
                   </span>
                 )}
               </button>
+              {onToggleFocus && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    closeMenu(false)
+                    onToggleFocus()
+                  }}
+                  className={cn(MENU_OPTION_BASE, 'popover-menu-item justify-between rounded-popover px-2.5 py-2')}
+                >
+                  <span>{focusMode ? '退出专注模式' : '进入专注模式'}</span>
+                </button>
+              )}
+              {onDetachConversation && !detachedMode && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    closeMenu(false)
+                    onDetachConversation()
+                  }}
+                  className={cn(MENU_OPTION_BASE, 'popover-menu-item justify-between rounded-popover px-2.5 py-2')}
+                >
+                  <span>独立窗口打开</span>
+                </button>
+              )}
+              {detachedMode && onSummonMain && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    closeMenu(false)
+                    onSummonMain()
+                  }}
+                  className={cn(MENU_OPTION_BASE, 'popover-menu-item justify-between rounded-popover px-2.5 py-2')}
+                >
+                  <span>回到主窗口</span>
+                </button>
+              )}
               {onToggleArchive && (
                 <button
                   type="button"

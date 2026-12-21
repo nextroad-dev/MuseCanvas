@@ -77,6 +77,7 @@ import type {
   FetchProviderTestResult,
   FetchProviderUpdateInput,
   FetchStepTarget,
+  GlobalShortcutConfig,
   HtmlCaptureMetrics,
   ImageCapabilities,
   ImageEditInput,
@@ -1263,6 +1264,12 @@ export const windowReclaimBounds = (
 
 export const windowSummonMain = () =>
   invoke<WindowWorkspaceState>('window_summon_main')
+
+export const windowGlobalShortcutGet = () =>
+  invoke<GlobalShortcutConfig>('window_global_shortcut_get')
+
+export const windowGlobalShortcutSet = (enabled: boolean, chord: string) =>
+  invoke<GlobalShortcutConfig>('window_global_shortcut_set', { enabled, chord })
 
 export const captureScreenRegion = (request: ScreenCaptureRequest) =>
   invoke<ScreenCaptureStageResult>('capture_screen_region', { request })

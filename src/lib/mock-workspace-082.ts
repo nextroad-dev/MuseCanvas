@@ -27,6 +27,7 @@ import type {
   ErrorKind,
   EvidenceClaimCheck,
   EvidenceRange,
+  GlobalShortcutConfig,
   ImageCapabilities,
   ImageEditInput,
   ImageGenerateInput,
@@ -94,6 +95,12 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
   const smartFilters: SmartFilter[] = []
   const batchCache = new Map<string, ConversationBatchResult>()
   const windowStates: WindowWorkspaceState[] = []
+  let globalShortcutConfig: GlobalShortcutConfig = {
+    enabled: false,
+    chord: 'Ctrl+Alt+M',
+    registered: false,
+    lastError: null,
+  }
   const stagedCaptures = new Map<string, ScreenCaptureStageResult>()
   const tabLayouts = new Map<string, ArtifactTabLayout>()
   const projectBrands = new Map<string, ProjectBrandProfile>()
@@ -279,6 +286,21 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
         conversationId: null,
         revision: 1,
       }, 10),
+    windowGlobalShortcutGet: (): Promise<GlobalShortcutConfig> =>
+      ctx.later({ ...globalShortcutConfig }, 10),
+    windowGlobalShortcutSet: (enabled: boolean, chord: string): Promise<GlobalShortcutConfig> => {
+      const clean = chord.trim() || 'Ctrl+Alt+M'
+      if (!/(ctrl|alt|shift|win|super|meta|mod)\+.+/i.test(clean)) {
+        return Promise.reject({ kind: 'invalid', message: '全局快捷唤起必须至少包含一个修饰键与主键' })
+      }
+      globalShortcutConfig = {
+        enabled,
+        chord: clean,
+        registered: enabled,
+        lastError: null,
+      }
+      return ctx.later({ ...globalShortcutConfig }, 10)
+    },
 
     // ---- A13 screen capture & annotation
     captureScreenRegion: (request: ScreenCaptureRequest): Promise<ScreenCaptureStageResult> => {

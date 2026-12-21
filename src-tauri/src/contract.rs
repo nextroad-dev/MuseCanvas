@@ -796,6 +796,16 @@ pub struct WindowWorkspaceState {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GlobalShortcutConfig {
+    pub enabled: bool,
+    pub chord: String,
+    pub registered: bool,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CaptureRegion {
     pub x: i32,
     pub y: i32,

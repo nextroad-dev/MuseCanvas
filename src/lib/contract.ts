@@ -366,6 +366,13 @@ export interface WindowWorkspaceState {
   revision: number
 }
 
+export interface GlobalShortcutConfig {
+  enabled: boolean
+  chord: string
+  registered: boolean
+  lastError?: string | null
+}
+
 export interface CaptureRegion {
   x: number
   y: number

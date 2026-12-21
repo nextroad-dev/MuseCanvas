@@ -52,6 +52,8 @@ pub struct AppState {
     pub clock: Arc<dyn clock::Clock>,
     /// Platform headless WebView backend powering `web.browse` and `web.fetch` fallback.
     pub browser: Option<Arc<dyn tools::web_browser::BrowserBackend>>,
+    /// Process-scoped opt-in OS global hotkey manager (A12).
+    pub global_hotkey: Mutex<commands::window::GlobalHotkeyManager>,
 }
 
 impl AppState {
@@ -131,6 +133,7 @@ impl AppState {
             model_meta_cache: Arc::new(provider::capabilities::ModelMetaCache::new()),
             clock: Arc::new(clock::SystemClock),
             browser: None,
+            global_hotkey: Mutex::new(commands::window::GlobalHotkeyManager::new()),
         })
     }
 }
@@ -175,6 +178,10 @@ pub fn run() {
             ));
             app.manage(
                 AppState::new_with_data_dir(conn, creds, dir)?.with_browser(browser_backend),
+            );
+            commands::window::restore_opt_in_global_hotkey_on_startup(
+                app.handle(),
+                &app.state::<AppState>(),
             );
             Ok(())
         })
@@ -343,6 +350,8 @@ pub fn run() {
             commands::window::window_detach_conversation,
             commands::window::window_reclaim_bounds,
             commands::window::window_summon_main,
+            commands::window::window_global_shortcut_get,
+            commands::window::window_global_shortcut_set,
             commands::attachment::capture_screen_region,
             commands::attachment::capture_commit_annotated,
             commands::attachment::capture_cancel_temp,

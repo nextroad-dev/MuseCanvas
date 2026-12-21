@@ -285,6 +285,8 @@ export interface Conversation {
   preferredModelId: string | null
   toolApprovalPolicy: ToolApprovalPolicy
   webSearchEnabled: boolean
+  archived: boolean
+  archivedAt: number | null
   createdAt: number
   updatedAt: number
 }

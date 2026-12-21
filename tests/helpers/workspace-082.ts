@@ -122,6 +122,8 @@ export function makeTestConversation(overrides: Partial<Conversation> = {}): Con
     preferredModelId: overrides.preferredModelId ?? null,
     toolApprovalPolicy: overrides.toolApprovalPolicy ?? 'ask',
     webSearchEnabled: overrides.webSearchEnabled ?? true,
+    archived: overrides.archived ?? false,
+    archivedAt: overrides.archivedAt ?? null,
     createdAt: overrides.createdAt ?? 1_766_000_000_000,
     updatedAt: overrides.updatedAt ?? 1_766_000_000_000,
   }

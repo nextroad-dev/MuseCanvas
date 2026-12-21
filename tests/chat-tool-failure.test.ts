@@ -405,6 +405,8 @@ describe('tool status continuity across state transitions (defect 3 regression)'
       preferredModelId: model.id,
       toolApprovalPolicy: 'ask',
       webSearchEnabled: true,
+      archived: false,
+      archivedAt: null,
       createdAt: 1,
       updatedAt: 1,
     }
@@ -626,6 +628,8 @@ describe('tool status continuity across state transitions (defect 3 regression)'
       preferredModelId: model.id,
       toolApprovalPolicy: 'allow',
       webSearchEnabled: true,
+      archived: false,
+      archivedAt: null,
       createdAt: 1,
       updatedAt: 1,
     }

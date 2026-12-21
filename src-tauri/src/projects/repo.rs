@@ -111,6 +111,7 @@ fn conversation_from_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
         rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(e))
     })?;
     let web_search_raw: i64 = row.get(8)?;
+    let archived_raw: i64 = row.get(9)?;
     Ok(Conversation {
         id: row.get(0)?,
         title: row.get(1)?,
@@ -121,8 +122,10 @@ fn conversation_from_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
         preferred_model_id: row.get(6)?,
         tool_approval_policy: policy,
         web_search_enabled: web_search_raw != 0,
-        created_at: row.get(9)?,
-        updated_at: row.get(10)?,
+        archived: archived_raw != 0,
+        archived_at: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
     })
 }
 
@@ -498,7 +501,7 @@ pub fn move_conversation(
     crate::local_search::index::sync_conversation_project(&tx, conversation_id, target_project_id)?;
     let updated = tx.query_row(
         "SELECT id, title, project_id, system_prompt_mode, system_prompt_override,
-                context_budget_tokens, preferred_model_id, tool_approval_policy, web_search_enabled, created_at, updated_at
+                context_budget_tokens, preferred_model_id, tool_approval_policy, web_search_enabled, archived, archived_at, created_at, updated_at
          FROM conversations WHERE id = ?1",
         [conversation_id],
         conversation_from_row,
@@ -510,7 +513,7 @@ pub fn move_conversation(
 pub fn list_conversations(conn: &Connection, project_id: &str) -> AppResult<Vec<Conversation>> {
     let mut stmt = conn.prepare(
         "SELECT id, title, project_id, system_prompt_mode, system_prompt_override,
-                context_budget_tokens, preferred_model_id, tool_approval_policy, web_search_enabled, created_at, updated_at
+                context_budget_tokens, preferred_model_id, tool_approval_policy, web_search_enabled, archived, archived_at, created_at, updated_at
          FROM conversations
          WHERE project_id = ?1
          ORDER BY updated_at DESC, id DESC",

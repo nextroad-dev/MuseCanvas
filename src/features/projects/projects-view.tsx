@@ -523,8 +523,7 @@ export function ProjectsView({
     setCreatingConversation(true)
     setError(null)
     try {
-      const conv = await api.conversationCreate()
-      await client.moveConversation(conv.id, detail.project.id)
+      const conv = await api.conversationCreate(undefined, detail.project.id)
       onProjectsChanged?.()
       onOpenConversation(conv.id)
     } catch (err) {
@@ -1087,8 +1086,15 @@ export function ProjectsView({
                                       <ChatCircleIcon className={iconSize.sm} aria-hidden="true" />
                                     </span>
                                     <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                                      <span className="truncate text-sm font-medium text-foreground">
-                                        {conv.title}
+                                      <span className="flex min-w-0 items-center gap-2">
+                                        <span className="truncate text-sm font-medium text-foreground">
+                                          {conv.title}
+                                        </span>
+                                        {conv.archived && (
+                                          <Badge variant="warning" className="shrink-0">
+                                            已归档
+                                          </Badge>
+                                        )}
                                       </span>
                                       <span className="text-xs text-muted-foreground tabular-nums">
                                         {formatShortTimestamp(conv.updatedAt)}

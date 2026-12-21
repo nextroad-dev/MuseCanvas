@@ -106,6 +106,7 @@ impl AppState {
         if register_builtins {
             tools::artifact::register(&tools, db.clone(), data_dir.clone())?;
             tools::attachment::register(&tools, db.clone(), data_dir.clone())?;
+            tools::conversation::register(&tools, db.clone(), data_dir.clone())?;
             tools::web_search::register_unpinned(&tools)?;
             tools::web_fetch::register(&tools)?;
             tools::web_browser::register_unpinned(&tools)?;
@@ -183,6 +184,7 @@ pub fn run() {
             commands::conversation::conversation_configure,
             commands::conversation::conversation_set_tool_approval_policy,
             commands::conversation::conversation_set_web_search_enabled,
+            commands::conversation::conversation_set_archived,
             commands::conversation::conversation_rename,
             commands::conversation::conversation_delete,
             commands::conversation::message_list,

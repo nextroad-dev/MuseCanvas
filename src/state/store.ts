@@ -429,7 +429,6 @@ export interface ConversationDraft {
   sourcesRev: number
   tempSearchProviderId: string | null
   tempRev: number
-  toolApprovalPolicy: ToolApprovalPolicy
   webSearchEnabled: boolean
 }
 
@@ -440,7 +439,6 @@ export const EMPTY_DRAFT: ConversationDraft = {
   sourcesRev: 0,
   tempSearchProviderId: null,
   tempRev: 0,
-  toolApprovalPolicy: 'ask',
   webSearchEnabled: true,
 }
 
@@ -501,6 +499,8 @@ export interface State {
   /** Keyed by assistant message id (the local temp id until the backend answers). */
   inflight: Record<string, Inflight>
   pendingToolApprovals: PendingToolApproval[]
+  /** App-session-wide tool authorization policy; stays in memory and resets to 'ask' on launch. */
+  toolApprovalPolicy: ToolApprovalPolicy
   providersLoaded: boolean
   providers: Provider[]
   models: Record<string, Model[]>
@@ -576,6 +576,7 @@ let state: State = {
   artifactDrafts: {},
   inflight: {},
   pendingToolApprovals: [],
+  toolApprovalPolicy: 'ask',
   providersLoaded: false,
   providers: [],
   models: {},
@@ -839,16 +840,9 @@ export function updateDraftTempSearchProvider(key: string, providerId: string | 
   })
 }
 
-export function updateDraftToolApprovalPolicy(key: string, policy: ToolApprovalPolicy) {
-  set((s) => {
-    const cur = s.drafts[key] ?? EMPTY_DRAFT
-    return {
-      drafts: {
-        ...s.drafts,
-        [key]: { ...cur, toolApprovalPolicy: policy },
-      },
-    }
-  })
+export function setToolApprovalPolicy(policy: ToolApprovalPolicy) {
+  if (state.toolApprovalPolicy === policy) return
+  set({ toolApprovalPolicy: policy })
 }
 
 export function updateDraftWebSearchEnabled(key: string, enabled: boolean) {
@@ -861,33 +855,6 @@ export function updateDraftWebSearchEnabled(key: string, enabled: boolean) {
       },
     }
   })
-}
-
-export async function setConversationToolApprovalPolicy(
-  conversationId: string,
-  policy: ToolApprovalPolicy,
-): Promise<Conversation | null> {
-  const previous = state.conversations.find((c) => c.id === conversationId)
-  if (!previous) return null
-  const lifecycle = getOrCreateLifecycle(conversationId)
-  set((s) => ({
-    conversations: s.conversations.map((c) => (c.id === conversationId ? { ...c, toolApprovalPolicy: policy } : c)),
-  }))
-  try {
-    const updated = await api.conversationSetToolApprovalPolicy(conversationId, policy)
-    if (!isLifecycleAlive(conversationId, lifecycle)) return null
-    set((s) => ({
-      conversations: s.conversations.map((c) => (c.id === conversationId ? updated : c)),
-    }))
-    return updated
-  } catch (e) {
-    if (!isLifecycleAlive(conversationId, lifecycle)) return null
-    set((s) => ({
-      conversations: s.conversations.map((c) => (c.id === conversationId ? previous : c)),
-      loadError: toAppError(e),
-    }))
-    return null
-  }
 }
 
 export async function setConversationWebSearchEnabled(
@@ -1012,10 +979,11 @@ export async function loadConversations() {
     pruneLifecycles(liveIds)
     let activatedId: string | null = null
     set((s) => {
+      const firstActive = conversations.find((c) => !c.archived)?.id ?? null
       const nextActive =
         s.activeId && conversations.some((c) => c.id === s.activeId)
           ? s.activeId
-          : (conversations[0]?.id ?? null)
+          : firstActive
       if (nextActive && (nextActive !== s.activeId || !s.conversationsLoaded || !s.messages[nextActive])) {
         activatedId = nextActive
       }
@@ -1692,20 +1660,24 @@ export async function dismissConversationTask(conversationId: string, taskId: st
   }))
 }
 
-export async function createConversation(title: string = DEFAULT_TITLE): Promise<Conversation | null> {
+export async function createConversation(
+  title: string = DEFAULT_TITLE,
+  projectId: string | null = null,
+): Promise<Conversation | null> {
   const inherited = effectiveModelId(state, null)
   let c: Conversation
   try {
-    c = await api.conversationCreate(title)
+    c = await api.conversationCreate(title, projectId)
   } catch (e) {
     set({ loadError: toAppError(e) })
     return null
   }
-  if (inherited) safeStorageSet(MODEL_KEY + ':' + c.id, inherited)
+  const existed = state.conversations.some((x) => x.id === c.id)
+  if (!existed && inherited) safeStorageSet(MODEL_KEY + ':' + c.id, inherited)
   getOrCreateLifecycle(c.id)
   set((s) => ({
     conversations: [c, ...s.conversations.filter((x) => x.id !== c.id)],
-    messages: { ...s.messages, [c.id]: [] },
+    messages: { ...s.messages, [c.id]: s.messages[c.id] ?? [] },
     activeId: c.id,
     settingsOpen: false,
     loadError: null,
@@ -1713,15 +1685,119 @@ export async function createConversation(title: string = DEFAULT_TITLE): Promise
   return c
 }
 
-/** "New conversation": reuse the active one if it is still empty. */
+/** "New conversation": reuse the existing blank default conversation via backend guard. */
 export async function newConversation() {
   const s = state
   const active = s.conversations.find((c) => c.id === s.activeId)
-  if (active && (s.messages[active.id]?.length ?? 0) === 0 && isDefaultTitle(active.title)) {
+  const isFirstActive = s.conversations.find((c) => !c.archived)?.id === active?.id
+  if (
+    active &&
+    !active.archived &&
+    !active.projectId &&
+    active.systemPromptMode === 'inherit' &&
+    isFirstActive &&
+    !isStreaming(s, active.id) &&
+    (s.messages[active.id]?.length ?? 0) === 0 &&
+    isDefaultTitle(active.title)
+  ) {
     set({ settingsOpen: false })
     return
   }
   await createConversation()
+}
+
+export async function archiveConversation(id: string): Promise<Conversation | null> {
+  const target = state.conversations.find((c) => c.id === id)
+  if (!target) return null
+  if (isStreaming(state, id)) {
+    set({
+      loadError: { kind: 'invalid', message: '当前会话正在生成回复，请先停止后再归档' },
+    })
+    return null
+  }
+  const previous = target
+  const lifecycle = getOrCreateLifecycle(id)
+  const now = Date.now()
+  let switchedTo: string | null = null
+
+  set((s) => {
+    const activeListBefore = s.conversations.filter((c) => !c.archived)
+    const idxInActive = activeListBefore.findIndex((c) => c.id === id)
+    const updatedList = s.conversations.map((c) =>
+      c.id === id ? { ...c, archived: true, archivedAt: now } : c,
+    )
+    const remainingActive = updatedList.filter((c) => !c.archived)
+    const wasActive = s.activeId === id
+    const nextActive = wasActive
+      ? (remainingActive[Math.min(Math.max(idxInActive, 0), remainingActive.length - 1)]?.id ?? null)
+      : s.activeId
+    switchedTo = wasActive && nextActive !== null ? nextActive : null
+    return {
+      conversations: updatedList,
+      activeId: nextActive,
+      loadError: null,
+    }
+  })
+  if (switchedTo && state.activeId === switchedTo) {
+    void hydrateActivatedConversation(switchedTo)
+  }
+
+  try {
+    const updated = await api.conversationSetArchived(id, true)
+    if (!isLifecycleAlive(id, lifecycle)) return null
+    set((s) => ({
+      conversations: s.conversations.map((c) => (c.id === id ? updated : c)),
+    }))
+    return updated
+  } catch (e) {
+    if (!isLifecycleAlive(id, lifecycle)) return null
+    set((s) => ({
+      conversations: s.conversations.map((c) => (c.id === id ? previous : c)),
+      loadError: toAppError(e),
+    }))
+    return null
+  }
+}
+
+export async function unarchiveConversation(id: string): Promise<Conversation | null> {
+  const previous = state.conversations.find((c) => c.id === id)
+  if (!previous) return null
+  const lifecycle = getOrCreateLifecycle(id)
+  set((s) => ({
+    conversations: s.conversations.map((c) =>
+      c.id === id ? { ...c, archived: false, archivedAt: null } : c,
+    ),
+    loadError: null,
+  }))
+  try {
+    const updated = await api.conversationSetArchived(id, false)
+    if (!isLifecycleAlive(id, lifecycle)) return null
+    set((s) => ({
+      conversations: s.conversations.map((c) => (c.id === id ? updated : c)),
+    }))
+    return updated
+  } catch (e) {
+    if (!isLifecycleAlive(id, lifecycle)) return null
+    set((s) => ({
+      conversations: s.conversations.map((c) => (c.id === id ? previous : c)),
+      loadError: toAppError(e),
+    }))
+    return null
+  }
+}
+
+function markConversationActiveLocally(conversationId: string) {
+  const target = state.conversations.find((c) => c.id === conversationId)
+  if (!target || !target.archived) return
+  const restored: Conversation = {
+    ...target,
+    archived: false,
+    archivedAt: null,
+    updatedAt: Date.now(),
+  }
+  set((s) => ({
+    conversations: [restored, ...s.conversations.filter((c) => c.id !== conversationId)],
+  }))
 }
 
 export async function renameConversation(id: string, title: string) {
@@ -1808,8 +1884,10 @@ export async function deleteConversation(id: string) {
       const pendingToolApprovals = s.pendingToolApprovals.filter((a) => a.conversationId !== id)
       const idx = s.conversations.findIndex((c) => c.id === id)
       const wasActive = s.activeId === id
+      const activeRemaining = conversations.filter((c) => !c.archived)
+      const activeIdx = s.conversations.filter((c) => !c.archived).findIndex((c) => c.id === id)
       const next = wasActive
-        ? (conversations[Math.min(idx, conversations.length - 1)]?.id ?? null)
+        ? (activeRemaining[Math.min(Math.max(activeIdx >= 0 ? activeIdx : idx, 0), activeRemaining.length - 1)]?.id ?? null)
         : s.activeId
       switchedTo = wasActive && next !== null ? next : null
       return {
@@ -2332,9 +2410,6 @@ export async function send(
     }
     if (!conv) return false
     conversationId = conv.id
-    if (toolApprovalPolicy && toolApprovalPolicy !== 'ask') {
-      await setConversationToolApprovalPolicy(conv.id, toolApprovalPolicy)
-    }
     if (webSearchEnabled === false) {
       await setConversationWebSearchEnabled(conv.id, false)
     }
@@ -2351,7 +2426,7 @@ export async function send(
   }
 
   safeStorageSet(MODEL_KEY + ':' + cid, modelId)
-  const effectivePolicy = toolApprovalPolicy ?? conv.toolApprovalPolicy ?? 'ask'
+  const effectivePolicy = toolApprovalPolicy ?? state.toolApprovalPolicy
   const effectiveWebSearch = webSearchEnabled ?? conv.webSearchEnabled ?? true
 
   const now = Date.now()
@@ -2392,6 +2467,7 @@ export async function send(
       editTarget,
     )
     adopt(cid, ref, userTemp, r, lifecycle)
+    markConversationActiveLocally(cid)
     if (draftSnapshot) clearDraftSnapshot(draftSnapshot.key, draftSnapshot)
     return true
   } catch (e) {
@@ -2412,7 +2488,7 @@ export async function retry(
   const modelId = effectiveModelId(state, conversationId)
   if (!modelId || isStreaming(state, conversationId)) return
   const conv = state.conversations.find((c) => c.id === conversationId)
-  const effectivePolicy = toolApprovalPolicy ?? conv?.toolApprovalPolicy ?? 'ask'
+  const effectivePolicy = toolApprovalPolicy ?? state.toolApprovalPolicy
   const effectiveWebSearch = webSearchEnabled ?? conv?.webSearchEnabled ?? true
   if (isLocalId(assistantId)) {
     // The send never reached the backend: drop the local pair and send again with original sources.
@@ -2455,6 +2531,7 @@ export async function retry(
       effectiveWebSearch,
     )
     adopt(conversationId, ref, null, r, lifecycle)
+    markConversationActiveLocally(conversationId)
   } catch (e) {
     streamBuffers.delete(ref.id)
     streamTpsTrackers.delete(ref.id)
@@ -2583,7 +2660,7 @@ export async function editAndResendUserMessage(
     throw { kind: 'invalid', message: '消息内容不能为空' } satisfies AppError
   }
   const conv = state.conversations.find((c) => c.id === conversationId)
-  const effectivePolicy = toolApprovalPolicy ?? conv?.toolApprovalPolicy ?? 'ask'
+  const effectivePolicy = toolApprovalPolicy ?? state.toolApprovalPolicy
   const effectiveWebSearch = webSearchEnabled ?? conv?.webSearchEnabled ?? true
 
   if (isLocalId(userMessageId)) {
@@ -2659,6 +2736,7 @@ export async function editAndResendUserMessage(
       effectiveWebSearch,
     )
     adopt(conversationId, ref, null, r, lifecycle)
+    markConversationActiveLocally(conversationId)
     if (!isLifecycleAlive(conversationId, lifecycle)) return
     beginResourceRequest(conversationId, 'olderMessages')
     beginResourceRequest(conversationId, 'newerMessages')

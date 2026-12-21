@@ -34,6 +34,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0019_smart_memory.sql"),
     include_str!("../migrations/0020_personalization_styles.sql"),
     include_str!("../migrations/0021_web_fetch_providers.sql"),
+    include_str!("../migrations/0022_conversation_archive.sql"),
 ];
 
 pub fn open(path: &Path) -> Result<Connection, DbError> {
@@ -1219,5 +1220,68 @@ mod tests {
             .unwrap()
             .count() as i64;
         assert_eq!(fk_violations, 0);
+    }
+
+    #[test]
+    fn migration_0022_adds_conversation_archive_columns_and_preserves_rows() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        for (i, sql) in MIGRATIONS.iter().take(21).enumerate() {
+            let toggle = sql.contains("-- requires-foreign-keys-off");
+            if toggle {
+                conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+            }
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(sql).unwrap();
+            tx.pragma_update(None, "user_version", (i + 1) as i64)
+                .unwrap();
+            tx.commit().unwrap();
+            if toggle {
+                conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+            }
+        }
+        conn.execute(
+            "INSERT INTO conversations (id, title, created_at, updated_at)
+             VALUES ('c-legacy', 'Old chat', 100, 200)",
+            [],
+        )
+        .unwrap();
+
+        migrate(&mut conn).unwrap();
+        migrate(&mut conn).unwrap();
+        assert_eq!(schema_version(&conn).unwrap(), MIGRATIONS.len() as i64);
+
+        let (archived, archived_at): (i64, Option<i64>) = conn
+            .query_row(
+                "SELECT archived, archived_at FROM conversations WHERE id = 'c-legacy'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(archived, 0);
+        assert_eq!(archived_at, None);
+
+        // CHECK constraint rejects values outside 0/1.
+        assert!(conn
+            .execute(
+                "UPDATE conversations SET archived = 2 WHERE id = 'c-legacy'",
+                [],
+            )
+            .is_err());
+
+        conn.execute(
+            "UPDATE conversations SET archived = 1, archived_at = 999 WHERE id = 'c-legacy'",
+            [],
+        )
+        .unwrap();
+        let (archived2, archived_at2): (i64, Option<i64>) = conn
+            .query_row(
+                "SELECT archived, archived_at FROM conversations WHERE id = 'c-legacy'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(archived2, 1);
+        assert_eq!(archived_at2, Some(999));
     }
 }

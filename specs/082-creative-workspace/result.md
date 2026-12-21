@@ -210,3 +210,18 @@
   - `bun run build` → 退出码 `0`
   - `cargo test --lib "c01::" .. "c04::"` + `db::tests::migrations_apply` + `artifact_spec::tests::` → 退出码 `0`（10 passed, 0 failed，零编译警告）
 - **下个断点**：批次 6（`D01–D05`：按任务选模与授权备用、并行比较与原子预算、任务暂停/恢复/跳过/重试/中途补充/编辑步骤、引用原文定位与矛盾时效核查、来源重抓去重差异与确认换绑）。
+
+### 批次 6：D01–D05（按任务选模与授权备用、并行比较与原子预算、任务暂停/恢复/跳过/重试/补充、证据矛盾时效核查、来源重抓对比与确认换绑）
+
+- **故事与动作**：`ID01`/`VD01`、`ID02`/`VD02`、`ID03`/`VD03`、`ID04`/`VD04`、`ID05`/`VD05`
+- **主要改动**：
+  - `src-tauri/migrations/0028_agent_and_evidence_d01_d05.sql` + `src-tauri/src/db.rs`：新增 `task_routing_rules`、`parallel_compare_runs`、`evidence_claim_checks`、`source_refresh_records`，并为 `conversation_task_steps` 向前扩展 `revision`/`checkpoint`/`attempt`/`output_version_id` 列。
+  - `src-tauri/src/repo/task_progress.rs`、`src-tauri/src/commands/workspace_d.rs`、`src-tauri/src/contract.rs`、`src-tauri/src/lib.rs`：实现并注册 16 条 D01–D05 命令（按任务路由与 429 获准备用切换且永不改写全局 `manualModelId`，认证失败提示重登；并行比较原子预留/释放预算及部分失败保留可用分支与综合输入溯源；任务暂停保存检查点与中间产物版本、恢复/跳过/重试防副作用重放、修改与中途补充令下游失效；证据引文定位与日期矛盾/时效过期/未核实判定；来源重抓遵守 F06 严格离线并离线保旧文、内容哈希去重、差异展示与显式确认换绑）。
+  - 前端新增 `src/features/settings/routing.tsx`、`src/features/chat/compare.tsx`、`src/features/chat/task-editor.tsx`、`src/features/sources/evidence.tsx`，同步更新 `contract.ts`、`api.ts`、`mock-workspace-082.ts`。
+- **验证命令与结果**：
+  - `bun test tests/D01.test.ts .. tests/D05.test.ts` → 退出码 `0`（**10 pass / 0 fail / 77 expect() calls**）
+  - `bun run typecheck` → 退出码 `0`
+  - `bun run check:tokens` → 退出码 `0`
+  - `bun run build` → 退出码 `0`
+  - `cargo test --lib "d01::" .. "d05::"` + `workspace_d::tests` + `repo::task_progress::tests` + `db::tests::migrations_apply` → 退出码 `0`（14 passed, 0 failed，零编译警告）
+- **下个断点**：批次 7（`E01–E06`：原生图片生成与蒙版/扩图/裁剪/放大/抠图编辑、CSV/XLSX 表格编辑透视、Python 隔离分析与图表数据绑定、演示文稿缩略图排序/备注讲稿/单页重做及 PDF/可编辑 PPTX 导出）。

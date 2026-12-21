@@ -1942,6 +1942,10 @@ export interface TaskProgressStep {
   detail?: string | null
   toolCallId?: string | null
   sideEffectCommitted?: boolean
+  revision?: number
+  checkpoint?: string | null
+  attempt?: number
+  outputVersionId?: string | null
   updatedAt: number
 }
 
@@ -2062,6 +2066,85 @@ export interface IsolatedVisualEditInput {
   nodeFingerprint: string
   nonce: string
   operations: IsolatedEditOp[]
+}
+
+// ---------------------------------------------------------------- Agent Routing, Parallel Compare & Evidence (D01-D05)
+
+export interface TaskRoutingRule {
+  taskKind: string
+  primaryId?: string | null
+  allowedFallbacks: string[]
+  consent: boolean
+  updatedAt?: number
+}
+
+export interface RoutingFallbackDecision {
+  selectedModelId?: string | null
+  switched: boolean
+  reason: string
+  requiresReauth: boolean
+}
+
+export interface ParallelCompareBranch {
+  runId: string
+  modelId: string
+  status: 'running' | 'done' | 'failed' | 'cancelled'
+  content?: string | null
+  usageTokens: number
+  error?: string | null
+}
+
+export interface ParallelCompareRun {
+  id: string
+  conversationId: string
+  runIds: string[]
+  budget: number
+  reserved: number
+  usage: number
+  synthesisId?: string | null
+  status: 'running' | 'completed' | 'cancelled'
+  branches: ParallelCompareBranch[]
+  createdAt: number
+  updatedAt: number
+}
+
+export interface EvidenceRange {
+  start: number
+  end: number
+  quote: string
+}
+
+export interface ClaimVerifyInput {
+  claimId: string
+  claimText: string
+  snapshotIds: string[]
+  maxAgeDays?: number | null
+}
+
+export interface EvidenceClaimCheck {
+  claimId: string
+  snapshotId?: string | null
+  range?: EvidenceRange | null
+  fetchedAt?: number | null
+  publishedAt?: string | null
+  verdict: 'verified' | 'conflicting' | 'stale' | 'unverified'
+  detail: string
+}
+
+export interface SourceRefreshDiffLine {
+  kind: 'added' | 'removed' | 'context'
+  text: string
+}
+
+export interface SourceRefreshPreview {
+  id: string
+  oldSnapshotId: string
+  newHash: string
+  diff: SourceRefreshDiffLine[]
+  bindingId: string
+  changed: boolean
+  offlineFallback: boolean
+  confirmed: boolean
 }
 
 export function isAppError(e: unknown): e is AppError {

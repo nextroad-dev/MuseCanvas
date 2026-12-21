@@ -27,7 +27,7 @@ pub const MAX_DETAIL_CHARS: usize = 400;
 const TASK_COLS: &str =
     "id, conversation_id, title, status, request_id, assistant_message_id, created_at, updated_at";
 const STEP_COLS: &str =
-    "id, seq, title, status, detail, tool_call_id, side_effect_committed, updated_at";
+    "id, seq, title, status, detail, tool_call_id, side_effect_committed, revision, checkpoint, attempt, output_version_id, updated_at";
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
     let trimmed = text.trim();
@@ -54,6 +54,8 @@ fn validate_label(raw: &str, field: &str, max_chars: usize) -> AppResult<String>
 fn step_from_row(row: &Row<'_>) -> rusqlite::Result<TaskProgressStep> {
     let seq_raw: i64 = row.get(1)?;
     let committed_raw: i64 = row.get(6)?;
+    let rev_raw: i64 = row.get(7)?;
+    let attempt_raw: i64 = row.get(9)?;
     Ok(TaskProgressStep {
         id: row.get(0)?,
         seq: u32::try_from(seq_raw).unwrap_or(1),
@@ -62,7 +64,11 @@ fn step_from_row(row: &Row<'_>) -> rusqlite::Result<TaskProgressStep> {
         detail: row.get(4)?,
         tool_call_id: row.get(5)?,
         side_effect_committed: committed_raw != 0,
-        updated_at: row.get(7)?,
+        revision: u32::try_from(rev_raw).unwrap_or(1),
+        checkpoint: row.get(8)?,
+        attempt: u32::try_from(attempt_raw).unwrap_or(0),
+        output_version_id: row.get(10)?,
+        updated_at: row.get(11)?,
     })
 }
 
@@ -738,6 +744,194 @@ pub fn delete_for_assistant_messages(
         total += conn.execute(&sql, values.as_slice())?;
     }
     Ok(total)
+}
+
+/// D03: Pauses a running task and saves an optional checkpoint / intermediate output version.
+pub fn pause_task(
+    conn: &Connection,
+    conversation_id: &str,
+    task_id: &str,
+    checkpoint: Option<&str>,
+    output_version_id: Option<&str>,
+) -> AppResult<ConversationTask> {
+    let task = hydrate_task(conn, task_id)?;
+    if task.conversation_id != conversation_id {
+        return Err(AppError::not_found(format!("task {task_id} not found")));
+    }
+    let now = now_ms();
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "UPDATE conversation_task_steps
+         SET status = 'interrupted',
+             checkpoint = COALESCE(?1, checkpoint),
+             output_version_id = COALESCE(?2, output_version_id),
+             updated_at = ?3
+         WHERE task_id = ?4 AND status = 'running'",
+        params![checkpoint, output_version_id, now, task_id],
+    )?;
+    tx.execute(
+        "UPDATE conversation_tasks SET status = 'interrupted', updated_at = ?1 WHERE id = ?2",
+        params![now, task_id],
+    )?;
+    tx.commit()?;
+    hydrate_task(conn, task_id)
+}
+
+/// D03: Resumes a paused/interrupted task without replaying steps whose side effects were committed.
+pub fn resume_task(
+    conn: &Connection,
+    conversation_id: &str,
+    task_id: &str,
+) -> AppResult<ConversationTask> {
+    let task = hydrate_task(conn, task_id)?;
+    if task.conversation_id != conversation_id {
+        return Err(AppError::not_found(format!("task {task_id} not found")));
+    }
+    let now = now_ms();
+    let tx = conn.unchecked_transaction()?;
+    if let Some(next_step) = task.steps.iter().find(|s| {
+        matches!(s.status, TaskStepStatus::Interrupted | TaskStepStatus::Pending)
+            && !s.side_effect_committed
+    }) {
+        tx.execute(
+            "UPDATE conversation_task_steps SET status = 'running', attempt = attempt + 1, updated_at = ?1 WHERE id = ?2",
+            params![now, next_step.id],
+        )?;
+        tx.execute(
+            "UPDATE conversation_tasks SET status = 'running', updated_at = ?1 WHERE id = ?2",
+            params![now, task_id],
+        )?;
+    }
+    tx.commit()?;
+    hydrate_task(conn, task_id)
+}
+
+/// D03: Skips an optional step (marks it cancelled) while leaving completed steps intact.
+pub fn skip_step(
+    conn: &Connection,
+    conversation_id: &str,
+    task_id: &str,
+    step_id: &str,
+) -> AppResult<ConversationTask> {
+    let task = hydrate_task(conn, task_id)?;
+    if task.conversation_id != conversation_id {
+        return Err(AppError::not_found(format!("task {task_id} not found")));
+    }
+    let step = task
+        .steps
+        .iter()
+        .find(|s| s.id == step_id)
+        .ok_or_else(|| AppError::not_found(format!("step {step_id} not found")))?;
+    if step.status == TaskStepStatus::Completed {
+        return Err(AppError::invalid("已完成的步骤不能跳过"));
+    }
+    let now = now_ms();
+    conn.execute(
+        "UPDATE conversation_task_steps SET status = 'cancelled', detail = COALESCE(detail, '已由用户跳过'), updated_at = ?1 WHERE id = ?2",
+        params![now, step_id],
+    )?;
+    let updated = hydrate_task(conn, task_id)?;
+    let agg = compute_aggregate_status(&updated.steps);
+    conn.execute(
+        "UPDATE conversation_tasks SET status = ?1, updated_at = ?2 WHERE id = ?3",
+        params![agg.as_str(), now, task_id],
+    )?;
+    hydrate_task(conn, task_id)
+}
+
+/// D03: Retries a failed/interrupted step while refusing to replay committed side effects.
+pub fn retry_step(
+    conn: &Connection,
+    conversation_id: &str,
+    task_id: &str,
+    step_id: &str,
+) -> AppResult<ConversationTask> {
+    let task = hydrate_task(conn, task_id)?;
+    if task.conversation_id != conversation_id {
+        return Err(AppError::not_found(format!("task {task_id} not found")));
+    }
+    let step = task
+        .steps
+        .iter()
+        .find(|s| s.id == step_id)
+        .ok_or_else(|| AppError::not_found(format!("step {step_id} not found")))?;
+    if step.side_effect_committed {
+        return Err(AppError::invalid("该步骤已产生不可逆副作用，严禁重复执行"));
+    }
+    let now = now_ms();
+    conn.execute(
+        "UPDATE conversation_task_steps SET status = 'running', attempt = attempt + 1, updated_at = ?1 WHERE id = ?2",
+        params![now, step_id],
+    )?;
+    conn.execute(
+        "UPDATE conversation_tasks SET status = 'running', updated_at = ?1 WHERE id = ?2",
+        params![now, task_id],
+    )?;
+    hydrate_task(conn, task_id)
+}
+
+/// D03: Edits upcoming step titles and bumps step revision, invalidating downstream pending steps.
+pub fn edit_steps_titles(
+    conn: &Connection,
+    conversation_id: &str,
+    task_id: &str,
+    edits: &[(String, String)],
+) -> AppResult<ConversationTask> {
+    let task = hydrate_task(conn, task_id)?;
+    if task.conversation_id != conversation_id {
+        return Err(AppError::not_found(format!("task {task_id} not found")));
+    }
+    let now = now_ms();
+    let tx = conn.unchecked_transaction()?;
+    let mut min_edited_seq: Option<u32> = None;
+    for (step_id, new_title) in edits {
+        let title = validate_label(new_title, "stepTitle", MAX_STEP_CHARS)?;
+        let Some(step) = task.steps.iter().find(|s| s.id == *step_id) else {
+            return Err(AppError::not_found(format!("step {step_id} not found")));
+        };
+        if step.side_effect_committed {
+            return Err(AppError::invalid("已提交副作用的步骤不可编辑重放"));
+        }
+        min_edited_seq = Some(min_edited_seq.map_or(step.seq, |m| m.min(step.seq)));
+        tx.execute(
+            "UPDATE conversation_task_steps SET title = ?1, revision = revision + 1, status = 'pending', updated_at = ?2 WHERE id = ?3",
+            params![title, now, step_id],
+        )?;
+    }
+    if let Some(seq_cut) = min_edited_seq {
+        tx.execute(
+            "UPDATE conversation_task_steps
+             SET status = 'pending', revision = revision + 1, updated_at = ?1
+             WHERE task_id = ?2 AND seq > ?3 AND side_effect_committed = 0",
+            params![now, task_id, seq_cut as i64],
+        )?;
+    }
+    tx.commit()?;
+    hydrate_task(conn, task_id)
+}
+
+/// D03: Appends a user supplement instruction affecting subsequent pending steps without replaying committed work.
+pub fn supplement_task(
+    conn: &Connection,
+    conversation_id: &str,
+    task_id: &str,
+    note: &str,
+) -> AppResult<ConversationTask> {
+    let clean = validate_label(note, "supplement", MAX_DETAIL_CHARS)?;
+    let task = hydrate_task(conn, task_id)?;
+    if task.conversation_id != conversation_id {
+        return Err(AppError::not_found(format!("task {task_id} not found")));
+    }
+    let now = now_ms();
+    conn.execute(
+        "UPDATE conversation_task_steps
+         SET detail = CASE WHEN detail IS NULL OR detail = '' THEN ?1 ELSE detail || ' | ' || ?1 END,
+             revision = revision + 1,
+             updated_at = ?2
+         WHERE task_id = ?3 AND status IN ('pending', 'interrupted') AND side_effect_committed = 0",
+        params![clean, now, task_id],
+    )?;
+    hydrate_task(conn, task_id)
 }
 
 #[cfg(test)]

@@ -45,6 +45,7 @@ import type {
   ChatEvent,
   ChatRollbackResult,
   ChatSendResult,
+  ClaimVerifyInput,
   CodexAuthStart,
   CodexAuthStatus,
   CompositionVisualPatch,
@@ -58,6 +59,9 @@ import type {
   ConversationTask,
   CustomStylePack,
   CustomStylePackInput,
+  ErrorKind,
+  EvidenceClaimCheck,
+  EvidenceRange,
   ExportedSourceManifest,
   FetchOverview,
   FetchPipelineConfig,
@@ -93,6 +97,8 @@ import type {
   NewProvider,
   OfflineZipManifest,
   OutboundAuditEntry,
+  ParallelCompareBranch,
+  ParallelCompareRun,
   Project,
   ProjectAssetBinding,
   ProjectBrandDiffPreview,
@@ -111,6 +117,7 @@ import type {
   ResearchRun,
   ResearchRunDetail,
   ResearchStage,
+  RoutingFallbackDecision,
   RuntimePreferences,
   RuntimePreferencesPatch,
   ScreenCaptureAnnotation,
@@ -125,6 +132,8 @@ import type {
   SendPreviewSliceInput,
   SettingEntry,
   ShortcutBinding,
+  SourceRefreshPreview,
+  TaskRoutingRule,
   SmartFilter,
   SourceBindingView,
   StylePackDeleteImpact,
@@ -1442,3 +1451,139 @@ export const artifactIsolatedInspectTree = (
 
 export const artifactIsolatedApplyEdits = (input: IsolatedVisualEditInput) =>
   invoke<ArtifactDocument>('artifact_isolated_apply_edits', { input })
+
+// ---- agent routing, parallel compare, task control & evidence (D01-D05)
+
+export const routingRulesGet = () => invoke<TaskRoutingRule[]>('routing_rules_get')
+
+export const routingRulesSave = (rules: TaskRoutingRule[]) =>
+  invoke<TaskRoutingRule[]>('routing_rules_save', { rules })
+
+export const routingResolveFallback = (
+  taskKind: string,
+  errorKind: ErrorKind,
+  availableModelIds: string[],
+) =>
+  invoke<RoutingFallbackDecision>('routing_resolve_fallback', {
+    taskKind,
+    errorKind,
+    availableModelIds,
+  })
+
+export const compareRunStart = (
+  conversationId: string,
+  modelIds: string[],
+  budgetTokens: number,
+  perRunEstimate: number | null = null,
+  synthesisReserve: number | null = null,
+) =>
+  invoke<ParallelCompareRun>('compare_run_start', {
+    conversationId,
+    modelIds,
+    budgetTokens,
+    perRunEstimate,
+    synthesisReserve,
+  })
+
+export const compareRunSynthesize = (
+  compareId: string,
+  branchResults: ParallelCompareBranch[],
+  synthesisTokens: number | null = null,
+) =>
+  invoke<ParallelCompareRun>('compare_run_synthesize', {
+    compareId,
+    branchResults,
+    synthesisTokens,
+  })
+
+export const compareRunCancel = (compareId: string) =>
+  invoke<ParallelCompareRun>('compare_run_cancel', { compareId })
+
+export const taskProgressPause = (
+  conversationId: string,
+  taskId: string,
+  checkpoint: string | null = null,
+  outputVersionId: string | null = null,
+) =>
+  invoke<ConversationTask>('task_progress_pause', {
+    conversationId,
+    taskId,
+    checkpoint,
+    outputVersionId,
+  })
+
+export const taskProgressResume = (conversationId: string, taskId: string) =>
+  invoke<ConversationTask>('task_progress_resume', { conversationId, taskId })
+
+export const taskProgressSkipStep = (
+  conversationId: string,
+  taskId: string,
+  stepId: string,
+) =>
+  invoke<ConversationTask>('task_progress_skip_step', {
+    conversationId,
+    taskId,
+    stepId,
+  })
+
+export const taskProgressRetryStep = (
+  conversationId: string,
+  taskId: string,
+  stepId: string,
+) =>
+  invoke<ConversationTask>('task_progress_retry_step', {
+    conversationId,
+    taskId,
+    stepId,
+  })
+
+export const taskProgressEditSteps = (
+  conversationId: string,
+  taskId: string,
+  edits: Array<[string, string]>,
+) =>
+  invoke<ConversationTask>('task_progress_edit_steps', {
+    conversationId,
+    taskId,
+    edits,
+  })
+
+export const taskProgressSupplement = (
+  conversationId: string,
+  taskId: string,
+  note: string,
+) =>
+  invoke<ConversationTask>('task_progress_supplement', {
+    conversationId,
+    taskId,
+    note,
+  })
+
+export const evidenceVerifyClaims = (
+  conversationId: string,
+  claims: ClaimVerifyInput[],
+) =>
+  invoke<EvidenceClaimCheck[]>('evidence_verify_claims', {
+    conversationId,
+    claims,
+  })
+
+export const evidenceLocateQuote = (snapshotId: string, quote: string) =>
+  invoke<EvidenceRange>('evidence_locate_quote', { snapshotId, quote })
+
+export const sourceSnapshotRefresh = (
+  bindingId: string,
+  oldSnapshotId: string,
+  fetchedContent: string | null = null,
+) =>
+  invoke<SourceRefreshPreview>('source_snapshot_refresh', {
+    bindingId,
+    oldSnapshotId,
+    fetchedContent,
+  })
+
+export const sourceBindingConfirmUpdate = (refreshId: string, confirm: boolean) =>
+  invoke<SourceRefreshPreview>('source_binding_confirm_update', {
+    refreshId,
+    confirm,
+  })

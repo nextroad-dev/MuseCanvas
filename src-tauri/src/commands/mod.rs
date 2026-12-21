@@ -25,6 +25,7 @@ pub mod web_search;
 pub mod window;
 pub mod workspace_b;
 pub mod workspace_c;
+pub mod workspace_d;
 #[cfg(test)]
 mod image;
 #[cfg(test)]

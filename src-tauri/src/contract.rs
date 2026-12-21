@@ -3264,7 +3264,19 @@ pub struct TaskProgressStep {
     pub tool_call_id: Option<String>,
     #[serde(default)]
     pub side_effect_committed: bool,
+    #[serde(default = "default_step_revision")]
+    pub revision: u32,
+    #[serde(default)]
+    pub checkpoint: Option<String>,
+    #[serde(default)]
+    pub attempt: u32,
+    #[serde(default)]
+    pub output_version_id: Option<String>,
     pub updated_at: i64,
+}
+
+fn default_step_revision() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3290,6 +3302,108 @@ pub struct ConversationTask {
 pub struct TaskResumeContext {
     pub task: ConversationTask,
     pub resume_prompt: String,
+}
+
+// ---------------------------------------------------------------- Agent Routing, Parallel Compare & Evidence (D01-D05)
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskRoutingRule {
+    pub task_kind: String,
+    #[serde(default)]
+    pub primary_id: Option<String>,
+    #[serde(default)]
+    pub allowed_fallbacks: Vec<String>,
+    pub consent: bool,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutingFallbackDecision {
+    #[serde(default)]
+    pub selected_model_id: Option<String>,
+    pub switched: bool,
+    pub reason: String,
+    pub requires_reauth: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParallelCompareBranch {
+    pub run_id: String,
+    pub model_id: String,
+    pub status: String,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub usage_tokens: u64,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParallelCompareRun {
+    pub id: String,
+    pub conversation_id: String,
+    pub run_ids: Vec<String>,
+    pub budget: u64,
+    pub reserved: u64,
+    pub usage: u64,
+    #[serde(default)]
+    pub synthesis_id: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub branches: Vec<ParallelCompareBranch>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvidenceRange {
+    pub start: usize,
+    pub end: usize,
+    pub quote: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvidenceClaimCheck {
+    pub claim_id: String,
+    #[serde(default)]
+    pub snapshot_id: Option<String>,
+    #[serde(default)]
+    pub range: Option<EvidenceRange>,
+    #[serde(default)]
+    pub fetched_at: Option<i64>,
+    #[serde(default)]
+    pub published_at: Option<String>,
+    pub verdict: String,
+    #[serde(default)]
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceRefreshDiffLine {
+    pub kind: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceRefreshPreview {
+    pub id: String,
+    pub old_snapshot_id: String,
+    pub new_hash: String,
+    pub diff: Vec<SourceRefreshDiffLine>,
+    pub binding_id: String,
+    pub changed: bool,
+    pub offline_fallback: bool,
+    pub confirmed: bool,
 }
 
 // ---------------------------------------------------------------- credentials

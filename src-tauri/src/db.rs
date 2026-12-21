@@ -40,6 +40,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0025_favorites_filters_tags_trash.sql"),
     include_str!("../migrations/0026_creative_assets_b01_b07.sql"),
     include_str!("../migrations/0027_visual_editing_c01_c04.sql"),
+    include_str!("../migrations/0028_agent_and_evidence_d01_d05.sql"),
 ];
 
 pub fn open(path: &Path) -> Result<Connection, DbError> {

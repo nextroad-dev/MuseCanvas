@@ -9,28 +9,38 @@ import type {
   ArtifactProposalBatchDecisionResult,
   ArtifactRegionAnnotation,
   ArtifactTabLayout,
+  ClaimVerifyInput,
   CompositionVisualPatch,
   ContextPlan,
   Conversation,
   ConversationBatchInput,
   ConversationBatchResult,
   ConversationPurgeInput,
+  ConversationTask,
+  ErrorKind,
+  EvidenceClaimCheck,
+  EvidenceRange,
   IsolatedNodeSelection,
   IsolatedVisualEditInput,
   LocalTemplate,
   MentionKind,
   MentionReference,
   Message,
+  ParallelCompareBranch,
+  ParallelCompareRun,
   ProjectBrandDiffPreview,
   ProjectBrandProfile,
   RedactedRequestPreview,
   RegionAnnotationDraft,
+  RoutingFallbackDecision,
   ScreenCaptureAnnotation,
   ScreenCaptureCommitResult,
   ScreenCaptureRequest,
   ScreenCaptureStageResult,
   ShortcutBinding,
   SmartFilter,
+  SourceRefreshPreview,
+  TaskRoutingRule,
   TemplateRenderResult,
   TemplateSaveInput,
   VisualNodeOperation,
@@ -59,6 +69,9 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
   const templates: LocalTemplate[] = []
   const contextPlans = new Map<string, ContextPlan>()
   const ephemeralSessions = new Map<string, Conversation>()
+  let routingRules: TaskRoutingRule[] = []
+  const compareRuns = new Map<string, ParallelCompareRun>()
+  const refreshRecords = new Map<string, SourceRefreshPreview>()
 
   return {
     // ---- A08 shortcuts
@@ -666,6 +679,269 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
         createdAt: now,
         updatedAt: now,
       }, 10)
+    },
+
+    // ---- D01-D05 agent routing, parallel compare, task control & evidence
+    routingRulesGet: () => ctx.later(structuredClone(routingRules), 10),
+    routingRulesSave: (rules: TaskRoutingRule[]) => {
+      routingRules = rules.map((r) => ({ ...r, updatedAt: Date.now() }))
+      return ctx.later(structuredClone(routingRules), 10)
+    },
+    routingResolveFallback: (
+      taskKind: string,
+      errorKind: ErrorKind,
+      availableModelIds: string[],
+    ): Promise<RoutingFallbackDecision> => {
+      if (errorKind === 'auth') {
+        return ctx.later({
+          selectedModelId: null,
+          switched: false,
+          reason: '认证失败，请重新授权凭据',
+          requiresReauth: true,
+        }, 10)
+      }
+      const rule = routingRules.find((r) => r.taskKind === taskKind)
+      if (!rule || !rule.consent || errorKind !== 'rateLimit') {
+        return ctx.later({
+          selectedModelId: null,
+          switched: false,
+          reason: '未授权备用切换或非限流错误',
+          requiresReauth: false,
+        }, 10)
+      }
+      const next = rule.allowedFallbacks.find((id) => availableModelIds.includes(id)) ?? null
+      return ctx.later({
+        selectedModelId: next,
+        switched: Boolean(next),
+        reason: next ? '限流后切至获准备用模型' : '无可用备用模型',
+        requiresReauth: false,
+      }, 10)
+    },
+    compareRunStart: (
+      conversationId: string,
+      modelIds: string[],
+      budgetTokens: number,
+      perRunEstimate: number | null = null,
+      synthesisReserve: number | null = null,
+    ): Promise<ParallelCompareRun> => {
+      const req = (perRunEstimate ?? 2000) * modelIds.length + (synthesisReserve ?? 1500)
+      if (req > budgetTokens) return ctx.fail(err('invalid', '并行比较预留用量超出预算'))
+      const now = Date.now()
+      const branches: ParallelCompareBranch[] = modelIds.map((modelId) => ({
+        runId: ctx.newId(),
+        modelId,
+        status: 'running',
+        content: null,
+        usageTokens: 0,
+        error: null,
+      }))
+      const run: ParallelCompareRun = {
+        id: ctx.newId(),
+        conversationId,
+        runIds: branches.map((b) => b.runId),
+        budget: budgetTokens,
+        reserved: req,
+        usage: 0,
+        synthesisId: null,
+        status: 'running',
+        branches,
+        createdAt: now,
+        updatedAt: now,
+      }
+      compareRuns.set(run.id, run)
+      return ctx.later(structuredClone(run), 10)
+    },
+    compareRunSynthesize: (
+      compareId: string,
+      branchResults: ParallelCompareBranch[],
+      synthesisTokens: number | null = null,
+    ): Promise<ParallelCompareRun> => {
+      const run = compareRuns.get(compareId)
+      if (!run) return ctx.fail(err('notFound', '比较任务不存在'))
+      const usage = branchResults.reduce((s, b) => s + b.usageTokens, 0) + (synthesisTokens ?? 500)
+      if (usage > run.budget) return ctx.fail(err('invalid', '总用量超出预算'))
+      const updated: ParallelCompareRun = {
+        ...run,
+        branches: branchResults,
+        reserved: 0,
+        usage,
+        synthesisId: `synth-${ctx.newId()}`,
+        status: 'completed',
+        updatedAt: Date.now(),
+      }
+      compareRuns.set(compareId, updated)
+      return ctx.later(structuredClone(updated), 10)
+    },
+    compareRunCancel: (compareId: string): Promise<ParallelCompareRun> => {
+      const run = compareRuns.get(compareId)
+      if (!run) return ctx.fail(err('notFound', '比较任务不存在'))
+      const updated: ParallelCompareRun = { ...run, reserved: 0, status: 'cancelled', updatedAt: Date.now() }
+      compareRuns.set(compareId, updated)
+      return ctx.later(structuredClone(updated), 10)
+    },
+    taskProgressPause: (
+      conversationId: string,
+      taskId: string,
+      checkpoint: string | null = null,
+      outputVersionId: string | null = null,
+    ): Promise<ConversationTask> =>
+      ctx.later({
+        id: taskId,
+        conversationId,
+        title: '任务',
+        status: 'interrupted',
+        completedCount: 0,
+        totalCount: 1,
+        steps: [
+          {
+            id: 'step-1',
+            seq: 1,
+            title: '步骤 1',
+            status: 'interrupted',
+            revision: 1,
+            checkpoint,
+            attempt: 1,
+            outputVersionId,
+            updatedAt: Date.now(),
+          },
+        ],
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      }, 10),
+    taskProgressResume: (conversationId: string, taskId: string): Promise<ConversationTask> =>
+      ctx.later({
+        id: taskId,
+        conversationId,
+        title: '任务',
+        status: 'running',
+        completedCount: 0,
+        totalCount: 1,
+        steps: [
+          { id: 'step-1', seq: 1, title: '步骤 1', status: 'running', revision: 1, attempt: 2, updatedAt: Date.now() },
+        ],
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      }, 10),
+    taskProgressSkipStep: (
+      conversationId: string,
+      taskId: string,
+      stepId: string,
+    ): Promise<ConversationTask> =>
+      ctx.later({
+        id: taskId,
+        conversationId,
+        title: '任务',
+        status: 'completed',
+        completedCount: 0,
+        totalCount: 1,
+        steps: [
+          { id: stepId, seq: 1, title: '已跳过步骤', status: 'cancelled', revision: 1, attempt: 0, updatedAt: Date.now() },
+        ],
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      }, 10),
+    taskProgressRetryStep: (
+      conversationId: string,
+      taskId: string,
+      stepId: string,
+    ): Promise<ConversationTask> =>
+      ctx.later({
+        id: taskId,
+        conversationId,
+        title: '任务',
+        status: 'running',
+        completedCount: 0,
+        totalCount: 1,
+        steps: [
+          { id: stepId, seq: 1, title: '重试步骤', status: 'running', revision: 1, attempt: 2, updatedAt: Date.now() },
+        ],
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      }, 10),
+    taskProgressEditSteps: (
+      conversationId: string,
+      taskId: string,
+      edits: Array<[string, string]>,
+    ): Promise<ConversationTask> =>
+      ctx.later({
+        id: taskId,
+        conversationId,
+        title: '任务',
+        status: 'pending',
+        completedCount: 0,
+        totalCount: edits.length,
+        steps: edits.map(([id, title], idx) => ({
+          id,
+          seq: idx + 1,
+          title,
+          status: 'pending',
+          revision: 2,
+          attempt: 0,
+          updatedAt: Date.now(),
+        })),
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      }, 10),
+    taskProgressSupplement: (
+      conversationId: string,
+      taskId: string,
+      note: string,
+    ): Promise<ConversationTask> =>
+      ctx.later({
+        id: taskId,
+        conversationId,
+        title: '任务',
+        status: 'pending',
+        completedCount: 0,
+        totalCount: 1,
+        steps: [
+          { id: 'step-1', seq: 1, title: '步骤 1', detail: note, status: 'pending', revision: 2, attempt: 0, updatedAt: Date.now() },
+        ],
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      }, 10),
+    evidenceVerifyClaims: (
+      _conversationId: string,
+      claims: ClaimVerifyInput[],
+    ): Promise<EvidenceClaimCheck[]> =>
+      ctx.later(
+        claims.map((c) => ({
+          claimId: c.claimId,
+          snapshotId: c.snapshotIds[0] ?? null,
+          range: c.snapshotIds.length > 0 ? { start: 0, end: c.claimText.length, quote: c.claimText } : null,
+          fetchedAt: c.snapshotIds.length > 0 ? Date.now() : null,
+          publishedAt: null,
+          verdict: c.snapshotIds.length === 0 ? 'unverified' : c.snapshotIds.length > 1 ? 'conflicting' : 'verified',
+          detail: c.snapshotIds.length === 0 ? '缺少来源快照' : '已核验',
+        })),
+        10,
+      ),
+    evidenceLocateQuote: (_snapshotId: string, quote: string): Promise<EvidenceRange> =>
+      ctx.later({ start: 0, end: quote.length, quote }, 10),
+    sourceSnapshotRefresh: (
+      bindingId: string,
+      oldSnapshotId: string,
+      fetchedContent: string | null = null,
+    ): Promise<SourceRefreshPreview> => {
+      const preview: SourceRefreshPreview = {
+        id: ctx.newId(),
+        oldSnapshotId,
+        newHash: fetchedContent ? `hash-${fetchedContent.length}` : 'hash-unchanged',
+        diff: fetchedContent ? [{ kind: 'added', text: fetchedContent }] : [],
+        bindingId,
+        changed: Boolean(fetchedContent),
+        offlineFallback: fetchedContent === null,
+        confirmed: false,
+      }
+      refreshRecords.set(preview.id, preview)
+      return ctx.later(structuredClone(preview), 10)
+    },
+    sourceBindingConfirmUpdate: (refreshId: string, confirm: boolean): Promise<SourceRefreshPreview> => {
+      const rec = refreshRecords.get(refreshId)
+      if (!rec) return ctx.fail(err('notFound', '刷新记录不存在'))
+      const updated = { ...rec, confirmed: confirm }
+      refreshRecords.set(refreshId, updated)
+      return ctx.later(structuredClone(updated), 10)
     },
   }
 }

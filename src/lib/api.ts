@@ -73,6 +73,7 @@ import type {
   McpServerInfo,
   McpServerInput,
   NewProvider,
+  OutboundAuditEntry,
   Project,
   ProjectAssetBinding,
   ProjectDeleteImpact,
@@ -156,6 +157,15 @@ export const conversationSetWebSearchEnabled = (
   invoke<Conversation>('conversation_set_web_search_enabled', {
     conversationId,
     enabled,
+  })
+
+export const conversationSetPreferredModel = (
+  conversationId: string,
+  modelId: string | null,
+) =>
+  invoke<Conversation>('conversation_set_preferred_model', {
+    conversationId,
+    modelId,
   })
 
 export const messageList = (conversationId: string) =>
@@ -1006,3 +1016,14 @@ export const attachmentPickFiles = () => invoke<string[]>('attachment_pick_files
 
 export const computePlatformStatus = () =>
   invoke<ComputePlatformStatus>('compute_platform_status')
+
+// ---- privacy, strict offline & outbound audit (F06)
+
+export const strictOfflineSet = (offline: boolean) =>
+  invoke<RuntimePreferences>('strict_offline_set', { offline })
+
+export const outboundAuditList = (limit: number | null = null) =>
+  invoke<OutboundAuditEntry[]>('outbound_audit_list', { limit })
+
+export const outboundAuditClear = () =>
+  invoke<number>('outbound_audit_clear')

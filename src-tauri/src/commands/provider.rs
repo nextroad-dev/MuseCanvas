@@ -210,6 +210,10 @@ fn sync_status(state: &AppState, id: &str) -> AppResult<ModelSyncStatus> {
 
 async fn fetch_models(state: &AppState, id: &str) -> AppResult<Vec<RemoteModel>> {
     let rec = get_record(state, id)?;
+    {
+        let conn = lock_db(state)?;
+        crate::runtime::ensure_outbound_allowed(&conn, &rec.base_url, "model", None, None)?;
+    }
     let fetch_result = if rec.auth_mode == AuthMode::CodexOAuth {
         let oauth_cfg = codex::CodexOAuthConfig::default();
         let (token, account_id) =
@@ -334,6 +338,10 @@ pub fn capability_catalog_status(
 pub async fn capability_catalog_sync(
     state: State<'_, AppState>,
 ) -> AppResult<CapabilityCatalogStatus> {
+    {
+        let conn = lock_db(&state)?;
+        crate::runtime::ensure_outbound_allowed(&conn, "models.dev", "catalog", None, None)?;
+    }
     let entries = provider::catalog::fetch_models_dev(&state.http).await?;
     let conn = lock_db(&state)?;
     provider::catalog::replace_catalog(
@@ -362,6 +370,7 @@ async fn probe_model(
         let conn = lock_db(state)?;
         let model = repo::model::get(&conn, model_id)?;
         let provider_record = repo::provider::get(&conn, &model.provider_id)?;
+        crate::runtime::ensure_outbound_allowed(&conn, &provider_record.base_url, "model", None, None)?;
         if provider_record.auth_mode == AuthMode::CodexOAuth {
             return Err(AppError::invalid(
                 "capability probes are not run on ChatGPT / Codex OAuth subscriptions",

@@ -159,11 +159,14 @@ pub async fn mcp_server_connect(
 async fn connect(state: &AppState, server_id: &str) -> AppResult<McpServerInfo> {
     let config = {
         let conn = lock_db(state)?;
-        repo::mcp::list(&conn)?
+        let cfg = repo::mcp::list(&conn)?
             .into_iter()
             .find(|record| record.config.id == server_id)
             .map(|record| record.config)
-            .ok_or_else(|| AppError::not_found("MCP server not found"))?
+            .ok_or_else(|| AppError::not_found("MCP server not found"))?;
+        let dest = cfg.url.as_deref().unwrap_or(&cfg.name);
+        crate::runtime::ensure_outbound_allowed(&conn, dest, "mcp", None, None)?;
+        cfg
     };
     let discovery = state.mcp.connect(&config).await?;
     let update = {

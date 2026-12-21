@@ -85,6 +85,7 @@ import type {
   McpServerInfo,
   McpServerInput,
   NewProvider,
+  OutboundAuditEntry,
   Project,
   ProjectAssetBinding,
   ProjectDeleteImpact,
@@ -202,6 +203,8 @@ export function createMockApi(): Api {
     globalInstructions: '',
     contextBudgetTokens: null,
     defaultModelId: null,
+    manualModelId: null,
+    strictOffline: false,
     toolsEnabled: true,
     allowedTools: ['artifact.list', 'artifact.read', 'artifact.create', 'artifact.update', 'artifact.patch', 'web.search'],
     artifactEnabled: true,
@@ -242,6 +245,7 @@ export function createMockApi(): Api {
   const inflight = new Map<string, { cancelled: boolean }>()
   const pendingApprovals = new Map<string, (decision: ToolApprovalDecision) => void>()
   const settings = new Map<string, string>()
+  const outboundAudit: OutboundAuditEntry[] = []
   const mcpServers: McpServerInfo[] = []
   const mcpCredentials = new Map<string, string>()
   const searchProviders: SearchProviderInfo[] = []
@@ -448,7 +452,7 @@ export function createMockApi(): Api {
 
   let learning = false
   const privateSessions = new Set<string>()
-  const mock: Omit<Api, keyof typeof extendedMock | 'memoryList' | 'memoryCreate' | 'memoryUpdate' | 'memoryDelete' | 'memoryClearAll' | 'memoryProposalList' | 'memoryProposalConfirm' | 'memoryProposalReject' | 'taskProgressList' | 'taskProgressCancel' | 'taskProgressPrepareResume' | 'taskProgressDismiss' | 'attachmentListConversation' | 'attachmentRevokeConversation' | 'attachmentPickFiles' | 'computePlatformStatus'> = {
+  const mock: Omit<Api, keyof typeof extendedMock | 'memoryList' | 'memoryCreate' | 'memoryUpdate' | 'memoryDelete' | 'memoryClearAll' | 'memoryProposalList' | 'memoryProposalConfirm' | 'memoryProposalReject' | 'taskProgressList' | 'taskProgressCancel' | 'taskProgressPrepareResume' | 'taskProgressDismiss' | 'attachmentListConversation' | 'attachmentRevokeConversation' | 'attachmentPickFiles' | 'computePlatformStatus' | 'strictOfflineSet' | 'outboundAuditList' | 'outboundAuditClear'> = {
     smartSettings: async (session, value) => {
       if (value != null) {
         if (!session) learning = value
@@ -554,6 +558,12 @@ export function createMockApi(): Api {
       const conversation = findConv(conversationId)
       if (!conversation) return fail(err('notFound', '会话不存在'))
       conversation.webSearchEnabled = enabled
+      return later(conversation)
+    },
+    conversationSetPreferredModel: (conversationId, modelId) => {
+      const conversation = findConv(conversationId)
+      if (!conversation) return fail(err('notFound', '会话不存在'))
+      conversation.preferredModelId = modelId?.trim() || null
       return later(conversation)
     },
     messageList: (cid) => later(messages.filter((m) => m.conversationId === cid)),
@@ -1154,6 +1164,9 @@ export function createMockApi(): Api {
       else if (patch.contextBudgetTokens !== undefined) runtimePrefs.contextBudgetTokens = patch.contextBudgetTokens
       if (patch.clearDefaultModel) runtimePrefs.defaultModelId = null
       else if (patch.defaultModelId !== undefined) runtimePrefs.defaultModelId = patch.defaultModelId
+      if (patch.clearManualModel) runtimePrefs.manualModelId = null
+      else if (patch.manualModelId !== undefined) runtimePrefs.manualModelId = patch.manualModelId
+      if (patch.strictOffline !== undefined) runtimePrefs.strictOffline = patch.strictOffline
       if (patch.toolsEnabled !== undefined) runtimePrefs.toolsEnabled = patch.toolsEnabled
       if (patch.allowedTools !== undefined) {
         const nonArtifact = patch.allowedTools.filter((t) => !ARTIFACT_TOOLS.includes(t))
@@ -3253,6 +3266,22 @@ export function createMockApi(): Api {
       runtimeVersion: null,
       reason: '浏览器预览模式不支持隔离 Python 计算',
     }),
+    strictOfflineSet: (offline: boolean) => {
+      runtimePrefs.strictOffline = offline
+      if (offline) {
+        for (const flag of inflight.values()) flag.cancelled = true
+      }
+      return later(structuredClone(runtimePrefs), 15)
+    },
+    outboundAuditList: (limit = 200) => {
+      const cap = Math.max(1, Math.min(limit ?? 200, 1000))
+      return later(structuredClone(outboundAudit.slice(0, cap)), 15)
+    },
+    outboundAuditClear: () => {
+      const count = outboundAudit.length
+      outboundAudit.length = 0
+      return later(count, 15)
+    },
   }
   return completeMock
 }

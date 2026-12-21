@@ -118,3 +118,32 @@
 
 ### 下个断点
 - **阶段三（`Neon 开发与修复`）起点**：先核对并安全兼容主目录 `931ee90..cfa7008`，按 `plan.md` 施工顺序先闭环 **P0（`IA01`/`VA01`、`IF06`/`VF06`）**，随后按拓扑逐批闭环 **A02–A13 → B01–B07 → C01–C04 → D01–D05 → E01–E06 → F01–F05 → F07–F08**，每批追加实证至 `result.md`。
+
+
+---
+
+## 阶段三：Neon 开发与修复（分批闭环 I* / V*）
+
+- **执行模型与会话**：Google Antigravity · Gemini Neon (High)，会话 `9f80bf64-415c-4018-994f-fc6767ecb794`
+- **工作流步骤**：`Neon 开发与修复`（Step 3 内部实施）
+- **基线同步提交**：`7a3ee67`（`chore(082): integrate main 0022 conversation archive, search tools, and session policy baseline`，零冲突兼容主目录 `931ee90..cfa7008` 的 `0022_conversation_archive.sql`、归档视图、`conversation.search/read` 与单次启动全局工具授权策略；8/8 专项前端测试与 3/3 Rust `tools::conversation` 测试全绿）
+
+### 批次 1（P0）：A01（会话选模与搜索隔离）+ F06（严格离线与本机外发审计）
+
+- **故事与动作**：`IA01`/`VA01`、`IF06`/`VF06`
+- **主要改动**：
+  - `src-tauri/migrations/0023_strict_offline_and_audit.sql` + `src-tauri/src/db.rs`：向前新增 `outbound_audit_logs` 表（仅元数据：时间、主机、类别、字节数、结果，严禁正文/请求头/路径/凭据）。
+  - `src-tauri/src/contract.rs` & `src/lib/contract.ts`：`RuntimePreferences` / `RuntimePreferencesPatch` 新增 `manualModelId`、`strictOffline`；新增 `OutboundAuditEntry`。
+  - `src-tauri/src/repo/conversation.rs`、`commands/conversation.rs`、`repo/settings.rs`、`commands/settings.rs`、`lib.rs`：新增 `conversation_set_preferred_model`、`strict_offline_set`、`outbound_audit_list`、`outbound_audit_clear`，并在 `resolve_target`、模型拉取/探测、能力目录同步、联网搜索、网页抓取、MCP 连接、Codex OAuth 全出口强制检查严格离线并记录脱敏拦截审计；启用严格离线立即取消全部在途请求、断开 MCP 并销毁在线预览切换至 `ARTIFACT_OFFLINE_PREVIEW_CSP`。
+  - `src/state/store.ts`、`src/lib/api.ts`、`src/lib/mock-api.ts`、`src/features/settings/privacy.tsx`、`src/features/settings/settings-modal.tsx`：修复 `effectiveModelId` 消除旧空会话向全局手选回退，完善手选延续与禁用阻断，新增「隐私与离线」设置页。
+- **验证命令与结果**：
+  - `bun test <44 legacy+main files> tests/A01.test.ts tests/F06.test.ts` → 退出码 `0`（**389 pass / 0 fail / 7024 expect() calls**，含 A01 4/4、F06 4/4、旧 `model-selection.test.ts`、归档与搜索、会话策略全绿）
+  - `bun run typecheck` → 退出码 `0`
+  - `bun run check:tokens` → 退出码 `0`（115 files scanned, 193 tokens loaded）
+  - `bun run build` → 退出码 `0`
+  - `cargo test --lib "a01::"` → 退出码 `0`（2 passed）
+  - `cargo test --lib "f06::"` → 退出码 `0`（1 passed，验证严格离线阻断与审计不含凭据/路径）
+  - `cargo test --lib "artifact_preview::tests::strict_offline"` → 退出码 `0`（1 passed，验证销毁联网预览并切零外联 CSP）
+  - `cargo test --lib "db::tests::migrations_apply"` → 退出码 `0`（1 passed，验证 0001→0023 迁移幂等）
+- **六组扩展覆盖**：1 正常（手选延续/搜索隔离/开关严格离线）、2 取消失败（开启离线取消在途/禁用模型阻断）、3 重启（DB `manual_model_id`/`preferred_model_id`/`strict_offline` 持久化及启动恢复预览离线态）、4 迁移（0021→0022→0023 幂等无冲突）、5 离线（全出口阻断与零外联 CSP）、6 拒绝（禁用/删除模型与严格离线拒发）。
+- **下个断点**：批次 2（`A02–A07`：版本命名里程碑、分支多方案比较、设备视口主题、长截图溢出、真实导出预检、离线便携 ZIP）。

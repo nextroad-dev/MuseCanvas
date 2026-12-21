@@ -630,6 +630,8 @@ pub struct RuntimePreferences {
     pub global_instructions: String,
     pub context_budget_tokens: Option<u32>,
     pub default_model_id: Option<String>,
+    pub manual_model_id: Option<String>,
+    pub strict_offline: bool,
     pub tools_enabled: bool,
     pub allowed_tools: Vec<String>,
     pub artifact_enabled: bool,
@@ -651,6 +653,10 @@ pub struct RuntimePreferencesPatch {
     pub default_model_id: Option<String>,
     #[serde(default)]
     pub clear_default_model: bool,
+    pub manual_model_id: Option<String>,
+    #[serde(default)]
+    pub clear_manual_model: bool,
+    pub strict_offline: Option<bool>,
     pub tools_enabled: Option<bool>,
     pub allowed_tools: Option<Vec<String>>,
     pub artifact_enabled: Option<bool>,
@@ -663,6 +669,22 @@ pub struct RuntimePreferencesPatch {
     pub clear_default_search_provider: bool,
     pub reasoning_summary_mode: Option<ReasoningSummaryMode>,
     pub style_profile: Option<StyleProfile>,
+}
+
+/// Sanitized local-only outbound network audit entry (never stores request body, headers, paths, or credentials).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutboundAuditEntry {
+    pub id: String,
+    pub timestamp: i64,
+    pub destination: String,
+    pub category: String,
+    pub bytes: u64,
+    pub outcome: String,
+    #[serde(default)]
+    pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub request_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

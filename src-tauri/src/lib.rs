@@ -88,6 +88,7 @@ impl AppState {
     ) -> crate::contract::AppResult<Self> {
         repo::settings::ensure_artifact_migrated(&conn)?;
         repo::search::ensure_legacy_migrated(&conn, creds.as_ref())?;
+        artifact_preview::set_strict_offline(repo::settings::is_strict_offline(&conn));
         research::pause_active_runs_for_restart(&conn)?;
         repo::task_progress::mark_running_interrupted_on_restart(&conn)?;
         crate::runtime::recover_interrupted_messages(&conn)?;
@@ -184,6 +185,7 @@ pub fn run() {
             commands::conversation::conversation_configure,
             commands::conversation::conversation_set_tool_approval_policy,
             commands::conversation::conversation_set_web_search_enabled,
+            commands::conversation::conversation_set_preferred_model,
             commands::conversation::conversation_set_archived,
             commands::conversation::conversation_rename,
             commands::conversation::conversation_delete,
@@ -320,6 +322,9 @@ pub fn run() {
             commands::settings::settings_get_all,
             commands::settings::runtime_preferences_get,
             commands::settings::runtime_preferences_update,
+            commands::settings::strict_offline_set,
+            commands::settings::outbound_audit_list,
+            commands::settings::outbound_audit_clear,
             commands::style::style_pack_list,
             commands::style::style_pack_create,
             commands::style::style_pack_update,

@@ -227,6 +227,13 @@ pub async fn codex_login_start(
     state: State<'_, AppState>,
     provider_id: Option<String>,
 ) -> AppResult<CodexAuthStart> {
+    {
+        let conn = state
+            .db
+            .lock()
+            .map_err(|_| AppError::internal("database lock poisoned"))?;
+        crate::runtime::ensure_outbound_allowed(&conn, "auth.openai.com", "oauth", None, None)?;
+    }
     let (started, listener, cancel) =
         codex::start_login(&state, CodexOAuthConfig::default(), provider_id).await?;
     if let Some(listener) = listener {

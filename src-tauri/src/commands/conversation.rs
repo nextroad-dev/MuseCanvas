@@ -92,6 +92,15 @@ pub fn conversation_set_web_search_enabled(
 }
 
 #[tauri::command]
+pub fn conversation_set_preferred_model(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    model_id: Option<String>,
+) -> AppResult<Conversation> {
+    repo::conversation::set_preferred_model(&*lock_db(&state)?, &conversation_id, model_id.as_deref())
+}
+
+#[tauri::command]
 pub fn conversation_rename(
     state: State<'_, AppState>,
     id: String,

@@ -125,6 +125,32 @@ impl PreparedChat {
     }
 }
 
+/// Checks Strict Offline mode before any outbound network operation and writes a sanitized audit entry when blocked.
+pub fn ensure_outbound_allowed(
+    conn: &Connection,
+    destination: &str,
+    category: &str,
+    conversation_id: Option<&str>,
+    request_id: Option<&str>,
+) -> AppResult<()> {
+    if repo::settings::is_strict_offline(conn) {
+        let _ = repo::settings::record_outbound_audit(
+            conn,
+            destination,
+            category,
+            0,
+            "blocked_offline",
+            conversation_id,
+            request_id,
+        );
+        return Err(AppError::new(
+            ErrorKind::Network,
+            "严格离线模式已开启，已阻止外部网络连接",
+        ));
+    }
+    Ok(())
+}
+
 /// Validates `model_id` → its provider (must be enabled) → the provider's API key.
 pub fn resolve_target(
     conn: &Connection,
@@ -134,6 +160,7 @@ pub fn resolve_target(
     let model = repo::model::get(conn, model_id).map_err(|e| not_found_as(e, "model not found"))?;
     let provider = repo::provider::get(conn, &model.provider_id)
         .map_err(|e| not_found_as(e, "provider not found"))?;
+    ensure_outbound_allowed(conn, &provider.base_url, "model", None, None)?;
     if !provider.enabled {
         return Err(AppError::invalid(format!(
             "provider \"{}\" is disabled",
@@ -11307,6 +11334,16 @@ mod f06 {
             res.is_err(),
             "RF06 gap: 严格离线开启后 resolve_target 仍放行远端模型请求，应明确拒绝"
         );
+        // 校验审计记录仅存主机与元数据，不包含密钥/路径/正文
+        let logs = repo::settings::list_outbound_audit(&conn, Some(10)).unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].destination, "api.example.invalid");
+        assert_eq!(logs[0].category, "model");
+        assert_eq!(logs[0].outcome, "blocked_offline");
+        assert_eq!(logs[0].bytes, 0);
+        let serialized = serde_json::to_string(&logs[0]).unwrap();
+        assert!(!serialized.contains("sk-test-never-log"));
+        assert!(!serialized.contains("/v1"));
     }
 }
 

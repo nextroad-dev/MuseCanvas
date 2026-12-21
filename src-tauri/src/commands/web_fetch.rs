@@ -219,7 +219,10 @@ pub async fn fetch_provider_test(
 ) -> AppResult<FetchProviderTestResult> {
     let rec = {
         let conn = lock_db(&state)?;
-        repo::fetch::get(&conn, &id)?
+        let rec = repo::fetch::get(&conn, &id)?;
+        let ep = resolve_endpoint_url(rec.kind, rec.base_url.as_deref(), rec.account_id.as_deref())?;
+        crate::runtime::ensure_outbound_allowed(&conn, &ep, "fetch", None, None)?;
+        rec
     };
     let endpoint =
         resolve_endpoint_url(rec.kind, rec.base_url.as_deref(), rec.account_id.as_deref())?;

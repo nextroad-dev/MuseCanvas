@@ -236,6 +236,7 @@ pub async fn search_provider_test(
     let (pinned, default_id) = {
         let conn = lock_db(&state)?;
         let rec = repo::search::get(&conn, &id)?;
+        crate::runtime::ensure_outbound_allowed(&conn, endpoint_for(rec.kind), "search", None, None)?;
         let default_id =
             repo::settings::get(&conn, repo::settings::KEY_DEFAULT_SEARCH_PROVIDER_ID)?;
         (
@@ -341,6 +342,13 @@ pub async fn web_search_execute(
             ));
         }
         let pinned = resolve_pinned_search_provider(&conn, provider_id.as_deref())?;
+        crate::runtime::ensure_outbound_allowed(
+            &conn,
+            endpoint_for(pinned.kind),
+            "search",
+            None,
+            search_id.as_deref(),
+        )?;
         if let Some(expected) = expected_revision {
             if pinned.revision != expected {
                 return Err(AppError::invalid(

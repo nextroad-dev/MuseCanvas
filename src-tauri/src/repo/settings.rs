@@ -1,9 +1,9 @@
 //! `settings` key-value table for user preferences (e.g. appearance).
 
-use super::non_empty;
+use super::{new_id, non_empty, now_ms};
 use crate::contract::{
-    AppError, AppResult, ReasoningSummaryMode, RuntimePreferences, RuntimePreferencesPatch,
-    SettingEntry, StyleProfile, WebSearchMode,
+    AppError, AppResult, OutboundAuditEntry, ReasoningSummaryMode, RuntimePreferences,
+    RuntimePreferencesPatch, SettingEntry, StyleProfile, WebSearchMode,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::BTreeSet;
@@ -11,6 +11,8 @@ use std::collections::BTreeSet;
 pub const KEY_GLOBAL_INSTRUCTIONS: &str = "agent.instructions";
 pub const KEY_CONTEXT_BUDGET: &str = "agent.contextBudgetTokens";
 pub const KEY_DEFAULT_MODEL_ID: &str = "agent.defaultModelId";
+pub const KEY_MANUAL_MODEL_ID: &str = "agent.manualModelId";
+pub const KEY_STRICT_OFFLINE: &str = "privacy.strict_offline";
 pub const KEY_TOOLS_ENABLED: &str = "agent.tools.enabled";
 pub const KEY_ALLOWED_TOOLS: &str = "tools.allowed";
 pub const KEY_ARTIFACT_ENABLED: &str = "artifact.enabled";
@@ -73,6 +75,10 @@ pub fn get_runtime_preferences(conn: &Connection) -> AppResult<RuntimePreference
     let default_model_id = get(conn, KEY_DEFAULT_MODEL_ID)?
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
+    let manual_model_id = get(conn, KEY_MANUAL_MODEL_ID)?
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let strict_offline = is_strict_offline(conn);
     let tools_enabled = get(conn, KEY_TOOLS_ENABLED)?
         .as_deref()
         .map(|v| v == "true")
@@ -125,6 +131,8 @@ pub fn get_runtime_preferences(conn: &Connection) -> AppResult<RuntimePreference
         global_instructions,
         context_budget_tokens,
         default_model_id,
+        manual_model_id,
+        strict_offline,
         tools_enabled,
         allowed_tools,
         artifact_enabled,
@@ -175,6 +183,25 @@ pub fn update_runtime_preferences(
             crate::repo::model::get(&tx, trimmed)?;
             set(&tx, KEY_DEFAULT_MODEL_ID, trimmed)?;
         }
+    }
+
+    if patch.clear_manual_model {
+        delete(&tx, KEY_MANUAL_MODEL_ID)?;
+    } else if let Some(ref model_id) = patch.manual_model_id {
+        let trimmed = model_id.trim();
+        if trimmed.is_empty() {
+            delete(&tx, KEY_MANUAL_MODEL_ID)?;
+        } else {
+            set(&tx, KEY_MANUAL_MODEL_ID, trimmed)?;
+        }
+    }
+
+    if let Some(strict_offline) = patch.strict_offline {
+        set(
+            &tx,
+            KEY_STRICT_OFFLINE,
+            if strict_offline { "true" } else { "false" },
+        )?;
     }
 
     if let Some(enabled) = patch.tools_enabled {
@@ -332,6 +359,123 @@ pub fn delete(conn: &Connection, key: &str) -> AppResult<()> {
     let key = non_empty(key, "key")?;
     conn.execute("DELETE FROM settings WHERE key = ?1", [key])?;
     Ok(())
+}
+
+pub fn is_strict_offline(conn: &Connection) -> bool {
+    get(conn, KEY_STRICT_OFFLINE)
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some("true")
+}
+
+pub fn set_strict_offline(conn: &Connection, offline: bool) -> AppResult<RuntimePreferences> {
+    set(conn, KEY_STRICT_OFFLINE, if offline { "true" } else { "false" })?;
+    get_runtime_preferences(conn)
+}
+
+/// Extracts only the destination host (no credentials, query, path, or secret tokens).
+pub fn sanitize_destination_host(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "unknown".to_owned();
+    }
+    if let Ok(parsed) = reqwest::Url::parse(trimmed) {
+        if let Some(host) = parsed.host_str() {
+            return match parsed.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host.to_owned(),
+            };
+        }
+    }
+    let without_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit('@')
+        .next()
+        .unwrap_or("")
+        .trim();
+    let clean: String = authority
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace())
+        .take(128)
+        .collect();
+    if clean.is_empty() {
+        "unknown".to_owned()
+    } else {
+        clean
+    }
+}
+
+pub fn record_outbound_audit(
+    conn: &Connection,
+    destination: &str,
+    category: &str,
+    bytes: u64,
+    outcome: &str,
+    conversation_id: Option<&str>,
+    request_id: Option<&str>,
+) -> AppResult<OutboundAuditEntry> {
+    let entry = OutboundAuditEntry {
+        id: new_id(),
+        timestamp: now_ms(),
+        destination: sanitize_destination_host(destination),
+        category: category.trim().chars().take(48).collect(),
+        bytes,
+        outcome: outcome.trim().chars().take(48).collect(),
+        conversation_id: conversation_id.map(ToOwned::to_owned),
+        request_id: request_id.map(ToOwned::to_owned),
+    };
+    conn.execute(
+        "INSERT INTO outbound_audit_logs
+         (id, timestamp, destination, category, bytes, outcome, conversation_id, request_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            entry.id,
+            entry.timestamp,
+            entry.destination,
+            entry.category,
+            entry.bytes as i64,
+            entry.outcome,
+            entry.conversation_id,
+            entry.request_id,
+        ],
+    )?;
+    Ok(entry)
+}
+
+pub fn list_outbound_audit(conn: &Connection, limit: Option<u32>) -> AppResult<Vec<OutboundAuditEntry>> {
+    let cap = limit.unwrap_or(200).clamp(1, 1000) as i64;
+    let mut stmt = conn.prepare(
+        "SELECT id, timestamp, destination, category, bytes, outcome, conversation_id, request_id
+         FROM outbound_audit_logs
+         ORDER BY timestamp DESC, id DESC
+         LIMIT ?1",
+    )?;
+    let rows = stmt.query_map([cap], |r| {
+        let bytes: i64 = r.get(4)?;
+        Ok(OutboundAuditEntry {
+            id: r.get(0)?,
+            timestamp: r.get(1)?,
+            destination: r.get(2)?,
+            category: r.get(3)?,
+            bytes: bytes.max(0) as u64,
+            outcome: r.get(5)?,
+            conversation_id: r.get(6)?,
+            request_id: r.get(7)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn clear_outbound_audit(conn: &Connection) -> AppResult<u64> {
+    let deleted = conn.execute("DELETE FROM outbound_audit_logs", [])?;
+    Ok(deleted as u64)
 }
 
 pub fn list_all(conn: &Connection) -> AppResult<Vec<SettingEntry>> {

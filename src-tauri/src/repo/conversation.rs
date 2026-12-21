@@ -275,6 +275,21 @@ pub fn set_web_search_enabled(
     get(conn, id)
 }
 
+/// Updates the conversation's persisted preferred model without reordering the sidebar.
+pub fn set_preferred_model(
+    conn: &Connection,
+    id: &str,
+    model_id: Option<&str>,
+) -> AppResult<Conversation> {
+    let normalized = model_id.map(str::trim).filter(|s| !s.is_empty());
+    let n = conn.execute(
+        "UPDATE conversations SET preferred_model_id = ?1 WHERE id = ?2",
+        params![normalized, id],
+    )?;
+    expect_affected(n, "conversation", id)?;
+    get(conn, id)
+}
+
 /// Changes the title; does not bump `updated_at` (renaming must not reorder the list).
 pub fn rename(conn: &Connection, id: &str, title: &str) -> AppResult<Conversation> {
     let title = non_empty(title, "title")?;

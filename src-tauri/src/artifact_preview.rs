@@ -33,6 +33,9 @@ pub const ARTIFACT_PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-i
 /// Strict zero-script, zero-network CSP used exclusively for offline PDF print rendering.
 pub const ARTIFACT_STATIC_PRINT_CSP: &str = "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src 'none'; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
 
+/// Strict zero-external-network CSP used for HTML preview while Strict Offline mode is active.
+pub const ARTIFACT_OFFLINE_PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
+
 const MAX_ENTRIES: usize = 64;
 const MAX_HTML_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STATIC_PRINT_HTML_BYTES: usize = 24 * 1024 * 1024;
@@ -45,8 +48,9 @@ enum EntryPolicy {
 }
 
 impl EntryPolicy {
-    fn csp(self) -> &'static str {
+    fn csp(self, strict_offline: bool) -> &'static str {
         match self {
+            Self::Preview if strict_offline => ARTIFACT_OFFLINE_PREVIEW_CSP,
             Self::Preview => ARTIFACT_PREVIEW_CSP,
             Self::StaticPrint => ARTIFACT_STATIC_PRINT_CSP,
         }
@@ -63,9 +67,25 @@ struct Entry {
 #[derive(Default)]
 pub struct Registry {
     entries: HashMap<String, Entry>,
+    strict_offline: bool,
 }
 
 impl Registry {
+    pub fn set_strict_offline(&mut self, offline: bool) -> usize {
+        self.strict_offline = offline;
+        if offline {
+            let before = self.entries.len();
+            self.entries
+                .retain(|_, entry| entry.policy == EntryPolicy::StaticPrint);
+            before.saturating_sub(self.entries.len())
+        } else {
+            0
+        }
+    }
+
+    pub fn is_strict_offline(&self) -> bool {
+        self.strict_offline
+    }
     pub fn register(&mut self, html: String, now: Instant) -> AppResult<String> {
         self.register_with_policy(html, EntryPolicy::Preview, MAX_HTML_BYTES, now)
     }
@@ -130,7 +150,7 @@ impl Registry {
                 StatusCode::OK,
                 entry.html.as_bytes().to_vec(),
                 "text/html; charset=utf-8",
-                entry.policy.csp(),
+                entry.policy.csp(self.strict_offline),
             ),
             None => text_response(StatusCode::NOT_FOUND, "not found"),
         }
@@ -192,6 +212,16 @@ pub fn preview_url(id: &str) -> String {
 /// Drops a previously registered preview document.
 pub fn release(id: &str) {
     let _ = with_registry(|registry| registry.release(id));
+}
+
+/// Switches preview registry into or out of Strict Offline mode.
+/// Enabling strict offline immediately destroys all active online preview entries.
+pub fn set_strict_offline(offline: bool) -> usize {
+    with_registry(|registry| registry.set_strict_offline(offline)).unwrap_or(0)
+}
+
+pub fn is_strict_offline() -> bool {
+    with_registry(|registry| registry.is_strict_offline()).unwrap_or(false)
 }
 
 /// Builds the protocol response for a preview request.
@@ -356,6 +386,51 @@ mod tests {
             now,
         );
         assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    #[test]
+    fn strict_offline_clears_online_previews_and_enforces_zero_network_csp() {
+        let mut registry = Registry::default();
+        let now = Instant::now();
+        let online_id = registry
+            .register("<p>online</p>".to_owned(), now)
+            .expect("registers online");
+        let static_id = registry
+            .register_static_print("<p>print</p>".to_owned(), now)
+            .expect("registers static");
+
+        let cleared = registry.set_strict_offline(true);
+        assert_eq!(cleared, 1);
+        assert!(registry.is_strict_offline());
+
+        // Previously registered online preview is destroyed.
+        let gone = registry.respond(
+            &request(Method::GET, &format!("musecanvas-artifact://localhost/{online_id}")),
+            now,
+        );
+        assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+        // Static print stays available.
+        let still_static = registry.respond(
+            &request(Method::GET, &format!("musecanvas-artifact://localhost/{static_id}")),
+            now,
+        );
+        assert_eq!(still_static.status(), StatusCode::OK);
+
+        // Newly registered preview under strict offline uses zero-external-network CSP.
+        let offline_id = registry
+            .register("<p>offline</p>".to_owned(), now)
+            .expect("registers offline preview");
+        let resp = registry.respond(
+            &request(Method::GET, &format!("musecanvas-artifact://localhost/{offline_id}")),
+            now,
+        );
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            header_value(&resp, "content-security-policy"),
+            ARTIFACT_OFFLINE_PREVIEW_CSP
+        );
+        assert!(header_value(&resp, "content-security-policy").contains("connect-src 'none'"));
+        assert!(!header_value(&resp, "content-security-policy").contains("https:"));
     }
 
     #[test]

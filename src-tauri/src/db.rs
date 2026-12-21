@@ -35,6 +35,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0020_personalization_styles.sql"),
     include_str!("../migrations/0021_web_fetch_providers.sql"),
     include_str!("../migrations/0022_conversation_archive.sql"),
+    include_str!("../migrations/0023_strict_offline_and_audit.sql"),
 ];
 
 pub fn open(path: &Path) -> Result<Connection, DbError> {

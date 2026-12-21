@@ -6,6 +6,7 @@ import {
   CpuIcon,
   PaletteIcon,
   PlugIcon,
+  ShieldCheckIcon,
   SlidersHorizontalIcon,
   XIcon,
 } from '@/components/icons/muse'
@@ -37,6 +38,7 @@ import {
 } from '@/state/store'
 import { AppearanceSettings } from './appearance-settings'
 import { BackupSettings } from './backup-settings'
+import { PrivacySettings } from './privacy'
 import {
   McpConfigPage,
   McpCredentialsPage,
@@ -58,7 +60,7 @@ import { ToolProviderNewPage, ToolProvidersOverviewPage } from './tool-providers
 import { WebFetchDetailPage, WebFetchOverviewPage } from './web-fetch-settings'
 import { WebSearchDetailPage, WebSearchOverviewPage } from './web-search-settings'
 
-type TopSection = 'appearance' | 'personalization' | 'models' | 'tools' | 'backup'
+type TopSection = 'appearance' | 'personalization' | 'models' | 'tools' | 'privacy' | 'backup'
 
 type SettingsRoute =
   | { top: 'appearance'; page: 'overview' }
@@ -71,6 +73,7 @@ type SettingsRoute =
   | { top: 'tools'; page: 'web-search-detail'; searchProviderId: string }
   | { top: 'tools'; page: 'web-fetch-detail'; fetchProviderId: string }
   | { top: 'tools'; page: 'mcp-detail' | 'mcp-config' | 'mcp-credentials' | 'mcp-tools'; serverId: string }
+  | { top: 'privacy'; page: 'overview' }
   | { top: 'backup'; page: 'overview' }
 
 interface ScrollSnapshot {
@@ -88,6 +91,7 @@ const TOP_NAV: { id: TopSection; label: string; icon: typeof PaletteIcon }[] = [
   { id: 'personalization', label: '个性化', icon: SlidersHorizontalIcon },
   { id: 'models', label: '模型', icon: CpuIcon },
   { id: 'tools', label: '工具与连接', icon: PlugIcon },
+  { id: 'privacy', label: '隐私与离线', icon: ShieldCheckIcon },
   { id: 'backup', label: '数据与备份', icon: ArchiveBoxIcon },
 ]
 
@@ -97,6 +101,7 @@ function overviewFor(top: TopSection): SettingsRoute {
     case 'personalization': return { top: 'personalization', page: 'overview' }
     case 'models': return { top: 'models', page: 'overview' }
     case 'tools': return { top: 'tools', page: 'overview' }
+    case 'privacy': return { top: 'privacy', page: 'overview' }
     case 'backup': return { top: 'backup', page: 'overview' }
   }
 }
@@ -104,6 +109,7 @@ function overviewFor(top: TopSection): SettingsRoute {
 function parentRoute(route: SettingsRoute): SettingsRoute | null {
   switch (route.top) {
     case 'appearance':
+    case 'privacy':
     case 'backup':
       return null
     case 'personalization':
@@ -160,6 +166,7 @@ function parseSettingsTarget(target: string): SettingsRoute | null {
   if (target === 'models:add') return { top: 'models', page: 'add' }
   if (target === 'models') return { top: 'models', page: 'overview' }
   if (target === 'tools') return { top: 'tools', page: 'overview' }
+  if (target === 'privacy') return { top: 'privacy', page: 'overview' }
   if (target === 'backup') return { top: 'backup', page: 'overview' }
   if (target === 'tools:providers') return { top: 'tools', page: 'providers' }
   if (target === 'tools:web-search') return { top: 'tools', page: 'web-search' }
@@ -494,6 +501,8 @@ export function SettingsModal() {
         if (effectiveRoute.page === 'mcp-credentials') return '凭据管理'
         if (effectiveRoute.page === 'mcp-tools') return '已发现工具'
         return '工具与连接'
+      case 'privacy':
+        return '隐私与离线'
       case 'backup':
         return '数据与备份'
     }
@@ -809,6 +818,8 @@ export function SettingsModal() {
                 {effectiveRoute.top === 'tools' && effectiveRoute.page === 'mcp-tools' && activeServer && (
                   <McpToolsPage server={activeServer} onUpdated={upsertMcpServer} />
                 )}
+
+                {effectiveRoute.top === 'privacy' && <PrivacySettings />}
 
                 {effectiveRoute.top === 'backup' && (
                   <BackupSettings

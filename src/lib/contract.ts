@@ -245,6 +245,8 @@ export interface RuntimePreferences {
   globalInstructions: string
   contextBudgetTokens: number | null
   defaultModelId: string | null
+  manualModelId?: string | null
+  strictOffline?: boolean
   toolsEnabled: boolean
   allowedTools: string[]
   artifactEnabled: boolean
@@ -262,6 +264,9 @@ export interface RuntimePreferencesPatch {
   clearContextBudget?: boolean
   defaultModelId?: string | null
   clearDefaultModel?: boolean
+  manualModelId?: string | null
+  clearManualModel?: boolean
+  strictOffline?: boolean
   toolsEnabled?: boolean
   allowedTools?: string[]
   artifactEnabled?: boolean
@@ -272,6 +277,17 @@ export interface RuntimePreferencesPatch {
   clearDefaultSearchProvider?: boolean
   reasoningSummaryMode?: ReasoningSummaryMode
   styleProfile?: StyleProfile
+}
+
+export interface OutboundAuditEntry {
+  id: string
+  timestamp: number
+  destination: string
+  category: string
+  bytes: number
+  outcome: string
+  conversationId?: string | null
+  requestId?: string | null
 }
 
 export interface Conversation {

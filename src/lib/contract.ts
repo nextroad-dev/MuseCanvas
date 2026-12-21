@@ -2307,6 +2307,191 @@ export interface SlidesExportOptions {
   fontMap: Record<string, string>
 }
 
+// ---------------------------------------------------------------- Project Platform, Transfer, Custom Types & Opt-in Sync (F01-F08)
+
+export interface BoardTransform {
+  x: number
+  y: number
+  scale: number
+}
+
+export interface BoardNode {
+  id: string
+  kind: 'note' | 'asset' | 'artifact'
+  label: string
+  x: number
+  y: number
+  width: number
+  height: number
+  refId?: string | null
+}
+
+export interface BoardEdge {
+  id: string
+  fromId: string
+  toId: string
+  label?: string | null
+}
+
+export interface ProjectBoardState {
+  projectId: string
+  nodes: BoardNode[]
+  edges: BoardEdge[]
+  transform: BoardTransform
+  updatedAt?: number
+}
+
+export interface ProjectBoardSelectionPayload {
+  projectId: string
+  selection: string[]
+  previewItems: BoardNode[]
+  consentRequired: boolean
+}
+
+export interface DependencyImpactPreview {
+  fromVersion: string
+  toVersion: string
+  affectedIds: string[]
+  cycleDetected: boolean
+  warnings?: string[]
+}
+
+export interface DependencyUpdateInput {
+  artifactId: string
+  fromVersion: string
+  toVersion: string
+  updateSet: string[]
+  simulateFailId?: string | null
+}
+
+export interface DependencyUpdateResult {
+  updatedIds: string[]
+  staleIds: string[]
+  preservedOldPointers: string[]
+}
+
+export interface WorkflowParamDef {
+  key: string
+  label: string
+  required: boolean
+  defaultValue?: string | null
+}
+
+export interface WorkflowStepDef {
+  id: string
+  title: string
+  toolName?: string | null
+}
+
+export interface ProjectWorkflow {
+  id: string
+  projectId?: string | null
+  name: string
+  steps: WorkflowStepDef[]
+  params: WorkflowParamDef[]
+  createdAt: number
+  updatedAt: number
+}
+
+export interface WorkflowRunInput {
+  workflowId: string
+  inputRefs: string[]
+  paramValues: Record<string, string>
+  toolAuthorized: boolean
+}
+
+export interface WorkflowRunState {
+  runId: string
+  workflowId: string
+  status: string
+  completedStepIds: string[]
+  checkpoint?: string | null
+  outputs: Record<string, unknown>
+}
+
+export interface StorageBlobEntry {
+  hash: string
+  refCount: number
+  bytes: number
+  projectIds: string[]
+}
+
+export interface BackupRetentionPolicy {
+  retention: number
+  keepLatest: boolean
+}
+
+export interface StorageCleanupPreview {
+  previewId: string
+  reclaimableBytes: number
+  quarantinedHashes: string[]
+  committed: boolean
+}
+
+export interface ProjectTransferManifest {
+  schemaVersion: number
+  projectId: string
+  projectName: string
+  checksums: Record<string, string>
+  counts: Record<string, number>
+  excludedCategories: string[]
+}
+
+export interface ProjectTransferImportResult {
+  manifest: ProjectTransferManifest
+  idMap: Record<string, string>
+  importedProjectId: string
+  remappedForCollision: boolean
+}
+
+export interface CustomArtifactTypeDefinition {
+  typeKey: string
+  schemaVersion: number
+  renderer: Record<string, unknown>
+  exportModes: string[]
+  active?: boolean
+}
+
+export interface SyncConfig {
+  enabled: boolean
+  endpoint?: string | null
+  projectIds: string[]
+  pairedDeviceId?: string | null
+}
+
+export interface SyncScopePreview {
+  projectId: string
+  includedVersions: string[]
+  includedAssets: string[]
+  includedBoard: boolean
+  excludedCategories: string[]
+  missingDependencies: string[]
+}
+
+export interface SyncConflictEntry {
+  objectId: string
+  localVersion: string
+  remoteVersion: string
+  keptBoth: boolean
+}
+
+export interface SyncTombstone {
+  id: string
+  projectId: string
+  objectId: string
+  deletedAt: number
+  remoteConfirmed: boolean
+  receiptId?: string | null
+}
+
+export interface SyncState {
+  cursor: string
+  tombstones: SyncTombstone[]
+  conflicts: SyncConflictEntry[]
+  pausedOffline: boolean
+  syncedObjects: number
+}
+
 export function isAppError(e: unknown): e is AppError {
   return typeof e === 'object' && e !== null && 'kind' in e && 'message' in e
 }

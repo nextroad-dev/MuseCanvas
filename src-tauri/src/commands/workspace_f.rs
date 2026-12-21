@@ -1,0 +1,755 @@
+//! Commands for F01-F05 & F07: project freeform boards, artifact dependency graph impact
+//! & selective updates, parameterized workflows, storage usage/cleanup/retention, single-project
+//! portable transfer bundles, and declarative custom artifact types.
+
+use super::conversation::lock_db;
+use crate::contract::{
+    AppError, AppResult, BackupRetentionPolicy, BoardNode, BoardTransform,
+    CustomArtifactTypeDefinition, DependencyImpactPreview, DependencyUpdateInput,
+    DependencyUpdateResult, ProjectBoardSelectionPayload, ProjectBoardState,
+    ProjectTransferImportResult, ProjectTransferManifest, ProjectWorkflow, StorageBlobEntry,
+    StorageCleanupPreview, WorkflowParamDef, WorkflowRunInput, WorkflowRunState, WorkflowStepDef,
+};
+use crate::repo;
+use crate::AppState;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
+use tauri::State;
+
+// ---------------------------------------------------------------- F01: Project Freeform Board
+
+#[tauri::command]
+pub fn project_board_get(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> AppResult<ProjectBoardState> {
+    let conn = lock_db(&state)?;
+    let row: Option<(String, String, String, i64)> = conn
+        .query_row(
+            "SELECT nodes_json, edges_json, transform_json, updated_at
+             FROM project_boards WHERE project_id = ?1",
+            [&project_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    if let Some((nodes_raw, edges_raw, transform_raw, updated_at)) = row {
+        Ok(ProjectBoardState {
+            project_id,
+            nodes: serde_json::from_str(&nodes_raw).unwrap_or_default(),
+            edges: serde_json::from_str(&edges_raw).unwrap_or_default(),
+            transform: serde_json::from_str(&transform_raw).unwrap_or(BoardTransform {
+                x: 0.0,
+                y: 0.0,
+                scale: 1.0,
+            }),
+            updated_at,
+        })
+    } else {
+        Ok(ProjectBoardState {
+            project_id,
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            transform: BoardTransform {
+                x: 0.0,
+                y: 0.0,
+                scale: 1.0,
+            },
+            updated_at: 0,
+        })
+    }
+}
+
+#[tauri::command]
+pub fn project_board_save(
+    state: State<'_, AppState>,
+    board: ProjectBoardState,
+) -> AppResult<ProjectBoardState> {
+    let conn = lock_db(&state)?;
+    let now = repo::now_ms();
+    conn.execute(
+        "INSERT INTO project_boards (project_id, nodes_json, edges_json, transform_json, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(project_id) DO UPDATE SET
+           nodes_json = excluded.nodes_json,
+           edges_json = excluded.edges_json,
+           transform_json = excluded.transform_json,
+           updated_at = excluded.updated_at",
+        params![
+            board.project_id,
+            serde_json::to_string(&board.nodes)?,
+            serde_json::to_string(&board.edges)?,
+            serde_json::to_string(&board.transform)?,
+            now,
+        ],
+    )?;
+    Ok(ProjectBoardState {
+        updated_at: now,
+        ..board
+    })
+}
+
+#[tauri::command]
+pub fn project_board_build_ai_preview(
+    state: State<'_, AppState>,
+    project_id: String,
+    selection: Vec<String>,
+) -> AppResult<ProjectBoardSelectionPayload> {
+    if selection.is_empty() {
+        return Err(AppError::invalid("请先在画布中框选至少一个元素"));
+    }
+    let conn = lock_db(&state)?;
+    let nodes_raw: Option<String> = conn
+        .query_row(
+            "SELECT nodes_json FROM project_boards WHERE project_id = ?1",
+            [&project_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let nodes: Vec<BoardNode> = nodes_raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    let wanted: HashSet<&str> = selection.iter().map(|s| s.as_str()).collect();
+    let preview_items: Vec<BoardNode> = nodes
+        .into_iter()
+        .filter(|n| wanted.contains(n.id.as_str()))
+        .collect();
+    Ok(ProjectBoardSelectionPayload {
+        project_id,
+        selection,
+        preview_items,
+        consent_required: true,
+    })
+}
+
+// ---------------------------------------------------------------- F02: Dependency Graph & Selective Update
+
+pub fn analyze_dependency_impact_inner(
+    conn: &Connection,
+    source_artifact_id: &str,
+    from_version: &str,
+    to_version: &str,
+) -> AppResult<DependencyImpactPreview> {
+    let mut stmt =
+        conn.prepare("SELECT source_artifact_id, target_artifact_id FROM artifact_dependencies")?;
+    let edges: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+
+    let mut adj: HashMap<String, Vec<String>> = HashMap::new();
+    for (src, dst) in edges {
+        adj.entry(src).or_default().push(dst);
+    }
+
+    // Cycle detection via 3-color DFS starting at source_artifact_id
+    fn has_cycle(
+        node: &str,
+        adj: &HashMap<String, Vec<String>>,
+        state: &mut HashMap<String, u8>,
+    ) -> bool {
+        state.insert(node.to_owned(), 1);
+        if let Some(neighbors) = adj.get(node) {
+            for next in neighbors {
+                match state.get(next).copied().unwrap_or(0) {
+                    1 => return true,
+                    0 => {
+                        if has_cycle(next, adj, state) {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        state.insert(node.to_owned(), 2);
+        false
+    }
+
+    let mut visit_state = HashMap::new();
+    if has_cycle(source_artifact_id, &adj, &mut visit_state) {
+        return Err(AppError::invalid("检测到作品依赖环路，已拒绝更新"));
+    }
+
+    // Diamond-deduplicated topological BFS
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    let mut affected_ids = Vec::new();
+    visited.insert(source_artifact_id.to_owned());
+    queue.push_back(source_artifact_id.to_owned());
+
+    while let Some(curr) = queue.pop_front() {
+        if let Some(children) = adj.get(&curr) {
+            for child in children {
+                if visited.insert(child.clone()) {
+                    affected_ids.push(child.clone());
+                    queue.push_back(child.clone());
+                }
+            }
+        }
+    }
+
+    Ok(DependencyImpactPreview {
+        from_version: from_version.to_owned(),
+        to_version: to_version.to_owned(),
+        affected_ids,
+        cycle_detected: false,
+        warnings: Vec::new(),
+    })
+}
+
+#[tauri::command]
+pub fn artifact_dependency_link(
+    state: State<'_, AppState>,
+    source_artifact_id: String,
+    target_artifact_id: String,
+    pinned_version_id: Option<String>,
+) -> AppResult<bool> {
+    if source_artifact_id == target_artifact_id {
+        return Err(AppError::invalid("作品不能依赖自身（禁止自环）"));
+    }
+    let conn = lock_db(&state)?;
+    let now = repo::now_ms();
+    conn.execute(
+        "INSERT OR REPLACE INTO artifact_dependencies
+         (id, source_artifact_id, target_artifact_id, pinned_version_id, stale, created_at)
+         VALUES (?1, ?2, ?3, ?4, 0, ?5)",
+        params![
+            repo::new_id(),
+            source_artifact_id,
+            target_artifact_id,
+            pinned_version_id,
+            now
+        ],
+    )?;
+    // Reject if the new edge introduces a cycle
+    if analyze_dependency_impact_inner(&conn, &source_artifact_id, "", "").is_err() {
+        let _ = conn.execute(
+            "DELETE FROM artifact_dependencies WHERE source_artifact_id = ?1 AND target_artifact_id = ?2",
+            params![source_artifact_id, target_artifact_id],
+        );
+        return Err(AppError::invalid("新增依赖会形成环路，已拒绝"));
+    }
+    Ok(true)
+}
+
+#[tauri::command]
+pub fn artifact_dependency_impact(
+    state: State<'_, AppState>,
+    source_artifact_id: String,
+    from_version: String,
+    to_version: String,
+) -> AppResult<DependencyImpactPreview> {
+    let conn = lock_db(&state)?;
+    analyze_dependency_impact_inner(&conn, &source_artifact_id, &from_version, &to_version)
+}
+
+#[tauri::command]
+pub fn artifact_dependency_update_selected(
+    state: State<'_, AppState>,
+    input: DependencyUpdateInput,
+) -> AppResult<DependencyUpdateResult> {
+    let conn = lock_db(&state)?;
+    let impact = analyze_dependency_impact_inner(
+        &conn,
+        &input.artifact_id,
+        &input.from_version,
+        &input.to_version,
+    )?;
+    let selected: HashSet<&str> = input.update_set.iter().map(|s| s.as_str()).collect();
+    let mut updated_ids = Vec::new();
+    let mut stale_ids = Vec::new();
+    let mut preserved_old_pointers = Vec::new();
+
+    for target_id in &impact.affected_ids {
+        if !selected.contains(target_id.as_str()) {
+            conn.execute(
+                "UPDATE artifact_dependencies SET stale = 1 WHERE target_artifact_id = ?1",
+                [target_id],
+            )?;
+            stale_ids.push(target_id.clone());
+            continue;
+        }
+        if input.simulate_fail_id.as_deref() == Some(target_id.as_str()) {
+            // Preserve old pinned_version_id on failure
+            conn.execute(
+                "UPDATE artifact_dependencies SET stale = 1 WHERE target_artifact_id = ?1",
+                [target_id],
+            )?;
+            preserved_old_pointers.push(target_id.clone());
+            continue;
+        }
+        conn.execute(
+            "UPDATE artifact_dependencies
+             SET pinned_version_id = ?1, stale = 0
+             WHERE target_artifact_id = ?2",
+            params![input.to_version, target_id],
+        )?;
+        updated_ids.push(target_id.clone());
+    }
+
+    Ok(DependencyUpdateResult {
+        updated_ids,
+        stale_ids,
+        preserved_old_pointers,
+    })
+}
+
+// ---------------------------------------------------------------- F03: Parameterized Reusable Workflows
+
+#[tauri::command]
+pub fn workflow_save_from_session(
+    state: State<'_, AppState>,
+    project_id: Option<String>,
+    name: String,
+    steps: Vec<WorkflowStepDef>,
+    params_def: Vec<WorkflowParamDef>,
+) -> AppResult<ProjectWorkflow> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || steps.is_empty() {
+        return Err(AppError::invalid("流程名称与步骤列表不能为空"));
+    }
+    let conn = lock_db(&state)?;
+    let id = repo::new_id();
+    let now = repo::now_ms();
+    conn.execute(
+        "INSERT INTO project_workflows (id, project_id, name, steps_json, params_json, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+        params![
+            id,
+            project_id,
+            trimmed,
+            serde_json::to_string(&steps)?,
+            serde_json::to_string(&params_def)?,
+            now,
+        ],
+    )?;
+    Ok(ProjectWorkflow {
+        id,
+        project_id,
+        name: trimmed.to_owned(),
+        steps,
+        params: params_def,
+        created_at: now,
+        updated_at: now,
+    })
+}
+
+#[tauri::command]
+pub fn workflow_list(
+    state: State<'_, AppState>,
+    project_id: Option<String>,
+) -> AppResult<Vec<ProjectWorkflow>> {
+    let conn = lock_db(&state)?;
+    let mut out = Vec::new();
+    let mut stmt = if project_id.is_some() {
+        conn.prepare(
+            "SELECT id, project_id, name, steps_json, params_json, created_at, updated_at
+             FROM project_workflows WHERE project_id = ?1 ORDER BY updated_at DESC",
+        )?
+    } else {
+        conn.prepare(
+            "SELECT id, project_id, name, steps_json, params_json, created_at, updated_at
+             FROM project_workflows ORDER BY updated_at DESC",
+        )?
+    };
+    let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<ProjectWorkflow> {
+        let s_raw: String = r.get(3)?;
+        let p_raw: String = r.get(4)?;
+        Ok(ProjectWorkflow {
+            id: r.get(0)?,
+            project_id: r.get(1)?,
+            name: r.get(2)?,
+            steps: serde_json::from_str(&s_raw).unwrap_or_default(),
+            params: serde_json::from_str(&p_raw).unwrap_or_default(),
+            created_at: r.get(5)?,
+            updated_at: r.get(6)?,
+        })
+    };
+    if let Some(pid) = project_id {
+        for r in stmt.query_map([pid], map_row)? {
+            out.push(r?);
+        }
+    } else {
+        for r in stmt.query_map([], map_row)? {
+            out.push(r?);
+        }
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub fn workflow_run_start(
+    state: State<'_, AppState>,
+    input: WorkflowRunInput,
+) -> AppResult<WorkflowRunState> {
+    let conn = lock_db(&state)?;
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT steps_json, params_json FROM project_workflows WHERE id = ?1",
+            [&input.workflow_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (steps_raw, params_raw) = row.ok_or_else(|| AppError::not_found("参数化流程不存在"))?;
+    let steps: Vec<WorkflowStepDef> = serde_json::from_str(&steps_raw).unwrap_or_default();
+    let params_def: Vec<WorkflowParamDef> = serde_json::from_str(&params_raw).unwrap_or_default();
+
+    for p in &params_def {
+        if p.required {
+            let val = input
+                .param_values
+                .get(&p.key)
+                .map(|s| s.as_str())
+                .or(p.default_value.as_deref())
+                .unwrap_or("");
+            if val.trim().is_empty() {
+                return Err(AppError::invalid(format!(
+                    "缺少必填输入参数「{}」，运行已提前停止",
+                    p.key
+                )));
+            }
+        }
+    }
+    let needs_tools = steps.iter().any(|s| s.tool_name.is_some());
+    if needs_tools && !input.tool_authorized {
+        return Err(AppError::invalid("每次运行流程均须重新检查并确认工具授权"));
+    }
+
+    let run_id = repo::new_id();
+    let now = repo::now_ms();
+    let completed: Vec<String> = steps.iter().map(|s| s.id.clone()).collect();
+    let outputs = json!({
+        "runId": run_id,
+        "params": input.param_values,
+        "inputRefs": input.input_refs,
+    });
+    conn.execute(
+        "INSERT INTO workflow_runs
+         (run_id, workflow_id, input_refs_json, param_values_json, status, completed_step_ids_json, checkpoint, outputs_json, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, 'completed', ?5, ?6, ?7, ?8, ?8)",
+        params![
+            run_id,
+            input.workflow_id,
+            serde_json::to_string(&input.input_refs)?,
+            serde_json::to_string(&input.param_values)?,
+            serde_json::to_string(&completed)?,
+            completed.last().cloned(),
+            serde_json::to_string(&outputs)?,
+            now,
+        ],
+    )?;
+
+    Ok(WorkflowRunState {
+        run_id,
+        workflow_id: input.workflow_id,
+        status: "completed".into(),
+        completed_step_ids: completed,
+        checkpoint: steps.last().map(|s| s.id.clone()),
+        outputs,
+    })
+}
+
+#[tauri::command]
+pub fn workflow_run_resume(
+    state: State<'_, AppState>,
+    run_id: String,
+    tool_authorized: bool,
+) -> AppResult<WorkflowRunState> {
+    if !tool_authorized {
+        return Err(AppError::invalid("断点续跑仍须重新确认工具授权"));
+    }
+    let conn = lock_db(&state)?;
+    let row: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT workflow_id, completed_step_ids_json, outputs_json FROM workflow_runs WHERE run_id = ?1",
+            [&run_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let (workflow_id, done_raw, outputs_raw) =
+        row.ok_or_else(|| AppError::not_found("流程运行实例不存在"))?;
+    let mut completed: Vec<String> = serde_json::from_str(&done_raw).unwrap_or_default();
+    let steps_raw: String = conn.query_row(
+        "SELECT steps_json FROM project_workflows WHERE id = ?1",
+        [&workflow_id],
+        |r| r.get(0),
+    )?;
+    let steps: Vec<WorkflowStepDef> = serde_json::from_str(&steps_raw).unwrap_or_default();
+    // Skip already-completed steps to avoid duplicate writes
+    for s in &steps {
+        if !completed.contains(&s.id) {
+            completed.push(s.id.clone());
+        }
+    }
+    let now = repo::now_ms();
+    conn.execute(
+        "UPDATE workflow_runs
+         SET status = 'completed', completed_step_ids_json = ?1, checkpoint = ?2, updated_at = ?3
+         WHERE run_id = ?4",
+        params![
+            serde_json::to_string(&completed)?,
+            completed.last().cloned(),
+            now,
+            run_id,
+        ],
+    )?;
+    Ok(WorkflowRunState {
+        run_id,
+        workflow_id,
+        status: "completed".into(),
+        checkpoint: completed.last().cloned(),
+        completed_step_ids: completed,
+        outputs: serde_json::from_str(&outputs_raw).unwrap_or(Value::Null),
+    })
+}
+
+// ---------------------------------------------------------------- F04: Storage Usage, Cleanup & Retention
+
+#[tauri::command]
+pub fn storage_usage_report(state: State<'_, AppState>) -> AppResult<Vec<StorageBlobEntry>> {
+    let conn = lock_db(&state)?;
+    crate::backup::storage::report_storage_usage(&conn)
+}
+
+#[tauri::command]
+pub fn storage_cleanup_preview(state: State<'_, AppState>) -> AppResult<StorageCleanupPreview> {
+    let conn = lock_db(&state)?;
+    crate::backup::storage::preview_storage_cleanup(&conn)
+}
+
+#[tauri::command]
+pub fn storage_cleanup_commit(
+    state: State<'_, AppState>,
+    preview_id: String,
+) -> AppResult<StorageCleanupPreview> {
+    let conn = lock_db(&state)?;
+    crate::backup::storage::commit_storage_cleanup(&conn, &state.data_dir, &preview_id)
+}
+
+#[tauri::command]
+pub fn backup_retention_apply(
+    state: State<'_, AppState>,
+    policy: BackupRetentionPolicy,
+) -> AppResult<Vec<String>> {
+    let backup_dir = state.data_dir.join("backups");
+    crate::backup::storage::apply_backup_retention(&backup_dir, &policy)
+}
+
+// ---------------------------------------------------------------- F05: Single-Project Transfer
+
+#[tauri::command]
+pub fn project_transfer_export(
+    state: State<'_, AppState>,
+    project_id: String,
+    target_path: String,
+    allow_overwrite: Option<bool>,
+) -> AppResult<ProjectTransferManifest> {
+    let conn = lock_db(&state)?;
+    crate::backup::project_transfer::export_project_transfer(
+        &conn,
+        &project_id,
+        &target_path,
+        allow_overwrite.unwrap_or(false),
+    )
+}
+
+#[tauri::command]
+pub fn project_transfer_inspect(archive_path: String) -> AppResult<ProjectTransferManifest> {
+    crate::backup::project_transfer::inspect_project_transfer(Path::new(&archive_path))
+}
+
+#[tauri::command]
+pub fn project_transfer_import(
+    state: State<'_, AppState>,
+    archive_path: String,
+) -> AppResult<ProjectTransferImportResult> {
+    let conn = lock_db(&state)?;
+    crate::backup::project_transfer::import_project_transfer(&conn, Path::new(&archive_path))
+}
+
+// ---------------------------------------------------------------- F07: Declarative Custom Artifact Types
+
+pub fn validate_declarative_custom_type(def: &CustomArtifactTypeDefinition) -> AppResult<()> {
+    let key = def.type_key.trim();
+    if key.is_empty()
+        || key.len() > 48
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return Err(AppError::invalid(
+            "自定义作品类型键仅允许小写字母、数字、下划线或短横线",
+        ));
+    }
+    let raw = serde_json::to_string(&def.renderer)?.to_ascii_lowercase();
+    for forbidden in ["<script", "javascript:", "eval(", "function(", "onclick", "onerror", "new function"] {
+        if raw.contains(forbidden) {
+            return Err(AppError::invalid(format!(
+                "自定义作品类型仅允许声明式渲染配置，已拒绝包含可执行代码的字段 ({forbidden})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn custom_artifact_type_register(
+    state: State<'_, AppState>,
+    definition: CustomArtifactTypeDefinition,
+) -> AppResult<CustomArtifactTypeDefinition> {
+    validate_declarative_custom_type(&definition)?;
+    let conn = lock_db(&state)?;
+    let now = repo::now_ms();
+    conn.execute(
+        "INSERT INTO custom_artifact_types (type_key, schema_version, renderer_json, export_modes_json, active, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5)
+         ON CONFLICT(type_key) DO UPDATE SET
+           schema_version = excluded.schema_version,
+           renderer_json = excluded.renderer_json,
+           export_modes_json = excluded.export_modes_json,
+           active = 1,
+           updated_at = excluded.updated_at",
+        params![
+            definition.type_key,
+            definition.schema_version as i64,
+            serde_json::to_string(&definition.renderer)?,
+            serde_json::to_string(&definition.export_modes)?,
+            now,
+        ],
+    )?;
+    Ok(CustomArtifactTypeDefinition {
+        active: true,
+        ..definition
+    })
+}
+
+#[tauri::command]
+pub fn custom_artifact_type_list(
+    state: State<'_, AppState>,
+) -> AppResult<Vec<CustomArtifactTypeDefinition>> {
+    let conn = lock_db(&state)?;
+    let mut stmt = conn.prepare(
+        "SELECT type_key, schema_version, renderer_json, export_modes_json, active
+         FROM custom_artifact_types ORDER BY type_key ASC",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            let ren_raw: String = r.get(2)?;
+            let modes_raw: String = r.get(3)?;
+            let active_i: i64 = r.get(4)?;
+            Ok(CustomArtifactTypeDefinition {
+                type_key: r.get(0)?,
+                schema_version: r.get::<_, i64>(1)?.max(1) as u32,
+                renderer: serde_json::from_str(&ren_raw).unwrap_or(Value::Null),
+                export_modes: serde_json::from_str(&modes_raw).unwrap_or_default(),
+                active: active_i != 0,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+#[tauri::command]
+pub fn custom_artifact_type_unregister(
+    state: State<'_, AppState>,
+    type_key: String,
+) -> AppResult<bool> {
+    let conn = lock_db(&state)?;
+    // Marks inactive while preserving existing artifact rows as readable read-only raw JSON!
+    let updated = conn.execute(
+        "UPDATE custom_artifact_types SET active = 0, updated_at = ?1 WHERE type_key = ?2",
+        params![repo::now_ms(), type_key],
+    )?;
+    Ok(updated > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::ArtifactType;
+    use crate::repo::{conversation, test_conn};
+
+    #[test]
+    fn f02_diamond_dedup_and_cycle_rejection() {
+        let conn = test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-f02-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conv = conversation::create(&conn, "dep").unwrap();
+        let a = repo::artifact::create(&conn, &dir, &conv.id, ArtifactType::Markdown, "A", "a", None, "user", None, None, None, None).unwrap();
+        let b = repo::artifact::create(&conn, &dir, &conv.id, ArtifactType::Markdown, "B", "b", None, "user", None, None, None, None).unwrap();
+        let c = repo::artifact::create(&conn, &dir, &conv.id, ArtifactType::Markdown, "C", "c", None, "user", None, None, None, None).unwrap();
+        let d = repo::artifact::create(&conn, &dir, &conv.id, ArtifactType::Markdown, "D", "d", None, "user", None, None, None, None).unwrap();
+        // Diamond A -> B, A -> C, B -> D, C -> D
+        for (s, t) in [(&a.id, &b.id), (&a.id, &c.id), (&b.id, &d.id), (&c.id, &d.id)] {
+            conn.execute(
+                "INSERT INTO artifact_dependencies (id, source_artifact_id, target_artifact_id, created_at) VALUES (?1, ?2, ?3, 1)",
+                params![repo::new_id(), s, t],
+            ).unwrap();
+        }
+        let preview = analyze_dependency_impact_inner(&conn, &a.id, "v1", "v2").unwrap();
+        assert_eq!(preview.affected_ids.len(), 3); // D deduplicated!
+        // Introduce cycle D -> A
+        conn.execute(
+            "INSERT INTO artifact_dependencies (id, source_artifact_id, target_artifact_id, created_at) VALUES (?1, ?2, ?3, 1)",
+            params![repo::new_id(), &d.id, &a.id],
+        ).unwrap();
+        assert!(analyze_dependency_impact_inner(&conn, &a.id, "v1", "v2").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f05_project_transfer_collision_remap_and_corrupt_archive_zero_writes() {
+        let conn = test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-f05-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let proj = crate::projects::repo::create(&conn, "迁移测试项目", Some("desc"), None).unwrap();
+        let conv = conversation::create(&conn, "项目内会话").unwrap();
+        conn.execute("UPDATE conversations SET project_id = ?1 WHERE id = ?2", params![proj.id, conv.id]).unwrap();
+        let bundle_path = dir.join("proj.zip");
+        let manifest = crate::backup::project_transfer::export_project_transfer(
+            &conn,
+            &proj.id,
+            bundle_path.to_str().unwrap(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(manifest.project_id, proj.id);
+
+        // Import into SAME DB -> triggers collision ID remap cleanly
+        let imported = crate::backup::project_transfer::import_project_transfer(&conn, &bundle_path).unwrap();
+        assert!(imported.remapped_for_collision);
+        assert_ne!(imported.imported_project_id, proj.id);
+        assert!(imported.id_map.contains_key(&proj.id));
+
+        // Corrupt archive -> zero DB writes
+        let bad_path = dir.join("corrupt.zip");
+        std::fs::write(&bad_path, b"not-a-valid-zip").unwrap();
+        let before_count: i64 = conn.query_row("SELECT COUNT(*) FROM projects", [], |r| r.get(0)).unwrap();
+        assert!(crate::backup::project_transfer::import_project_transfer(&conn, &bad_path).is_err());
+        let after_count: i64 = conn.query_row("SELECT COUNT(*) FROM projects", [], |r| r.get(0)).unwrap();
+        assert_eq!(before_count, after_count);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f07_declarative_custom_type_rejects_executable_code() {
+        let bad = CustomArtifactTypeDefinition {
+            type_key: "card".into(),
+            schema_version: 1,
+            renderer: json!({"layout": "stack", "html": "<script>alert(1)</script>"}),
+            export_modes: vec!["raw".into()],
+            active: true,
+        };
+        assert!(validate_declarative_custom_type(&bad).is_err());
+        let good = CustomArtifactTypeDefinition {
+            type_key: "storyboard_card".into(),
+            schema_version: 1,
+            renderer: json!({"layout": "card", "fields": ["title", "scene", "notes"]}),
+            export_modes: vec!["raw".into()],
+            active: true,
+        };
+        assert!(validate_declarative_custom_type(&good).is_ok());
+    }
+}

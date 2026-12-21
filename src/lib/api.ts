@@ -40,6 +40,7 @@ import type {
   BackupExportResult,
   BackupPreview,
   BackupRestoreResult,
+  BackupRetentionPolicy,
   BackupSavePathSelection,
   CapabilityCatalogStatus,
   ChartDataBinding,
@@ -58,8 +59,12 @@ import type {
   ConversationBatchResult,
   ConversationPurgeInput,
   ConversationTask,
+  CustomArtifactTypeDefinition,
   CustomStylePack,
   CustomStylePackInput,
+  DependencyImpactPreview,
+  DependencyUpdateInput,
+  DependencyUpdateResult,
   ErrorKind,
   EvidenceClaimCheck,
   EvidenceRange,
@@ -106,6 +111,8 @@ import type {
   ParallelCompareRun,
   Project,
   ProjectAssetBinding,
+  ProjectBoardSelectionPayload,
+  ProjectBoardState,
   ProjectBrandDiffPreview,
   ProjectBrandProfile,
   ProjectDeleteImpact,
@@ -114,6 +121,9 @@ import type {
   ProjectInstructionRevision,
   ProjectStyleOverride,
   ProjectSummary,
+  ProjectTransferImportResult,
+  ProjectTransferManifest,
+  ProjectWorkflow,
   Provider,
   ProviderPatch,
   RedactedRequestPreview,
@@ -143,7 +153,18 @@ import type {
   SlidePageSpec,
   SlidesExportOptions,
   SourceRefreshPreview,
+  StorageBlobEntry,
+  StorageCleanupPreview,
+  SyncConfig,
+  SyncConflictEntry,
+  SyncScopePreview,
+  SyncState,
+  SyncTombstone,
   TaskRoutingRule,
+  WorkflowParamDef,
+  WorkflowRunInput,
+  WorkflowRunState,
+  WorkflowStepDef,
   SmartFilter,
   SourceBindingView,
   StylePackDeleteImpact,
@@ -1777,4 +1798,144 @@ export const artifactExportPptx = (
     targetPath,
     options,
     allowOverwrite,
+  })
+
+// ---- project board, dependencies, workflows, storage, transfer, custom types & sync (F01-F08)
+
+export const projectBoardGet = (projectId: string) =>
+  invoke<ProjectBoardState>('project_board_get', { projectId })
+
+export const projectBoardSave = (board: ProjectBoardState) =>
+  invoke<ProjectBoardState>('project_board_save', { board })
+
+export const projectBoardBuildAiPreview = (projectId: string, selection: string[]) =>
+  invoke<ProjectBoardSelectionPayload>('project_board_build_ai_preview', {
+    projectId,
+    selection,
+  })
+
+export const artifactDependencyLink = (
+  sourceArtifactId: string,
+  targetArtifactId: string,
+  pinnedVersionId: string | null = null,
+) =>
+  invoke<boolean>('artifact_dependency_link', {
+    sourceArtifactId,
+    targetArtifactId,
+    pinnedVersionId,
+  })
+
+export const artifactDependencyImpact = (
+  sourceArtifactId: string,
+  fromVersion: string,
+  toVersion: string,
+) =>
+  invoke<DependencyImpactPreview>('artifact_dependency_impact', {
+    sourceArtifactId,
+    fromVersion,
+    toVersion,
+  })
+
+export const artifactDependencyUpdateSelected = (input: DependencyUpdateInput) =>
+  invoke<DependencyUpdateResult>('artifact_dependency_update_selected', { input })
+
+export const workflowSaveFromSession = (
+  projectId: string | null,
+  name: string,
+  steps: WorkflowStepDef[],
+  paramsDef: WorkflowParamDef[],
+) =>
+  invoke<ProjectWorkflow>('workflow_save_from_session', {
+    projectId,
+    name,
+    steps,
+    paramsDef,
+  })
+
+export const workflowList = (projectId: string | null = null) =>
+  invoke<ProjectWorkflow[]>('workflow_list', { projectId })
+
+export const workflowRunStart = (input: WorkflowRunInput) =>
+  invoke<WorkflowRunState>('workflow_run_start', { input })
+
+export const workflowRunResume = (runId: string, toolAuthorized: boolean) =>
+  invoke<WorkflowRunState>('workflow_run_resume', { runId, toolAuthorized })
+
+export const storageUsageReport = () => invoke<StorageBlobEntry[]>('storage_usage_report')
+
+export const storageCleanupPreview = () =>
+  invoke<StorageCleanupPreview>('storage_cleanup_preview')
+
+export const storageCleanupCommit = (previewId: string) =>
+  invoke<StorageCleanupPreview>('storage_cleanup_commit', { previewId })
+
+export const backupRetentionApply = (policy: BackupRetentionPolicy) =>
+  invoke<string[]>('backup_retention_apply', { policy })
+
+export const projectTransferExport = (
+  projectId: string,
+  targetPath: string,
+  allowOverwrite = false,
+) =>
+  invoke<ProjectTransferManifest>('project_transfer_export', {
+    projectId,
+    targetPath,
+    allowOverwrite,
+  })
+
+export const projectTransferInspect = (archivePath: string) =>
+  invoke<ProjectTransferManifest>('project_transfer_inspect', { archivePath })
+
+export const projectTransferImport = (archivePath: string) =>
+  invoke<ProjectTransferImportResult>('project_transfer_import', { archivePath })
+
+export const customArtifactTypeRegister = (definition: CustomArtifactTypeDefinition) =>
+  invoke<CustomArtifactTypeDefinition>('custom_artifact_type_register', { definition })
+
+export const customArtifactTypeList = () =>
+  invoke<CustomArtifactTypeDefinition[]>('custom_artifact_type_list')
+
+export const customArtifactTypeUnregister = (typeKey: string) =>
+  invoke<boolean>('custom_artifact_type_unregister', { typeKey })
+
+export const syncConfigGet = () => invoke<SyncConfig>('sync_config_get')
+
+export const syncPreviewScope = (
+  projectId: string,
+  selectedVersionIds: string[],
+  includeBoard = true,
+) =>
+  invoke<SyncScopePreview>('sync_preview_scope', {
+    projectId,
+    selectedVersionIds,
+    includeBoard,
+  })
+
+export const syncEnable = (
+  endpoint: string,
+  projectIds: string[],
+  pairedDeviceId: string,
+) =>
+  invoke<SyncConfig>('sync_enable', {
+    endpoint,
+    projectIds,
+    pairedDeviceId,
+  })
+
+export const syncRunOnce = (simulatedRemoteConflicts: SyncConflictEntry[] | null = null) =>
+  invoke<SyncState>('sync_run_once', { simulatedRemoteConflicts })
+
+export const syncDisableAndRevoke = () => invoke<SyncConfig>('sync_disable_and_revoke')
+
+export const syncConfirmRemoteDelete = (
+  projectId: string,
+  objectId: string,
+  confirmed: boolean,
+  remoteReceiptId: string | null = null,
+) =>
+  invoke<SyncTombstone>('sync_confirm_remote_delete', {
+    projectId,
+    objectId,
+    confirmed,
+    remoteReceiptId,
   })

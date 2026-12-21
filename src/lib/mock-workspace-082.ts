@@ -10,6 +10,7 @@ import type {
   ArtifactProposalBatchDecisionResult,
   ArtifactRegionAnnotation,
   ArtifactTabLayout,
+  BackupRetentionPolicy,
   ChartDataBinding,
   ClaimVerifyInput,
   CompositionVisualPatch,
@@ -19,6 +20,10 @@ import type {
   ConversationBatchResult,
   ConversationPurgeInput,
   ConversationTask,
+  CustomArtifactTypeDefinition,
+  DependencyImpactPreview,
+  DependencyUpdateInput,
+  DependencyUpdateResult,
   ErrorKind,
   EvidenceClaimCheck,
   EvidenceRange,
@@ -34,8 +39,13 @@ import type {
   Message,
   ParallelCompareBranch,
   ParallelCompareRun,
+  ProjectBoardSelectionPayload,
+  ProjectBoardState,
   ProjectBrandDiffPreview,
   ProjectBrandProfile,
+  ProjectTransferImportResult,
+  ProjectTransferManifest,
+  ProjectWorkflow,
   RedactedRequestPreview,
   RegionAnnotationDraft,
   RoutingFallbackDecision,
@@ -51,12 +61,23 @@ import type {
   SlidesExportOptions,
   SmartFilter,
   SourceRefreshPreview,
+  StorageBlobEntry,
+  StorageCleanupPreview,
+  SyncConfig,
+  SyncConflictEntry,
+  SyncScopePreview,
+  SyncState,
+  SyncTombstone,
   TaskRoutingRule,
   TemplateRenderResult,
   TemplateSaveInput,
   VisualNodeOperation,
   WindowBounds,
   WindowWorkspaceState,
+  WorkflowParamDef,
+  WorkflowRunInput,
+  WorkflowRunState,
+  WorkflowStepDef,
 } from './contract'
 
 export interface Mock082Context {
@@ -83,6 +104,11 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
   let routingRules: TaskRoutingRule[] = []
   const compareRuns = new Map<string, ParallelCompareRun>()
   const refreshRecords = new Map<string, SourceRefreshPreview>()
+  const boards = new Map<string, ProjectBoardState>()
+  const workflows: ProjectWorkflow[] = []
+  const customTypes = new Map<string, CustomArtifactTypeDefinition>()
+  let syncConfig: SyncConfig = { enabled: false, endpoint: null, projectIds: [], pairedDeviceId: null }
+  const syncTombstones: SyncTombstone[] = []
 
   return {
     // ---- A08 shortcuts
@@ -1251,5 +1277,206 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
         sidecarPath: null,
         warnings: [],
       }, 10),
+
+    // ---- F01-F08 Project Board, Dependencies, Workflows, Storage, Transfer, Custom Types & Sync
+    projectBoardGet: (projectId: string): Promise<ProjectBoardState> =>
+      ctx.later(
+        boards.get(projectId) ?? {
+          projectId,
+          nodes: [],
+          edges: [],
+          transform: { x: 0, y: 0, scale: 1 },
+          updatedAt: 0,
+        },
+        10,
+      ),
+    projectBoardSave: (board: ProjectBoardState): Promise<ProjectBoardState> => {
+      const saved = { ...structuredClone(board), updatedAt: Date.now() }
+      boards.set(board.projectId, saved)
+      return ctx.later(structuredClone(saved), 10)
+    },
+    projectBoardBuildAiPreview: (
+      projectId: string,
+      selection: string[],
+    ): Promise<ProjectBoardSelectionPayload> => {
+      const board = boards.get(projectId)
+      const items = (board?.nodes ?? []).filter((n) => selection.includes(n.id))
+      return ctx.later({ projectId, selection, previewItems: items, consentRequired: true }, 10)
+    },
+    artifactDependencyLink: (
+      _sourceArtifactId: string,
+      _targetArtifactId: string,
+      _pinnedVersionId: string | null = null,
+    ) => ctx.later(true, 10),
+    artifactDependencyImpact: (
+      _sourceArtifactId: string,
+      fromVersion: string,
+      toVersion: string,
+    ): Promise<DependencyImpactPreview> =>
+      ctx.later({ fromVersion, toVersion, affectedIds: [], cycleDetected: false, warnings: [] }, 10),
+    artifactDependencyUpdateSelected: (
+      input: DependencyUpdateInput,
+    ): Promise<DependencyUpdateResult> =>
+      ctx.later({ updatedIds: input.updateSet, staleIds: [], preservedOldPointers: [] }, 10),
+    workflowSaveFromSession: (
+      projectId: string | null,
+      name: string,
+      steps: WorkflowStepDef[],
+      paramsDef: WorkflowParamDef[],
+    ): Promise<ProjectWorkflow> => {
+      const now = Date.now()
+      const wf: ProjectWorkflow = {
+        id: ctx.newId(),
+        projectId,
+        name,
+        steps,
+        params: paramsDef,
+        createdAt: now,
+        updatedAt: now,
+      }
+      workflows.unshift(wf)
+      return ctx.later(structuredClone(wf), 10)
+    },
+    workflowList: (projectId: string | null = null) =>
+      ctx.later(
+        projectId ? workflows.filter((w) => w.projectId === projectId) : structuredClone(workflows),
+        10,
+      ),
+    workflowRunStart: (input: WorkflowRunInput): Promise<WorkflowRunState> => {
+      if (!input.toolAuthorized) return ctx.fail(err('invalid', '运行流程前必须重新确认工具授权'))
+      return ctx.later({
+        runId: ctx.newId(),
+        workflowId: input.workflowId,
+        status: 'completed',
+        completedStepIds: ['step-1'],
+        checkpoint: 'step-1',
+        outputs: { params: input.paramValues },
+      }, 10)
+    },
+    workflowRunResume: (runId: string, toolAuthorized: boolean): Promise<WorkflowRunState> => {
+      if (!toolAuthorized) return ctx.fail(err('invalid', '续跑前须重新确认工具授权'))
+      return ctx.later({
+        runId,
+        workflowId: 'wf-1',
+        status: 'completed',
+        completedStepIds: ['step-1'],
+        checkpoint: 'step-1',
+        outputs: {},
+      }, 10)
+    },
+    storageUsageReport: (): Promise<StorageBlobEntry[]> => ctx.later([], 10),
+    storageCleanupPreview: (): Promise<StorageCleanupPreview> =>
+      ctx.later({
+        previewId: ctx.newId(),
+        reclaimableBytes: 0,
+        quarantinedHashes: [],
+        committed: false,
+      }, 10),
+    storageCleanupCommit: (previewId: string): Promise<StorageCleanupPreview> =>
+      ctx.later({ previewId, reclaimableBytes: 0, quarantinedHashes: [], committed: true }, 10),
+    backupRetentionApply: (_policy: BackupRetentionPolicy): Promise<string[]> => ctx.later([], 10),
+    projectTransferExport: (
+      projectId: string,
+      _targetPath: string,
+      _allowOverwrite = false,
+    ): Promise<ProjectTransferManifest> =>
+      ctx.later({
+        schemaVersion: 1,
+        projectId,
+        projectName: '项目导出',
+        checksums: { 'project.json': 'mock-sha256' },
+        counts: { conversations: 0, artifacts: 0 },
+        excludedCategories: ['credentials', 'oauthTokens'],
+      }, 10),
+    projectTransferInspect: (_archivePath: string): Promise<ProjectTransferManifest> =>
+      ctx.later({
+        schemaVersion: 1,
+        projectId: 'proj-1',
+        projectName: '项目迁移包',
+        checksums: { 'project.json': 'mock-sha256' },
+        counts: { conversations: 0, artifacts: 0 },
+        excludedCategories: ['credentials', 'oauthTokens'],
+      }, 10),
+    projectTransferImport: (_archivePath: string): Promise<ProjectTransferImportResult> =>
+      ctx.later({
+        manifest: {
+          schemaVersion: 1,
+          projectId: 'proj-1',
+          projectName: '项目迁移包',
+          checksums: { 'project.json': 'mock-sha256' },
+          counts: {},
+          excludedCategories: ['credentials'],
+        },
+        idMap: { 'proj-1': 'proj-imported' },
+        importedProjectId: 'proj-imported',
+        remappedForCollision: false,
+      }, 10),
+    customArtifactTypeRegister: (
+      definition: CustomArtifactTypeDefinition,
+    ): Promise<CustomArtifactTypeDefinition> => {
+      const saved = { ...structuredClone(definition), active: true }
+      customTypes.set(definition.typeKey, saved)
+      return ctx.later(structuredClone(saved), 10)
+    },
+    customArtifactTypeList: () => ctx.later([...customTypes.values()], 10),
+    customArtifactTypeUnregister: (typeKey: string) => {
+      const existing = customTypes.get(typeKey)
+      if (existing) customTypes.set(typeKey, { ...existing, active: false })
+      return ctx.later(Boolean(existing), 10)
+    },
+    syncConfigGet: () => ctx.later(structuredClone(syncConfig), 10),
+    syncPreviewScope: (
+      projectId: string,
+      selectedVersionIds: string[],
+      includeBoard = true,
+    ): Promise<SyncScopePreview> =>
+      ctx.later({
+        projectId,
+        includedVersions: selectedVersionIds,
+        includedAssets: [],
+        includedBoard: includeBoard,
+        excludedCategories: ['chatHistory', 'rawSources', 'credentials', 'userMemories'],
+        missingDependencies: [],
+      }, 10),
+    syncEnable: (
+      endpoint: string,
+      projectIds: string[],
+      pairedDeviceId: string,
+    ): Promise<SyncConfig> => {
+      syncConfig = { enabled: true, endpoint, projectIds, pairedDeviceId }
+      return ctx.later(structuredClone(syncConfig), 10)
+    },
+    syncRunOnce: (
+      simulatedRemoteConflicts: SyncConflictEntry[] | null = null,
+    ): Promise<SyncState> =>
+      ctx.later({
+        cursor: syncConfig.enabled ? `cur-${Date.now()}` : 'disabled',
+        tombstones: structuredClone(syncTombstones),
+        conflicts: (simulatedRemoteConflicts ?? []).map((c) => ({ ...c, keptBoth: true })),
+        pausedOffline: false,
+        syncedObjects: syncConfig.enabled ? syncConfig.projectIds.length : 0,
+      }, 10),
+    syncDisableAndRevoke: (): Promise<SyncConfig> => {
+      syncConfig = { enabled: false, endpoint: syncConfig.endpoint, projectIds: [], pairedDeviceId: null }
+      return ctx.later(structuredClone(syncConfig), 10)
+    },
+    syncConfirmRemoteDelete: (
+      projectId: string,
+      objectId: string,
+      confirmed: boolean,
+      remoteReceiptId: string | null = null,
+    ): Promise<SyncTombstone> => {
+      if (!confirmed) return ctx.fail(err('invalid', '远端删除需二次确认'))
+      const t: SyncTombstone = {
+        id: ctx.newId(),
+        projectId,
+        objectId,
+        deletedAt: Date.now(),
+        remoteConfirmed: Boolean(remoteReceiptId),
+        receiptId: remoteReceiptId,
+      }
+      syncTombstones.unshift(t)
+      return ctx.later(t, 10)
+    },
   }
 }

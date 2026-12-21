@@ -3628,6 +3628,261 @@ pub struct SlidesExportOptions {
     pub font_map: std::collections::BTreeMap<String, String>,
 }
 
+// ---------------------------------------------------------------- Project Platform, Transfer, Custom Types & Opt-in Sync (F01-F08)
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoardTransform {
+    pub x: f64,
+    pub y: f64,
+    pub scale: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoardNode {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    #[serde(default)]
+    pub ref_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoardEdge {
+    pub id: String,
+    pub from_id: String,
+    pub to_id: String,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectBoardState {
+    pub project_id: String,
+    pub nodes: Vec<BoardNode>,
+    pub edges: Vec<BoardEdge>,
+    pub transform: BoardTransform,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectBoardSelectionPayload {
+    pub project_id: String,
+    pub selection: Vec<String>,
+    pub preview_items: Vec<BoardNode>,
+    pub consent_required: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DependencyImpactPreview {
+    pub from_version: String,
+    pub to_version: String,
+    pub affected_ids: Vec<String>,
+    pub cycle_detected: bool,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DependencyUpdateInput {
+    pub artifact_id: String,
+    pub from_version: String,
+    pub to_version: String,
+    pub update_set: Vec<String>,
+    #[serde(default)]
+    pub simulate_fail_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DependencyUpdateResult {
+    pub updated_ids: Vec<String>,
+    pub stale_ids: Vec<String>,
+    pub preserved_old_pointers: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowParamDef {
+    pub key: String,
+    pub label: String,
+    pub required: bool,
+    #[serde(default)]
+    pub default_value: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowStepDef {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub tool_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectWorkflow {
+    pub id: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    pub name: String,
+    pub steps: Vec<WorkflowStepDef>,
+    pub params: Vec<WorkflowParamDef>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowRunInput {
+    pub workflow_id: String,
+    #[serde(default)]
+    pub input_refs: Vec<String>,
+    #[serde(default)]
+    pub param_values: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub tool_authorized: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowRunState {
+    pub run_id: String,
+    pub workflow_id: String,
+    pub status: String,
+    pub completed_step_ids: Vec<String>,
+    #[serde(default)]
+    pub checkpoint: Option<String>,
+    pub outputs: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageBlobEntry {
+    pub hash: String,
+    pub ref_count: u32,
+    pub bytes: u64,
+    #[serde(default)]
+    pub project_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupRetentionPolicy {
+    pub retention: u32,
+    pub keep_latest: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageCleanupPreview {
+    pub preview_id: String,
+    pub reclaimable_bytes: u64,
+    pub quarantined_hashes: Vec<String>,
+    pub committed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectTransferManifest {
+    pub schema_version: u32,
+    pub project_id: String,
+    pub project_name: String,
+    pub checksums: std::collections::BTreeMap<String, String>,
+    pub counts: std::collections::BTreeMap<String, u64>,
+    pub excluded_categories: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectTransferImportResult {
+    pub manifest: ProjectTransferManifest,
+    pub id_map: std::collections::BTreeMap<String, String>,
+    pub imported_project_id: String,
+    pub remapped_for_collision: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomArtifactTypeDefinition {
+    pub type_key: String,
+    pub schema_version: u32,
+    pub renderer: serde_json::Value,
+    pub export_modes: Vec<String>,
+    #[serde(default = "default_true_bool")]
+    pub active: bool,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncConfig {
+    pub enabled: bool,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub project_ids: Vec<String>,
+    #[serde(default)]
+    pub paired_device_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncScopePreview {
+    pub project_id: String,
+    pub included_versions: Vec<String>,
+    pub included_assets: Vec<String>,
+    pub included_board: bool,
+    pub excluded_categories: Vec<String>,
+    pub missing_dependencies: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncConflictEntry {
+    pub object_id: String,
+    pub local_version: String,
+    pub remote_version: String,
+    pub kept_both: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncTombstone {
+    pub id: String,
+    pub project_id: String,
+    pub object_id: String,
+    pub deleted_at: i64,
+    pub remote_confirmed: bool,
+    #[serde(default)]
+    pub receipt_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncState {
+    pub cursor: String,
+    pub tombstones: Vec<SyncTombstone>,
+    pub conflicts: Vec<SyncConflictEntry>,
+    pub paused_offline: bool,
+    pub synced_objects: u64,
+}
+
 // ---------------------------------------------------------------- credentials
 
 /// Secret storage keyed by provider id. Implementations: `credential::KeyringCredentialStore`

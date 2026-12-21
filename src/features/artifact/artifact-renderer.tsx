@@ -13,6 +13,7 @@ import { iconSize } from '@/components/ui/size'
 import type {
   ArtifactDocument,
   ArtifactEditTargetRef,
+  CustomArtifactTypeDefinition,
   IsolatedNodeSelection,
   SourceBindingView,
 } from '@/lib/contract'
@@ -76,6 +77,7 @@ export function verifyOverlayMessageNonce(nonce: string, expectedNonce: string):
 export interface ArtifactRendererProps {
   live?: boolean
   artifact: ArtifactDocument
+  customArtifactType?: CustomArtifactTypeDefinition | null
   onSelectTarget?: (targetRef: ArtifactEditTargetRef) => void
   selectedIsolatedNode?: IsolatedNodeSelection | null
   overlayNonce?: string | null
@@ -518,6 +520,7 @@ function SourcesFooter({
 export function ArtifactRenderer({
   live,
   artifact,
+  customArtifactType,
   onSelectTarget,
   selectedIsolatedNode,
   overlayNonce,
@@ -677,5 +680,31 @@ export function ArtifactRenderer({
       return withSourcesFooter(<SheetArtifactView artifact={artifact} />)
     case 'slides':
       return withSourcesFooter(<SlidesArtifactView artifact={artifact} />)
+    default: {
+      if (customArtifactType && customArtifactType.active !== false) {
+        return withSourcesFooter(
+          <div className="h-full overflow-auto bg-surface p-5 text-xs">
+            <div className="rounded-control border border-border bg-tonal/40 p-4">
+              <div className="font-medium text-foreground">
+                自定义声明式作品 · {customArtifactType.typeKey} (v{customArtifactType.schemaVersion})
+              </div>
+              <pre className="mt-2 overflow-auto font-mono whitespace-pre-wrap text-foreground">
+                {artifact.content}
+              </pre>
+            </div>
+          </div>,
+        )
+      }
+      return withSourcesFooter(
+        <div className="h-full overflow-auto bg-surface p-5 text-xs">
+          <div className="mb-2 text-muted-foreground">
+            只读原始数据降级视图（未注册或已卸载的自定义作品类型）
+          </div>
+          <pre className="m-0 overflow-auto rounded-control border border-border bg-tonal/40 p-3 font-mono whitespace-pre-wrap text-foreground">
+            {artifact.content}
+          </pre>
+        </div>,
+      )
+    }
   }
 }

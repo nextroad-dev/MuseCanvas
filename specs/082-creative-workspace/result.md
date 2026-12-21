@@ -241,3 +241,18 @@
   - `bun run build` → 退出码 `0`
   - `cargo test --lib "e01::" .. "e06::"` + `db::tests::migrations_apply` → 退出码 `0`（11 passed, 0 failed，含已知像素 RGBA 变换、CSV 透视与公式防护、单页重做哈希隔离及真实 PPTX 解压 XML 回读核验，零编译警告）
 - **下个断点**：批次 8（`F01–F05`、`F07–F08`：项目自由画布、依赖图影响与按需更新、参数化创作流程、空间统计去重清理与备份保留、单项目完整迁移重映射、声明式自定义作品类型、自选端到端加密跨设备同步）。
+
+### 批次 8：F01–F05、F07–F08（项目自由画布、依赖图影响更新、参数化流程、存储去重清理与保留、单项目完整迁移、声明式自定义作品类型、自选端到端加密跨设备同步）
+
+- **故事与动作**：`IF01`/`VF01`、`IF02`/`VF02`、`IF03`/`VF03`、`IF04`/`VF04`、`IF05`/`VF05`、`IF07`/`VF07`、`IF08`/`VF08`
+- **主要改动**：
+  - `src-tauri/migrations/0030_project_platform_and_sync_f01_f08.sql` + `src-tauri/src/db.rs`：新增 `project_boards`、`artifact_dependencies`、`project_workflows`、`workflow_runs`、`storage_cleanup_previews`、`custom_artifact_types`、`sync_projects`、`sync_cursors`、`sync_tombstones`（共 30 号向前迁移）。
+  - `src-tauri/src/backup/{storage.rs, project_transfer.rs, mod.rs}`、`src-tauri/src/commands/{workspace_f.rs, sync.rs, mod.rs}`、`src-tauri/src/contract.rs`、`src-tauri/src/lib.rs`：实现并注册全部 26 条 F-系列命令（自由画布世界坐标持久化与框选授权预览；依赖图菱形去重、环路报错与选择性按需更新/失败保留旧指针；参数化流程缺参即停、每次重检工具授权与断点续跑防重；跨项目去重存储报告、先隔离后提交清理与最近可恢复备份保留；单项目 ZIP 完整迁移与同 ID 重映射/损坏包零写入/排除凭据；声明式自定义作品类型白名单拒代码执行与卸载只读保留；默认关闭、仅限 HTTPS 端点、客户端 `ring::aead::AES_256_GCM` 加密、密钥仅入 `AppState.creds`、严格离线优先暂停、双端冲突保留双版、远端删除二次确认与回执核验）。
+  - 前端新增 `src/features/projects/{board,impact,workflow,transfer}.tsx`、`src/features/settings/{storage,sync}.tsx`，更新 `artifact-renderer.tsx`（声明式自定义类型与未注册只读降级）、`contract.ts`、`api.ts`、`mock-workspace-082.ts`。
+- **验证命令与结果**：
+  - `bun test tests/F01.test.ts .. tests/F08.test.ts` → 退出码 `0`（**18 pass / 0 fail / 127 expect() calls**）
+  - `bun run typecheck` → 退出码 `0`
+  - `bun run check:tokens` → 退出码 `0`（133 files scanned, 193 tokens loaded）
+  - `bun run build` → 退出码 `0`
+  - `cargo test --lib "f01::" .. "f08::"` + `workspace_f::tests` + `db::tests::migrations_apply` → 退出码 `0`（16 passed, 0 failed，含菱形依赖去重与环路拒绝、同 ID 重映射与损坏包零写入、声明式拒绝脚本、AES-256-GCM 加解密与篡改校验，零编译警告）
+- **下个断点**：全量 87 个前端测试 + 全量 Rust 单元测试 + 浏览器/原生构建验收与 `Q01` 汇总封版（`Q02` 留待独立新会话审查）。

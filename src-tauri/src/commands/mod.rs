@@ -26,8 +26,8 @@ pub mod window;
 pub mod workspace_b;
 pub mod workspace_c;
 pub mod workspace_d;
+pub mod workspace_f;
 pub mod image;
 pub mod sheet;
 pub mod slides;
-#[cfg(test)]
-mod sync;
+pub mod sync;

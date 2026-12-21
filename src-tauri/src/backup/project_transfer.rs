@@ -43,6 +43,109 @@ struct ProjectTransferBundle {
     message_sources: Vec<TransferMessageSource>,
     #[serde(default)]
     artifact_version_sources: Vec<TransferArtifactVersionSource>,
+    #[serde(default)]
+    message_mentions: Vec<TransferMessageMention>,
+    #[serde(default)]
+    project_brand: Option<TransferProjectBrand>,
+    #[serde(default)]
+    artifact_dependencies: Vec<TransferArtifactDependency>,
+    #[serde(default)]
+    instruction_revisions: Vec<TransferInstructionRevision>,
+    #[serde(default)]
+    conversation_tags: Vec<TransferConversationTag>,
+    #[serde(default)]
+    context_items: Vec<TransferContextItem>,
+    #[serde(default)]
+    context_summaries: Vec<TransferContextSummary>,
+    #[serde(default)]
+    region_annotations: Vec<TransferRegionAnnotation>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TransferMessageMention {
+    id: String,
+    conversation_id: String,
+    message_id: Option<String>,
+    kind: String,
+    target_id: String,
+    version_id: Option<String>,
+    scope: String,
+    excerpt_hash: String,
+    created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TransferProjectBrand {
+    palette_json: String,
+    font_refs_json: String,
+    asset_ids_json: String,
+    updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TransferArtifactDependency {
+    id: String,
+    source_artifact_id: String,
+    target_artifact_id: String,
+    pinned_version_id: Option<String>,
+    stale: bool,
+    created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TransferInstructionRevision {
+    id: String,
+    revision: i64,
+    content: String,
+    created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TransferConversationTag {
+    conversation_id: String,
+    tag: String,
+    created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TransferContextItem {
+    id: String,
+    conversation_id: String,
+    item_id: String,
+    item_kind: String,
+    pinned: bool,
+    excluded: bool,
+    token_estimate: i64,
+    updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TransferContextSummary {
+    conversation_id: String,
+    revision: i64,
+    summary_text: String,
+    previous_summary_text: Option<String>,
+    updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TransferRegionAnnotation {
+    id: String,
+    conversation_id: String,
+    artifact_id: String,
+    base_version_id: String,
+    region_json: String,
+    note: String,
+    status: String,
+    created_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,6 +167,8 @@ struct TransferMessage {
     status: String,
     parent_message_id: Option<String>,
     variant_id: Option<String>,
+    #[serde(default)]
+    favorite: bool,
     created_at: i64,
 }
 
@@ -255,7 +360,7 @@ pub fn export_project_transfer_with_data_dir(
 
     for c in &conversations {
         let mut m_stmt = conn.prepare(
-            "SELECT id, conversation_id, role, content, status, parent_message_id, variant_id, created_at
+            "SELECT id, conversation_id, role, content, status, parent_message_id, variant_id, COALESCE(favorite, 0), created_at
              FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC",
         )?;
         let m_rows: Vec<TransferMessage> = m_stmt
@@ -268,7 +373,8 @@ pub fn export_project_transfer_with_data_dir(
                     status: r.get(4)?,
                     parent_message_id: r.get(5)?,
                     variant_id: r.get(6)?,
-                    created_at: r.get(7)?,
+                    favorite: r.get::<_, i64>(7)? != 0,
+                    created_at: r.get(8)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -533,6 +639,174 @@ pub fn export_project_transfer_with_data_dir(
         })?
         .collect::<rusqlite::Result<_>>()?;
 
+    // Extra relational metadata: mentions, brands, dependencies, instructions, tags, context, annotations.
+    let mut message_mentions = Vec::new();
+    for c in &conversations {
+        let mut stmt = conn.prepare(
+            "SELECT id, conversation_id, message_id, kind, target_id, version_id, scope, excerpt_hash, created_at
+             FROM message_mentions WHERE conversation_id = ?1",
+        )?;
+        let rows: Vec<TransferMessageMention> = stmt
+            .query_map([&c.id], |r| {
+                Ok(TransferMessageMention {
+                    id: r.get(0)?,
+                    conversation_id: r.get(1)?,
+                    message_id: r.get(2)?,
+                    kind: r.get(3)?,
+                    target_id: r.get(4)?,
+                    version_id: r.get(5)?,
+                    scope: r.get(6)?,
+                    excerpt_hash: r.get(7)?,
+                    created_at: r.get(8)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        message_mentions.extend(rows);
+    }
+    let project_brand = conn
+        .query_row(
+            "SELECT palette_json, font_refs_json, asset_ids_json, updated_at
+             FROM project_brands WHERE project_id = ?1",
+            [project_id],
+            |r| {
+                Ok(TransferProjectBrand {
+                    palette_json: r.get(0)?,
+                    font_refs_json: r.get(1)?,
+                    asset_ids_json: r.get(2)?,
+                    updated_at: r.get(3)?,
+                })
+            },
+        )
+        .optional()?;
+    let exported_artifact_ids: HashSet<String> = artifacts.iter().map(|a| a.id.clone()).collect();
+    let mut artifact_dependencies = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, source_artifact_id, target_artifact_id, pinned_version_id, stale, created_at
+             FROM artifact_dependencies",
+        )?;
+        let rows: Vec<TransferArtifactDependency> = stmt
+            .query_map([], |r| {
+                Ok(TransferArtifactDependency {
+                    id: r.get(0)?,
+                    source_artifact_id: r.get(1)?,
+                    target_artifact_id: r.get(2)?,
+                    pinned_version_id: r.get(3)?,
+                    stale: r.get::<_, i64>(4)? != 0,
+                    created_at: r.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        for dep in rows {
+            if exported_artifact_ids.contains(&dep.source_artifact_id)
+                && exported_artifact_ids.contains(&dep.target_artifact_id)
+            {
+                artifact_dependencies.push(dep);
+            }
+        }
+    }
+    let instruction_revisions: Vec<TransferInstructionRevision> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, revision, content, created_at
+             FROM project_instruction_revisions WHERE project_id = ?1 ORDER BY revision ASC",
+        )?;
+        let rows = stmt
+            .query_map([project_id], |r| {
+                Ok(TransferInstructionRevision {
+                    id: r.get(0)?,
+                    revision: r.get(1)?,
+                    content: r.get(2)?,
+                    created_at: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        rows
+    };
+    let mut conversation_tags = Vec::new();
+    let mut context_items = Vec::new();
+    let mut context_summaries = Vec::new();
+    for c in &conversations {
+        let tags: Vec<TransferConversationTag> = {
+            let mut stmt = conn.prepare(
+                "SELECT conversation_id, tag, created_at FROM conversation_tags WHERE conversation_id = ?1",
+            )?;
+            let rows = stmt
+                .query_map([&c.id], |r| {
+                    Ok(TransferConversationTag {
+                        conversation_id: r.get(0)?,
+                        tag: r.get(1)?,
+                        created_at: r.get(2)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            rows
+        };
+        conversation_tags.extend(tags);
+        let items: Vec<TransferContextItem> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, conversation_id, item_id, item_kind, pinned, excluded, token_estimate, updated_at
+                 FROM conversation_context_items WHERE conversation_id = ?1",
+            )?;
+            let rows = stmt
+                .query_map([&c.id], |r| {
+                    Ok(TransferContextItem {
+                        id: r.get(0)?,
+                        conversation_id: r.get(1)?,
+                        item_id: r.get(2)?,
+                        item_kind: r.get(3)?,
+                        pinned: r.get::<_, i64>(4)? != 0,
+                        excluded: r.get::<_, i64>(5)? != 0,
+                        token_estimate: r.get(6)?,
+                        updated_at: r.get(7)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            rows
+        };
+        context_items.extend(items);
+        if let Some(summary) = conn
+            .query_row(
+                "SELECT conversation_id, revision, summary_text, previous_summary_text, updated_at
+                 FROM context_summaries WHERE conversation_id = ?1",
+                [&c.id],
+                |r| {
+                    Ok(TransferContextSummary {
+                        conversation_id: r.get(0)?,
+                        revision: r.get(1)?,
+                        summary_text: r.get(2)?,
+                        previous_summary_text: r.get(3)?,
+                        updated_at: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?
+        {
+            context_summaries.push(summary);
+        }
+    }
+    let mut region_annotations = Vec::new();
+    for a in &artifacts {
+        let mut stmt = conn.prepare(
+            "SELECT id, conversation_id, artifact_id, base_version_id, region_json, note, status, created_at
+             FROM artifact_region_annotations WHERE artifact_id = ?1",
+        )?;
+        let rows: Vec<TransferRegionAnnotation> = stmt
+            .query_map([&a.id], |r| {
+                Ok(TransferRegionAnnotation {
+                    id: r.get(0)?,
+                    conversation_id: r.get(1)?,
+                    artifact_id: r.get(2)?,
+                    base_version_id: r.get(3)?,
+                    region_json: r.get(4)?,
+                    note: r.get(5)?,
+                    status: r.get(6)?,
+                    created_at: r.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        region_annotations.extend(rows);
+    }
+
     let bundle = ProjectTransferBundle {
         project_id: project_id.to_owned(),
         name: name.clone(),
@@ -550,6 +824,14 @@ pub fn export_project_transfer_with_data_dir(
         source_snapshots,
         message_sources,
         artifact_version_sources,
+        message_mentions,
+        project_brand,
+        artifact_dependencies,
+        instruction_revisions,
+        conversation_tags,
+        context_items,
+        context_summaries,
+        region_annotations,
     };
 
     let data_bytes = serde_json::to_vec_pretty(&bundle)?;
@@ -656,12 +938,72 @@ pub fn import_project_transfer(
     import_project_transfer_with_data_dir(conn, Path::new(""), archive_path)
 }
 
+struct PendingTransferFile {
+    tmp: std::path::PathBuf,
+    final_path: std::path::PathBuf,
+}
+
+/// Stages transferred files as temp files and only renames them to final paths after
+/// the DB transaction commits; cleans temp files if the import fails/rolls back.
+struct PendingTransferFiles {
+    files: Vec<PendingTransferFile>,
+    committed: bool,
+}
+
+impl PendingTransferFiles {
+    fn new() -> Self {
+        Self {
+            files: Vec::new(),
+            committed: false,
+        }
+    }
+
+    fn stage(&mut self, final_path: std::path::PathBuf, bytes: &[u8]) -> AppResult<()> {
+        if let Some(parent) = final_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| AppError::internal(format!("创建迁移目标目录失败：{e}")))?;
+        }
+        let tmp = final_path.with_file_name(format!(".xfer-{}.tmp", repo::new_id()));
+        std::fs::write(&tmp, bytes)
+            .map_err(|e| AppError::internal(format!("写入迁移暂存文件失败：{e}")))?;
+        self.files.push(PendingTransferFile {
+            tmp,
+            final_path,
+        });
+        Ok(())
+    }
+
+    fn commit(mut self) -> AppResult<()> {
+        for file in &self.files {
+            if file.final_path.exists() {
+                let _ = std::fs::remove_file(&file.final_path);
+            }
+            std::fs::rename(&file.tmp, &file.final_path).map_err(|e| {
+                AppError::internal(format!("提交迁移落盘文件失败：{e}"))
+            })?;
+        }
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for PendingTransferFiles {
+    fn drop(&mut self) {
+        if !self.committed {
+            for file in &self.files {
+                let _ = std::fs::remove_file(&file.tmp);
+            }
+        }
+    }
+}
+
 pub fn import_project_transfer_with_data_dir(
     conn: &Connection,
     data_dir: &Path,
     archive_path: &Path,
 ) -> AppResult<ProjectTransferImportResult> {
     let (manifest, bundle, blobs) = read_and_verify_bundle(archive_path)?;
+    let mut pending_files = PendingTransferFiles::new();
     let exists: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
         [&bundle.project_id],
@@ -709,8 +1051,8 @@ pub fn import_project_transfer_with_data_dir(
             .as_deref()
             .map(|p| remap(p, &mut id_map, exists));
         tx.execute(
-            "INSERT INTO messages (id, conversation_id, role, content, status, parent_message_id, variant_id, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO messages (id, conversation_id, role, content, status, parent_message_id, variant_id, favorite, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 new_mid,
                 new_cid,
@@ -719,6 +1061,7 @@ pub fn import_project_transfer_with_data_dir(
                 m.status,
                 new_parent,
                 m.variant_id,
+                if m.favorite { 1i64 } else { 0i64 },
                 m.created_at
             ],
         )?;
@@ -745,11 +1088,7 @@ pub fn import_project_transfer_with_data_dir(
                 if !data_dir.as_os_str().is_empty() {
                     let rel = format!("artifacts/{new_aid}/{new_vid}.content");
                     let abs = data_dir.join(&rel);
-                    if let Some(parent) = abs.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    std::fs::write(&abs, bytes)
-                        .map_err(|e| AppError::internal(format!("写入迁移作品大文件失败：{e}")))?;
+                    pending_files.stage(abs, bytes)?;
                     (None, Some(rel))
                 } else {
                     (Some(String::from_utf8_lossy(bytes).into_owned()), None)
@@ -814,11 +1153,7 @@ pub fn import_project_transfer_with_data_dir(
                     if !data_dir.as_os_str().is_empty() {
                         crate::backup::archive::validate_archive_rel_path(&rel_path)?;
                         let abs = data_dir.join(&rel_path);
-                        if let Some(parent) = abs.parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                        std::fs::write(&abs, bytes)
-                            .map_err(|e| AppError::internal(format!("写入迁移附件失败：{e}")))?;
+                        pending_files.stage(abs, bytes)?;
                     }
                 }
             }
@@ -950,6 +1285,168 @@ pub fn import_project_transfer_with_data_dir(
         )?;
     }
 
+    // Restore extra metadata: mentions, brand, dependencies, instructions, tags, context, annotations.
+    for mention in &bundle.message_mentions {
+        let new_conv = remap(&mention.conversation_id, &mut id_map, exists);
+        let new_msg = match mention.message_id.as_deref() {
+            Some(mid) => match id_map.get(mid) {
+                Some(mapped) => Some(mapped.clone()),
+                None => continue,
+            },
+            None => None,
+        };
+        let target_id = if mention.kind == "project" {
+            new_project_id.clone()
+        } else {
+            match id_map.get(&mention.target_id) {
+                Some(mapped) => mapped.clone(),
+                None => continue,
+            }
+        };
+        let version_id = mention
+            .version_id
+            .as_deref()
+            .and_then(|vid| id_map.get(vid).cloned());
+        tx.execute(
+            "INSERT OR IGNORE INTO message_mentions
+             (id, conversation_id, message_id, kind, target_id, version_id, scope, excerpt_hash, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                remap(&mention.id, &mut id_map, exists),
+                new_conv,
+                new_msg,
+                mention.kind,
+                target_id,
+                version_id,
+                mention.scope,
+                mention.excerpt_hash,
+                mention.created_at,
+            ],
+        )?;
+    }
+    if let Some(ref brand) = bundle.project_brand {
+        let remapped_asset_ids: Vec<String> = serde_json::from_str::<Vec<String>>(&brand.asset_ids_json)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|aid| id_map.get(&aid).cloned().unwrap_or(aid))
+            .collect();
+        tx.execute(
+            "INSERT OR REPLACE INTO project_brands (project_id, palette_json, font_refs_json, asset_ids_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                new_project_id,
+                brand.palette_json,
+                brand.font_refs_json,
+                serde_json::to_string(&remapped_asset_ids)?,
+                brand.updated_at,
+            ],
+        )?;
+    }
+    for dep in &bundle.artifact_dependencies {
+        let Some(new_src) = id_map.get(&dep.source_artifact_id).cloned() else {
+            continue;
+        };
+        let Some(new_dst) = id_map.get(&dep.target_artifact_id).cloned() else {
+            continue;
+        };
+        let new_pinned = dep
+            .pinned_version_id
+            .as_deref()
+            .and_then(|vid| id_map.get(vid).cloned());
+        tx.execute(
+            "INSERT OR REPLACE INTO artifact_dependencies
+             (id, source_artifact_id, target_artifact_id, pinned_version_id, stale, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                remap(&dep.id, &mut id_map, exists),
+                new_src,
+                new_dst,
+                new_pinned,
+                if dep.stale { 1i64 } else { 0i64 },
+                dep.created_at,
+            ],
+        )?;
+    }
+    for rev in &bundle.instruction_revisions {
+        tx.execute(
+            "INSERT OR REPLACE INTO project_instruction_revisions (id, project_id, revision, content, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                remap(&rev.id, &mut id_map, exists),
+                new_project_id,
+                rev.revision,
+                rev.content,
+                rev.created_at,
+            ],
+        )?;
+    }
+    for tag in &bundle.conversation_tags {
+        let new_cid = remap(&tag.conversation_id, &mut id_map, exists);
+        tx.execute(
+            "INSERT OR IGNORE INTO conversation_tags (conversation_id, tag, created_at)
+             VALUES (?1, ?2, ?3)",
+            params![new_cid, tag.tag, tag.created_at],
+        )?;
+    }
+    for item in &bundle.context_items {
+        let new_cid = remap(&item.conversation_id, &mut id_map, exists);
+        tx.execute(
+            "INSERT OR REPLACE INTO conversation_context_items
+             (id, conversation_id, item_id, item_kind, pinned, excluded, token_estimate, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                remap(&item.id, &mut id_map, exists),
+                new_cid,
+                id_map.get(&item.item_id).cloned().unwrap_or_else(|| item.item_id.clone()),
+                item.item_kind,
+                if item.pinned { 1i64 } else { 0i64 },
+                if item.excluded { 1i64 } else { 0i64 },
+                item.token_estimate,
+                item.updated_at,
+            ],
+        )?;
+    }
+    for summary in &bundle.context_summaries {
+        let new_cid = remap(&summary.conversation_id, &mut id_map, exists);
+        tx.execute(
+            "INSERT OR REPLACE INTO context_summaries
+             (conversation_id, revision, summary_text, previous_summary_text, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                new_cid,
+                summary.revision,
+                summary.summary_text,
+                summary.previous_summary_text,
+                summary.updated_at,
+            ],
+        )?;
+    }
+    for ann in &bundle.region_annotations {
+        let new_cid = remap(&ann.conversation_id, &mut id_map, exists);
+        let Some(new_aid) = id_map.get(&ann.artifact_id).cloned() else {
+            continue;
+        };
+        let new_base = id_map
+            .get(&ann.base_version_id)
+            .cloned()
+            .unwrap_or_else(|| ann.base_version_id.clone());
+        tx.execute(
+            "INSERT OR REPLACE INTO artifact_region_annotations
+             (id, conversation_id, artifact_id, base_version_id, region_json, note, proposal_id, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8)",
+            params![
+                remap(&ann.id, &mut id_map, exists),
+                new_cid,
+                new_aid,
+                new_base,
+                ann.region_json,
+                ann.note,
+                ann.status,
+                ann.created_at,
+            ],
+        )?;
+    }
+
     // Restore project_boards (F01/F05)
     if let Some(ref board) = bundle.board {
         let mut remapped_nodes = board.nodes_json.clone();
@@ -990,6 +1487,7 @@ pub fn import_project_transfer_with_data_dir(
     }
 
     tx.commit()?;
+    pending_files.commit()?;
 
     Ok(ProjectTransferImportResult {
         manifest,

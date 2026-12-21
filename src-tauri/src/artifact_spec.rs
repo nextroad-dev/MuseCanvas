@@ -311,6 +311,16 @@ fn check_icon_key(obj: &Map<String, Value>, key: &str, path: &str) -> AppResult<
     Ok(())
 }
 
+/// Chart specs may carry an optional validated `datasetBindingId` linking them to a sheet dataset.
+fn check_chart_keys(obj: &Map<String, Value>, allowed: &[&str], path: &str) -> AppResult<()> {
+    if let Some(binding) = obj.get("datasetBindingId") {
+        let _ = check_str(binding, &format!("{path}.datasetBindingId"), 128, false)?;
+    }
+    let mut rest = obj.clone();
+    rest.remove("datasetBindingId");
+    check_keys(&rest, allowed, path)
+}
+
 fn validate_chart_value(value: &Value, path: &str, ctx: &mut Context) -> AppResult<()> {
     ctx.charts += 1;
     if ctx.charts > MAX_CHARTS {
@@ -333,7 +343,7 @@ fn validate_chart_value(value: &Value, path: &str, ctx: &mut Context) -> AppResu
 
     match kind {
         "line" | "area" | "bar" | "stackedBar" => {
-            check_keys(
+            check_chart_keys(
                 obj,
                 &[
                     "schemaVersion",
@@ -374,7 +384,7 @@ fn validate_chart_value(value: &Value, path: &str, ctx: &mut Context) -> AppResu
             for (i, item) in series.iter().enumerate() {
                 let s_path = format!("{path}.series[{i}]");
                 let s_obj = expect_object(item, &s_path)?;
-                check_keys(s_obj, &["name", "values"], &s_path)?;
+                check_chart_keys(s_obj, &["name", "values"], &s_path)?;
                 require_str(s_obj, "name", &s_path, 80, false)?;
                 let values = expect_array(
                     require_field(s_obj, "values", &s_path)?,
@@ -395,7 +405,7 @@ fn validate_chart_value(value: &Value, path: &str, ctx: &mut Context) -> AppResu
             }
         }
         "pie" | "donut" => {
-            check_keys(
+            check_chart_keys(
                 obj,
                 &[
                     "schemaVersion",
@@ -422,7 +432,7 @@ fn validate_chart_value(value: &Value, path: &str, ctx: &mut Context) -> AppResu
             for (i, item) in data.iter().enumerate() {
                 let d_path = format!("{path}.data[{i}]");
                 let d_obj = expect_object(item, &d_path)?;
-                check_keys(d_obj, &["name", "value"], &d_path)?;
+                check_chart_keys(d_obj, &["name", "value"], &d_path)?;
                 require_str(d_obj, "name", &d_path, 80, false)?;
                 let v = require_finite_f64(require_field(d_obj, "value", &d_path)?, &format!("{d_path}.value"))?;
                 if v < 0.0 {
@@ -432,7 +442,7 @@ fn validate_chart_value(value: &Value, path: &str, ctx: &mut Context) -> AppResu
             ctx.record_points(data.len(), &format!("{path}.data"))?;
         }
         "scatter" => {
-            check_keys(
+            check_chart_keys(
                 obj,
                 &[
                     "schemaVersion",
@@ -463,7 +473,7 @@ fn validate_chart_value(value: &Value, path: &str, ctx: &mut Context) -> AppResu
             for (i, item) in series.iter().enumerate() {
                 let s_path = format!("{path}.series[{i}]");
                 let s_obj = expect_object(item, &s_path)?;
-                check_keys(s_obj, &["name", "points"], &s_path)?;
+                check_chart_keys(s_obj, &["name", "points"], &s_path)?;
                 require_str(s_obj, "name", &s_path, 80, false)?;
                 let points = expect_array(
                     require_field(s_obj, "points", &s_path)?,
@@ -485,7 +495,7 @@ fn validate_chart_value(value: &Value, path: &str, ctx: &mut Context) -> AppResu
             }
         }
         "radar" => {
-            check_keys(
+            check_chart_keys(
                 obj,
                 &[
                     "schemaVersion",
@@ -513,7 +523,7 @@ fn validate_chart_value(value: &Value, path: &str, ctx: &mut Context) -> AppResu
             for (i, item) in indicators.iter().enumerate() {
                 let i_path = format!("{path}.indicators[{i}]");
                 let i_obj = expect_object(item, &i_path)?;
-                check_keys(i_obj, &["name", "max"], &i_path)?;
+                check_chart_keys(i_obj, &["name", "max"], &i_path)?;
                 require_str(i_obj, "name", &i_path, 80, false)?;
                 let max_val = require_finite_f64(require_field(i_obj, "max", &i_path)?, &format!("{i_path}.max"))?;
                 if max_val <= 0.0 {
@@ -533,7 +543,7 @@ fn validate_chart_value(value: &Value, path: &str, ctx: &mut Context) -> AppResu
             for (i, item) in series.iter().enumerate() {
                 let s_path = format!("{path}.series[{i}]");
                 let s_obj = expect_object(item, &s_path)?;
-                check_keys(s_obj, &["name", "values"], &s_path)?;
+                check_chart_keys(s_obj, &["name", "values"], &s_path)?;
                 require_str(s_obj, "name", &s_path, 80, false)?;
                 let values = expect_array(
                     require_field(s_obj, "values", &s_path)?,
@@ -555,7 +565,7 @@ fn validate_chart_value(value: &Value, path: &str, ctx: &mut Context) -> AppResu
             }
         }
         "heatmap" => {
-            check_keys(
+            check_chart_keys(
                 obj,
                 &[
                     "schemaVersion",

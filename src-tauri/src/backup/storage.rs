@@ -65,9 +65,26 @@ fn collect_brand_referenced_assets(conn: &Connection) -> std::collections::HashS
     set
 }
 
+/// Checks whether an asset ID is referenced from JSON/serialized workspace records
+/// (boards, artifact versions, templates) as well as file mentions.
+fn is_asset_id_referenced_extra(conn: &Connection, asset_id: &str) -> AppResult<bool> {
+    let mentioned: bool = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 WHERE
+              EXISTS (SELECT 1 FROM message_mentions WHERE kind = 'file' AND target_id = ?1)
+              OR EXISTS (SELECT 1 FROM project_boards WHERE instr(nodes_json, ?1) > 0 OR instr(edges_json, ?1) > 0)
+              OR EXISTS (SELECT 1 FROM artifact_versions WHERE instr(COALESCE(content, ''), ?1) > 0)
+              OR EXISTS (SELECT 1 FROM local_templates WHERE instr(content, ?1) > 0 OR instr(params_json, ?1) > 0 OR instr(defaults_json, ?1) > 0)
+        )",
+        [asset_id],
+        |r| r.get(0),
+    )?;
+    Ok(mentioned)
+}
+
 /// Scans zero-reference assets (quarantine stage) and computes exact reclaimable bytes without deleting yet.
 /// Protects assets referenced by `project_assets`, `message_assets` (including trashed/history conversations),
-/// `source_snapshots`, `project_brands`, and `message_mentions` (B04 & F04).
+/// `source_snapshots`, `project_brands`, `message_mentions`, boards, artifact versions, and templates (B04 & F04).
 pub fn preview_storage_cleanup(conn: &Connection) -> AppResult<StorageCleanupPreview> {
     let brand_refs = collect_brand_referenced_assets(conn);
     let mut stmt = conn.prepare(
@@ -92,6 +109,9 @@ pub fn preview_storage_cleanup(conn: &Connection) -> AppResult<StorageCleanupPre
     let mut bytes = 0u64;
     for (aid, h, sz) in unreferenced {
         if brand_refs.contains(&aid) {
+            continue;
+        }
+        if is_asset_id_referenced_extra(conn, &aid)? {
             continue;
         }
         if !hashes.contains(&h) {
@@ -161,14 +181,19 @@ pub fn commit_storage_cleanup(
             })?
             .collect::<rusqlite::Result<_>>()?;
         for (aid, rel_path, sz) in targets {
+            let fresh_brand_refs = collect_brand_referenced_assets(conn);
+            if fresh_brand_refs.contains(&aid) {
+                continue;
+            }
             let still_referenced: i64 = conn.query_row(
                 "SELECT (SELECT COUNT(*) FROM project_assets WHERE asset_id = ?1)
                       + (SELECT COUNT(*) FROM message_assets WHERE asset_id = ?1)
-                      + (SELECT COUNT(*) FROM source_snapshots WHERE asset_id = ?1)",
+                      + (SELECT COUNT(*) FROM source_snapshots WHERE asset_id = ?1)
+                      + (SELECT COUNT(*) FROM message_mentions WHERE kind = 'file' AND target_id = ?1)",
                 [&aid],
                 |r| r.get(0),
             )?;
-            if still_referenced > 0 {
+            if still_referenced > 0 || is_asset_id_referenced_extra(conn, &aid)? {
                 continue;
             }
             conn.execute("DELETE FROM assets WHERE id = ?1", [&aid])?;
@@ -219,6 +244,20 @@ pub fn apply_backup_retention(
         }
     }
     files.sort_by(|a, b| b.0.cmp(&a.0));
+    if let Some((_, newest)) = files.first() {
+        // Refuse destructive retention if the most recent backup is not restorable.
+        crate::backup::inspect_backup(
+            newest,
+            crate::db::latest_schema_version(),
+            crate::backup::ArchiveLimits::default(),
+        )
+        .map_err(|e| {
+            AppError::invalid(format!(
+                "最新备份不可恢复，已终止保留策略清理：{}",
+                e.message
+            ))
+        })?;
+    }
     let mut removed = Vec::new();
     for (_, path) in files.into_iter().skip(min_keep) {
         if std::fs::remove_file(&path).is_ok() {

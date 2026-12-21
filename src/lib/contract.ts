@@ -542,6 +542,7 @@ export type ArtifactType =
   | 'image'
   | 'sheet'
   | 'slides'
+  | `custom:${string}`
 
 export interface ArtifactSummary {
   id: string
@@ -2419,6 +2420,7 @@ export interface WorkflowRunInput {
   inputRefs: string[]
   paramValues: Record<string, string>
   toolAuthorized: boolean
+  maxStepsBeforeCheckpoint?: number | null
 }
 
 export interface WorkflowRunState {

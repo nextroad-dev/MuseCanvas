@@ -307,7 +307,30 @@ export function ArtifactPanel({
   const [undoVersionStack, setUndoVersionStack] = useState<string[]>([])
   const [redoVersionStack, setRedoVersionStack] = useState<string[]>([])
   const [isolatedNodes, setIsolatedNodes] = useState<Awaited<ReturnType<typeof api.artifactIsolatedInspectTree>>>([])
+  const [customArtifactTypes, setCustomArtifactTypes] = useState<
+    Awaited<ReturnType<typeof api.customArtifactTypeList>>
+  >([])
   const [visualStatus, setVisualStatus] = useState<string | null>(null)
+
+  useEffect(() => {
+    let cancelled = false
+    void api
+      .customArtifactTypeList()
+      .then((list) => {
+        if (!cancelled) setCustomArtifactTypes(list)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [current?.id, current?.type])
+
+  const activeCustomArtifactType = useMemo(() => {
+    const typeName = displayed?.type ?? current?.type ?? ''
+    if (!typeName.startsWith('custom:')) return null
+    const key = typeName.slice('custom:'.length)
+    return customArtifactTypes.find((t) => t.typeKey === key) ?? null
+  }, [customArtifactTypes, current?.type, displayed?.type])
 
   const lockedNodeIds = useMemo(() => {
     if (!current || current.type !== 'composition') return [] as string[]
@@ -949,7 +972,9 @@ export function ArtifactPanel({
   const retryDisabled = Boolean(snap?.retryDisabled)
   const previewRetryDisabled = Boolean(retryDisabled || isDataPhase)
   const previewAttemptKey = previewDoc
-    ? `${conversationId ?? 'none'}:${previewDoc.id}:${previewDoc.versionId}:${snap?.iframeGeneration ?? 0}`
+    ? `${conversationId ?? 'none'}:${previewDoc.id}:${
+        previewDoc.type === 'image' ? 'image' : previewDoc.versionId
+      }:${snap?.iframeGeneration ?? 0}`
     : null
   const errorBoundaryResetKey = snap?.errorBoundaryResetKey ?? previewAttemptKey
 
@@ -2453,6 +2478,7 @@ export function ArtifactPanel({
                     <ArtifactRenderer
                       key={previewAttemptKey ?? undefined}
                       artifact={previewDoc}
+                      customArtifactType={activeCustomArtifactType}
                       previewAttemptKey={previewAttemptKey ?? undefined}
                       live={editingCurrent && !draftDirty && !staleConflict && saveState !== 'saving'}
                       onSelectTarget={editingCurrent ? onSelectTarget : undefined}

@@ -1448,7 +1448,10 @@ export function ProjectsView({
                       )}
 
                       {tab === 'workflow' && (
-                        <ProjectWorkflowPanel projectId={detail.project.id} />
+                        <ProjectWorkflowPanel
+                          projectId={detail.project.id}
+                          conversationId={detail.conversations[0]?.id ?? null}
+                        />
                       )}
 
                       {tab === 'impact' && (

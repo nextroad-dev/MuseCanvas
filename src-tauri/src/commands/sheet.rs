@@ -16,18 +16,47 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use tauri::State;
 
-/// Neutralizes spreadsheet formula injection prefixes (`=`, `+`, `-`, `@`) for safe export.
+/// Neutralizes spreadsheet formula injection prefixes (`=`, `+`, `-`, `@`) for safe export,
+/// while preserving legitimate plain negative numbers such as `-120.5`.
 pub fn neutralize_formula_cell(raw: &str) -> String {
     let trimmed = raw.trim_start();
-    if trimmed.starts_with('=')
+    let trigger = trimmed.starts_with('=')
         || trimmed.starts_with('+')
         || trimmed.starts_with('-')
-        || trimmed.starts_with('@')
-    {
-        format!("'{raw}")
-    } else {
-        raw.to_owned()
+        || trimmed.starts_with('@');
+    if !trigger {
+        return raw.to_owned();
     }
+    if let Some(rest) = trimmed.strip_prefix('-') {
+        let numeral = rest.trim();
+        if !numeral.is_empty()
+            && numeral.chars().all(|c| c.is_ascii_digit() || c == '.')
+            && numeral.parse::<f64>().is_ok()
+        {
+            return raw.to_owned();
+        }
+    }
+    format!("'{raw}")
+}
+
+fn xml_attr_escape(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn xlsx_column_ref(mut col: usize) -> String {
+    let mut out = Vec::new();
+    loop {
+        out.push((b'A' + (col % 26) as u8) as char);
+        if col < 26 {
+            break;
+        }
+        col = col / 26 - 1;
+    }
+    out.iter().rev().collect()
 }
 
 fn infer_column_types(rows: &[Vec<String>]) -> Vec<String> {
@@ -403,24 +432,31 @@ pub fn sheet_export_file(
     );
     let mut sheets_xml = String::new();
     let mut rels_xml = String::new();
+    let mut sheet_overrides = String::new();
     for (idx, tab) in spec.sheets.iter().enumerate() {
         let n = idx + 1;
         sheets_xml.push_str(&format!(
             "<sheet name=\"{}\" sheetId=\"{n}\" r:id=\"rId{n}\"/>",
-            tab.name.replace('"', "")
+            xml_attr_escape(&tab.name)
         ));
         rels_xml.push_str(&format!(
             "<Relationship Id=\"rId{n}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet{n}.xml\"/>"
         ));
+        sheet_overrides.push_str(&format!(
+            "<Override PartName=\"/xl/worksheets/sheet{n}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
+        ));
         let mut rows_xml = String::new();
         for (ri, row) in tab.cells.iter().enumerate() {
             rows_xml.push_str(&format!("<row r=\"{}\">", ri + 1));
-            for cell in row {
+            for (ci, cell) in row.iter().enumerate() {
                 let safe = neutralize_formula_cell(cell)
                     .replace('&', "&amp;")
                     .replace('<', "&lt;")
                     .replace('>', "&gt;");
-                rows_xml.push_str(&format!("<c t=\"inlineStr\"><is><t>{safe}</t></is></c>"));
+                let cell_ref = format!("{}{}", xlsx_column_ref(ci), ri + 1);
+                rows_xml.push_str(&format!(
+                    "<c r=\"{cell_ref}\" t=\"inlineStr\"><is><t>{safe}</t></is></c>"
+                ));
             }
             rows_xml.push_str("</row>");
         }
@@ -432,6 +468,15 @@ pub fn sheet_export_file(
             crate::backup::archive::ArchiveSource::Bytes(ws.into_bytes()),
         );
     }
+    entries.insert(
+        "[Content_Types].xml".to_owned(),
+        crate::backup::archive::ArchiveSource::Bytes(
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>{sheet_overrides}</Types>"
+            )
+            .into_bytes(),
+        ),
+    );
     let wb = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets>{sheets_xml}</sheets></workbook>"
     );
@@ -461,6 +506,102 @@ pub fn sheet_export_file(
 
 // ---------------------------------------------------------------- E04: Python Analysis & Chart Binding
 
+/// Parses A1-style column reference (e.g. A, C, AA) into a 0-based index.
+fn column_letters_to_index(letters: &str) -> Option<usize> {
+    if letters.is_empty() || !letters.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let mut idx = 0usize;
+    for ch in letters.bytes() {
+        idx = idx * 26 + (ch.to_ascii_uppercase() - b'A' + 1) as usize;
+    }
+    Some(idx.saturating_sub(1))
+}
+
+/// Parses `"A1:C4"` or `"SheetName!A1:C4"` into (optional sheet, r0, c0, r1, c1) inclusive 0-based.
+pub(crate) fn parse_sheet_range(
+    range: &str,
+) -> Option<(Option<String>, usize, usize, usize, usize)> {
+    let raw = range.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let (sheet, cells_ref) = match raw.rsplit_once('!') {
+        Some((s, r)) => (Some(s.trim_matches('\'').to_owned()), r),
+        None => (None, raw),
+    };
+    let (start, end) = cells_ref.split_once(':').unwrap_or((cells_ref, cells_ref));
+    let parse_ref = |s: &str| -> Option<(usize, usize)> {
+        let s = s.trim();
+        let col_len = s.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+        if col_len == 0 {
+            return None;
+        }
+        let col = column_letters_to_index(&s[..col_len])?;
+        let row: usize = s[col_len..].trim().parse().ok()?;
+        if row == 0 {
+            return None;
+        }
+        Some((row - 1, col))
+    };
+    let (r0, c0) = parse_ref(start)?;
+    let (r1, c1) = parse_ref(end)?;
+    Some((sheet, r0.min(r1), c0.min(c1), r0.max(r1), c0.max(c1)))
+}
+
+/// Slices a workbook to the requested range (sheet + row/col bounds), preserving the header row
+/// when the range starts at row 1 so queries/pivots and Python scripts only see authorized cells.
+pub(crate) fn slice_workbook_by_range(
+    spec: &SheetWorkbookSpec,
+    range: &str,
+    fallback_sheet: Option<&str>,
+) -> AppResult<SheetWorkbookSpec> {
+    let Some((sheet_name, r0, c0, r1, c1)) = parse_sheet_range(range) else {
+        return Ok(spec.clone());
+    };
+    let wanted = sheet_name.as_deref().or(fallback_sheet);
+    let Some(tab) = spec
+        .sheets
+        .iter()
+        .find(|s| wanted.is_none_or(|name| s.name == name))
+        .or_else(|| spec.sheets.first())
+    else {
+        return Ok(spec.clone());
+    };
+    let max_cols = tab.cells.iter().map(Vec::len).max().unwrap_or(0);
+    let c_end = (c1 + 1).min(max_cols.max(c0 + 1));
+    let mut filtered_cells: Vec<Vec<String>> = Vec::new();
+    if r0 > 0 {
+        // Preserve the header row (row 0) so column names and indices remain meaningful.
+        if let Some(header) = tab.cells.first() {
+            let mut row = header[c0.min(header.len())..c_end.min(header.len())].to_vec();
+            while row.len() < c_end.saturating_sub(c0) {
+                row.push(String::new());
+            }
+            filtered_cells.push(row);
+        }
+    }
+    for row in tab.cells.iter().skip(r0).take(r1.saturating_sub(r0) + 1) {
+        let start = c0.min(row.len());
+        let end = c_end.min(row.len());
+        let mut slice = row[start..end].to_vec();
+        while slice.len() < c_end.saturating_sub(c0) {
+            slice.push(String::new());
+        }
+        filtered_cells.push(slice);
+    }
+    Ok(SheetWorkbookSpec {
+        sheets: vec![SheetTabSpec {
+            name: tab.name.clone(),
+            column_types: tab.column_types.clone(),
+            cells: filtered_cells.clone(),
+        }],
+        column_types: spec.column_types.clone(),
+        cells: filtered_cells,
+        warnings: spec.warnings.clone(),
+    })
+}
+
 /// Runs a user-supplied Python analysis script against a read-only authorized slice of
 /// the workbook inside the isolated Wasmtime CPython sandbox (`crate::compute::execute_python`).
 /// Enforces timeout termination and never mutates the source sheet artifact.
@@ -476,7 +617,8 @@ pub async fn run_python_sheet_analysis_inner(
     }
     let spec: SheetWorkbookSpec = serde_json::from_str(&doc.content)
         .map_err(|e| AppError::invalid(format!("源表格式无效：{e}")))?;
-    let pivot = query_sheet_workbook(&spec, query)?;
+    let sliced_spec = slice_workbook_by_range(&spec, range, query.sheet_name.as_deref())?;
+    let pivot = query_sheet_workbook(&sliced_spec, query)?;
     let slice_payload = json!({
         "artifactId": doc.id,
         "datasetVersion": doc.version_id,
@@ -558,74 +700,11 @@ pub async fn sheet_run_python_analysis(
     run_python_sheet_analysis_inner(&doc, &range, &script, &query, Some(5_000)).await
 }
 
-#[tauri::command]
-pub fn chart_bind_dataset(
-    state: State<'_, AppState>,
-    artifact_id: String,
-    dataset_artifact_id: Option<String>,
-    dataset_version: String,
-    range: String,
-    script_hash: String,
-    series_map: Value,
-) -> AppResult<ChartDataBinding> {
-    let conn = lock_db(&state)?;
-    let now = repo::now_ms();
-    let id = repo::new_id();
-    conn.execute(
-        "INSERT INTO chart_data_bindings
-         (id, artifact_id, dataset_artifact_id, dataset_version, range_spec, script_hash, series_map_json, stale, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8)",
-        params![
-            id,
-            artifact_id,
-            dataset_artifact_id,
-            dataset_version,
-            range,
-            script_hash,
-            serde_json::to_string(&series_map)?,
-            now,
-        ],
-    )?;
-    Ok(ChartDataBinding {
-        id,
-        artifact_id,
-        dataset_artifact_id,
-        dataset_version,
-        range,
-        script_hash,
-        series_map,
-        stale: false,
-        updated_at: now,
-    })
-}
-
-#[tauri::command]
-pub fn chart_recompute_binding(
-    state: State<'_, AppState>,
-    binding_id: String,
-    new_dataset_version: String,
-    new_series_map: Value,
-) -> AppResult<ChartDataBinding> {
-    let conn = lock_db(&state)?;
-    let now = repo::now_ms();
-    let updated = conn.execute(
-        "UPDATE chart_data_bindings
-         SET dataset_version = ?1, series_map_json = ?2, stale = 0, updated_at = ?3
-         WHERE id = ?4",
-        params![
-            new_dataset_version,
-            serde_json::to_string(&new_series_map)?,
-            now,
-            binding_id,
-        ],
-    )?;
-    if updated == 0 {
-        return Err(AppError::not_found("图表数据绑定不存在"));
-    }
+fn read_chart_binding(conn: &rusqlite::Connection, binding_id: &str) -> AppResult<ChartDataBinding> {
     conn.query_row(
         "SELECT id, artifact_id, dataset_artifact_id, dataset_version, range_spec, script_hash, series_map_json, stale, updated_at
          FROM chart_data_bindings WHERE id = ?1",
-        [&binding_id],
+        [binding_id],
         |r| {
             let sm_raw: String = r.get(6)?;
             let stale_i: i64 = r.get(7)?;
@@ -644,6 +723,250 @@ pub fn chart_recompute_binding(
     )
     .optional()?
     .ok_or_else(|| AppError::not_found("图表数据绑定不存在"))
+}
+
+#[tauri::command]
+pub fn chart_data_binding_get(
+    state: State<'_, AppState>,
+    binding_id: String,
+) -> AppResult<ChartDataBinding> {
+    let conn = lock_db(&state)?;
+    read_chart_binding(&conn, &binding_id)
+}
+
+#[tauri::command]
+pub fn chart_bind_dataset(
+    state: State<'_, AppState>,
+    artifact_id: String,
+    dataset_artifact_id: Option<String>,
+    dataset_version: String,
+    range: String,
+    script_hash: String,
+    series_map: Value,
+) -> AppResult<ChartDataBinding> {
+    let conn = lock_db(&state)?;
+    let chart = repo::artifact::read(&conn, &state.data_dir, &artifact_id, None)?;
+    if chart.r#type != ArtifactType::Chart {
+        return Err(AppError::invalid("仅图表作品可绑定数据源"));
+    }
+    let dataset_id = dataset_artifact_id
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| AppError::invalid("缺少数据源表格作品"))?;
+    if dataset_id == artifact_id {
+        return Err(AppError::invalid("图表不能绑定自身作为数据源"));
+    }
+    let dataset = repo::artifact::read(
+        &conn,
+        &state.data_dir,
+        &dataset_id,
+        Some(&dataset_version),
+    )?;
+    if dataset.r#type != ArtifactType::Sheet {
+        return Err(AppError::invalid("图表数据源必须是表格作品"));
+    }
+    if parse_sheet_range(&range).is_none() {
+        return Err(AppError::invalid("无效的数据范围，应为 A1:C4 或 Sheet1!A1:C4"));
+    }
+    if !series_map.is_object() {
+        return Err(AppError::invalid("seriesMap 必须是 JSON 对象"));
+    }
+    let now = repo::now_ms();
+    let id = repo::new_id();
+    conn.execute(
+        "INSERT INTO chart_data_bindings
+         (id, artifact_id, dataset_artifact_id, dataset_version, range_spec, script_hash, series_map_json, stale, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8)",
+        params![
+            id,
+            artifact_id,
+            Some(dataset_id.clone()),
+            dataset_version,
+            range,
+            script_hash,
+            serde_json::to_string(&series_map)?,
+            now,
+        ],
+    )?;
+    // Record datasetBindingId in the chart content so the renderer can discover the live binding.
+    let mut chart_spec: Value = serde_json::from_str(&chart.content)
+        .map_err(|e| AppError::invalid(format!("图表配置无效：{e}")))?;
+    if let Some(obj) = chart_spec.as_object_mut() {
+        obj.insert("datasetBindingId".into(), json!(id));
+        let serialized = serde_json::to_string_pretty(&chart_spec)?;
+        crate::artifact_spec::validate_chart_json(&serialized)?;
+        repo::artifact::update_with_options(
+            &conn,
+            &state.data_dir,
+            &artifact_id,
+            &chart.version_id,
+            &serialized,
+            None,
+            "user",
+            Some("绑定图表数据源"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )?;
+    }
+    read_chart_binding(&conn, &id)
+}
+
+#[tauri::command]
+pub fn chart_recompute_binding(
+    state: State<'_, AppState>,
+    binding_id: String,
+    _new_dataset_version: Option<String>,
+    _new_series_map: Option<Value>,
+) -> AppResult<ChartDataBinding> {
+    let conn = lock_db(&state)?;
+    let binding = read_chart_binding(&conn, &binding_id)?;
+    let dataset_id = binding
+        .dataset_artifact_id
+        .clone()
+        .ok_or_else(|| AppError::invalid("该图表绑定缺少数据源"))?;
+    // Always recompute from the dataset's real current version (source edits create new versions).
+    let dataset = repo::artifact::read(&conn, &state.data_dir, &dataset_id, None)?;
+    if dataset.r#type != ArtifactType::Sheet {
+        return Err(AppError::invalid("图表数据源必须是表格作品"));
+    }
+    let spec: SheetWorkbookSpec = serde_json::from_str(&dataset.content)
+        .map_err(|e| AppError::invalid(format!("源表格式无效：{e}")))?;
+    let sliced = slice_workbook_by_range(&spec, &binding.range, None)?;
+    let tab = sliced
+        .sheets
+        .first()
+        .ok_or_else(|| AppError::invalid("源表没有工作表"))?;
+    let header = tab.cells.first().cloned().unwrap_or_default();
+    let resolve_col = |key: Option<&str>, fallback: usize| -> usize {
+        let Some(raw) = key.map(str::trim).filter(|s| !s.is_empty()) else {
+            return fallback;
+        };
+        if let Some(num) = raw.strip_prefix("col").and_then(|n| n.parse::<usize>().ok()) {
+            return num;
+        }
+        if let Ok(num) = raw.parse::<usize>() {
+            return num;
+        }
+        header
+            .iter()
+            .position(|h| h.trim() == raw)
+            .unwrap_or(fallback)
+    };
+    let x_col = resolve_col(
+        binding.series_map.get("x").and_then(|v| v.as_str()),
+        0,
+    );
+    let y_col = resolve_col(
+        binding.series_map.get("y").and_then(|v| v.as_str()),
+        if x_col == 0 { 1 } else { 0 },
+    );
+    let mut categories: Vec<String> = Vec::new();
+    let mut values: Vec<f64> = Vec::new();
+    for row in tab.cells.iter().skip(1) {
+        if row.iter().all(|c| c.trim().is_empty()) {
+            continue;
+        }
+        let label = row.get(x_col).map(|s| s.trim().to_owned()).unwrap_or_default();
+        let value = row
+            .get(y_col)
+            .map(|s| s.replace(',', ""))
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .unwrap_or(0.0);
+        categories.push(if label.is_empty() {
+            format!("{}", categories.len() + 1)
+        } else {
+            label
+        });
+        values.push(value);
+    }
+    if categories.is_empty() {
+        return Err(AppError::invalid("所选数据范围没有可重算的数据行"));
+    }
+    let series_name = header
+        .get(y_col)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| binding.series_map.get("y").and_then(|v| v.as_str()).map(ToOwned::to_owned))
+        .unwrap_or_else(|| "数值".to_owned());
+    let mut next_series_map = binding.series_map.as_object().cloned().unwrap_or_default();
+    next_series_map.insert("x".into(), binding.series_map.get("x").cloned().unwrap_or(json!("col0")));
+    next_series_map.insert("y".into(), binding.series_map.get("y").cloned().unwrap_or(json!("col1")));
+    next_series_map.insert("categories".into(), json!(categories));
+    next_series_map.insert(
+        "series".into(),
+        json!([{ "name": series_name, "values": values }]),
+    );
+    next_series_map.insert("datasetVersion".into(), json!(dataset.version_id));
+    let next_map = Value::Object(next_series_map);
+    let now = repo::now_ms();
+    conn.execute(
+        "UPDATE chart_data_bindings
+         SET dataset_version = ?1, series_map_json = ?2, stale = 0, updated_at = ?3
+         WHERE id = ?4",
+        params![
+            dataset.version_id,
+            serde_json::to_string(&next_map)?,
+            now,
+            binding_id,
+        ],
+    )?;
+
+    // Update the bound chart content with recomputed categories/series (line/bar/area kinds).
+    let chart_ref: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT conversation_id, current_version_id FROM artifacts WHERE id = ?1",
+            [&binding.artifact_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((conv_id, Some(ver_id))) = chart_ref {
+        if let Ok(chart_doc) = repo::artifact::read_scoped(
+            &conn,
+            &state.data_dir,
+            &conv_id,
+            &binding.artifact_id,
+            Some(&ver_id),
+        ) {
+            if let Ok(mut chart_val) = serde_json::from_str::<Value>(&chart_doc.content) {
+                if chart_val.get("datasetBindingId").and_then(|v| v.as_str()) == Some(binding_id.as_str())
+                    && matches!(
+                        chart_val.get("kind").and_then(|v| v.as_str()),
+                        Some("line" | "area" | "bar" | "stackedBar")
+                    )
+                {
+                    if let Some(obj) = chart_val.as_object_mut() {
+                        if let Some(arr) = next_map.get("categories").cloned() {
+                            obj.insert("categories".into(), arr);
+                        }
+                        if let Some(arr) = next_map.get("series").cloned() {
+                            obj.insert("series".into(), arr);
+                        }
+                    }
+                    let serialized = serde_json::to_string_pretty(&chart_val)?;
+                    if crate::artifact_spec::validate_chart_json(&serialized).is_ok() {
+                        repo::artifact::update_with_options(
+                            &conn,
+                            &state.data_dir,
+                            &binding.artifact_id,
+                            &ver_id,
+                            &serialized,
+                            None,
+                            "agent",
+                            Some("数据源更新后重算图表"),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    read_chart_binding(&conn, &binding_id)
 }
 
 #[cfg(test)]

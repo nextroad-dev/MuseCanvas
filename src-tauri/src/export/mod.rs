@@ -187,6 +187,10 @@ pub fn export_artifact_with_override(
             format_structured_json_export(doc, sources_manifest.clone(), sources)?,
             "演示文稿 JSON".to_owned(),
         ),
+        (ExportMode::Raw, ArtifactType::Custom(_)) => (
+            format_structured_json_export(doc, sources_manifest.clone(), sources)?,
+            "自定义作品 JSON（含来源清单）".to_owned(),
+        ),
     };
 
     // Prepare all sidecar contents before committing any file.

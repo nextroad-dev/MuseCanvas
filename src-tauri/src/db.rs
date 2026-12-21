@@ -56,6 +56,10 @@ pub fn schema_version(conn: &Connection) -> Result<i64, DbError> {
     Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)
 }
 
+pub fn latest_schema_version() -> i64 {
+    MIGRATIONS.len() as i64
+}
+
 fn migrate(conn: &mut Connection) -> Result<(), DbError> {
     let current = schema_version(conn)? as usize;
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(current) {

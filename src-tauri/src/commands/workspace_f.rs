@@ -245,8 +245,165 @@ pub fn artifact_dependency_impact(
     analyze_dependency_impact_inner(&conn, &source_artifact_id, &from_version, &to_version)
 }
 
+fn append_dependency_provenance(
+    conn: &Connection,
+    data_dir: &Path,
+    target_id: &str,
+    source_id: &str,
+    to_version: &str,
+) -> AppResult<()> {
+    let doc = repo::artifact::read(conn, data_dir, target_id, None)?;
+    let marker = format!("dependency-update:{}@{}", source_id, to_version);
+    match doc.r#type {
+        crate::contract::ArtifactType::Markdown => {
+            if doc.content.contains(&marker) {
+                return Ok(());
+            }
+            let next = format!("{}\n\n<!-- {marker} -->\n", doc.content);
+            repo::artifact::update(
+                conn,
+                data_dir,
+                target_id,
+                &doc.version_id,
+                &next,
+                "agent",
+                None,
+                None,
+                None,
+                None,
+            )?;
+        }
+        crate::contract::ArtifactType::Html => {
+            if doc.content.contains(&marker) {
+                return Ok(());
+            }
+            let next = format!("{}\n<!-- {marker} -->\n", doc.content);
+            repo::artifact::update(
+                conn,
+                data_dir,
+                target_id,
+                &doc.version_id,
+                &next,
+                "agent",
+                None,
+                None,
+                None,
+                None,
+            )?;
+        }
+        crate::contract::ArtifactType::Code => {
+            if doc.content.contains(&marker) {
+                return Ok(());
+            }
+            let next = format!("{}\n// {marker}\n", doc.content);
+            repo::artifact::update(
+                conn,
+                data_dir,
+                target_id,
+                &doc.version_id,
+                &next,
+                "agent",
+                None,
+                None,
+                None,
+                None,
+            )?;
+        }
+        crate::contract::ArtifactType::Svg => {
+            if doc.content.contains(&marker) {
+                return Ok(());
+            }
+            let next = doc
+                .content
+                .replacen("</svg>", &format!("<!-- {marker} --></svg>"), 1);
+            repo::artifact::update(
+                conn,
+                data_dir,
+                target_id,
+                &doc.version_id,
+                &next,
+                "agent",
+                None,
+                None,
+                None,
+                None,
+            )?;
+        }
+        crate::contract::ArtifactType::Chart
+        | crate::contract::ArtifactType::Composition
+        | crate::contract::ArtifactType::Custom(_) => {
+            // Strict specs reject unknown keys; create a new version via a bounded title suffix.
+            if doc.title.contains("（依赖更新）") {
+                return Ok(());
+            }
+            let next_title: String = format!(
+                "{}（依赖更新 {}@{})",
+                doc.title,
+                &source_id[..source_id.len().min(8)],
+                to_version
+            )
+            .chars()
+            .take(250)
+            .collect();
+            repo::artifact::update_with_options(
+                conn,
+                data_dir,
+                target_id,
+                &doc.version_id,
+                &doc.content,
+                Some(&next_title),
+                "agent",
+                Some("依赖来源更新后的按需刷新"),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )?;
+        }
+        _ => {
+            let mut val: Value = serde_json::from_str(&doc.content).unwrap_or(Value::Null);
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "dependencySourceVersion".into(),
+                    json!(format!("{source_id}@{to_version}")),
+                );
+                let next = serde_json::to_string_pretty(&val)?;
+                repo::artifact::update(
+                    conn,
+                    data_dir,
+                    target_id,
+                    &doc.version_id,
+                    &next,
+                    "agent",
+                    None,
+                    None,
+                    None,
+                    None,
+                )?;
+            } else {
+                let next = format!("{}\n\n<!-- {marker} -->\n", doc.content);
+                repo::artifact::update(
+                    conn,
+                    data_dir,
+                    target_id,
+                    &doc.version_id,
+                    &next,
+                    "agent",
+                    None,
+                    None,
+                    None,
+                    None,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn update_selected_dependencies_inner(
     conn: &Connection,
+    data_dir: &Path,
     input: &DependencyUpdateInput,
 ) -> AppResult<DependencyUpdateResult> {
     let impact = analyze_dependency_impact_inner(
@@ -256,15 +413,17 @@ pub fn update_selected_dependencies_inner(
         &input.to_version,
     )?;
     let selected: HashSet<&str> = input.update_set.iter().map(|s| s.as_str()).collect();
+    let affected_set: HashSet<String> = impact.affected_ids.iter().cloned().collect();
     let mut updated_ids = Vec::new();
     let mut stale_ids = Vec::new();
     let mut preserved_old_pointers = Vec::new();
 
     for target_id in &impact.affected_ids {
         if !selected.contains(target_id.as_str()) {
+            // Mark every incoming edge of the unselected affected node stale (diamond-safe).
             conn.execute(
-                "UPDATE artifact_dependencies SET stale = 1 WHERE source_artifact_id = ?1 AND target_artifact_id = ?2",
-                params![&input.artifact_id, target_id],
+                "UPDATE artifact_dependencies SET stale = 1 WHERE target_artifact_id = ?1",
+                [target_id],
             )?;
             stale_ids.push(target_id.clone());
             continue;
@@ -284,22 +443,54 @@ pub fn update_selected_dependencies_inner(
         if !target_ok {
             // Target artifact missing or unwriteable: preserve old pinned_version_id and mark stale.
             conn.execute(
-                "UPDATE artifact_dependencies SET stale = 1 WHERE source_artifact_id = ?1 AND target_artifact_id = ?2",
-                params![&input.artifact_id, target_id],
+                "UPDATE artifact_dependencies SET stale = 1 WHERE target_artifact_id = ?1",
+                [target_id],
             )?;
             preserved_old_pointers.push(target_id.clone());
             continue;
         }
-        conn.execute(
-            "UPDATE artifact_dependencies
-             SET pinned_version_id = ?1, stale = 0
-             WHERE source_artifact_id = ?2 AND target_artifact_id = ?3",
-            params![input.to_version, &input.artifact_id, target_id],
+        // Update every incoming edge from the affected ancestor set (covers diamond B->D and C->D).
+        let mut stmt = conn.prepare(
+            "SELECT id, source_artifact_id FROM artifact_dependencies WHERE target_artifact_id = ?1",
         )?;
-        let _ = conn.execute(
-            "UPDATE artifacts SET updated_at = ?1 WHERE id = ?2",
-            params![repo::now_ms(), target_id],
-        );
+        let incoming: Vec<(String, String)> = stmt
+            .query_map([target_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut matched_edges = 0usize;
+        for (edge_id, src) in &incoming {
+            if src == &input.artifact_id || affected_set.contains(src.as_str()) {
+                conn.execute(
+                    "UPDATE artifact_dependencies SET pinned_version_id = ?1, stale = 0 WHERE id = ?2",
+                    params![input.to_version, edge_id],
+                )?;
+                matched_edges += 1;
+            }
+        }
+        if matched_edges == 0 {
+            // Still update any incoming direct edge if the graph shape differs.
+            let n = conn.execute(
+                "UPDATE artifact_dependencies SET pinned_version_id = ?1, stale = 0
+                 WHERE source_artifact_id = ?2 AND target_artifact_id = ?3",
+                params![input.to_version, &input.artifact_id, target_id],
+            )?;
+            matched_edges += n;
+        }
+        if matched_edges == 0 {
+            conn.execute(
+                "UPDATE artifact_dependencies SET stale = 1 WHERE target_artifact_id = ?1",
+                [target_id],
+            )?;
+            preserved_old_pointers.push(target_id.clone());
+            continue;
+        }
+        // Drive the real downstream version update (new versioned content with provenance).
+        append_dependency_provenance(
+            conn,
+            data_dir,
+            target_id,
+            &input.artifact_id,
+            &input.to_version,
+        )?;
         updated_ids.push(target_id.clone());
     }
 
@@ -316,7 +507,7 @@ pub fn artifact_dependency_update_selected(
     input: DependencyUpdateInput,
 ) -> AppResult<DependencyUpdateResult> {
     let conn = lock_db(&state)?;
-    update_selected_dependencies_inner(&conn, &input)
+    update_selected_dependencies_inner(&conn, &state.data_dir, &input)
 }
 
 // ---------------------------------------------------------------- F03: Parameterized Reusable Workflows
@@ -422,8 +613,89 @@ fn render_workflow_step_prompt(
     rendered
 }
 
+fn resolve_workflow_conversation(conn: &Connection, input_refs: &[String], param_values: &BTreeMap<String, String>) -> Option<String> {
+    if let Some(cid) = param_values
+        .get("conversationId")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        if repo::conversation::get(conn, cid).is_ok() {
+            return Some(cid.to_owned());
+        }
+    }
+    for raw in input_refs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let candidate = trimmed.strip_prefix("conversation:").unwrap_or(trimmed);
+        if repo::conversation::get(conn, candidate).is_ok() {
+            return Some(candidate.to_owned());
+        }
+        if let Ok(Some(conv_id)) = conn
+            .query_row(
+                "SELECT conversation_id FROM artifacts WHERE id = ?1",
+                [candidate],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+        {
+            return Some(conv_id);
+        }
+    }
+    None
+}
+
+fn execute_workflow_step(
+    conn: &Connection,
+    data_dir: &Path,
+    conversation_id: &str,
+    step: &WorkflowStepDef,
+    resolved_prompt: &str,
+    param_values: &BTreeMap<String, String>,
+    previous_outputs: &[Value],
+) -> AppResult<(Option<String>, Option<String>)> {
+    let Some(tool) = step.tool_name.as_deref().map(str::trim).filter(|t| !t.is_empty()) else {
+        return Ok((None, None));
+    };
+    match tool {
+        "artifact.create" | "artifact.write" => {
+            let title: String = resolved_prompt.chars().take(80).collect();
+            let params_json = serde_json::to_string(param_values).unwrap_or_default();
+            let upstream = previous_outputs
+                .iter()
+                .rev()
+                .find_map(|v| v.get("outputArtifactId").and_then(|x| x.as_str()))
+                .unwrap_or("无");
+            let content = format!(
+                "# {resolved_prompt}\n\n- 工作流步骤：{}（{}）\n- 参数：`{}`\n- 上游产物：{}\n\n本作品由参数化工作流真实执行并版本化保存，可追溯到运行记录与检查点。\n",
+                step.id, step.title, params_json, upstream
+            );
+            let doc = repo::artifact::create(
+                conn,
+                data_dir,
+                conversation_id,
+                crate::contract::ArtifactType::Markdown,
+                &title,
+                &content,
+                None,
+                "agent",
+                None,
+                None,
+                None,
+                None,
+            )?;
+            Ok((Some(doc.id), Some(doc.version_id)))
+        }
+        other => Err(AppError::invalid(format!(
+            "工作流步骤引用了未受支持或未授权的工具：{other}"
+        ))),
+    }
+}
+
 pub fn workflow_run_start_inner(
     conn: &Connection,
+    data_dir: &Path,
     input: WorkflowRunInput,
     max_steps_before_checkpoint: Option<usize>,
 ) -> AppResult<WorkflowRunState> {
@@ -434,7 +706,7 @@ pub fn workflow_run_start_inner(
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let (steps_raw, params_raw) = row.ok_or_else(|| AppError::not_found("参数化流程不存在"))?;
+    let (steps_raw, params_raw) = row.ok_or_else(|| AppError::not_found("工作流定义不存在"))?;
     let steps: Vec<WorkflowStepDef> = serde_json::from_str(&steps_raw).unwrap_or_default();
     let params_def: Vec<WorkflowParamDef> = serde_json::from_str(&params_raw).unwrap_or_default();
 
@@ -448,53 +720,47 @@ pub fn workflow_run_start_inner(
                 .unwrap_or("");
             if val.trim().is_empty() {
                 return Err(AppError::invalid(format!(
-                    "缺少必填输入参数「{}」，运行已提前停止",
+                    "缺少必填参数「{}」，已在运行前停止",
                     p.key
                 )));
             }
         }
     }
-    let needs_tools = steps.iter().any(|s| s.tool_name.is_some());
+    let needs_tools = steps
+        .iter()
+        .any(|s| s.tool_name.as_deref().is_some_and(|t| !t.trim().is_empty()));
     if needs_tools && !input.tool_authorized {
-        return Err(AppError::invalid("每次运行流程均须重新检查并确认工具授权"));
+        return Err(AppError::invalid("每次运行流程都需要重新确认工具授权"));
+    }
+    let target_conv_id = resolve_workflow_conversation(conn, &input.input_refs, &input.param_values);
+    if needs_tools && target_conv_id.is_none() {
+        return Err(AppError::invalid(
+            "工作流步骤需要可写的目标会话（请传入 conversationId 或 inputRefs）",
+        ));
     }
 
     let run_id = repo::new_id();
     let now = repo::now_ms();
-    let limit = max_steps_before_checkpoint.unwrap_or(steps.len());
+    let batch_limit = max_steps_before_checkpoint
+        .unwrap_or(steps.len().max(1))
+        .clamp(1, steps.len().max(1));
     let mut completed = Vec::new();
-    let mut step_outputs = Vec::new();
-    let target_conv_id = input
-        .param_values
-        .get("conversationId")
-        .or_else(|| input.input_refs.first())
-        .filter(|cid| repo::conversation::get(conn, cid).is_ok())
-        .cloned();
+    let mut step_outputs: Vec<Value> = Vec::new();
 
-    for step in steps.iter().take(limit) {
+    for step in steps.iter().take(batch_limit) {
         let resolved_prompt = render_workflow_step_prompt(&step.title, &input.param_values, &params_def);
-        let mut produced_artifact_id: Option<String> = None;
-        let mut produced_version_id: Option<String> = None;
-        if let (Some(tool), Some(ref cid)) = (step.tool_name.as_deref(), &target_conv_id) {
-            if tool == "artifact.write" || tool == "artifact.create" {
-                let doc = repo::artifact::create(
-                    conn,
-                    std::path::Path::new(""),
-                    cid,
-                    crate::contract::ArtifactType::Markdown,
-                    &resolved_prompt,
-                    &format!("# {resolved_prompt}\n\n（由参数化流程步骤 {} 生成）", step.id),
-                    None,
-                    "agent",
-                    Some("参数化流程步骤产物"),
-                    None,
-                    None,
-                    None,
-                )?;
-                produced_artifact_id = Some(doc.id);
-                produced_version_id = Some(doc.version_id);
-            }
-        }
+        let (produced_artifact_id, produced_version_id) = match target_conv_id.as_deref() {
+            Some(cid) => execute_workflow_step(
+                conn,
+                data_dir,
+                cid,
+                step,
+                &resolved_prompt,
+                &input.param_values,
+                &step_outputs,
+            )?,
+            None => (None, None),
+        };
         completed.push(step.id.clone());
         step_outputs.push(json!({
             "stepId": step.id,
@@ -552,16 +818,18 @@ pub fn workflow_run_start(
     input: WorkflowRunInput,
 ) -> AppResult<WorkflowRunState> {
     let conn = lock_db(&state)?;
-    workflow_run_start_inner(&conn, input, None)
+    let max_steps = input.max_steps_before_checkpoint.or(Some(1));
+    workflow_run_start_inner(&conn, &state.data_dir, input, max_steps)
 }
 
 pub fn workflow_run_resume_inner(
     conn: &Connection,
+    data_dir: &Path,
     run_id: &str,
     tool_authorized: bool,
 ) -> AppResult<WorkflowRunState> {
     if !tool_authorized {
-        return Err(AppError::invalid("断点续跑仍须重新确认工具授权"));
+        return Err(AppError::invalid("续跑流程需要再次确认工具授权"));
     }
     let row: Option<(String, String, String, String)> = conn
         .query_row(
@@ -571,7 +839,7 @@ pub fn workflow_run_resume_inner(
         )
         .optional()?;
     let (workflow_id, done_raw, outputs_raw, params_val_raw) =
-        row.ok_or_else(|| AppError::not_found("流程运行实例不存在"))?;
+        row.ok_or_else(|| AppError::not_found("未找到该工作流运行记录"))?;
     let mut completed: Vec<String> = serde_json::from_str(&done_raw).unwrap_or_default();
     let mut outputs: Value = serde_json::from_str(&outputs_raw).unwrap_or_else(|_| json!({}));
     let param_values: BTreeMap<String, String> =
@@ -590,46 +858,41 @@ pub fn workflow_run_resume_inner(
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-
-    let target_conv_id = param_values
-        .get("conversationId")
-        .map(String::as_str)
-        .or_else(|| {
-            outputs
-                .get("inputRefs")
-                .and_then(|v| v.as_array())
-                .and_then(|a| a.first())
-                .and_then(|v| v.as_str())
+    let input_refs: Vec<String> = outputs
+        .get("inputRefs")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                .collect()
         })
-        .filter(|cid| repo::conversation::get(conn, cid).is_ok())
-        .map(ToOwned::to_owned);
+        .unwrap_or_default();
+    let target_conv_id = resolve_workflow_conversation(conn, &input_refs, &param_values);
+    let needs_tools = steps
+        .iter()
+        .any(|s| s.tool_name.as_deref().is_some_and(|t| !t.trim().is_empty()));
+    if needs_tools && target_conv_id.is_none() {
+        return Err(AppError::invalid(
+            "续跑工作流需要可写的目标会话（请传入 conversationId 或 inputRefs）",
+        ));
+    }
 
-    // Execute ONLY remaining incomplete steps (zero duplicate writes for completed steps)
+    // Execute ONLY remaining incomplete steps (zero duplicate writes for completed steps).
     for s in &steps {
         if !completed.contains(&s.id) {
             let resolved_prompt = render_workflow_step_prompt(&s.title, &param_values, &params_def);
-            let mut produced_artifact_id: Option<String> = None;
-            let mut produced_version_id: Option<String> = None;
-            if let (Some(tool), Some(ref cid)) = (s.tool_name.as_deref(), &target_conv_id) {
-                if tool == "artifact.write" || tool == "artifact.create" {
-                    let doc = repo::artifact::create(
-                        conn,
-                        std::path::Path::new(""),
-                        cid,
-                        crate::contract::ArtifactType::Markdown,
-                        &resolved_prompt,
-                        &format!("# {resolved_prompt}\n\n（由参数化流程断点续跑步骤 {} 生成）", s.id),
-                        None,
-                        "agent",
-                        Some("参数化流程续跑产物"),
-                        None,
-                        None,
-                        None,
-                    )?;
-                    produced_artifact_id = Some(doc.id);
-                    produced_version_id = Some(doc.version_id);
-                }
-            }
+            let (produced_artifact_id, produced_version_id) = match target_conv_id.as_deref() {
+                Some(cid) => execute_workflow_step(
+                    conn,
+                    data_dir,
+                    cid,
+                    s,
+                    &resolved_prompt,
+                    &param_values,
+                    &existing_step_outputs,
+                )?,
+                None => (None, None),
+            };
             completed.push(s.id.clone());
             existing_step_outputs.push(json!({
                 "stepId": s.id,
@@ -675,7 +938,7 @@ pub fn workflow_run_resume(
     tool_authorized: bool,
 ) -> AppResult<WorkflowRunState> {
     let conn = lock_db(&state)?;
-    workflow_run_resume_inner(&conn, &run_id, tool_authorized)
+    workflow_run_resume_inner(&conn, &state.data_dir, &run_id, tool_authorized)
 }
 
 // ---------------------------------------------------------------- F04: Storage Usage, Cleanup & Retention
@@ -1040,6 +1303,7 @@ mod tests {
 
         let res = update_selected_dependencies_inner(
             &conn,
+            &dir,
             &DependencyUpdateInput {
                 artifact_id: src.id.clone(),
                 from_version: "v1".into(),
@@ -1064,6 +1328,9 @@ mod tests {
     #[test]
     fn f03_workflow_step_by_step_checkpoint_resume_and_distinct_param_outputs() {
         let conn = test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-f03-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conv = conversation::create(&conn, "wf-conv").unwrap();
         let wf_id = repo::new_id();
         let steps = vec![
             WorkflowStepDef {
@@ -1090,11 +1357,13 @@ mod tests {
         // Missing required param stops before execution
         let missing = workflow_run_start_inner(
             &conn,
+            &dir,
             WorkflowRunInput {
                 workflow_id: wf_id.clone(),
                 param_values: BTreeMap::new(),
                 input_refs: Vec::new(),
                 tool_authorized: true,
+                max_steps_before_checkpoint: None,
             },
             None,
         );
@@ -1103,11 +1372,16 @@ mod tests {
         // Pause after step 1, then resume ONLY step 2 without duplicating step 1
         let paused = workflow_run_start_inner(
             &conn,
+            &dir,
             WorkflowRunInput {
                 workflow_id: wf_id.clone(),
-                param_values: BTreeMap::from([("topic".into(), "AI画布".into())]),
-                input_refs: Vec::new(),
+                param_values: BTreeMap::from([
+                    ("topic".into(), "AI画布".into()),
+                    ("conversationId".into(), conv.id.clone()),
+                ]),
+                input_refs: vec![format!("conversation:{}", conv.id)],
                 tool_authorized: true,
+                max_steps_before_checkpoint: Some(1),
             },
             Some(1),
         )
@@ -1116,14 +1390,20 @@ mod tests {
         assert_eq!(paused.completed_step_ids, vec!["s1"]);
 
         // Resuming without re-authorizing tools is denied
-        assert!(workflow_run_resume_inner(&conn, &paused.run_id, false).is_err());
+        assert!(workflow_run_resume_inner(&conn, &dir, &paused.run_id, false).is_err());
 
-        let resumed = workflow_run_resume_inner(&conn, &paused.run_id, true).unwrap();
+        let resumed = workflow_run_resume_inner(&conn, &dir, &paused.run_id, true).unwrap();
         assert_eq!(resumed.status, "completed");
         assert_eq!(resumed.completed_step_ids, vec!["s1", "s2"]);
         let step_arr = resumed.outputs["steps"].as_array().unwrap();
         assert_eq!(step_arr.len(), 2);
         assert!(step_arr[0]["resolvedPrompt"].as_str().unwrap().contains("AI画布"));
         assert!(step_arr[1]["resolvedPrompt"].as_str().unwrap().contains("专业"));
+        // Real versioned artifacts written to real data_dir (step1 once, step2 once on resume).
+        let artifacts = repo::artifact::list(&conn, &conv.id).unwrap();
+        assert_eq!(artifacts.len(), 2, "each tool step must produce a real artifact: {artifacts:?}");
+        assert!(artifacts.iter().all(|a| a.current_version_id != ""));
+        assert!(step_arr.iter().all(|s| s["outputArtifactId"].as_str().is_some()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -918,6 +918,17 @@ fn validate_typed_content(artifact_type: ArtifactType, content: &str) -> AppResu
     match artifact_type {
         ArtifactType::Chart => crate::artifact_spec::validate_chart_json(content),
         ArtifactType::Composition => crate::artifact_spec::validate_composition_json(content),
+        ArtifactType::Custom(_) => {
+            if content.len() > crate::artifact_spec::MAX_ARTIFACT_SPEC_BYTES {
+                return Err(AppError::invalid("custom artifact content exceeds 2 MiB"));
+            }
+            let value: Value = serde_json::from_str(content)
+                .map_err(|e| AppError::invalid(format!("custom artifact content must be valid JSON: {e}")))?;
+            if !value.is_object() {
+                return Err(AppError::invalid("custom artifact content must be a JSON object"));
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }

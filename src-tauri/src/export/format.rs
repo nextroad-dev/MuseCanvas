@@ -40,6 +40,7 @@ pub fn raw_extension(artifact_type: ArtifactType, language: Option<&str>) -> &'s
         ArtifactType::Image => "png",
         ArtifactType::Sheet => "csv",
         ArtifactType::Code => language_extension(language),
+        ArtifactType::Custom(_) => "json",
     }
 }
 

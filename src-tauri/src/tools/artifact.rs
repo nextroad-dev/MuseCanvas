@@ -328,6 +328,7 @@ fn type_key(artifact_type: ArtifactType) -> &'static str {
         ArtifactType::Image => "image",
         ArtifactType::Sheet => "sheet",
         ArtifactType::Slides => "slides",
+        ArtifactType::Custom(_) => "custom",
     }
 }
 
@@ -342,6 +343,7 @@ fn type_guide(artifact_type: ArtifactType) -> &'static str {
         ArtifactType::Image => "Image artifact stores versioned PNG/raster metadata and generation parameters.",
         ArtifactType::Sheet => "Sheet artifact stores multi-tab tabular cells, column types, and pivot definitions.",
         ArtifactType::Slides => "Slides artifact stores ordered presentation pages, editable shapes, speaker notes, and scripts.",
+        ArtifactType::Custom(_) => "Custom artifact stores JSON fields rendered only by a whitelisted declarative local renderer (no scripts).",
     }
 }
 
@@ -1201,6 +1203,7 @@ fn type_label(artifact_type: ArtifactType) -> &'static str {
         ArtifactType::Image => "图片",
         ArtifactType::Sheet => "表格",
         ArtifactType::Slides => "演示文稿",
+        ArtifactType::Custom(_) => "自定义作品",
     }
 }
 

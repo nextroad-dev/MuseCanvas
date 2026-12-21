@@ -120,6 +120,7 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
   const ephemeralSessions = new Map<string, Conversation>()
   const issuedOverlayNonces = new Set<string>()
   const sheetWorkbooks = new Map<string, SheetWorkbookSpec>()
+  const chartBindings = new Map<string, ChartDataBinding>()
   const exportedTransfers = new Map<string, ProjectTransferManifest>()
   let routingRules: TaskRoutingRule[] = []
   const compareRuns = new Map<string, ParallelCompareRun>()
@@ -1442,8 +1443,12 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       range: string,
       scriptHash: string,
       seriesMap: Record<string, unknown>,
-    ): Promise<ChartDataBinding> =>
-      ctx.later({
+    ): Promise<ChartDataBinding> => {
+      if (!datasetArtifactId) return ctx.fail(err('invalid', '缺少数据源表格作品'))
+      if (artifactId === datasetArtifactId) {
+        return ctx.fail(err('invalid', '图表不能绑定自身作为数据源'))
+      }
+      const binding: ChartDataBinding = {
         id: ctx.newId(),
         artifactId,
         datasetArtifactId,
@@ -1453,23 +1458,53 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
         seriesMap,
         stale: false,
         updatedAt: Date.now(),
-      }, 10),
+      }
+      chartBindings.set(binding.id, binding)
+      return ctx.later(binding, 10)
+    },
+    chartDataBindingGet: (bindingId: string): Promise<ChartDataBinding> => {
+      const binding = chartBindings.get(bindingId)
+      if (!binding) return ctx.fail(err('notFound', '图表数据绑定不存在'))
+      return ctx.later(structuredClone(binding), 10)
+    },
     chartRecomputeBinding: (
       bindingId: string,
-      newDatasetVersion: string,
-      newSeriesMap: Record<string, unknown>,
-    ): Promise<ChartDataBinding> =>
-      ctx.later({
+      newDatasetVersion: string | null = null,
+      newSeriesMap: Record<string, unknown> | null = null,
+    ): Promise<ChartDataBinding> => {
+      const existing = chartBindings.get(bindingId)
+      const base: ChartDataBinding = existing ?? {
         id: bindingId,
         artifactId: 'art-chart',
-        datasetArtifactId: null,
-        datasetVersion: newDatasetVersion,
+        datasetArtifactId: 'art-sheet',
+        datasetVersion: newDatasetVersion ?? 'v-latest',
         range: 'A1:D10',
         scriptHash: 'mock-hash',
-        seriesMap: newSeriesMap,
+        seriesMap: {},
         stale: false,
         updatedAt: Date.now(),
-      }, 10),
+      }
+      const workbook = base.datasetArtifactId ? sheetWorkbooks.get(base.datasetArtifactId) : null
+      let nextSeriesMap: Record<string, unknown> = { ...base.seriesMap, ...(newSeriesMap ?? {}) }
+      if (workbook) {
+        const rows = workbook.sheets[0]?.cells ?? workbook.cells ?? []
+        const dataRows = rows.slice(1)
+        nextSeriesMap = {
+          ...nextSeriesMap,
+          categories: dataRows.map((r) => r[0] ?? ''),
+          series: [{ name: rows[0]?.[1] ?? '数值', values: dataRows.map((r) => Number(r[1] ?? 0) || 0) }],
+        }
+      }
+      const updated: ChartDataBinding = {
+        ...base,
+        datasetVersion: newDatasetVersion ?? base.datasetVersion,
+        seriesMap: nextSeriesMap,
+        stale: false,
+        updatedAt: Date.now(),
+      }
+      chartBindings.set(updated.id, updated)
+      return ctx.later(structuredClone(updated), 10)
+    },
     slidesReorder: (
       conversationId: string,
       artifactId: string,
@@ -1886,6 +1921,10 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       endpoint: string,
       projectIds: string[],
       pairedDeviceId: string,
+      _selectedVersionIds: string[] | null = null,
+      _includeAssets = true,
+      _includeBoard = true,
+      _pairingSecret: string | null = null,
     ): Promise<SyncConfig> => {
       syncConfig = { enabled: true, endpoint, projectIds, pairedDeviceId }
       return ctx.later(structuredClone(syncConfig), 10)

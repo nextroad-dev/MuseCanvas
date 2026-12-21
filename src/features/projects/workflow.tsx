@@ -10,11 +10,18 @@ import { iconSize } from '@/components/ui/size'
 import { api } from '@/lib/backend'
 import type { ProjectWorkflow, WorkflowRunState } from '@/lib/contract'
 
-export function ProjectWorkflowPanel({ projectId }: { projectId: string | null }) {
+export function ProjectWorkflowPanel({
+  projectId,
+  conversationId = null,
+}: {
+  projectId: string | null
+  conversationId?: string | null
+}) {
   const [workflows, setWorkflows] = useState<ProjectWorkflow[]>([])
   const [newName, setNewName] = useState('')
   const [paramValues, setParamValues] = useState<Record<string, string>>({})
   const [toolAuthorized, setToolAuthorized] = useState(false)
+  const [maxStepsBeforeCheckpoint, setMaxStepsBeforeCheckpoint] = useState('1')
   const [lastRun, setLastRun] = useState<WorkflowRunState | null>(null)
   const [error, setError] = useState<string | null>(null)
 
@@ -42,11 +49,16 @@ export function ProjectWorkflowPanel({ projectId }: { projectId: string | null }
   const startRun = async (workflowId: string) => {
     setError(null)
     try {
+      const parsedMax = Number(maxStepsBeforeCheckpoint)
       const state = await api.workflowRunStart({
         workflowId,
-        inputRefs: [],
-        paramValues,
+        inputRefs: conversationId ? [`conversation:${conversationId}`] : [],
+        paramValues: conversationId
+          ? { conversationId, ...paramValues }
+          : { ...paramValues },
         toolAuthorized,
+        maxStepsBeforeCheckpoint:
+          Number.isFinite(parsedMax) && parsedMax >= 1 ? Math.floor(parsedMax) : 1,
       })
       setLastRun(state)
     } catch (e) {
@@ -68,6 +80,21 @@ export function ProjectWorkflowPanel({ projectId }: { projectId: string | null }
         </label>
       </div>
 
+      <div className="flex flex-wrap items-center justify-between gap-2 text-muted-foreground">
+        <span>{conversationId ? `目标会话：${conversationId.slice(0, 12)}` : '当前项目暂无可用目标会话（需先创建会话）'}</span>
+        <label className="inline-flex items-center gap-1">
+          每批步骤数（检查点）
+          <input
+            type="number"
+            min={1}
+            max={20}
+            value={maxStepsBeforeCheckpoint}
+            onChange={(e) => setMaxStepsBeforeCheckpoint(e.target.value)}
+            aria-label="每批执行步骤数"
+            className="w-14 rounded-control border border-border bg-surface px-1.5 py-0.5 text-foreground"
+          />
+        </label>
+      </div>
       <div className="flex flex-wrap items-center gap-2">
         <input
           type="text"

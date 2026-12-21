@@ -49,6 +49,9 @@ export function resolveSlideThemeStyle(theme?: string | null): SlideThemeVisual 
   return SLIDE_THEME_STYLES[theme ?? 'editorial'] ?? SLIDE_THEME_STYLES.editorial
 }
 
+// Preserves selected slide across renderer remounts (theme update / new version).
+const lastSlideIndexByArtifact = new Map<string, number>()
+
 /** Pure reorder helper preserving each slide's notes, script, shapes, and revision intact. */
 export function reorderSlidesList(
   pages: SlidePageSpec[],
@@ -85,14 +88,16 @@ export function SlidesArtifactView({
     }
   }, [artifact.content])
 
-  const [activeIdx, setActiveIdx] = useState(0)
+  const [activeIdx, setActiveIdx] = useState(() => Math.max(0, lastSlideIndexByArtifact.get(artifact.id) ?? 0))
   const [presenting, setPresenting] = useState(false)
   const [draftNotes, setDraftNotes] = useState<string | null>(null)
   const [draftScript, setDraftScript] = useState<string | null>(null)
   const [dragFromIdx, setDragFromIdx] = useState<number | null>(null)
   const pages = deck?.pages ?? []
-  const current = pages[activeIdx] ?? null
+  const safeActiveIdx = Math.min(activeIdx, Math.max(0, pages.length - 1))
+  const current = pages[safeActiveIdx] ?? null
   const themeStyle = resolveSlideThemeStyle(deck?.theme)
+  lastSlideIndexByArtifact.set(artifact.id, safeActiveIdx)
 
   const commitReorder = async (fromIdx: number, toIdx: number) => {
     const reordered = reorderSlidesList(pages, fromIdx, toIdx)
@@ -132,7 +137,7 @@ export function SlidesArtifactView({
       artifact.id,
       artifact.versionId,
       current.id,
-      `${current.title}（重做）`,
+      current.title,
       current.notes,
     )
     onUpdated?.(next)

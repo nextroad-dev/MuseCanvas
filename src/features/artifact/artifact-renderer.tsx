@@ -780,7 +780,11 @@ export function ArtifactRenderer({
         <div className="h-full overflow-auto bg-surface p-6">
           <div className="mx-auto flex max-w-content flex-col gap-3">
             <Suspense fallback={<div className="h-80 rounded-control bg-tonal/60" aria-busy="true" />}>
-              <LazyEChartsRenderer spec={chartParsed.value} height={360} />
+              <LazyEChartsRenderer
+                spec={chartParsed.value}
+                height={360}
+                onReload={() => onDocumentUpdated?.(artifact)}
+              />
             </Suspense>
           </div>
         </div>,

@@ -21,6 +21,7 @@ export function CrossDeviceSyncPanel() {
   })
   const [endpoint, setEndpoint] = useState('')
   const [deviceId, setDeviceId] = useState('')
+  const [pairingSecret, setPairingSecret] = useState('')
   const [scopePreview, setScopePreview] = useState<SyncScopePreview | null>(null)
   const [deleteObjectId, setDeleteObjectId] = useState('')
   const [deleteReceiptId, setDeleteReceiptId] = useState('')
@@ -97,8 +98,17 @@ export function CrossDeviceSyncPanel() {
       return
     }
     try {
-      const next = await api.syncEnable(endpoint, config.projectIds, deviceId)
+      const next = await api.syncEnable(
+        endpoint,
+        config.projectIds,
+        deviceId,
+        null,
+        true,
+        true,
+        pairingSecret.trim() || null,
+      )
       setConfig(next)
+      setPairingSecret('')
     } catch (e) {
       setError(e instanceof Error ? e.message : '启用同步失败')
     }
@@ -185,6 +195,13 @@ export function CrossDeviceSyncPanel() {
           value={deviceId}
           onChange={(e) => setDeviceId(e.target.value)}
           placeholder="已配对设备标识"
+          className="rounded-control border border-border bg-tonal/50 px-2.5 py-1 text-foreground"
+        />
+        <input
+          type="password"
+          value={pairingSecret}
+          onChange={(e) => setPairingSecret(e.target.value)}
+          placeholder="配对密钥（新设备共享，≥12 字符；已有设备留空保留原密钥）"
           className="rounded-control border border-border bg-tonal/50 px-2.5 py-1 text-foreground"
         />
       </div>

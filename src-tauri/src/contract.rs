@@ -1053,8 +1053,40 @@ pub struct WebSearchResult {
 
 // ---------------------------------------------------------------- artifacts
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// Fixed-capacity custom artifact type key (`custom:<typeKey>`) — keeps `ArtifactType: Copy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CustomTypeKey {
+    len: u8,
+    buf: [u8; 63],
+}
+
+impl CustomTypeKey {
+    fn new(raw: &str) -> Option<Self> {
+        let bytes = raw.as_bytes();
+        if bytes.is_empty() || bytes.len() > 63 {
+            return None;
+        }
+        let mut buf = [0u8; 63];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        Some(Self {
+            len: bytes.len() as u8,
+            buf,
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len as usize]).unwrap_or("")
+    }
+}
+
+impl std::fmt::Display for CustomTypeKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub enum ArtifactType {
     Markdown,
     Code,
@@ -1065,18 +1097,84 @@ pub enum ArtifactType {
     Image,
     Sheet,
     Slides,
+    /// Declarative custom artifact type rendered from `custom_artifact_types` (`custom:<typeKey>`).
+    Custom(CustomTypeKey),
 }
-text_enum!(ArtifactType {
-    Markdown => "markdown",
-    Code => "code",
-    Html => "html",
-    Svg => "svg",
-    Chart => "chart",
-    Composition => "composition",
-    Image => "image",
-    Sheet => "sheet",
-    Slides => "slides",
-});
+
+impl ArtifactType {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Markdown => "markdown",
+            Self::Code => "code",
+            Self::Html => "html",
+            Self::Svg => "svg",
+            Self::Chart => "chart",
+            Self::Composition => "composition",
+            Self::Image => "image",
+            Self::Sheet => "sheet",
+            Self::Slides => "slides",
+            Self::Custom(key) => key.as_str(),
+        }
+    }
+
+    pub fn custom_type_key(&self) -> Option<&str> {
+        match self {
+            Self::Custom(key) => key.as_str().strip_prefix("custom:"),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for ArtifactType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<ArtifactType> for String {
+    fn from(value: ArtifactType) -> Self {
+        value.as_str().to_owned()
+    }
+}
+
+impl TryFrom<String> for ArtifactType {
+    type Error = AppError;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl FromStr for ArtifactType {
+    type Err = AppError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "markdown" => Ok(Self::Markdown),
+            "code" => Ok(Self::Code),
+            "html" => Ok(Self::Html),
+            "svg" => Ok(Self::Svg),
+            "chart" => Ok(Self::Chart),
+            "composition" => Ok(Self::Composition),
+            "image" => Ok(Self::Image),
+            "sheet" => Ok(Self::Sheet),
+            "slides" => Ok(Self::Slides),
+            other => {
+                if let Some(key) = other.strip_prefix("custom:") {
+                    let valid_key = !key.is_empty()
+                        && key.len() <= 48
+                        && key.bytes().all(|b| {
+                            b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'
+                        });
+                    if valid_key {
+                        if let Some(fixed) = CustomTypeKey::new(other) {
+                            return Ok(Self::Custom(fixed));
+                        }
+                    }
+                }
+                Err(AppError::invalid(format!("unknown ArtifactType: {other}")))
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -3790,6 +3888,9 @@ pub struct WorkflowRunInput {
     pub param_values: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub tool_authorized: bool,
+    /// Stops at a resumable checkpoint after this many steps per execution batch.
+    #[serde(default)]
+    pub max_steps_before_checkpoint: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

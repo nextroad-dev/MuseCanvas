@@ -130,12 +130,22 @@ pub fn transform_rgba_image(
             let y0 = h / 4;
             (x0, y0, (w * 3 / 4).max(x0 + 1).min(w), (h * 3 / 4).max(y0 + 1).min(h))
         };
-        let delta_r = input.params.get("fillR").and_then(|v| v.as_u64()).map(|v| v.min(255) as u8);
+        let fill_rgb = input
+            .params
+            .get("fillR")
+            .and_then(|v| v.as_u64())
+            .map(|r| {
+                let g = input.params.get("fillG").and_then(|v| v.as_u64()).unwrap_or(r);
+                let b = input.params.get("fillB").and_then(|v| v.as_u64()).unwrap_or(r);
+                [(r.min(255)) as u8, (g.min(255)) as u8, (b.min(255)) as u8]
+            });
         for y in my0..my1 {
             for x in mx0..mx1 {
                 let idx = ((y * w + x) as usize) * 4;
-                if let Some(r) = delta_r {
+                if let Some([r, g, b]) = fill_rgb {
                     buf[idx] = r;
+                    buf[idx + 1] = g;
+                    buf[idx + 2] = b;
                 } else {
                     buf[idx] = buf[idx].saturating_add(24);
                     buf[idx + 1] = buf[idx + 1].saturating_sub(12);
@@ -151,7 +161,7 @@ pub fn transform_rgba_image(
         if new_w == 0 || new_h == 0 || new_w > 4096 || new_h > 4096 {
             return Err(AppError::invalid("扩图后尺寸越界"));
         }
-        let mut next = vec![240u8; (new_w as usize) * (new_h as usize) * 4];
+        let mut next = vec![255u8; (new_w as usize) * (new_h as usize) * 4];
         for y in 0..h {
             for x in 0..w {
                 let src = ((y * w + x) as usize) * 4;
@@ -461,8 +471,29 @@ pub fn image_commit_candidate(
 
 #[tauri::command]
 pub fn image_capabilities_get(model_id: Option<String>) -> AppResult<ImageCapabilities> {
-    let key = model_id.unwrap_or_default().to_ascii_lowercase();
-    let limited = key.contains("basic") || key.contains("readonly");
+    let key = model_id.unwrap_or_default().trim().to_ascii_lowercase();
+    // Only recognized image generation/editing model families declare advanced editing capabilities;
+    // unknown or explicitly limited models stay safely restricted to local crop/upscale.
+    let known_editor = [
+        "gpt-image",
+        "gemini-2.5-flash-image",
+        "gemini-2.0-flash-preview-image-generation",
+        "gemini-2.0-flash-exp-image-generation",
+        "flux",
+        "imagen",
+        "stable-diffusion",
+        "seedream",
+        "qwen-image",
+    ]
+    .iter()
+    .any(|family| key.contains(family));
+    let limited = !known_editor
+        || key.contains("basic")
+        || key.contains("readonly")
+        || key.contains("dall-e-2")
+        || key.contains("embedding")
+        || key.contains("whisper")
+        || key.contains("tts");
     Ok(ImageCapabilities {
         inpaint: !limited,
         outpaint: !limited,
@@ -490,6 +521,27 @@ pub fn image_edit_apply(
     }
     let mut spec: serde_json::Value = serde_json::from_str(&doc.content)
         .map_err(|_| AppError::invalid("图片作品元数据无效"))?;
+    // Capability gate: reject edits the declared model cannot perform before touching the image.
+    let caps = image_capabilities_get(
+        spec.get("modelId")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned),
+    )?;
+    if input.mask_id.as_deref().is_some_and(|m| !m.trim().is_empty()) && !caps.inpaint {
+        return Err(AppError::invalid("当前图片模型不支持蒙版重绘（缺少 inpaint 能力）"));
+    }
+    if input.padding.is_some() && !caps.outpaint {
+        return Err(AppError::invalid("当前图片模型不支持扩图（缺少 outpaint 能力）"));
+    }
+    if input.crop.is_some() && !caps.crop {
+        return Err(AppError::invalid("当前图片模型不支持裁剪"));
+    }
+    if input.scale.unwrap_or(1) > 1 && !caps.upscale {
+        return Err(AppError::invalid("当前图片模型不支持放大"));
+    }
+    if input.alpha == Some(true) && !caps.matting {
+        return Err(AppError::invalid("当前图片模型不支持透明抠图"));
+    }
     let b64 = spec["pngBase64"]
         .as_str()
         .ok_or_else(|| AppError::invalid("图片作品缺少 PNG 数据"))?;

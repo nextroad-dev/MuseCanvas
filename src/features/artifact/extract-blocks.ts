@@ -84,6 +84,7 @@ export function extractFencedBlocks(markdown: string): ExtractedBlock[] {
 }
 
 export function artifactTypeLabel(type: ArtifactType): string {
+  if (type.startsWith('custom:')) return `自定义作品（${type.slice('custom:'.length)}）`
   switch (type) {
     case 'html': return 'HTML 网页'
     case 'svg': return 'SVG 图形'
@@ -94,5 +95,6 @@ export function artifactTypeLabel(type: ArtifactType): string {
     case 'image': return '图片'
     case 'sheet': return '表格'
     case 'slides': return '演示文稿'
+    default: return '作品'
   }
 }

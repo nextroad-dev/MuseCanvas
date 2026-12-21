@@ -133,12 +133,21 @@ pub fn slides_update_page(
         deck.theme = t;
     }
     let mut updated_page = page;
-    updated_page.slide_revision = updated_page.slide_revision.saturating_add(1);
-    updated_page.content_hash = hash_slide_page(&updated_page);
-
-    if let Some(slot) = deck.pages.iter_mut().find(|p| p.id == updated_page.id) {
-        *slot = updated_page;
+    if let Some(slot) = deck.pages.iter().find(|p| p.id == updated_page.id) {
+        let unchanged = slot.title == updated_page.title
+            && slot.notes == updated_page.notes
+            && slot.script == updated_page.script
+            && slot.shapes == updated_page.shapes;
+        if !unchanged {
+            updated_page.slide_revision = slot.slide_revision.saturating_add(1);
+            updated_page.content_hash = hash_slide_page(&updated_page);
+            if let Some(target) = deck.pages.iter_mut().find(|p| p.id == updated_page.id) {
+                *target = updated_page;
+            }
+        }
     } else {
+        updated_page.slide_revision = updated_page.slide_revision.saturating_add(1);
+        updated_page.content_hash = hash_slide_page(&updated_page);
         deck.slide_ids.push(updated_page.id.clone());
         deck.pages.push(updated_page);
     }

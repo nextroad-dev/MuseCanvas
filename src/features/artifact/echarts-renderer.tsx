@@ -502,6 +502,7 @@ export interface EChartsRendererProps {
   className?: string
   /** Rendered on the left of the caption row (before the title). */
   headerSlot?: React.ReactNode
+  onReload?: () => void
 }
 
 export function renderChartSpecToPngDataUrl(
@@ -536,7 +537,7 @@ export function renderChartSpecToPngDataUrl(
   }
 }
 
-export function EChartsRenderer({ spec, height = 280, className, headerSlot }: EChartsRendererProps) {
+export function EChartsRenderer({ spec, height = 280, className, headerSlot, onReload }: EChartsRendererProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const chartRef = useRef<echarts.ECharts | null>(null)
   const [mode, setMode] = useState<'chart' | 'table'>('chart')
@@ -642,10 +643,11 @@ export function EChartsRenderer({ spec, height = 280, className, headerSlot }: E
     if (!datasetBindingId) return
     setRecomputing(true)
     try {
-      const updated = await api.chartRecomputeBinding(datasetBindingId, `v-${Date.now()}`, {})
-      setRecomputeNote(`数据绑定已重算 (${updated.datasetVersion})`)
-    } catch {
-      setRecomputeNote('数据绑定重算失败')
+      const updated = await api.chartRecomputeBinding(datasetBindingId, null, null)
+      setRecomputeNote(`数据绑定已按最新数据源重算 (${updated.datasetVersion})`)
+      onReload?.()
+    } catch (e) {
+      setRecomputeNote(e instanceof Error ? e.message : '数据绑定重算失败')
     } finally {
       setRecomputing(false)
     }

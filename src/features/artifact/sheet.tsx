@@ -1,13 +1,14 @@
 /**
  * Workbook Sheet Artifact renderer & pivot/filter toolbar (E03 & E04).
  */
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { TableIcon } from '@/components/icons/muse'
 import { buttonClass } from '@/components/ui/button'
 import { iconSize } from '@/components/ui/size'
 import { api } from '@/lib/backend'
 import type {
   ArtifactDocument,
+  ArtifactSummary,
   ChartDataBinding,
   SheetQueryResult,
   SheetWorkbookSpec,
@@ -33,11 +34,32 @@ export function SheetArtifactView({
   const [pyScript, setPyScript] = useState('')
   const [pyResult, setPyResult] = useState<Record<string, unknown> | null>(null)
   const [binding, setBinding] = useState<ChartDataBinding | null>(null)
+  const [chartArtifacts, setChartArtifacts] = useState<ArtifactSummary[]>([])
+  const [chartTargetId, setChartTargetId] = useState('')
+  const [bindRange, setBindRange] = useState('A1:Z100')
   const [importCsv, setImportCsv] = useState('')
   const [importOpen, setImportOpen] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
   const tab = workbook?.sheets?.[activeSheet] ?? null
   const rows = tab?.cells ?? workbook?.cells ?? []
+
+  useEffect(() => {
+    let cancelled = false
+    void api
+      .artifactList(artifact.conversationId)
+      .then((list) => {
+        if (cancelled) return
+        const charts = list.filter((item) => item.type === 'chart' && item.id !== artifact.id)
+        setChartArtifacts(charts)
+        setChartTargetId((current) =>
+          current && charts.some((c) => c.id === current) ? current : charts[0]?.id ?? '',
+        )
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [artifact.conversationId, artifact.id])
 
   const runQuickPivot = async () => {
     const res = await api.sheetQueryPivot(artifact.conversationId, artifact.id, {
@@ -118,17 +140,25 @@ export function SheetArtifactView({
   }
 
   const handleBindChart = async () => {
+    if (!chartTargetId) {
+      setNotice('请先在当前会话创建一个图表作品，再绑定数据源')
+      return
+    }
     const scriptHash = typeof pyResult?.scriptHash === 'string' ? pyResult.scriptHash : 'sheet-direct'
-    const bound = await api.chartBindDataset(
-      artifact.id,
-      artifact.id,
-      artifact.versionId,
-      'A1:Z100',
-      scriptHash,
-      { x: 'col0', y: 'col1' },
-    )
-    setBinding(bound)
-    setNotice(`已绑定图表数据源 (v=${bound.datasetVersion})`)
+    try {
+      const bound = await api.chartBindDataset(
+        chartTargetId,
+        artifact.id,
+        artifact.versionId,
+        bindRange.trim() || 'A1:Z100',
+        scriptHash,
+        { x: 'col0', y: 'col1' },
+      )
+      setBinding(bound)
+      setNotice(`已绑定图表数据源 (v=${bound.datasetVersion})`)
+    } catch (e) {
+      setNotice(e instanceof Error ? e.message : '绑定图表数据源失败')
+    }
   }
 
   return (
@@ -158,7 +188,33 @@ export function SheetArtifactView({
           <button type="button" onClick={() => void handleExportSheet('xlsx')} className={buttonClass('ghost', 'sm')}>
             导出 XLSX
           </button>
-          <button type="button" onClick={() => void handleBindChart()} className={buttonClass('tonal', 'sm')}>
+          <select
+            aria-label="绑定目标图表作品"
+            value={chartTargetId}
+            onChange={(e) => setChartTargetId(e.target.value)}
+            className="rounded-control border border-border bg-surface px-1.5 py-1 text-4xs text-foreground"
+          >
+            <option value="">{chartArtifacts.length === 0 ? '当前会话暂无图表作品' : '选择目标图表…'}</option>
+            {chartArtifacts.map((chart) => (
+              <option key={chart.id} value={chart.id}>
+                {chart.title}
+              </option>
+            ))}
+          </select>
+          <input
+            type="text"
+            value={bindRange}
+            onChange={(e) => setBindRange(e.target.value)}
+            aria-label="图表数据源范围"
+            placeholder="A1:C10"
+            className="w-20 rounded-control border border-border bg-surface px-1.5 py-1 text-4xs text-foreground"
+          />
+          <button
+            type="button"
+            disabled={!chartTargetId}
+            onClick={() => void handleBindChart()}
+            className={buttonClass('tonal', 'sm')}
+          >
             绑定图表
           </button>
           <button type="button" onClick={() => void runQuickPivot()} className={buttonClass('tonal', 'sm')}>
@@ -201,6 +257,7 @@ export function SheetArtifactView({
                 {row.map((cell, ci) => (
                   <td key={ci} className="px-2.5 py-1.5 text-foreground">
                     <input
+                      key={`${activeSheet}:${artifact.versionId}:${ri}:${ci}:${cell}`}
                       type="text"
                       defaultValue={cell}
                       aria-label={`单元格 ${ri + 1}-${ci + 1}`}

@@ -416,6 +416,7 @@ pub fn run() {
             commands::sheet::sheet_export_file,
             commands::sheet::sheet_run_python_analysis,
             commands::sheet::chart_bind_dataset,
+            commands::sheet::chart_data_binding_get,
             commands::sheet::chart_recompute_binding,
             commands::slides::slides_reorder,
             commands::slides::slides_update_page,

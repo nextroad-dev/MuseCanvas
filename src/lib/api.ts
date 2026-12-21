@@ -1745,10 +1745,13 @@ export const chartBindDataset = (
     seriesMap,
   })
 
+export const chartDataBindingGet = (bindingId: string) =>
+  invoke<ChartDataBinding>('chart_data_binding_get', { bindingId })
+
 export const chartRecomputeBinding = (
   bindingId: string,
-  newDatasetVersion: string,
-  newSeriesMap: Record<string, unknown>,
+  newDatasetVersion: string | null = null,
+  newSeriesMap: Record<string, unknown> | null = null,
 ) =>
   invoke<ChartDataBinding>('chart_recompute_binding', {
     bindingId,
@@ -1933,11 +1936,19 @@ export const syncEnable = (
   endpoint: string,
   projectIds: string[],
   pairedDeviceId: string,
+  selectedVersionIds: string[] | null = null,
+  includeAssets = true,
+  includeBoard = true,
+  pairingSecret: string | null = null,
 ) =>
   invoke<SyncConfig>('sync_enable', {
     endpoint,
     projectIds,
     pairedDeviceId,
+    selectedVersionIds,
+    includeAssets,
+    includeBoard,
+    pairingSecret,
   })
 
 export const syncRunOnce = () =>

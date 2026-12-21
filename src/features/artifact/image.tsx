@@ -20,6 +20,9 @@ interface ImageArtifactData {
   lastEditParams?: Record<string, unknown>
 }
 
+// Survives renderer remounts (tab switches / version updates) so before/after compare remains usable.
+const previousPngByArtifact = new Map<string, string>()
+
 export function ImageArtifactView({
   artifact,
   onUpdated,
@@ -45,11 +48,12 @@ export function ImageArtifactView({
   const [busy, setBusy] = useState(false)
   const [compareBefore, setCompareBefore] = useState(false)
   const [genPrompt, setGenPrompt] = useState(data.prompt ?? '')
+  const [genModelId, setGenModelId] = useState(data.modelId ?? '')
   const [genResult, setGenResult] = useState<ImageGenerateResult | null>(null)
   const [error, setError] = useState<string | null>(null)
 
   const handleGenerateCandidates = async () => {
-    if (!genPrompt.trim()) return
+    if (!genPrompt.trim() || !genModelId.trim()) return
     setBusy(true)
     setError(null)
     try {
@@ -59,7 +63,7 @@ export function ImageArtifactView({
         referenceIds: [],
         count: 3,
         seed: data.seed ?? null,
-        modelId: data.modelId ?? 'default-image',
+        modelId: genModelId.trim(),
       })
       setGenResult(res)
     } catch (e) {
@@ -88,10 +92,12 @@ export function ImageArtifactView({
   }
 
   useEffect(() => {
-    void api.imageCapabilitiesGet(data.modelId ?? null).then(setCaps)
-  }, [data.modelId])
+    void api.imageCapabilitiesGet(genModelId.trim() || data.modelId || null).then(setCaps).catch(() => {})
+  }, [data.modelId, genModelId])
 
-  const [prevPngBase64, setPrevPngBase64] = useState<string | null>(null)
+  const [prevPngBase64, setPrevPngBase64] = useState<string | null>(
+    () => previousPngByArtifact.get(artifact.id) ?? null,
+  )
   const [cropRect, setCropRect] = useState({ x: 0, y: 0, width: 64, height: 64 })
 
   const runEdit = async (patch: {
@@ -104,7 +110,10 @@ export function ImageArtifactView({
     setBusy(true)
     setError(null)
     try {
-      if (data.pngBase64) setPrevPngBase64(data.pngBase64)
+      if (data.pngBase64) {
+        previousPngByArtifact.set(artifact.id, data.pngBase64)
+        setPrevPngBase64(data.pngBase64)
+      }
       const next = await api.imageEditApply({
         conversationId: artifact.conversationId,
         artifactId: artifact.id,
@@ -266,9 +275,17 @@ export function ImageArtifactView({
           placeholder="输入新提示词生成多候选图（支持参考图）"
           className="min-w-0 flex-1 rounded-control border border-border bg-surface px-2 py-1 text-foreground"
         />
+        <input
+          type="text"
+          value={genModelId}
+          onChange={(e) => setGenModelId(e.target.value)}
+          placeholder="图片模型 ID（必填）"
+          aria-label="图片模型 ID"
+          className="w-40 rounded-control border border-border bg-surface px-2 py-1 text-foreground"
+        />
         <button
           type="button"
-          disabled={busy || !genPrompt.trim()}
+          disabled={busy || !genPrompt.trim() || !genModelId.trim()}
           onClick={() => void handleGenerateCandidates()}
           className={buttonClass('primary', 'sm')}
         >

@@ -32,6 +32,8 @@ export function friendlyToolLabel(
     case 'python.exec': return 'Python 计算'
     case 'memory.propose': return '记忆整理'
     case 'attachment.read_authorized': return '读取附件'
+    case 'conversation.search': return '检索历史会话'
+    case 'conversation.read': return '读取历史会话'
     case 'task.plan': return '规划任务'
     case 'task.update': return '更新任务进度'
     default: {

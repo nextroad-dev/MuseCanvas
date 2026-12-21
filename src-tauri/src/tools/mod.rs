@@ -3,6 +3,7 @@
 
 pub mod artifact;
 pub mod attachment;
+pub mod conversation;
 pub mod mcp;
 pub mod memory;
 pub mod python;

@@ -469,6 +469,8 @@ pub fn resolve_effective_tools_with_options(
         }
 
         push_unique(&mut tools, "attachment.read_authorized");
+        push_unique(&mut tools, "conversation.search");
+        push_unique(&mut tools, "conversation.read");
         push_unique(&mut tools, "task.plan");
         push_unique(&mut tools, "task.update");
         push_unique(&mut tools, "python.exec");
@@ -1679,6 +1681,12 @@ fn conversation_context_with_caches(
         .any(|tool| tool == "task.plan" || tool == "task.update")
     {
         tool_skills.push(include_str!("../skills/task-progress-v1.md"));
+    }
+    if enabled_tools
+        .iter()
+        .any(|tool| tool == "conversation.search" || tool == "conversation.read")
+    {
+        tool_skills.push(include_str!("../skills/conversation-search-v1.md"));
     }
     let supports_system = capabilities.system_instruction == CapabilityState::Supported;
     // Style preferences use non-blocking soft degradation: only inject when the model
@@ -4360,6 +4368,63 @@ fn approval_presentation(
             presentation.recipient = Some("仅限当前会话/项目已授权的本地文件；所选片段将发送给当前模型".into());
             presentation.outbound_preview = Some(format!("附件 ID：{asset_id}"));
         }
+        "conversation.search" => {
+            let query = arguments
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let scope_label = match arguments.get("scope").and_then(Value::as_str) {
+                Some("project") => "仅当前项目",
+                _ => "全部非无痕历史会话",
+            };
+            let include_archived = arguments
+                .get("includeArchived")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let archive_note = if include_archived {
+                "含已归档会话"
+            } else {
+                "仅活跃会话"
+            };
+            presentation.headline = Some("检索本地历史会话？".into());
+            presentation.recipient = Some(
+                "仅读取本机非无痕历史会话（无痕会话已自动排除）；命中摘要将发送给当前模型".into(),
+            );
+            presentation.outbound_preview = Some(format!(
+                "检索词：{query}\n范围：{scope_label}（{archive_note}）"
+            ));
+        }
+        "conversation.read" => {
+            let conv_id = arguments
+                .get("conversationId")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let conv_meta = db.and_then(|lock| {
+                let conn = lock.lock().ok()?;
+                conn.query_row(
+                    "SELECT title, archived FROM conversations
+                     WHERE id = ?1
+                       AND NOT EXISTS (SELECT 1 FROM private_sessions ps WHERE ps.id = conversations.id)",
+                    [conv_id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)),
+                )
+                .ok()
+            });
+            let display_title = match conv_meta {
+                Some((title, true)) => format!("《{title}》（已归档）"),
+                Some((title, false)) => format!("《{title}》"),
+                None => "指定历史会话".to_owned(),
+            };
+            let limit = arguments
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(12);
+            presentation.headline = Some(format!("读取历史会话 {display_title}？"));
+            presentation.recipient = Some(
+                "仅读取本机非无痕历史会话消息；所选片段将发送给当前模型用于本轮回复".into(),
+            );
+            presentation.outbound_preview = Some(format!("目标会话：{display_title}（最多 {limit} 条消息）"));
+        }
         "memory.propose" => {
             presentation.headline = Some("生成待确认的记忆建议？".into());
             presentation.recipient = Some("仅写入待确认队列，经你点击确认前不会保存为长期记忆".into());
@@ -4418,6 +4483,8 @@ fn is_read_only_builtin_tool(name: &str) -> bool {
             | "web.fetch"
             | "web.browse"
             | "attachment.read_authorized"
+            | "conversation.search"
+            | "conversation.read"
             | "memory.propose"
             | "task.plan"
             | "task.update"
@@ -4442,6 +4509,9 @@ fn read_only_tool_failure_feedback(tool_name: &str, error: &AppError) -> (String
         ("python.exec", _) => safe_summary(&error.message),
         ("attachment.read_authorized", ErrorKind::NotFound) => "找不到指定的已授权附件".to_owned(),
         ("attachment.read_authorized", _) => safe_summary(&error.message),
+        ("conversation.search", _) => safe_summary(&error.message),
+        ("conversation.read", ErrorKind::NotFound) => "找不到指定的历史会话".to_owned(),
+        ("conversation.read", _) => safe_summary(&error.message),
         ("memory.propose", _) => safe_summary(&error.message),
         ("task.plan", _) => safe_summary(&error.message),
         ("task.update", _) => safe_summary(&error.message),
@@ -4485,6 +4555,14 @@ fn read_only_tool_failure_feedback(tool_name: &str, error: &AppError) -> (String
         ),
         ("attachment.read_authorized", _) => format!(
             "Authorized attachment read failed ({}). Do not assume file contents.",
+            safe_summary(&error.message)
+        ),
+        ("conversation.search", _) => format!(
+            "Conversation history search failed ({}). Do not fabricate prior discussions.",
+            safe_summary(&error.message)
+        ),
+        ("conversation.read", _) => format!(
+            "Conversation history read failed ({}). Do not fabricate prior conversation contents.",
             safe_summary(&error.message)
         ),
         ("memory.propose", _) => format!(
@@ -4661,6 +4739,8 @@ fn tool_preparing_summary(tool_name: &str, policy: ToolApprovalPolicy) -> &'stat
         "task.plan" => "正在规划任务步骤…",
         "task.update" => "正在更新任务进度…",
         "attachment.read_authorized" => "正在准备读取附件…",
+        "conversation.search" => "正在准备检索历史会话…",
+        "conversation.read" => "正在准备读取历史会话…",
         name if name.starts_with("mcp.") => "正在准备调用外部工具…",
         _ => "正在准备调用参数…",
     }
@@ -4682,6 +4762,8 @@ fn tool_running_summary(tool_name: &str) -> &'static str {
         "task.plan" => "正在规划任务步骤…",
         "task.update" => "正在更新任务进度…",
         "attachment.read_authorized" => "正在读取已授权附件…",
+        "conversation.search" => "正在检索历史会话…",
+        "conversation.read" => "正在读取历史会话…",
         name if name.starts_with("mcp.") => "正在调用外部工具…",
         _ => "正在执行…",
     }
@@ -10948,5 +11030,216 @@ use crate::contract::{
                 Some("Docs Server / search_docs".into()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn conversation_search_and_read_respect_ask_allow_deny_and_effective_tools() {
+        let f = fixture();
+        let current_conv_id = f.new_conversation();
+        let past_conv_id = f.new_conversation();
+        {
+            let conn = f.db.lock().unwrap();
+            repo::conversation::rename(&conn, &past_conv_id, "过往里程碑").unwrap();
+            let past_msg = repo::message::insert(
+                &conn,
+                &past_conv_id,
+                MessageRole::Assistant,
+                "里程碑结论：采用 SQLite FTS5 本地检索方案",
+                MessageStatus::Done,
+                Some(&f.model_id),
+            )
+            .unwrap();
+            repo::conversation::set_archived(&conn, &past_conv_id, true).unwrap();
+            crate::local_search::index::ensure_index(&conn).unwrap();
+            crate::local_search::index::upsert_message(&conn, &past_msg.id).unwrap();
+        }
+
+        let db = Arc::new(f.db);
+        let registry = Arc::new(ToolRegistry::new());
+        crate::tools::conversation::register(&registry, db.clone(), std::path::PathBuf::new())
+            .unwrap();
+
+        // Effective tools expose both conversation tools when tools are allowed, and hide them under Deny.
+        {
+            let guard = db.lock().unwrap();
+            let avail = resolve_effective_tools_with_options(
+                &guard,
+                &f.creds,
+                None,
+                &registry,
+                None,
+                &f.model_id,
+                None,
+                Some(true),
+                Some(ToolApprovalPolicy::Ask),
+            )
+            .unwrap();
+            assert!(avail.effective_tools.iter().any(|t| t == "conversation.search"));
+            assert!(avail.effective_tools.iter().any(|t| t == "conversation.read"));
+
+            let denied = resolve_effective_tools_with_options(
+                &guard,
+                &f.creds,
+                None,
+                &registry,
+                None,
+                &f.model_id,
+                None,
+                Some(true),
+                Some(ToolApprovalPolicy::Deny),
+            )
+            .unwrap();
+            assert!(denied.effective_tools.is_empty());
+        }
+
+        // Allow policy runs search -> read seamlessly without prompting.
+        let store = RecordingStore::default();
+        let approvals = Arc::new(ToolApprovalManager::new());
+        let adapter = ScriptedAdapter::new(vec![
+            vec![
+                Step::Chunk(StreamChunk::ToolCall(ToolCall {
+                    id: "call-s".into(),
+                    name: "mc_conversation_search".into(),
+                    arguments: serde_json::json!({ "query": "FTS5" }).to_string(),
+                })),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls)),
+            ],
+            vec![
+                Step::Chunk(StreamChunk::ToolCall(ToolCall {
+                    id: "call-r".into(),
+                    name: "mc_conversation_read".into(),
+                    arguments: serde_json::json!({ "conversationId": past_conv_id }).to_string(),
+                })),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls)),
+            ],
+            vec![
+                delta("已核对历史结论。"),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::Stop)),
+            ],
+        ]);
+        let mut request = req();
+        request.messages.push(ChatMessage {
+            role: MessageRole::User,
+            content: "查一下之前的检索方案".into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_call_name: None,
+            images: Vec::new(),
+        });
+        let enabled = vec!["conversation.search".to_owned(), "conversation.read".to_owned()];
+        request.tools = registry.definitions_for(&enabled).unwrap();
+        let runtime_allow = ToolRunContext {
+            conversation_id: current_conv_id.clone(),
+            request_id: "req-conv-allow".into(),
+            registry: registry.clone(),
+            approvals: approvals.clone(),
+            enabled_tools: enabled.clone(),
+            approval_policy: ToolApprovalPolicy::Allow,
+            context_budget_tokens: 24_000,
+            pinned_search: None,
+            fetch_pipeline: None,
+            browser: None,
+            db: Some(db.clone()),
+            attachment_excerpts: Vec::new(),
+        };
+        let mut allow_events = Vec::new();
+        let outcome = run_stream_with_tools_retry(
+            &store,
+            &adapter,
+            "asst-conv-allow",
+            request,
+            CancellationToken::new(),
+            None::<fn() -> std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,
+            Some(runtime_allow),
+            |ev| allow_events.push(ev),
+        )
+        .await;
+        assert_eq!(outcome.status, MessageStatus::Done);
+        assert!(
+            !allow_events
+                .iter()
+                .any(|e| matches!(e, ChatEvent::ToolApprovalRequired { .. })),
+            "Allow policy must not prompt"
+        );
+        assert!(allow_events.iter().any(|e| matches!(
+            e,
+            ChatEvent::ToolStatus { tool_name, status: ToolCallStatus::Completed, .. }
+            if tool_name == "conversation.read"
+        )));
+
+        // Ask policy MUST prompt before running conversation.search, and denying rejects execution.
+        let store_ask = RecordingStore::default();
+        let approvals_ask = Arc::new(ToolApprovalManager::new());
+        let adapter_ask = ScriptedAdapter::new(vec![
+            vec![
+                Step::Chunk(StreamChunk::ToolCall(ToolCall {
+                    id: "call-ask-s".into(),
+                    name: "mc_conversation_search".into(),
+                    arguments: serde_json::json!({ "query": "FTS5" }).to_string(),
+                })),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls)),
+            ],
+            vec![
+                delta("用户未授权检索历史会话。"),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::Stop)),
+            ],
+        ]);
+        let mut req_ask = req();
+        req_ask.messages.push(ChatMessage {
+            role: MessageRole::User,
+            content: "查历史".into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_call_name: None,
+            images: Vec::new(),
+        });
+        req_ask.tools = registry.definitions_for(&enabled).unwrap();
+        let runtime_ask = ToolRunContext {
+            conversation_id: current_conv_id,
+            request_id: "req-conv-ask".into(),
+            registry: registry.clone(),
+            approvals: approvals_ask.clone(),
+            enabled_tools: enabled,
+            approval_policy: ToolApprovalPolicy::Ask,
+            context_budget_tokens: 24_000,
+            pinned_search: None,
+            fetch_pipeline: None,
+            browser: None,
+            db: Some(db.clone()),
+            attachment_excerpts: Vec::new(),
+        };
+        let mut prompted = false;
+        let approvals_responder = approvals_ask.clone();
+        let outcome_ask = run_stream_with_tools_retry(
+            &store_ask,
+            &adapter_ask,
+            "asst-conv-ask",
+            req_ask,
+            CancellationToken::new(),
+            None::<fn() -> std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,
+            Some(runtime_ask),
+            |ev| {
+                if let ChatEvent::ToolApprovalRequired {
+                    request_id,
+                    call_id,
+                    approval_id,
+                    tool_name,
+                    ..
+                } = ev
+                {
+                    assert_eq!(tool_name, "conversation.search");
+                    prompted = true;
+                    let _ = approvals_responder.resolve(
+                        &request_id,
+                        &call_id,
+                        &approval_id,
+                        ToolApprovalDecision::Deny,
+                    );
+                }
+            },
+        )
+        .await;
+        assert!(prompted, "Ask policy must prompt before executing conversation.search");
+        assert_eq!(outcome_ask.status, MessageStatus::Done);
     }
 }

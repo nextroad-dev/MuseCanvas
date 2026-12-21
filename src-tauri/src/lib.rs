@@ -106,6 +106,7 @@ impl AppState {
         if register_builtins {
             tools::artifact::register(&tools, db.clone(), data_dir.clone())?;
             tools::attachment::register(&tools, db.clone(), data_dir.clone())?;
+            tools::conversation::register(&tools, db.clone(), data_dir.clone())?;
             tools::web_search::register_unpinned(&tools)?;
             tools::web_fetch::register(&tools)?;
             tools::web_browser::register_unpinned(&tools)?;

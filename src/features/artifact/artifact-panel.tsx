@@ -61,7 +61,15 @@ import {
   suggestedExportFileName,
   type ExportSubmitPayload,
 } from './export-dialog'
-import { buildHtmlForeignObjectSvg, renderChartToPngBase64, renderSvgToPngBase64 } from './export-client'
+import {
+  buildPaginatedPrintableHtml,
+  detectHorizontalOverflow,
+  measureHtmlLayoutFromMarkup,
+  planFullPageCaptureTiles,
+  renderChartToPngBase64,
+  renderHtmlLongScreenshotToPngBase64,
+  renderSvgToPngBase64,
+} from './export-client'
 import { artifactTypeLabel } from './extract-blocks'
 import { ArtifactTypeGlyph } from './icon-map'
 import type { PreviewRecoverySnapshot, PreviewTargetIdentity } from './preview-recovery'
@@ -668,12 +676,22 @@ export function ArtifactPanel({
             throw new Error(e instanceof Error ? e.message : '图片作品内容无效，无法导出 PNG')
           }
         } else if (doc.type === 'html') {
-          const metrics = await api.artifactPreviewMeasure(doc.content, 1280, 720, 4096)
-          if (metrics.requiresTiling) {
-            setVisualStatus(`检测到长页面（高 ${metrics.fullHeight}px，建议分 ${metrics.tileCount} 片渲染），正在按整页高度导出`)
+          const measured = measureHtmlLayoutFromMarkup(doc.content, 390, 844)
+          const metrics = await api.artifactPreviewMeasure(doc.content, 390, 844, 4096)
+          const effectiveHeight = Math.max(measured.fullHeight, metrics.fullHeight)
+          const rendered = await renderHtmlLongScreenshotToPngBase64(
+            doc.content,
+            { width: metrics.viewportWidth, height: metrics.viewportHeight },
+            effectiveHeight,
+            {
+              maxSingleHeight: 4096,
+              allowTiled: Boolean(payload.allowTiledLongScreenshot),
+            },
+          )
+          if (rendered.tiledWarning) {
+            setVisualStatus(rendered.tiledWarning)
           }
-          const safeSvg = buildHtmlForeignObjectSvg(doc.content, metrics.viewportWidth, metrics.fullHeight)
-          pngBase64 = await renderSvgToPngBase64(safeSvg, 1)
+          pngBase64 = rendered.pngBase64
         } else {
           throw new Error('PNG 导出仅支持 SVG、图表、图片或 HTML 作品')
         }
@@ -706,26 +724,15 @@ export function ArtifactPanel({
             sources,
             chatHistories,
           })
-        } else if (doc.type === 'slides') {
-          try {
-            const deck = JSON.parse(doc.content) as {
-              theme?: string
-              slides?: Array<{ title?: string; body?: string; notes?: string }>
-            }
-            const pages = (deck.slides ?? [])
-              .map(
-                (s, i) =>
-                  `<section style="page-break-after:always;padding:48px;min-height:90vh;box-sizing:border-box;"><h1>${(s.title ?? `幻灯片 ${i + 1}`).replace(/</g, '&lt;')}</h1><p>${(s.body ?? '').replace(/</g, '&lt;')}</p></section>`,
-              )
-              .join('')
-            pdfHtml = `<!doctype html><html><head><meta charset="utf-8"><title>${doc.title.replace(/</g, '&lt;')}</title></head><body>${pages}</body></html>`
-          } catch {
-            throw new Error('演示文稿内容无效，无法导出 PDF')
-          }
-        } else if (doc.type === 'html') {
-          pdfHtml = doc.content
+        } else if (doc.type === 'slides' || doc.type === 'html' || doc.type === 'markdown') {
+          const built = buildPaginatedPrintableHtml(
+            { type: doc.type, title: doc.title, content: doc.content },
+            payload.pageBreaks ?? [],
+          )
+          pdfHtml = built.html
+          setVisualStatus(`已按预览分页生成 ${built.pageCount} 页 PDF 内容`)
         } else {
-          throw new Error('PDF 导出仅适用于组合页面、演示文稿或 HTML 作品')
+          throw new Error('PDF 导出仅适用于组合页面、演示文稿、Markdown 或 HTML 作品')
         }
       }
       return onExportArtifact({
@@ -1862,6 +1869,41 @@ export function ArtifactPanel({
                       >
                         解析隔离节点树
                       </button>
+                      {current.type === 'html' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const localMeasured = measureHtmlLayoutFromMarkup(current.content, 390, 844)
+                            const localOverflows = detectHorizontalOverflow(390, localMeasured.elements)
+                            void api
+                              .artifactPreviewMeasure(current.content, 390, 844, 4096)
+                              .then((m) => {
+                                const plan = planFullPageCaptureTiles(
+                                  { width: 390, height: 844 },
+                                  Math.max(localMeasured.fullHeight, m.fullHeight),
+                                  4096,
+                                )
+                                const overflowSummary =
+                                  localOverflows.length > 0
+                                    ? localOverflows
+                                        .map((ov) => `${ov.selector} 超出 +${ov.overflowPx}px`)
+                                        .join('；')
+                                    : m.overflowRects.length > 0
+                                      ? m.overflowRects
+                                          .map((ov) => `${ov.selector} 超出 +${ov.overflowPx}px`)
+                                          .join('；')
+                                      : '无横向溢出'
+                                setVisualStatus(
+                                  `长图检测：总高 ${plan.totalHeight}px（${plan.requiresTiling ? `需分 ${plan.tiles.length} 片` : '单图完整'}）· ${overflowSummary}`,
+                                )
+                              })
+                              .catch((e) => setVisualStatus(e instanceof Error ? e.message : '溢出检测失败'))
+                          }}
+                          className={buttonClass('tonal', 'sm')}
+                        >
+                          检测溢出与长图
+                        </button>
+                      )}
                       {isolatedNodes.slice(0, 3).map((node) => (
                         <button
                           key={node.nodeFingerprint}

@@ -198,3 +198,214 @@ export function detectHorizontalOverflow(
   }
   return out
 }
+
+/**
+ * Deterministic layout measurement over HTML markup for A05 overflow localization and full-page
+ * height computation (works in headless tests and browser UI alike without reading cross-origin iframes).
+ */
+export function measureHtmlLayoutFromMarkup(
+  html: string,
+  _viewportWidth: number,
+  viewportHeight: number,
+): { fullHeight: number; elements: MeasuredElementRect[] } {
+  const safeH = Math.max(1, Math.round(viewportHeight))
+  let fullHeight = safeH
+  const elements: MeasuredElementRect[] = []
+  const tagRe = /<([a-zA-Z][a-zA-Z0-9-]*)([^>]*)>/g
+  let match: RegExpExecArray | null
+  let runningTop = 0
+  while ((match = tagRe.exec(html)) !== null) {
+    const tag = match[1].toLowerCase()
+    const attrs = match[2] ?? ''
+    const styleMatch = /style\s*=\s*["']([^"']+)["']/i.exec(attrs)
+    const style = styleMatch?.[1] ?? ''
+    const idMatch = /\bid\s*=\s*["']([^"']+)["']/i.exec(attrs)
+    const classMatch = /\bclass\s*=\s*["']([^"']+)["']/i.exec(attrs)
+    const selector = idMatch
+      ? `#${idMatch[1]}`
+      : classMatch
+        ? `${tag}.${classMatch[1].trim().split(/\s+/)[0]}`
+        : `${tag}@${match.index}`
+
+    const widthMatch = /(?:min-)?width\s*:\s*(\d+(?:\.\d+)?)px/i.exec(style)
+    const heightMatch = /(?:min-)?height\s*:\s*(\d+(?:\.\d+)?)px/i.exec(style)
+    const w = widthMatch ? Number(widthMatch[1]) : 0
+    const h = heightMatch ? Number(heightMatch[1]) : 0
+    if (h > fullHeight) fullHeight = Math.ceil(h)
+    if (w > 0) {
+      elements.push({
+        selector,
+        left: 0,
+        right: w,
+        top: runningTop,
+        height: h > 0 ? h : 40,
+      })
+    }
+    if (h > 0 && tag !== 'main' && tag !== 'body' && tag !== 'html') {
+      runningTop += h
+    }
+  }
+  if (runningTop > fullHeight) {
+    fullHeight = Math.ceil(runningTop)
+  }
+  return { fullHeight, elements }
+}
+
+export interface HtmlLongScreenshotTilesResult {
+  requiresTiling: boolean
+  plan: FullPageCapturePlan
+  tileSvgs: string[]
+}
+
+/**
+ * Builds tiled SVG-foreignObject capture frames covering `y = 0 .. fullHeight`.
+ * Strictly refuses silent truncation when `requiresTiling` is true and `allowTiled` is false.
+ */
+export function buildHtmlLongScreenshotTiles(
+  html: string,
+  viewport: { width: number; height: number },
+  fullHeight: number,
+  options: { maxSingleHeight?: number; allowTiled?: boolean } = {},
+): HtmlLongScreenshotTilesResult {
+  const maxSingleHeight = options.maxSingleHeight ?? MAX_RASTER_EDGE
+  const plan = planFullPageCaptureTiles(viewport, fullHeight, maxSingleHeight)
+  if (plan.requiresTiling && !options.allowTiled) {
+    throw new Error(
+      `页面总高 ${plan.totalHeight}px 超出单图上限 ${maxSingleHeight}px，需分 ${plan.tiles.length} 片渲染（拒绝静默截断，请先确认分片导出）`,
+    )
+  }
+  const stripped = html.replace(/<script[\s\S]*?<\/script>/gi, '')
+  const tileSvgs = plan.tiles.map(
+    (tile) =>
+      `<svg xmlns="http://www.w3.org/2000/svg" width="${plan.viewportWidth}" height="${tile.height}"><foreignObject width="100%" height="100%"><div xmlns="http://www.w3.org/1999/xhtml" style="width:${plan.viewportWidth}px;transform:translateY(-${tile.y}px)">${stripped}</div></foreignObject></svg>`,
+  )
+  return { requiresTiling: plan.requiresTiling, plan, tileSvgs }
+}
+
+/**
+ * Renders HTML full-page / tiled long screenshot into a single PNG base64 covering every tile
+ * from y=0 through the final row (proportionally scaled if total stitched height exceeds canvas edge).
+ */
+export async function renderHtmlLongScreenshotToPngBase64(
+  html: string,
+  viewport: { width: number; height: number },
+  fullHeight: number,
+  options: { maxSingleHeight?: number; allowTiled?: boolean } = {},
+): Promise<{ pngBase64: string; plan: FullPageCapturePlan; tiledWarning: string | null }> {
+  const built = buildHtmlLongScreenshotTiles(html, viewport, fullHeight, options)
+  if (built.tileSvgs.length === 1) {
+    const pngBase64 = await renderSvgToPngBase64(built.tileSvgs[0], 1)
+    return { pngBase64, plan: built.plan, tiledWarning: null }
+  }
+  const tilePngs = await Promise.all(built.tileSvgs.map((svg) => renderSvgToPngBase64(svg, 1)))
+  const images = await Promise.all(
+    tilePngs.map(
+      (b64) =>
+        new Promise<HTMLImageElement>((resolve, reject) => {
+          const img = new Image()
+          img.onload = () => resolve(img)
+          img.onerror = () => reject(new Error('长图分片图像合成失败'))
+          img.src = `data:image/png;base64,${b64}`
+        }),
+    ),
+  )
+  const scale = built.plan.totalHeight > MAX_RASTER_EDGE ? MAX_RASTER_EDGE / built.plan.totalHeight : 1
+  const outW = Math.max(1, Math.round(built.plan.viewportWidth * scale))
+  const outH = Math.max(1, Math.round(built.plan.totalHeight * scale))
+  const canvas = document.createElement('canvas')
+  canvas.width = outW
+  canvas.height = outH
+  const ctx = canvas.getContext('2d')
+  if (!ctx) throw new Error('浏览器画布上下文不可用')
+  ctx.fillStyle = readSurfaceBackground()
+  ctx.fillRect(0, 0, outW, outH)
+  let drawY = 0
+  for (let i = 0; i < images.length; i += 1) {
+    const tile = built.plan.tiles[i]
+    const drawH = Math.max(1, Math.round(tile.height * scale))
+    ctx.drawImage(images[i], 0, drawY, outW, drawH)
+    drawY += drawH
+  }
+  return {
+    pngBase64: dataUrlToBase64(canvas.toDataURL('image/png')),
+    plan: built.plan,
+    tiledWarning: `已按 ${built.plan.tiles.length} 片完整合成整页长图（覆盖 0..${built.plan.totalHeight}px 至末行）`,
+  }
+}
+
+function escapeHtmlText(text: string): string {
+  return text
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+}
+
+/**
+ * Builds deterministic zero-script printable HTML honoring preview `pageBreaks` for A06/E06 PDF export.
+ */
+export function buildPaginatedPrintableHtml(
+  doc: { type: 'html' | 'markdown' | 'slides'; title: string; content: string },
+  pageBreaks: number[] = [],
+): { html: string; pageCount: number } {
+  const sortedBreaks = [...new Set(pageBreaks.filter((n) => Number.isFinite(n) && n > 0))].sort(
+    (a, b) => a - b,
+  )
+  if (doc.type === 'slides') {
+    const deck = JSON.parse(doc.content) as {
+      slideIds?: string[]
+      theme?: string
+      pages?: Array<{
+        id: string
+        title?: string
+        notes?: string
+        script?: string
+        shapes?: Array<{ text?: string }>
+      }>
+      slides?: Array<{ title?: string; body?: string }>
+    }
+    const rawPages = Array.isArray(deck.pages) ? deck.pages : []
+    const orderedPages =
+      Array.isArray(deck.slideIds) && deck.slideIds.length > 0 && rawPages.length > 0
+        ? deck.slideIds
+            .map((id) => rawPages.find((p) => p.id === id))
+            .filter((p): p is NonNullable<typeof p> => Boolean(p))
+        : rawPages.length > 0
+          ? rawPages
+          : (deck.slides ?? []).map((s, idx) => ({
+              id: `slide-${idx + 1}`,
+              title: s.title ?? `幻灯片 ${idx + 1}`,
+              shapes: s.body ? [{ text: s.body }] : [],
+            }))
+    const sections = orderedPages
+      .map((page, idx) => {
+        const isLast = idx === orderedPages.length - 1
+        const bodyText = (page.shapes ?? [])
+          .map((sh) => (sh.text ? `<p>${escapeHtmlText(sh.text)}</p>` : ''))
+          .join('')
+        return `<section data-slide-index="${idx + 1}" style="${isLast ? '' : 'break-after:page;page-break-after:always;'}padding:48px;min-height:90vh;box-sizing:border-box;"><h1>${escapeHtmlText(page.title ?? `幻灯片 ${idx + 1}`)}</h1>${bodyText}</section>`
+      })
+      .join('')
+    return {
+      html: `<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtmlText(doc.title)}</title></head><body>${sections}</body></html>`,
+      pageCount: Math.max(1, orderedPages.length),
+    }
+  }
+
+  const sanitizedBody =
+    doc.type === 'markdown'
+      ? `<article style="white-space:pre-wrap;font-family:sans-serif;line-height:1.6">${escapeHtmlText(doc.content)}</article>`
+      : doc.content.replace(/<script[\s\S]*?<\/script>/gi, '')
+
+  const breakMarkers = sortedBreaks
+    .map(
+      (bp, idx) =>
+        `<div data-page-break="${bp}" data-page-index="${idx + 1}" style="break-after:page;page-break-after:always;height:0;overflow:hidden"></div>`,
+    )
+    .join('')
+
+  return {
+    html: `<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtmlText(doc.title)}</title><style>@page{margin:16mm;}</style></head><body>${sanitizedBody}${breakMarkers}</body></html>`,
+    pageCount: sortedBreaks.length + 1,
+  }
+}

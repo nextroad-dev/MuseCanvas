@@ -89,6 +89,17 @@ import { ContextControlPanel } from './context'
 import { ParallelComparePanel } from './compare'
 import { TaskEditor } from './task-editor'
 import {
+  buildScreenCaptureRegion,
+  createEmptyCaptureOverlayState,
+  drawCaptureOverlays,
+  pushCaptureRedaction,
+  pushCaptureStroke,
+  resolveCaptureBackdropColor,
+  resolveCaptureStrokeColor,
+  undoLastCaptureOverlay,
+  type CaptureOverlayState,
+} from './capture-helpers'
+import {
   approveTool,
   availableModels,
   cancel,
@@ -403,18 +414,68 @@ export function ChatPane({
   const [workspaceToolNotice, setWorkspaceToolNotice] = useState<string | null>(null)
   const availableModelList = useMemo(() => groups.flatMap((g) => g.models), [groups])
 
+  const [captureMonitorId, setCaptureMonitorId] = useState<'primary' | 'secondary'>('primary')
+  const [captureRegionInput, setCaptureRegionInput] = useState({ x: 0, y: 0, width: 800, height: 480 })
+  const [captureToolMode, setCaptureToolMode] = useState<'redact' | 'draw'>('redact')
+  const [captureOverlay, setCaptureOverlay] = useState<CaptureOverlayState>(() => createEmptyCaptureOverlayState())
+  const captureCanvasRef = useRef<HTMLCanvasElement | null>(null)
+  const captureDragRef = useRef<{
+    active: boolean
+    startX: number
+    startY: number
+    points: Array<[number, number]>
+  }>({ active: false, startX: 0, startY: 0, points: [] })
+
   const handleStartScreenCapture = useCallback(
-    async (width = 640, height = 360) => {
+    async () => {
       setCaptureNotice(null)
-      const staged = await api.captureScreenRegion({
-        region: { x: 0, y: 0, width, height },
-        includeCursor: false,
-      })
-      setStagedCapture(staged)
-      return staged
+      try {
+        const region = buildScreenCaptureRegion({
+          displayId: captureMonitorId,
+          x: captureRegionInput.x,
+          y: captureRegionInput.y,
+          width: captureRegionInput.width,
+          height: captureRegionInput.height,
+        })
+        const staged = await api.captureScreenRegion({
+          region,
+          includeCursor: false,
+        })
+        setCaptureOverlay(createEmptyCaptureOverlayState())
+        setStagedCapture(staged)
+        return staged
+      } catch (e) {
+        setCaptureNotice(e instanceof Error ? e.message : '区域截屏失败')
+        return null
+      }
     },
-    [],
+    [captureMonitorId, captureRegionInput],
   )
+
+  useEffect(() => {
+    const canvas = captureCanvasRef.current
+    if (!canvas || !stagedCapture) return
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+    const drawAll = (img?: HTMLImageElement) => {
+      ctx.clearRect(0, 0, canvas.width, canvas.height)
+      if (img) {
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+      } else {
+        ctx.fillStyle = resolveCaptureBackdropColor()
+        ctx.fillRect(0, 0, canvas.width, canvas.height)
+      }
+      drawCaptureOverlays(ctx, captureOverlay)
+    }
+    if (stagedCapture.previewBase64) {
+      const img = new Image()
+      img.onload = () => drawAll(img)
+      img.onerror = () => drawAll()
+      img.src = `data:image/png;base64,${stagedCapture.previewBase64}`
+    } else {
+      drawAll()
+    }
+  }, [stagedCapture, captureOverlay])
   const handleBranchRetryWithModel = useCallback(
     async (parentMessageId: string, nextModelId: string) => {
       if (!activeId) return null
@@ -2201,36 +2262,156 @@ export function ChatPane({
           )}
           {workspaceToolDrawer === 'capture' && (
             <div className="flex flex-col gap-2 rounded-card border border-border bg-surface p-3 text-xs">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-medium text-foreground">主动区域截图标注与打码</span>
-                <button
-                  type="button"
-                  onClick={() => void handleStartScreenCapture(640, 360)}
-                  className={buttonClass('primary', 'sm')}
-                >
-                  捕获屏幕区域
-                </button>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium text-foreground">主动双屏区域截图标注与打码</span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <select
+                    aria-label="截屏显示器"
+                    value={captureMonitorId}
+                    onChange={(e) => {
+                      const next = e.target.value === 'secondary' ? 'secondary' : 'primary'
+                      setCaptureMonitorId(next)
+                      setCaptureRegionInput((prev) => ({ ...prev, x: next === 'secondary' ? 1920 : 0 }))
+                    }}
+                    className="rounded-control border border-border bg-tonal px-2 py-1 text-foreground"
+                  >
+                    <option value="primary">主显示器</option>
+                    <option value="secondary">副显示器（扩展屏）</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => void handleStartScreenCapture()}
+                    className={buttonClass('primary', 'sm')}
+                  >
+                    捕获选定区域
+                  </button>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 text-muted-foreground">
+                <label className="flex items-center gap-1">
+                  X
+                  <input
+                    type="number"
+                    aria-label="截屏区域 X"
+                    value={captureRegionInput.x}
+                    onChange={(e) => setCaptureRegionInput((p) => ({ ...p, x: Number(e.target.value) || 0 }))}
+                    className="w-16 rounded-control border border-border bg-tonal px-1.5 py-0.5 text-foreground"
+                  />
+                </label>
+                <label className="flex items-center gap-1">
+                  Y
+                  <input
+                    type="number"
+                    aria-label="截屏区域 Y"
+                    value={captureRegionInput.y}
+                    onChange={(e) => setCaptureRegionInput((p) => ({ ...p, y: Number(e.target.value) || 0 }))}
+                    className="w-16 rounded-control border border-border bg-tonal px-1.5 py-0.5 text-foreground"
+                  />
+                </label>
+                <label className="flex items-center gap-1">
+                  宽
+                  <input
+                    type="number"
+                    min={16}
+                    aria-label="截屏区域宽度"
+                    value={captureRegionInput.width}
+                    onChange={(e) => setCaptureRegionInput((p) => ({ ...p, width: Math.max(16, Number(e.target.value) || 16) }))}
+                    className="w-16 rounded-control border border-border bg-tonal px-1.5 py-0.5 text-foreground"
+                  />
+                </label>
+                <label className="flex items-center gap-1">
+                  高
+                  <input
+                    type="number"
+                    min={16}
+                    aria-label="截屏区域高度"
+                    value={captureRegionInput.height}
+                    onChange={(e) => setCaptureRegionInput((p) => ({ ...p, height: Math.max(16, Number(e.target.value) || 16) }))}
+                    className="w-16 rounded-control border border-border bg-tonal px-1.5 py-0.5 text-foreground"
+                  />
+                </label>
               </div>
               {captureNotice && <p className="m-0 text-muted-foreground">{captureNotice}</p>}
               {stagedCapture && (
                 <div className="flex flex-col gap-2 rounded-control border border-border bg-tonal/40 p-2">
-                  <div className="flex items-center justify-between text-muted-foreground">
-                    <span>暂存截图：{stagedCapture.width}×{stagedCapture.height}</span>
-                    <div className="flex gap-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-muted-foreground">
+                    <span>
+                      暂存截图：{stagedCapture.width}×{stagedCapture.height} · 标注 {captureOverlay.strokes.length} 笔 · 打码 {captureOverlay.redactions.length} 处
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
                       <button
                         type="button"
-                        onClick={() =>
+                        onClick={() => setCaptureToolMode('redact')}
+                        className={buttonClass(captureToolMode === 'redact' ? 'primary' : 'tonal', 'sm')}
+                      >
+                        矩形打码
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCaptureToolMode('draw')}
+                        className={buttonClass(captureToolMode === 'draw' ? 'primary' : 'tonal', 'sm')}
+                      >
+                        画笔标注
+                      </button>
+                      <button
+                        type="button"
+                        disabled={captureOverlay.history.length === 0}
+                        onClick={() => setCaptureOverlay((prev) => undoLastCaptureOverlay(prev))}
+                        className={buttonClass('ghost', 'sm')}
+                      >
+                        撤销
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const canvas = captureCanvasRef.current
+                          const flattenedPngBase64 = canvas
+                            ? canvas.toDataURL('image/png').split(',')[1] ?? null
+                            : null
                           void api
-                            .captureCommitAnnotated({
-                              tempId: stagedCapture.tempId,
-                              strokes: [],
-                              redactions: [{ x: 8, y: 8, width: 48, height: 24 }],
-                            })
+                            .captureCommitAnnotated(
+                              {
+                                tempId: stagedCapture.tempId,
+                                strokes: captureOverlay.strokes,
+                                redactions: captureOverlay.redactions,
+                              },
+                              flattenedPngBase64,
+                            )
                             .then((res) => {
+                              const attachedItem: StagedAttachment = {
+                                localId: res.attachmentId,
+                                asset: {
+                                  id: res.attachmentId,
+                                  sha256: res.sha256,
+                                  originalName: `capture-${res.width}x${res.height}.png`,
+                                  kind: 'image',
+                                  mime: 'image/png',
+                                  sizeBytes: Math.max(1, res.width * res.height),
+                                  parseStatus: 'parsed',
+                                  parseError: null,
+                                  meta: { width: res.width, height: res.height },
+                                  refCount: 1,
+                                  confirmed: true,
+                                  createdAt: Date.now(),
+                                  updatedAt: Date.now(),
+                                },
+                                fileName: `capture-${res.width}x${res.height}.png`,
+                                sizeBytes: Math.max(1, res.width * res.height),
+                                kindHint: 'image',
+                                status: 'ready',
+                                error: null,
+                                preview: null,
+                                warnings: [],
+                                selectedSlice: null,
+                                selectedForSend: true,
+                              }
+                              setStagedAssets((prev) => [...prev.filter((a) => a.localId !== res.attachmentId), attachedItem])
                               setStagedCapture(null)
-                              setCaptureNotice(`已打码扁平化并附加（附件 ${res.attachmentId.slice(0, 8)}）`)
+                              setCaptureOverlay(createEmptyCaptureOverlayState())
+                              setCaptureNotice(`已打码扁平化并附加到发送队列（仅发送合成图，附件 ${res.attachmentId.slice(0, 8)}）`)
                             })
-                        }
+                            .catch((e) => setCaptureNotice(e instanceof Error ? e.message : '提交截图标注失败'))
+                        }}
                         className={buttonClass('primary', 'sm')}
                       >
                         确认打码并附加
@@ -2240,7 +2421,8 @@ export function ChatPane({
                         onClick={() =>
                           void api.captureCancelTemp(stagedCapture.tempId).then(() => {
                             setStagedCapture(null)
-                            setCaptureNotice('已取消并清理临时截图')
+                            setCaptureOverlay(createEmptyCaptureOverlayState())
+                            setCaptureNotice('已取消并彻底清理临时截图')
                           })
                         }
                         className={buttonClass('tonal', 'sm')}
@@ -2249,6 +2431,52 @@ export function ChatPane({
                       </button>
                     </div>
                   </div>
+                  <canvas
+                    ref={captureCanvasRef}
+                    width={Math.min(560, Math.max(240, stagedCapture.width))}
+                    height={Math.min(320, Math.max(140, stagedCapture.height))}
+                    aria-label="截图标注与打码画布"
+                    onMouseDown={(e) => {
+                      const rect = e.currentTarget.getBoundingClientRect()
+                      const x = Math.round(((e.clientX - rect.left) / Math.max(1, rect.width)) * e.currentTarget.width)
+                      const y = Math.round(((e.clientY - rect.top) / Math.max(1, rect.height)) * e.currentTarget.height)
+                      captureDragRef.current = { active: true, startX: x, startY: y, points: [[x, y]] }
+                    }}
+                    onMouseMove={(e) => {
+                      if (!captureDragRef.current.active || captureToolMode !== 'draw') return
+                      const rect = e.currentTarget.getBoundingClientRect()
+                      const x = Math.round(((e.clientX - rect.left) / Math.max(1, rect.width)) * e.currentTarget.width)
+                      const y = Math.round(((e.clientY - rect.top) / Math.max(1, rect.height)) * e.currentTarget.height)
+                      captureDragRef.current.points.push([x, y])
+                    }}
+                    onMouseUp={(e) => {
+                      if (!captureDragRef.current.active) return
+                      const rect = e.currentTarget.getBoundingClientRect()
+                      const endX = Math.round(((e.clientX - rect.left) / Math.max(1, rect.width)) * e.currentTarget.width)
+                      const endY = Math.round(((e.clientY - rect.top) / Math.max(1, rect.height)) * e.currentTarget.height)
+                      const { startX, startY, points } = captureDragRef.current
+                      captureDragRef.current = { active: false, startX: 0, startY: 0, points: [] }
+                      if (captureToolMode === 'redact') {
+                        setCaptureOverlay((prev) =>
+                          pushCaptureRedaction(prev, {
+                            x: startX,
+                            y: startY,
+                            width: endX - startX,
+                            height: endY - startY,
+                          }),
+                        )
+                      } else {
+                        setCaptureOverlay((prev) =>
+                          pushCaptureStroke(prev, {
+                            points: [...points, [endX, endY]],
+                            color: resolveCaptureStrokeColor(),
+                            width: 3,
+                          }),
+                        )
+                      }
+                    }}
+                    className="w-full max-w-[560px] cursor-crosshair rounded-control border border-border bg-surface"
+                  />
                 </div>
               )}
             </div>

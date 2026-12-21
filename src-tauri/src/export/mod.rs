@@ -449,7 +449,23 @@ pub fn inspect_export_preview(
     let mut sorted_breaks: Vec<u32> = page_breaks.iter().copied().filter(|&b| b > 0).collect();
     sorted_breaks.sort_unstable();
     sorted_breaks.dedup();
-    let page_count = (sorted_breaks.len() as u32).saturating_add(1);
+    let page_count = if doc.r#type == ArtifactType::Slides && sorted_breaks.is_empty() {
+        serde_json::from_str::<serde_json::Value>(&doc.content)
+            .ok()
+            .and_then(|v| {
+                v.get("pages")
+                    .and_then(|p| p.as_array())
+                    .or_else(|| v.get("slides").and_then(|s| s.as_array()))
+                    .map(|arr| arr.len().max(1) as u32)
+            })
+            .unwrap_or(1)
+    } else {
+        let embedded_breaks = lower.matches("page-break-after:always").count()
+            .max(lower.matches("break-after:page").count()) as u32;
+        (sorted_breaks.len() as u32)
+            .max(embedded_breaks)
+            .saturating_add(1)
+    };
 
     let digest_input = format!(
         "{}|{}|{:?}|{:?}",

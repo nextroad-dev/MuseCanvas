@@ -28,6 +28,11 @@ import type {
 } from '@/lib/contract'
 import { api } from '@/lib/backend'
 import { artifactTypeLabel } from './extract-blocks'
+import {
+  detectHorizontalOverflow,
+  measureHtmlLayoutFromMarkup,
+  planFullPageCaptureTiles,
+} from './export-client'
 
 export interface ExportSubmitPayload {
   mode: ArtifactExportMode
@@ -35,6 +40,27 @@ export interface ExportSubmitPayload {
   allowOverwrite: boolean
   sourcesFormat: ArtifactExportSourcesFormat
   acknowledgeRawUntrusted: boolean
+  pageBreaks?: number[]
+  allowTiledLongScreenshot?: boolean
+  previewDigest?: string | null
+}
+
+export function exportDialogSupportsMode(type: ArtifactType, mode: ArtifactExportMode): boolean {
+  if (type === 'composition') return mode === 'pdf'
+  if (mode === 'pdf') return type === 'html' || type === 'slides' || type === 'markdown'
+  if (mode === 'png') return type === 'svg' || type === 'chart' || type === 'html' || type === 'image'
+  if (mode === 'safeStatic') return type === 'html' || type === 'svg'
+  if (mode === 'zip') return type === 'html' || type === 'svg' || type === 'markdown'
+  if (mode === 'pptx') return type === 'slides'
+  if (mode === 'raw') return true
+  return false
+}
+
+export function isExportPreviewFresh(
+  preview: ArtifactExportPreview | null,
+  currentVersionId: string | null | undefined,
+): boolean {
+  return Boolean(preview && currentVersionId && preview.versionId === currentVersionId)
 }
 
 export interface ExportDialogProps {
@@ -117,6 +143,7 @@ export function ExportDialog({
   const [unsavedAcknowledged, setUnsavedAcknowledged] = useState(false)
   const [savingFirst, setSavingFirst] = useState(false)
   const [pageBreaks, setPageBreaks] = useState<number[]>([])
+  const [allowTiledLongScreenshot, setAllowTiledLongScreenshot] = useState(false)
   const [exportPreview, setExportPreview] = useState<ArtifactExportPreview | null>(null)
   const [portalEl, setPortalEl] = useState<HTMLDivElement | null>(null)
   const lastArtifactRef = useRef<ArtifactDocument | null>(null)
@@ -182,9 +209,26 @@ export function ExportDialog({
 
   const isComposition = activeArtifact?.type === 'composition'
   const isSlides = activeArtifact?.type === 'slides'
-  const supportsSafeStatic = activeArtifact?.type === 'html' || activeArtifact?.type === 'svg'
-  const supportsZip = activeArtifact?.type === 'html' || activeArtifact?.type === 'svg' || activeArtifact?.type === 'markdown'
-  const supportsPng = activeArtifact?.type === 'svg' || activeArtifact?.type === 'chart'
+  const supportsSafeStatic = activeArtifact ? exportDialogSupportsMode(activeArtifact.type, 'safeStatic') : false
+  const supportsZip = activeArtifact ? exportDialogSupportsMode(activeArtifact.type, 'zip') : false
+  const supportsPng = activeArtifact ? exportDialogSupportsMode(activeArtifact.type, 'png') : false
+  const supportsPdf = activeArtifact ? exportDialogSupportsMode(activeArtifact.type, 'pdf') : false
+  const htmlLongPlan =
+    activeArtifact?.type === 'html'
+      ? (() => {
+          const measured = measureHtmlLayoutFromMarkup(activeArtifact.content, 390, 844)
+          return {
+            overflows: detectHorizontalOverflow(390, measured.elements),
+            plan: planFullPageCaptureTiles({ width: 390, height: 844 }, measured.fullHeight, 4096),
+          }
+        })()
+      : null
+  const needsTiledAck = Boolean(
+    mode === 'png' && htmlLongPlan?.plan.requiresTiling && !allowTiledLongScreenshot,
+  )
+  const previewIsStale = Boolean(
+    exportPreview && activeArtifact && !isExportPreviewFresh(exportPreview, activeArtifact.versionId),
+  )
   const needsRawAck = supportsSafeStatic && mode === 'raw' && !acknowledgeRaw
   const needsUnsavedChoice = draftDirty && !unsavedAcknowledged
   const ext = activeArtifact ? defaultExtForMode(activeArtifact.type, mode, activeArtifact.language) : 'txt'
@@ -418,6 +462,26 @@ export function ExportDialog({
                     </div>
                   </label>
                 )}
+                {supportsPdf && (
+                  <label className={cn(
+                    'flex cursor-pointer items-start gap-2.5 rounded-control border p-2.5 text-xs',
+                    mode === 'pdf' ? 'border-border bg-tonal-selected' : 'border-border hover:bg-surface-hover',
+                  )}>
+                    <input
+                      type="radio"
+                      name="export-mode"
+                      checked={mode === 'pdf'}
+                      onChange={() => setMode('pdf')}
+                      className="mt-0.5"
+                    />
+                    <div className="flex flex-col gap-0.5">
+                      <span className="font-medium text-foreground">PDF 文档 (.pdf)</span>
+                      <span className="text-muted-foreground">
+                        按预览分页位置输出离线可打印 PDF（与预检页数一致）。
+                      </span>
+                    </div>
+                  </label>
+                )}
                 {supportsPng && (
                   <label className={cn(
                     'flex cursor-pointer items-start gap-2.5 rounded-control border p-2.5 text-xs',
@@ -431,9 +495,9 @@ export function ExportDialog({
                       className="mt-0.5"
                     />
                     <div className="flex flex-col gap-0.5">
-                      <span className="font-medium text-foreground">PNG 图片</span>
+                      <span className="font-medium text-foreground">PNG 长图 / 图片</span>
                       <span className="text-muted-foreground">
-                        离线渲染为高清 PNG 图片。
+                        离线渲染为完整 PNG 图片（超长 HTML 提示分片，不静默截断）。
                       </span>
                     </div>
                   </label>
@@ -441,6 +505,35 @@ export function ExportDialog({
               </>
             )}
           </fieldset>
+
+          {mode === 'png' && htmlLongPlan && (htmlLongPlan.overflows.length > 0 || htmlLongPlan.plan.requiresTiling) && (
+            <div className="flex flex-col gap-1.5 rounded-control border border-warning-border bg-warning-soft px-3 py-2 text-xs text-warning">
+              {htmlLongPlan.overflows.map((ov, i) => (
+                <div key={`${ov.selector}-${i}`}>
+                  横向溢出：{ov.selector} 超出视口 +{ov.overflowPx}px（右边界 {ov.right}px）
+                </div>
+              ))}
+              {htmlLongPlan.plan.requiresTiling && (
+                <label className="flex cursor-pointer items-start gap-2 pt-1">
+                  <input
+                    type="checkbox"
+                    checked={allowTiledLongScreenshot}
+                    onChange={(e) => setAllowTiledLongScreenshot(e.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <span>
+                    页面总高 {htmlLongPlan.plan.totalHeight}px 超出单图上限，确认按 {htmlLongPlan.plan.tiles.length} 片分片完整合成至末行（不截断）
+                  </span>
+                </label>
+              )}
+            </div>
+          )}
+
+          {previewIsStale && (
+            <p role="alert" className="m-0 rounded-control bg-warning-soft px-3 py-2 text-xs text-warning">
+              作品版本已变化，旧导出预览摘要已失效，请重新预检后再导出。
+            </p>
+          )}
 
           {supportsSafeStatic && mode === 'raw' && (
             <label className="flex cursor-pointer items-start gap-2 rounded-control border border-warning-border bg-warning-soft px-3 py-2 text-xs text-warning">
@@ -529,7 +622,7 @@ export function ExportDialog({
           </button>
           <button
             type="button"
-            disabled={exporting || needsUnsavedChoice || needsRawAck || !targetPath.trim()}
+            disabled={exporting || needsUnsavedChoice || needsRawAck || needsTiledAck || previewIsStale || !targetPath.trim()}
             onClick={() =>
               void onSubmit({
                 mode,
@@ -537,6 +630,9 @@ export function ExportDialog({
                 allowOverwrite,
                 sourcesFormat,
                 acknowledgeRawUntrusted: acknowledgeRaw,
+                pageBreaks,
+                allowTiledLongScreenshot,
+                previewDigest: exportPreview?.digest ?? null,
               })
             }
             className={buttonClass('primary', 'sm')}

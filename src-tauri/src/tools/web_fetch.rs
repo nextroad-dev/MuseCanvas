@@ -183,6 +183,12 @@ pub async fn execute_web_fetch_with_cursor_step(
     cancel: CancellationToken,
     cross_origin_guard: Option<CrossOriginGuard>,
 ) -> AppResult<WebFetchExecution> {
+    if crate::runtime::is_strict_offline_active() {
+        return Err(AppError::new(
+            crate::contract::ErrorKind::Network,
+            "严格离线模式已开启，已阻止网页抓取",
+        ));
+    }
     let fetched = fetch_public_webpage(&args.url, cancel, cross_origin_guard).await?;
     let mut exec = build_execution_from_fetched(fetched, args.cursor.as_deref(), args.max_chars)?;
     if let (Some(step_id), Some(raw_next)) = (cursor_step_id, exec.snapshot.next_cursor.take()) {

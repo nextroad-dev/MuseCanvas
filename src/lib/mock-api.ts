@@ -464,6 +464,19 @@ export function createMockApi(): Api {
     newId: id,
     later,
     fail,
+    isStrictOffline: () => Boolean(runtimePrefs.strictOffline),
+    recordOutboundAudit: (entry) => {
+      outboundAudit.unshift({
+        id: id(),
+        timestamp: Date.now(),
+        destination: entry.destination,
+        category: entry.category,
+        bytes: entry.bytes,
+        outcome: entry.outcome,
+        conversationId: entry.conversationId ?? null,
+        requestId: entry.requestId ?? null,
+      })
+    },
   })
   const mock: Omit<Api, keyof typeof extendedMock | keyof typeof workspace082Mock | 'memoryList' | 'memoryCreate' | 'memoryUpdate' | 'memoryDelete' | 'memoryClearAll' | 'memoryProposalList' | 'memoryProposalConfirm' | 'memoryProposalReject' | 'taskProgressList' | 'taskProgressCancel' | 'taskProgressPrepareResume' | 'taskProgressDismiss' | 'attachmentListConversation' | 'attachmentRevokeConversation' | 'attachmentPickFiles' | 'computePlatformStatus' | 'strictOfflineSet' | 'outboundAuditList' | 'outboundAuditClear' | 'artifactSetVersionMeta' | 'artifactBranch' | 'artifactCompareMulti' | 'artifactPreviewMeasure' | 'artifactExportPreview' | 'artifactExportZip'> = {
     smartSettings: async (session, value) => {

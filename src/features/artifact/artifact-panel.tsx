@@ -1807,16 +1807,22 @@ export function ArtifactPanel({
                           disabled={node.dynamicReadonly}
                           onClick={() => {
                             void api
-                              .artifactIsolatedApplyEdits({
-                                conversationId,
-                                artifactId: current.id,
-                                baseVersionId: current.versionId,
-                                sourceRange: node.sourceRange,
-                                nodeFingerprint: node.nodeFingerprint,
-                                nonce: `nonce-${Date.now()}`,
-                                operations: [{ op: 'setText', text: visualTextPatch || node.tag }],
+                              .artifactIsolatedIssueNonce()
+                              .then((nonce) =>
+                                api.artifactIsolatedApplyEdits({
+                                  conversationId,
+                                  artifactId: current.id,
+                                  baseVersionId: current.versionId,
+                                  sourceRange: node.sourceRange,
+                                  nodeFingerprint: node.nodeFingerprint,
+                                  nonce,
+                                  operations: [{ op: 'setText', text: visualTextPatch || node.tag }],
+                                }),
+                              )
+                              .then((updated) => {
+                                onRetryLoad()
+                                setVisualStatus(`已安全更新隔离节点 ${node.tag}（v${updated.versionNumber}）`)
                               })
-                              .then(() => setVisualStatus(`已安全更新隔离节点 ${node.tag}`))
                               .catch((e) => setVisualStatus(e instanceof Error ? e.message : '隔离编辑失败'))
                           }}
                           className={buttonClass('ghost', 'sm')}

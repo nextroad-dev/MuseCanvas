@@ -1486,6 +1486,9 @@ export const artifactIsolatedInspectTree = (
     versionId,
   })
 
+export const artifactIsolatedIssueNonce = () =>
+  invoke<string>('artifact_isolated_issue_nonce')
+
 export const artifactIsolatedApplyEdits = (input: IsolatedVisualEditInput) =>
   invoke<ArtifactDocument>('artifact_isolated_apply_edits', { input })
 

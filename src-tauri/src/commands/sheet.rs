@@ -186,17 +186,28 @@ pub fn parse_sheet_input(format: &str, raw_content: &str) -> AppResult<SheetWork
         }
         "xlsx" => {
             let trimmed = raw_content.trim();
-            let xlsx_bytes = if Path::new(trimmed).is_file() {
-                std::fs::read(trimmed)
-                    .map_err(|e| AppError::invalid(format!("读取 XLSX 文件失败：{e}")))?
-            } else {
-                let stripped = trimmed
-                    .strip_prefix("data:application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;base64,")
-                    .unwrap_or(trimmed);
-                BASE64_STANDARD
-                    .decode(stripped)
-                    .map_err(|_| AppError::invalid("XLSX 内容既不是有效本地路径，也不是合法 Base64"))?
-            };
+            if trimmed.is_empty() {
+                return Err(AppError::invalid("XLSX 内容不能为空"));
+            }
+            // Security boundary (E03 / Q02-07): never read arbitrary local filesystem paths.
+            if trimmed.contains('\\')
+                || trimmed.starts_with('/')
+                || trimmed.contains("..")
+                || (trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':')
+            {
+                return Err(AppError::invalid(
+                    "出于文件安全边界限制，禁止直接传入本机文件路径，请传入 Base64 编码的 XLSX 内容",
+                ));
+            }
+            let stripped = trimmed
+                .strip_prefix("data:application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;base64,")
+                .unwrap_or(trimmed);
+            let xlsx_bytes = BASE64_STANDARD
+                .decode(stripped)
+                .map_err(|_| AppError::invalid("XLSX 内容不是合法的 Base64 字节数据"))?;
+            if xlsx_bytes.len() > 20 * 1024 * 1024 {
+                return Err(AppError::invalid("XLSX 文件超过 20MB 大小限制"));
+            }
             let preview = crate::attachments::parse_xlsx::parse_preview(&xlsx_bytes, 1, None)?;
             let mut tabs = Vec::with_capacity(preview.sheets.len());
             let mut warnings = preview.warnings;
@@ -692,8 +703,16 @@ mod e03 {
         entries.insert("xl/_rels/workbook.xml.rels".into(), crate::backup::archive::ArchiveSource::Bytes(format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{rels_xml}</Relationships>").into_bytes()));
         crate::backup::archive::write_zip_archive_with_overwrite(&xlsx_path, &entries, crate::backup::archive::ArchiveLimits::default(), true).unwrap();
 
-        // Re-import via REAL parse_xlsx path
-        let reimported = parse_sheet_input("xlsx", xlsx_path.to_str().unwrap()).unwrap();
+        // Security guard: arbitrary local filesystem path must be rejected (Q02-07)
+        let arbitrary_read = parse_sheet_input("xlsx", xlsx_path.to_str().unwrap());
+        assert!(
+            arbitrary_read.is_err(),
+            "Q02-07 RED: parse_sheet_input 不得直接读取任意本机路径，实得：{arbitrary_read:?}"
+        );
+
+        // Re-import via REAL parse_xlsx path using Base64 bytes
+        let xlsx_b64 = BASE64_STANDARD.encode(std::fs::read(&xlsx_path).unwrap());
+        let reimported = parse_sheet_input("xlsx", &xlsx_b64).unwrap();
         assert_eq!(reimported.sheets.len(), 2);
         assert_eq!(reimported.sheets[0].name, "销售汇总");
         assert_eq!(reimported.sheets[1].name, "备注表");

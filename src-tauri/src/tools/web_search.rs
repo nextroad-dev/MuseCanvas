@@ -662,6 +662,12 @@ pub async fn execute_with_provider(
     arguments: Value,
     cancel: CancellationToken,
 ) -> AppResult<ToolOutput> {
+    if crate::runtime::is_strict_offline_active() {
+        return Err(AppError::new(
+            ErrorKind::Network,
+            "严格离线模式已开启，已阻止外部网络检索",
+        ));
+    }
     let args: SearchArgs = serde_json::from_value(arguments)
         .map_err(|_| AppError::invalid("web search arguments are invalid"))?;
     let query = SearchQuery::with_options(

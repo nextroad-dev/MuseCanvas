@@ -759,8 +759,52 @@ pub fn context_summary_update(
 
 // ---------------------------------------------------------------- B07: Ephemeral Sessions & Redacted Request Preview
 
-static EPHEMERAL_SESSIONS: LazyLock<Mutex<HashMap<String, Conversation>>> =
+#[derive(Debug, Clone)]
+struct EphemeralSessionState {
+    #[allow(dead_code)]
+    conversation: Conversation,
+    messages: Vec<Message>,
+    audit_entries: Vec<crate::contract::OutboundAuditEntry>,
+}
+
+static EPHEMERAL_SESSIONS: LazyLock<Mutex<HashMap<String, EphemeralSessionState>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub fn is_ephemeral_session(conversation_id: &str) -> bool {
+    EPHEMERAL_SESSIONS
+        .lock()
+        .map(|m| m.contains_key(conversation_id))
+        .unwrap_or(false)
+}
+
+pub fn get_ephemeral_messages(conversation_id: &str) -> Option<Vec<Message>> {
+    EPHEMERAL_SESSIONS
+        .lock()
+        .ok()
+        .and_then(|m| m.get(conversation_id).map(|s| s.messages.clone()))
+}
+
+pub fn push_ephemeral_message(conversation_id: &str, msg: Message) -> bool {
+    EPHEMERAL_SESSIONS
+        .lock()
+        .map(|mut m| {
+            if let Some(s) = m.get_mut(conversation_id) {
+                s.messages.push(msg);
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false)
+}
+
+pub fn record_ephemeral_audit(conversation_id: &str, entry: crate::contract::OutboundAuditEntry) {
+    if let Ok(mut m) = EPHEMERAL_SESSIONS.lock() {
+        if let Some(s) = m.get_mut(conversation_id) {
+            s.audit_entries.push(entry);
+        }
+    }
+}
 
 #[tauri::command]
 pub fn ephemeral_session_create(title: Option<String>) -> AppResult<Conversation> {
@@ -793,7 +837,14 @@ pub fn ephemeral_session_create(title: Option<String>) -> AppResult<Conversation
     let mut map = EPHEMERAL_SESSIONS
         .lock()
         .map_err(|_| AppError::internal("ephemeral store poisoned"))?;
-    map.insert(id, conv.clone());
+    map.insert(
+        id,
+        EphemeralSessionState {
+            conversation: conv.clone(),
+            messages: Vec::new(),
+            audit_entries: Vec::new(),
+        },
+    );
     Ok(conv)
 }
 
@@ -813,33 +864,33 @@ pub fn chat_preview_redacted_request(
     draft_content: String,
     ephemeral: Option<bool>,
 ) -> AppResult<RedactedRequestPreview> {
-    let is_ephemeral = ephemeral.unwrap_or(false)
-        || EPHEMERAL_SESSIONS
-            .lock()
-            .map(|m| m.contains_key(&conversation_id))
-            .unwrap_or(false);
+    let is_ephemeral = ephemeral.unwrap_or(false) || is_ephemeral_session(&conversation_id);
     let messages = if is_ephemeral {
-        vec![Message {
-            id: "ephemeral-draft".into(),
-            conversation_id: conversation_id.clone(),
-            role: MessageRole::User,
-            content: draft_content,
-            reasoning_content: None,
-            status: MessageStatus::Done,
-            model_id: None,
-            usage: None,
-            error: None,
-            tool_calls: Vec::new(),
-            blocks: Vec::new(),
-            sources: Vec::new(),
-            attachments: Vec::new(),
-            project_instruction_revision_id: None,
-            project_instruction_revision: None,
-            favorite: false,
-            parent_message_id: None,
-            variant_id: None,
-            created_at: repo::now_ms(),
-        }]
+        let mut hist = get_ephemeral_messages(&conversation_id).unwrap_or_default();
+        if !draft_content.trim().is_empty() {
+            hist.push(Message {
+                id: "ephemeral-draft".into(),
+                conversation_id: conversation_id.clone(),
+                role: MessageRole::User,
+                content: draft_content,
+                reasoning_content: None,
+                status: MessageStatus::Done,
+                model_id: None,
+                usage: None,
+                error: None,
+                tool_calls: Vec::new(),
+                blocks: Vec::new(),
+                sources: Vec::new(),
+                attachments: Vec::new(),
+                project_instruction_revision_id: None,
+                project_instruction_revision: None,
+                favorite: false,
+                parent_message_id: None,
+                variant_id: None,
+                created_at: repo::now_ms(),
+            });
+        }
+        hist
     } else {
         let conn = lock_db(&state)?;
         let mut hist = repo::message::list(&conn, &conversation_id)?;

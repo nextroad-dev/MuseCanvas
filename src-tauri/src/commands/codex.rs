@@ -154,8 +154,19 @@ mod win_browser {
 }
 
 #[tauri::command]
-pub async fn open_external_url(app: AppHandle, url: String) -> AppResult<()> {
+pub async fn open_external_url(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    url: String,
+) -> AppResult<()> {
     let validated = validate_external_http_url(&url)?;
+    {
+        let conn = state
+            .db
+            .lock()
+            .map_err(|_| AppError::internal("database lock poisoned"))?;
+        crate::runtime::ensure_outbound_allowed(&conn, &validated, "external_browser", None, None)?;
+    }
 
     #[cfg(windows)]
     {

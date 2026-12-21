@@ -394,12 +394,7 @@ pub fn inspect_isolated_source_tree(source: &str, is_svg: bool) -> Vec<IsolatedN
         let full_end = if self_closing {
             tag_end
         } else {
-            let close_pat = format!("</{tag_name}>");
-            if let Some(close_rel) = lower[tag_end..].find(&close_pat) {
-                tag_end + close_rel + close_pat.len()
-            } else {
-                tag_end
-            }
+            find_matching_close_tag(&lower, &tag_name, tag_end).unwrap_or(tag_end)
         };
         let slice = &source[start..full_end];
         let dynamic_readonly = tag_name == "script"
@@ -418,6 +413,83 @@ pub fn inspect_isolated_source_tree(source: &str, is_svg: bool) -> Vec<IsolatedN
         pos = tag_end;
     }
     nodes
+}
+
+fn find_matching_close_tag(lower: &str, tag_name: &str, mut cursor: usize) -> Option<usize> {
+    let open_prefix = format!("<{tag_name}");
+    let close_tag = format!("</{tag_name}>");
+    let mut depth = 1usize;
+    while cursor < lower.len() {
+        let next_open = lower[cursor..].find(&open_prefix).map(|i| cursor + i);
+        let next_close = lower[cursor..].find(&close_tag).map(|i| cursor + i);
+        match (next_open, next_close) {
+            (_, None) => return None,
+            (Some(o), Some(c)) if o < c => {
+                // Verify open tag boundary (whitespace, '>', or '/')
+                let after_name = o + open_prefix.len();
+                let boundary_ok = lower
+                    .as_bytes()
+                    .get(after_name)
+                    .map(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/'))
+                    .unwrap_or(false);
+                if boundary_ok {
+                    if let Some(gt_rel) = lower[o..].find('>') {
+                        let self_closing = lower[o..o + gt_rel].trim_end().ends_with('/');
+                        if !self_closing {
+                            depth += 1;
+                        }
+                        cursor = o + gt_rel + 1;
+                        continue;
+                    }
+                }
+                cursor = after_name;
+            }
+            (_, Some(c)) => {
+                depth -= 1;
+                let end = c + close_tag.len();
+                if depth == 0 {
+                    return Some(end);
+                }
+                cursor = end;
+            }
+        }
+    }
+    None
+}
+
+fn is_safe_attr_name(attr_name: &str) -> bool {
+    if attr_name.is_empty() || attr_name.len() > 64 {
+        return false;
+    }
+    let mut chars = attr_name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() {
+        return false;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return false;
+    }
+    let lower = attr_name.to_ascii_lowercase();
+    if lower.starts_with("on") {
+        return false;
+    }
+    !matches!(
+        lower.as_str(),
+        "href"
+            | "src"
+            | "srcdoc"
+            | "srcset"
+            | "formaction"
+            | "action"
+            | "data"
+            | "ping"
+            | "xmlns"
+            | "poster"
+            | "background"
+            | "codebase"
+    )
 }
 
 fn extract_attr(header: &str, name: &str) -> Option<String> {
@@ -489,18 +561,29 @@ pub fn apply_isolated_source_edits(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| AppError::invalid("setAttr 需要 attrName"))?;
-                let attr_lower = attr_name.to_ascii_lowercase();
-                if attr_lower.starts_with("on")
-                    || matches!(attr_lower.as_str(), "href" | "xlink:href" | "srcdoc" | "formaction")
-                {
-                    return Err(AppError::invalid(format!("禁止写入危险属性：{attr_name}")));
+                if !is_safe_attr_name(attr_name) {
+                    return Err(AppError::invalid(format!("禁止写入非法或危险属性：{attr_name}")));
                 }
+                let attr_lower = attr_name.to_ascii_lowercase();
                 let val = op.attr_value.as_deref().unwrap_or("");
-                if val.to_ascii_lowercase().contains("javascript:") {
-                    return Err(AppError::invalid("禁止在属性中使用 javascript: 协议"));
+                let val_lower = val.to_ascii_lowercase();
+                if val_lower.contains("javascript:")
+                    || val_lower.contains("vbscript:")
+                    || (attr_lower == "style"
+                        && (val_lower.contains("url(")
+                            || val_lower.contains("expression(")
+                            || val_lower.contains("@import")
+                            || val_lower.contains("behavior:")))
+                {
+                    return Err(AppError::invalid("禁止在属性中使用不安全的脚本或外联表达式"));
                 }
                 if let Some(gt) = edited.find('>') {
-                    let safe_val = val.replace('"', "&quot;");
+                    let safe_val = val
+                        .replace('&', "&amp;")
+                        .replace('"', "&quot;")
+                        .replace('\'', "&#39;")
+                        .replace('<', "&lt;")
+                        .replace('>', "&gt;");
                     let insert_pos = if edited[..gt].ends_with('/') { gt - 1 } else { gt };
                     edited.insert_str(insert_pos, &format!(" {attr_name}=\"{safe_val}\""));
                 }
@@ -892,6 +975,8 @@ mod a05 {
 
 #[cfg(test)]
 mod c04 {
+    use super::*;
+
     #[test]
     fn regression_svg_sanitization_strips_scripts_and_foreign_object() {
         let malicious = "<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script><foreignObject><iframe src='https://evil.invalid'/></foreignObject><rect id='r1' width='10' height='10' onclick='evil()'/></svg>";
@@ -903,14 +988,77 @@ mod c04 {
     }
 
     #[test]
-    fn gap_isolated_html_svg_source_range_fingerprint_and_nonce_guard() {
-        let prod = include_str!("artifact_preview.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap_or("");
-        assert!(
-            prod.contains("node_fingerprint") && prod.contains("source_range"),
-            "RC04 gap: artifact_preview.rs 尚未实现隔离 HTML/SVG 的 sourceRange 与 nodeFingerprint 源码映射及伪造消息一次性 nonce 校验"
+    fn c04_rejects_attr_injection_empty_or_replayed_nonce_and_handles_nested_tags() {
+        // 1. Nonce must reject empty, forged, and replayed values
+        assert!(!verify_overlay_message_nonce(""), "Q02-02 RED: 空 nonce 必须被拒绝");
+        assert!(!verify_overlay_message_nonce("nonce-forged-123"), "Q02-02 RED: 伪造 nonce 必须被拒绝");
+        let issued = issue_overlay_nonce();
+        assert!(verify_overlay_message_nonce(&issued), "首次消费合法 nonce 应成功");
+        assert!(!verify_overlay_message_nonce(&issued), "重放已消费 nonce 必须被拒绝");
+
+        // 2. Nested same-name tags must map outer range to the matching outer closing tag
+        let nested_html = r#"<div id="outer"><div id="inner">hello</div></div>"#;
+        let nodes = inspect_isolated_source_tree(nested_html, false);
+        let outer = nodes.iter().find(|n| n.id_attr.as_deref() == Some("outer")).expect("outer node");
+        assert_eq!(
+            &nested_html[outer.source_range.start..outer.source_range.end],
+            nested_html,
+            "Q02-02 RED: 同名嵌套标签外层范围必须匹配外层闭合标签"
         );
+
+        // 3. Attribute injection via crafted attrName must be rejected
+        let inner = nodes.iter().find(|n| n.id_attr.as_deref() == Some("inner")).expect("inner node");
+        let injected = apply_isolated_source_edits(
+            nested_html,
+            false,
+            &inner.source_range,
+            &inner.node_fingerprint,
+            &[IsolatedEditOp {
+                op: "setAttr".into(),
+                text: None,
+                attr_name: Some("data-x=\"1\" onclick=\"alert(1)\"".into()),
+                attr_value: Some("ok".into()),
+            }],
+        );
+        assert!(
+            injected.is_err(),
+            "Q02-02 RED: setAttr 必须拒绝含引号/空格/事件注入的非法属性名，实得：{injected:?}"
+        );
+
+        // 4. Static SVG edit succeeds and remains script-free; dynamic/script nodes remain readonly
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><text id="t1">Old</text><rect id="d1" data-dynamic="1"/></svg>"#;
+        let svg_nodes = inspect_isolated_source_tree(svg, true);
+        let text_node = svg_nodes.iter().find(|n| n.id_attr.as_deref() == Some("t1")).unwrap();
+        let edited_svg = apply_isolated_source_edits(
+            svg,
+            true,
+            &text_node.source_range,
+            &text_node.node_fingerprint,
+            &[IsolatedEditOp {
+                op: "setText".into(),
+                text: Some("New<script>alert(1)</script>".into()),
+                attr_name: None,
+                attr_value: None,
+            }],
+        )
+        .unwrap();
+        assert!(edited_svg.contains("New&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(!edited_svg.to_ascii_lowercase().contains("<script>"));
+
+        let dyn_node = svg_nodes.iter().find(|n| n.id_attr.as_deref() == Some("d1")).unwrap();
+        assert!(dyn_node.dynamic_readonly);
+        assert!(apply_isolated_source_edits(
+            svg,
+            true,
+            &dyn_node.source_range,
+            &dyn_node.node_fingerprint,
+            &[IsolatedEditOp {
+                op: "setAttr".into(),
+                text: None,
+                attr_name: Some("fill".into()),
+                attr_value: Some("red".into()),
+            }],
+        )
+        .is_err());
     }
 }

@@ -799,6 +799,11 @@ pub async fn ensure_valid_codex_token(
             )
         })?;
 
+    {
+        let conn = lock_db(state)?;
+        crate::runtime::ensure_outbound_allowed(&conn, &cfg.token_url, "oauth", None, None)?;
+    }
+
     let tokens = post_token_form(
         &state.http,
         &cfg.token_url,

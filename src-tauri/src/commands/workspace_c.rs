@@ -282,14 +282,17 @@ pub fn artifact_isolated_inspect_tree(
 }
 
 #[tauri::command]
+pub fn artifact_isolated_issue_nonce(_state: State<'_, AppState>) -> AppResult<String> {
+    Ok(crate::artifact_preview::issue_overlay_nonce())
+}
+
+#[tauri::command]
 pub fn artifact_isolated_apply_edits(
     state: State<'_, AppState>,
     input: IsolatedVisualEditInput,
 ) -> AppResult<ArtifactDocument> {
-    if !input.nonce.trim().is_empty()
-        && !crate::artifact_preview::verify_overlay_message_nonce(&input.nonce)
-    {
-        return Err(AppError::invalid("伪造或已失效的覆盖层消息 nonce，已拒绝编辑"));
+    if !crate::artifact_preview::verify_overlay_message_nonce(&input.nonce) {
+        return Err(AppError::invalid("缺少、伪造或已失效的覆盖层消息 nonce，已拒绝编辑"));
     }
     let conn = lock_db(&state)?;
     let doc = repo::artifact::read_scoped(

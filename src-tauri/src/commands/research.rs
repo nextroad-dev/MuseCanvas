@@ -233,6 +233,20 @@ pub async fn research_run_execute(
             )
         }
     };
+    // Validate strict offline before launching research search/generation
+    {
+        let conn = lock_db(&state)?;
+        if let Err(err) = crate::runtime::ensure_outbound_allowed(
+            &conn,
+            crate::tools::web_search::endpoint_for(pinned.kind),
+            "research",
+            Some(&run.conversation_id),
+            Some(&run_id),
+        ) {
+            return fail_with(err.message, err.kind);
+        }
+    }
+
     let search_provider = match provider_from_record(&pinned, state.creds.clone()) {
         Ok(provider) => provider,
         Err(err) => {
@@ -249,7 +263,21 @@ pub async fn research_run_execute(
     };
     let generate_port: Box<dyn ResearchGeneratePort> = Box::new(AdapterGeneratePort::new(adapter));
 
-    execute(&state, &run_id, &model_id, thinking, search_port.as_ref(), generate_port.as_ref(), &mut emit).await
+    let inflight_key = format!("research:{run_id}");
+    let cancel_token = CancellationToken::new();
+    if let Ok(mut map) = state.inflight.lock() {
+        map.insert(inflight_key.clone(), cancel_token.clone());
+    }
+    let res = tokio::select! {
+        _ = cancel_token.cancelled() => {
+            fail_with("研究任务已取消（可能因开启严格离线模式）".to_owned(), ErrorKind::Network)
+        }
+        out = execute(&state, &run_id, &model_id, thinking, search_port.as_ref(), generate_port.as_ref(), &mut emit) => out,
+    };
+    if let Ok(mut map) = state.inflight.lock() {
+        map.remove(&inflight_key);
+    }
+    res
 }
 
 pub const SOURCES_BATCH_LIMIT: usize = 100;
@@ -379,6 +407,13 @@ pub async fn manual_search_with_snapshot(
             ));
         }
         let pinned = resolve_pinned_search_provider(&conn, provider_id.as_deref())?;
+        crate::runtime::ensure_outbound_allowed(
+            &conn,
+            crate::tools::web_search::endpoint_for(pinned.kind),
+            "search",
+            Some(&conversation_id),
+            None,
+        )?;
         if let Some(expected) = expected_revision {
             if pinned.revision != expected {
                 return Err(AppError::invalid(

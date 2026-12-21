@@ -86,6 +86,15 @@ export interface Mock082Context {
   newId: () => string
   later: <T>(value: T, ms?: number) => Promise<T>
   fail: (e: AppError, ms?: number) => Promise<never>
+  isStrictOffline?: () => boolean
+  recordOutboundAudit?: (entry: {
+    destination: string
+    category: string
+    bytes: number
+    outcome: string
+    conversationId?: string | null
+    requestId?: string | null
+  }) => void
 }
 
 const err = (kind: AppError['kind'], message: string): AppError => ({ kind, message })
@@ -107,6 +116,8 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
   const templates: LocalTemplate[] = []
   const contextPlans = new Map<string, ContextPlan>()
   const ephemeralSessions = new Map<string, Conversation>()
+  const issuedOverlayNonces = new Set<string>()
+  const sheetWorkbooks = new Map<string, SheetWorkbookSpec>()
   let routingRules: TaskRoutingRule[] = []
   const compareRuns = new Map<string, ParallelCompareRun>()
   const refreshRecords = new Map<string, SourceRefreshPreview>()
@@ -613,7 +624,21 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       draftContent: string,
       ephemeral = false,
     ): Promise<RedactedRequestPreview> => {
-      const clean = draftContent.replace(/\bsk-[A-Za-z0-9_-]+\b/g, '[已脱敏]')
+      let redactedSegments = 0
+      const mask = (text: string, re: RegExp, repl: string) =>
+        text.replace(re, () => {
+          redactedSegments += 1
+          return repl
+        })
+      let clean = draftContent
+      clean = mask(
+        clean,
+        /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
+        '[已脱敏私钥]',
+      )
+      clean = mask(clean, /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [已脱敏]')
+      clean = mask(clean, /\b(?:sk-[A-Za-z0-9_-]{4,}|ghp_[A-Za-z0-9]{4,}|xox[baprs]-[A-Za-z0-9-]{4,})\b/g, '[已脱敏]')
+      clean = mask(clean, /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[已脱敏]')
       const payload = { modelId, ephemeral, messages: [{ role: 'user', content: clean }] }
       return ctx.later({
         requestId: ctx.newId(),
@@ -621,7 +646,7 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
         ephemeral,
         modelId,
         redactedPreview: payload,
-        redactedSegments: clean === draftContent ? 0 : 1,
+        redactedSegments,
         estimatedBytes: JSON.stringify(payload).length,
       }, 10)
     },
@@ -715,9 +740,40 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       _artifactId: string,
       _versionId: string | null = null,
     ): Promise<IsolatedNodeSelection[]> =>
-      ctx.later([], 10),
+      ctx.later([
+        {
+          tag: 'p',
+          idAttr: 'intro',
+          sourceRange: { start: 6, end: 27 },
+          nodeFingerprint: 'mock-fp-intro',
+          dynamicReadonly: false,
+          textPreview: '<p id="intro">Hello</p>',
+        },
+      ], 10),
+    artifactIsolatedIssueNonce: (): Promise<string> => {
+      const nonce = `issued-${ctx.newId()}`
+      issuedOverlayNonces.add(nonce)
+      return ctx.later(nonce, 5)
+    },
     artifactIsolatedApplyEdits: (input: IsolatedVisualEditInput): Promise<ArtifactDocument> => {
+      const trimmedNonce = input.nonce.trim()
+      if (!trimmedNonce || !issuedOverlayNonces.delete(trimmedNonce)) {
+        return ctx.fail(err('invalid', '缺少、伪造或已失效的覆盖层消息 nonce，已拒绝编辑'))
+      }
+      for (const op of input.operations) {
+        if (op.op.toLowerCase() === 'setattr') {
+          const name = (op.attrName ?? '').trim()
+          if (
+            !/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(name) ||
+            /^on/i.test(name) ||
+            /^(href|src|srcdoc|srcset|formaction|action|data|ping|xmlns)$/i.test(name)
+          ) {
+            return ctx.fail(err('invalid', `禁止写入非法或危险属性：${name}`))
+          }
+        }
+      }
       const now = Date.now()
+      const nextText = input.operations.find((o) => o.op.toLowerCase() === 'settext')?.text ?? 'Updated'
       return ctx.later({
         id: input.artifactId,
         conversationId: input.conversationId,
@@ -725,7 +781,7 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
         type: 'html',
         title: '隔离编辑作品',
         language: null,
-        content: '<main><p>Updated</p></main>',
+        content: `<main><p>${nextText.replace(/</g, '&lt;').replace(/>/g, '&gt;')}</p></main>`,
         versionId: ctx.newId(),
         versionNumber: 2,
         versionCount: 2,
@@ -1004,6 +1060,16 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
 
     // ---- E01-E06 Image, Sheet, Chart Binding, Slides & PPTX
     imageGenerateCandidates: (input: ImageGenerateInput): Promise<ImageGenerateResult> => {
+      if (ctx.isStrictOffline?.()) {
+        ctx.recordOutboundAudit?.({
+          destination: 'api.image.local',
+          category: 'model',
+          bytes: 0,
+          outcome: 'blocked_offline',
+          conversationId: input.conversationId,
+        })
+        return ctx.fail(err('network', '严格离线模式已开启，已阻止外部图片生成请求'))
+      }
       if (input.referenceIds.length > 0 && !input.consentGranted) {
         return ctx.fail(err('invalid', '使用参考图生成前必须先授权'))
       }
@@ -1081,18 +1147,56 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
     sheetImportFile: (
       conversationId: string,
       title: string,
-      _format: string,
+      format: string,
       rawContent: string,
     ): Promise<ArtifactDocument> => {
+      if (format.toLowerCase() === 'xlsx') {
+        const trimmed = rawContent.trim()
+        if (trimmed.includes('\\') || trimmed.startsWith('/') || trimmed.includes('..') || /^[a-zA-Z]:/.test(trimmed)) {
+          return ctx.fail(err('invalid', '出于文件安全边界限制，禁止直接传入本机文件路径'))
+        }
+      }
       const now = Date.now()
-      const cells = rawContent.split(/\r?\n/).filter(Boolean).map((l) => l.split(','))
+      const parseCsvLine = (line: string): string[] => {
+        const out: string[] = []
+        let cur = ''
+        let inQuotes = false
+        for (let i = 0; i < line.length; i++) {
+          const ch = line[i]
+          if (ch === '"') {
+            if (inQuotes && line[i + 1] === '"') {
+              cur += '"'
+              i += 1
+            } else {
+              inQuotes = !inQuotes
+            }
+          } else if (ch === ',' && !inQuotes) {
+            out.push(cur)
+            cur = ''
+          } else {
+            cur += ch
+          }
+        }
+        out.push(cur)
+        return out
+      }
+      const cells = rawContent
+        .split(/\r?\n/)
+        .filter((l) => l.length > 0)
+        .map(parseCsvLine)
+      const colTypes = (cells[0] ?? []).map((_, ci) => {
+        const vals = cells.slice(1).map((r) => (r[ci] ?? '').trim()).filter(Boolean)
+        return vals.length > 0 && vals.every((v) => !Number.isNaN(Number(v))) ? 'number' : 'text'
+      })
       const spec: SheetWorkbookSpec = {
-        sheets: [{ name: 'Sheet1', columnTypes: ['text'], cells }],
-        columnTypes: ['text'],
+        sheets: [{ name: 'Sheet1', columnTypes: colTypes, cells }],
+        columnTypes: colTypes,
         cells,
       }
+      const artId = ctx.newId()
+      sheetWorkbooks.set(artId, structuredClone(spec))
       return ctx.later({
-        id: ctx.newId(),
+        id: artId,
         conversationId,
         messageId: null,
         type: 'sheet',
@@ -1118,6 +1222,7 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       workbook: SheetWorkbookSpec,
     ): Promise<ArtifactDocument> => {
       const now = Date.now()
+      sheetWorkbooks.set(artifactId, structuredClone(workbook))
       return ctx.later({
         id: artifactId,
         conversationId,
@@ -1140,18 +1245,64 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
     },
     sheetQueryPivot: (
       _conversationId: string,
-      _artifactId: string,
-      _query: SheetQueryInput,
+      artifactId: string,
+      query: SheetQueryInput,
       _versionId: string | null = null,
-    ): Promise<SheetQueryResult> =>
-      ctx.later({ filteredRows: [], pivotRows: [], total: 0 }, 10),
+    ): Promise<SheetQueryResult> => {
+      const wb = sheetWorkbooks.get(artifactId)
+      const tab = wb
+        ? (query.sheetName ? wb.sheets.find((s) => s.name === query.sheetName) : wb.sheets[0]) ?? wb.sheets[0]
+        : null
+      const allRows = tab?.cells ?? wb?.cells ?? []
+      const dataRows = allRows.slice(1).filter((row) =>
+        (query.filters ?? []).every((f) => {
+          const val = row[f.column] ?? ''
+          if (f.op === 'eq') return val === f.value
+          if (f.op === 'contains') return val.includes(f.value)
+          return true
+        }),
+      )
+      const pivotRows: SheetQueryResult['pivotRows'] = []
+      let total = 0
+      if (query.pivot) {
+        const groups = new Map<string, { sum: number; count: number }>()
+        for (const r of dataRows) {
+          const key = r[query.pivot.groupBy] ?? ''
+          const num = Number(r[query.pivot.valueColumn] ?? '0')
+          const safeNum = Number.isFinite(num) ? num : 0
+          total += safeNum
+          const entry = groups.get(key) ?? { sum: 0, count: 0 }
+          entry.sum += safeNum
+          entry.count += 1
+          groups.set(key, entry)
+        }
+        for (const [groupKey, agg] of groups.entries()) {
+          const value =
+            query.pivot.agg === 'avg'
+              ? agg.count > 0
+                ? agg.sum / agg.count
+                : 0
+              : query.pivot.agg === 'count'
+                ? agg.count
+                : agg.sum
+          pivotRows.push({ groupKey, value, count: agg.count })
+        }
+      }
+      return ctx.later({ filteredRows: dataRows, pivotRows, total }, 10)
+    },
     sheetExportFile: (
       _conversationId: string,
       _artifactId: string,
       targetPath: string,
       format: 'csv' | 'xlsx',
       _allowOverwrite = false,
-    ) => ctx.later({ path: targetPath, format, warnings: [] }, 10),
+    ) => {
+      const trimmed = targetPath.trim()
+      if (!trimmed || (!trimmed.startsWith('/') && !/^[a-zA-Z]:[\\/]/.test(trimmed))) {
+        return ctx.fail(err('invalid', '导出目标必须是经用户选择的绝对路径'))
+      }
+      return ctx.later({ path: trimmed, format, warnings: [] }, 10)
+    },
     sheetRunPythonAnalysis: (
       _conversationId: string,
       datasetArtifactId: string,

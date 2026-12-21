@@ -90,7 +90,9 @@ impl AppState {
     ) -> crate::contract::AppResult<Self> {
         repo::settings::ensure_artifact_migrated(&conn)?;
         repo::search::ensure_legacy_migrated(&conn, creds.as_ref())?;
-        artifact_preview::set_strict_offline(repo::settings::is_strict_offline(&conn));
+        let strict_offline = repo::settings::is_strict_offline(&conn);
+        crate::runtime::set_strict_offline_active(strict_offline);
+        artifact_preview::set_strict_offline(strict_offline);
         research::pause_active_runs_for_restart(&conn)?;
         repo::task_progress::mark_running_interrupted_on_restart(&conn)?;
         crate::runtime::recover_interrupted_messages(&conn)?;
@@ -380,6 +382,7 @@ pub fn run() {
             commands::workspace_c::artifact_region_annotations_batch,
             commands::workspace_c::artifact_proposal_resolve_batch,
             commands::workspace_c::artifact_isolated_inspect_tree,
+            commands::workspace_c::artifact_isolated_issue_nonce,
             commands::workspace_c::artifact_isolated_apply_edits,
             commands::workspace_d::routing_rules_get,
             commands::workspace_d::routing_rules_save,

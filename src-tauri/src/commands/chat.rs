@@ -60,7 +60,9 @@ pub(super) async fn ensure_oauth_if_needed(state: &AppState, model_id: &str) -> 
         let conn = lock_db(state)?;
         let model = repo::model::get(&conn, model_id)?;
         let provider = repo::provider::get(&conn, &model.provider_id)?;
+        runtime::ensure_outbound_allowed(&conn, &provider.base_url, "model", None, None)?;
         if provider.auth_mode == AuthMode::CodexOAuth {
+            runtime::ensure_outbound_allowed(&conn, "auth.openai.com", "oauth", None, None)?;
             Some(provider.id)
         } else {
             None
@@ -70,6 +72,191 @@ pub(super) async fn ensure_oauth_if_needed(state: &AppState, model_id: &str) -> 
         codex::ensure_valid_codex_token(state, &CodexOAuthConfig::default(), pid, false).await?;
     }
     Ok(oauth_provider_id)
+}
+
+/// Streams a single ephemeral (zero-persistence) turn directly through the resolved
+/// `ProviderAdapter`, storing messages and audit metadata ONLY in memory.
+pub(crate) async fn execute_ephemeral_turn(
+    state: &AppState,
+    conversation_id: &str,
+    model_id: &str,
+    content: &str,
+    thinking: Option<ThinkingSetting>,
+    mut emit: impl FnMut(ChatEvent),
+) -> AppResult<ChatSendResult> {
+    let (target, adapter, history) = {
+        let conn = lock_db(state)?;
+        if repo::settings::is_strict_offline(&conn) {
+            crate::commands::workspace_b::record_ephemeral_audit(
+                conversation_id,
+                crate::contract::OutboundAuditEntry {
+                    id: repo::new_id(),
+                    timestamp: repo::now_ms(),
+                    destination: "blocked-offline".into(),
+                    category: "model".into(),
+                    bytes: 0,
+                    outcome: "blocked_offline".into(),
+                    conversation_id: Some(conversation_id.to_owned()),
+                    request_id: None,
+                },
+            );
+            return Err(AppError::new(
+                crate::contract::ErrorKind::Network,
+                "严格离线模式已开启，已阻止外部网络连接",
+            ));
+        }
+        // Resolve model/provider/credentials read-only (zero DB writes for ephemeral)
+        let target = runtime::resolve_target(&conn, &*state.creds, model_id)?;
+        let adapter = adapter_for(target.config.clone(), state.http.clone())?;
+        let history = crate::commands::workspace_b::get_ephemeral_messages(conversation_id)
+            .ok_or_else(|| AppError::not_found("临时会话不存在或已关闭"))?;
+        (target, adapter, history)
+    };
+
+    let request_id = repo::new_id();
+    let user_message_id = repo::new_id();
+    let assistant_message_id = repo::new_id();
+    let now = repo::now_ms();
+    let user_msg = crate::contract::Message {
+        id: user_message_id.clone(),
+        conversation_id: conversation_id.to_owned(),
+        role: crate::contract::MessageRole::User,
+        content: content.to_owned(),
+        reasoning_content: None,
+        status: crate::contract::MessageStatus::Done,
+        model_id: None,
+        usage: None,
+        error: None,
+        tool_calls: Vec::new(),
+        blocks: Vec::new(),
+        sources: Vec::new(),
+        attachments: Vec::new(),
+        project_instruction_revision_id: None,
+        project_instruction_revision: None,
+        favorite: false,
+        parent_message_id: None,
+        variant_id: None,
+        created_at: now,
+    };
+    crate::commands::workspace_b::push_ephemeral_message(conversation_id, user_msg.clone());
+
+    let mut provider_messages: Vec<crate::provider::ChatMessage> = history
+        .into_iter()
+        .map(|m| crate::provider::ChatMessage {
+            role: m.role,
+            content: m.content,
+            tool_call_id: None,
+            tool_call_name: None,
+            tool_calls: Vec::new(),
+            images: Vec::new(),
+        })
+        .collect();
+    provider_messages.push(crate::provider::ChatMessage {
+        role: crate::contract::MessageRole::User,
+        content: content.to_owned(),
+        tool_call_id: None,
+        tool_call_name: None,
+        tool_calls: Vec::new(),
+        images: Vec::new(),
+    });
+
+    let req = ChatRequest {
+        model: target.model.remote_id.clone(),
+        system: None,
+        messages: provider_messages,
+        tools: Vec::new(),
+        max_tokens: None,
+        temperature: None,
+        thinking,
+        reasoning_summary: crate::contract::ReasoningSummaryMode::default(),
+    };
+
+    let cancel = CancellationToken::new();
+    if let Ok(mut map) = state.inflight.lock() {
+        map.insert(request_id.clone(), cancel.clone());
+    }
+
+    let mut full_text = String::new();
+    let mut reasoning_text = String::new();
+    let mut usage = None;
+    let stream_res = adapter.stream(req, cancel.clone()).await;
+    let mut final_status = crate::contract::MessageStatus::Done;
+    let mut final_error: Option<AppError> = None;
+
+    match stream_res {
+        Ok(mut stream) => {
+            use futures_util::StreamExt;
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(crate::provider::StreamChunk::Delta(delta)) => {
+                        full_text.push_str(&delta);
+                        emit(ChatEvent::Delta { text: delta });
+                    }
+                    Ok(crate::provider::StreamChunk::ReasoningDelta(delta)) => {
+                        reasoning_text.push_str(&delta);
+                        emit(ChatEvent::ReasoningDelta { text: delta });
+                    }
+                    Ok(crate::provider::StreamChunk::Usage(u)) => {
+                        emit(ChatEvent::Usage(u.clone()));
+                        usage = Some(u);
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        final_status = crate::contract::MessageStatus::Error;
+                        final_error = Some(e.clone());
+                        emit(ChatEvent::Error { error: e });
+                        break;
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            final_status = crate::contract::MessageStatus::Error;
+            final_error = Some(e.clone());
+            emit(ChatEvent::Error { error: e });
+        }
+    }
+
+    if let Ok(mut map) = state.inflight.lock() {
+        map.remove(&request_id);
+    }
+
+    if final_status == crate::contract::MessageStatus::Done {
+        emit(ChatEvent::Done);
+    }
+
+    let assistant_msg = crate::contract::Message {
+        id: assistant_message_id.clone(),
+        conversation_id: conversation_id.to_owned(),
+        role: crate::contract::MessageRole::Assistant,
+        content: full_text,
+        reasoning_content: if reasoning_text.is_empty() {
+            None
+        } else {
+            Some(reasoning_text)
+        },
+        status: final_status,
+        model_id: Some(model_id.to_owned()),
+        usage,
+        error: final_error,
+        tool_calls: Vec::new(),
+        blocks: Vec::new(),
+        sources: Vec::new(),
+        attachments: Vec::new(),
+        project_instruction_revision_id: None,
+        project_instruction_revision: None,
+        favorite: false,
+        parent_message_id: Some(user_message_id.clone()),
+        variant_id: None,
+        created_at: repo::now_ms(),
+    };
+    crate::commands::workspace_b::push_ephemeral_message(conversation_id, assistant_msg);
+
+    Ok(ChatSendResult {
+        request_id,
+        user_message_id,
+        assistant_message_id,
+    })
 }
 
 struct PreparedTurnAttachments {
@@ -292,6 +479,19 @@ pub async fn chat_send(
     on_event: Channel<ChatEvent>,
 ) -> AppResult<ChatSendResult> {
     let oauth_provider_id = ensure_oauth_if_needed(&state, &model_id).await?;
+    if crate::commands::workspace_b::is_ephemeral_session(&conversation_id) {
+        return execute_ephemeral_turn(
+            &state,
+            &conversation_id,
+            &model_id,
+            &content,
+            thinking,
+            |ev| {
+                let _ = on_event.send(ev);
+            },
+        )
+        .await;
+    }
     let selected_attachments = attachments.unwrap_or_default();
     let (prepared, adapter, config, pinned_search, attachment_excerpts, message_images, effective_policy) = {
         let conn = lock_db(&state)?;

@@ -53,13 +53,18 @@ pub async fn runtime_preferences_update(
 }
 
 async fn apply_strict_offline_runtime(state: &AppState, strict_offline: bool) {
+    crate::runtime::set_strict_offline_active(strict_offline);
     crate::artifact_preview::set_strict_offline(strict_offline);
     if strict_offline {
-        // Cancel all in-flight chat requests immediately.
+        // Cancel all in-flight chat, research, and parallel compare tasks immediately.
         if let Ok(mut inflight) = state.inflight.lock() {
             for (_, token) in inflight.drain() {
                 token.cancel();
             }
+        }
+        // Pause any active research runs in DB so none resume automatically.
+        if let Ok(conn) = lock_db(state) {
+            let _ = crate::research::pause_active_runs_for_restart(&conn);
         }
         // Cancel pending OAuth flows.
         if let Ok(mut logins) = state.codex_logins.lock() {

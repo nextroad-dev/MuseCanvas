@@ -85,18 +85,24 @@ export function SheetArtifactView({
   }
 
   const handleExportSheet = async (format: 'csv' | 'xlsx') => {
-    const res = await api.sheetExportFile(
-      artifact.conversationId,
-      artifact.id,
-      `${artifact.title}.${format}`,
-      format,
-      false,
-    )
-    setNotice(
-      res.warnings.length > 0
-        ? `已导出 ${format.toUpperCase()} 至 ${res.path}（提示：${res.warnings.join('；')}）`
-        : `已导出 ${format.toUpperCase()} 至 ${res.path}`,
-    )
+    try {
+      const picked = await api.artifactPickExportPath(`${artifact.title}.${format}`, format)
+      if (!picked?.path) return
+      const res = await api.sheetExportFile(
+        artifact.conversationId,
+        artifact.id,
+        picked.path,
+        format,
+        picked.overwriteConfirmed,
+      )
+      setNotice(
+        res.warnings.length > 0
+          ? `已导出 ${format.toUpperCase()} 至 ${res.path}（提示：${res.warnings.join('；')}）`
+          : `已导出 ${format.toUpperCase()} 至 ${res.path}`,
+      )
+    } catch (e) {
+      setNotice(e instanceof Error ? e.message : '表格导出失败')
+    }
   }
 
   const handleRunPython = async () => {

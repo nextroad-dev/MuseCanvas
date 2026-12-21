@@ -436,7 +436,7 @@ export function ChatPane({
   const handleToggleEphemeralMode = useCallback(
     async (enabled: boolean) => {
       if (enabled) {
-        const created = await api.ephemeralSessionCreate(modelId ?? null)
+        const created = await api.ephemeralSessionCreate(null)
         setEphemeralSessionId(created.id)
         setEphemeralMode(true)
         setWorkspaceToolNotice(`已开启临时会话 (${created.id.slice(0, 8)})，关闭后零落盘`)

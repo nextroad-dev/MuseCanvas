@@ -164,25 +164,139 @@ pub fn build_redacted_request_preview(
     }
 }
 
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+static STRICT_OFFLINE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_strict_offline_active(active: bool) {
+    STRICT_OFFLINE_ACTIVE.store(active, AtomicOrdering::SeqCst);
+}
+
+pub fn is_strict_offline_active() -> bool {
+    STRICT_OFFLINE_ACTIVE.load(AtomicOrdering::SeqCst)
+}
+
 fn redact_sensitive_text(input: &str) -> (String, u32) {
-    let mut out = String::with_capacity(input.len());
+    let mut text = input.to_owned();
     let mut count = 0u32;
-    for token in input.split_inclusive(char::is_whitespace) {
-        let trimmed = token.trim_end_matches(char::is_whitespace);
-        let ws = &token[trimmed.len()..];
-        let lower = trimmed.to_ascii_lowercase();
-        let is_secret = lower.starts_with("sk-")
-            || lower.starts_with("bearer ")
-            || lower.starts_with("ghp_")
-            || lower.starts_with("xoxb-")
-            || (trimmed.contains('@') && trimmed.contains('.') && trimmed.len() >= 5);
-        if is_secret {
+
+    // 1. PEM private key blocks (multi-line)
+    while let Some(begin_idx) = text.find("-----BEGIN ") {
+        if let Some(hdr_end_rel) = text[begin_idx..].find("PRIVATE KEY-----") {
+            let search_from = begin_idx + hdr_end_rel + "PRIVATE KEY-----".len();
+            if let Some(end_rel) = text[search_from..].find("-----END ") {
+                let end_start = search_from + end_rel;
+                if let Some(tail_rel) = text[end_start..].find("-----") {
+                    // Find closing "-----" after "-----END ... PRIVATE KEY"
+                    let after_end = end_start + "-----END ".len();
+                    if let Some(close_rel) = text[after_end..].find("-----") {
+                        let block_end = after_end + close_rel + "-----".len();
+                        let _ = tail_rel;
+                        text.replace_range(begin_idx..block_end, "[已脱敏私钥]");
+                        count += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        break;
+    }
+
+    // 2. Bearer / Authorization header tokens across whitespace boundaries
+    let mut out = String::with_capacity(text.len());
+    let mut tokens: Vec<(&str, &str)> = Vec::new();
+    for seg in text.split_inclusive(char::is_whitespace) {
+        let trimmed = seg.trim_end_matches(char::is_whitespace);
+        let ws = &seg[trimmed.len()..];
+        tokens.push((trimmed, ws));
+    }
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let (tok, ws) = tokens[i];
+        let lower = tok.to_ascii_lowercase();
+        if (lower == "bearer" || lower == "basic" || lower == "token")
+            && i + 1 < tokens.len()
+            && !tokens[i + 1].0.is_empty()
+        {
+            out.push_str(tok);
+            out.push_str(ws);
+            out.push_str("[已脱敏]");
+            out.push_str(tokens[i + 1].1);
+            count += 1;
+            i += 2;
+            continue;
+        }
+        if lower == "authorization:" && i + 1 < tokens.len() {
+            let next_lower = tokens[i + 1].0.to_ascii_lowercase();
+            if (next_lower == "bearer" || next_lower == "basic" || next_lower == "token")
+                && i + 2 < tokens.len()
+                && !tokens[i + 2].0.is_empty()
+            {
+                out.push_str(tok);
+                out.push_str(ws);
+                out.push_str(tokens[i + 1].0);
+                out.push_str(tokens[i + 1].1);
+                out.push_str("[已脱敏]");
+                out.push_str(tokens[i + 2].1);
+                count += 1;
+                i += 3;
+                continue;
+            }
+            out.push_str(tok);
+            out.push_str(ws);
+            out.push_str("[已脱敏]");
+            out.push_str(tokens[i + 1].1);
+            count += 1;
+            i += 2;
+            continue;
+        }
+
+        // Check key=value / key:value secret patterns or standalone secrets/emails
+        let stripped_punct = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']'));
+        let stripped_lower = stripped_punct.to_ascii_lowercase();
+        let has_inline_secret = stripped_lower.starts_with("sk-")
+            || stripped_lower.starts_with("ghp_")
+            || stripped_lower.starts_with("gho_")
+            || stripped_lower.starts_with("xoxb-")
+            || stripped_lower.starts_with("xoxp-")
+            || stripped_lower.starts_with("aiza")
+            || (stripped_punct.contains('@')
+                && stripped_punct.contains('.')
+                && stripped_punct.len() >= 5
+                && !stripped_punct.starts_with('@'));
+
+        if has_inline_secret {
             out.push_str("[已脱敏]");
             out.push_str(ws);
             count += 1;
+        } else if let Some((k, v)) = tok.split_once('=').or_else(|| tok.split_once(':')) {
+            let kl = k.to_ascii_lowercase();
+            let vl = v.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';')).to_ascii_lowercase();
+            let sensitive_key = kl.ends_with("key")
+                || kl.ends_with("token")
+                || kl.ends_with("secret")
+                || kl.ends_with("password")
+                || kl == "authorization";
+            let sensitive_val = vl.starts_with("sk-")
+                || vl.starts_with("ghp_")
+                || vl.starts_with("xoxb-")
+                || vl.starts_with("bearer");
+            if (sensitive_key && !v.trim().is_empty()) || sensitive_val {
+                let sep = if tok.contains('=') { '=' } else { ':' };
+                out.push_str(k);
+                out.push(sep);
+                out.push_str("[已脱敏]");
+                out.push_str(ws);
+                count += 1;
+            } else {
+                out.push_str(tok);
+                out.push_str(ws);
+            }
         } else {
-            out.push_str(token);
+            out.push_str(tok);
+            out.push_str(ws);
         }
+        i += 1;
     }
     (out, count)
 }
@@ -412,7 +526,15 @@ pub fn resolve_effective_tools_with_options(
     let prefs = repo::settings::get_runtime_preferences(conn)?;
     let mut blockers = Vec::new();
     let policy_denied = approval_policy == Some(ToolApprovalPolicy::Deny);
-    let session_web_search_enabled = web_search_enabled_override.unwrap_or(true);
+    let strict_offline = prefs.strict_offline;
+    let session_web_search_enabled = !strict_offline && web_search_enabled_override.unwrap_or(true);
+    if strict_offline {
+        blockers.push(ToolBlocker {
+            code: "strict_offline".into(),
+            message: "严格离线模式已开启，已禁用全部联网与远程 MCP 工具".into(),
+            settings_target: Some("privacy".into()),
+        });
+    }
     if policy_denied {
         blockers.push(ToolBlocker {
             code: "policy_denied".into(),
@@ -545,6 +667,13 @@ pub fn resolve_effective_tools_with_options(
             .iter()
             .filter(|name| registered.contains(*name))
             .filter(|name| name.as_str() != "web.search" || search_enabled)
+            .filter(|name| {
+                !strict_offline
+                    || (name.as_str() != "web.search"
+                        && name.as_str() != "web.fetch"
+                        && name.as_str() != "web.browse"
+                        && !name.starts_with("mcp."))
+            })
             .cloned()
             .collect::<Vec<_>>();
         let push_unique = |list: &mut Vec<String>, name: &str| {
@@ -552,7 +681,7 @@ pub fn resolve_effective_tools_with_options(
                 list.push(name.to_owned());
             }
         };
-        if session_web_search_enabled && prefs.web_search_mode != WebSearchMode::Off {
+        if !strict_offline && session_web_search_enabled && prefs.web_search_mode != WebSearchMode::Off {
             push_unique(&mut tools, "web.fetch");
             push_unique(&mut tools, "web.browse");
         }
@@ -11345,7 +11474,7 @@ mod f06 {
     use std::sync::Mutex;
 
     #[derive(Default)]
-    struct MemCreds(Mutex<HashMap<String, String>>);
+    pub(super) struct MemCreds(Mutex<HashMap<String, String>>);
     impl CredentialStore for MemCreds {
         fn get(&self, key: &str) -> AppResult<Option<String>> {
             Ok(self.0.lock().unwrap().get(key).cloned())
@@ -11410,25 +11539,262 @@ mod f06 {
         assert!(!serialized.contains("sk-test-never-log"));
         assert!(!serialized.contains("/v1"));
     }
+
+    #[tokio::test]
+    async fn f06_strict_offline_blocks_oauth_refresh_with_zero_http_hits() {
+        use axum::{routing::post, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let app = Router::new().route(
+            "/oauth/token",
+            post(move || {
+                let h = hits_clone.clone();
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    r#"{"access_token":"new-tok","expires_in":3600}"#
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let conn = test_conn();
+        let creds = Arc::new(MemCreds::default());
+        let prov = repo::provider::create(
+            &conn,
+            &NewProvider {
+                name: "CodexOffline".into(),
+                protocol: Protocol::OpenAiResponses,
+                base_url: format!("http://{addr}/v1"),
+                preset_id: None,
+                api_key: None,
+                auth_mode: Some(AuthMode::CodexOAuth),
+            },
+        )
+        .unwrap();
+        repo::provider::set_account_meta(
+            &conn,
+            &prov.id,
+            Some(&crate::contract::AccountMeta {
+                email: Some("test@example.com".into()),
+                plan_type: Some("plus".into()),
+                account_id: Some("acct-1".into()),
+                expires_at: Some(1), // already expired -> would refresh if allowed
+            }),
+        )
+        .unwrap();
+        creds
+            .set(&crate::auth::codex::codex_refresh_key(&prov.id), "rt-secret")
+            .unwrap();
+        repo::settings::set_strict_offline(&conn, true).unwrap();
+
+        let state = crate::AppState::new(conn, creds);
+        let cfg = crate::auth::codex::CodexOAuthConfig {
+            token_url: format!("http://{addr}/oauth/token"),
+            ..crate::auth::codex::CodexOAuthConfig::default()
+        };
+        let res = crate::auth::codex::ensure_valid_codex_token(&state, &cfg, &prov.id, true).await;
+        server.abort();
+        assert!(
+            res.is_err(),
+            "Q02-01 RED: 严格离线模式必须拦截 Codex OAuth 刷新，不得发网"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "Q02-01 RED: 严格离线模式下 OAuth 刷新端点必须零命中"
+        );
+    }
+
+    #[test]
+    fn f06_strict_offline_strips_network_and_mcp_tools_from_effective_tools() {
+        let conn = test_conn();
+        let creds = MemCreds::default();
+        let prov = repo::provider::create(
+            &conn,
+            &NewProvider {
+                name: "ToolsOffline".into(),
+                protocol: Protocol::OpenAiChat,
+                base_url: "https://api.example.invalid/v1".into(),
+                preset_id: None,
+                api_key: None,
+                auth_mode: None,
+            },
+        )
+        .unwrap();
+        let model = repo::model::add(&conn, &prov.id, "gpt-4o", "GPT-4o").unwrap();
+        let sp = repo::search::create(
+            &conn,
+            crate::contract::SearchProviderKind::Tavily,
+            "Tavily",
+        )
+        .unwrap();
+        creds.set(&sp.credential_ref, "tvly-secret").unwrap();
+        repo::settings::set(&conn, "web.search.mode", "model").unwrap();
+        repo::settings::set(&conn, "web.search.default_provider_id", &sp.id).unwrap();
+        repo::settings::set_strict_offline(&conn, true).unwrap();
+
+        let reg = crate::tools::ToolRegistry::new();
+        crate::tools::web_search::register_unpinned(&reg).unwrap();
+        crate::tools::web_fetch::register(&reg).unwrap();
+        crate::tools::web_browser::register_unpinned(&reg).unwrap();
+
+        let avail = resolve_effective_tools_with_options(
+            &conn,
+            &creds,
+            None,
+            &reg,
+            None,
+            &model.id,
+            None,
+            Some(true),
+            Some(ToolApprovalPolicy::Allow),
+        )
+        .unwrap();
+
+        assert!(
+            !avail.effective_tools.iter().any(|t| t == "web.search" || t == "web.fetch" || t == "web.browse" || t.starts_with("mcp.")),
+            "Q02-01 RED: 严格离线模式下 resolve_effective_tools_with_options 不得暴露任何联网或 MCP 工具，实得：{:?}",
+            avail.effective_tools
+        );
+        assert!(
+            avail.blockers.iter().any(|b| b.code == "strict_offline"),
+            "Q02-01 RED: 严格离线模式应返回 strict_offline blocker"
+        );
+    }
 }
 
 #[cfg(test)]
 mod b07 {
+    use super::*;
+    use crate::contract::{Message, MessageRole, MessageStatus, NewProvider, Protocol};
     use crate::repo::test_conn;
 
     #[test]
-    fn gap_ephemeral_session_and_redacted_request_preview_contract() {
-        let prod = include_str!("runtime.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap_or("");
-        assert!(
-            prod.contains("fn build_redacted_request_preview") && prod.contains("ephemeral"),
-            "RB07 gap: runtime.rs 缺少临时会话内存隔离通道与脱敏请求预览 build_redacted_request_preview"
+    fn b07_redacted_preview_masks_bearer_jwt_api_keys_emails_and_private_keys() {
+        let secret_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0In0.sigXYZ";
+        let secret_sk = "sk-proj-abc1234567890secret";
+        let secret_ghp = "ghp_1234567890abcdef123456";
+        let secret_email = "creator.private@example.com";
+        let secret_pem = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n-----END PRIVATE KEY-----";
+        let msg = Message {
+            id: "m-b07".into(),
+            conversation_id: "ephemeral-1".into(),
+            role: MessageRole::User,
+            content: format!(
+                "Authorization: Bearer {secret_jwt}\nkey={secret_sk} token={secret_ghp}\ncontact: {secret_email}\n{secret_pem}"
+            ),
+            reasoning_content: None,
+            status: MessageStatus::Done,
+            model_id: None,
+            usage: None,
+            error: None,
+            tool_calls: Vec::new(),
+            blocks: Vec::new(),
+            sources: Vec::new(),
+            attachments: Vec::new(),
+            project_instruction_revision_id: None,
+            project_instruction_revision: None,
+            favorite: false,
+            parent_message_id: None,
+            variant_id: None,
+            created_at: 1,
+        };
+        let preview = build_redacted_request_preview("ephemeral-1", "m1", &[msg], true);
+        let serialized = serde_json::to_string(&preview.redacted_preview).unwrap();
+        assert!(!serialized.contains(secret_jwt), "Q02-03 RED: Bearer JWT 未脱敏！输出：{serialized}");
+        assert!(!serialized.contains(secret_sk), "Q02-03 RED: sk- 密钥未脱敏！输出：{serialized}");
+        assert!(!serialized.contains(secret_ghp), "Q02-03 RED: ghp_ 令牌未脱敏！输出：{serialized}");
+        assert!(!serialized.contains(secret_email), "Q02-03 RED: 邮箱未脱敏！输出：{serialized}");
+        assert!(!serialized.contains("MIIEvQIBADAN"), "Q02-03 RED: 私钥块未脱敏！输出：{serialized}");
+        assert!(preview.redacted_segments >= 5);
+        assert!(preview.ephemeral);
+    }
+
+    #[tokio::test]
+    async fn b07_ephemeral_chat_streams_in_memory_and_leaves_zero_db_rows_on_close() {
+        use axum::{routing::post, Router};
+        use std::sync::Arc;
+
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                (
+                    [("content-type", "text/event-stream")],
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"ephemeral-ok\"}}]}\n\ndata: [DONE]\n\n",
+                )
+            }),
         );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
         let conn = test_conn();
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM conversations", [], |r| r.get(0)).unwrap();
-        assert_eq!(count, 0);
+        let creds = Arc::new(crate::runtime::f06::MemCreds::default());
+        let prov = repo::provider::create(
+            &conn,
+            &NewProvider {
+                name: "EphemeralLoop".into(),
+                protocol: Protocol::OpenAiChat,
+                base_url: format!("http://{addr}/v1"),
+                preset_id: None,
+                api_key: None,
+                auth_mode: None,
+            },
+        )
+        .unwrap();
+        creds.set(&prov.id, "sk-ephemeral-test").unwrap();
+        let model = repo::model::add(&conn, &prov.id, "gpt-test", "GPT Test").unwrap();
+
+        let state = crate::AppState::new(conn, creds);
+        let conv = crate::commands::workspace_b::ephemeral_session_create(None).unwrap();
+        assert!(conv.ephemeral);
+
+        let mut received = String::new();
+        let res = crate::commands::chat::execute_ephemeral_turn(
+            &state,
+            &conv.id,
+            &model.id,
+            "sensitive-prompt-never-persist",
+            None,
+            |ev| {
+                if let crate::contract::ChatEvent::Delta { text, .. } = ev {
+                    received.push_str(&text);
+                }
+            },
+        )
+        .await
+        .unwrap();
+        server.abort();
+        assert_eq!(received, "ephemeral-ok");
+        assert!(!res.assistant_message_id.is_empty());
+
+        // In-memory history has both user and assistant messages
+        let mem_msgs = crate::commands::workspace_b::get_ephemeral_messages(&conv.id).unwrap();
+        assert_eq!(mem_msgs.len(), 2);
+
+        // SQLite MUST contain ZERO rows for ephemeral session
+        {
+            let conn = state.db.lock().unwrap();
+            let conv_count: i64 = conn.query_row("SELECT COUNT(*) FROM conversations", [], |r| r.get(0)).unwrap();
+            let msg_count: i64 = conn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0)).unwrap();
+            let audit_count: i64 = conn.query_row("SELECT COUNT(*) FROM outbound_audit_logs", [], |r| r.get(0)).unwrap();
+            assert_eq!(conv_count, 0, "临时会话不得写入 conversations 表");
+            assert_eq!(msg_count, 0, "临时会话不得写入 messages 表");
+            assert_eq!(audit_count, 0, "临时会话不得写入 outbound_audit_logs 表");
+        }
+
+        // Closing wipes memory completely
+        assert!(crate::commands::workspace_b::ephemeral_session_close(conv.id.clone()).unwrap());
+        assert!(crate::commands::workspace_b::get_ephemeral_messages(&conv.id).is_none());
     }
 }
 

@@ -42,6 +42,7 @@ import type {
   BackupRestoreResult,
   BackupSavePathSelection,
   CapabilityCatalogStatus,
+  ChartDataBinding,
   ChatEvent,
   ChatRollbackResult,
   ChatSendResult,
@@ -72,6 +73,10 @@ import type {
   FetchProviderUpdateInput,
   FetchStepTarget,
   HtmlCaptureMetrics,
+  ImageCapabilities,
+  ImageEditInput,
+  ImageGenerateInput,
+  ImageGenerateResult,
   IsolatedNodeSelection,
   IsolatedVisualEditInput,
   LibraryListQuery,
@@ -131,7 +136,12 @@ import type {
   SearchProviderUpdateInput,
   SendPreviewSliceInput,
   SettingEntry,
+  SheetQueryInput,
+  SheetQueryResult,
+  SheetWorkbookSpec,
   ShortcutBinding,
+  SlidePageSpec,
+  SlidesExportOptions,
   SourceRefreshPreview,
   TaskRoutingRule,
   SmartFilter,
@@ -1586,4 +1596,185 @@ export const sourceBindingConfirmUpdate = (refreshId: string, confirm: boolean) 
   invoke<SourceRefreshPreview>('source_binding_confirm_update', {
     refreshId,
     confirm,
+  })
+
+// ---- new artifact types: Image, Sheet, Chart Data Binding, Slides & PPTX (E01-E06)
+
+export const imageGenerateCandidates = (input: ImageGenerateInput) =>
+  invoke<ImageGenerateResult>('image_generate_candidates', { input })
+
+export const imageCommitCandidate = (
+  conversationId: string,
+  candidateId: string,
+  title: string | null = null,
+) =>
+  invoke<ArtifactDocument>('image_commit_candidate', {
+    conversationId,
+    candidateId,
+    title,
+  })
+
+export const imageEditApply = (input: ImageEditInput) =>
+  invoke<ArtifactDocument>('image_edit_apply', { input })
+
+export const imageCapabilitiesGet = (modelId: string | null = null) =>
+  invoke<ImageCapabilities>('image_capabilities_get', { modelId })
+
+export const sheetImportFile = (
+  conversationId: string,
+  title: string,
+  format: string,
+  rawContent: string,
+) =>
+  invoke<ArtifactDocument>('sheet_import_file', {
+    conversationId,
+    title,
+    format,
+    rawContent,
+  })
+
+export const sheetUpdateCells = (
+  conversationId: string,
+  artifactId: string,
+  baseVersionId: string,
+  workbook: SheetWorkbookSpec,
+) =>
+  invoke<ArtifactDocument>('sheet_update_cells', {
+    conversationId,
+    artifactId,
+    baseVersionId,
+    workbook,
+  })
+
+export const sheetQueryPivot = (
+  conversationId: string,
+  artifactId: string,
+  query: SheetQueryInput,
+  versionId: string | null = null,
+) =>
+  invoke<SheetQueryResult>('sheet_query_pivot', {
+    conversationId,
+    artifactId,
+    versionId,
+    query,
+  })
+
+export const sheetExportFile = (
+  conversationId: string,
+  artifactId: string,
+  targetPath: string,
+  format: 'csv' | 'xlsx',
+  allowOverwrite = false,
+) =>
+  invoke<{ path: string; format: string; warnings: string[] }>('sheet_export_file', {
+    conversationId,
+    artifactId,
+    targetPath,
+    format,
+    allowOverwrite,
+  })
+
+export const sheetRunPythonAnalysis = (
+  conversationId: string,
+  datasetArtifactId: string,
+  range: string,
+  script: string,
+  query: SheetQueryInput,
+) =>
+  invoke<Record<string, unknown>>('sheet_run_python_analysis', {
+    conversationId,
+    datasetArtifactId,
+    range,
+    script,
+    query,
+  })
+
+export const chartBindDataset = (
+  artifactId: string,
+  datasetArtifactId: string | null,
+  datasetVersion: string,
+  range: string,
+  scriptHash: string,
+  seriesMap: Record<string, unknown>,
+) =>
+  invoke<ChartDataBinding>('chart_bind_dataset', {
+    artifactId,
+    datasetArtifactId,
+    datasetVersion,
+    range,
+    scriptHash,
+    seriesMap,
+  })
+
+export const chartRecomputeBinding = (
+  bindingId: string,
+  newDatasetVersion: string,
+  newSeriesMap: Record<string, unknown>,
+) =>
+  invoke<ChartDataBinding>('chart_recompute_binding', {
+    bindingId,
+    newDatasetVersion,
+    newSeriesMap,
+  })
+
+export const slidesReorder = (
+  conversationId: string,
+  artifactId: string,
+  baseVersionId: string,
+  slideIds: string[],
+) =>
+  invoke<ArtifactDocument>('slides_reorder', {
+    conversationId,
+    artifactId,
+    baseVersionId,
+    slideIds,
+  })
+
+export const slidesUpdatePage = (
+  conversationId: string,
+  artifactId: string,
+  baseVersionId: string,
+  page: SlidePageSpec,
+  theme: string | null = null,
+) =>
+  invoke<ArtifactDocument>('slides_update_page', {
+    conversationId,
+    artifactId,
+    baseVersionId,
+    page,
+    theme,
+  })
+
+export const slidesRedoSinglePage = (
+  conversationId: string,
+  artifactId: string,
+  baseVersionId: string,
+  slideId: string,
+  newTitle: string,
+  newNotes: string | null = null,
+) =>
+  invoke<ArtifactDocument>('slides_redo_single_page', {
+    conversationId,
+    artifactId,
+    baseVersionId,
+    slideId,
+    newTitle,
+    newNotes,
+  })
+
+export const artifactExportPptx = (
+  conversationId: string,
+  artifactId: string,
+  targetPath: string,
+  options: SlidesExportOptions,
+  versionId: string | null = null,
+  allowOverwrite = false,
+) =>
+  invoke<ArtifactExportResult>('artifact_export_pptx', {
+    conversationId,
+    artifactId,
+    versionId,
+    targetPath,
+    options,
+    allowOverwrite,
   })

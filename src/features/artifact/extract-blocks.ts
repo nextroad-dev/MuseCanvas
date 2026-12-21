@@ -91,5 +91,8 @@ export function artifactTypeLabel(type: ArtifactType): string {
     case 'code': return '代码'
     case 'chart': return '图表'
     case 'composition': return '组合页面'
+    case 'image': return '图片'
+    case 'sheet': return '表格'
+    case 'slides': return '演示文稿'
   }
 }

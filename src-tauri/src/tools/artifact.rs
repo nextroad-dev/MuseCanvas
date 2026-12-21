@@ -325,6 +325,9 @@ fn type_key(artifact_type: ArtifactType) -> &'static str {
         ArtifactType::Svg => "svg",
         ArtifactType::Chart => "chart",
         ArtifactType::Composition => "composition",
+        ArtifactType::Image => "image",
+        ArtifactType::Sheet => "sheet",
+        ArtifactType::Slides => "slides",
     }
 }
 
@@ -336,6 +339,9 @@ fn type_guide(artifact_type: ArtifactType) -> &'static str {
         ArtifactType::Svg => GUIDE_SVG,
         ArtifactType::Chart => GUIDE_CHART,
         ArtifactType::Composition => GUIDE_COMPOSITION,
+        ArtifactType::Image => "Image artifact stores versioned PNG/raster metadata and generation parameters.",
+        ArtifactType::Sheet => "Sheet artifact stores multi-tab tabular cells, column types, and pivot definitions.",
+        ArtifactType::Slides => "Slides artifact stores ordered presentation pages, editable shapes, speaker notes, and scripts.",
     }
 }
 
@@ -1192,6 +1198,9 @@ fn type_label(artifact_type: ArtifactType) -> &'static str {
         ArtifactType::Svg => "SVG",
         ArtifactType::Chart => "图表",
         ArtifactType::Composition => "组合页面",
+        ArtifactType::Image => "图片",
+        ArtifactType::Sheet => "表格",
+        ArtifactType::Slides => "演示文稿",
     }
 }
 

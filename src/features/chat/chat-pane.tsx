@@ -3046,6 +3046,9 @@ function artifactTypeShortLabel(type: Message['toolCalls'][number]['artifactType
     case 'svg': return 'SVG 图形'
     case 'chart': return '数据图表'
     case 'composition': return '组合页面'
+    case 'image': return '图片作品'
+    case 'sheet': return '表格工作簿'
+    case 'slides': return '演示文稿'
     default: return '作品'
   }
 }

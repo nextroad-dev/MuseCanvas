@@ -1052,6 +1052,9 @@ pub enum ArtifactType {
     Svg,
     Chart,
     Composition,
+    Image,
+    Sheet,
+    Slides,
 }
 text_enum!(ArtifactType {
     Markdown => "markdown",
@@ -1060,6 +1063,9 @@ text_enum!(ArtifactType {
     Svg => "svg",
     Chart => "chart",
     Composition => "composition",
+    Image => "image",
+    Sheet => "sheet",
+    Slides => "slides",
 });
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2261,6 +2267,7 @@ pub enum ArtifactExportMode {
     Png,
     Pdf,
     Zip,
+    Pptx,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3404,6 +3411,221 @@ pub struct SourceRefreshPreview {
     pub changed: bool,
     pub offline_fallback: bool,
     pub confirmed: bool,
+}
+
+// ---------------------------------------------------------------- New Artifacts: Image, Sheet, Chart Binding, Slides & PPTX (E01-E06)
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageGenerateInput {
+    pub conversation_id: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub reference_ids: Vec<String>,
+    pub count: u32,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    pub model_id: String,
+    #[serde(default)]
+    pub consent_granted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageCandidate {
+    pub id: String,
+    pub index: u32,
+    pub status: String,
+    pub seed: u64,
+    #[serde(default)]
+    pub png_base64: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageGenerateResult {
+    pub candidates: Vec<ImageCandidate>,
+    pub partial_failure: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageCropRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImagePadding {
+    pub top: u32,
+    pub right: u32,
+    pub bottom: u32,
+    pub left: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageCapabilities {
+    pub inpaint: bool,
+    pub outpaint: bool,
+    pub crop: bool,
+    pub upscale: bool,
+    pub matting: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageEditInput {
+    pub conversation_id: String,
+    pub artifact_id: String,
+    pub version_id: String,
+    #[serde(default)]
+    pub mask_id: Option<String>,
+    #[serde(default)]
+    pub crop: Option<ImageCropRect>,
+    #[serde(default)]
+    pub padding: Option<ImagePadding>,
+    #[serde(default)]
+    pub scale: Option<u32>,
+    #[serde(default)]
+    pub alpha: Option<bool>,
+    #[serde(default)]
+    pub params: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SheetTabSpec {
+    pub name: String,
+    pub column_types: Vec<String>,
+    pub cells: Vec<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SheetWorkbookSpec {
+    pub sheets: Vec<SheetTabSpec>,
+    pub column_types: Vec<String>,
+    pub cells: Vec<Vec<String>>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SheetFilterRule {
+    pub column: usize,
+    pub op: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SheetPivotSpec {
+    pub group_by: usize,
+    pub value_column: usize,
+    pub agg: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SheetQueryInput {
+    #[serde(default)]
+    pub sheet_name: Option<String>,
+    #[serde(default)]
+    pub filters: Vec<SheetFilterRule>,
+    #[serde(default)]
+    pub pivot: Option<SheetPivotSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SheetPivotRow {
+    pub group_key: String,
+    pub value: f64,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SheetQueryResult {
+    pub filtered_rows: Vec<Vec<String>>,
+    pub pivot_rows: Vec<SheetPivotRow>,
+    pub total: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChartDataBinding {
+    pub id: String,
+    pub artifact_id: String,
+    #[serde(default)]
+    pub dataset_artifact_id: Option<String>,
+    pub dataset_version: String,
+    pub range: String,
+    pub script_hash: String,
+    pub series_map: serde_json::Value,
+    pub stale: bool,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlideShapeSpec {
+    pub id: String,
+    pub kind: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub rasterized: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlidePageSpec {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub shapes: Vec<SlideShapeSpec>,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub script: String,
+    pub slide_revision: u32,
+    #[serde(default)]
+    pub content_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlideDeckSpec {
+    pub slide_ids: Vec<String>,
+    pub theme: String,
+    pub pages: Vec<SlidePageSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlidesExportOptions {
+    pub page_size: String,
+    #[serde(default)]
+    pub shapes: Vec<SlideShapeSpec>,
+    pub notes_mode: String,
+    #[serde(default)]
+    pub font_map: std::collections::BTreeMap<String, String>,
 }
 
 // ---------------------------------------------------------------- credentials

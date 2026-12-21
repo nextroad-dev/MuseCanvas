@@ -525,7 +525,16 @@ export interface WebSearchResult {
   unsupportedFilters?: string[]
 }
 
-export type ArtifactType = 'markdown' | 'code' | 'html' | 'svg' | 'chart' | 'composition'
+export type ArtifactType =
+  | 'markdown'
+  | 'code'
+  | 'html'
+  | 'svg'
+  | 'chart'
+  | 'composition'
+  | 'image'
+  | 'sheet'
+  | 'slides'
 
 export interface ArtifactSummary {
   id: string
@@ -1203,7 +1212,7 @@ export interface ArtifactMultiCompareResult {
   diffs: ArtifactDiff[]
 }
 
-export type ArtifactExportMode = 'raw' | 'safeStatic' | 'png' | 'pdf' | 'zip'
+export type ArtifactExportMode = 'raw' | 'safeStatic' | 'png' | 'pdf' | 'zip' | 'pptx'
 
 export interface ExportRiskItem {
   kind: string
@@ -2145,6 +2154,157 @@ export interface SourceRefreshPreview {
   changed: boolean
   offlineFallback: boolean
   confirmed: boolean
+}
+
+// ---------------------------------------------------------------- New Artifacts: Image, Sheet, Chart Binding, Slides & PPTX (E01-E06)
+
+export interface ImageGenerateInput {
+  conversationId: string
+  prompt: string
+  referenceIds: string[]
+  count: number
+  seed?: number | null
+  modelId: string
+  consentGranted?: boolean
+}
+
+export interface ImageCandidate {
+  id: string
+  index: number
+  status: 'ready' | 'failed'
+  seed: number
+  pngBase64?: string | null
+  width?: number | null
+  height?: number | null
+  error?: string | null
+}
+
+export interface ImageGenerateResult {
+  candidates: ImageCandidate[]
+  partialFailure: boolean
+}
+
+export interface ImageCropRect {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export interface ImagePadding {
+  top: number
+  right: number
+  bottom: number
+  left: number
+}
+
+export interface ImageCapabilities {
+  inpaint: boolean
+  outpaint: boolean
+  crop: boolean
+  upscale: boolean
+  matting: boolean
+}
+
+export interface ImageEditInput {
+  conversationId: string
+  artifactId: string
+  versionId: string
+  maskId?: string | null
+  crop?: ImageCropRect | null
+  padding?: ImagePadding | null
+  scale?: number | null
+  alpha?: boolean | null
+  params: Record<string, unknown>
+}
+
+export interface SheetTabSpec {
+  name: string
+  columnTypes: string[]
+  cells: string[][]
+}
+
+export interface SheetWorkbookSpec {
+  sheets: SheetTabSpec[]
+  columnTypes: string[]
+  cells: string[][]
+  warnings?: string[]
+}
+
+export interface SheetFilterRule {
+  column: number
+  op: 'eq' | 'neq' | 'contains' | 'gt' | 'gte'
+  value: string
+}
+
+export interface SheetPivotSpec {
+  groupBy: number
+  valueColumn: number
+  agg: 'sum' | 'avg' | 'count'
+}
+
+export interface SheetQueryInput {
+  sheetName?: string | null
+  filters: SheetFilterRule[]
+  pivot?: SheetPivotSpec | null
+}
+
+export interface SheetPivotRow {
+  groupKey: string
+  value: number
+  count: number
+}
+
+export interface SheetQueryResult {
+  filteredRows: string[][]
+  pivotRows: SheetPivotRow[]
+  total: number
+}
+
+export interface ChartDataBinding {
+  id: string
+  artifactId: string
+  datasetArtifactId?: string | null
+  datasetVersion: string
+  range: string
+  scriptHash: string
+  seriesMap: Record<string, unknown>
+  stale: boolean
+  updatedAt: number
+}
+
+export interface SlideShapeSpec {
+  id: string
+  kind: string
+  x: number
+  y: number
+  width: number
+  height: number
+  text?: string | null
+  rasterized?: boolean
+}
+
+export interface SlidePageSpec {
+  id: string
+  title: string
+  shapes: SlideShapeSpec[]
+  notes: string
+  script: string
+  slideRevision: number
+  contentHash?: string
+}
+
+export interface SlideDeckSpec {
+  slideIds: string[]
+  theme: string
+  pages: SlidePageSpec[]
+}
+
+export interface SlidesExportOptions {
+  pageSize: '16:9' | '4:3'
+  shapes: SlideShapeSpec[]
+  notesMode: 'speaker' | 'none'
+  fontMap: Record<string, string>
 }
 
 export function isAppError(e: unknown): e is AppError {

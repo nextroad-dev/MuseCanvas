@@ -5,6 +5,7 @@ pub mod format;
 pub mod path_guard;
 pub mod pdf;
 pub mod safe_static;
+pub mod slides;
 
 use crate::contract::{
     AppError, AppResult, ArtifactDocument, ArtifactExportMode, ArtifactExportPreview,
@@ -174,6 +175,18 @@ pub fn export_artifact_with_override(
             format_structured_json_export(doc, sources_manifest.clone(), sources)?,
             "组合页面 JSON（含许可来源清单）".to_owned(),
         ),
+        (ExportMode::Raw, ArtifactType::Image) => (
+            doc.content.clone(),
+            "图片元数据 JSON".to_owned(),
+        ),
+        (ExportMode::Raw, ArtifactType::Sheet) => (
+            doc.content.clone(),
+            "表格数据导出".to_owned(),
+        ),
+        (ExportMode::Raw, ArtifactType::Slides) => (
+            format_structured_json_export(doc, sources_manifest.clone(), sources)?,
+            "演示文稿 JSON".to_owned(),
+        ),
     };
 
     // Prepare all sidecar contents before committing any file.
@@ -228,7 +241,7 @@ pub fn export_png(
 ) -> AppResult<ExportOutcome> {
     if !matches!(
         doc.r#type,
-        ArtifactType::Svg | ArtifactType::Chart | ArtifactType::Html
+        ArtifactType::Svg | ArtifactType::Chart | ArtifactType::Html | ArtifactType::Image
     ) {
         return Err(AppError::invalid("PNG 导出仅支持 SVG、图表或 HTML 作品"));
     }
@@ -310,7 +323,7 @@ pub fn export_pdf(
     sources_manifest: Option<serde_json::Value>,
     sources: &[SourceAttributionEntry],
 ) -> AppResult<ExportOutcome> {
-    if doc.r#type != ArtifactType::Composition {
+    if !matches!(doc.r#type, ArtifactType::Composition | ArtifactType::Slides) {
         return Err(AppError::invalid("PDF 导出仅适用于组合页面作品"));
     }
     validate_pdf_bytes(pdf_bytes)?;
@@ -461,9 +474,6 @@ pub fn inspect_export_preview(
 fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
-
-#[cfg(test)]
-mod slides;
 
 #[cfg(test)]
 mod tests {

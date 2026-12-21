@@ -39,6 +39,9 @@ import {
 import { parseChartSpec, parseCompositionSpec } from './spec'
 import { SvgPreview } from './svg-preview'
 import { sha256Hex } from './target-locator'
+import { ImageArtifactView } from './image'
+import { SheetArtifactView } from './sheet'
+import { SlidesArtifactView } from './slides'
 
 const LazyEChartsRenderer = lazy(() =>
   import('./echarts-renderer').then((m) => ({ default: m.EChartsRenderer })),
@@ -668,5 +671,11 @@ export function ArtifactRenderer({
         </div>,
       )
     }
+    case 'image':
+      return withSourcesFooter(<ImageArtifactView artifact={artifact} />)
+    case 'sheet':
+      return withSourcesFooter(<SheetArtifactView artifact={artifact} />)
+    case 'slides':
+      return withSourcesFooter(<SlidesArtifactView artifact={artifact} />)
   }
 }

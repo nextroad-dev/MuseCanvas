@@ -53,18 +53,24 @@ export interface ExportDialogProps {
 
 export function defaultExportModeForType(type: ArtifactType): ArtifactExportMode {
   if (type === 'composition') return 'pdf'
+  if (type === 'slides') return 'pptx'
+  if (type === 'image') return 'png'
   if (type === 'html' || type === 'svg') return 'safeStatic'
   return 'raw'
 }
 
 export function defaultExtForMode(type: ArtifactType, mode: ArtifactExportMode, language?: string | null): string {
   if (mode === 'pdf' || type === 'composition') return 'pdf'
+  if (mode === 'pptx') return 'pptx'
   if (mode === 'png') return 'png'
   if (mode === 'zip') return 'zip'
   if (type === 'markdown') return 'md'
   if (type === 'html') return 'html'
   if (type === 'svg') return 'svg'
   if (type === 'chart') return 'json'
+  if (type === 'image') return 'png'
+  if (type === 'sheet') return 'csv'
+  if (type === 'slides') return 'pptx'
   const lang = (language ?? '').toLowerCase()
   const map: Record<string, string> = {
     ts: 'ts', typescript: 'ts', tsx: 'tsx', js: 'js', javascript: 'js', jsx: 'jsx',

@@ -5,10 +5,12 @@
 import type {
   AppError,
   ArtifactDocument,
+  ArtifactExportResult,
   ArtifactProposalBatchDecisionInput,
   ArtifactProposalBatchDecisionResult,
   ArtifactRegionAnnotation,
   ArtifactTabLayout,
+  ChartDataBinding,
   ClaimVerifyInput,
   CompositionVisualPatch,
   ContextPlan,
@@ -20,6 +22,10 @@ import type {
   ErrorKind,
   EvidenceClaimCheck,
   EvidenceRange,
+  ImageCapabilities,
+  ImageEditInput,
+  ImageGenerateInput,
+  ImageGenerateResult,
   IsolatedNodeSelection,
   IsolatedVisualEditInput,
   LocalTemplate,
@@ -37,7 +43,12 @@ import type {
   ScreenCaptureCommitResult,
   ScreenCaptureRequest,
   ScreenCaptureStageResult,
+  SheetQueryInput,
+  SheetQueryResult,
+  SheetWorkbookSpec,
   ShortcutBinding,
+  SlidePageSpec,
+  SlidesExportOptions,
   SmartFilter,
   SourceRefreshPreview,
   TaskRoutingRule,
@@ -943,5 +954,302 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       refreshRecords.set(refreshId, updated)
       return ctx.later(structuredClone(updated), 10)
     },
+
+    // ---- E01-E06 Image, Sheet, Chart Binding, Slides & PPTX
+    imageGenerateCandidates: (input: ImageGenerateInput): Promise<ImageGenerateResult> => {
+      if (input.referenceIds.length > 0 && !input.consentGranted) {
+        return ctx.fail(err('invalid', '使用参考图生成前必须先授权'))
+      }
+      const base = input.seed ?? 1001
+      const candidates = Array.from({ length: input.count }, (_, idx) => ({
+        id: ctx.newId(),
+        index: idx,
+        status: 'ready' as const,
+        seed: base + idx,
+        pngBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR4nGP8z8DwnwEIGBihgAEABfYBAf1R4yQAAAAASUVORK5CYII=',
+        width: 2,
+        height: 2,
+        error: null,
+      }))
+      return ctx.later({ candidates, partialFailure: false }, 15)
+    },
+    imageCommitCandidate: (
+      conversationId: string,
+      _candidateId: string,
+      title: string | null = null,
+    ): Promise<ArtifactDocument> => {
+      const now = Date.now()
+      return ctx.later({
+        id: ctx.newId(),
+        conversationId,
+        messageId: null,
+        type: 'image',
+        title: title ?? '生成图片',
+        language: null,
+        content: JSON.stringify({ width: 2, height: 2, pngBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR4nGP8z8DwnwEIGBihgAEABfYBAf1R4yQAAAAASUVORK5CYII=' }),
+        versionId: ctx.newId(),
+        versionNumber: 1,
+        versionCount: 1,
+        source: 'user',
+        sha256: 'mock-image-sha',
+        changeSummary: '保存生成图片',
+        parentVersionId: null,
+        revertedFromVersionId: null,
+        createdAt: now,
+        updatedAt: now,
+      }, 10)
+    },
+    imageEditApply: (input: ImageEditInput): Promise<ArtifactDocument> => {
+      const now = Date.now()
+      return ctx.later({
+        id: input.artifactId,
+        conversationId: input.conversationId,
+        messageId: null,
+        type: 'image',
+        title: '编辑后图片',
+        language: null,
+        content: JSON.stringify({ width: 4, height: 4, lastEditParams: input.params }),
+        versionId: ctx.newId(),
+        versionNumber: 2,
+        versionCount: 2,
+        source: 'user',
+        sha256: 'mock-image-edit-sha',
+        changeSummary: '图像编辑',
+        parentVersionId: input.versionId,
+        revertedFromVersionId: null,
+        createdAt: now,
+        updatedAt: now,
+      }, 10)
+    },
+    imageCapabilitiesGet: (modelId: string | null = null): Promise<ImageCapabilities> => {
+      const limited = (modelId ?? '').toLowerCase().includes('basic')
+      return ctx.later({
+        inpaint: !limited,
+        outpaint: !limited,
+        crop: true,
+        upscale: true,
+        matting: !limited,
+      }, 10)
+    },
+    sheetImportFile: (
+      conversationId: string,
+      title: string,
+      _format: string,
+      rawContent: string,
+    ): Promise<ArtifactDocument> => {
+      const now = Date.now()
+      const cells = rawContent.split(/\r?\n/).filter(Boolean).map((l) => l.split(','))
+      const spec: SheetWorkbookSpec = {
+        sheets: [{ name: 'Sheet1', columnTypes: ['text'], cells }],
+        columnTypes: ['text'],
+        cells,
+      }
+      return ctx.later({
+        id: ctx.newId(),
+        conversationId,
+        messageId: null,
+        type: 'sheet',
+        title,
+        language: null,
+        content: JSON.stringify(spec),
+        versionId: ctx.newId(),
+        versionNumber: 1,
+        versionCount: 1,
+        source: 'user',
+        sha256: 'mock-sheet-sha',
+        changeSummary: '导入表格',
+        parentVersionId: null,
+        revertedFromVersionId: null,
+        createdAt: now,
+        updatedAt: now,
+      }, 10)
+    },
+    sheetUpdateCells: (
+      conversationId: string,
+      artifactId: string,
+      baseVersionId: string,
+      workbook: SheetWorkbookSpec,
+    ): Promise<ArtifactDocument> => {
+      const now = Date.now()
+      return ctx.later({
+        id: artifactId,
+        conversationId,
+        messageId: null,
+        type: 'sheet',
+        title: '表格',
+        language: null,
+        content: JSON.stringify(workbook),
+        versionId: ctx.newId(),
+        versionNumber: 2,
+        versionCount: 2,
+        source: 'user',
+        sha256: 'mock-sheet-v2',
+        changeSummary: '更新单元格',
+        parentVersionId: baseVersionId,
+        revertedFromVersionId: null,
+        createdAt: now,
+        updatedAt: now,
+      }, 10)
+    },
+    sheetQueryPivot: (
+      _conversationId: string,
+      _artifactId: string,
+      _query: SheetQueryInput,
+      _versionId: string | null = null,
+    ): Promise<SheetQueryResult> =>
+      ctx.later({ filteredRows: [], pivotRows: [], total: 0 }, 10),
+    sheetExportFile: (
+      _conversationId: string,
+      _artifactId: string,
+      targetPath: string,
+      format: 'csv' | 'xlsx',
+      _allowOverwrite = false,
+    ) => ctx.later({ path: targetPath, format, warnings: [] }, 10),
+    sheetRunPythonAnalysis: (
+      _conversationId: string,
+      datasetArtifactId: string,
+      range: string,
+      _script: string,
+      _query: SheetQueryInput,
+    ) => ctx.later({ datasetVersion: datasetArtifactId, range, scriptHash: 'mock-hash', isolated: true }, 10),
+    chartBindDataset: (
+      artifactId: string,
+      datasetArtifactId: string | null,
+      datasetVersion: string,
+      range: string,
+      scriptHash: string,
+      seriesMap: Record<string, unknown>,
+    ): Promise<ChartDataBinding> =>
+      ctx.later({
+        id: ctx.newId(),
+        artifactId,
+        datasetArtifactId,
+        datasetVersion,
+        range,
+        scriptHash,
+        seriesMap,
+        stale: false,
+        updatedAt: Date.now(),
+      }, 10),
+    chartRecomputeBinding: (
+      bindingId: string,
+      newDatasetVersion: string,
+      newSeriesMap: Record<string, unknown>,
+    ): Promise<ChartDataBinding> =>
+      ctx.later({
+        id: bindingId,
+        artifactId: 'art-chart',
+        datasetArtifactId: null,
+        datasetVersion: newDatasetVersion,
+        range: 'A1:D10',
+        scriptHash: 'mock-hash',
+        seriesMap: newSeriesMap,
+        stale: false,
+        updatedAt: Date.now(),
+      }, 10),
+    slidesReorder: (
+      conversationId: string,
+      artifactId: string,
+      baseVersionId: string,
+      slideIds: string[],
+    ): Promise<ArtifactDocument> => {
+      const now = Date.now()
+      return ctx.later({
+        id: artifactId,
+        conversationId,
+        messageId: null,
+        type: 'slides',
+        title: '演示文稿',
+        language: null,
+        content: JSON.stringify({ slideIds, theme: 'editorial', pages: [] }),
+        versionId: ctx.newId(),
+        versionNumber: 2,
+        versionCount: 2,
+        source: 'user',
+        sha256: 'mock-slides-reorder',
+        changeSummary: '重排幻灯片',
+        parentVersionId: baseVersionId,
+        revertedFromVersionId: null,
+        createdAt: now,
+        updatedAt: now,
+      }, 10)
+    },
+    slidesUpdatePage: (
+      conversationId: string,
+      artifactId: string,
+      baseVersionId: string,
+      page: SlidePageSpec,
+      theme: string | null = null,
+    ): Promise<ArtifactDocument> => {
+      const now = Date.now()
+      return ctx.later({
+        id: artifactId,
+        conversationId,
+        messageId: null,
+        type: 'slides',
+        title: '演示文稿',
+        language: null,
+        content: JSON.stringify({ slideIds: [page.id], theme: theme ?? 'editorial', pages: [page] }),
+        versionId: ctx.newId(),
+        versionNumber: 2,
+        versionCount: 2,
+        source: 'user',
+        sha256: 'mock-slides-update',
+        changeSummary: '更新幻灯片',
+        parentVersionId: baseVersionId,
+        revertedFromVersionId: null,
+        createdAt: now,
+        updatedAt: now,
+      }, 10)
+    },
+    slidesRedoSinglePage: (
+      conversationId: string,
+      artifactId: string,
+      baseVersionId: string,
+      slideId: string,
+      newTitle: string,
+      newNotes: string | null = null,
+    ): Promise<ArtifactDocument> => {
+      const now = Date.now()
+      return ctx.later({
+        id: artifactId,
+        conversationId,
+        messageId: null,
+        type: 'slides',
+        title: '演示文稿',
+        language: null,
+        content: JSON.stringify({
+          slideIds: [slideId],
+          theme: 'editorial',
+          pages: [{ id: slideId, title: newTitle, shapes: [], notes: newNotes ?? '', script: '', slideRevision: 2 }],
+        }),
+        versionId: ctx.newId(),
+        versionNumber: 2,
+        versionCount: 2,
+        source: 'user',
+        sha256: 'mock-slides-redo',
+        changeSummary: '单页重做',
+        parentVersionId: baseVersionId,
+        revertedFromVersionId: null,
+        createdAt: now,
+        updatedAt: now,
+      }, 10)
+    },
+    artifactExportPptx: (
+      _conversationId: string,
+      _artifactId: string,
+      targetPath: string,
+      _options: SlidesExportOptions,
+      _versionId: string | null = null,
+      _allowOverwrite = false,
+    ): Promise<ArtifactExportResult> =>
+      ctx.later({
+        path: targetPath,
+        bytesWritten: 2048,
+        sha256: 'mock-pptx-sha',
+        mode: 'pptx',
+        sidecarPath: null,
+        warnings: [],
+      }, 10),
   }
 }

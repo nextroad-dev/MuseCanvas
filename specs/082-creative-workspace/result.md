@@ -225,3 +225,19 @@
   - `bun run build` → 退出码 `0`
   - `cargo test --lib "d01::" .. "d05::"` + `workspace_d::tests` + `repo::task_progress::tests` + `db::tests::migrations_apply` → 退出码 `0`（14 passed, 0 failed，零编译警告）
 - **下个断点**：批次 7（`E01–E06`：原生图片生成与蒙版/扩图/裁剪/放大/抠图编辑、CSV/XLSX 表格编辑透视、Python 隔离分析与图表数据绑定、演示文稿缩略图排序/备注讲稿/单页重做及 PDF/可编辑 PPTX 导出）。
+
+### 批次 7：E01–E06（原生图片生成与编辑、CSV/XLSX 工作簿与透视、Python 分析图表绑定、演示文稿与可编辑 OOXML PPTX 导出）
+
+- **故事与动作**：`IE01`/`VE01`、`IE02`/`VE02`、`IE03`/`VE03`、`IE04`/`VE04`、`IE05`/`VE05`、`IE06`/`VE06`
+- **主要改动**：
+  - `src-tauri/migrations/0029_new_artifacts_e01_e06.sql` + `src-tauri/src/db.rs`：在 `-- requires-foreign-keys-off` + `PRAGMA foreign_key_check` 保护下重建 `artifacts` 表以安全扩展 `image`/`sheet`/`slides`（及后续自定义类型），新增 `chart_data_bindings` 与 `image_candidates`。
+  - `src-tauri/src/contract.rs`、`export/format.rs`、`export/mod.rs`、`tools/artifact.rs`：扩展 `ArtifactType`（`Image`/`Sheet`/`Slides`）与 `ArtifactExportMode::Pptx`，保持旧 6 类作品全链路回归无损。
+  - `src-tauri/src/provider/image.rs`、`src-tauri/src/commands/{image,sheet,slides}.rs`、`src-tauri/src/export/slides.rs`、`src-tauri/src/lib.rs`：正式启用并注册全部 15 条 E01–E06 命令（参考图授权与严格离线拦截、多候选部分失败容忍、真实 RGBA PNG 蒙版外像素不变/扩图/裁剪/放大/抠图透明通道、CSV/XLSX 解析与公式注入转义及分组透视总计、源表修改触发绑定图表过期重算、幻灯片重排备注跟随与单页重做隔离其余页面哈希、原生可编辑 OOXML `.pptx` ZIP 导出含 `<p:sp>` 形状/备注/字体映射/栅格化预警）。
+  - 前端新增 `src/features/artifact/{image,sheet,slides}.tsx`，更新 `artifact-renderer.tsx`、`export-dialog.tsx`（组合页面仍严格仅导出 PDF，演示文稿默认可编辑 PPTX）、`preview-recovery.ts`、`extract-blocks.ts`、`search-helpers.ts`、`chat-pane.tsx`、`contract.ts`、`api.ts`、`mock-workspace-082.ts`。
+- **验证命令与结果**：
+  - `bun test tests/E01.test.ts .. tests/E06.test.ts tests/artifact-export-pdf.test.ts tests/artifact-spec.test.ts` → 退出码 `0`（**26 pass / 0 fail / 168 expect() calls**）
+  - `bun run typecheck` → 退出码 `0`
+  - `bun run check:tokens` → 退出码 `0`（127 files scanned, 193 tokens loaded）
+  - `bun run build` → 退出码 `0`
+  - `cargo test --lib "e01::" .. "e06::"` + `db::tests::migrations_apply` → 退出码 `0`（11 passed, 0 failed，含已知像素 RGBA 变换、CSV 透视与公式防护、单页重做哈希隔离及真实 PPTX 解压 XML 回读核验，零编译警告）
+- **下个断点**：批次 8（`F01–F05`、`F07–F08`：项目自由画布、依赖图影响与按需更新、参数化创作流程、空间统计去重清理与备份保留、单项目完整迁移重映射、声明式自定义作品类型、自选端到端加密跨设备同步）。

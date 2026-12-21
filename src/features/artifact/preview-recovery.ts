@@ -13,7 +13,7 @@ export const SOURCE_UNAVAILABLE_MESSAGE = '源码暂不可用'
 export const PREVIEW_LOADING_LABEL = '正在加载'
 export const PREVIEW_WAITING_LABEL = '仍在等待'
 
-export type PreviewKind = 'html' | 'svg' | 'markdown' | 'code' | 'chart' | 'composition'
+export type PreviewKind = 'html' | 'svg' | 'markdown' | 'code' | 'chart' | 'composition' | 'image' | 'sheet' | 'slides'
 
 export type PreviewStage = 'idle' | 'empty' | 'loading' | 'slow' | 'ready' | 'error'
 

@@ -697,6 +697,9 @@ pub(crate) fn execute_export_with_bindings(
         ArtifactExportMode::Zip => {
             return Err(AppError::invalid("离线 ZIP 导出请通过 artifact_export_zip 命令调用"));
         }
+        ArtifactExportMode::Pptx => {
+            return Err(AppError::invalid("可编辑 PPTX 导出请通过 artifact_export_pptx 命令调用"));
+        }
     };
 
     Ok(ArtifactExportResult {

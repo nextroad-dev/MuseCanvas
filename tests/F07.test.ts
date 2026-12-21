@@ -6,7 +6,7 @@ import { describe, expect, test } from 'bun:test'
 import { createMockApi } from '@/lib/mock-api'
 
 describe('RF07 · 声明式自定义作品类型注册与只读降级（行为测试）', () => {
-  test('合法声明式卡片可注册并卸载降级为 inactive，非法可执行键被拒绝', async () => {
+  test('白名单声明式作品类型可注册，卸载后降级为 inactive 只读保留而不丢定义', async () => {
     const api = createMockApi()
     const registered = await api.customArtifactTypeRegister({
       typeKey: 'custom.brief_card',
@@ -19,7 +19,15 @@ describe('RF07 · 声明式自定义作品类型注册与只读降级（行为�
     expect(registered.typeKey).toBe('custom.brief_card')
     expect(registered.active).toBe(true)
 
-    // 包含可执行脚本/非白名单键必须被拒绝
+    const unregistered = await api.customArtifactTypeUnregister('custom.brief_card')
+    expect(unregistered).toBe(true)
+    const listed = await api.customArtifactTypeList()
+    const item = listed.find((t) => t.typeKey === 'custom.brief_card')
+    expect(item?.active).toBe(false)
+  })
+
+  test('包含 script / 可执行非白名单键的自定义类型注册必须被安全边界拒绝', async () => {
+    const api = createMockApi()
     await expect(
       api.customArtifactTypeRegister({
         typeKey: 'custom.evil_eval',
@@ -30,12 +38,5 @@ describe('RF07 · 声明式自定义作品类型注册与只读降级（行为�
         active: true,
       }),
     ).rejects.toThrow()
-
-    // 卸载后转为 inactive（只读降级，不丢历史）
-    const unregistered = await api.customArtifactTypeUnregister('custom.brief_card')
-    expect(unregistered).toBe(true)
-    const listed = await api.customArtifactTypeList()
-    const item = listed.find((t) => t.typeKey === 'custom.brief_card')
-    expect(item?.active).toBe(false)
   })
 })

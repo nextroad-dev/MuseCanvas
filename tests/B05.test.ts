@@ -6,7 +6,7 @@ import { describe, expect, test } from 'bun:test'
 import { createMockApi } from '@/lib/mock-api'
 
 describe('RB05 · 本地模板管理、安全参数替换与导入导出（行为测试）', () => {
-  test('缺参拒绝、HTML 特殊字符按目标转义不执行代码、导出后重新导入撞名另存不覆盖原模板', async () => {
+  test('缺少必填参数时拒绝渲染，传入脚本标签按 HTML 上下文安全转义', async () => {
     const api = createMockApi()
     const tpl = await api.templateSave({
       id: null,
@@ -21,22 +21,33 @@ describe('RB05 · 本地模板管理、安全参数替换与导入导出（行�
       assetHashes: ['sha256-banner'],
     })
 
-    // 缺少必填参数 title 必须拒绝
     await expect(api.templateRender(tpl.id, {})).rejects.toThrow()
 
-    // 传入包含脚本标签的特殊字符必须按 HTML 目标转义
     const rendered = await api.templateRender(tpl.id, {
       title: '<script>alert(1)</script> & 发布',
     })
     expect(rendered.content).not.toContain('<script>')
     expect(rendered.content).toContain('&lt;script&gt;')
     expect(rendered.content).toContain('#2563EB')
+  })
 
-    // 导出并重新导入：撞名另存为新副本，原模板保留
+  test('导出模板 JSON 后重新导入，撞名自动另存为新副本且不覆盖原模板', async () => {
+    const api = createMockApi()
+    const tpl = await api.templateSave({
+      id: null,
+      name: '周报模板',
+      artifactType: 'markdown',
+      params: [{ key: 'week', label: '周次', required: true, defaultValue: 'W1' }],
+      defaults: { week: 'W1' },
+      content: '# {{week}} 工作周报',
+      assetHashes: [],
+    })
+
     const exportedJson = await api.templateExport(tpl.id)
     const imported = await api.templateImport(exportedJson)
     expect(imported.id).not.toBe(tpl.id)
-    expect(imported.name).toContain('产品发布卡')
+    expect(imported.name).toContain('周报模板')
+
     const all = await api.templateList()
     expect(all.some((t) => t.id === tpl.id)).toBe(true)
     expect(all.some((t) => t.id === imported.id)).toBe(true)

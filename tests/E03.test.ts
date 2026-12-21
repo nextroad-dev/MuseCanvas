@@ -1,13 +1,13 @@
 /**
- * RE03 · 编辑 CSV/XLSX、筛选统计与透视
- * 真实行为测试：导入含中文引号空值与公式注入的表格、单元格编辑保存、筛选与分组透视总计手算一致、拒绝本机任意路径导入、规范导出路径。
+ * RE03 · 编辑 CSV/XLSX、筛选统计与透视（行为测试）
+ * 覆盖规格 E03：导入中文含引号与空值 CSV、单元格编辑保存、分组透视总计手算一致、拒绝本机任意路径导入与相对导出路径。
  */
 import { describe, expect, test } from 'bun:test'
 import { createMockApi } from '@/lib/mock-api'
 import { CJK_CSV_FIXTURE } from './helpers/workspace-082'
 
 describe('RE03 · CSV/XLSX 表格编辑、筛选统计与透视（行为测试）', () => {
-  test('导入中文含引号与空值 CSV，编辑单元格并执行分组透视总计与手算一致', async () => {
+  test('导入中文含引号与空值 CSV，编辑单元格后分组透视求和与手算结果完全一致', async () => {
     const api = createMockApi()
     const conv = await api.conversationCreate('表格工作簿测试')
 
@@ -17,7 +17,6 @@ describe('RE03 · CSV/XLSX 表格编辑、筛选统计与透视（行为测试�
     expect(parsed.sheets.length).toBeGreaterThanOrEqual(1)
     expect(parsed.sheets[0].cells.length).toBeGreaterThanOrEqual(4)
 
-    // 修改单元格后保存新版本
     const nextSheets = structuredClone(parsed.sheets)
     nextSheets[0].cells[1][2] = '150' // 华东 120 -> 150
     const updated = await api.sheetUpdateCells(conv.id, doc.id, doc.versionId, {
@@ -38,16 +37,21 @@ describe('RE03 · CSV/XLSX 表格编辑、筛选统计与透视（行为测试�
     expect(pivot.total).toBe(480)
     expect(pivot.pivotRows.find((r) => r.groupKey === '华东')?.value).toBe(230)
     expect(pivot.pivotRows.find((r) => r.groupKey === '华南')?.value).toBe(250)
+  })
 
-    // 拒绝本机任意文件路径导入 XLSX
+  test('严格文件边界保护：拒绝本机任意文件路径导入 XLSX 与相对导出路径，放行授权绝对路径导出', async () => {
+    const api = createMockApi()
+    const conv = await api.conversationCreate('表格文件边界测试')
+    const doc = await api.sheetImportFile(conv.id, '边界表', 'csv', CJK_CSV_FIXTURE)
+
     await expect(
       api.sheetImportFile(conv.id, '越权路径', 'xlsx', 'C:\\Windows\\System32\\drivers\\etc\\hosts'),
     ).rejects.toThrow(/安全边界|文件路径/)
 
-    // 导出拒绝相对路径，仅接受经选择器授权的绝对路径
     await expect(
       api.sheetExportFile(conv.id, doc.id, 'relative.csv', 'csv', false),
     ).rejects.toThrow(/绝对路径/)
+
     const exported = await api.sheetExportFile(conv.id, doc.id, 'C:\\exports\\sales.csv', 'csv', true)
     expect(exported.path).toBe('C:\\exports\\sales.csv')
   })

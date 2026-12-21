@@ -1,12 +1,12 @@
 /**
- * RD04 · 定位原文并核查矛盾与时效
- * 真实行为测试：缺依据标未核实、两份冲突来源标冲突并可定位原文片段、单份依据核实。
+ * RD04 · 定位原文并核查矛盾与时效（行为测试）
+ * 覆盖规格 D04：缺依据标未核实、两份冲突来源标冲突并可定位原文片段、单份依据核实。
  */
 import { describe, expect, test } from 'bun:test'
 import { createMockApi } from '@/lib/mock-api'
 
 describe('RD04 · 证据原文定位、矛盾与时效核查（行为测试）', () => {
-  test('区分未核实、冲突与已核实主张，并精准定位原文引文片段', async () => {
+  test('按证据数量准确区分 unverified / conflicting / verified 核查结论', async () => {
     const api = createMockApi()
     const conv = await api.conversationCreate('证据核查测试')
 
@@ -18,9 +18,13 @@ describe('RD04 · 证据原文定位、矛盾与时效核查（行为测试）',
     expect(checks[0].verdict).toBe('unverified')
     expect(checks[1].verdict).toBe('conflicting')
     expect(checks[2].verdict).toBe('verified')
+  })
 
+  test('evidenceLocateQuote 返回准确的起止字符区间以便高亮定位原文引文', async () => {
+    const api = createMockApi()
     const located = await api.evidenceLocateQuote('snap-a', '营收 50 亿元')
     expect(located.quote).toBe('营收 50 亿元')
+    expect(located.start).toBeGreaterThanOrEqual(0)
     expect(located.end).toBeGreaterThan(located.start)
   })
 })

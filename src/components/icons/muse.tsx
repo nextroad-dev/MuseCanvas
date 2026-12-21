@@ -69,6 +69,7 @@ type Action =
   | 'rays'
   | 'latch'
   | 'jaw'
+  | 'scope'
 
 const frame = 'M5 4H19q2 0 2 2V18q0 2-2 2H5q-2 0-2-2V6q0-2 2-2Z'
 const ring = 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0Z'
@@ -163,6 +164,13 @@ export const ArrowsLeftRightIcon = glyph('ArrowsLeftRight',
 export const ArrowsOutSimpleIcon = glyph('ArrowsOutSimple',
   ['M10 10 3.5 3.5M3.5 10V3.5H10', 'trace'],
   ['M14 14l6.5 6.5M14 20.5h6.5V14', 'trace'],
+)
+export const AudioWaveformIcon = glyph('AudioWaveform',
+  ['M4 10v4', 'wave'],
+  ['M8 6v12', 'wave'],
+  ['M12 3v18', 'wave'],
+  ['M16 6v12', 'wave'],
+  ['M20 10v4', 'wave'],
 )
 export const BankIcon = glyph('Bank',
   ['M3 8l8-5q1-.6 2 0l8 5ZM3 21h18'],
@@ -631,6 +639,10 @@ export const TargetIcon = glyph('Target',
   ['M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0', 'ping'],
   ['M12 12h.1', 'dot'],
 )
+export const TelescopeIcon = glyph('Telescope',
+  ['M3 12 18.2 2.8l2.4 4.4-16.2 7.4ZM14 5.3l2.1 3.9', 'scope'],
+  ['M11.5 11.5 7 21m4.5-9.5L16 21'],
+)
 export const TerminalIcon = glyph('Terminal',
   ['M4 6l6.5 6L4 18', 'trace'],
   ['M13 18h7', 'cursor'],
@@ -641,11 +653,11 @@ export const TerminalWindowIcon = glyph('TerminalWindow',
   ['M13 15h4', 'cursor'],
 )
 export const ThinkingIcon = glyph('Thinking',
-  ['M4 10v4', 'wave'],
-  ['M8 6v12', 'wave'],
-  ['M12 3v18', 'wave'],
-  ['M16 6v12', 'wave'],
-  ['M20 10v4', 'wave'],
+  ['M7.5 3H16.5q4.5 0 4.5 4.5v3q0 4.5-4.5 4.5H7.5Q3 15 3 10.5v-3Q3 3 7.5 3Z'],
+  ['!M9.15 9a1.15 1.15 0 1 1-2.3 0 1.15 1.15 0 1 1 2.3 0', 'dot'],
+  ['!M13.15 9a1.15 1.15 0 1 1-2.3 0 1.15 1.15 0 1 1 2.3 0', 'dot'],
+  ['!M17.15 9a1.15 1.15 0 1 1-2.3 0 1.15 1.15 0 1 1 2.3 0', 'dot'],
+  ['!M7.85 18.2a1.25 1.25 0 1 1-2.5 0 1.25 1.25 0 1 1 2.5 0M4.8 20.8a0.9 0.9 0 1 1-1.8 0 0.9 0.9 0 1 1 1.8 0'],
 )
 export const TimerIcon = glyph('Timer',
   ['M20 13.5a8 8 0 1 1-16 0 8 8 0 1 1 16 0M10 2h4m4 5 2-2'],

@@ -60,8 +60,8 @@ export interface AnimatedThinkingBulbProps {
 }
 
 /**
- * Thinking waveform that lights up with a warm semantic halo during active thinking
- * and scales its luminance, weight, and glow with the selected thinking intensity.
+ * Thought-bubble icon that lights up with a warm semantic tint during active thinking
+ * and scales its luminance with the selected thinking intensity.
  */
 export function AnimatedThinkingBulb({
   intensity,

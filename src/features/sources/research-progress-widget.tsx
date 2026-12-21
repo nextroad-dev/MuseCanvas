@@ -1,4 +1,4 @@
-import { CaretRightIcon, CheckIcon } from '@/components/icons/muse'
+import { CaretRightIcon, CheckIcon, TelescopeIcon } from '@/components/icons/muse'
 import { Badge } from '@/components/ui/badge'
 import { buttonClass } from '@/components/ui/button'
 import { iconSize } from '@/components/ui/size'
@@ -68,6 +68,7 @@ export function ResearchProgressWidget({
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
+          <TelescopeIcon className={cn(iconSize.sm, 'shrink-0 text-muted-foreground')} aria-hidden="true" />
           <span className="font-medium text-foreground">专题研究</span>
           <Badge
             variant={

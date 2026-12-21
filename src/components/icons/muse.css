@@ -76,11 +76,21 @@
   [data-muse] > [data-part="rays"] { --part-motion: muse-rays; }
   [data-muse] > [data-part="latch"] { --part-motion: muse-latch; transform-origin: right; }
   [data-muse] > [data-part="jaw"] { --part-motion: muse-jaw; transform-origin: left top; }
+  [data-muse] > [data-part="scope"] { --part-motion: muse-scope; transform-box: view-box; transform-origin: 11.5px 11.5px; }
 
   [data-muse] > [data-part="facet"] { --part-motion: muse-facet; }
 
   /* A running task owns its motion even if the pointer stays on the control. */
-  .muse-thinking-active [data-muse="Thinking"] > [data-part="wave"]:nth-child(n) {
+  .muse-thinking-active [data-muse="Thinking"] > [data-part="dot"]:nth-child(2) {
+    animation: muse-dot 1280ms ease-in-out 0ms infinite;
+  }
+  .muse-thinking-active [data-muse="Thinking"] > [data-part="dot"]:nth-child(3) {
+    animation: muse-dot 1280ms ease-in-out 180ms infinite;
+  }
+  .muse-thinking-active [data-muse="Thinking"] > [data-part="dot"]:nth-child(4) {
+    animation: muse-dot 1280ms ease-in-out 360ms infinite;
+  }
+  .muse-audio-active [data-muse="AudioWaveform"] > [data-part="wave"]:nth-child(n) {
     animation: muse-wave 1280ms ease-in-out var(--part-delay, 0ms) infinite alternate;
   }
   .muse-searching [data-muse="Globe"] > [data-part="meridian"]:nth-child(n) {
@@ -149,4 +159,5 @@
 @keyframes muse-rays { 48% { transform: rotate(45deg); } }
 @keyframes muse-latch { 48% { transform: scaleX(.4); } }
 @keyframes muse-jaw { 48% { transform: rotate(15deg); } }
+@keyframes muse-scope { 48% { transform: rotate(-9deg); } }
 @keyframes muse-facet { 48% { d: path("M3 7 12 10l9-3M12 10v12"); } }

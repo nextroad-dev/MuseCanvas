@@ -16,6 +16,7 @@ import {
   ShieldSlashIcon,
   SquaresFourIcon,
   StopIcon,
+  TelescopeIcon,
   ToolboxIcon,
   WarningCircleIcon,
   WrenchIcon,
@@ -2056,7 +2057,7 @@ function ComposerToolMenu({
           onClick={onStartResearch}
           className={cn(MENU_OPTION_BASE, 'justify-start gap-2 rounded-control px-2 py-1.5 text-sm hover:bg-tonal-hover')}
         >
-          <SquaresFourIcon className={iconSize.sm} aria-hidden="true" />
+          <TelescopeIcon className={iconSize.sm} aria-hidden="true" />
           专题研究
         </button>
 

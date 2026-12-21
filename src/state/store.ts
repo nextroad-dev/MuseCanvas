@@ -2286,10 +2286,7 @@ function eventHandler(conversationId: string, ref: { id: string }, lifecycle: Co
             'cancelled',
             cancelled ? '已取消工具调用' : '未继续执行该工具',
           )
-          const nextStatus =
-            m.status === 'error' || m.status === 'cancelled'
-              ? undefined
-              : (cancelled ? 'cancelled' : 'done')
+          const nextStatus = cancelled || m.status === 'cancelled' ? 'cancelled' : 'done'
           if (nextStatus && toolCalls) return { status: nextStatus, toolCalls }
           if (nextStatus) return { status: nextStatus }
           if (toolCalls) return { toolCalls }

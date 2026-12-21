@@ -7,7 +7,7 @@ import { ArrowClockwiseIcon, CheckIcon, WarningCircleIcon } from '@/components/i
 import { buttonClass } from '@/components/ui/button'
 import { iconSize } from '@/components/ui/size'
 import { api } from '@/lib/backend'
-import type { EvidenceClaimCheck, SourceRefreshPreview } from '@/lib/contract'
+import type { EvidenceClaimCheck, EvidenceSnapshotRef, SourceRefreshPreview } from '@/lib/contract'
 
 export interface EvidencePanelProps {
   checks: EvidenceClaimCheck[]
@@ -43,6 +43,11 @@ export function EvidencePanel({
     try {
       const next = await api.sourceSnapshotRefresh(bindingId, oldSnapshotId, null)
       onRefreshUpdated?.(next)
+    } catch (e) {
+      setLocatedQuote({
+        snapshotId: oldSnapshotId,
+        excerpt: e instanceof Error ? e.message : '刷新抓取失败',
+      })
     } finally {
       setBusy(false)
     }
@@ -54,10 +59,61 @@ export function EvidencePanel({
     try {
       const updated = await api.sourceBindingConfirmUpdate(refreshPreview.id, confirm)
       onRefreshUpdated?.(updated)
+    } catch (e) {
+      setLocatedQuote({
+        snapshotId: refreshPreview.oldSnapshotId,
+        excerpt: e instanceof Error ? e.message : '确认换绑失败',
+      })
     } finally {
       setBusy(false)
     }
   }
+
+  const resolveBindingId = (ref: EvidenceSnapshotRef): string | null => {
+    if (ref.bindingId) return ref.bindingId
+    if (refreshPreview && refreshPreview.oldSnapshotId === ref.snapshotId) {
+      return refreshPreview.bindingId
+    }
+    return null
+  }
+
+  const renderSnapshotActions = (ref: EvidenceSnapshotRef, claimId: string) => (
+    <div key={ref.snapshotId} className="flex w-full flex-wrap items-center justify-between gap-2 rounded-control border border-border/60 bg-tonal/30 px-2 py-1">
+      <span className="min-w-0 flex-1 truncate text-muted-foreground">
+        {ref.supportsClaim ? '支持主张' : '未命中原文'} · {ref.snapshotId.slice(0, 8)}
+        {ref.publishedAt ? ` · 发布于 ${ref.publishedAt}` : ''}
+      </span>
+      <div className="flex items-center gap-1.5">
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() =>
+            void handleLocateQuote(
+              ref.snapshotId,
+              ref.range?.quote?.trim() || claimId,
+              ref.range?.start,
+              ref.range?.end,
+            )
+          }
+          className={buttonClass('tonal', 'sm')}
+        >
+          定位原文
+        </button>
+        <button
+          type="button"
+          disabled={busy || !resolveBindingId(ref)}
+          title={resolveBindingId(ref) ? undefined : '该来源尚未绑定到消息或作品'}
+          onClick={() => {
+            const bindingId = resolveBindingId(ref)
+            if (bindingId) void handleRefreshSnapshot(bindingId, ref.snapshotId)
+          }}
+          className={buttonClass('ghost', 'sm')}
+        >
+          重新抓取
+        </button>
+      </div>
+    </div>
+  )
 
   return (
     <section aria-label="来源证据核查与更新" className="flex flex-col gap-3 rounded-control border border-border bg-surface p-3 text-xs">
@@ -75,30 +131,20 @@ export function EvidencePanel({
               <p className="m-0 mt-0.5 text-muted-foreground">{item.detail}</p>
             </div>
             {item.snapshotId && (
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() =>
-                    void handleLocateQuote(
-                      item.snapshotId!,
-                      item.range?.quote?.trim() || item.claimId,
-                      item.range?.start,
-                      item.range?.end,
-                    )
-                  }
-                  className={buttonClass('tonal', 'sm')}
-                >
-                  定位原文
-                </button>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void handleRefreshSnapshot(item.claimId, item.snapshotId!)}
-                  className={buttonClass('ghost', 'sm')}
-                >
-                  重新抓取
-                </button>
+              <div className="flex w-full flex-col gap-1">
+                {(item.snapshotRefs && item.snapshotRefs.length > 0
+                  ? item.snapshotRefs
+                  : [
+                      {
+                        snapshotId: item.snapshotId,
+                        bindingId: item.bindingId ?? null,
+                        range: item.range ?? null,
+                        fetchedAt: item.fetchedAt ?? null,
+                        publishedAt: item.publishedAt ?? null,
+                        supportsClaim: item.verdict === 'verified',
+                      },
+                    ]
+                ).map((ref) => renderSnapshotActions(ref, item.claimId))}
               </div>
             )}
           </div>

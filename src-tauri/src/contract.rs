@@ -3396,6 +3396,22 @@ pub struct EvidenceRange {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct EvidenceSnapshotRef {
+    pub snapshot_id: String,
+    #[serde(default)]
+    pub binding_id: Option<String>,
+    #[serde(default)]
+    pub range: Option<EvidenceRange>,
+    #[serde(default)]
+    pub fetched_at: Option<i64>,
+    #[serde(default)]
+    pub published_at: Option<String>,
+    #[serde(default)]
+    pub supports_claim: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EvidenceClaimCheck {
     pub claim_id: String,
     #[serde(default)]
@@ -3409,6 +3425,10 @@ pub struct EvidenceClaimCheck {
     pub verdict: String,
     #[serde(default)]
     pub detail: String,
+    #[serde(default)]
+    pub binding_id: Option<String>,
+    #[serde(default)]
+    pub snapshot_refs: Vec<EvidenceSnapshotRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

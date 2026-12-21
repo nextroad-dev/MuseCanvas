@@ -280,6 +280,117 @@ fn hash_excerpt(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
+fn is_private_session(conn: &Connection, conversation_id: &str) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM private_sessions WHERE id = ?1)",
+        [conversation_id],
+        |r| r.get(0),
+    )
+    .unwrap_or(false)
+}
+
+/// A source snapshot is accessible when it has no bindings (standalone legacy snapshot) or every
+/// binding belongs to the current conversation / same-project non-private non-trashed conversations.
+fn source_accessible_from_conversation(
+    conn: &Connection,
+    conv: &Conversation,
+    source_id: &str,
+) -> AppResult<bool> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT cid FROM (
+            SELECT a.conversation_id AS cid
+            FROM artifact_version_sources avs
+            JOIN artifacts a ON a.id = avs.artifact_id
+            WHERE avs.source_id = ?1
+            UNION
+            SELECT m.conversation_id AS cid
+            FROM message_sources ms
+            JOIN messages m ON m.id = ms.message_id
+            WHERE ms.source_id = ?1
+         )",
+    )?;
+    let linked: Vec<String> = stmt
+        .query_map([source_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if linked.is_empty() {
+        return Ok(true);
+    }
+    for cid in linked {
+        if is_private_session(conn, &cid) {
+            return Ok(false);
+        }
+        let row: Option<(Option<String>, Option<i64>)> = conn
+            .query_row(
+                "SELECT project_id, deleted_at FROM conversations WHERE id = ?1",
+                [&cid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((project_id, deleted_at)) = row else {
+            continue;
+        };
+        if deleted_at.is_some() {
+            return Ok(false);
+        }
+        if cid != conv.id && project_id != conv.project_id {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Real frozen excerpt text for a mention target (used for `excerptHash` and prompt injection).
+pub(crate) fn mention_excerpt_for(
+    conn: &Connection,
+    data_dir: &std::path::Path,
+    conversation_id: &str,
+    kind: MentionKind,
+    id: &str,
+    version_id: Option<&str>,
+) -> AppResult<String> {
+    let excerpt = match kind {
+        MentionKind::ArtifactVersion => {
+            let doc = repo::artifact::read_scoped(conn, data_dir, conversation_id, id, version_id)?;
+            format!(
+                "{}: {}",
+                doc.title,
+                doc.content.chars().take(200).collect::<String>()
+            )
+        }
+        MentionKind::File => {
+            let asset = repo::asset::get(conn, id)?;
+            format!("{} ({}, sha256={})", asset.original_name, asset.mime, asset.sha256)
+        }
+        MentionKind::Conversation => repo::conversation::get(conn, id)?.title,
+        MentionKind::Project => {
+            conn.query_row("SELECT name FROM projects WHERE id = ?1", [id], |r| {
+                r.get::<_, String>(0)
+            })?
+        }
+        MentionKind::Message => repo::message::get(conn, id)?
+            .content
+            .chars()
+            .take(240)
+            .collect(),
+        MentionKind::Source => {
+            let (title, snippet): (String, String) = conn.query_row(
+                "SELECT title, COALESCE(snippet, '') FROM source_snapshots WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            format!("{title}: {}", snippet.chars().take(200).collect::<String>())
+        }
+        MentionKind::Memory => {
+            let list = repo::memory::list(conn)?;
+            list.into_iter()
+                .find(|m| m.id == id)
+                .map(|m| m.content.chars().take(200).collect())
+                .unwrap_or_default()
+        }
+    };
+    Ok(excerpt)
+}
+
 #[tauri::command]
 pub fn mention_search_candidates(
     state: State<'_, AppState>,
@@ -289,6 +400,20 @@ pub fn mention_search_candidates(
 ) -> AppResult<Vec<MentionReference>> {
     let conn = lock_db(&state)?;
     mention_search_candidates_inner(&conn, &conversation_id, &query, kind)
+}
+
+fn mention_candidate_label(
+    excerpt: &str,
+    id: &str,
+    fallback: &str,
+) -> String {
+    let preview: String = excerpt.chars().take(24).collect();
+    let short_id: String = id.chars().take(8).collect();
+    if preview.trim().is_empty() {
+        format!("{fallback} ({short_id})")
+    } else {
+        format!("{preview} ({short_id})")
+    }
 }
 
 pub(crate) fn mention_search_candidates_inner(
@@ -301,17 +426,23 @@ pub(crate) fn mention_search_candidates_inner(
     let q = query.trim().to_ascii_lowercase();
     let allow = |k: MentionKind| kind.is_none() || kind == Some(k);
     let mut out: Vec<MentionReference> = Vec::new();
+    let matches = |text: &str| q.is_empty() || text.to_ascii_lowercase().contains(&q);
 
     if allow(MentionKind::ArtifactVersion) {
         for art in repo::artifact::list(conn, conversation_id)? {
-            if q.is_empty() || art.title.to_ascii_lowercase().contains(&q) {
+            if matches(&art.title) {
                 let vid = art.current_version_id.clone();
+                let excerpt = format!(
+                    "{}: {}",
+                    art.title,
+                    art.id.chars().take(24).collect::<String>()
+                );
                 out.push(MentionReference {
                     kind: MentionKind::ArtifactVersion,
                     id: art.id.clone(),
                     version_id: Some(vid),
-                    scope: format!("conversation:{}", conversation_id),
-                    excerpt_hash: hash_excerpt(&art.title),
+                    scope: format!("conversation:{conversation_id}"),
+                    excerpt_hash: hash_excerpt(&excerpt),
                     label: format!("{} ({})", art.title, &art.id[..art.id.len().min(8)]),
                     valid: true,
                     error: None,
@@ -321,19 +452,21 @@ pub(crate) fn mention_search_candidates_inner(
     }
     if allow(MentionKind::Conversation) {
         for c in repo::conversation::list(conn)? {
-            if c.deleted_at.is_some() {
+            if c.deleted_at.is_some() || is_private_session(conn, &c.id) {
                 continue;
             }
-            if conv.project_id.is_some() && c.project_id != conv.project_id {
+            // Same-project isolation: project-scoped conversations never leak across projects.
+            if c.project_id != conv.project_id {
                 continue;
             }
-            if q.is_empty() || c.title.to_ascii_lowercase().contains(&q) {
+            if matches(&c.title) {
+                let excerpt = c.title.clone();
                 out.push(MentionReference {
                     kind: MentionKind::Conversation,
                     id: c.id.clone(),
                     version_id: None,
-                    scope: "conversation".into(),
-                    excerpt_hash: hash_excerpt(&c.title),
+                    scope: format!("project:{:?}", c.project_id),
+                    excerpt_hash: hash_excerpt(&excerpt),
                     label: format!("{} ({})", c.title, &c.id[..c.id.len().min(8)]),
                     valid: true,
                     error: None,
@@ -342,52 +475,73 @@ pub(crate) fn mention_search_candidates_inner(
         }
     }
     if allow(MentionKind::Message) {
-        for m in repo::message::list(conn, conversation_id)? {
-            if q.is_empty() || m.content.to_ascii_lowercase().contains(&q) {
-                out.push(MentionReference {
-                    kind: MentionKind::Message,
-                    id: m.id.clone(),
-                    version_id: None,
-                    scope: format!("conversation:{}", conversation_id),
-                    excerpt_hash: hash_excerpt(&m.content),
-                    label: format!(
-                        "{} ({})",
-                        m.content.chars().take(24).collect::<String>(),
-                        &m.id[..m.id.len().min(8)]
-                    ),
-                    valid: true,
-                    error: None,
-                });
+        let mut stmt = conn.prepare(
+            "SELECT m.id, m.conversation_id, m.content
+             FROM messages m
+             JOIN conversations c ON c.id = m.conversation_id
+             WHERE c.deleted_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM private_sessions ps WHERE ps.id = c.id)
+               AND (
+                    c.id = ?1
+                    OR (?2 IS NOT NULL AND c.project_id = ?2)
+               )
+             ORDER BY m.created_at DESC, m.id DESC
+             LIMIT 200",
+        )?;
+        let rows = stmt
+            .query_map(params![conversation_id, conv.project_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (mid, cid, content) in rows {
+            if !matches(&content) {
+                continue;
             }
+            out.push(MentionReference {
+                kind: MentionKind::Message,
+                id: mid.clone(),
+                version_id: None,
+                scope: format!("conversation:{cid}"),
+                excerpt_hash: hash_excerpt(&content),
+                label: mention_candidate_label(&content, &mid, "消息"),
+                valid: true,
+                error: None,
+            });
         }
     }
     if allow(MentionKind::Source) {
         let mut stmt = conn.prepare(
-            "SELECT id, title, COALESCE(safe_url, ''), snippet, retrieved_at
+            "SELECT id, title, COALESCE(safe_url, ''), COALESCE(snippet, ''), retrieved_at
              FROM source_snapshots
              ORDER BY retrieved_at DESC
-             LIMIT 50",
+             LIMIT 100",
         )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        })?;
-        for row in rows {
-            let (sid, title, url, snippet) = row?;
-            if q.is_empty()
-                || title.to_ascii_lowercase().contains(&q)
-                || url.to_ascii_lowercase().contains(&q)
-            {
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (sid, title, url, snippet) in rows {
+            if !source_accessible_from_conversation(conn, &conv, &sid)? {
+                continue;
+            }
+            if matches(&title) || matches(&url) || matches(&snippet) {
+                let excerpt = format!("{title}: {snippet}");
                 out.push(MentionReference {
                     kind: MentionKind::Source,
                     id: sid.clone(),
                     version_id: None,
                     scope: "source".into(),
-                    excerpt_hash: hash_excerpt(&snippet),
+                    excerpt_hash: hash_excerpt(&excerpt),
                     label: format!("{title} ({})", &sid[..sid.len().min(8)]),
                     valid: true,
                     error: None,
@@ -395,7 +549,241 @@ pub(crate) fn mention_search_candidates_inner(
             }
         }
     }
+    if allow(MentionKind::File) {
+        for item in repo::asset::list_authorized_for_conversation(conn, conversation_id)? {
+            let name = if item.display_name.trim().is_empty() {
+                item.asset.original_name.clone()
+            } else {
+                item.display_name.clone()
+            };
+            if matches(&name) || matches(&item.asset.original_name) {
+                let excerpt = format!(
+                    "{} ({}, sha256={})",
+                    name, item.asset.mime, item.asset.sha256
+                );
+                out.push(MentionReference {
+                    kind: MentionKind::File,
+                    id: item.asset.id.clone(),
+                    version_id: None,
+                    scope: format!("conversation:{conversation_id}"),
+                    excerpt_hash: hash_excerpt(&excerpt),
+                    label: format!("{} ({})", name, &item.asset.id[..item.asset.id.len().min(8)]),
+                    valid: true,
+                    error: None,
+                });
+            }
+        }
+    }
+    if allow(MentionKind::Project) {
+        let rows: Vec<(String, String)> = if let Some(ref pid) = conv.project_id {
+            conn.query_row(
+                "SELECT id, name FROM projects WHERE id = ?1 AND archived = 0",
+                [pid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .into_iter()
+            .collect()
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, name FROM projects WHERE archived = 0 ORDER BY updated_at DESC LIMIT 50",
+            )?;
+            let list = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            list
+        };
+        for (pid, name) in rows {
+            if matches(&name) || matches(&pid) {
+                let excerpt = name.clone();
+                out.push(MentionReference {
+                    kind: MentionKind::Project,
+                    id: pid.clone(),
+                    version_id: None,
+                    scope: "project".into(),
+                    excerpt_hash: hash_excerpt(&excerpt),
+                    label: format!("{name} ({})", &pid[..pid.len().min(8)]),
+                    valid: true,
+                    error: None,
+                });
+            }
+        }
+    }
+    if allow(MentionKind::Memory) {
+        for mem in repo::memory::list(conn)? {
+            if !mem.enabled || !mem.send_to_model {
+                continue;
+            }
+            if let Some(ref src) = mem.source_conversation_id {
+                if is_private_session(conn, src) {
+                    continue;
+                }
+            }
+            let content_preview: String = mem.content.chars().take(200).collect();
+            if matches(&mem.content) {
+                out.push(MentionReference {
+                    kind: MentionKind::Memory,
+                    id: mem.id.clone(),
+                    version_id: None,
+                    scope: "memory".into(),
+                    excerpt_hash: hash_excerpt(&content_preview),
+                    label: mention_candidate_label(&mem.content, &mem.id, "记忆"),
+                    valid: true,
+                    error: None,
+                });
+            }
+        }
+    }
     Ok(out)
+}
+
+fn verify_single_mention(
+    conn: &rusqlite::Connection,
+    data_dir: &std::path::Path,
+    conversation_id: &str,
+    current_conv: &Conversation,
+    m: &mut MentionReference,
+) -> AppResult<()> {
+    let check: AppResult<()> = match m.kind {
+        MentionKind::ArtifactVersion => repo::artifact::read_scoped(
+            conn,
+            data_dir,
+            conversation_id,
+            &m.id,
+            m.version_id.as_deref(),
+        )
+        .map(|_| ()),
+        MentionKind::File => {
+            repo::asset::validate_conversation_asset_access(conn, conversation_id, &m.id)
+                .map(|_| ())
+        }
+        MentionKind::Conversation => {
+            if is_ephemeral_session(&m.id) || is_private_session(conn, &m.id) {
+                Err(AppError::invalid("临时或私密会话不可作为跨会话引用"))
+            } else {
+                let c = repo::conversation::get(conn, &m.id)?;
+                if c.deleted_at.is_some() {
+                    Err(AppError::invalid("引用的会话已移入回收站"))
+                } else if c.project_id != current_conv.project_id {
+                    Err(AppError::invalid("禁止跨项目引用其他项目的会话"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        MentionKind::Project => {
+            if let Some(ref cur_pid) = current_conv.project_id {
+                if cur_pid != &m.id {
+                    Err(AppError::invalid("禁止跨项目引用其他项目"))
+                } else {
+                    let exists: bool = conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1 AND archived = 0)",
+                        [&m.id],
+                        |r| r.get(0),
+                    )?;
+                    if exists {
+                        Ok(())
+                    } else {
+                        Err(AppError::not_found("项目不存在或已归档"))
+                    }
+                }
+            } else {
+                let exists: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1 AND archived = 0)",
+                    [&m.id],
+                    |r| r.get(0),
+                )?;
+                if exists {
+                    Ok(())
+                } else {
+                    Err(AppError::not_found("项目不存在或已归档"))
+                }
+            }
+        }
+        MentionKind::Message => {
+            let msg = repo::message::get(conn, &m.id)?;
+            let msg_conv = repo::conversation::get(conn, &msg.conversation_id)?;
+            if msg_conv.deleted_at.is_some() {
+                Err(AppError::invalid("引用的消息所属会话已移入回收站"))
+            } else if msg.conversation_id != conversation_id {
+                if is_private_session(conn, &msg_conv.id) {
+                    Err(AppError::invalid("私密会话中的消息禁止跨会话引用"))
+                } else if is_private_session(conn, conversation_id) {
+                    Err(AppError::invalid("私密会话禁止引用其他会话消息"))
+                } else if msg_conv.project_id != current_conv.project_id
+                    || current_conv.project_id.is_none()
+                {
+                    Err(AppError::invalid("禁止跨项目或越权引用其他会话消息"))
+                } else {
+                    Ok(())
+                }
+            } else {
+                Ok(())
+            }
+        }
+        MentionKind::Memory => {
+            let list = repo::memory::list(conn)?;
+            match list.into_iter().find(|x| x.id == m.id) {
+                Some(mem) if mem.enabled && mem.send_to_model => {
+                    if let Some(ref source_cid) = mem.source_conversation_id {
+                        if is_private_session(conn, source_cid) {
+                            Err(AppError::invalid("该记忆来源于私密会话，禁止引用"))
+                        } else {
+                            Ok(())
+                        }
+                    } else {
+                        Ok(())
+                    }
+                }
+                Some(_) => Err(AppError::invalid("该记忆已禁用或不允许发送给模型")),
+                None => Err(AppError::not_found("引用的记忆不存在")),
+            }
+        }
+        MentionKind::Source => {
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM source_snapshots WHERE id = ?1)",
+                [&m.id],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                Err(AppError::not_found("引用的来源快照已过期或不存在"))
+            } else if !source_accessible_from_conversation(conn, current_conv, &m.id)? {
+                Err(AppError::invalid("禁止引用跨项目或私密会话的来源快照"))
+            } else {
+                Ok(())
+            }
+        }
+    };
+    match check {
+        Ok(()) => {
+            m.valid = true;
+            m.error = None;
+            if let Ok(excerpt) = mention_excerpt_for(
+                conn,
+                data_dir,
+                conversation_id,
+                m.kind,
+                &m.id,
+                m.version_id.as_deref(),
+            ) {
+                m.excerpt_hash = hash_excerpt(&excerpt);
+            }
+            if m.excerpt_hash.is_empty() {
+                m.excerpt_hash = hash_excerpt(&m.label);
+            }
+            if m.scope.trim().is_empty() {
+                m.scope = serde_json::to_string(&m.kind)
+                    .unwrap_or_else(|_| "\"source\"".into())
+                    .trim_matches('"')
+                    .to_owned();
+            }
+        }
+        Err(e) => {
+            m.valid = false;
+            m.error = Some(e.message);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn mention_resolve_and_verify_inner(
@@ -409,120 +797,45 @@ pub(crate) fn mention_resolve_and_verify_inner(
     let now = repo::now_ms();
     let mut verified = Vec::with_capacity(mentions.len());
     for mut m in mentions {
-        let check: AppResult<()> = match m.kind {
-            MentionKind::ArtifactVersion => repo::artifact::read_scoped(
-                conn,
-                data_dir,
-                conversation_id,
-                &m.id,
-                m.version_id.as_deref(),
-            )
-            .map(|_| ()),
-            MentionKind::File => {
-                repo::asset::validate_conversation_asset_access(conn, conversation_id, &m.id)
-                    .map(|_| ())
-            }
-            MentionKind::Conversation => {
-                if is_ephemeral_session(&m.id) {
-                    Err(AppError::invalid("临时会话不可作为跨会话引用"))
-                } else {
-                    let c = repo::conversation::get(conn, &m.id)?;
-                    if c.deleted_at.is_some() {
-                        Err(AppError::invalid("引用的会话已移入回收站"))
-                    } else if current_conv.project_id.is_some()
-                        && c.project_id != current_conv.project_id
-                    {
-                        Err(AppError::invalid("禁止跨项目引用其他项目的会话"))
-                    } else {
-                        Ok(())
-                    }
-                }
-            }
-            MentionKind::Project => {
-                if let Some(ref cur_pid) = current_conv.project_id {
-                    if cur_pid != &m.id {
-                        Err(AppError::invalid("禁止跨项目引用其他项目"))
-                    } else {
-                        Ok(())
-                    }
-                } else {
-                    let exists: bool = conn.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1 AND archived = 0)",
-                        [&m.id],
-                        |r| r.get(0),
-                    )?;
-                    if exists {
-                        Ok(())
-                    } else {
-                        Err(AppError::not_found("项目不存在或已归档"))
-                    }
-                }
-            }
-            MentionKind::Message => {
-                let msg = repo::message::get(conn, &m.id)?;
-                let msg_conv = repo::conversation::get(conn, &msg.conversation_id)?;
-                if msg_conv.deleted_at.is_some() {
-                    Err(AppError::invalid("引用的消息所属会话已移入回收站"))
-                } else if msg.conversation_id != conversation_id
-                    && (current_conv.project_id.is_none()
-                        || msg_conv.project_id != current_conv.project_id)
-                {
-                    Err(AppError::invalid("禁止跨项目或越权引用其他会话消息"))
-                } else {
-                    Ok(())
-                }
-            }
-            MentionKind::Memory => {
-                let list = repo::memory::list(conn)?;
-                match list.into_iter().find(|x| x.id == m.id) {
-                    Some(mem) if mem.enabled && mem.send_to_model => Ok(()),
-                    Some(_) => Err(AppError::invalid("该记忆已禁用或不允许发送给模型")),
-                    None => Err(AppError::not_found("引用的记忆不存在")),
-                }
-            }
-            MentionKind::Source => {
-                let exists: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM source_snapshots WHERE id = ?1)",
-                    [&m.id],
-                    |r| r.get(0),
-                )?;
-                if exists {
-                    Ok(())
-                } else {
-                    Err(AppError::not_found("引用的来源快照已过期或不存在"))
-                }
-            }
-        };
-        match check {
-            Ok(()) => {
-                m.valid = true;
-                m.error = None;
-                let kind_str = serde_json::to_string(&m.kind)
-                    .unwrap_or_else(|_| "\"source\"".into())
-                    .trim_matches('"')
-                    .to_owned();
-                conn.execute(
-                    "INSERT INTO message_mentions
-                     (id, conversation_id, message_id, kind, target_id, version_id, scope, excerpt_hash, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                    params![
-                        repo::new_id(),
-                        conversation_id,
-                        persist_message_id,
-                        kind_str,
-                        m.id,
-                        m.version_id,
-                        m.scope,
-                        m.excerpt_hash,
-                        now,
-                    ],
-                )?;
-            }
-            Err(e) => {
-                m.valid = false;
-                m.error = Some(e.message);
-            }
+        verify_single_mention(conn, data_dir, conversation_id, &current_conv, &mut m)?;
+        if m.valid {
+            let kind_str = serde_json::to_string(&m.kind)
+                .unwrap_or_else(|_| "\"source\"".into())
+                .trim_matches('"')
+                .to_owned();
+            conn.execute(
+                "INSERT INTO message_mentions
+                 (id, conversation_id, message_id, kind, target_id, version_id, scope, excerpt_hash, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    repo::new_id(),
+                    conversation_id,
+                    persist_message_id,
+                    kind_str,
+                    m.id,
+                    m.version_id,
+                    m.scope,
+                    m.excerpt_hash,
+                    now,
+                ],
+            )?;
         }
+        verified.push(m);
+    }
+    Ok(verified)
+}
+
+/// Verification-only variant for `chat_send` preflight before writing message rows (no persistence).
+pub(crate) fn mention_verify_only_inner(
+    conn: &rusqlite::Connection,
+    data_dir: &std::path::Path,
+    conversation_id: &str,
+    mentions: Vec<MentionReference>,
+) -> AppResult<Vec<MentionReference>> {
+    let current_conv = repo::conversation::get(conn, conversation_id)?;
+    let mut verified = Vec::with_capacity(mentions.len());
+    for mut m in mentions {
+        verify_single_mention(conn, data_dir, conversation_id, &current_conv, &mut m)?;
         verified.push(m);
     }
     Ok(verified)
@@ -1196,6 +1509,140 @@ mod b03_tests {
             .query_row("SELECT COUNT(*) FROM message_mentions WHERE conversation_id = ?1", [&c1.id], |r| r.get(0))
             .unwrap();
         assert_eq!(persisted, 1, "已验证引用必须真实落盘至 message_mentions 表");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod q02r2_06_b03_tests {
+    use super::*;
+    use crate::contract::{AssetKind, AssetParseStatus};
+    use crate::repo::test_conn;
+
+    #[test]
+    fn q02r2_06_all_seven_mention_kinds_search_and_privacy_boundaries() {
+        let conn = test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-q02r2-06-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = repo::new_id();
+        let p2 = repo::new_id();
+        conn.execute("INSERT INTO projects (id, name, description, icon, archived, created_at, updated_at) VALUES (?1, 'Alpha 项目', '', 'folder', 0, 1, 1)", [&p1]).unwrap();
+        conn.execute("INSERT INTO projects (id, name, description, icon, archived, created_at, updated_at) VALUES (?1, 'Beta 项目', '', 'folder', 0, 1, 1)", [&p2]).unwrap();
+        let c1 = repo::conversation::create(&conn, "会话甲").unwrap();
+        let c1b = repo::conversation::create(&conn, "Alpha 同项目会话").unwrap();
+        let cp = repo::conversation::create(&conn, "Alpha 私密会话").unwrap();
+        let c2 = repo::conversation::create(&conn, "Alpha 跨项目会话").unwrap();
+        conn.execute("UPDATE conversations SET project_id = ?1 WHERE id = ?2", params![&p1, &c1.id]).unwrap();
+        conn.execute("UPDATE conversations SET project_id = ?1 WHERE id = ?2", params![&p1, &c1b.id]).unwrap();
+        conn.execute("UPDATE conversations SET project_id = ?1 WHERE id = ?2", params![&p1, &cp.id]).unwrap();
+        conn.execute("UPDATE conversations SET project_id = ?1 WHERE id = ?2", params![&p2, &c2.id]).unwrap();
+        conn.execute("INSERT INTO private_sessions(id) VALUES (?1)", [&cp.id]).unwrap();
+
+        let artifact = repo::artifact::create(
+            &conn, &dir, &c1.id, crate::contract::ArtifactType::Markdown, "Alpha 作品", "# Alpha", None, "user", None, None, None, None,
+        ).unwrap();
+        let user_msg = repo::message::insert(&conn, &c1.id, MessageRole::User, "Alpha 消息内容", MessageStatus::Done, None).unwrap();
+        let same_proj_msg = repo::message::insert(&conn, &c1b.id, MessageRole::User, "Alpha 同项目消息", MessageStatus::Done, None).unwrap();
+        let private_msg = repo::message::insert(&conn, &cp.id, MessageRole::User, "Alpha 私密消息", MessageStatus::Done, None).unwrap();
+        let cross_msg = repo::message::insert(&conn, &c2.id, MessageRole::User, "Alpha 跨项目消息", MessageStatus::Done, None).unwrap();
+        let snap = repo::new_id();
+        conn.execute(
+            "INSERT INTO source_snapshots (id, kind, title, safe_url, retrieved_at, snippet, snippet_basis, supports_facts, created_at)
+             VALUES (?1, 'web', 'Alpha 来源', 'https://example.com', 1000, 'Alpha 摘要', 'searchSnippet', 1, 1000)",
+            [&snap],
+        ).unwrap();
+        // Source linked only to cross-project artifact must be rejected from c1.
+        let foreign_art = repo::artifact::create(
+            &conn, &dir, &c2.id, crate::contract::ArtifactType::Markdown, "Beta 作品", "# Beta", None, "user", None, None, None, None,
+        ).unwrap();
+        let foreign_snap = repo::new_id();
+        conn.execute(
+            "INSERT INTO source_snapshots (id, kind, title, safe_url, retrieved_at, snippet, snippet_basis, supports_facts, created_at)
+             VALUES (?1, 'web', 'Alpha 外部来源', 'https://example.org', 1000, 'Alpha 外部摘要', 'searchSnippet', 1, 1000)",
+            [&foreign_snap],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO artifact_version_sources (id, artifact_id, version_id, source_id, local_label, label_group, position, verification_status, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'S1', 'manual', 0, 'verified', 1000)",
+            params![repo::new_id(), &foreign_art.id, &foreign_art.version_id, &foreign_snap],
+        ).unwrap();
+
+        // Authorized file asset bound to user message in c1.
+        let asset = repo::asset::upsert_by_sha256(
+            &conn,
+            repo::asset::UpsertAssetInput {
+                sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                original_name: "Alpha-file.txt",
+                kind: AssetKind::Text,
+                mime: "text/plain",
+                size_bytes: 5,
+                relative_path: "assets/alpha-file.txt",
+                parse_status: AssetParseStatus::Parsed,
+                parse_error: None,
+                meta: None,
+                confirmed: true,
+            },
+        ).unwrap();
+        repo::asset::attach_to_message(&conn, &user_msg.id, &asset.id, Some("F1"), None, true).unwrap();
+        // Memory.
+        let mem_id = repo::new_id();
+        conn.execute(
+            "INSERT INTO user_memories (id, category, content, enabled, send_to_model, source_conversation_id, created_at, updated_at)
+             VALUES (?1, 'preference', 'Alpha 记忆内容', 1, 1, ?2, 1, 1)",
+            params![&mem_id, &c1.id],
+        ).unwrap();
+
+        // Search each of the 7 kinds for "Alpha".
+        let art = mention_search_candidates_inner(&conn, &c1.id, "Alpha", Some(MentionKind::ArtifactVersion)).unwrap();
+        assert!(art.iter().any(|m| m.id == artifact.id && m.version_id.is_some()), "ArtifactVersion: {art:?}");
+        let convs = mention_search_candidates_inner(&conn, &c1.id, "Alpha", Some(MentionKind::Conversation)).unwrap();
+        assert!(convs.iter().any(|m| m.id == c1b.id));
+        assert!(!convs.iter().any(|m| m.id == cp.id), "private conversation leaked");
+        assert!(!convs.iter().any(|m| m.id == c2.id), "cross-project conversation leaked");
+        let messages = mention_search_candidates_inner(&conn, &c1.id, "Alpha", Some(MentionKind::Message)).unwrap();
+        assert!(messages.iter().any(|m| m.id == user_msg.id));
+        assert!(messages.iter().any(|m| m.id == same_proj_msg.id));
+        assert!(!messages.iter().any(|m| m.id == private_msg.id), "private session message leaked");
+        assert!(!messages.iter().any(|m| m.id == cross_msg.id), "cross-project message leaked");
+        let sources = mention_search_candidates_inner(&conn, &c1.id, "Alpha", Some(MentionKind::Source)).unwrap();
+        assert!(sources.iter().any(|m| m.id == snap));
+        assert!(!sources.iter().any(|m| m.id == foreign_snap), "cross-project source leaked");
+        let files = mention_search_candidates_inner(&conn, &c1.id, "Alpha", Some(MentionKind::File)).unwrap();
+        assert!(files.iter().any(|m| m.id == asset.id), "File candidate missing: {files:?}");
+        let projects = mention_search_candidates_inner(&conn, &c1.id, "Alpha", Some(MentionKind::Project)).unwrap();
+        assert!(projects.iter().any(|m| m.id == p1));
+        let memories = mention_search_candidates_inner(&conn, &c1.id, "Alpha", Some(MentionKind::Memory)).unwrap();
+        assert!(memories.iter().any(|m| m.id == mem_id), "Memory candidate missing: {memories:?}");
+
+        // Resolve & verify: private/cross-project rejected; valid mentions persist with message_id & excerpt hash.
+        let invalid_mentions = vec![
+            MentionReference { kind: MentionKind::Message, id: private_msg.id.clone(), version_id: None, scope: "message".into(), excerpt_hash: String::new(), label: "private".into(), valid: true, error: None },
+            MentionReference { kind: MentionKind::Message, id: cross_msg.id.clone(), version_id: None, scope: "message".into(), excerpt_hash: String::new(), label: "cross".into(), valid: true, error: None },
+            MentionReference { kind: MentionKind::Conversation, id: cp.id.clone(), version_id: None, scope: "conversation".into(), excerpt_hash: String::new(), label: "private-conv".into(), valid: true, error: None },
+            MentionReference { kind: MentionKind::Source, id: foreign_snap.clone(), version_id: None, scope: "source".into(), excerpt_hash: String::new(), label: "foreign-source".into(), valid: true, error: None },
+            MentionReference { kind: MentionKind::Project, id: p2.clone(), version_id: None, scope: "project".into(), excerpt_hash: String::new(), label: "foreign-project".into(), valid: true, error: None },
+        ];
+        let checked_invalid = mention_resolve_and_verify_inner(&conn, &dir, &c1.id, invalid_mentions, Some(&user_msg.id)).unwrap();
+        assert!(checked_invalid.iter().all(|m| !m.valid), "invalid mentions must be rejected: {checked_invalid:?}");
+
+        let valid_mentions = vec![
+            art[0].clone(),
+            files[0].clone(),
+            MentionReference { kind: MentionKind::Conversation, id: c1b.id.clone(), version_id: None, scope: "conversation".into(), excerpt_hash: String::new(), label: "conv".into(), valid: true, error: None },
+            MentionReference { kind: MentionKind::Project, id: p1.clone(), version_id: None, scope: "project".into(), excerpt_hash: String::new(), label: "project".into(), valid: true, error: None },
+            MentionReference { kind: MentionKind::Message, id: user_msg.id.clone(), version_id: None, scope: "message".into(), excerpt_hash: String::new(), label: "msg".into(), valid: true, error: None },
+            sources[0].clone(),
+            memories[0].clone(),
+        ];
+        let checked_valid = mention_resolve_and_verify_inner(&conn, &dir, &c1.id, valid_mentions, Some(&user_msg.id)).unwrap();
+        assert!(checked_valid.iter().all(|m| m.valid), "valid mentions rejected: {checked_valid:?}");
+        assert!(checked_valid.iter().all(|m| !m.excerpt_hash.is_empty()));
+        let persisted: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM message_mentions WHERE message_id = ?1 AND length(excerpt_hash) = 64",
+            [&user_msg.id],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(persisted, 7, "all 7 mention kinds must persist with real message_id and excerpt hash");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

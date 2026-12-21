@@ -375,7 +375,7 @@ pub fn ensure_outbound_allowed(
     conversation_id: Option<&str>,
     request_id: Option<&str>,
 ) -> AppResult<()> {
-    if repo::settings::is_strict_offline(conn) {
+    if is_strict_offline_active() || repo::settings::is_strict_offline(conn) {
         let _ = repo::settings::record_outbound_audit(
             conn,
             destination,
@@ -401,9 +401,15 @@ pub fn resolve_rate_limit_fallback_target(
     primary_model_id: &str,
 ) -> AppResult<Option<ChatTarget>> {
     let rules = crate::commands::workspace_d::load_routing_rules(conn)?;
+    // Only an explicitly configured task primary matching the current model may fall back;
+    // a rule with `primary_id = None` must not hijack every model.
     let matching_rule = rules
         .into_iter()
-        .find(|r| r.consent && (r.primary_id.as_deref() == Some(primary_model_id) || r.primary_id.is_none()) && !r.allowed_fallbacks.is_empty());
+        .find(|r| {
+            r.consent
+                && r.primary_id.as_deref() == Some(primary_model_id)
+                && !r.allowed_fallbacks.is_empty()
+        });
     let Some(rule) = matching_rule else {
         return Ok(None);
     };

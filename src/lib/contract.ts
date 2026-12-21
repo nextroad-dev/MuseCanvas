@@ -2141,14 +2141,25 @@ export interface ClaimVerifyInput {
   maxAgeDays?: number | null
 }
 
+export interface EvidenceSnapshotRef {
+  snapshotId: string
+  bindingId?: string | null
+  range?: EvidenceRange | null
+  fetchedAt?: number | null
+  publishedAt?: string | null
+  supportsClaim: boolean
+}
+
 export interface EvidenceClaimCheck {
   claimId: string
   snapshotId?: string | null
+  bindingId?: string | null
   range?: EvidenceRange | null
   fetchedAt?: number | null
   publishedAt?: string | null
   verdict: 'verified' | 'conflicting' | 'stale' | 'unverified'
   detail: string
+  snapshotRefs?: EvidenceSnapshotRef[]
 }
 
 export interface SourceRefreshDiffLine {

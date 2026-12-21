@@ -706,15 +706,15 @@ pub async fn chat_send(
             mut context_notes,
             image_parts,
         } = prepare_turn_attachments(&conn, &state, &conversation_id, &target, &selected_attachments)?;
-        // B03: Re-verify inline @[label](kind:id) mentions BEFORE writing message rows or sending
+        // B03: Re-verify inline @[label](kind:id[@version]) mentions BEFORE writing message rows or sending
         let inline_mentions = parse_inline_mentions(&content);
+        let mut verified_mentions = Vec::new();
         if !inline_mentions.is_empty() {
-            let checked = crate::commands::workspace_b::mention_resolve_and_verify_inner(
+            let checked = crate::commands::workspace_b::mention_verify_only_inner(
                 &conn,
                 &state.data_dir,
                 &conversation_id,
                 inline_mentions,
-                None,
             )?;
             for m in &checked {
                 if !m.valid {
@@ -724,11 +724,21 @@ pub async fn chat_send(
                         m.error.as_deref().unwrap_or("无访问权限")
                     )));
                 }
+                let excerpt = crate::commands::workspace_b::mention_excerpt_for(
+                    &conn,
+                    &state.data_dir,
+                    &conversation_id,
+                    m.kind,
+                    &m.id,
+                    m.version_id.as_deref(),
+                )
+                .unwrap_or_else(|_| m.label.clone());
                 context_notes.push(format!(
-                    "[精确引用 {:?} id={} scope={} hash={}]",
-                    m.kind, m.id, m.scope, m.excerpt_hash
+                    "[精确引用 {:?} id={} version={:?} scope={} hash={} 摘录={}]",
+                    m.kind, m.id, m.version_id, m.scope, m.excerpt_hash, excerpt
                 ));
             }
+            verified_mentions = checked;
         }
         let adapter = adapter_for(target.config.clone(), state.http.clone())?;
         let config = target.config.clone();
@@ -798,6 +808,32 @@ pub async fn chat_send(
                 Some(&entry.slice),
                 true,
             );
+        }
+        // Persist verified @-mentions bound to the real user message id (B03).
+        if !verified_mentions.is_empty() {
+            let mention_now = repo::now_ms();
+            for m in &verified_mentions {
+                let kind_str = serde_json::to_string(&m.kind)
+                    .unwrap_or_else(|_| "\"source\"".into())
+                    .trim_matches('"')
+                    .to_owned();
+                conn.execute(
+                    "INSERT INTO message_mentions
+                     (id, conversation_id, message_id, kind, target_id, version_id, scope, excerpt_hash, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    rusqlite::params![
+                        repo::new_id(),
+                        &conversation_id,
+                        &prepared.user_message_id,
+                        kind_str,
+                        &m.id,
+                        &m.version_id,
+                        &m.scope,
+                        &m.excerpt_hash,
+                        mention_now,
+                    ],
+                )?;
+            }
         }
         let offered_tools = crate::tools::artifact::with_guide_tool(
             &state.tools,
@@ -1315,12 +1351,6 @@ async fn stream_task(
         request_id: request_id.clone(),
     };
     let mut done = false;
-    let emit = |event: ChatEvent| {
-        done = matches!(event, ChatEvent::Done);
-        // The window may be gone; the reply is persisted either way.
-        let _ = on_event.send(event);
-    };
-
     let model = request.model.clone();
     let req_bytes: u64 = request
         .messages
@@ -1329,48 +1359,64 @@ async fn stream_task(
         .sum::<u64>()
         .saturating_add(request.system.as_deref().map_or(0, |s| s.len() as u64));
     let request_for_fallback = request.clone();
-    let outcome = if let Some((provider_id, mut cfg)) = oauth_ctx {
-        let app_for_refresh = app.clone();
-        runtime::run_stream_with_tools_images_and_target(
-            state.db.as_ref(),
-            adapter.as_ref(),
-            &assistant_message_id,
-            request,
-            message_images.clone(),
-            cancel.clone(),
-            Some(|| async move {
-                let state = app_for_refresh.state::<AppState>();
-                let (token, account_id) = codex::ensure_valid_codex_token(
-                    &state,
-                    &CodexOAuthConfig::default(),
-                    &provider_id,
-                    true,
-                )
-                .await?;
-                cfg.api_key = token;
-                cfg.account_id = account_id;
-                adapter_for(cfg, state.http.clone())
-            }),
-            tool_runtime.clone(),
-            edit_target.clone(),
-            emit,
-        )
-        .await
-    } else {
-        runtime::run_stream_with_tools_images_and_target(
-            state.db.as_ref(),
-            adapter.as_ref(),
-            &assistant_message_id,
-            request,
-            message_images.clone(),
-            cancel.clone(),
-            None::<fn() -> std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,
-            tool_runtime.clone(),
-            edit_target.clone(),
-            emit,
-        )
-        .await
+    // Buffer a rate-limit terminal Error until we know whether a consented fallback will run,
+    // so the frontend never receives a premature terminal Error before fallback streaming (D01).
+    let mut buffered_rate_limit_error: Option<ChatEvent> = None;
+    let initial_outcome = {
+        let emit_initial = |event: ChatEvent| {
+            if let ChatEvent::Error { error } = &event {
+                if error.kind == crate::contract::ErrorKind::RateLimit {
+                    buffered_rate_limit_error = Some(event);
+                    return;
+                }
+            }
+            done = matches!(event, ChatEvent::Done);
+            let _ = on_event.send(event);
+        };
+        if let Some((provider_id, mut cfg)) = oauth_ctx {
+            let app_for_refresh = app.clone();
+            runtime::run_stream_with_tools_images_and_target(
+                state.db.as_ref(),
+                adapter.as_ref(),
+                &assistant_message_id,
+                request,
+                message_images.clone(),
+                cancel.clone(),
+                Some(|| async move {
+                    let state = app_for_refresh.state::<AppState>();
+                    let (token, account_id) = codex::ensure_valid_codex_token(
+                        &state,
+                        &CodexOAuthConfig::default(),
+                        &provider_id,
+                        true,
+                    )
+                    .await?;
+                    cfg.api_key = token;
+                    cfg.account_id = account_id;
+                    adapter_for(cfg, state.http.clone())
+                }),
+                tool_runtime.clone(),
+                edit_target.clone(),
+                emit_initial,
+            )
+            .await
+        } else {
+            runtime::run_stream_with_tools_images_and_target(
+                state.db.as_ref(),
+                adapter.as_ref(),
+                &assistant_message_id,
+                request,
+                message_images.clone(),
+                cancel.clone(),
+                None::<fn() -> std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,
+                tool_runtime.clone(),
+                edit_target.clone(),
+                emit_initial,
+            )
+            .await
+        }
     };
+    let outcome = initial_outcome;
     // Record real online outbound audit (sanitized host + category + real bytes + outcome; never body/secrets)
     if let Ok(conn) = state.db.lock() {
         let meta: Option<(String, String)> = conn
@@ -1411,6 +1457,7 @@ async fn stream_task(
         .is_some_and(|e| e.kind == crate::contract::ErrorKind::RateLimit)
         && outcome.content.is_empty()
         && !cancel.is_cancelled()
+        && buffered_rate_limit_error.is_some()
     {
         let fallback_opt = state.db.lock().ok().and_then(|conn| {
             let primary_local_id = repo::message::get(&conn, &assistant_message_id)
@@ -1422,14 +1469,17 @@ async fn stream_task(
                 .flatten()
         });
         if let Some(fb_target) = fallback_opt {
+            let fb_local_id = fb_target.model.id.clone();
             if let Ok(fb_adapter) = adapter_for(fb_target.config, state.http.clone()) {
+                // Fallback accepted: discard the buffered 429 error and stream the fallback reply.
+                buffered_rate_limit_error = None;
                 let mut fb_req = request_for_fallback;
                 fb_req.model = fb_target.model.remote_id;
                 let emit_fb = |event: ChatEvent| {
                     done = matches!(event, ChatEvent::Done);
                     let _ = on_event.send(event);
                 };
-                runtime::run_stream_with_tools_images_and_target(
+                let fb_outcome = runtime::run_stream_with_tools_images_and_target(
                     state.db.as_ref(),
                     fb_adapter.as_ref(),
                     &assistant_message_id,
@@ -1441,7 +1491,18 @@ async fn stream_task(
                     edit_target,
                     emit_fb,
                 )
-                .await
+                .await;
+                if fb_outcome.status == crate::contract::MessageStatus::Done
+                    && fb_outcome.error.is_none()
+                {
+                    if let Ok(conn) = state.db.lock() {
+                        let _ = conn.execute(
+                            "UPDATE messages SET model_id = ?1 WHERE id = ?2",
+                            rusqlite::params![fb_local_id, assistant_message_id],
+                        );
+                    }
+                }
+                fb_outcome
             } else {
                 outcome
             }
@@ -1451,6 +1512,11 @@ async fn stream_task(
     } else {
         outcome
     };
+    // No fallback ran: deliver the buffered 429 terminal error to the frontend now.
+    if let Some(err_event) = buffered_rate_limit_error.take() {
+        done = matches!(err_event, ChatEvent::Done);
+        let _ = on_event.send(err_event);
+    }
     drop(_active_stream);
     drop(_inflight_cleanup);
     if done && outcome.status == crate::contract::MessageStatus::Done && outcome.error.is_none() {

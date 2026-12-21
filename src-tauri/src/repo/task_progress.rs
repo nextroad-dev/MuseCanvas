@@ -632,7 +632,6 @@ pub fn prepare_resume(
                 TaskStepStatus::Pending
                     | TaskStepStatus::Interrupted
                     | TaskStepStatus::Failed
-                    | TaskStepStatus::Cancelled
             )
         })
         .collect();
@@ -903,7 +902,7 @@ pub fn pause_task(
     }
     let now = now_ms();
     let tx = conn.unchecked_transaction()?;
-    tx.execute(
+    let updated_running = tx.execute(
         "UPDATE conversation_task_steps
          SET status = 'interrupted',
              checkpoint = COALESCE(?1, checkpoint),
@@ -912,6 +911,28 @@ pub fn pause_task(
          WHERE task_id = ?4 AND status = 'running'",
         params![checkpoint, output_version_id, now, task_id],
     )?;
+    if updated_running == 0 && (checkpoint.is_some() || output_version_id.is_some()) {
+        // Paused between steps: preserve checkpoint / intermediate artifact on the next incomplete step.
+        let next_step_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM conversation_task_steps
+                 WHERE task_id = ?1 AND status NOT IN ('completed', 'cancelled')
+                 ORDER BY seq ASC LIMIT 1",
+                params![task_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(step_id) = next_step_id {
+            tx.execute(
+                "UPDATE conversation_task_steps
+                 SET checkpoint = COALESCE(?1, checkpoint),
+                     output_version_id = COALESCE(?2, output_version_id),
+                     updated_at = ?3
+                 WHERE id = ?4",
+                params![checkpoint, output_version_id, now, step_id],
+            )?;
+        }
+    }
     tx.execute(
         "UPDATE conversation_tasks SET status = 'interrupted', updated_at = ?1 WHERE id = ?2",
         params![now, task_id],
@@ -1002,14 +1023,18 @@ pub fn retry_step(
         return Err(AppError::invalid("该步骤已产生不可逆副作用，严禁重复执行"));
     }
     let now = now_ms();
-    conn.execute(
-        "UPDATE conversation_task_steps SET status = 'running', attempt = attempt + 1, updated_at = ?1 WHERE id = ?2",
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "UPDATE conversation_task_steps
+         SET status = 'interrupted', attempt = attempt + 1, updated_at = ?1
+         WHERE id = ?2",
         params![now, step_id],
     )?;
-    conn.execute(
-        "UPDATE conversation_tasks SET status = 'running', updated_at = ?1 WHERE id = ?2",
+    tx.execute(
+        "UPDATE conversation_tasks SET status = 'interrupted', updated_at = ?1 WHERE id = ?2",
         params![now, task_id],
     )?;
+    tx.commit()?;
     hydrate_task(conn, task_id)
 }
 
@@ -1735,8 +1760,16 @@ mod d03 {
         // Retry interrupted step 2 increments attempt; simulate restart recovery marks running->interrupted
         let retried = super::retry_step(&conn, &conv.id, &task.id, &step2.id).unwrap();
         assert!(retried.steps.iter().find(|s| s.id == step2.id).unwrap().attempt >= 1);
+        assert_eq!(retried.status, crate::contract::TaskStepStatus::Interrupted);
+        assert_eq!(
+            retried.steps.iter().find(|s| s.id == step2.id).unwrap().status,
+            crate::contract::TaskStepStatus::Interrupted
+        );
+        // Retry leaves the task resumable (not stuck in running) so prepare_resume succeeds.
+        let resumed_after_retry = super::prepare_resume(&conn, &conv.id, &task.id).unwrap();
+        assert_eq!(resumed_after_retry.task.status, crate::contract::TaskStepStatus::Pending);
         let recovered_count = super::mark_running_interrupted_on_restart(&conn).unwrap();
-        assert_eq!(recovered_count, 1);
+        assert_eq!(recovered_count, 0);
 
         // Active runtime directive carries anti-replay, skipped, edited, supplement, and checkpoint into runtime.rs
         let directive = super::build_active_task_runtime_directive(&conn, &conv.id)

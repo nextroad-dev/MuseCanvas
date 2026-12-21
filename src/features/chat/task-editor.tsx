@@ -54,13 +54,25 @@ export function TaskEditor({ task, onUpdated, onResumeExecute, onOpenArtifactVer
             <button
               type="button"
               disabled={busy}
-              onClick={() =>
-                void runAction(async () => {
-                  const resumed = await api.taskProgressResume(task.conversationId, task.id)
-                  await onResumeExecute?.(task.id)
-                  return resumed
-                })
-              }
+              onClick={() => {
+                void (async () => {
+                  setBusy(true)
+                  setError(null)
+                  try {
+                    if (onResumeExecute) {
+                      // prepare_resume + real runtime send handles the state transition itself.
+                      await onResumeExecute(task.id)
+                    } else {
+                      const resumed = await api.taskProgressResume(task.conversationId, task.id)
+                      onUpdated(resumed)
+                    }
+                  } catch (e) {
+                    setError(e instanceof Error ? e.message : '恢复执行失败')
+                  } finally {
+                    setBusy(false)
+                  }
+                })()
+              }}
               className={buttonClass('primary', 'sm')}
             >
               <CheckIcon className={iconSize.xs} aria-hidden="true" />
@@ -153,7 +165,13 @@ export function TaskEditor({ task, onUpdated, onResumeExecute, onOpenArtifactVer
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={() => void runAction(() => api.taskProgressRetryStep(task.conversationId, task.id, step.id))}
+                  onClick={() => {
+                    void (async () => {
+                      await runAction(() => api.taskProgressRetryStep(task.conversationId, task.id, step.id))
+                      // Retry must restart real execution, not merely flip the step to running.
+                      await onResumeExecute?.(task.id)
+                    })()
+                  }}
                   className={buttonClass('tonal', 'sm')}
                 >
                   <ArrowClockwiseIcon className={iconSize.xs} aria-hidden="true" />

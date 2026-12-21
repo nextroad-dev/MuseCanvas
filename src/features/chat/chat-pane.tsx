@@ -550,7 +550,9 @@ export function ChatPane({
         setWorkspaceToolNotice(`引用校验拦截：${checked?.error ?? '无权限或已过期'}`)
         return
       }
-      updateDraftText(draftKey, `${draft.text} @[${checked.label}](${checked.kind}:${checked.id}) `)
+      const versionSuffix = checked.versionId ? `@${checked.versionId}` : ''
+      updateDraftText(draftKey, `${draft.text} @[${checked.label}](${checked.kind}:${checked.id}${versionSuffix}) `)
+      setWorkspaceToolNotice(`已校验并插入 @ 引用：${checked.label}`)
     },
     [activeId, draft.text, draftKey],
   )
@@ -586,10 +588,34 @@ export function ChatPane({
     if (!activeId) return
     const latestAssistant = [...messages].reverse().find((m) => m.role === 'assistant')
     const claimText = latestAssistant?.content.slice(0, 120) || '当前回答主张'
+    let snapshotIds: string[] = []
+    if (latestAssistant) {
+      try {
+        const views = await api.sourcesForMessage(latestAssistant.id)
+        snapshotIds = Array.from(
+          new Set(
+            views
+              .map((v) => v.snapshot.id)
+              .filter((id): id is string => typeof id === 'string' && id.length > 0),
+          ),
+        ).slice(0, 8)
+      } catch {
+        snapshotIds = []
+      }
+      if (snapshotIds.length === 0) {
+        snapshotIds = (latestAssistant.sources ?? [])
+          .map((s) => s.id)
+          .filter((id): id is string => typeof id === 'string' && id.length > 0)
+          .slice(0, 8)
+      }
+    }
     const checks = await api.evidenceVerifyClaims(activeId, [
-      { claimId: `claim-${Date.now()}`, claimText, snapshotIds: [] },
+      { claimId: `claim-${Date.now()}`, claimText, snapshotIds },
     ])
     setEvidenceChecks(checks)
+    if (snapshotIds.length === 0) {
+      setWorkspaceToolNotice('当前回答没有可核查的来源快照，已标记为未核实')
+    }
   }, [activeId, messages])
   const instructionScopes =
     activeConversation && capabilities?.systemInstruction && capabilities.systemInstruction !== 'supported'
@@ -1817,9 +1843,12 @@ export function ChatPane({
                 setWorkspaceToolNotice('已更新任务步骤状态并同步运行上下文')
               }}
               onResumeExecute={async (taskId) => {
-                await resumeConversationTask(activeId, taskId).catch((err) =>
-                  setSendError(toAppError(err).message),
-                )
+                try {
+                  await resumeConversationTask(activeId, taskId)
+                  await loadConversationTasks(activeId)
+                } catch (err) {
+                  setSendError(toAppError(err).message)
+                }
               }}
               onOpenArtifactVersion={(versionId) => {
                 setWorkspaceToolNotice(`已定位保存的中间产物版本 ${versionId.slice(0, 8)}`)
@@ -2445,6 +2474,23 @@ export function ChatPane({
                 checks={evidenceChecks}
                 refreshPreview={refreshPreview}
                 onRefreshUpdated={setRefreshPreview}
+                onJumpToSnapshot={(snapshotId, start, end) => {
+                  const latestAssistant = [...messages].reverse().find((m) => m.role === 'assistant')
+                  if (latestAssistant) {
+                    void api
+                      .sourcesForMessage(latestAssistant.id)
+                      .then((views) => {
+                        const hit = views.filter((v) => v.snapshot.id === snapshotId)
+                        if (hit.length > 0) onOpenSources?.(hit, hit[0].localLabel)
+                      })
+                      .catch(() => {})
+                    setWorkspaceToolNotice(
+                      `已定位来源快照 ${snapshotId.slice(0, 8)}${
+                        start != null ? `（字符 ${start}-${end ?? start}）` : ''
+                      }`,
+                    )
+                  }
+                }}
               />
             </div>
           )}

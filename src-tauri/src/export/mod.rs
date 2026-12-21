@@ -5,6 +5,8 @@ pub mod format;
 pub mod path_guard;
 pub mod pdf;
 pub mod safe_static;
+#[cfg(test)]
+mod slides;
 
 use crate::contract::{AppError, AppResult, ArtifactDocument, ArtifactType};
 use format::{
@@ -983,5 +985,31 @@ mod tests {
         assert!(cleaned.content.contains(&large_png_data_url));
 
         fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod a06 {
+    use super::*;
+
+    #[test]
+    fn regression_safe_static_html_detects_scripts_handlers_and_external_refs() {
+        let html = "<!doctype html><html><body onload='x()'><img src='https://cdn.example.invalid/a.png'><script>alert(1)</script></body></html>";
+        let res = safe_static::sanitize_html_copy(html);
+        assert!(res.removed_tags.contains(&"script".to_owned()));
+        assert!(res.removed_external_refs >= 1);
+        assert!(res.removed_handlers >= 1);
+    }
+
+    #[test]
+    fn gap_real_export_preview_manifest_page_breaks_and_digest_reuse() {
+        let prod = include_str!("mod.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        assert!(
+            prod.contains("pub fn inspect_export_preview") && prod.contains("page_breaks"),
+            "RA06 gap: export/mod.rs 缺少真实导出预检 inspect_export_preview（含 pageBreaks、内联脚本/缺图/外链 manifest 与版本绑定 digest）"
+        );
     }
 }

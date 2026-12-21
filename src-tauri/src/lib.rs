@@ -358,3 +358,35 @@ pub fn run() {
         std::process::exit(1);
     }
 }
+
+#[cfg(test)]
+mod a08 {
+    #[test]
+    fn gap_shortcut_bindings_commands_registered_in_invoke_handler() {
+        let prod = include_str!("lib.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        assert!(
+            prod.contains("shortcut_bindings_get") && prod.contains("shortcut_bindings_set"),
+            "RA08 gap: src-tauri/src/lib.rs 尚未注册快捷键绑定读写命令 shortcut_bindings_get / shortcut_bindings_set"
+        );
+    }
+}
+
+#[cfg(test)]
+mod a12 {
+    #[test]
+    fn gap_detached_window_and_quick_summon_commands_registered() {
+        let prod = include_str!("lib.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        assert!(
+            prod.contains("window_detach_conversation")
+                && prod.contains("window_reclaim_bounds")
+                && prod.contains("window_summon_main"),
+            "RA12 gap: src-tauri/src/lib.rs 尚未注册独立窗口分离、拔屏边界找回与单实例快捷唤起命令"
+        );
+    }
+}

@@ -866,3 +866,65 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod a09 {
+    use super::*;
+    use crate::repo::{conversation, test_conn};
+
+    #[test]
+    fn regression_message_insert_and_get_preserves_content() {
+        let conn = test_conn();
+        let c = conversation::create(&conn, "收藏回归").unwrap();
+        let m = insert(&conn, &c.id, MessageRole::Assistant, "重点结论", MessageStatus::Done, None).unwrap();
+        assert_eq!(get(&conn, &m.id).unwrap().content, "重点结论");
+    }
+
+    #[test]
+    fn gap_message_favorite_column_and_smart_filters_table() {
+        let conn = test_conn();
+        let cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(messages)")
+            .unwrap()
+            .query_map([], |r| r.get(1))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            cols.iter().any(|c| c == "favorite"),
+            "RA09 gap: messages 表缺少 favorite 收藏列，实际列为 {cols:?}"
+        );
+        let filters_table: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='smart_filters')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            filters_table,
+            "RA09 gap: 缺少 smart_filters 表保存项目+标签+收藏交集 filterAst"
+        );
+    }
+}
+
+#[cfg(test)]
+mod b02 {
+    use crate::repo::test_conn;
+
+    #[test]
+    fn gap_message_branching_parent_and_variant_columns() {
+        let conn = test_conn();
+        let cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(messages)")
+            .unwrap()
+            .query_map([], |r| r.get(1))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            cols.iter().any(|c| c == "parent_message_id") && cols.iter().any(|c| c == "variant_id"),
+            "RB02 gap: messages 表缺少 parent_message_id / variant_id 字段以支持分支兄弟回复与路径隔离续聊，实际列为 {cols:?}"
+        );
+    }
+}

@@ -325,3 +325,109 @@ mod tests {
         assert!(!reloaded.web_search_enabled);
     }
 }
+
+#[cfg(test)]
+mod a01 {
+    use super::*;
+    use crate::repo::test_conn;
+
+    #[test]
+    fn regression_web_search_toggle_isolated_across_conversations() {
+        let conn = test_conn();
+        let a = create(&conn, "会话甲").unwrap();
+        let b = create(&conn, "会话乙").unwrap();
+        set_web_search_enabled(&conn, &a.id, false).unwrap();
+        assert!(!get(&conn, &a.id).unwrap().web_search_enabled);
+        assert!(get(&conn, &b.id).unwrap().web_search_enabled);
+    }
+
+    #[test]
+    fn gap_manual_model_id_and_preferred_model_persistence_contract() {
+        let conn = test_conn();
+        let prefs = crate::repo::settings::get_runtime_preferences(&conn).unwrap();
+        let prefs_json = serde_json::to_value(&prefs).unwrap();
+        assert!(
+            prefs_json.get("manualModelId").is_some(),
+            "RA01 gap: RuntimePreferences 缺少持久化手选模型字段 manualModelId，实际字段为 {:?}",
+            prefs_json.as_object().map(|m| m.keys().collect::<Vec<_>>())
+        );
+    }
+}
+
+#[cfg(test)]
+mod a10 {
+    use super::*;
+    use crate::repo::test_conn;
+
+    #[test]
+    fn regression_single_conversation_create_and_list() {
+        let conn = test_conn();
+        let c1 = create(&conn, "批处理甲").unwrap();
+        let c2 = create(&conn, "批处理乙").unwrap();
+        let all = list(&conn).unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().any(|c| c.id == c1.id));
+        assert!(all.iter().any(|c| c.id == c2.id));
+    }
+
+    #[test]
+    fn gap_conversation_archive_tags_and_batch_idempotency_schema() {
+        let conn = test_conn();
+        let cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(conversations)")
+            .unwrap()
+            .query_map([], |r| r.get(1))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            cols.iter().any(|c| c == "archived"),
+            "RA10 gap: conversations 表缺少 archived 列（需兼容主目录 0022 归档迁移），实际列为 {cols:?}"
+        );
+        let tags_table: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_tags')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            tags_table,
+            "RA10 gap: 缺少 conversation_tags 表以支持批量打标签与幂等批处理"
+        );
+    }
+}
+
+#[cfg(test)]
+mod a11 {
+    use super::*;
+    use crate::repo::test_conn;
+
+    #[test]
+    fn regression_hard_delete_removes_conversation_and_messages() {
+        let conn = test_conn();
+        let c = create(&conn, "待删会话").unwrap();
+        delete(&conn, &c.id).unwrap();
+        assert!(get(&conn, &c.id).is_err());
+    }
+
+    #[test]
+    fn gap_soft_delete_trash_columns_distinct_from_archive() {
+        let conn = test_conn();
+        let cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(conversations)")
+            .unwrap()
+            .query_map([], |r| r.get(1))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            cols.iter().any(|c| c == "deleted_at"),
+            "RA11 gap: conversations 表缺少独立于归档的 deleted_at 回收站字段，实际列为 {cols:?}"
+        );
+        assert!(
+            cols.iter().any(|c| c == "original_project_id"),
+            "RA11 gap: conversations 表缺少 original_project_id 字段以在原项目删除时提示重选目标"
+        );
+    }
+}

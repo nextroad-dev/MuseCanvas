@@ -1258,3 +1258,60 @@ mod tests {
         assert_eq!(finished.steps[1].status, TaskStepStatus::Pending);
     }
 }
+
+#[cfg(test)]
+mod d03 {
+    use super::*;
+    use crate::repo::{conversation, test_conn};
+
+    #[test]
+    fn regression_restart_marks_running_task_interrupted() {
+        let conn = test_conn();
+        let c = conversation::create(&conn, "中断回归").unwrap();
+        let t = create_or_replace_plan(&conn, &c.id, Some("req-r"), None, "任务", &["步骤1".into(), "步骤2".into()], Some(1)).unwrap();
+        mark_running_interrupted_on_restart(&conn).unwrap();
+        let loaded = list_for_conversation(&conn, &c.id).unwrap();
+        assert_eq!(loaded[0].id, t.id);
+        assert_eq!(loaded[0].status, TaskStepStatus::Interrupted);
+    }
+
+    #[test]
+    fn gap_task_step_checkpoint_revision_attempt_and_output_version_columns() {
+        let conn = test_conn();
+        let cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(conversation_task_steps)")
+            .unwrap()
+            .query_map([], |r| r.get(1))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            cols.iter().any(|c| c == "revision")
+                && cols.iter().any(|c| c == "checkpoint")
+                && cols.iter().any(|c| c == "attempt")
+                && cols.iter().any(|c| c == "output_version_id"),
+            "RD03 gap: conversation_task_steps 缺少 revision/checkpoint/attempt/output_version_id 列以支持暂停恢复、跳过重试、补充改步骤与中间产物保存，实际列为 {cols:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod f03 {
+    use crate::repo::test_conn;
+
+    #[test]
+    fn gap_parameterized_workflows_and_runs_tables() {
+        let conn = test_conn();
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_workflows')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            exists,
+            "RF03 gap: 缺少 project_workflows 与 workflow_runs 表以保存参数化可重复创作流程与断点续跑检查点"
+        );
+    }
+}

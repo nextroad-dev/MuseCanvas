@@ -3345,3 +3345,144 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[cfg(test)]
+mod a02 {
+    use super::*;
+    use crate::repo::{conversation, test_conn};
+
+    #[test]
+    fn regression_version_change_summary_and_sha256_preserved() {
+        let conn = test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-a02-{}", new_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let conv = conversation::create(&conn, "版本测试").unwrap();
+        let v1 = create(&conn, &dir, &conv.id, ArtifactType::Markdown, "初稿", "第一段\n\n第二段", None, "user", None, None, None, None).unwrap();
+        let v2 = update_with_options(
+            &conn, &dir, &v1.id, &v1.version_id, "第一段修订\n\n第二段修订", None, "user",
+            Some("改两段"), None, None, None, None, None,
+        ).unwrap();
+        assert_eq!(v2.change_summary.as_deref(), Some("改两段"));
+        assert_ne!(v1.sha256, v2.sha256);
+        let d = diff_versions_contract(&conn, &dir, &conv.id, &v1.id, &v1.version_id, &v2.version_id).unwrap();
+        assert!(!d.identical);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gap_version_label_milestone_columns_and_structured_diff_summary() {
+        let conn = test_conn();
+        let cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(artifact_versions)")
+            .unwrap()
+            .query_map([], |r| r.get(1))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            cols.iter().any(|c| c == "label") && cols.iter().any(|c| c == "milestone"),
+            "RA02 gap: artifact_versions 缺少 label / milestone 列以支持命名版本与标星不改哈希，实际列为 {cols:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod a03 {
+    use super::*;
+    use crate::repo::{conversation, test_conn};
+
+    #[test]
+    fn regression_revert_creates_new_version_keeping_history_readable() {
+        let conn = test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-a03-{}", new_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let conv = conversation::create(&conn, "分支回归").unwrap();
+        let v1 = create(&conn, &dir, &conv.id, ArtifactType::Markdown, "方案", "v1 内容", None, "user", None, None, None, None).unwrap();
+        let v2 = update(&conn, &dir, &v1.id, &v1.version_id, "v2 内容", "user", None, None, None, None).unwrap();
+        let v3 = revert(&conn, &dir, &v1.id, &v2.version_id, &v1.version_id).unwrap();
+        assert_eq!(v3.reverted_from_version_id.as_deref(), Some(v1.version_id.as_str()));
+        assert_eq!(history(&conn, &v1.id).unwrap().len(), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gap_branch_from_historical_version_and_branch_id_storage() {
+        let conn = test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-a03-gap-{}", new_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let conv = conversation::create(&conn, "分支缺口").unwrap();
+        let v1 = create(&conn, &dir, &conv.id, ArtifactType::Markdown, "方案", "v1", None, "user", None, None, None, None).unwrap();
+        let v2 = update(&conn, &dir, &v1.id, &v1.version_id, "v2", "user", None, None, None, None).unwrap();
+        let _v3 = update(&conn, &dir, &v1.id, &v2.version_id, "v3", "user", None, None, None, None).unwrap();
+        // 从历史版本 v2 派生分支：当前 update 直接报过期冲突且表内无 branch_id
+        let cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(artifact_versions)")
+            .unwrap()
+            .query_map([], |r| r.get(1))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            cols.iter().any(|c| c == "branch_id"),
+            "RA03 gap: artifact_versions 缺少 branch_id 列且不支持从非当前历史版本 v2 派生多方案分支，实际列为 {cols:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod b01 {
+    use super::*;
+    use crate::repo::{conversation, test_conn};
+
+    #[test]
+    fn regression_list_multiple_artifacts_per_conversation() {
+        let conn = test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-b01-{}", new_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let conv = conversation::create(&conn, "多作品标签").unwrap();
+        let a = create(&conn, &dir, &conv.id, ArtifactType::Markdown, "甲", "A", None, "user", None, None, None, None).unwrap();
+        let b = create(&conn, &dir, &conv.id, ArtifactType::Markdown, "乙", "B", None, "user", None, None, None, None).unwrap();
+        let items = list(&conn, &conv.id).unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().any(|x| x.id == a.id) && items.iter().any(|x| x.id == b.id));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gap_artifact_tabs_layout_persistence_table() {
+        let conn = test_conn();
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='artifact_tab_layouts')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            exists,
+            "RB01 gap: 缺少 artifact_tab_layouts 表持久化每个会话的 tabIds/pinned/split/activeId 顺序与并排状态"
+        );
+    }
+}
+
+#[cfg(test)]
+mod f02 {
+    use crate::repo::test_conn;
+
+    #[test]
+    fn gap_artifact_dependencies_graph_table_for_impact_and_cycle_detection() {
+        let conn = test_conn();
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='artifact_dependencies')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            exists,
+            "RF02 gap: 缺少 artifact_dependencies 依赖图持久化表以支持菱形去重、环路拒绝与选择性按需更新"
+        );
+    }
+}

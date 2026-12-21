@@ -790,3 +790,45 @@ fn composer_put_supports_inline_placement_and_preserves_two_step_compatibility()
         .unwrap()
         .is_empty());
 }
+
+#[cfg(test)]
+mod b03 {
+    use crate::repo::test_conn;
+
+    #[test]
+    fn gap_at_mention_references_table_and_seven_kind_resolver() {
+        let conn = test_conn();
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_mentions')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            exists,
+            "RB03 gap: 缺少 message_mentions 表与 7 类 @ 引用 (artifactVersion/file/conversation/project/message/source/memory) 冻结摘要哈希与发送重验逻辑"
+        );
+    }
+}
+
+#[cfg(test)]
+mod b06 {
+    use crate::repo::test_conn;
+
+    #[test]
+    fn gap_context_pin_exclude_and_editable_summary_revision_table() {
+        let conn = test_conn();
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_context_items')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            exists,
+            "RB06 gap: 缺少 conversation_context_items / context_summaries 表以支持固定、排除优先于固定、可撤回摘要修订及固定超限阻断"
+        );
+    }
+}

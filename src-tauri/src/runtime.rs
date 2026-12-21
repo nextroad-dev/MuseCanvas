@@ -10950,3 +10950,131 @@ use crate::contract::{
         );
     }
 }
+
+#[cfg(test)]
+mod f06 {
+    use super::*;
+    use crate::contract::{CredentialStore, NewProvider, Protocol};
+    use crate::repo::test_conn;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct MemCreds(Mutex<HashMap<String, String>>);
+    impl CredentialStore for MemCreds {
+        fn get(&self, key: &str) -> AppResult<Option<String>> {
+            Ok(self.0.lock().unwrap().get(key).cloned())
+        }
+        fn set(&self, key: &str, value: &str) -> AppResult<()> {
+            self.0.lock().unwrap().insert(key.to_owned(), value.to_owned());
+            Ok(())
+        }
+        fn delete(&self, key: &str) -> AppResult<()> {
+            self.0.lock().unwrap().remove(key);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn gap_strict_offline_blocks_resolve_target_and_records_sanitized_outbound_audit() {
+        let conn = test_conn();
+        let creds = MemCreds::default();
+        let prov = repo::provider::create(
+            &conn,
+            &NewProvider {
+                name: "OfflineCheck".into(),
+                protocol: Protocol::OpenAiChat,
+                base_url: "https://api.example.invalid/v1".into(),
+                preset_id: None,
+                api_key: None,
+                auth_mode: None,
+            },
+        )
+        .unwrap();
+        creds.set(&prov.id, "sk-test-never-log").unwrap();
+        let model = repo::model::add(&conn, &prov.id, "gpt-test", "GPT Test").unwrap();
+
+        // 严格离线审计表须存在
+        let audit_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbound_audit_logs')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            audit_exists,
+            "RF06 gap: 缺少 outbound_audit_logs 表（记录时间/目的地主机/类别/字节数/结果，严禁正文与凭据）"
+        );
+
+        // 启用严格离线后 resolve_target 须阻止远端调用
+        repo::settings::set(&conn, "privacy.strict_offline", "true").unwrap();
+        let res = resolve_target(&conn, &creds, &model.id);
+        assert!(
+            res.is_err(),
+            "RF06 gap: 严格离线开启后 resolve_target 仍放行远端模型请求，应明确拒绝"
+        );
+    }
+}
+
+#[cfg(test)]
+mod b07 {
+    use crate::repo::test_conn;
+
+    #[test]
+    fn gap_ephemeral_session_and_redacted_request_preview_contract() {
+        let prod = include_str!("runtime.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        assert!(
+            prod.contains("fn build_redacted_request_preview") && prod.contains("ephemeral"),
+            "RB07 gap: runtime.rs 缺少临时会话内存隔离通道与脱敏请求预览 build_redacted_request_preview"
+        );
+        let conn = test_conn();
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM conversations", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
+    }
+}
+
+#[cfg(test)]
+mod d01 {
+    use crate::repo::test_conn;
+
+    #[test]
+    fn gap_task_routing_rules_and_consented_fallback_table() {
+        let conn = test_conn();
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_routing_rules')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            exists,
+            "RD01 gap: 缺少 task_routing_rules 表以支持按任务选模、429 限流仅切获准备用且不改全局手选"
+        );
+    }
+}
+
+#[cfg(test)]
+mod d02 {
+    use crate::repo::test_conn;
+
+    #[test]
+    fn gap_parallel_compare_runs_and_atomic_budget_reservation_table() {
+        let conn = test_conn();
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='parallel_compare_runs')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            exists,
+            "RD02 gap: 缺少 parallel_compare_runs 表以支持多模型并行比较、综合与原子预算预留释放"
+        );
+    }
+}

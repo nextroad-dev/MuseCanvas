@@ -412,3 +412,97 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod a04 {
+    use super::*;
+
+    #[test]
+    fn regression_isolated_origin_and_csp_headers_preserved() {
+        let mut registry = Registry::default();
+        let now = Instant::now();
+        let id = registry.register("<html><body><p>device</p></body></html>".into(), now).unwrap();
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("musecanvas-artifact://localhost/{id}"))
+            .body(Vec::new())
+            .unwrap();
+        let resp = registry.respond(&req, now);
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("content-security-policy").unwrap().to_str().unwrap(),
+            ARTIFACT_PREVIEW_CSP
+        );
+    }
+
+    #[test]
+    fn gap_preview_pane_viewport_and_scoped_theme_metadata_contract() {
+        let prod = include_str!("artifact_preview.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        assert!(
+            prod.contains("struct ArtifactPreviewPane") || prod.contains("fn register_pane"),
+            "RA04 gap: artifact_preview.rs 尚未支持按 paneId 绑定设备宽高 (390x844 旋转互换) 与独立深浅主题元数据"
+        );
+    }
+}
+
+#[cfg(test)]
+mod a05 {
+    use crate::contract::{ArtifactDocument, ArtifactType};
+
+    #[test]
+    fn gap_html_long_screenshot_and_overflow_measurement_support() {
+        // 当前 export_png 明确拒绝 Html 作品类型，且无视口溢出测量接口
+        let doc = ArtifactDocument {
+            id: "a-html".into(),
+            conversation_id: "c-html".into(),
+            r#type: ArtifactType::Html,
+            title: "三屏长页".into(),
+            version_id: "v1".into(),
+            version_number: 1,
+            parent_version_id: None,
+            source: "user".into(),
+            message_id: None,
+            language: None,
+            content: "<div style='width:410px;height:2600px'>末行</div>".into(),
+            sha256: "0".repeat(64),
+            change_summary: None,
+            reverted_from_version_id: None,
+            created_at: 1,
+        };
+        let png_stub: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let res = crate::export::export_png(&doc, "C:\\nonexistent\\long.png", png_stub, true, false, false, None, &[]);
+        let err_msg = res.unwrap_err().message;
+        assert!(
+            !err_msg.contains("仅支持独立的 SVG 或图表作品"),
+            "RA05 gap: export_png 仍拒绝 HTML 长截图导出，实际错误：{err_msg}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod c04 {
+    #[test]
+    fn regression_svg_sanitization_strips_scripts_and_foreign_object() {
+        let malicious = "<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script><foreignObject><iframe src='https://evil.invalid'/></foreignObject><rect id='r1' width='10' height='10' onclick='evil()'/></svg>";
+        let cleaned = crate::export::safe_static::sanitize_svg_copy(malicious);
+        assert!(!cleaned.content.to_ascii_lowercase().contains("<script"));
+        assert!(!cleaned.content.to_ascii_lowercase().contains("foreignobject"));
+        assert!(!cleaned.content.to_ascii_lowercase().contains("onclick"));
+        assert!(cleaned.content.contains("id='r1'") || cleaned.content.contains("id=\"r1\""));
+    }
+
+    #[test]
+    fn gap_isolated_html_svg_source_range_fingerprint_and_nonce_guard() {
+        let prod = include_str!("artifact_preview.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        assert!(
+            prod.contains("node_fingerprint") && prod.contains("source_range"),
+            "RC04 gap: artifact_preview.rs 尚未实现隔离 HTML/SVG 的 sourceRange 与 nodeFingerprint 源码映射及伪造消息一次性 nonce 校验"
+        );
+    }
+}

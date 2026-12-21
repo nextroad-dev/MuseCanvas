@@ -977,3 +977,34 @@ fn wrap_html_with_csp(
         "{doctype_prefix}{notice}<html lang=\"zh-CN\">\n<head>\n{csp_meta}\n{static_btn_style}\n</head>\n<body>\n{body_part}\n</body>\n</html>\n"
     )
 }
+
+#[cfg(test)]
+mod a07 {
+    use super::*;
+    use crate::contract::ArtifactExportMode;
+
+    #[test]
+    fn regression_safe_static_csp_forbids_external_network_and_scripts() {
+        assert!(SAFE_STATIC_CSP.contains("script-src 'none'"));
+        assert!(SAFE_STATIC_CSP.contains("connect-src 'none'"));
+        let res = sanitize_html_copy("<img src='https://tracker.invalid/a.png'><script>fetch('https://x.invalid')</script>");
+        assert!(!res.content.contains("tracker.invalid"));
+        assert!(!res.content.contains("<script"));
+    }
+
+    #[test]
+    fn gap_offline_portable_zip_export_mode_and_dedup_bundler() {
+        assert!(
+            serde_json::from_str::<ArtifactExportMode>("\"zip\"").is_ok(),
+            "RA07 gap: ArtifactExportMode 尚未包含 zip 模式（离线便携包）"
+        );
+        let prod = include_str!("safe_static.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        assert!(
+            prod.contains("pub fn package_offline_zip"),
+            "RA07 gap: export/safe_static.rs 缺少 package_offline_zip（同名资源去重路径唯一、外链阻断清单、SHA-256 entries、拒绝越界路径）"
+        );
+    }
+}

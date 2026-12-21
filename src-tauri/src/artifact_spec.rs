@@ -992,3 +992,47 @@ mod tests {
         assert!(validate_composition_json(proto).unwrap_err().message.contains("__proto__"));
     }
 }
+
+#[cfg(test)]
+mod c01 {
+    use super::*;
+
+    #[test]
+    fn regression_composition_rejects_unknown_style_or_dangerous_keys() {
+        let bad = r#"{"schemaVersion":1,"root":{"id":"r","type":"Page","children":[{"id":"t1","type":"Text","text":"hi","onclick":"alert(1)"}]}}"#;
+        assert!(validate_composition_json(bad).is_err());
+    }
+
+    #[test]
+    fn gap_composition_visual_patch_supports_multi_node_text_style_and_asset_patch() {
+        let prod = include_str!("artifact_spec.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        assert!(
+            prod.contains("pub fn apply_visual_patch"),
+            "RC01 gap: artifact_spec.rs 缺少多节点受限可视化补丁函数 apply_visual_patch（仅改选区文字/样式/图片并拒绝非法属性）"
+        );
+    }
+}
+
+#[cfg(test)]
+mod f07 {
+    use crate::repo::test_conn;
+
+    #[test]
+    fn gap_custom_artifact_types_declarative_registry_table() {
+        let conn = test_conn();
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='custom_artifact_types')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            exists,
+            "RF07 gap: 缺少 custom_artifact_types 声明式自定义作品类型注册表（拒绝可执行代码、卸载后保留原始数据只读）"
+        );
+    }
+}

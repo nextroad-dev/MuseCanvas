@@ -822,3 +822,45 @@ mod tests {
         assert_eq!(after.steps.len(), 3);
     }
 }
+
+#[cfg(test)]
+mod d04 {
+    use crate::repo::test_conn;
+
+    #[test]
+    fn gap_evidence_claim_checks_table_for_contradiction_and_staleness() {
+        let conn = test_conn();
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='evidence_claim_checks')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            exists,
+            "RD04 gap: 缺少 evidence_claim_checks 表以保存原文定位范围、矛盾冲突核查、过期标记与未核实判定"
+        );
+    }
+}
+
+#[cfg(test)]
+mod d05 {
+    use crate::repo::test_conn;
+
+    #[test]
+    fn gap_source_refresh_diff_and_pending_rebind_table() {
+        let conn = test_conn();
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_refresh_records')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            exists,
+            "RD05 gap: 缺少 source_refresh_records 表以支持重抓哈希去重、差异展示、确认后换绑与失败离线保旧文"
+        );
+    }
+}

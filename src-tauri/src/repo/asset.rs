@@ -1430,3 +1430,51 @@ mod tests {
         assert_eq!(err.kind, crate::contract::ErrorKind::Internal);
     }
 }
+
+#[cfg(test)]
+mod b04 {
+    use super::*;
+    use crate::repo::test_conn;
+
+    #[test]
+    fn regression_referenced_asset_cannot_be_deleted_while_bound() {
+        let conn = test_conn();
+        let asset = upsert_by_sha256(
+            &conn,
+            UpsertAssetInput {
+                sha256: "b04_logo_hash_001",
+                original_name: "logo.png",
+                kind: AssetKind::Image,
+                mime: "image/png",
+                size_bytes: 128,
+                relative_path: "objects/b04_logo_001.png",
+                parse_status: AssetParseStatus::Parsed,
+                parse_error: None,
+                meta: None,
+                confirmed: true,
+            },
+        )
+        .unwrap();
+        let project = crate::projects::repo::create(&conn, "品牌项目甲", None, None).unwrap();
+        crate::projects::repo::attach_asset(&conn, &project.id, &asset.id, Some("logo.png"), None, true).unwrap();
+        let impact = get_reference_impact(&conn, &asset.id).unwrap();
+        assert!(!impact.can_delete_file);
+        assert_eq!(impact.project_ref_count, 1);
+    }
+
+    #[test]
+    fn gap_project_brand_profiles_table_and_font_fallback_schema() {
+        let conn = test_conn();
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_brands')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            exists,
+            "RB04 gap: 缺少 project_brands 表以隔离项目级品牌色板 (palette)、字体引用 (fontRefs) 与品牌资源库 (assetIds)"
+        );
+    }
+}

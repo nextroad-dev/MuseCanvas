@@ -22,3 +22,11 @@ pub mod task_progress;
 pub mod tools;
 pub mod web_fetch;
 pub mod web_search;
+#[cfg(test)]
+mod image;
+#[cfg(test)]
+mod sheet;
+#[cfg(test)]
+mod slides;
+#[cfg(test)]
+mod sync;

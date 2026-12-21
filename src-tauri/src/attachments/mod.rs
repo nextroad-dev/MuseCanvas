@@ -40,3 +40,32 @@ pub use store::{
     delete_object_if_present, read_local_file_safely, read_object_bytes, sha256_hex, store_bytes,
     sweep_orphan_temps, StoredObject,
 };
+
+#[cfg(test)]
+mod a13 {
+    use super::*;
+
+    #[test]
+    fn regression_png_sniff_and_orphan_temp_cleanup_baseline() {
+        // Minimal 2x2 RGBA PNG bytes
+        let png: Vec<u8> = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR4nGP8z8DwnwEIGBihgAEABfYBAf1R4yQAAAAASUVORK5CYII=",
+        )
+        .unwrap();
+        let sniffed = sniff_attachment(&png, "capture.png").unwrap();
+        assert_eq!(sniffed.kind, AssetKind::Png);
+    }
+
+    #[test]
+    fn gap_screen_capture_annotation_redaction_flattening_pipeline() {
+        let prod = include_str!("mod.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        assert!(
+            prod.contains("pub mod capture") || prod.contains("fn flatten_annotated_capture"),
+            "RA13 gap: attachments/mod.rs 缺少主动截图区域采集、本地打码扁平化合成与取消清临时图管线"
+        );
+    }
+}

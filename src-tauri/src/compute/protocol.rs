@@ -194,3 +194,34 @@ except BaseException:
 "#
     )
 }
+
+#[cfg(test)]
+mod e04 {
+    use super::*;
+
+    #[test]
+    fn regression_protocol_extracts_strict_finite_structured_result_and_rejects_nan() {
+        let stdout = format!("info\n{RESULT_MARKER_PREFIX}{{\"total\":450,\"groups\":[{{\"region\":\"华东\",\"sum\":200}}]}}");
+        let (clean, raw) = extract_structured_result(&stdout);
+        assert_eq!(clean, "info");
+        let parsed = parse_finite_json(raw.as_deref().unwrap()).unwrap();
+        assert_eq!(parsed["total"], 450);
+        assert!(parse_finite_json("{\"v\": NaN}").is_err());
+    }
+
+    #[test]
+    fn gap_chart_dataset_binding_and_stale_recompute_table() {
+        let conn = crate::repo::test_conn();
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='chart_data_bindings')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            exists,
+            "RE04 gap: 缺少 chart_data_bindings 表以保存 datasetVersion/range/scriptHash/seriesMap 并在改源时触发重算提示"
+        );
+    }
+}

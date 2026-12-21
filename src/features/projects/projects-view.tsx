@@ -2,22 +2,23 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
 import {
   ArchiveIcon,
+  ArrowLeftIcon,
   ArrowSquareOutIcon,
   CaretDownIcon,
   CaretRightIcon,
   ChatCircleIcon,
   CopyIcon,
   DotsThreeIcon,
-  FileTextIcon,
+  FolderSimpleIcon,
   PencilSimpleIcon,
   PlusIcon,
   TrashIcon,
 } from '@/components/icons/muse'
+import { Badge } from '@/components/ui/badge'
 import { buttonClass, inputClass } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { Field } from '@/components/ui/field'
 import { AnimatedModalShell, AnimatedPopoverMenu } from '@/components/ui/motion-primitives'
-import { NavItem } from '@/components/ui/nav-item'
 import { PreferenceRow } from '@/components/ui/preference-row'
 import { Select, type SelectGroup } from '@/components/ui/select'
 import {
@@ -27,11 +28,13 @@ import {
 } from '@/components/ui/selection-classes'
 import { controlSquare, iconSize } from '@/components/ui/size'
 import { Switch } from '@/components/ui/switch'
+import { ArtifactTypeGlyph } from '@/features/artifact/icon-map'
 import { api } from '@/lib/backend'
 import { cn } from '@/lib/cn'
 import { dialogPanelVariants, SPRING_SNAPPY, viewFadeVariants } from '@/lib/motion'
 import type {
   Conversation,
+  Project,
   ProjectDeleteImpact,
   ProjectDetail,
   ProjectStyleOverride,
@@ -109,7 +112,7 @@ export function ProjectsView({
   const [statusNote, setStatusNote] = useState<string | null>(null)
 
   const [createOpen, setCreateOpen] = useState(false)
-  const [renameOpen, setRenameOpen] = useState(false)
+  const [editingProject, setEditingProject] = useState<Project | null>(null)
   const [deleteImpact, setDeleteImpact] = useState<ProjectDeleteImpact | null>(null)
   const [detachAssetId, setDetachAssetId] = useState<{ id: string; name: string } | null>(null)
   const [copyTarget, setCopyTarget] = useState<CopyArtifactTarget | null>(null)
@@ -124,9 +127,11 @@ export function ProjectsView({
   const [creatingConversation, setCreatingConversation] = useState(false)
   const [historyOpen, setHistoryOpen] = useState(false)
   const [moreMenuOpen, setMoreMenuOpen] = useState(false)
+  const [cardMenuProjectId, setCardMenuProjectId] = useState<string | null>(null)
   const [importingAsset, setImportingAsset] = useState(false)
   const assetInputRef = useRef<HTMLInputElement | null>(null)
   const moreMenuRef = useRef<HTMLDivElement | null>(null)
+  const activeCardMenuRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     if (!moreMenuOpen) return
@@ -149,6 +154,28 @@ export function ProjectsView({
       window.removeEventListener('keydown', onKeyDown, true)
     }
   }, [moreMenuOpen])
+
+  useEffect(() => {
+    if (!cardMenuProjectId) return
+    const onPointerDown = (e: PointerEvent) => {
+      if (activeCardMenuRef.current && !activeCardMenuRef.current.contains(e.target as Node)) {
+        setCardMenuProjectId(null)
+      }
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        setCardMenuProjectId(null)
+      }
+    }
+    window.addEventListener('pointerdown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown, true)
+    }
+  }, [cardMenuProjectId])
 
   const selectedId = controlledProjectId !== undefined ? controlledProjectId : internalSelectedId
   const setSelectedId = useCallback(
@@ -240,6 +267,15 @@ export function ProjectsView({
     onProjectsChanged?.()
   }
 
+  const handleBackToList = () => {
+    setSelectedId(null)
+    setMoreMenuOpen(false)
+    setCardMenuProjectId(null)
+    setHistoryOpen(false)
+    setStatusNote(null)
+    setError(null)
+  }
+
   const handleCreate = async (
     name: string,
     description: string,
@@ -259,31 +295,34 @@ export function ProjectsView({
   }
 
   const handleRename = async (name: string, description: string, icon: string) => {
-    if (!detail) return
-    await client.rename(detail.project.id, name)
-    if (description !== detail.project.description) {
-      await client.updateDescription(detail.project.id, description)
+    if (!editingProject) return
+    const target = editingProject
+    await client.rename(target.id, name)
+    if (description !== target.description) {
+      await client.updateDescription(target.id, description)
     }
-    if (icon && icon !== detail.project.icon) {
-      await client.updateIcon(detail.project.id, icon)
+    if (icon && icon !== target.icon) {
+      await client.updateIcon(target.id, icon)
     }
-    setRenameOpen(false)
+    setEditingProject(null)
     setStatusNote(`已更新项目「${name}」信息。`)
-    await refreshAll(detail.project.id)
+    await refreshAll(selectedId === target.id ? target.id : selectedId)
   }
 
-  const handleToggleArchived = async () => {
-    if (!detail) return
-    const nextArchived = !detail.project.archived
-    await client.setArchived(detail.project.id, nextArchived)
-    setStatusNote(nextArchived ? '项目已归档，仍可随时查看与恢复。' : '项目已取消归档。')
-    await refreshAll(detail.project.id)
-  }
-
-  const handleRequestDelete = async () => {
-    if (!detail) return
+  const handleToggleArchived = async (target: Project) => {
+    const nextArchived = !target.archived
     try {
-      const impact = await client.deleteImpact(detail.project.id)
+      await client.setArchived(target.id, nextArchived)
+      setStatusNote(nextArchived ? '项目已归档，仍可随时查看与恢复。' : '项目已取消归档。')
+      await refreshAll(selectedId === target.id ? target.id : selectedId)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '更新归档状态失败。')
+    }
+  }
+
+  const handleRequestDelete = async (projectId: string) => {
+    try {
+      const impact = await client.deleteImpact(projectId)
       setDeleteImpact(impact)
     } catch (err) {
       setError(err instanceof Error ? err.message : '无法读取删除影响。')
@@ -299,8 +338,10 @@ export function ProjectsView({
       setStatusNote(
         `已移除项目，${res.unassignedConversations} 个会话已转为独立会话，作品与源文件均未删除。`,
       )
-      setSelectedId(null)
-      await refreshAll(null)
+      if (selectedId === id) {
+        setSelectedId(null)
+      }
+      await refreshAll(selectedId === id ? null : selectedId)
     } catch (err) {
       setError(err instanceof Error ? err.message : '移除项目失败。')
     }
@@ -594,564 +635,767 @@ export function ProjectsView({
     : []
 
   return (
-    <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden bg-surface">
-      <aside className="flex w-64 shrink-0 flex-col border-r border-border bg-tonal">
-        <div className="flex flex-col gap-2 border-b border-border p-3">
-          <div className="flex items-center justify-between gap-2">
-            <h1 className="text-module text-foreground">项目</h1>
-            <button
-              type="button"
-              onClick={() => setCreateOpen(true)}
-              className={buttonClass('primary', 'sm')}
-            >
-              <PlusIcon weight="bold" className={iconSize.xs} aria-hidden="true" />
-              <span>新建</span>
-            </button>
-          </div>
-          <div className="flex items-center gap-2">
-            <Switch
-              id="projects-include-archived"
-              checked={includeArchived}
-              onCheckedChange={setIncludeArchived}
-            />
-            <label htmlFor="projects-include-archived" className="text-xs text-muted-foreground">
-              显示已归档
-            </label>
-          </div>
-        </div>
-        <div className="min-h-0 flex-1 overflow-y-auto p-2">
-          {projects.length === 0 ? (
-            <p className="px-2.5 py-6 text-xs text-muted-foreground">
-              {loadingList ? '正在加载…' : '暂无项目'}
-            </p>
-          ) : (
-            <ul className="flex flex-col gap-0.5">
-              {projects.map((summary) => {
-                const { project } = summary
-                const isDup = duplicateNames.has(project.name)
-                const desc = [
-                  isDup ? `#${shortProjectId(project.id)}` : null,
-                  `${summary.conversationCount} 个会话`,
-                  project.archived ? '已归档' : null,
-                ]
-                  .filter(Boolean)
-                  .join(' · ')
-                return (
-                  <li key={project.id}>
-                    <NavItem
-                      selected={project.id === selectedId}
-                      label={project.name}
-                      description={desc}
-                      icon={<ProjectIcon name={project.icon} className={iconSize.sm} />}
-                      onClick={() => {
-                        setSelectedId(project.id)
-                        setMoreMenuOpen(false)
-                        setHistoryOpen(false)
-                        setStatusNote(null)
-                      }}
-                    />
-                  </li>
-                )
-              })}
-            </ul>
-          )}
-        </div>
-      </aside>
-
-      <section className="flex min-h-0 min-w-0 flex-1 flex-col bg-surface">
-        {!selectedId || !detail ? (
-          <div className="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center">
-            <p className="text-sm text-muted-foreground">
-              {loadingDetail ? '正在加载…' : '选择一个项目'}
-            </p>
-            {error && (
-              <p role="alert" className="text-xs text-danger">
-                {error}
-              </p>
-            )}
-          </div>
-        ) : (
+    <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto bg-workspace-panel">
+      <div className="mx-auto flex min-h-full w-full max-w-workspace-wide flex-col px-7 py-8">
+        {!selectedId ? (
           <>
-            <header className="flex shrink-0 flex-col gap-3 border-b border-border px-5 pt-4">
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <ProjectIcon
-                      name={detail.project.icon}
-                      className={cn(iconSize.md, 'shrink-0 text-muted-foreground')}
+            <header className="flex shrink-0 flex-col gap-3 pb-6">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <h1 className="text-section text-foreground">项目</h1>
+                <div className="flex flex-wrap items-center gap-4">
+                  <div className="flex items-center gap-2">
+                    <Switch
+                      id="projects-include-archived"
+                      checked={includeArchived}
+                      onCheckedChange={setIncludeArchived}
                     />
-                    <h2 className="truncate text-subtitle text-foreground">
-                      {detail.project.name}
-                    </h2>
-                    {detail.project.archived && (
-                      <span className="inline-flex items-center rounded-control bg-warning-soft px-1.5 py-0.5 text-xs font-medium text-warning">
-                        已归档
-                      </span>
-                    )}
+                    <label
+                      htmlFor="projects-include-archived"
+                      className="text-xs text-muted-foreground"
+                    >
+                      显示已归档
+                    </label>
                   </div>
-                  {detail.project.description && (
-                    <p className="mt-1 text-xs text-muted-foreground select-text">
-                      {detail.project.description}
-                    </p>
-                  )}
-                </div>
-                <div className="flex shrink-0 items-center gap-1.5">
                   <button
                     type="button"
-                    disabled={creatingConversation}
-                    onClick={() => void handleCreateConversation()}
+                    onClick={() => setCreateOpen(true)}
                     className={buttonClass('primary', 'sm')}
                   >
                     <PlusIcon weight="bold" className={iconSize.xs} aria-hidden="true" />
-                    <span>{creatingConversation ? '创建中…' : '新建会话'}</span>
+                    <span>新建项目</span>
                   </button>
-                  <div ref={moreMenuRef} className="relative">
-                    <button
-                      type="button"
-                      aria-label="项目操作"
-                      aria-haspopup="menu"
-                      aria-expanded={moreMenuOpen}
-                      onClick={() => setMoreMenuOpen((prev) => !prev)}
-                      className={cn(
-                        'inline-flex items-center justify-center rounded-control text-muted-foreground motion-press hover:bg-tonal-hover hover:text-foreground',
-                        controlSquare.sm,
-                      )}
-                    >
-                      <DotsThreeIcon weight="bold" className={iconSize.md} aria-hidden="true" />
-                    </button>
-                    <AnimatedPopoverMenu
-                      open={moreMenuOpen}
-                      placement="bottom"
-                      role="menu"
-                      aria-label="项目操作"
-                      className={cn(FLOATING_MENU_PANEL, 'absolute right-0 z-dropdown mt-1 w-40')}
-                    >
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setMoreMenuOpen(false)
-                          setRenameOpen(true)
-                        }}
-                        className={cn(MENU_OPTION_BASE, MENU_OPTION_IDLE, 'hover:bg-tonal-hover')}
-                      >
-                        <PencilSimpleIcon className={iconSize.sm} aria-hidden="true" />
-                        <span>重命名</span>
-                      </button>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setMoreMenuOpen(false)
-                          void handleToggleArchived()
-                        }}
-                        className={cn(MENU_OPTION_BASE, MENU_OPTION_IDLE, 'hover:bg-tonal-hover')}
-                      >
-                        <ArchiveIcon className={iconSize.sm} aria-hidden="true" />
-                        <span>{detail.project.archived ? '取消归档' : '归档'}</span>
-                      </button>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setMoreMenuOpen(false)
-                          void handleRequestDelete()
-                        }}
-                        className={cn(MENU_OPTION_BASE, 'text-danger hover:bg-danger-soft')}
-                      >
-                        <TrashIcon className={iconSize.sm} aria-hidden="true" />
-                        <span>删除项目</span>
-                      </button>
-                    </AnimatedPopoverMenu>
-                  </div>
                 </div>
               </div>
 
-              <div
-                role="tablist"
-                aria-label="项目内容视图"
-                className="-mb-px flex items-center gap-5"
-              >
-                {(
-                  [
-                    { value: 'conversations', label: '会话' },
-                    { value: 'artifacts', label: '作品' },
-                    { value: 'assets', label: '资料' },
-                    { value: 'instructions', label: '指令与风格' },
-                  ] as const
-                ).map((item) => {
-                  const selected = tab === item.value
-                  return (
-                    <button
-                      key={item.value}
-                      type="button"
-                      role="tab"
-                      aria-selected={selected}
-                      onClick={() => setTab(item.value)}
-                      className={cn(
-                        'relative pb-2.5 text-sm font-medium motion-press',
-                        selected
-                          ? 'text-foreground'
-                          : 'text-muted-foreground hover:text-foreground',
-                      )}
-                    >
-                      <span>{item.label}</span>
-                      {selected && (
-                        <motion.span
-                          layoutId="project-tab-underline"
-                          transition={SPRING_SNAPPY}
-                          aria-hidden="true"
-                          className="absolute right-0 bottom-0 left-0 h-0.5 rounded-pill bg-foreground"
-                        />
-                      )}
-                    </button>
-                  )
-                })}
-              </div>
-
               {statusNote && (
-                <p role="status" className="pb-2 text-xs text-success">
+                <p role="status" className="text-xs text-success">
                   {statusNote}
                 </p>
               )}
               {error && (
-                <p role="alert" className="pb-2 text-xs text-danger">
+                <p role="alert" className="text-xs text-danger">
                   {error}
                 </p>
               )}
             </header>
 
-            <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
-              <AnimatePresence mode="wait" initial={false}>
-                <motion.div
-                  key={tab}
-                  variants={viewFadeVariants}
-                  initial="initial"
-                  animate="animate"
-                  exit="exit"
-                >
-                  {tab === 'conversations' && (
-                <div className="flex flex-col gap-3">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <div className="min-w-52 flex-1">
-                      <Select<string>
-                        aria-label="选择要移入的会话"
-                        value={convToMoveIn}
-                        onChange={setConvToMoveIn}
-                        placeholder={
-                          availableConversationsToAdd.length === 0
-                            ? '没有其他可移入的会话'
-                            : '选择已有会话移入本项目…'
-                        }
-                        disabled={availableConversationsToAdd.length === 0}
-                        options={availableConversationsToAdd.map((c) => ({
-                          value: c.id,
-                          label: c.title,
-                          description: c.projectId ? '将从原项目迁移' : '独立会话',
-                        }))}
-                        variant="compact"
-                        menuWidth="auto"
-                      />
+            <div className="flex min-h-0 flex-1 flex-col">
+              {projects.length === 0 ? (
+                loadingList ? (
+                  <div className="flex flex-1 items-center justify-center py-16">
+                    <p className="text-sm text-muted-foreground">正在加载…</p>
+                  </div>
+                ) : (
+                  <div className="flex flex-1 flex-col items-center justify-center gap-4 py-16 text-center">
+                    <span className="inline-flex rounded-panel border border-border/60 bg-tonal/65 p-4 text-muted-foreground">
+                      <FolderSimpleIcon className="h-(--icon-xl) w-(--icon-xl)" aria-hidden="true" />
+                    </span>
+                    <div className="flex max-w-sm flex-col gap-1.5">
+                      <h2 className="text-module text-foreground">暂无项目</h2>
+                      <p className="text-sm text-muted-foreground">
+                        创建项目，将相关的会话、上下文与作品集中管理
+                      </p>
                     </div>
                     <button
                       type="button"
-                      disabled={!convToMoveIn}
-                      onClick={() => void handleMoveConversation(convToMoveIn, detail.project.id)}
-                      className={buttonClass('tonal', 'sm')}
+                      onClick={() => setCreateOpen(true)}
+                      className={buttonClass('primary', 'md', 'mt-1')}
                     >
-                      移入项目
+                      <PlusIcon weight="bold" className={iconSize.xs} aria-hidden="true" />
+                      <span>新建第一个项目</span>
                     </button>
                   </div>
-
-                  {detail.conversations.length === 0 ? (
-                    <p className="py-8 text-sm text-muted-foreground">本项目暂无会话。</p>
-                  ) : (
-                    <ul className="divide-y divide-border">
-                      {detail.conversations.map((conv) => (
-                        <li
-                          key={conv.id}
-                          className="flex flex-wrap items-center justify-between gap-2 py-2.5"
+                )
+              ) : (
+                <ul className="grid grid-cols-[repeat(auto-fill,minmax(260px,1fr))] gap-4">
+                  {projects.map((summary) => {
+                    const { project } = summary
+                    const isDup = duplicateNames.has(project.name)
+                    const menuOpen = cardMenuProjectId === project.id
+                    return (
+                      <li
+                        key={project.id}
+                        className="group relative flex flex-col justify-between gap-4 rounded-panel border border-border/75 bg-surface p-4 shadow-soft transition-colors hover:border-border-control/45 hover:bg-surface-hover focus-within:border-border-control/45"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedId(project.id)
+                            setCardMenuProjectId(null)
+                            setMoreMenuOpen(false)
+                            setHistoryOpen(false)
+                            setStatusNote(null)
+                          }}
+                          className="flex min-w-0 flex-1 flex-col text-left outline-none after:absolute after:inset-0 after:rounded-panel"
                         >
-                          <div className="flex min-w-0 items-center gap-2">
-                            <ChatCircleIcon className={cn(iconSize.sm, 'shrink-0 text-muted-foreground')} aria-hidden="true" />
-                            <span className="truncate text-sm text-foreground">{conv.title}</span>
-                            <span className="text-xs text-muted-foreground">
-                              {formatShortTimestamp(conv.updatedAt)}
+                          <div className="flex min-w-0 items-center gap-3 pr-8">
+                            <span className="artifact-card-badge flex shrink-0 items-center justify-center rounded-popover bg-tonal text-foreground">
+                              <ProjectIcon name={project.icon} className={iconSize.sm} />
                             </span>
-                          </div>
-                          <div className="flex shrink-0 items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => void handleMoveConversation(conv.id, null)}
-                              className={buttonClass('ghost', 'sm')}
-                            >
-                              移出为独立
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => onOpenConversation(conv.id)}
-                              className={buttonClass('tonal', 'sm')}
-                            >
-                              <ArrowSquareOutIcon className={iconSize.xs} aria-hidden="true" />
-                              <span>打开</span>
-                            </button>
-                          </div>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
-              )}
-
-              {tab === 'artifacts' && (
-                <div>
-                  {detail.artifacts.length === 0 ? (
-                    <p className="py-8 text-sm text-muted-foreground">暂无作品</p>
-                  ) : (
-                    <ul className="divide-y divide-border">
-                      {detail.artifacts.map((art) => (
-                        <li
-                          key={art.artifactId}
-                          className="flex flex-wrap items-center justify-between gap-2 py-2.5"
-                        >
-                          <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <FileTextIcon className={cn(iconSize.sm, 'shrink-0 text-muted-foreground')} aria-hidden="true" />
-                              <span className="truncate text-sm font-medium text-foreground">
-                                {art.title}
-                              </span>
-                              <span className="inline-flex items-center rounded-control bg-tonal px-1.5 py-0.5 text-xs text-muted-foreground">
-                                {artifactTypeLabel(art.type)}
-                              </span>
-                            </div>
-                            <p className="mt-0.5 text-xs text-muted-foreground">
-                              {art.conversationTitle} · {formatShortTimestamp(art.updatedAt)}
-                            </p>
-                          </div>
-                          <div className="flex shrink-0 items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setCopyTarget({
-                                  artifactId: art.artifactId,
-                                  versionId: art.currentVersionId,
-                                  versionNumber: art.versionCount,
-                                  title: art.title,
-                                  sourceConversationId: art.conversationId,
-                                  sourceConversationTitle: art.conversationTitle,
-                                  sourceProjectName: detail.project.name,
-                                })
-                              }
-                              className={buttonClass('ghost', 'sm')}
-                            >
-                              <CopyIcon className={iconSize.xs} aria-hidden="true" />
-                              <span>复制</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                onOpenArtifact(
-                                  art.conversationId,
-                                  art.artifactId,
-                                  art.currentVersionId,
-                                )
-                              }
-                              className={buttonClass('tonal', 'sm')}
-                            >
-                              <ArrowSquareOutIcon className={iconSize.xs} aria-hidden="true" />
-                              <span>打开</span>
-                            </button>
-                          </div>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
-              )}
-
-              {tab === 'assets' && (
-                <div className="flex flex-col gap-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <p className="text-xs text-muted-foreground">
-                      开启「用于对话」的资料仅在本项目会话中发送
-                    </p>
-                    <button
-                      type="button"
-                      disabled={importingAsset}
-                      onClick={() => assetInputRef.current?.click()}
-                      className={buttonClass('tonal', 'sm')}
-                    >
-                      <PlusIcon className={iconSize.xs} aria-hidden="true" />
-                      <span>{importingAsset ? '导入中…' : '添加资料'}</span>
-                    </button>
-                    <input
-                      ref={assetInputRef}
-                      type="file"
-                      multiple
-                      accept={ACCEPTED_INPUT_EXTENSIONS}
-                      className="hidden"
-                      onChange={(e) => {
-                        const list = e.currentTarget.files ? Array.from(e.currentTarget.files) : []
-                        e.currentTarget.value = ''
-                        if (list.length > 0) void handleImportAssets(list)
-                      }}
-                    />
-                  </div>
-                  <ProjectAssetList
-                    bindings={detail.assets}
-                    loading={loadingDetail}
-                    onToggleContext={(assetId, selected) =>
-                      void handleToggleAssetContext(assetId, selected)
-                    }
-                    onDetach={(binding) =>
-                      setDetachAssetId({ id: binding.asset.id, name: binding.displayName })
-                    }
-                  />
-                </div>
-              )}
-
-              {tab === 'instructions' && (
-                <div className="flex flex-col gap-5">
-                  <section aria-label="项目风格" className="flex flex-col gap-3">
-                    <div className="settings-card">
-                      <PreferenceRow
-                        title="项目风格"
-                        description="仅作用于本项目内的会话，覆盖全局风格设置"
-                      >
-                        <Select<string>
-                          id="project-style-override"
-                          aria-label="项目风格"
-                          disabled={savingStyle}
-                          value={projectStyleSelectValue}
-                          onChange={handleProjectStyleSelect}
-                          groups={projectStyleGroups}
-                          variant="field"
-                          menuWidth="auto"
-                          align="end"
-                          className="w-52"
-                        />
-                      </PreferenceRow>
-                    </div>
-
-                    {detail.project.styleOverride?.mode === 'pack' && (() => {
-                      const resolved = resolveProjectStyleConfig(
-                        detail.project.styleOverride,
-                        globalStyleProfile,
-                        customStylePacks,
-                      )
-                      const tags = describeStyleConfigTags(resolved.config)
-                      return (
-                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-border bg-tonal/45 px-3 py-2 text-xs">
-                          <div className="min-w-0 flex-1 text-muted-foreground">
-                            <span>{tags.length > 0 ? tags.join(' · ') : '默认平衡'}</span>
-                            {resolved.config.extraNote.trim() && (
-                              <p className="mt-1 truncate text-muted-foreground">
-                                补充说明：{resolved.config.extraNote.trim()}
-                              </p>
-                            )}
-                          </div>
-                          <button
-                            type="button"
-                            disabled={savingStyle}
-                            onClick={() => handleProjectStyleSelect('custom')}
-                            className={buttonClass('ghost', 'sm')}
-                          >
-                            改为自定义微调
-                          </button>
-                        </div>
-                      )
-                    })()}
-
-                    {detail.project.styleOverride?.mode === 'custom' && (
-                      <div className="flex flex-col gap-3">
-                        <StyleConfigFields
-                          config={customStyleDraft ?? detail.project.styleOverride.config}
-                          onChange={handleProjectCustomConfigChange}
-                          idPrefix="project-style"
-                          showExtraNote
-                        />
-                        <div className="flex justify-end">
-                          <button
-                            type="button"
-                            disabled={savingStyle}
-                            onClick={() => handleProjectStyleSelect('inherit')}
-                            className={buttonClass('ghost', 'sm')}
-                          >
-                            恢复继承全局
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </section>
-
-                  <div className="flex flex-col gap-4 border-t border-border pt-4">
-                  <Field label="项目指令" htmlFor="project-instructions-editor">
-                    <textarea
-                      id="project-instructions-editor"
-                      value={instructionDraft}
-                      onChange={(e) => setInstructionDraft(e.target.value)}
-                      maxLength={64_000}
-                      rows={6}
-                      placeholder="输入仅适用于本项目的指令"
-                      className={cn(inputClass, 'h-auto resize-y py-2 select-text')}
-                    />
-                  </Field>
-                  <div className="flex justify-end">
-                    <button
-                      type="button"
-                      disabled={savingInstructions}
-                      onClick={() => void handleSaveInstructions()}
-                      className={buttonClass('primary', 'sm')}
-                    >
-                      {savingInstructions ? '保存中…' : '保存'}
-                    </button>
-                  </div>
-
-                  {detail.instructionHistory.length > 0 && (
-                    <div className="border-t border-border pt-3">
-                      <button
-                        type="button"
-                        onClick={() => setHistoryOpen((prev) => !prev)}
-                        aria-expanded={historyOpen}
-                        className="inline-flex items-center gap-1 text-xs text-muted-foreground motion-press hover:text-foreground"
-                      >
-                        {historyOpen ? (
-                          <CaretDownIcon className={iconSize.xs} aria-hidden="true" />
-                        ) : (
-                          <CaretRightIcon className={iconSize.xs} aria-hidden="true" />
-                        )}
-                        <span>历史记录</span>
-                      </button>
-                      {historyOpen && (
-                        <ul className="mt-2 divide-y divide-border">
-                          {detail.instructionHistory.map((rev) => (
-                            <li key={rev.id} className="py-2.5">
-                              <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                                <span>{formatShortTimestamp(rev.createdAt)}</span>
-                                {rev.id === detail.project.currentInstructionRevisionId && (
-                                  <span className="inline-flex items-center rounded-control bg-info-soft px-1.5 py-0.5 text-xs font-medium text-info">
-                                    当前
+                            <div className="flex min-w-0 flex-1 flex-col gap-1">
+                              <div className="flex min-w-0 items-center gap-1.5">
+                                <span className="truncate text-sm font-medium text-foreground select-text">
+                                  {project.name}
+                                </span>
+                                {isDup && (
+                                  <span className="shrink-0 font-mono text-xs text-muted-foreground">
+                                    #{shortProjectId(project.id)}
                                   </span>
                                 )}
+                                {project.archived && (
+                                  <Badge variant="warning" className="shrink-0">
+                                    已归档
+                                  </Badge>
+                                )}
                               </div>
-                              <p className="mt-1 whitespace-pre-wrap text-xs text-foreground select-text">
-                                {rev.content || '（空指令）'}
-                              </p>
-                            </li>
-                          ))}
-                        </ul>
-                      )}
-                    </div>
-                  )}
-                  </div>
-                </div>
+                            </div>
+                          </div>
+                          {project.description && (
+                            <p className="mt-3 line-clamp-2 text-xs text-muted-foreground select-text">
+                              {project.description}
+                            </p>
+                          )}
+                        </button>
+
+                        <div
+                          ref={menuOpen ? activeCardMenuRef : undefined}
+                          data-visible={menuOpen ? 'true' : undefined}
+                          className="row-hover-actions absolute top-3 right-3 z-10"
+                        >
+                          <button
+                            type="button"
+                            aria-label={`项目「${project.name}」操作`}
+                            aria-haspopup="menu"
+                            aria-expanded={menuOpen}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              setCardMenuProjectId((prev) =>
+                                prev === project.id ? null : project.id,
+                              )
+                            }}
+                            className={cn(
+                              'inline-flex items-center justify-center rounded-control text-muted-foreground motion-press hover:bg-tonal-hover hover:text-foreground',
+                              controlSquare.xs,
+                            )}
+                          >
+                            <DotsThreeIcon weight="bold" className={iconSize.sm} aria-hidden="true" />
+                          </button>
+                          <AnimatedPopoverMenu
+                            open={menuOpen}
+                            placement="bottom"
+                            role="menu"
+                            aria-label={`项目「${project.name}」操作`}
+                            className={cn(FLOATING_MENU_PANEL, 'absolute right-0 z-dropdown mt-1 w-40')}
+                          >
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                setCardMenuProjectId(null)
+                                setEditingProject(project)
+                              }}
+                              className={cn(MENU_OPTION_BASE, MENU_OPTION_IDLE, 'hover:bg-tonal-hover')}
+                            >
+                              <PencilSimpleIcon className={iconSize.sm} aria-hidden="true" />
+                              <span>重命名</span>
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                setCardMenuProjectId(null)
+                                void handleToggleArchived(project)
+                              }}
+                              className={cn(MENU_OPTION_BASE, MENU_OPTION_IDLE, 'hover:bg-tonal-hover')}
+                            >
+                              <ArchiveIcon className={iconSize.sm} aria-hidden="true" />
+                              <span>{project.archived ? '取消归档' : '归档'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                setCardMenuProjectId(null)
+                                void handleRequestDelete(project.id)
+                              }}
+                              className={cn(MENU_OPTION_BASE, 'text-danger hover:bg-danger-soft')}
+                            >
+                              <TrashIcon className={iconSize.sm} aria-hidden="true" />
+                              <span>删除项目</span>
+                            </button>
+                          </AnimatedPopoverMenu>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2 border-t border-border/50 pt-3 text-xs text-muted-foreground">
+                          <span className="truncate">
+                            {summary.conversationCount} 个会话 · {summary.artifactCount} 件作品
+                          </span>
+                          <span className="shrink-0 tabular-nums">
+                            {formatShortTimestamp(project.updatedAt)}
+                          </span>
+                        </div>
+                      </li>
+                    )
+                  })}
+                </ul>
               )}
-                </motion.div>
-              </AnimatePresence>
             </div>
           </>
+        ) : (
+          <>
+            <div className="shrink-0 pb-4">
+              <button
+                type="button"
+                onClick={handleBackToList}
+                className={cn(buttonClass('ghost', 'sm'), '-ml-2.5')}
+              >
+                <ArrowLeftIcon className={iconSize.sm} aria-hidden="true" />
+                <span>返回项目列表</span>
+              </button>
+            </div>
+
+            {!detail ? (
+              <div className="flex flex-1 flex-col items-center justify-center gap-3 py-16 text-center">
+                <p className="text-sm text-muted-foreground">
+                  {loadingDetail ? '正在加载…' : '未能加载该项目'}
+                </p>
+                {error && (
+                  <p role="alert" className="text-xs text-danger">
+                    {error}
+                  </p>
+                )}
+                {!loadingDetail && (
+                  <button
+                    type="button"
+                    onClick={handleBackToList}
+                    className={buttonClass('tonal', 'sm')}
+                  >
+                    返回项目列表
+                  </button>
+                )}
+              </div>
+            ) : (
+              <>
+                <header className="flex shrink-0 flex-col gap-4 border-b border-border/70">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="flex min-w-0 flex-1 items-start gap-3">
+                      <span className="artifact-card-badge mt-0.5 flex shrink-0 items-center justify-center rounded-popover bg-tonal text-foreground">
+                        <ProjectIcon name={detail.project.icon} className={iconSize.md} />
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h1 className="truncate text-section text-foreground">
+                            {detail.project.name}
+                          </h1>
+                          {detail.project.archived && <Badge variant="warning">已归档</Badge>}
+                        </div>
+                        {detail.project.description && (
+                          <p className="mt-1 text-xs text-muted-foreground select-text">
+                            {detail.project.description}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={creatingConversation}
+                        onClick={() => void handleCreateConversation()}
+                        className={buttonClass('primary', 'sm')}
+                      >
+                        <PlusIcon weight="bold" className={iconSize.xs} aria-hidden="true" />
+                        <span>{creatingConversation ? '创建中…' : '新建会话'}</span>
+                      </button>
+                      <div ref={moreMenuRef} className="relative">
+                        <button
+                          type="button"
+                          aria-label="项目操作"
+                          aria-haspopup="menu"
+                          aria-expanded={moreMenuOpen}
+                          onClick={() => setMoreMenuOpen((prev) => !prev)}
+                          className={cn(
+                            'inline-flex items-center justify-center rounded-control text-muted-foreground motion-press hover:bg-tonal-hover hover:text-foreground',
+                            controlSquare.sm,
+                          )}
+                        >
+                          <DotsThreeIcon weight="bold" className={iconSize.md} aria-hidden="true" />
+                        </button>
+                        <AnimatedPopoverMenu
+                          open={moreMenuOpen}
+                          placement="bottom"
+                          role="menu"
+                          aria-label="项目操作"
+                          className={cn(FLOATING_MENU_PANEL, 'absolute right-0 z-dropdown mt-1 w-40')}
+                        >
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setMoreMenuOpen(false)
+                              setEditingProject(detail.project)
+                            }}
+                            className={cn(MENU_OPTION_BASE, MENU_OPTION_IDLE, 'hover:bg-tonal-hover')}
+                          >
+                            <PencilSimpleIcon className={iconSize.sm} aria-hidden="true" />
+                            <span>重命名</span>
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setMoreMenuOpen(false)
+                              void handleToggleArchived(detail.project)
+                            }}
+                            className={cn(MENU_OPTION_BASE, MENU_OPTION_IDLE, 'hover:bg-tonal-hover')}
+                          >
+                            <ArchiveIcon className={iconSize.sm} aria-hidden="true" />
+                            <span>{detail.project.archived ? '取消归档' : '归档'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setMoreMenuOpen(false)
+                              void handleRequestDelete(detail.project.id)
+                            }}
+                            className={cn(MENU_OPTION_BASE, 'text-danger hover:bg-danger-soft')}
+                          >
+                            <TrashIcon className={iconSize.sm} aria-hidden="true" />
+                            <span>删除项目</span>
+                          </button>
+                        </AnimatedPopoverMenu>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div
+                    role="tablist"
+                    aria-label="项目内容视图"
+                    className="-mb-px flex items-center gap-5"
+                  >
+                    {(
+                      [
+                        { value: 'conversations', label: '会话' },
+                        { value: 'artifacts', label: '作品' },
+                        { value: 'assets', label: '资料' },
+                        { value: 'instructions', label: '指令与风格' },
+                      ] as const
+                    ).map((item) => {
+                      const selected = tab === item.value
+                      return (
+                        <button
+                          key={item.value}
+                          type="button"
+                          role="tab"
+                          aria-selected={selected}
+                          onClick={() => setTab(item.value)}
+                          className={cn(
+                            'relative pb-2.5 text-sm font-medium motion-press',
+                            selected
+                              ? 'text-foreground'
+                              : 'text-muted-foreground hover:text-foreground',
+                          )}
+                        >
+                          <span>{item.label}</span>
+                          {selected && (
+                            <motion.span
+                              layoutId="project-tab-underline"
+                              transition={SPRING_SNAPPY}
+                              aria-hidden="true"
+                              className="absolute right-0 bottom-0 left-0 h-0.5 rounded-pill bg-foreground"
+                            />
+                          )}
+                        </button>
+                      )
+                    })}
+                  </div>
+
+                  {statusNote && (
+                    <p role="status" className="pb-2 text-xs text-success">
+                      {statusNote}
+                    </p>
+                  )}
+                  {error && (
+                    <p role="alert" className="pb-2 text-xs text-danger">
+                      {error}
+                    </p>
+                  )}
+                </header>
+
+                <div className="min-h-0 flex-1 pt-5">
+                  <AnimatePresence mode="wait" initial={false}>
+                    <motion.div
+                      key={tab}
+                      variants={viewFadeVariants}
+                      initial="initial"
+                      animate="animate"
+                      exit="exit"
+                    >
+                      {tab === 'conversations' && (
+                        <div className="flex flex-col gap-4">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <div className="min-w-52 flex-1">
+                              <Select<string>
+                                aria-label="选择要移入的会话"
+                                value={convToMoveIn}
+                                onChange={setConvToMoveIn}
+                                placeholder={
+                                  availableConversationsToAdd.length === 0
+                                    ? '没有其他可移入的会话'
+                                    : '选择已有会话移入本项目…'
+                                }
+                                disabled={availableConversationsToAdd.length === 0}
+                                options={availableConversationsToAdd.map((c) => ({
+                                  value: c.id,
+                                  label: c.title,
+                                  description: c.projectId ? '将从原项目迁移' : '独立会话',
+                                }))}
+                                variant="compact"
+                                menuWidth="auto"
+                                className="h-(--control-toolbar) w-full rounded-popover border-border/80 bg-surface px-3 text-xs font-medium"
+                              />
+                            </div>
+                            <button
+                              type="button"
+                              disabled={!convToMoveIn}
+                              onClick={() =>
+                                void handleMoveConversation(convToMoveIn, detail.project.id)
+                              }
+                              className={buttonClass('tonal', 'sm', 'h-(--control-toolbar) rounded-popover')}
+                            >
+                              移入项目
+                            </button>
+                          </div>
+
+                          {detail.conversations.length === 0 ? (
+                            <p className="py-12 text-center text-sm text-muted-foreground">
+                              本项目暂无会话。
+                            </p>
+                          ) : (
+                            <ul className="flex flex-col gap-1">
+                              {detail.conversations.map((conv) => (
+                                <li
+                                  key={conv.id}
+                                  className="group relative flex items-center justify-between gap-3 rounded-card px-3.5 py-3 transition-colors hover:bg-tonal/65 focus-within:bg-tonal/65"
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpenConversation(conv.id)}
+                                    className="flex min-w-0 flex-1 items-center gap-3 text-left outline-none after:absolute after:inset-0 after:rounded-card"
+                                  >
+                                    <span className="artifact-card-badge flex shrink-0 items-center justify-center rounded-popover bg-tonal text-muted-foreground transition-colors group-hover:bg-surface group-hover:text-foreground">
+                                      <ChatCircleIcon className={iconSize.sm} aria-hidden="true" />
+                                    </span>
+                                    <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                                      <span className="truncate text-sm font-medium text-foreground">
+                                        {conv.title}
+                                      </span>
+                                      <span className="text-xs text-muted-foreground tabular-nums">
+                                        {formatShortTimestamp(conv.updatedAt)}
+                                      </span>
+                                    </span>
+                                  </button>
+                                  <div className="row-hover-actions relative z-10 flex shrink-0 items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleMoveConversation(conv.id, null)}
+                                      className={cn(buttonClass('ghost', 'sm'), 'hover:bg-surface')}
+                                    >
+                                      移出为独立
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => onOpenConversation(conv.id)}
+                                      className={buttonClass('tonal', 'sm')}
+                                    >
+                                      <ArrowSquareOutIcon className={iconSize.xs} aria-hidden="true" />
+                                      <span>打开</span>
+                                    </button>
+                                  </div>
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      )}
+
+                      {tab === 'artifacts' && (
+                        <div>
+                          {detail.artifacts.length === 0 ? (
+                            <p className="py-12 text-center text-sm text-muted-foreground">
+                              暂无作品
+                            </p>
+                          ) : (
+                            <ul className="flex flex-col gap-1">
+                              {detail.artifacts.map((art) => (
+                                <li
+                                  key={art.artifactId}
+                                  className="group relative flex items-center justify-between gap-3 rounded-card px-3.5 py-3 transition-colors hover:bg-tonal/65 focus-within:bg-tonal/65"
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onOpenArtifact(
+                                        art.conversationId,
+                                        art.artifactId,
+                                        art.currentVersionId,
+                                      )
+                                    }
+                                    className="flex min-w-0 flex-1 items-center gap-3 text-left outline-none after:absolute after:inset-0 after:rounded-card"
+                                  >
+                                    <span className="artifact-card-badge flex shrink-0 items-center justify-center rounded-popover bg-tonal text-muted-foreground transition-colors group-hover:bg-surface group-hover:text-foreground">
+                                      <ArtifactTypeGlyph type={art.type} className={iconSize.sm} />
+                                    </span>
+                                    <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                                      <span className="flex min-w-0 items-center gap-2">
+                                        <span className="truncate text-sm font-medium text-foreground">
+                                          {art.title}
+                                        </span>
+                                        <Badge variant="neutral" className="shrink-0">
+                                          {artifactTypeLabel(art.type)}
+                                        </Badge>
+                                      </span>
+                                      <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+                                        <span className="truncate">{art.conversationTitle}</span>
+                                        <span aria-hidden="true">·</span>
+                                        <span className="shrink-0 tabular-nums">
+                                          {formatShortTimestamp(art.updatedAt)}
+                                        </span>
+                                      </span>
+                                    </span>
+                                  </button>
+                                  <div className="row-hover-actions relative z-10 flex shrink-0 items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setCopyTarget({
+                                          artifactId: art.artifactId,
+                                          versionId: art.currentVersionId,
+                                          versionNumber: art.versionCount,
+                                          title: art.title,
+                                          sourceConversationId: art.conversationId,
+                                          sourceConversationTitle: art.conversationTitle,
+                                          sourceProjectName: detail.project.name,
+                                        })
+                                      }
+                                      className={cn(buttonClass('ghost', 'sm'), 'hover:bg-surface')}
+                                    >
+                                      <CopyIcon className={iconSize.xs} aria-hidden="true" />
+                                      <span>复制</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onOpenArtifact(
+                                          art.conversationId,
+                                          art.artifactId,
+                                          art.currentVersionId,
+                                        )
+                                      }
+                                      className={buttonClass('tonal', 'sm')}
+                                    >
+                                      <ArrowSquareOutIcon className={iconSize.xs} aria-hidden="true" />
+                                      <span>打开</span>
+                                    </button>
+                                  </div>
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      )}
+
+                      {tab === 'assets' && (
+                        <div className="flex flex-col gap-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <p className="text-xs text-muted-foreground">
+                              开启「用于对话」的资料仅在本项目会话中发送
+                            </p>
+                            <button
+                              type="button"
+                              disabled={importingAsset}
+                              onClick={() => assetInputRef.current?.click()}
+                              className={buttonClass('tonal', 'sm')}
+                            >
+                              <PlusIcon className={iconSize.xs} aria-hidden="true" />
+                              <span>{importingAsset ? '导入中…' : '添加资料'}</span>
+                            </button>
+                            <input
+                              ref={assetInputRef}
+                              type="file"
+                              multiple
+                              accept={ACCEPTED_INPUT_EXTENSIONS}
+                              className="hidden"
+                              onChange={(e) => {
+                                const list = e.currentTarget.files
+                                  ? Array.from(e.currentTarget.files)
+                                  : []
+                                e.currentTarget.value = ''
+                                if (list.length > 0) void handleImportAssets(list)
+                              }}
+                            />
+                          </div>
+                          <ProjectAssetList
+                            bindings={detail.assets}
+                            loading={loadingDetail}
+                            onToggleContext={(assetId, selected) =>
+                              void handleToggleAssetContext(assetId, selected)
+                            }
+                            onDetach={(binding) =>
+                              setDetachAssetId({
+                                id: binding.asset.id,
+                                name: binding.displayName,
+                              })
+                            }
+                          />
+                        </div>
+                      )}
+
+                      {tab === 'instructions' && (
+                        <div className="flex flex-col gap-5">
+                          <section aria-label="项目风格" className="flex flex-col gap-3">
+                            <div className="settings-card">
+                              <PreferenceRow
+                                title="项目风格"
+                                description="仅作用于本项目内的会话，覆盖全局风格设置"
+                              >
+                                <Select<string>
+                                  id="project-style-override"
+                                  aria-label="项目风格"
+                                  disabled={savingStyle}
+                                  value={projectStyleSelectValue}
+                                  onChange={handleProjectStyleSelect}
+                                  groups={projectStyleGroups}
+                                  variant="field"
+                                  menuWidth="auto"
+                                  align="end"
+                                  className="w-52"
+                                />
+                              </PreferenceRow>
+                            </div>
+
+                            {detail.project.styleOverride?.mode === 'pack' &&
+                              (() => {
+                                const resolved = resolveProjectStyleConfig(
+                                  detail.project.styleOverride,
+                                  globalStyleProfile,
+                                  customStylePacks,
+                                )
+                                const tags = describeStyleConfigTags(resolved.config)
+                                return (
+                                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-border bg-tonal/45 px-3 py-2 text-xs">
+                                    <div className="min-w-0 flex-1 text-muted-foreground">
+                                      <span>{tags.length > 0 ? tags.join(' · ') : '默认平衡'}</span>
+                                      {resolved.config.extraNote.trim() && (
+                                        <p className="mt-1 truncate text-muted-foreground">
+                                          补充说明：{resolved.config.extraNote.trim()}
+                                        </p>
+                                      )}
+                                    </div>
+                                    <button
+                                      type="button"
+                                      disabled={savingStyle}
+                                      onClick={() => handleProjectStyleSelect('custom')}
+                                      className={buttonClass('ghost', 'sm')}
+                                    >
+                                      改为自定义微调
+                                    </button>
+                                  </div>
+                                )
+                              })()}
+
+                            {detail.project.styleOverride?.mode === 'custom' && (
+                              <div className="flex flex-col gap-3">
+                                <StyleConfigFields
+                                  config={customStyleDraft ?? detail.project.styleOverride.config}
+                                  onChange={handleProjectCustomConfigChange}
+                                  idPrefix="project-style"
+                                  showExtraNote
+                                />
+                                <div className="flex justify-end">
+                                  <button
+                                    type="button"
+                                    disabled={savingStyle}
+                                    onClick={() => handleProjectStyleSelect('inherit')}
+                                    className={buttonClass('ghost', 'sm')}
+                                  >
+                                    恢复继承全局
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </section>
+
+                          <div className="flex flex-col gap-4 border-t border-border pt-4">
+                            <Field label="项目指令" htmlFor="project-instructions-editor">
+                              <textarea
+                                id="project-instructions-editor"
+                                value={instructionDraft}
+                                onChange={(e) => setInstructionDraft(e.target.value)}
+                                maxLength={64_000}
+                                rows={6}
+                                placeholder="输入仅适用于本项目的指令"
+                                className={cn(inputClass, 'h-auto resize-y py-2 select-text')}
+                              />
+                            </Field>
+                            <div className="flex justify-end">
+                              <button
+                                type="button"
+                                disabled={savingInstructions}
+                                onClick={() => void handleSaveInstructions()}
+                                className={buttonClass('primary', 'sm')}
+                              >
+                                {savingInstructions ? '保存中…' : '保存'}
+                              </button>
+                            </div>
+
+                            {detail.instructionHistory.length > 0 && (
+                              <div className="border-t border-border pt-3">
+                                <button
+                                  type="button"
+                                  onClick={() => setHistoryOpen((prev) => !prev)}
+                                  aria-expanded={historyOpen}
+                                  className="inline-flex items-center gap-1 text-xs text-muted-foreground motion-press hover:text-foreground"
+                                >
+                                  {historyOpen ? (
+                                    <CaretDownIcon className={iconSize.xs} aria-hidden="true" />
+                                  ) : (
+                                    <CaretRightIcon className={iconSize.xs} aria-hidden="true" />
+                                  )}
+                                  <span>历史记录</span>
+                                </button>
+                                {historyOpen && (
+                                  <ul className="mt-2 divide-y divide-border">
+                                    {detail.instructionHistory.map((rev) => (
+                                      <li key={rev.id} className="py-2.5">
+                                        <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                                          <span>{formatShortTimestamp(rev.createdAt)}</span>
+                                          {rev.id === detail.project.currentInstructionRevisionId && (
+                                            <span className="inline-flex items-center rounded-control bg-info-soft px-1.5 py-0.5 text-xs font-medium text-info">
+                                              当前
+                                            </span>
+                                          )}
+                                        </div>
+                                        <p className="mt-1 whitespace-pre-wrap text-xs text-foreground select-text">
+                                          {rev.content || '（空指令）'}
+                                        </p>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </motion.div>
+                  </AnimatePresence>
+                </div>
+              </>
+            )}
+          </>
         )}
-      </section>
+      </div>
 
       <ProjectFormDialog
         open={createOpen}
@@ -1165,13 +1409,13 @@ export function ProjectsView({
       />
 
       <ProjectFormDialog
-        open={renameOpen && !!detail}
+        open={!!editingProject}
         mode="edit"
-        initialName={detail?.project.name ?? ''}
-        initialDescription={detail?.project.description ?? ''}
+        initialName={editingProject?.name ?? ''}
+        initialDescription={editingProject?.description ?? ''}
         initialInstructions=""
-        initialIcon={detail?.project.icon ?? 'folder'}
-        onCancel={() => setRenameOpen(false)}
+        initialIcon={editingProject?.icon ?? 'folder'}
+        onCancel={() => setEditingProject(null)}
         onSubmit={(name, desc, _instructions, icon) => handleRename(name, desc, icon)}
       />
 
@@ -1208,7 +1452,7 @@ export function ProjectsView({
         onCancel={() => setCopyTarget(null)}
         onConfirm={handleCopyArtifact}
       />
-    </div>
+    </section>
   )
 }
 

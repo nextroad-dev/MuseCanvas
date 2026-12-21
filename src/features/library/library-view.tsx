@@ -2,15 +2,16 @@ import { useCallback, useEffect, useState } from 'react'
 import {
   ArrowClockwiseIcon,
   CopyIcon,
-  FileTextIcon,
   MagnifyingGlassIcon,
+  PaletteIcon,
   XIcon,
 } from '@/components/icons/muse'
 import { Badge } from '@/components/ui/badge'
-import { buttonClass, inputClass } from '@/components/ui/button'
+import { buttonClass } from '@/components/ui/button'
 import { SegmentedControl } from '@/components/ui/segmented-control'
 import { Select } from '@/components/ui/select'
 import { controlSquare, iconSize } from '@/components/ui/size'
+import { ArtifactTypeGlyph } from '@/features/artifact/icon-map'
 import { cn } from '@/lib/cn'
 import type {
   ArtifactType,
@@ -40,6 +41,9 @@ export interface LibraryViewProps {
 }
 
 const PAGE_SIZE = 40
+
+const TOOLBAR_SELECT_CLASS =
+  'h-(--control-toolbar) rounded-popover border-border/80 bg-surface px-3 text-xs font-medium hover:border-border-control/45 hover:bg-tonal/55 active:bg-tonal-active'
 
 export function LibraryView({
   conversations,
@@ -118,180 +122,206 @@ export function LibraryView({
     scope !== 'all' || typeFilter !== 'all' || timeRange !== 'all' || queryText.trim().length > 0
 
   return (
-    <section className="flex min-h-0 min-w-0 flex-1 flex-col bg-surface">
-      <header className="flex shrink-0 flex-col gap-3 border-b border-border px-5 py-4">
-        <div className="flex items-center justify-between gap-2">
-          <h1 className="text-subtitle text-foreground">作品库</h1>
-          <button
-            type="button"
-            onClick={() => void load(0, false)}
-            disabled={loading}
-            className={buttonClass('ghost', 'sm')}
-          >
-            <ArrowClockwiseIcon className={cn(iconSize.sm, loading && 'motion-spin')} aria-hidden="true" />
-            <span>刷新</span>
-          </button>
-        </div>
+    <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto bg-workspace-panel">
+      <div className="mx-auto flex min-h-full w-full max-w-workspace-wide flex-col px-7 py-8">
+        <header className="flex shrink-0 flex-col gap-5 pb-5">
+          <div className="flex items-center justify-between gap-3">
+            <h1 className="text-section text-foreground">作品库</h1>
+            <button
+              type="button"
+              onClick={() => void load(0, false)}
+              disabled={loading}
+              className={buttonClass('ghost', 'sm')}
+            >
+              <ArrowClockwiseIcon className={cn(iconSize.sm, loading && 'motion-spin')} aria-hidden="true" />
+              <span>刷新</span>
+            </button>
+          </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative min-w-44 flex-1">
-            <MagnifyingGlassIcon
-              className={cn(
-                iconSize.sm,
-                'pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted-foreground',
-              )}
-              aria-hidden="true"
-            />
-            <input
-              type="text"
-              role="searchbox"
-              value={queryText}
-              onChange={(e) => setQueryText(e.target.value)}
-              placeholder="筛选作品"
-              aria-label="筛选作品"
-              className={cn(inputClass, 'h-(--control-xs) pr-7 pl-8 text-xs select-text')}
-            />
-            {queryText && (
-              <button
-                type="button"
-                aria-label="清空筛选词"
-                onClick={() => setQueryText('')}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="relative w-full min-w-[260px] sm:w-72 md:w-80">
+              <MagnifyingGlassIcon
                 className={cn(
-                  'absolute top-1/2 right-0.5 inline-flex -translate-y-1/2 items-center justify-center rounded-control text-muted-foreground hover:bg-tonal-hover hover:text-foreground',
-                  controlSquare.xs,
+                  iconSize.sm,
+                  'pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-muted-foreground',
                 )}
-              >
-                <XIcon className={iconSize.xs} aria-hidden="true" />
-              </button>
-            )}
-          </div>
-          <SegmentedControl
-            aria-label="作品范围"
-            value={scope}
-            onChange={setScope}
-            options={[
-              { value: 'all', label: '全部' },
-              { value: 'project', label: '当前项目' },
-              { value: 'conversation', label: '当前会话' },
-            ]}
-          />
-          <div className="min-w-28">
-            <Select<LibraryTypeFilter>
-              aria-label="作品类型"
-              value={typeFilter}
-              onChange={setTypeFilter}
-              variant="compact"
-              menuWidth="auto"
-              options={[
-                { value: 'all', label: '全部类型' },
-                { value: 'markdown', label: 'Markdown' },
-                { value: 'code', label: '代码' },
-                { value: 'html', label: 'HTML' },
-                { value: 'svg', label: 'SVG' },
-                { value: 'chart', label: '图表' },
-                { value: 'composition', label: '组合页面' },
-              ]}
-            />
-          </div>
-          <div className="min-w-28">
-            <Select<TimeRangePreset>
-              aria-label="更新时间"
-              value={timeRange}
-              onChange={setTimeRange}
-              variant="compact"
-              menuWidth="auto"
-              align="end"
-              options={[
-                { value: 'all', label: '全部时间' },
-                { value: '24h', label: '最近 24 小时' },
-                { value: '7d', label: '最近 7 天' },
-                { value: '30d', label: '最近 30 天' },
-                { value: '90d', label: '最近 90 天' },
-              ]}
-            />
-          </div>
-        </div>
-
-        {statusNote && (
-          <p role="status" className="text-xs text-success">
-            {statusNote}
-          </p>
-        )}
-        {error && (
-          <p role="alert" className="text-xs text-danger">
-            {error}
-          </p>
-        )}
-      </header>
-
-      <div className="min-h-0 flex-1 overflow-y-auto px-5 py-2">
-        {items.length === 0 ? (
-          <p className="py-12 text-center text-sm text-muted-foreground">
-            {loading ? '正在加载…' : hasFilters ? '没有符合条件的作品' : '暂无作品'}
-          </p>
-        ) : (
-          <ul className="divide-y divide-border">
-            {items.map((item) => (
-              <li
-                key={item.artifactId}
-                className="flex items-center justify-between gap-3 py-2.5"
-              >
+                aria-hidden="true"
+              />
+              <input
+                type="text"
+                role="searchbox"
+                value={queryText}
+                onChange={(e) => setQueryText(e.target.value)}
+                placeholder="筛选作品"
+                aria-label="筛选作品"
+                className="h-(--control-toolbar) w-full rounded-popover border border-border/80 bg-surface pr-8 pl-9 text-xs text-foreground placeholder:text-muted-foreground transition-colors outline-none hover:border-border-control/45 focus:border-border-focus select-text"
+              />
+              {queryText && (
                 <button
                   type="button"
-                  onClick={() =>
-                    onOpenArtifact(item.conversationId, item.artifactId, item.currentVersionId)
-                  }
-                  className="group min-w-0 flex-1 rounded-control px-2 py-1 text-left motion-press hover:bg-tonal-hover"
+                  aria-label="清空筛选词"
+                  onClick={() => setQueryText('')}
+                  className={cn(
+                    'absolute top-1/2 right-1 inline-flex -translate-y-1/2 items-center justify-center rounded-control text-muted-foreground hover:bg-tonal-hover hover:text-foreground',
+                    controlSquare.xs,
+                  )}
                 >
-                  <div className="flex flex-wrap items-center gap-2">
-                    <FileTextIcon className={cn(iconSize.sm, 'shrink-0 text-muted-foreground')} aria-hidden="true" />
-                    <span className="truncate text-sm font-medium text-foreground select-text">
-                      {item.title}
-                    </span>
-                    <Badge variant="neutral">{artifactTypeLabel(item.type)}</Badge>
-                  </div>
-                  <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                    <span>{formatSourceOrigin(item.projectName, item.conversationTitle)}</span>
-                    <span>·</span>
-                    <span>{formatShortTimestamp(item.updatedAt)}</span>
-                  </div>
+                  <XIcon className={iconSize.xs} aria-hidden="true" />
                 </button>
-                <div className="flex shrink-0 items-center gap-1">
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <SegmentedControl
+                aria-label="作品范围"
+                size="toolbar"
+                value={scope}
+                onChange={setScope}
+                options={[
+                  { value: 'all', label: '全部' },
+                  { value: 'project', label: '当前项目' },
+                  { value: 'conversation', label: '当前会话' },
+                ]}
+              />
+              <div className="min-w-28">
+                <Select<LibraryTypeFilter>
+                  aria-label="作品类型"
+                  value={typeFilter}
+                  onChange={setTypeFilter}
+                  variant="compact"
+                  menuWidth="auto"
+                  className={TOOLBAR_SELECT_CLASS}
+                  options={[
+                    { value: 'all', label: '全部类型' },
+                    { value: 'markdown', label: 'Markdown' },
+                    { value: 'code', label: '代码' },
+                    { value: 'html', label: 'HTML' },
+                    { value: 'svg', label: 'SVG' },
+                    { value: 'chart', label: '图表' },
+                    { value: 'composition', label: '组合页面' },
+                  ]}
+                />
+              </div>
+              <div className="min-w-28">
+                <Select<TimeRangePreset>
+                  aria-label="更新时间"
+                  value={timeRange}
+                  onChange={setTimeRange}
+                  variant="compact"
+                  menuWidth="auto"
+                  align="end"
+                  className={TOOLBAR_SELECT_CLASS}
+                  options={[
+                    { value: 'all', label: '全部时间' },
+                    { value: '24h', label: '最近 24 小时' },
+                    { value: '7d', label: '最近 7 天' },
+                    { value: '30d', label: '最近 30 天' },
+                    { value: '90d', label: '最近 90 天' },
+                  ]}
+                />
+              </div>
+            </div>
+          </div>
+
+          {statusNote && (
+            <p role="status" className="text-xs text-success">
+              {statusNote}
+            </p>
+          )}
+          {error && (
+            <p role="alert" className="text-xs text-danger">
+              {error}
+            </p>
+          )}
+        </header>
+
+        <div className="flex min-h-0 flex-1 flex-col">
+          {items.length === 0 ? (
+            <div className="flex flex-1 flex-col items-center justify-center gap-2.5 py-16 text-center">
+              {!loading && (
+                <span className="inline-flex rounded-panel bg-tonal/70 p-3.5 text-muted-foreground">
+                  <PaletteIcon className={iconSize.lg} aria-hidden="true" />
+                </span>
+              )}
+              <p className="text-sm text-muted-foreground">
+                {loading ? '正在加载…' : hasFilters ? '没有符合条件的作品' : '暂无作品'}
+              </p>
+            </div>
+          ) : (
+            <ul className="flex flex-col gap-1">
+              {items.map((item) => (
+                <li
+                  key={item.artifactId}
+                  className="group relative flex items-center justify-between gap-3 rounded-card px-3.5 py-3 transition-colors hover:bg-tonal/65 focus-within:bg-tonal/65"
+                >
                   <button
                     type="button"
                     onClick={() =>
-                      setCopyTarget({
-                        artifactId: item.artifactId,
-                        versionId: item.currentVersionId,
-                        versionNumber: item.versionCount,
-                        title: item.title,
-                        sourceConversationId: item.conversationId,
-                        sourceConversationTitle: item.conversationTitle,
-                        sourceProjectName: item.projectName,
-                      })
+                      onOpenArtifact(item.conversationId, item.artifactId, item.currentVersionId)
                     }
-                    className={buttonClass('ghost', 'sm')}
+                    className="flex min-w-0 flex-1 items-center gap-3 text-left outline-none after:absolute after:inset-0 after:rounded-card"
                   >
-                    <CopyIcon className={iconSize.xs} aria-hidden="true" />
-                    <span>复制到会话…</span>
+                    <span className="artifact-card-badge flex shrink-0 items-center justify-center rounded-popover bg-tonal text-muted-foreground transition-colors group-hover:bg-surface group-hover:text-foreground">
+                      <ArtifactTypeGlyph type={item.type} className={iconSize.sm} />
+                    </span>
+                    <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                      <span className="flex min-w-0 items-center gap-2">
+                        <span className="truncate text-sm font-medium text-foreground select-text">
+                          {item.title}
+                        </span>
+                        <Badge variant="neutral" className="shrink-0">
+                          {artifactTypeLabel(item.type)}
+                        </Badge>
+                      </span>
+                      <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+                        <span className="truncate">
+                          {formatSourceOrigin(item.projectName, item.conversationTitle)}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="shrink-0 tabular-nums">
+                          {formatShortTimestamp(item.updatedAt)}
+                        </span>
+                      </span>
+                    </span>
                   </button>
-                </div>
-              </li>
-            ))}
-          </ul>
-        )}
-        {hasMore && (
-          <div className="flex justify-center py-4">
-            <button
-              type="button"
-              disabled={loading}
-              onClick={() => void load(items.length, true)}
-              className={buttonClass('tonal', 'sm')}
-            >
-              {loading ? '加载中…' : '加载更多'}
-            </button>
-          </div>
-        )}
+                  <div className="row-hover-actions relative z-10 flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCopyTarget({
+                          artifactId: item.artifactId,
+                          versionId: item.currentVersionId,
+                          versionNumber: item.versionCount,
+                          title: item.title,
+                          sourceConversationId: item.conversationId,
+                          sourceConversationTitle: item.conversationTitle,
+                          sourceProjectName: item.projectName,
+                        })
+                      }
+                      className={cn(buttonClass('ghost', 'sm'), 'hover:bg-surface')}
+                    >
+                      <CopyIcon className={iconSize.xs} aria-hidden="true" />
+                      <span>复制到会话…</span>
+                    </button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+
+          {hasMore && (
+            <div className="flex justify-center pt-5">
+              <button
+                type="button"
+                disabled={loading}
+                onClick={() => void load(items.length, true)}
+                className={buttonClass('tonal', 'sm')}
+              >
+                {loading ? '加载中…' : '加载更多'}
+              </button>
+            </div>
+          )}
+        </div>
       </div>
 
       <CopyArtifactDialog

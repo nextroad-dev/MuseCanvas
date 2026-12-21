@@ -1,16 +1,15 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowClockwiseIcon,
   ChatCircleIcon,
   CopyIcon,
   DotsThreeIcon,
-  FileTextIcon,
   MagnifyingGlassIcon,
   SlidersHorizontalIcon,
   XIcon,
 } from '@/components/icons/muse'
 import { Badge } from '@/components/ui/badge'
-import { buttonClass, inputClass } from '@/components/ui/button'
+import { buttonClass } from '@/components/ui/button'
 import { AnimatedPopoverMenu } from '@/components/ui/motion-primitives'
 import {
   FLOATING_MENU_PANEL,
@@ -19,6 +18,7 @@ import {
 } from '@/components/ui/selection-classes'
 import { controlSquare, iconSize } from '@/components/ui/size'
 import { Switch } from '@/components/ui/switch'
+import { ArtifactTypeGlyph } from '@/features/artifact/icon-map'
 import { cn } from '@/lib/cn'
 import type {
   ArtifactType,
@@ -31,10 +31,13 @@ import { CopyArtifactDialog, type CopyArtifactTarget } from './copy-artifact-dia
 import { defaultLibraryClient, type LibraryClient } from './library-client'
 import {
   artifactTypeLabel,
+  extractReadableSnippet,
   formatShortTimestamp,
   formatSourceOrigin,
+  groupSearchHits,
   highlightTextSegments,
   timeRangeStartMs,
+  type HighlightSegment,
   type TimeRangePreset,
 } from './search-helpers'
 
@@ -105,48 +108,20 @@ function isArtifactType(value: TypeFilterValue): value is ArtifactType {
   return value !== 'all' && value !== 'message' && value !== 'artifact'
 }
 
-function collectReadableJsonText(value: unknown, out: string[]): void {
-  if (out.length >= 6 || !value || typeof value !== 'object') return
-  if (Array.isArray(value)) {
-    for (const item of value) collectReadableJsonText(item, out)
-    return
-  }
-  const obj = value as Record<string, unknown>
-  for (const key of ['title', 'subtitle', 'label', 'text']) {
-    const v = obj[key]
-    if (typeof v === 'string' && v.trim()) {
-      const trimmed = v.trim()
-      if (!out.includes(trimmed)) out.push(trimmed)
-      if (out.length >= 6) return
-    }
-  }
-  for (const child of Object.values(obj)) {
-    if (child && typeof child === 'object') collectReadableJsonText(child, out)
-    if (out.length >= 6) return
-  }
-}
-
-function formatHitSnippet(hit: LocalSearchHit, query: string): string {
-  const isStructured = hit.artifactType === 'composition' || hit.artifactType === 'chart'
-  if (!isStructured || !hit.snippet.trimStart().startsWith('{')) return hit.snippet
-  const parts: string[] = []
-  try {
-    collectReadableJsonText(JSON.parse(hit.snippet), parts)
-  } catch {
-    const re = /"(?:title|subtitle|label|text)"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"/g
-    let m: RegExpExecArray | null
-    while ((m = re.exec(hit.snippet)) !== null && parts.length < 6) {
-      const val = m[1].replace(/\\"/g, '"').trim()
-      if (val && !parts.includes(val)) parts.push(val)
-    }
-  }
-  if (parts.length === 0) return hit.snippet
-  const readable = parts.join(' · ')
-  const q = query.trim().toLowerCase()
-  if (q && hit.snippet.toLowerCase().includes(q) && !readable.toLowerCase().includes(q)) {
-    return hit.snippet
-  }
-  return readable
+function HighlightedText({ segments }: { segments: readonly HighlightSegment[] }) {
+  return (
+    <>
+      {segments.map((seg, i) =>
+        seg.matched ? (
+          <mark key={i} className="rounded-control bg-warning-soft px-0.5 text-foreground">
+            {seg.text}
+          </mark>
+        ) : (
+          <span key={i}>{seg.text}</span>
+        ),
+      )}
+    </>
+  )
 }
 
 export function SearchView({
@@ -378,6 +353,8 @@ export function SearchView({
     setIncludeHistorical(false)
   }
 
+  const groupedEntries = useMemo(() => groupSearchHits(hits), [hits])
+
   const activeFilters: Array<{ key: string; label: string; onRemove: () => void }> = []
   if (scope !== 'all') {
     activeFilters.push({
@@ -413,133 +390,142 @@ export function SearchView({
   const showFormatOptions = typeFilter === 'artifact' || isArtifactType(typeFilter)
 
   return (
-    <section className="flex min-h-0 min-w-0 flex-1 flex-col bg-surface">
-      <header className="flex shrink-0 flex-col gap-3 border-b border-border px-5 py-4">
-        <div className="flex items-center justify-between gap-2">
-          <h1 className="text-subtitle text-foreground">搜索</h1>
-          <div ref={moreMenuRef} className="relative">
-            <button
-              type="button"
-              aria-label="更多操作"
-              aria-haspopup="menu"
-              aria-expanded={moreMenuOpen}
-              onClick={() => setMoreMenuOpen((prev) => !prev)}
-              className={cn(
-                'inline-flex items-center justify-center rounded-control text-muted-foreground motion-press hover:bg-tonal-hover hover:text-foreground',
-                controlSquare.sm,
-              )}
-            >
-              <DotsThreeIcon weight="bold" className={iconSize.md} aria-hidden="true" />
-            </button>
-            <AnimatedPopoverMenu
-              open={moreMenuOpen}
-              placement="bottom"
-              role="menu"
-              aria-label="搜索操作"
-              className={cn(FLOATING_MENU_PANEL, 'absolute right-0 z-dropdown mt-1 w-40')}
-            >
+    <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto bg-workspace-panel">
+      <div className="mx-auto flex min-h-full w-full max-w-workspace-search flex-col px-7 py-8">
+        <header className="flex shrink-0 flex-col gap-5 pb-5">
+          <div className="flex items-center justify-between gap-2">
+            <h1 className="text-section text-foreground">搜索</h1>
+            <div ref={moreMenuRef} className="relative">
               <button
                 type="button"
-                role="menuitem"
-                disabled={rebuilding}
-                onClick={() => void rebuildIndex()}
+                aria-label="更多操作"
+                aria-haspopup="menu"
+                aria-expanded={moreMenuOpen}
+                onClick={() => setMoreMenuOpen((prev) => !prev)}
                 className={cn(
-                  MENU_OPTION_BASE,
-                  MENU_OPTION_IDLE,
-                  'hover:bg-tonal-hover disabled:cursor-not-allowed disabled:opacity-(--opacity-disabled)',
+                  'inline-flex items-center justify-center rounded-control text-muted-foreground motion-press hover:bg-tonal-hover hover:text-foreground',
+                  controlSquare.sm,
                 )}
               >
-                <ArrowClockwiseIcon className={cn(iconSize.sm, rebuilding && 'motion-spin')} aria-hidden="true" />
-                <span>{rebuilding ? '重建中…' : '重建索引'}</span>
+                <DotsThreeIcon weight="bold" className={iconSize.md} aria-hidden="true" />
               </button>
-            </AnimatedPopoverMenu>
+              <AnimatedPopoverMenu
+                open={moreMenuOpen}
+                placement="bottom"
+                role="menu"
+                aria-label="搜索操作"
+                className={cn(FLOATING_MENU_PANEL, 'absolute right-0 z-dropdown mt-1 w-40')}
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={rebuilding}
+                  onClick={() => void rebuildIndex()}
+                  className={cn(
+                    MENU_OPTION_BASE,
+                    MENU_OPTION_IDLE,
+                    'hover:bg-tonal-hover disabled:cursor-not-allowed disabled:opacity-(--opacity-disabled)',
+                  )}
+                >
+                  <ArrowClockwiseIcon
+                    className={cn(iconSize.sm, rebuilding && 'motion-spin')}
+                    aria-hidden="true"
+                  />
+                  <span>{rebuilding ? '重建中…' : '重建索引'}</span>
+                </button>
+              </AnimatedPopoverMenu>
+            </div>
           </div>
-        </div>
 
-        <div className="flex items-center gap-2">
-          <div className="relative min-w-0 flex-1">
-            <MagnifyingGlassIcon
-              className={cn(
-                iconSize.sm,
-                'pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-muted-foreground',
-              )}
-              aria-hidden="true"
-            />
-            <input
-              type="text"
-              role="searchbox"
-              value={queryText}
-              onCompositionStart={() => {
-                isComposingRef.current = true
-                clearDebounce()
-              }}
-              onCompositionEnd={(e) => {
-                isComposingRef.current = false
-                const composed = e.currentTarget.value
-                setQueryText(composed)
-                clearDebounce()
-                void runSearch(0, false, composed)
-              }}
-              onChange={(e) => {
-                const next = e.target.value
-                setQueryText(next)
-                if (!isComposingRef.current) {
-                  scheduleDebouncedSearch(next)
-                }
-              }}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !isComposingRef.current && !e.nativeEvent.isComposing) {
-                  e.preventDefault()
+          <div className="flex items-center gap-2.5">
+            <div className="relative min-w-0 flex-1">
+              <MagnifyingGlassIcon
+                className={cn(
+                  iconSize.md,
+                  'pointer-events-none absolute top-1/2 left-3.5 -translate-y-1/2 text-muted-foreground',
+                )}
+                aria-hidden="true"
+              />
+              <input
+                type="text"
+                role="searchbox"
+                value={queryText}
+                onCompositionStart={() => {
+                  isComposingRef.current = true
                   clearDebounce()
-                  void runSearch(0, false, queryText)
-                }
-              }}
-              placeholder="搜索会话和作品"
-              aria-label="搜索会话和作品"
-              className={cn(inputClass, 'h-(--control-sm) pr-8 pl-9 select-text')}
-            />
-            {queryText && (
-              <button
-                type="button"
-                aria-label="清空搜索词"
-                onClick={() => {
-                  setQueryText('')
-                  clearDebounce()
-                  void runSearch(0, false, '')
                 }}
+                onCompositionEnd={(e) => {
+                  isComposingRef.current = false
+                  const composed = e.currentTarget.value
+                  setQueryText(composed)
+                  clearDebounce()
+                  void runSearch(0, false, composed)
+                }}
+                onChange={(e) => {
+                  const next = e.target.value
+                  setQueryText(next)
+                  if (!isComposingRef.current) {
+                    scheduleDebouncedSearch(next)
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !isComposingRef.current && !e.nativeEvent.isComposing) {
+                    e.preventDefault()
+                    clearDebounce()
+                    void runSearch(0, false, queryText)
+                  }
+                }}
+                placeholder="搜索会话和作品"
+                aria-label="搜索会话和作品"
+                className="h-(--control-search) w-full rounded-card border border-border/80 bg-surface pr-10 pl-10 text-sm text-foreground shadow-soft placeholder:text-muted-foreground transition-[border-color,box-shadow] outline-none hover:border-border-control/45 focus:border-border-focus focus:shadow-floating select-text"
+              />
+              {queryText && (
+                <button
+                  type="button"
+                  aria-label="清空搜索词"
+                  onClick={() => {
+                    setQueryText('')
+                    clearDebounce()
+                    void runSearch(0, false, '')
+                  }}
+                  className={cn(
+                    'absolute top-1/2 right-2 inline-flex -translate-y-1/2 items-center justify-center rounded-control text-muted-foreground hover:bg-tonal-hover hover:text-foreground',
+                    controlSquare.xs,
+                  )}
+                >
+                  <XIcon className={iconSize.xs} aria-hidden="true" />
+                </button>
+              )}
+            </div>
+
+            <div ref={filterPopoverRef} className="relative shrink-0">
+              <button
+                type="button"
+                aria-expanded={filterOpen}
+                aria-haspopup="dialog"
+                onClick={() => setFilterOpen((prev) => !prev)}
                 className={cn(
-                  'absolute top-1/2 right-1 inline-flex -translate-y-1/2 items-center justify-center rounded-control text-muted-foreground hover:bg-tonal-hover hover:text-foreground',
-                  controlSquare.xs,
+                  'inline-flex h-(--control-search) shrink-0 items-center justify-center gap-1.5 rounded-card border px-3.5 text-sm font-medium shadow-soft motion-press',
+                  hasFilters
+                    ? 'border-border-control/50 bg-tonal-selected text-foreground hover:bg-tonal-hover'
+                    : 'border-border/80 bg-surface text-foreground hover:border-border-control/45 hover:bg-tonal/55',
                 )}
               >
-                <XIcon className={iconSize.xs} aria-hidden="true" />
+                <SlidersHorizontalIcon className={iconSize.sm} aria-hidden="true" />
+                <span>筛选</span>
+                {hasFilters && <Badge variant="info">{activeFilters.length}</Badge>}
               </button>
-            )}
-          </div>
 
-          <div ref={filterPopoverRef} className="relative shrink-0">
-            <button
-              type="button"
-              aria-expanded={filterOpen}
-              aria-haspopup="dialog"
-              onClick={() => setFilterOpen((prev) => !prev)}
-              className={buttonClass(hasFilters ? 'tonal' : 'ghost', 'sm')}
-            >
-              <SlidersHorizontalIcon className={iconSize.sm} aria-hidden="true" />
-              <span>筛选</span>
-              {hasFilters && <Badge variant="info">{activeFilters.length}</Badge>}
-            </button>
-
-            <AnimatedPopoverMenu
-              open={filterOpen}
-              placement="bottom"
-              role="dialog"
-              aria-label="筛选条件"
-              className={cn(
-                FLOATING_MENU_PANEL,
-                'absolute right-0 z-dropdown mt-1.5 flex w-72 flex-col gap-3 p-3',
-              )}
-            >
+              <AnimatedPopoverMenu
+                open={filterOpen}
+                placement="bottom"
+                role="dialog"
+                aria-label="筛选条件"
+                className={cn(
+                  FLOATING_MENU_PANEL,
+                  'absolute right-0 z-dropdown mt-1.5 flex w-72 flex-col gap-3 p-3',
+                )}
+              >
                 <div className="flex flex-col gap-1.5">
                   <span className="text-xs font-medium text-muted-foreground">范围</span>
                   <div className="flex flex-wrap gap-1.5">
@@ -651,163 +637,265 @@ export function SearchView({
                     重置筛选
                   </button>
                 </div>
-            </AnimatedPopoverMenu>
+              </AnimatedPopoverMenu>
+            </div>
           </div>
-        </div>
 
-        {hasFilters && (
-          <div className="flex flex-wrap items-center gap-1.5">
-            {activeFilters.map((filter) => (
-              <button
-                key={filter.key}
-                type="button"
-                onClick={filter.onRemove}
-                className="inline-flex items-center gap-1 rounded-control bg-tonal px-2 py-0.5 text-xs text-foreground motion-press hover:bg-tonal-hover"
-              >
-                <span>{filter.label}</span>
-                <XIcon className={iconSize.xs} aria-hidden="true" />
-              </button>
-            ))}
-          </div>
-        )}
+          {hasFilters && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {activeFilters.map((filter) => (
+                <button
+                  key={filter.key}
+                  type="button"
+                  onClick={filter.onRemove}
+                  className="inline-flex items-center gap-1 rounded-control bg-tonal px-2 py-0.5 text-xs text-foreground motion-press hover:bg-tonal-hover"
+                >
+                  <span>{filter.label}</span>
+                  <XIcon className={iconSize.xs} aria-hidden="true" />
+                </button>
+              ))}
+            </div>
+          )}
 
-        {statusNote && (
-          <p role="status" className="text-xs text-success">
-            {statusNote}
-          </p>
-        )}
-        {error && (
-          <p role="alert" className="text-xs text-danger">
-            {error}
-          </p>
-        )}
-      </header>
-
-      <div className="min-h-0 flex-1 overflow-y-auto px-5 py-2">
-        {hits.length === 0 ? (
-          <div className="flex flex-col items-center justify-center gap-3 py-12 text-center">
-            <p className="text-sm text-muted-foreground">
-              {searching && !hasLoadedOnce
-                ? '正在搜索…'
-                : hasQueryOrFilters
-                  ? '未找到匹配内容'
-                  : '暂无内容'}
+          {statusNote && (
+            <p role="status" className="text-xs text-success">
+              {statusNote}
             </p>
-            {hasFilters && !searching && (
-              <button type="button" onClick={resetFilters} className={buttonClass('tonal', 'sm')}>
-                清除筛选
-              </button>
-            )}
-          </div>
-        ) : (
-          <ul className="divide-y divide-border">
-            {hits.map((hit) => {
-              const isArtifact = hit.entityKind === 'artifact'
-              const displaySnippet = formatHitSnippet(hit, executedQuery)
-              const segments = highlightTextSegments(displaySnippet, executedQuery)
-              const titleSegments = highlightTextSegments(hit.title, executedQuery)
-              return (
-                <li key={hit.docId} className="flex items-start justify-between gap-2 py-2.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (isArtifact) {
-                        onJumpToArtifact(hit.conversationId, hit.entityId, hit.versionId)
-                      } else {
-                        onJumpToMessage(hit.conversationId, hit.entityId)
-                      }
-                    }}
-                    className="min-w-0 flex-1 rounded-control px-2 py-1 text-left motion-press hover:bg-tonal-hover"
-                  >
-                    <div className="flex flex-wrap items-center gap-2">
-                      {isArtifact ? (
-                        <FileTextIcon
-                          className={cn(iconSize.sm, 'shrink-0 text-muted-foreground')}
-                          aria-hidden="true"
-                        />
-                      ) : (
-                        <ChatCircleIcon
-                          className={cn(iconSize.sm, 'shrink-0 text-muted-foreground')}
-                          aria-hidden="true"
-                        />
-                      )}
-                      <span className="truncate text-sm font-medium text-foreground select-text">
-                        {titleSegments.map((seg, i) =>
-                          seg.matched ? (
-                            <mark
-                              key={i}
-                              className="rounded-control bg-warning-soft px-0.5 text-foreground"
-                            >
-                              {seg.text}
-                            </mark>
-                          ) : (
-                            <span key={i}>{seg.text}</span>
-                          ),
-                        )}
-                      </span>
-                      <Badge variant="neutral">
-                        {isArtifact && hit.artifactType ? artifactTypeLabel(hit.artifactType) : '消息'}
-                      </Badge>
-                    </div>
-                    {hit.snippet && (
-                      <p className="mt-1 line-clamp-2 text-xs text-muted-foreground select-text">
-                        {segments.map((seg, i) =>
-                          seg.matched ? (
-                            <mark
-                              key={i}
-                              className="rounded-control bg-warning-soft px-0.5 text-foreground"
-                            >
-                              {seg.text}
-                            </mark>
-                          ) : (
-                            <span key={i}>{seg.text}</span>
-                          ),
-                        )}
-                      </p>
-                    )}
-                    <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                      <span>{formatSourceOrigin(hit.projectName, hit.conversationTitle)}</span>
-                      <span>·</span>
-                      <span>{formatShortTimestamp(hit.timestamp)}</span>
-                    </div>
-                  </button>
-                  {isArtifact && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setCopyTarget({
-                          artifactId: hit.entityId,
-                          versionId: hit.versionId,
-                          versionNumber: hit.versionNumber,
-                          title: hit.title,
-                          sourceConversationId: hit.conversationId,
-                          sourceConversationTitle: hit.conversationTitle,
-                          sourceProjectName: hit.projectName,
-                        })
-                      }
-                      className={buttonClass('ghost', 'sm')}
+          )}
+          {error && (
+            <p role="alert" className="text-xs text-danger">
+              {error}
+            </p>
+          )}
+        </header>
+
+        <div className="flex min-h-0 flex-1 flex-col">
+          {groupedEntries.length === 0 ? (
+            <div className="flex flex-1 flex-col items-center justify-center gap-3 py-16 text-center">
+              <p className="text-sm text-muted-foreground">
+                {searching && !hasLoadedOnce
+                  ? '正在搜索…'
+                  : hasQueryOrFilters
+                    ? '未找到匹配内容'
+                    : '暂无内容'}
+              </p>
+              {hasFilters && !searching && (
+                <button type="button" onClick={resetFilters} className={buttonClass('tonal', 'sm')}>
+                  清除筛选
+                </button>
+              )}
+            </div>
+          ) : (
+            <ul className="flex flex-col gap-1.5">
+              {groupedEntries.map((entry) => {
+                if (entry.kind === 'artifact') {
+                  const { hit } = entry
+                  const displaySnippet = extractReadableSnippet(hit.snippet, hit.artifactType)
+                  const titleSegments = highlightTextSegments(hit.title, executedQuery)
+                  const snippetSegments = displaySnippet
+                    ? highlightTextSegments(displaySnippet, executedQuery)
+                    : []
+
+                  return (
+                    <li
+                      key={entry.key}
+                      className="group relative flex items-start justify-between gap-3 rounded-card px-3.5 py-3 transition-colors hover:bg-tonal/65 focus-within:bg-tonal/65"
                     >
-                      <CopyIcon className={iconSize.xs} aria-hidden="true" />
-                      <span>复制</span>
-                    </button>
-                  )}
-                </li>
-              )
-            })}
-          </ul>
-        )}
-        {hasMore && (
-          <div className="flex justify-center py-4">
-            <button
-              type="button"
-              disabled={searching}
-              onClick={() => void runSearch(hits.length, true, executedQuery)}
-              className={buttonClass('tonal', 'sm')}
-            >
-              {searching ? '加载中…' : '加载更多'}
-            </button>
-          </div>
-        )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onJumpToArtifact(hit.conversationId, hit.entityId, hit.versionId)
+                        }
+                        className="flex min-w-0 flex-1 items-start gap-3 text-left outline-none after:absolute after:inset-0 after:rounded-card"
+                      >
+                        <span className="artifact-card-badge mt-0.5 flex shrink-0 items-center justify-center rounded-popover bg-tonal text-muted-foreground transition-colors group-hover:bg-surface group-hover:text-foreground">
+                          <ArtifactTypeGlyph type={hit.artifactType} className={iconSize.sm} />
+                        </span>
+                        <span className="flex min-w-0 flex-1 flex-col gap-1">
+                          <span className="flex min-w-0 items-center gap-2">
+                            <span className="truncate text-sm font-medium text-foreground select-text">
+                              <HighlightedText segments={titleSegments} />
+                            </span>
+                            <Badge variant="neutral" className="shrink-0">
+                              {hit.artifactType ? artifactTypeLabel(hit.artifactType) : '作品'}
+                            </Badge>
+                          </span>
+                          {displaySnippet && (
+                            <span className="line-clamp-2 text-xs text-muted-foreground select-text">
+                              <HighlightedText segments={snippetSegments} />
+                            </span>
+                          )}
+                          <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+                            <span className="truncate">
+                              {formatSourceOrigin(
+                                hit.projectName,
+                                hit.conversationTitle,
+                                hit.versionNumber,
+                              )}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span className="shrink-0 tabular-nums">
+                              {formatShortTimestamp(hit.timestamp)}
+                            </span>
+                          </span>
+                        </span>
+                      </button>
+
+                      <div className="row-hover-actions relative z-10 flex shrink-0 items-center pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCopyTarget({
+                              artifactId: hit.entityId,
+                              versionId: hit.versionId,
+                              versionNumber: hit.versionNumber,
+                              title: hit.title,
+                              sourceConversationId: hit.conversationId,
+                              sourceConversationTitle: hit.conversationTitle,
+                              sourceProjectName: hit.projectName,
+                            })
+                          }
+                          className={cn(buttonClass('ghost', 'sm'), 'hover:bg-surface')}
+                        >
+                          <CopyIcon className={iconSize.xs} aria-hidden="true" />
+                          <span>复制</span>
+                        </button>
+                      </div>
+                    </li>
+                  )
+                }
+
+                // Message group — single hit renders as a compact row; 2+ hits render as a grouped conversation card.
+                if (entry.messages.length === 1) {
+                  const hit = entry.messages[0]
+                  const displaySnippet = extractReadableSnippet(hit.snippet, null)
+                  const titleSegments = highlightTextSegments(
+                    entry.conversationTitle,
+                    executedQuery,
+                  )
+                  const snippetSegments = displaySnippet
+                    ? highlightTextSegments(displaySnippet, executedQuery)
+                    : []
+
+                  return (
+                    <li
+                      key={entry.key}
+                      className="group relative flex items-start gap-3 rounded-card px-3.5 py-3 transition-colors hover:bg-tonal/65 focus-within:bg-tonal/65"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onJumpToMessage(hit.conversationId, hit.entityId)}
+                        className="flex min-w-0 flex-1 items-start gap-3 text-left outline-none after:absolute after:inset-0 after:rounded-card"
+                      >
+                        <span className="artifact-card-badge mt-0.5 flex shrink-0 items-center justify-center rounded-popover bg-tonal text-muted-foreground transition-colors group-hover:bg-surface group-hover:text-foreground">
+                          <ChatCircleIcon className={iconSize.sm} aria-hidden="true" />
+                        </span>
+                        <span className="flex min-w-0 flex-1 flex-col gap-1">
+                          <span className="flex min-w-0 items-center gap-2">
+                            <span className="truncate text-sm font-medium text-foreground select-text">
+                              <HighlightedText segments={titleSegments} />
+                            </span>
+                            <Badge variant="neutral" className="shrink-0">
+                              消息
+                            </Badge>
+                          </span>
+                          {displaySnippet && (
+                            <span className="line-clamp-2 text-sm text-foreground/85 select-text">
+                              <HighlightedText segments={snippetSegments} />
+                            </span>
+                          )}
+                          <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+                            <span className="truncate">{entry.projectName ?? '独立会话'}</span>
+                            <span aria-hidden="true">·</span>
+                            <span className="shrink-0 tabular-nums">
+                              {formatShortTimestamp(hit.timestamp)}
+                            </span>
+                          </span>
+                        </span>
+                      </button>
+                    </li>
+                  )
+                }
+
+                const groupTitleSegments = highlightTextSegments(
+                  entry.conversationTitle,
+                  executedQuery,
+                )
+
+                return (
+                  <li
+                    key={entry.key}
+                    className="rounded-panel border border-border/70 bg-surface/85 p-3.5 shadow-soft"
+                  >
+                    <div className="flex items-center gap-3">
+                      <span className="artifact-card-badge flex shrink-0 items-center justify-center rounded-popover bg-tonal text-muted-foreground">
+                        <ChatCircleIcon className={iconSize.sm} aria-hidden="true" />
+                      </span>
+                      <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span className="truncate text-sm font-medium text-foreground select-text">
+                            <HighlightedText segments={groupTitleSegments} />
+                          </span>
+                          <Badge variant="neutral" className="shrink-0">
+                            消息
+                          </Badge>
+                          <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+                            {entry.messages.length} 条命中
+                          </span>
+                        </div>
+                        <span className="truncate text-xs text-muted-foreground">
+                          {entry.projectName ?? '独立会话'}
+                        </span>
+                      </div>
+                    </div>
+
+                    <ul className="mt-2.5 ml-12 flex flex-col gap-0.5 border-l border-border/70 pl-3">
+                      {entry.messages.map((msg) => {
+                        const msgSnippet = extractReadableSnippet(msg.snippet, null)
+                        const msgSegments = msgSnippet
+                          ? highlightTextSegments(msgSnippet, executedQuery)
+                          : []
+                        return (
+                          <li key={msg.docId}>
+                            <button
+                              type="button"
+                              onClick={() => onJumpToMessage(msg.conversationId, msg.entityId)}
+                              className="flex w-full items-baseline justify-between gap-3 rounded-popover px-2.5 py-2 text-left transition-colors hover:bg-tonal/70 focus-visible:bg-tonal/70"
+                            >
+                              <span className="line-clamp-2 min-w-0 flex-1 text-sm text-foreground select-text">
+                                {msgSnippet ? (
+                                  <HighlightedText segments={msgSegments} />
+                                ) : (
+                                  '查看命中消息'
+                                )}
+                              </span>
+                              <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+                                {formatShortTimestamp(msg.timestamp)}
+                              </span>
+                            </button>
+                          </li>
+                        )
+                      })}
+                    </ul>
+                  </li>
+                )
+              })}
+            </ul>
+          )}
+
+          {hasMore && (
+            <div className="flex justify-center pt-5">
+              <button
+                type="button"
+                disabled={searching}
+                onClick={() => void runSearch(hits.length, true, executedQuery)}
+                className={buttonClass('tonal', 'sm')}
+              >
+                {searching ? '加载中…' : '加载更多'}
+              </button>
+            </div>
+          )}
+        </div>
       </div>
 
       <CopyArtifactDialog

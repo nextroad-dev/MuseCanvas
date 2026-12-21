@@ -14,7 +14,7 @@ export interface SegmentedControlProps<T extends string> {
   onChange: (value: T) => void
   options: readonly SegmentedOption<T>[]
   'aria-label': string
-  size?: 'sm' | 'md'
+  size?: 'sm' | 'md' | 'toolbar'
   className?: string
 }
 
@@ -52,7 +52,13 @@ export function SegmentedControl<T extends string>({
     <div
       role="radiogroup"
       aria-label={ariaLabel}
-      className={cn('inline-flex items-center gap-0.5 rounded-control bg-tonal p-0.5', className)}
+      className={cn(
+        'inline-flex items-center gap-0.5 p-0.5',
+        size === 'toolbar'
+          ? 'h-(--control-toolbar) rounded-popover border border-border/80 bg-tonal/75'
+          : 'rounded-control bg-tonal',
+        className,
+      )}
     >
       {options.map((opt, idx) => {
         const selected = opt.value === value
@@ -70,7 +76,11 @@ export function SegmentedControl<T extends string>({
             onKeyDown={(e) => handleKeyDown(e, idx)}
             className={cn(
               'relative inline-flex items-center justify-center rounded-control font-medium motion-press',
-              size === 'sm' ? 'h-(--control-xs) px-3 text-xs' : 'h-(--control-sm) px-3.5 text-sm',
+              size === 'toolbar'
+                ? 'h-full px-3 text-xs'
+                : size === 'sm'
+                  ? 'h-(--control-xs) px-3 text-xs'
+                  : 'h-(--control-sm) px-3.5 text-sm',
               selected ? 'text-foreground' : 'text-muted-foreground hover:text-foreground',
             )}
           >

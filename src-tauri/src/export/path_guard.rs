@@ -24,6 +24,42 @@ pub struct ValidatedExportPath {
     pub target_path: PathBuf,
 }
 
+/// Validates a user-selected directory for multi-file exports (batch conversation export).
+/// Rejects relative paths, `..` traversal, symlinks and missing/non-directory targets.
+pub fn validate_export_directory(raw_dir: &str) -> AppResult<PathBuf> {
+    let trimmed = raw_dir.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::invalid("export directory cannot be empty"));
+    }
+    if trimmed.contains('\0') {
+        return Err(AppError::invalid("export directory contains a null byte"));
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err(AppError::invalid("export directory must be an absolute path"));
+    }
+    for component in path.components() {
+        if matches!(component, Component::ParentDir) {
+            return Err(AppError::invalid("export directory must not contain '..' traversal"));
+        }
+    }
+    let meta = fs::symlink_metadata(path).map_err(|_| {
+        AppError::invalid("export target directory does not exist or is inaccessible")
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(AppError::invalid("export directory must not be a symbolic link"));
+    }
+    if !meta.is_dir() {
+        return Err(AppError::invalid("export target parent path is not a directory"));
+    }
+    let canonical = fs::canonicalize(path)
+        .map_err(|_| AppError::invalid("export target directory could not be resolved"))?;
+    if !canonical.is_dir() {
+        return Err(AppError::invalid("export target parent path is not a directory"));
+    }
+    Ok(canonical)
+}
+
 /// Validates a user-selected target path returned by the native save dialog (or test harness).
 pub fn validate_export_path(raw_path: &str, allow_overwrite: bool) -> AppResult<ValidatedExportPath> {
     let trimmed = raw_path.trim();

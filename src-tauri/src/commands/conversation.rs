@@ -9,7 +9,8 @@ use crate::repo;
 use crate::AppState;
 use rusqlite::Connection;
 use std::sync::MutexGuard;
-use tauri::State;
+use tauri::{AppHandle, State, WebviewWindow};
+use tauri_plugin_dialog::DialogExt;
 
 const DEFAULT_TITLE: &str = "New chat";
 
@@ -122,6 +123,44 @@ pub fn message_set_favorite(
     favorite: bool,
 ) -> AppResult<Message> {
     repo::message::set_favorite(&*lock_db(&state)?, &message_id, favorite)
+}
+
+#[tauri::command]
+pub fn message_list_favorites(
+    state: State<'_, AppState>,
+    project_id: Option<String>,
+) -> AppResult<Vec<Message>> {
+    repo::message::list_favorites(&*lock_db(&state)?, project_id.as_deref())
+}
+
+/// Opens the OS native folder picker for authorized batch conversation export directories (A10).
+#[tauri::command]
+pub async fn conversation_pick_export_dir(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> AppResult<Option<String>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_parent(&window)
+        .set_title("选择批量导出目录")
+        .pick_folder(move |picked| {
+            let _ = tx.send(picked);
+        });
+    let picked = rx
+        .await
+        .map_err(|_| AppError::internal("系统文件夹选择器当前不可用"))?;
+    let Some(folder) = picked else {
+        return Ok(None);
+    };
+    let path_buf = folder
+        .into_path()
+        .map_err(|e| AppError::invalid(format!("无法读取所选目录：{e}")))?;
+    let path_str = path_buf
+        .to_str()
+        .ok_or_else(|| AppError::invalid("所选目录包含无法识别的字符"))?
+        .to_owned();
+    Ok(Some(path_str))
 }
 
 #[tauri::command]

@@ -259,6 +259,11 @@ export function ArtifactPanel({
   }, [quickExportNotice])
   const [titleFocusIdx, setTitleFocusIdx] = useState(0)
   const [historyFocusIdx, setHistoryFocusIdx] = useState(0)
+  const [versionLabelDraft, setVersionLabelDraft] = useState('')
+  useEffect(() => {
+    const activeVer = versions.find((v) => v.id === displayed?.versionId)
+    setVersionLabelDraft(activeVer?.label ?? '')
+  }, [displayed?.versionId, versions])
 
   const [draftContent, setDraftContent] = useState('')
   const [draftTitle, setDraftTitle] = useState('')
@@ -1164,19 +1169,49 @@ export function ArtifactPanel({
                                   title="从此版本派生新方案分支"
                                   onClick={(ev) => {
                                     ev.stopPropagation()
+                                    if (!conversationId) return
                                     void api
-                                      .artifactBranch(conversationId, displayed.id, ver.id, `branch-${Date.now()}`, `v${ver.versionNumber}-分支`)
-                                      .then((b) => setBranchNotice(`已从 v${ver.versionNumber} 派生分支 v${b.versionNumber}`))
-                                      .catch(() => {})
+                                      .artifactRead(displayed.id, ver.id)
+                                      .then((sourceDoc) =>
+                                        api.artifactBranch(
+                                          conversationId,
+                                          displayed.id,
+                                          ver.id,
+                                          sourceDoc.content,
+                                          `v${ver.versionNumber}-分支`,
+                                        ),
+                                      )
+                                      .then((b) => {
+                                        setBranchNotice(`已从 v${ver.versionNumber} 派生分支 v${b.versionNumber}`)
+                                        onRetryLoad()
+                                      })
+                                      .catch((e) =>
+                                        setBranchNotice(e instanceof Error ? e.message : '派生分支失败'),
+                                      )
                                   }}
                                   onKeyDown={(ev) => {
                                     if (ev.key === 'Enter' || ev.key === ' ') {
                                       ev.preventDefault()
                                       ev.stopPropagation()
+                                      if (!conversationId) return
                                       void api
-                                        .artifactBranch(conversationId, displayed.id, ver.id, `branch-${Date.now()}`, `v${ver.versionNumber}-分支`)
-                                        .then((b) => setBranchNotice(`已从 v${ver.versionNumber} 派生分支 v${b.versionNumber}`))
-                                        .catch(() => {})
+                                        .artifactRead(displayed.id, ver.id)
+                                        .then((sourceDoc) =>
+                                          api.artifactBranch(
+                                            conversationId,
+                                            displayed.id,
+                                            ver.id,
+                                            sourceDoc.content,
+                                            `v${ver.versionNumber}-分支`,
+                                          ),
+                                        )
+                                        .then((b) => {
+                                          setBranchNotice(`已从 v${ver.versionNumber} 派生分支 v${b.versionNumber}`)
+                                          onRetryLoad()
+                                        })
+                                        .catch((e) =>
+                                          setBranchNotice(e instanceof Error ? e.message : '派生分支失败'),
+                                        )
                                     }
                                   }}
                                   className="inline-flex items-center rounded-sm px-1 text-muted-foreground hover:bg-tonal-hover hover:text-foreground"
@@ -1189,20 +1224,8 @@ export function ArtifactPanel({
                                   aria-label={ver.milestone ? '取消里程碑标星' : '标记为里程碑'}
                                   onClick={(ev) => {
                                     ev.stopPropagation()
-                                    void api.artifactSetVersionMeta(
-                                      conversationId,
-                                      displayed.id,
-                                      ver.id,
-                                      null,
-                                      false,
-                                      !ver.milestone,
-                                    )
-                                  }}
-                                  onKeyDown={(ev) => {
-                                    if (ev.key === 'Enter' || ev.key === ' ') {
-                                      ev.preventDefault()
-                                      ev.stopPropagation()
-                                      void api.artifactSetVersionMeta(
+                                    void api
+                                      .artifactSetVersionMeta(
                                         conversationId,
                                         displayed.id,
                                         ver.id,
@@ -1210,6 +1233,28 @@ export function ArtifactPanel({
                                         false,
                                         !ver.milestone,
                                       )
+                                      .then(() => onRetryLoad())
+                                      .catch((e) =>
+                                        setBranchNotice(e instanceof Error ? e.message : '里程碑更新失败'),
+                                      )
+                                  }}
+                                  onKeyDown={(ev) => {
+                                    if (ev.key === 'Enter' || ev.key === ' ') {
+                                      ev.preventDefault()
+                                      ev.stopPropagation()
+                                      void api
+                                        .artifactSetVersionMeta(
+                                          conversationId,
+                                          displayed.id,
+                                          ver.id,
+                                          null,
+                                          false,
+                                          !ver.milestone,
+                                        )
+                                        .then(() => onRetryLoad())
+                                        .catch((e) =>
+                                          setBranchNotice(e instanceof Error ? e.message : '里程碑更新失败'),
+                                        )
                                     }
                                   }}
                                   className="inline-flex items-center rounded-sm p-0.5 hover:bg-tonal-hover"
@@ -1237,6 +1282,68 @@ export function ArtifactPanel({
                     <p className="px-3 py-2 text-xs text-muted-foreground">
                       当前为你手动保存的 v{current?.versionNumber}，Agent 续改将基于此版本。
                     </p>
+                  )}
+                  {conversationId && displayed && (
+                    <div className="flex items-center gap-1.5 border-t border-border px-3 py-2">
+                      <input
+                        type="text"
+                        value={versionLabelDraft}
+                        onChange={(e) => setVersionLabelDraft(e.target.value)}
+                        placeholder={`为 v${displayed.versionNumber} 命名版本…`}
+                        aria-label="版本命名"
+                        className="min-w-0 flex-1 rounded-control border border-border bg-surface px-2 py-1 text-xs text-foreground"
+                      />
+                      <button
+                        type="button"
+                        disabled={!versionLabelDraft.trim()}
+                        onClick={() => {
+                          if (!conversationId) return
+                          void api
+                            .artifactSetVersionMeta(
+                              conversationId,
+                              displayed.id,
+                              displayed.versionId,
+                              versionLabelDraft.trim(),
+                              false,
+                              null,
+                            )
+                            .then(() => {
+                              setBranchNotice(`已命名 v${displayed.versionNumber}`)
+                              onRetryLoad()
+                            })
+                            .catch((e) =>
+                              setBranchNotice(e instanceof Error ? e.message : '版本命名失败'),
+                            )
+                        }}
+                        className={buttonClass('tonal', 'sm')}
+                      >
+                        保存命名
+                      </button>
+                      {versions.find((v) => v.id === displayed.versionId)?.label && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!conversationId) return
+                            void api
+                              .artifactSetVersionMeta(
+                                conversationId,
+                                displayed.id,
+                                displayed.versionId,
+                                null,
+                                true,
+                                null,
+                              )
+                              .then(() => onRetryLoad())
+                              .catch((e) =>
+                                setBranchNotice(e instanceof Error ? e.message : '清除命名失败'),
+                              )
+                          }}
+                          className={buttonClass('ghost', 'sm')}
+                        >
+                          清除
+                        </button>
+                      )}
+                    </div>
                   )}
                 </AnimatedPopoverMenu>
               </div>

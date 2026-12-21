@@ -55,6 +55,7 @@ interface SidebarProps {
   onNewConversation?: () => void
   scrollToActiveSeq?: number
   projects?: ProjectSummary[]
+  selectedProjectId?: string | null
   onMoveConversationToProject?: (conversationId: string, projectId: string | null) => Promise<void>
 }
 
@@ -77,6 +78,7 @@ export function Sidebar({
   onNewConversation,
   scrollToActiveSeq = 0,
   projects = [],
+  selectedProjectId = null,
   onMoveConversationToProject,
 }: SidebarProps) {
   const conversations = useStore((s) => s.conversations)
@@ -86,9 +88,15 @@ export function Sidebar({
   const [smartFilters, setSmartFilters] = useState<SmartFilter[]>([])
   const [activeSmartFilterId, setActiveSmartFilterId] = useState<string | null>(null)
   const [newFilterName, setNewFilterName] = useState('')
+  const [newFilterFavoriteOnly, setNewFilterFavoriteOnly] = useState(false)
+  const [favoriteConversationIds, setFavoriteConversationIds] = useState<Set<string>>(new Set())
   const [batchMode, setBatchMode] = useState(false)
   const [selectedBatchIds, setSelectedBatchIds] = useState<string[]>([])
   const [batchStatus, setBatchStatus] = useState<string | null>(null)
+  const [batchTag, setBatchTag] = useState('')
+  const [batchMoveTarget, setBatchMoveTarget] = useState('')
+  const [batchExportDir, setBatchExportDir] = useState('')
+  const batchRequestIdRef = useRef<string>('')
   const [trashOpen, setTrashOpen] = useState(false)
   const [purgeTarget, setPurgeTarget] = useState<Conversation | null>(null)
   const activeSmartFilter = smartFilters.find((f) => f.id === activeSmartFilterId) ?? null
@@ -101,9 +109,19 @@ export function Sidebar({
   }, [])
 
   useEffect(() => {
-    void api.smartFilterList().then(setSmartFilters).catch(() => {})
+    void api
+      .smartFilterList(selectedProjectId)
+      .then((filters) => {
+        setSmartFilters(filters)
+        setActiveSmartFilterId((cur) => (filters.some((f) => f.id === cur) ? cur : null))
+      })
+      .catch(() => {})
+    void api
+      .messageListFavorites(selectedProjectId)
+      .then((favorites) => setFavoriteConversationIds(new Set(favorites.map((m) => m.conversationId))))
+      .catch(() => {})
     refreshTrashList()
-  }, [refreshTrashList])
+  }, [refreshTrashList, selectedProjectId])
 
   useEffect(() => {
     if (trashOpen) refreshTrashList()
@@ -123,6 +141,7 @@ export function Sidebar({
         if (ast.projectId && c.projectId !== ast.projectId) return false
         if (ast.tag && !(c.tags ?? []).includes(ast.tag)) return false
         if (ast.query && !c.title.toLowerCase().includes(ast.query.toLowerCase())) return false
+        if (ast.favoriteOnly && !favoriteConversationIds.has(c.id)) return false
         return true
       })
     : activeConversations
@@ -130,36 +149,65 @@ export function Sidebar({
   const handleSaveSmartFilter = useCallback(async () => {
     const name = newFilterName.trim()
     if (!name) return
+    const filterProjectId = selectedProjectId ?? (newFilterProjectId || null)
     const ast: Record<string, unknown> = {
-      favoriteOnly: true,
-      ...(newFilterProjectId ? { projectId: newFilterProjectId } : {}),
+      ...(newFilterFavoriteOnly ? { favoriteOnly: true } : {}),
+      ...(filterProjectId ? { projectId: filterProjectId } : {}),
       ...(newFilterTag.trim() ? { tag: newFilterTag.trim() } : {}),
     }
-    const saved = await api.smartFilterSave(name, ast, newFilterProjectId || null)
+    const saved = await api.smartFilterSave(name, ast, filterProjectId)
     setSmartFilters((prev) => [saved, ...prev.filter((f) => f.id !== saved.id)])
     setActiveSmartFilterId(saved.id)
     setNewFilterName('')
     setNewFilterTag('')
+    setNewFilterFavoriteOnly(false)
     setNewFilterProjectId('')
-  }, [newFilterName, newFilterProjectId, newFilterTag])
+  }, [newFilterName, newFilterProjectId, newFilterTag, newFilterFavoriteOnly, selectedProjectId])
 
   const runBatchAction = useCallback(
-    async (action: 'archive' | 'unarchive' | 'move' | 'tag' | 'export', target: string | null = null) => {
+    async (action: 'archive' | 'unarchive' | 'move' | 'tag' | 'untag' | 'export', target: string | null = null) => {
       if (selectedBatchIds.length === 0) return null
+      if (action === 'tag' && !target?.trim()) return null
+      if (action === 'move' && target) {
+        const crossProject = conversations.filter(
+          (c) => selectedBatchIds.includes(c.id) && (c.projectId ?? '') !== target,
+        )
+        if (
+          crossProject.length > 0 &&
+          typeof window.confirm === 'function' &&
+          !window.confirm(`所选会话中有 ${crossProject.length} 个属于其他项目，确认跨项目移动到目标项目？`)
+        ) {
+          return null
+        }
+      }
+      if (!batchRequestIdRef.current) {
+        batchRequestIdRef.current =
+          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? `batch-${crypto.randomUUID()}`
+            : `batch-${Date.now()}`
+      }
       const res = await api.conversationBatchAction({
         ids: selectedBatchIds,
         action,
         target,
-        requestId: `batch-${Date.now()}`,
+        requestId: batchRequestIdRef.current,
       })
+      batchRequestIdRef.current = ''
       const okCount = res.itemResults.filter((r) => r.ok).length
       const failCount = res.itemResults.length - okCount
-      setBatchStatus(`批量操作完成：成功 ${okCount} 项${failCount > 0 ? `，拒绝 ${failCount} 项` : ''}`)
+      const rejected = res.itemResults
+        .filter((r) => !r.ok && r.error)
+        .slice(0, 2)
+        .map((r) => r.error)
+        .join('；')
+      setBatchStatus(
+        `批量操作完成：成功 ${okCount} 项${failCount > 0 ? `，拒绝 ${failCount} 项${rejected ? `（${rejected}）` : ''}` : ''}${action === 'move' && target ? '，目标项目已预检' : ''}`,
+      )
       setSelectedBatchIds([])
       void loadConversations()
       return res
     },
-    [selectedBatchIds],
+    [conversations, selectedBatchIds],
   )
 
   const moveConversationToTrash = useCallback(async (conversationId: string) => {
@@ -352,6 +400,14 @@ export function Sidebar({
                   aria-label="智能筛选标签"
                   className="w-20 rounded-control border border-border bg-surface px-1.5 py-0.5 text-2xs text-foreground"
                 />
+                <label className="inline-flex items-center gap-1 text-2xs text-muted-foreground">
+                  <input
+                    type="checkbox"
+                    checked={newFilterFavoriteOnly}
+                    onChange={(e) => setNewFilterFavoriteOnly(e.target.checked)}
+                  />
+                  仅收藏消息会话
+                </label>
               </div>
             </div>
             {smartFilters.length > 0 && (
@@ -390,7 +446,7 @@ export function Sidebar({
               </div>
             )}
             {batchMode && (
-              <div className="flex flex-col gap-1 border-t border-workspace-divider pt-1.5">
+              <div className="flex flex-col gap-1.5 border-t border-workspace-divider pt-1.5">
                 <span className="text-muted-foreground">已选 {selectedBatchIds.length} 项</span>
                 <div className="flex flex-wrap gap-1">
                   <button
@@ -404,15 +460,96 @@ export function Sidebar({
                   <button
                     type="button"
                     disabled={selectedBatchIds.length === 0}
-                    onClick={() => void runBatchAction('tag', '重点')}
+                    onClick={() => void runBatchAction('unarchive')}
+                    className={buttonClass('ghost', 'sm')}
+                  >
+                    取消归档
+                  </button>
+                </div>
+                <div className="flex items-center gap-1">
+                  <input
+                    type="text"
+                    value={batchTag}
+                    onChange={(e) => setBatchTag(e.target.value)}
+                    placeholder="标签名"
+                    aria-label="批量标签名称"
+                    className="min-w-0 flex-1 rounded-control border border-border bg-surface px-1.5 py-0.5 text-2xs text-foreground"
+                  />
+                  <button
+                    type="button"
+                    disabled={selectedBatchIds.length === 0 || !batchTag.trim()}
+                    onClick={() => void runBatchAction('tag', batchTag.trim())}
                     className={buttonClass('tonal', 'sm')}
                   >
                     打标签
                   </button>
+                </div>
+                <div className="flex items-center gap-1">
+                  <select
+                    aria-label="批量移动目标项目"
+                    value={batchMoveTarget}
+                    onChange={(e) => setBatchMoveTarget(e.target.value)}
+                    className="min-w-0 flex-1 rounded-control border border-border bg-surface px-1.5 py-0.5 text-2xs text-foreground"
+                  >
+                    <option value="">选择目标项目…</option>
+                    {projects.map((p) => (
+                      <option key={p.project.id} value={p.project.id}>
+                        {p.project.name}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={selectedBatchIds.length === 0 || !batchMoveTarget}
+                    onClick={() => void runBatchAction('move', batchMoveTarget)}
+                    className={buttonClass('tonal', 'sm')}
+                  >
+                    批量移动
+                  </button>
+                </div>
+                <div className="flex items-center gap-1">
+                  <input
+                    type="text"
+                    readOnly
+                    value={batchExportDir}
+                    placeholder="尚未选择导出目录"
+                    aria-label="批量导出目录"
+                    className="min-w-0 flex-1 rounded-control border border-border bg-surface px-1.5 py-0.5 text-2xs text-foreground"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void api
+                        .conversationPickExportDir()
+                        .then((dir) => {
+                          if (dir) setBatchExportDir(dir)
+                        })
+                        .catch((e) => setBatchStatus(e instanceof Error ? e.message : '选择导出目录失败'))
+                    }}
+                    className={buttonClass('ghost', 'sm')}
+                  >
+                    选目录
+                  </button>
                   <button
                     type="button"
                     disabled={selectedBatchIds.length === 0}
-                    onClick={() => void runBatchAction('export', 'json')}
+                    onClick={() => {
+                      void (async () => {
+                        let dir = batchExportDir
+                        if (!dir) {
+                          try {
+                            const picked = await api.conversationPickExportDir()
+                            if (!picked) return
+                            dir = picked
+                            setBatchExportDir(picked)
+                          } catch (e) {
+                            setBatchStatus(e instanceof Error ? e.message : '选择导出目录失败')
+                            return
+                          }
+                        }
+                        await runBatchAction('export', dir)
+                      })()
+                    }}
                     className={buttonClass('tonal', 'sm')}
                   >
                     批量导出

@@ -343,15 +343,19 @@ pub fn create_branch(
     source: &str,
 ) -> AppResult<ArtifactDocument> {
     let base_doc = read_scoped(conn, data_dir, conversation_id, artifact_id, Some(from_version_id))?;
+    validate_content(content)?;
+    validate_source(source)?;
+    validate_typed_content(base_doc.r#type, content)?;
     let new_ver_id = new_id();
     let stored = store_content(data_dir, &new_ver_id, content)?;
     let branch_id = new_id();
     let now = now_ms();
-    let effective_title = title
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&base_doc.title)
-        .to_owned();
+    let effective_title = validate_title(
+        title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&base_doc.title),
+    )?;
     let clean_label = branch_label
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -361,33 +365,40 @@ pub fn create_branch(
         .map(|lbl| format!("从 v{} 分支：{lbl}", base_doc.version_number))
         .unwrap_or_else(|| format!("从 v{} 派生新方案", base_doc.version_number));
 
-    let tx = conn.unchecked_transaction()?;
-    tx.execute(
-        "INSERT INTO artifact_versions
-         (id, artifact_id, parent_id, source, message_id, language, content, file_path, sha256,
-          title, change_summary, reverted_from_version_id, label, milestone, branch_id, created_at)
-         VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, 0, ?12, ?13)",
-        params![
-            new_ver_id,
-            artifact_id,
-            from_version_id,
-            source,
-            base_doc.language,
-            stored.content,
-            stored.file_path,
-            stored.sha256,
-            effective_title,
-            summary,
-            clean_label,
-            branch_id,
-            now,
-        ],
-    )?;
-    tx.execute(
-        "UPDATE artifacts SET updated_at = ?1 WHERE id = ?2",
-        params![now, artifact_id],
-    )?;
-    tx.commit()?;
+    let write_result = (|| -> AppResult<()> {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO artifact_versions
+             (id, artifact_id, parent_id, source, message_id, language, content, file_path, sha256,
+              title, change_summary, reverted_from_version_id, label, milestone, branch_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, 0, ?12, ?13)",
+            params![
+                new_ver_id,
+                artifact_id,
+                from_version_id,
+                source,
+                base_doc.language,
+                stored.content,
+                stored.file_path,
+                stored.sha256,
+                effective_title,
+                summary,
+                clean_label,
+                branch_id,
+                now,
+            ],
+        )?;
+        tx.execute(
+            "UPDATE artifacts SET updated_at = ?1 WHERE id = ?2",
+            params![now, artifact_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        cleanup_stored_file(&stored);
+    }
+    write_result?;
     read(conn, data_dir, artifact_id, Some(&new_ver_id))
 }
 
@@ -3779,5 +3790,81 @@ mod f02 {
             exists,
             "RF02 gap: 缺少 artifact_dependencies 依赖图持久化表以支持菱形去重、环路拒绝与选择性按需更新"
         );
+    }
+}
+
+#[cfg(test)]
+mod q02r2_05_branch_tests {
+    use super::*;
+    use crate::repo::conversation;
+    use crate::repo::test_conn;
+
+    fn temp_branch_dir(name: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("q02r2-05-{name}-{}", new_id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn q02r2_05_a03_branch_validates_typed_content_preserves_source_and_cleans_files_on_failure() {
+        let conn = test_conn();
+        let dir = temp_branch_dir("branch");
+        let conv = conversation::create(&conn, "Branch").unwrap();
+        let composition = r#"{"schemaVersion":1,"root":{"id":"p","type":"Page","children":[{"id":"n1","type":"Text","text":"Hello"}]}}"#;
+        let doc = create(
+            &conn,
+            &dir,
+            &conv.id,
+            ArtifactType::Composition,
+            "Deck",
+            composition,
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        // Invalid composition content must be rejected before writing a version or file.
+        let err = create_branch(
+            &conn,
+            &dir,
+            &conv.id,
+            &doc.id,
+            &doc.version_id,
+            Some("bad-branch"),
+            r#"{"not":"a composition"}"#,
+            None,
+            "user",
+        );
+        assert!(err.is_err());
+        assert_eq!(history(&conn, &doc.id).unwrap().len(), 1);
+        let files_after_fail: Vec<_> = fs::read_dir(dir.join("artifacts"))
+            .map(|rd| rd.filter_map(Result::ok).collect())
+            .unwrap_or_default();
+        assert!(files_after_fail.is_empty(), "invalid branch must not leave stored files");
+
+        // Valid branch preserves caller-provided content exactly (no timestamp overwrite).
+        let branch_content = r#"{"schemaVersion":1,"root":{"id":"p","type":"Page","children":[{"id":"n1","type":"Text","text":"Branch A"}]}}"#;
+        let branched = create_branch(
+            &conn,
+            &dir,
+            &conv.id,
+            &doc.id,
+            &doc.version_id,
+            Some("方案A"),
+            branch_content,
+            Some("Deck A"),
+            "user",
+        )
+        .unwrap();
+        assert_eq!(branched.content, branch_content);
+        assert_ne!(branched.version_id, doc.version_id);
+        assert_eq!(branched.title, "Deck A");
+        assert_eq!(history(&conn, &doc.id).unwrap().len(), 2);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

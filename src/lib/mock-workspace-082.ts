@@ -173,6 +173,19 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       m.favorite = favorite
       return ctx.later({ ...m }, 10)
     },
+
+    messageListFavorites: (projectId: string | null = null) =>
+      ctx.later(
+        ctx.messages.filter((m) => {
+          if (!m.favorite) return false
+          if (!projectId) return true
+          const conv = ctx.conversations.find((c) => c.id === m.conversationId)
+          return conv?.projectId === projectId && !conv?.deletedAt
+        }),
+        10,
+      ),
+
+    conversationPickExportDir: (): Promise<string | null> => ctx.later('C:\\Users\\Public\\Documents', 10),
     smartFilterList: (projectId: string | null = null) =>
       ctx.later(
         projectId ? smartFilters.filter((f) => f.projectId === projectId) : [...smartFilters],

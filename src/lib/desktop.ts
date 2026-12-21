@@ -1,3 +1,5 @@
+import type { ShortcutBinding } from './contract'
+
 export function isTauriDesktop(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 }
@@ -12,13 +14,27 @@ export interface DesktopShortcutHandlers {
   onNewConversation: () => void
   onToggleSidebar: () => void
   onToggleSettings: () => void
+  /** Optional persisted shortcut bindings; when provided, custom rebinding replaces default chords. */
+  getBindings?: () => ShortcutBinding[]
+}
+
+function formatEventChord(e: KeyboardEvent): string | null {
+  if (e.isComposing || e.keyCode === 229) return null
+  const key = e.key
+  if (!key || key === 'Control' || key === 'Shift' || key === 'Alt' || key === 'Meta') return null
+  const parts: string[] = []
+  if (e.ctrlKey || e.metaKey) parts.push('Mod')
+  if (e.altKey) parts.push('Alt')
+  if (e.shiftKey) parts.push('Shift')
+  parts.push(key.length === 1 ? key.toUpperCase() : key)
+  return parts.join('+')
 }
 
 /**
  * Installs desktop-native interaction guards:
  * - Suppresses WebView2 default browser context menu outside editable controls / text selections
  * - Prevents accidental file-drop navigation
- * - Binds Ctrl/Cmd+N, Ctrl/Cmd+B, Ctrl/Cmd+,
+ * - Dispatches desktop shortcuts from the persisted binding table (rebound old chords stop firing)
  */
 export function installDesktopGuards(handlers: DesktopShortcutHandlers): () => void {
   const onContextMenu = (e: MouseEvent) => {
@@ -32,22 +48,27 @@ export function installDesktopGuards(handlers: DesktopShortcutHandlers): () => v
     e.preventDefault()
   }
 
-  const onKeyDown = (e: KeyboardEvent) => {
-    if (e.isComposing) return
-    const mod = e.ctrlKey || e.metaKey
-    if (!mod || e.altKey) return
+  const resolveChord = (commandId: string, defaultChord: string): string => {
+    const saved = handlers.getBindings?.().find((b) => b.commandId === commandId)
+    return (saved?.chord ?? defaultChord).trim()
+  }
 
-    const key = e.key.toLowerCase()
-    if (key === 'n' && !e.shiftKey) {
-      e.preventDefault()
-      handlers.onNewConversation()
-    } else if (key === 'b' && !e.shiftKey) {
-      e.preventDefault()
-      handlers.onToggleSidebar()
-    } else if (e.key === ',' && !e.shiftKey) {
-      e.preventDefault()
-      handlers.onToggleSettings()
-    }
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (e.isComposing || e.keyCode === 229) return
+    const chord = formatEventChord(e)
+    if (!chord) return
+
+    const commands: Array<{ id: string; defaultChord: string; run: () => void }> = [
+      { id: 'chat.new', defaultChord: 'Mod+N', run: handlers.onNewConversation },
+      { id: 'sidebar.toggle', defaultChord: 'Mod+B', run: handlers.onToggleSidebar },
+      { id: 'settings.open', defaultChord: 'Mod+,', run: handlers.onToggleSettings },
+    ]
+    const matched = commands.find(
+      (cmd) => resolveChord(cmd.id, cmd.defaultChord).toLowerCase() === chord.toLowerCase(),
+    )
+    if (!matched) return
+    e.preventDefault()
+    matched.run()
   }
 
   window.addEventListener('contextmenu', onContextMenu)

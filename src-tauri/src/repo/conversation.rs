@@ -448,8 +448,16 @@ pub fn batch_action(conn: &Connection, input: &ConversationBatchInput) -> AppRes
     let mut item_results: Vec<ConversationBatchItemResult> = Vec::with_capacity(input.ids.len());
     for cid in &input.ids {
         let res: AppResult<()> = match action.as_str() {
-            "archive" => set_archived(conn, cid, true).map(|_| ()),
-            "unarchive" => set_archived(conn, cid, false).map(|_| ()),
+            "archive" | "unarchive" => {
+                let archived = if action == "archive" { 1i64 } else { 0i64 };
+                let now = now_ms();
+                let n = conn.execute(
+                    "UPDATE conversations SET archived = ?1, archived_at = ?2
+                     WHERE id = ?3 AND deleted_at IS NULL",
+                    params![archived, if archived == 1 { Some(now) } else { None }, cid],
+                )?;
+                expect_affected(n, "conversation", cid)
+            }
             "move" => {
                 let target_pid = input.target.as_deref().map(str::trim).filter(|s| !s.is_empty());
                 if let Some(pid) = target_pid {
@@ -482,12 +490,20 @@ pub fn batch_action(conn: &Connection, input: &ConversationBatchInput) -> AppRes
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| AppError::invalid("标签名称不能为空"))?;
-                get(conn, cid)?;
-                conn.execute(
-                    "INSERT OR IGNORE INTO conversation_tags (conversation_id, tag, created_at) VALUES (?1, ?2, ?3)",
-                    params![cid, tag, now_ms()],
+                let active: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM conversations WHERE id = ?1 AND deleted_at IS NULL)",
+                    [cid],
+                    |r| r.get(0),
                 )?;
-                Ok(())
+                if !active {
+                    Err(AppError::not_found("回收站会话或不存在，无法打标"))
+                } else {
+                    conn.execute(
+                        "INSERT OR IGNORE INTO conversation_tags (conversation_id, tag, created_at) VALUES (?1, ?2, ?3)",
+                        params![cid, tag, now_ms()],
+                    )?;
+                    Ok(())
+                }
             }
             "untag" => {
                 let tag = input
@@ -496,38 +512,61 @@ pub fn batch_action(conn: &Connection, input: &ConversationBatchInput) -> AppRes
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| AppError::invalid("标签名称不能为空"))?;
-                conn.execute(
-                    "DELETE FROM conversation_tags WHERE conversation_id = ?1 AND tag = ?2",
-                    params![cid, tag],
+                let active: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM conversations WHERE id = ?1 AND deleted_at IS NULL)",
+                    [cid],
+                    |r| r.get(0),
                 )?;
-                Ok(())
-            }
-            "export" => {
-                let conv = get(conn, cid)?;
-                if conv.deleted_at.is_some() {
-                    Err(AppError::invalid("已移入回收站的会话无法导出"))
+                if !active {
+                    Err(AppError::not_found("回收站会话或不存在，无法去除标签"))
                 } else {
-                    let msgs = crate::repo::message::list(conn, cid)?;
-                    let export_dir = match input.target.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s != "json") {
-                        Some(dir) => std::path::PathBuf::from(dir),
-                        None => std::env::temp_dir().join("musecanvas-batch-export"),
-                    };
-                    std::fs::create_dir_all(&export_dir)
-                        .map_err(|e| AppError::internal(format!("创建批量导出目录失败：{e}")))?;
-                    let safe_id: String = cid.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
-                    let file_path = export_dir.join(format!("conversation-{safe_id}.json"));
-                    let payload = serde_json::to_vec_pretty(&serde_json::json!({
-                        "conversation": conv,
-                        "messages": msgs,
-                    }))?;
-                    let tmp_path = export_dir.join(format!(".conversation-{safe_id}.tmp"));
-                    std::fs::write(&tmp_path, &payload)
-                        .map_err(|e| AppError::internal(format!("写入导出临时文件失败：{e}")))?;
-                    std::fs::rename(&tmp_path, &file_path)
-                        .map_err(|e| AppError::internal(format!("提交导出文件失败：{e}")))?;
+                    conn.execute(
+                        "DELETE FROM conversation_tags WHERE conversation_id = ?1 AND tag = ?2",
+                        params![cid, tag],
+                    )?;
                     Ok(())
                 }
             }
+            "export" => (|| -> AppResult<()> {
+                let conv = get(conn, cid)?;
+                if conv.deleted_at.is_some() {
+                    return Err(AppError::invalid("已移入回收站的会话无法导出"));
+                }
+                let msgs = crate::repo::message::list(conn, cid)?;
+                let raw_dir = input
+                    .target
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "json")
+                    .ok_or_else(|| AppError::invalid("批量导出必须提供用户授权的绝对导出目录"))?;
+                let export_dir = crate::export::path_guard::validate_export_directory(raw_dir)?;
+                let safe_id: String = cid
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                    .collect();
+                if safe_id.is_empty() {
+                    return Err(AppError::invalid("会话 ID 无法用于导出文件名"));
+                }
+                let file_name = format!("conversation-{safe_id}.json");
+                crate::export::path_guard::validate_file_name(&file_name)?;
+                let target_path = export_dir.join(&file_name);
+                if let Ok(meta) = std::fs::symlink_metadata(&target_path) {
+                    if meta.file_type().is_symlink() || meta.is_dir() {
+                        return Err(AppError::invalid("导出目标不能是符号链接或目录"));
+                    }
+                }
+                let validated = crate::export::path_guard::ValidatedExportPath {
+                    canonical_parent: export_dir,
+                    file_name,
+                    target_path,
+                };
+                let payload = serde_json::to_vec_pretty(&serde_json::json!({
+                    "conversation": conv,
+                    "messages": msgs,
+                }))?;
+                crate::export::path_guard::atomic_write_bytes(&validated, &payload, true)?;
+                Ok(())
+            })(),
             other => Err(AppError::invalid(format!("不支持的批处理动作：{other}"))),
         };
         match res {
@@ -896,5 +935,110 @@ mod a11 {
             cols.iter().any(|c| c == "original_project_id"),
             "RA11 gap: conversations 表缺少 original_project_id 字段以在原项目删除时提示重选目标"
         );
+    }
+}
+
+#[cfg(test)]
+mod q02r2_05_tests {
+    use super::*;
+    use crate::contract::ConversationBatchInput;
+    use crate::repo::test_conn;
+
+    fn temp_export_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("musecanvas-q02r2-05-{name}-{}", crate::repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn q02r2_05_a10_batch_export_requires_authorized_dir_and_hides_trashed() {
+        let conn = test_conn();
+        let conv = create(&conn, "Batch").unwrap();
+        let trashed = create(&conn, "Trashed").unwrap();
+        trash(&conn, &trashed.id).unwrap();
+
+        // Relative or missing directories are rejected per-item and write nothing.
+        for bad_target in [Some("relative-dir"), Some("json"), None] {
+            let bad = batch_action(
+                &conn,
+                &ConversationBatchInput {
+                    request_id: format!("req-bad-{}", crate::repo::new_id()),
+                    ids: vec![conv.id.clone()],
+                    action: "export".into(),
+                    target: bad_target.map(str::to_owned),
+                },
+            )
+            .unwrap();
+            assert_eq!(bad.item_results.len(), 1);
+            assert!(!bad.item_results[0].ok);
+            assert!(!std::path::Path::new("relative-dir").exists());
+        }
+
+        // Authorized absolute directory succeeds and writes valid JSON.
+        let dir = temp_export_dir("export");
+        let ok = batch_action(
+            &conn,
+            &ConversationBatchInput {
+                request_id: "req-export-1".into(),
+                ids: vec![conv.id.clone()],
+                action: "export".into(),
+                target: Some(dir.to_string_lossy().into_owned()),
+            },
+        )
+        .unwrap();
+        assert_eq!(ok.item_results.len(), 1);
+        assert!(ok.item_results[0].ok, "{:?}", ok.item_results);
+        let file = dir.join(format!("conversation-{}.json", conv.id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect::<String>()));
+        let written = std::fs::read_to_string(&file).unwrap();
+        assert!(written.contains("Batch"));
+        // Idempotent replay returns cached result with flag.
+        let replay = batch_action(
+            &conn,
+            &ConversationBatchInput {
+                request_id: "req-export-1".into(),
+                ids: vec![conv.id.clone()],
+                action: "export".into(),
+                target: Some(dir.to_string_lossy().into_owned()),
+            },
+        )
+        .unwrap();
+        assert!(replay.idempotent_replay);
+        assert_eq!(replay.item_results.len(), 1);
+
+        // Trashed conversation is rejected for archive/tag/export.
+        let trashed_res = batch_action(
+            &conn,
+            &ConversationBatchInput {
+                request_id: "req-trash-1".into(),
+                ids: vec![trashed.id.clone()],
+                action: "archive".into(),
+                target: None,
+            },
+        )
+        .unwrap();
+        assert!(!trashed_res.item_results[0].ok);
+        let tag_res = batch_action(
+            &conn,
+            &ConversationBatchInput {
+                request_id: "req-trash-2".into(),
+                ids: vec![trashed.id.clone()],
+                action: "tag".into(),
+                target: Some("重点".into()),
+            },
+        )
+        .unwrap();
+        assert!(!tag_res.item_results[0].ok);
+        let export_trashed = batch_action(
+            &conn,
+            &ConversationBatchInput {
+                request_id: "req-trash-3".into(),
+                ids: vec![trashed.id.clone()],
+                action: "export".into(),
+                target: Some(dir.to_string_lossy().into_owned()),
+            },
+        )
+        .unwrap();
+        assert!(!export_trashed.item_results[0].ok);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -91,9 +91,20 @@ export function CommandPalette({
         const nextChord = formatKeyEventChord(e)
         if (!nextChord) return
         const prev = bindings
-        const existingConflict = prev.find(
+        const savedConflict = prev.find(
           (b) => b.commandId !== rebindingId && b.chord.toLowerCase() === nextChord.toLowerCase(),
         )
+        // Detect conflicts against other actions' effective default chords as well as saved bindings.
+        const defaultConflict = actions
+          .filter((act) => act.id !== rebindingId)
+          .map((act) => ({
+            commandId: act.id,
+            chord: prev.find((b) => b.commandId === act.id)?.chord ?? act.defaultChord,
+          }))
+          .find((item) => item.chord.toLowerCase() === nextChord.toLowerCase())
+        const existingConflict = savedConflict
+          ? { commandId: savedConflict.commandId, chord: savedConflict.chord }
+          : defaultConflict
         const updated: ShortcutBinding[] = [
           ...prev.filter((b) => b.commandId !== rebindingId),
           {
@@ -103,11 +114,21 @@ export function CommandPalette({
             conflictWith: existingConflict?.commandId ?? null,
           },
         ]
+        if (existingConflict && !prev.some((b) => b.commandId === existingConflict.commandId)) {
+          updated.push({
+            commandId: existingConflict.commandId,
+            scope: 'global',
+            chord: existingConflict.chord,
+            conflictWith: rebindingId,
+          })
+        }
         setPreviousBindings(prev)
         setBindings(updated)
         setRebindingId(null)
         setConflictMsg(
-          existingConflict ? `快捷键 ${nextChord} 与「${existingConflict.commandId}」冲突，可撤销。` : null,
+          existingConflict
+            ? `快捷键 ${nextChord} 与「${existingConflict.commandId}」冲突，可撤销。`
+            : null,
         )
         void api
           .shortcutBindingsSet(updated)
@@ -126,7 +147,7 @@ export function CommandPalette({
     }
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [open, rebindingId, bindings, onClose])
+  }, [open, rebindingId, bindings, actions, onClose])
 
   const handleUndoConflict = () => {
     if (!previousBindings) return

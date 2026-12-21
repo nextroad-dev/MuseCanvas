@@ -1209,6 +1209,9 @@ export const shortcutBindingsSet = (bindings: ShortcutBinding[]) =>
 export const messageSetFavorite = (messageId: string, favorite: boolean) =>
   invoke<Message>('message_set_favorite', { messageId, favorite })
 
+export const messageListFavorites = (projectId: string | null = null) =>
+  invoke<Message[]>('message_list_favorites', { projectId })
+
 export const smartFilterList = (projectId: string | null = null) =>
   invoke<SmartFilter[]>('smart_filter_list', { projectId })
 
@@ -1225,6 +1228,9 @@ export const smartFilterDelete = (id: string) =>
 
 export const conversationBatchAction = (input: ConversationBatchInput) =>
   invoke<ConversationBatchResult>('conversation_batch_action', { input })
+
+export const conversationPickExportDir = () =>
+  invoke<string | null>('conversation_pick_export_dir')
 
 export const conversationListTrash = () =>
   invoke<Conversation[]>('conversation_list_trash')

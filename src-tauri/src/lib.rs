@@ -202,6 +202,8 @@ pub fn run() {
             commands::conversation::conversation_rename,
             commands::conversation::conversation_delete,
             commands::conversation::message_set_favorite,
+            commands::conversation::message_list_favorites,
+            commands::conversation::conversation_pick_export_dir,
             commands::conversation::smart_filter_list,
             commands::conversation::smart_filter_save,
             commands::conversation::smart_filter_delete,

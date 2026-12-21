@@ -2765,18 +2765,26 @@ export function ChatPane({
                     以此模型分支重答
                   </button>
                   {messages.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const target = messages[messages.length - 1]
-                        if (!target) return
-                        const curFav = favoriteMessageIds[target.id] ?? Boolean(target.favorite)
-                        void handleToggleMessageFavorite(target.id, !curFav)
-                      }}
-                      className={buttonClass('tonal', 'sm')}
-                    >
-                      {favoriteMessageIds[messages[messages.length - 1]?.id ?? ''] ? '取消收藏末条' : '收藏末条消息'}
-                    </button>
+                    <div className="flex w-full flex-col gap-1 rounded-control border border-border bg-tonal/30 p-2">
+                      <span className="text-muted-foreground">逐条消息收藏（跨项目智能筛选取并集）</span>
+                      {messages.slice(-12).reverse().map((msg) => {
+                        const curFav = favoriteMessageIds[msg.id] ?? Boolean(msg.favorite)
+                        return (
+                          <div key={msg.id} className="flex items-center justify-between gap-2">
+                            <span className="truncate text-foreground">
+                              {msg.role === 'user' ? '你' : '助手'}：{msg.content.slice(0, 40) || '（空）'}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => void handleToggleMessageFavorite(msg.id, !curFav)}
+                              className={buttonClass(curFav ? 'tonal' : 'ghost', 'sm')}
+                            >
+                              {curFav ? '取消收藏' : '收藏'}
+                            </button>
+                          </div>
+                        )
+                      })}
+                    </div>
                   )}
                   {messages.filter((m) => m.variantId && m.parentMessageId).map((m) => (
                     <button

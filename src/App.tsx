@@ -64,6 +64,17 @@ const WINDOW_SYNC_KEY = 'muse-window-artifact-sync'
 const DEFAULT_RATIO = 0.5
 const MIN_CHAT_PX = 360
 const MIN_PANEL_PX = 320
+const DEFAULT_COMMAND_CHORDS: Record<string, string> = {
+  'command.palette': 'Mod+K',
+  'chat.new': 'Mod+N',
+  'sidebar.toggle': 'Mod+B',
+  'view.focus': 'Mod+Shift+F',
+  'view.fullscreen': 'F11',
+  'window.detachConversation': 'Mod+Shift+D',
+  'window.reclaimBounds': 'Mod+Shift+R',
+  'window.summonMain': 'Ctrl+Alt+M',
+  'settings.open': 'Mod+,',
+}
 
 function readDetachedConversationId(): string | null {
   try {
@@ -239,6 +250,9 @@ export function App() {
   }, [])
 
   const [shortcutBindings, setShortcutBindings] = useState<ShortcutBinding[]>([])
+  const shortcutBindingsRef = useRef<ShortcutBinding[]>([])
+  const commandHandlersRef = useRef<Record<string, () => void>>({})
+  shortcutBindingsRef.current = shortcutBindings
 
   useEffect(() => {
     void api.shortcutBindingsGet().then(setShortcutBindings).catch(() => {})
@@ -251,38 +265,31 @@ export function App() {
   }, [])
 
   useEffect(() => {
+    const effectiveChord = (commandId: string) => {
+      const saved = shortcutBindings.find((b) => b.commandId === commandId)
+      return (saved?.chord ?? DEFAULT_COMMAND_CHORDS[commandId] ?? '').toLowerCase()
+    }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return
       const chord = formatKeyEventChord(e)
-      const paletteBinding = shortcutBindings.find((b) => b.commandId === 'command.palette')
-      const paletteChord = (paletteBinding?.chord || 'Mod+K').toLowerCase()
-      if (chord && chord.toLowerCase() === paletteChord) {
+      if (chord && chord.toLowerCase() === (effectiveChord('command.palette') || 'mod+k')) {
         e.preventDefault()
         setCommandPaletteOpen((v) => !v)
         return
       }
       if (chord) {
-        const matched = shortcutBindings.find(
-          (b) => b.commandId !== 'command.palette' && b.chord.toLowerCase() === chord.toLowerCase(),
+        const matched = Object.keys(DEFAULT_COMMAND_CHORDS).find(
+          (id) => id !== 'command.palette' && effectiveChord(id) === chord.toLowerCase(),
         )
         if (matched) {
+          // chat.new / sidebar.toggle / settings.open are dispatched by installDesktopGuards
+          // with the same persisted binding table to avoid duplicate invocation.
+          if (matched === 'chat.new' || matched === 'sidebar.toggle' || matched === 'settings.open') {
+            return
+          }
           e.preventDefault()
-          if (matched.commandId === 'view.focus') {
-            setFocusMode((v) => {
-              const next = !v
-              setViewMode(next ? 'focus' : 'normal')
-              return next
-            })
-            return
-          }
-          if (matched.commandId === 'view.fullscreen') {
-            setViewMode((v) => (v === 'fullscreen' ? (focusMode ? 'focus' : 'normal') : 'fullscreen'))
-            return
-          }
-          if (matched.commandId === 'chat.new') {
-            void newConversation()
-            return
-          }
+          commandHandlersRef.current[matched]?.()
+          return
         }
       }
       if (e.key === 'Escape' && !commandPaletteOpen) {
@@ -501,8 +508,9 @@ export function App() {
       onNewConversation: () => void handleNewConversation(),
       onToggleSidebar: () => setCollapsed((v) => !v),
       onToggleSettings: toggleSettings,
+      getBindings: () => shortcutBindingsRef.current,
     })
-  }, [handleNewConversation])
+  }, [handleNewConversation, toggleSettings])
 
   useEffect(() => {
     if (isResizing) return
@@ -966,6 +974,33 @@ export function App() {
     }
   }, [recoverySnap, getController])
 
+  commandHandlersRef.current = {
+    'view.focus': () =>
+      setFocusMode((prev) => {
+        const next = !prev
+        setViewMode(next ? 'focus' : 'normal')
+        return next
+      }),
+    'view.fullscreen': () =>
+      setViewMode((cur) => (cur === 'fullscreen' ? (focusMode ? 'focus' : 'normal') : 'fullscreen')),
+    'chat.new': () => void handleNewConversation(),
+    'sidebar.toggle': () => setCollapsed((v) => !v),
+    'settings.open': () => toggleSettings(),
+    'window.detachConversation': () => {
+      if (!activeId) return
+      void api
+        .windowDetachConversation(activeId, 'detached', {
+          x: Math.round((window.screenX || 40) + 40),
+          y: Math.round((window.screenY || 40) + 40),
+          width: 1080,
+          height: 760,
+        })
+        .catch((err) => setActionError(toAppError(err).message))
+    },
+    'window.reclaimBounds': () => reclaimCurrentWindowBounds(),
+    'window.summonMain': () => void api.windowSummonMain().catch(() => {}),
+  }
+
   return (
     <MotionConfig reducedMotion="user">
     <div
@@ -1066,6 +1101,7 @@ export function App() {
             onNewConversation={() => void handleNewConversation()}
             scrollToActiveSeq={sidebarScrollSeq}
             projects={projects}
+            selectedProjectId={selectedProjectId}
             onMoveConversationToProject={(cid, pid) => moveConversationToProject(cid, pid)}
           />
         )}
@@ -1319,17 +1355,24 @@ export function App() {
         artifacts={artifacts}
         actions={[
           {
-            id: 'conversation.new',
+            id: 'chat.new',
             label: '新建会话',
             category: '会话',
-            defaultChord: 'Mod+N',
-            onRun: () => void newConversation(),
+            defaultChord: DEFAULT_COMMAND_CHORDS['chat.new'],
+            onRun: () => void handleNewConversation(),
           },
           {
-            id: 'workspace.toggleFocus',
+            id: 'sidebar.toggle',
+            label: '切换侧栏显示',
+            category: '视图',
+            defaultChord: DEFAULT_COMMAND_CHORDS['sidebar.toggle'],
+            onRun: () => setCollapsed((v) => !v),
+          },
+          {
+            id: 'view.focus',
             label: focusMode ? '退出专注模式' : '进入专注模式',
             category: '视图',
-            defaultChord: 'Mod+Shift+F',
+            defaultChord: DEFAULT_COMMAND_CHORDS['view.focus'],
             onRun: () => {
               setFocusMode((prev) => {
                 const next = !prev
@@ -1339,17 +1382,17 @@ export function App() {
             },
           },
           {
-            id: 'workspace.toggleFullscreen',
+            id: 'view.fullscreen',
             label: viewMode === 'fullscreen' ? '退出全屏' : '进入全屏',
             category: '视图',
-            defaultChord: 'F11',
+            defaultChord: DEFAULT_COMMAND_CHORDS['view.fullscreen'],
             onRun: () => setViewMode((cur) => (cur === 'fullscreen' ? (focusMode ? 'focus' : 'normal') : 'fullscreen')),
           },
           {
             id: 'window.detachConversation',
             label: '在独立窗口打开当前会话',
             category: '窗口',
-            defaultChord: 'Mod+Shift+D',
+            defaultChord: DEFAULT_COMMAND_CHORDS['window.detachConversation'],
             onRun: () => {
               if (!activeId) return
               void api
@@ -1366,21 +1409,21 @@ export function App() {
             id: 'window.reclaimBounds',
             label: '找回窗口可见位置（多屏复位）',
             category: '窗口',
-            defaultChord: 'Mod+Shift+R',
+            defaultChord: DEFAULT_COMMAND_CHORDS['window.reclaimBounds'],
             onRun: () => reclaimCurrentWindowBounds(),
           },
           {
             id: 'window.summonMain',
             label: '唤起并聚焦主窗口',
             category: '窗口',
-            defaultChord: 'Ctrl+Alt+M',
+            defaultChord: DEFAULT_COMMAND_CHORDS['window.summonMain'],
             onRun: () => void api.windowSummonMain().catch(() => {}),
           },
           {
             id: 'settings.open',
             label: '打开设置',
             category: '应用',
-            defaultChord: 'Mod+,',
+            defaultChord: DEFAULT_COMMAND_CHORDS['settings.open'],
             onRun: () => toggleSettings(),
           },
         ] satisfies CommandPaletteAction[]}

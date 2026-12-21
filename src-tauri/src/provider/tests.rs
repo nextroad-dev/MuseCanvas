@@ -1944,3 +1944,35 @@ async fn reasoning_streams_across_all_four_protocols() {
         ]
     );
 }
+
+#[test]
+fn gemini_schema_sanitizer_strips_unsupported_keywords_and_converts_const() {
+    let raw = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "mode": { "type": "string", "const": "fast", "minLength": 1, "maxLength": 16 },
+            "items": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": { "name": { "type": "string", "maxLength": 80 } },
+                    "required": ["name"]
+                }
+            }
+        },
+        "required": ["mode"]
+    });
+    let sanitized = super::gemini::sanitize_gemini_schema(&raw);
+    assert!(sanitized.get("$schema").is_none());
+    assert!(sanitized.get("additionalProperties").is_none());
+    assert_eq!(sanitized["properties"]["mode"]["enum"], json!(["fast"]));
+    assert!(sanitized["properties"]["mode"].get("const").is_none());
+    assert!(sanitized["properties"]["mode"].get("minLength").is_none());
+    assert!(sanitized["properties"]["items"]["items"]
+        .get("additionalProperties")
+        .is_none());
+    assert_eq!(sanitized["required"], json!(["mode"]));
+}

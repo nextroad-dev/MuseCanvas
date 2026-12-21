@@ -121,6 +121,14 @@ pub fn scrub_snapshot_db(conn: &Connection) -> AppResult<()> {
         )?;
     }
 
+    if table_exists(conn, "fetch_providers")? {
+        conn.execute(
+            "UPDATE fetch_providers
+             SET last_test_at = NULL, last_test_status = NULL, last_test_error = NULL",
+            [],
+        )?;
+    }
+
     if table_exists(conn, "settings")? {
         let mut stmt = conn.prepare("SELECT key, value FROM settings")?;
         let rows = stmt

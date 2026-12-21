@@ -187,22 +187,11 @@ pub(crate) fn parse_args(arguments: Value) -> AppResult<ParsedBrowseTarget> {
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
-    if let Some(wait_ms) = args.wait_ms {
-        if wait_ms > MAX_WAIT_MS {
-            return Err(AppError::invalid(format!(
-                "web.browse waitMs 不能超过 {MAX_WAIT_MS}"
-            )));
-        }
-    }
-    let wait_ms = args.wait_ms.unwrap_or(DEFAULT_WAIT_MS);
+    let wait_ms = args.wait_ms.unwrap_or(DEFAULT_WAIT_MS).min(MAX_WAIT_MS);
 
     match (url, query) {
         (Some(raw_url), None) => {
-            if args.engine.is_some() || args.max_results.is_some() {
-                return Err(AppError::invalid(
-                    "web.browse 在 url 模式下不接受 engine 或 maxResults 参数",
-                ));
-            }
+            // Silently ignore query-mode optional fields (`engine`, `maxResults`) in url mode.
             if raw_url.len() > MAX_URL_LENGTH {
                 return Err(AppError::invalid(
                     "web.browse url 必须为 1-2048 字节的有效 HTTP/HTTPS URL",
@@ -214,26 +203,16 @@ pub(crate) fn parse_args(arguments: Value) -> AppResult<ParsedBrowseTarget> {
                     return Err(AppError::invalid("web.browse cursor 长度超过限制"));
                 }
             }
-            if let Some(max_chars) = args.max_chars {
-                if !(200..=HARD_MAX_CHARS).contains(&max_chars) {
-                    return Err(AppError::invalid(format!(
-                        "web.browse maxChars 必须在 200 到 {HARD_MAX_CHARS} 之间"
-                    )));
-                }
-            }
+            let max_chars = args.max_chars.map(|n| n.clamp(200, HARD_MAX_CHARS));
             Ok(ParsedBrowseTarget::Url {
                 url: validated.to_string(),
                 wait_ms,
                 cursor: args.cursor,
-                max_chars: args.max_chars,
+                max_chars,
             })
         }
         (None, Some(raw_query)) => {
-            if args.cursor.is_some() || args.max_chars.is_some() {
-                return Err(AppError::invalid(
-                    "web.browse 在 query 搜索模式下不接受 cursor 或 maxChars 参数",
-                ));
-            }
+            // Silently ignore url-mode optional fields (`cursor`, `maxChars`) in query mode.
             if raw_query.chars().count() > MAX_QUERY_CHARS {
                 return Err(AppError::invalid(format!(
                     "web.browse query 长度不能超过 {MAX_QUERY_CHARS} 字符"
@@ -247,12 +226,10 @@ pub(crate) fn parse_args(arguments: Value) -> AppResult<ParsedBrowseTarget> {
                 .as_deref()
                 .map(BrowserSearchEngine::parse)
                 .transpose()?;
-            let max_results = args.max_results.unwrap_or(DEFAULT_SEARCH_RESULTS);
-            if !(1..=MAX_SEARCH_RESULTS).contains(&max_results) {
-                return Err(AppError::invalid(format!(
-                    "web.browse maxResults 必须在 1 到 {MAX_SEARCH_RESULTS} 之间"
-                )));
-            }
+            let max_results = args
+                .max_results
+                .unwrap_or(DEFAULT_SEARCH_RESULTS)
+                .clamp(1, MAX_SEARCH_RESULTS);
             Ok(ParsedBrowseTarget::Query {
                 query: raw_query,
                 engine,
@@ -324,15 +301,15 @@ pub fn descriptor() -> ToolDescriptor {
                 },
                 "maxResults": {
                     "type": "integer",
-                    "description": "仅 query 模式有效：最多返回的结果条数，默认 5，范围 1-8。",
+                    "description": "仅 query 模式有效：最多返回的结果条数，默认 5，范围 1-8（超出自动截断）。",
                     "minimum": 1,
-                    "maximum": MAX_SEARCH_RESULTS
+                    "maximum": 50
                 },
                 "waitMs": {
                     "type": "integer",
-                    "description": "页面加载完成后的最大渲染稳定等待毫秒数，默认 1500，范围 0-8000。",
+                    "description": "页面加载完成后的最大渲染稳定等待毫秒数，默认 1500，范围 0-8000（超出自动截断）。",
                     "minimum": 0,
-                    "maximum": MAX_WAIT_MS
+                    "maximum": 60000
                 },
                 "cursor": {
                     "type": "string",
@@ -342,9 +319,9 @@ pub fn descriptor() -> ToolDescriptor {
                 },
                 "maxChars": {
                     "type": "integer",
-                    "description": "仅 url 模式有效：单页返回的最大字符数，默认 12000，范围 200-24000。",
-                    "minimum": 200,
-                    "maximum": HARD_MAX_CHARS
+                    "description": "仅 url 模式有效：单页返回的最大字符数，默认 12000，范围 200-24000（超出自动截断）。",
+                    "minimum": 1,
+                    "maximum": 200000
                 }
             },
             "additionalProperties": false
@@ -1310,11 +1287,26 @@ mod tests {
         assert!(parse_args(json!({})).is_err());
         assert!(parse_args(json!({"url": "https://example.com", "query": "rust"})).is_err());
         assert!(parse_args(json!({"url": "file:///etc/passwd"})).is_err());
-        assert!(parse_args(json!({"url": "https://example.com", "engine": "bing"})).is_err());
-        assert!(parse_args(json!({"query": "rust", "cursor": "abc:1"})).is_err());
         assert!(parse_args(json!({"query": "rust", "engine": "google"})).is_err());
-        assert!(parse_args(json!({"query": "rust", "maxResults": 20})).is_err());
-        assert!(parse_args(json!({"url": "https://example.com", "waitMs": 99999})).is_err());
+        // Cross-mode optional fields are ignored and out-of-range numeric bounds are clamped.
+        assert_eq!(
+            parse_args(json!({"url": "https://example.com", "engine": "bing", "waitMs": 99999, "maxChars": 50})).unwrap(),
+            ParsedBrowseTarget::Url {
+                url: "https://example.com/".into(),
+                wait_ms: MAX_WAIT_MS,
+                cursor: None,
+                max_chars: Some(200),
+            }
+        );
+        assert_eq!(
+            parse_args(json!({"query": "rust", "cursor": "abc:1", "maxResults": 20})).unwrap(),
+            ParsedBrowseTarget::Query {
+                query: "rust".into(),
+                engine: None,
+                max_results: MAX_SEARCH_RESULTS,
+                wait_ms: DEFAULT_WAIT_MS,
+            }
+        );
 
         assert!(matches!(
             parse_args(json!({"url": "https://example.com/app", "waitMs": 2000})).unwrap(),

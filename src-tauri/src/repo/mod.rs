@@ -8,6 +8,7 @@ pub mod artifact;
 pub mod component_chat;
 pub mod asset;
 pub mod conversation;
+pub mod fetch;
 pub mod mcp;
 pub mod memory;
 pub mod smart;

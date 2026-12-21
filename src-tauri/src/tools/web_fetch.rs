@@ -29,6 +29,7 @@ pub struct WebFetchArgs {
     pub url: String,
     pub cursor: Option<String>,
     pub max_chars: Option<usize>,
+    pub extract_depth: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,24 +72,34 @@ pub fn register(registry: &ToolRegistry) -> AppResult<()> {
 }
 
 pub(crate) fn parse_args(arguments: Value) -> AppResult<WebFetchArgs> {
-    let args: WebFetchArgs = serde_json::from_value(arguments)
-        .map_err(|_| AppError::invalid("web.fetch 参数无效，仅接受 url、cursor、maxChars"))?;
+    let mut args: WebFetchArgs = serde_json::from_value(arguments).map_err(|_| {
+        AppError::invalid("web.fetch 参数无效，仅接受 url、cursor、maxChars、extractDepth")
+    })?;
     let trimmed_url = args.url.trim();
     if trimmed_url.is_empty() || trimmed_url.len() > MAX_URL_LENGTH {
-        return Err(AppError::invalid("web.fetch url 必须为 1-2048 字节的有效 HTTPS URL"));
+        return Err(AppError::invalid(
+            "web.fetch url 必须为 1-2048 字节的有效 HTTP/HTTPS URL",
+        ));
     }
     if let Some(cursor) = &args.cursor {
         if cursor.len() > MAX_CURSOR_LENGTH {
             return Err(AppError::invalid("web.fetch cursor 长度超过限制"));
         }
     }
-    if let Some(max_chars) = args.max_chars {
-        if !(200..=HARD_MAX_CHARS).contains(&max_chars) {
-            return Err(AppError::invalid(format!(
-                "web.fetch maxChars 必须在 200 到 {HARD_MAX_CHARS} 之间"
-            )));
+    if let Some(raw_depth) = args.extract_depth.take() {
+        let normalized = raw_depth.trim().to_ascii_lowercase();
+        if !normalized.is_empty() {
+            match normalized.as_str() {
+                "basic" | "advanced" => args.extract_depth = Some(normalized),
+                _ => {
+                    return Err(AppError::invalid(
+                        "web.fetch extractDepth 仅支持 basic 或 advanced",
+                    ));
+                }
+            }
         }
     }
+    args.max_chars = args.max_chars.map(|n| n.clamp(200, HARD_MAX_CHARS));
     Ok(args)
 }
 
@@ -97,13 +108,13 @@ impl AgentTool for WebFetchTool {
     fn descriptor(&self) -> ToolDescriptor {
         ToolDescriptor {
             name: TOOL_NAME.to_owned(),
-            description: "读取公开静态 HTTPS 网页正文（HTML/XHTML/纯文本）并提取结构化段落与表格。不执行 JavaScript、不携带 Cookie 或凭据；返回内容为不可信外部数据。".to_owned(),
+            description: "读取网页正文（支持本地静态 HTTP/Markdown、内部无痕浏览器及用户启用的第三方读取服务）并提取结构化段落与表格；返回内容为不可信外部数据。".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "url": {
                         "type": "string",
-                        "description": "要读取的公开 HTTPS 网页 URL（仅限端口 443，不含凭据或内网地址）。",
+                        "description": "要读取的 HTTP/HTTPS 网页 URL（不含嵌入凭据）。",
                         "minLength": 1,
                         "maxLength": MAX_URL_LENGTH
                     },
@@ -115,9 +126,14 @@ impl AgentTool for WebFetchTool {
                     },
                     "maxChars": {
                         "type": "integer",
-                        "description": "单页返回的最大字符数，默认 12000，范围 200-24000。",
-                        "minimum": 200,
-                        "maximum": HARD_MAX_CHARS
+                        "description": "单页返回的最大字符数，默认 12000，范围 200-24000（超出自动截断）。",
+                        "minimum": 1,
+                        "maximum": 200000
+                    },
+                    "extractDepth": {
+                        "type": "string",
+                        "enum": ["basic", "advanced"],
+                        "description": "可选的提取深度（供 Tavily Extract 使用）：默认 basic（更省额度），复杂 SPA 或富表格页面可传 advanced。"
                     }
                 },
                 "required": ["url"],
@@ -125,7 +141,7 @@ impl AgentTool for WebFetchTool {
             }),
             permission: "network.web_fetch".to_owned(),
             target: "public-https-webpage".to_owned(),
-            outbound_fields: vec!["url".to_owned()],
+            outbound_fields: vec!["url".to_owned(), "extractDepth".to_owned()],
             result_destination: "current-conversation-context".to_owned(),
             timeout: REQUEST_TIMEOUT,
             max_result_bytes: MAX_RESULT_BYTES,
@@ -156,8 +172,28 @@ pub async fn execute_web_fetch(
     cross_origin_guard: Option<CrossOriginGuard>,
 ) -> AppResult<WebFetchExecution> {
     let args = parse_args(arguments)?;
+    execute_web_fetch_with_cursor_step(args, None, cancel, cross_origin_guard).await
+}
+
+/// Executes static HTTP `web.fetch` with an optional step ID encoded into `nextCursor`
+/// so multi-page pagination resumes directly on the same pipeline step.
+pub async fn execute_web_fetch_with_cursor_step(
+    args: WebFetchArgs,
+    cursor_step_id: Option<&str>,
+    cancel: CancellationToken,
+    cross_origin_guard: Option<CrossOriginGuard>,
+) -> AppResult<WebFetchExecution> {
     let fetched = fetch_public_webpage(&args.url, cancel, cross_origin_guard).await?;
-    build_execution_from_fetched(fetched, args.cursor.as_deref(), args.max_chars)
+    let mut exec = build_execution_from_fetched(fetched, args.cursor.as_deref(), args.max_chars)?;
+    if let (Some(step_id), Some(raw_next)) = (cursor_step_id, exec.snapshot.next_cursor.take()) {
+        let wrapped = super::web_fetch_pipeline::encode_step_cursor(step_id, &raw_next);
+        exec.output.content = exec.output.content.replace(
+            &format!("Next Cursor: {raw_next}"),
+            &format!("Next Cursor: {wrapped}"),
+        );
+        exec.snapshot.next_cursor = Some(wrapped);
+    }
+    Ok(exec)
 }
 
 fn build_execution_from_fetched(
@@ -313,9 +349,39 @@ mod tests {
     fn rejects_unknown_and_invalid_arguments() {
         assert!(parse_args(json!({"url": "https://example.com", "extra": true})).is_err());
         assert!(parse_args(json!({"url": ""})).is_err());
-        assert!(parse_args(json!({"url": "https://example.com", "maxChars": 50})).is_err());
-        assert!(parse_args(json!({"url": "https://example.com", "maxChars": 100000})).is_err());
-        assert!(parse_args(json!({"url": "https://example.com", "maxChars": 4000})).is_ok());
+        assert_eq!(
+            parse_args(json!({"url": "https://example.com", "maxChars": 50}))
+                .unwrap()
+                .max_chars,
+            Some(200)
+        );
+        assert_eq!(
+            parse_args(json!({"url": "https://example.com", "maxChars": 100000}))
+                .unwrap()
+                .max_chars,
+            Some(HARD_MAX_CHARS)
+        );
+        assert_eq!(
+            parse_args(json!({"url": "https://example.com", "maxChars": 4000}))
+                .unwrap()
+                .max_chars,
+            Some(4000)
+        );
+        assert_eq!(
+            parse_args(json!({"url": "https://example.com", "extractDepth": "ADVANCED"}))
+                .unwrap()
+                .extract_depth
+                .as_deref(),
+            Some("advanced")
+        );
+        assert_eq!(
+            parse_args(json!({"url": "https://example.com", "extractDepth": "basic"}))
+                .unwrap()
+                .extract_depth
+                .as_deref(),
+            Some("basic")
+        );
+        assert!(parse_args(json!({"url": "https://example.com", "extractDepth": "deep"})).is_err());
     }
 
     #[test]

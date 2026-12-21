@@ -23,6 +23,7 @@ import type {
   ConversationTask,
   CustomStylePack,
   CustomStylePackInput,
+  FetchOverview,
   MemoryCategory,
   MemoryProposal,
   Message,
@@ -295,6 +296,7 @@ export interface State {
   preferences: RuntimePreferences
   stylePacks: CustomStylePack[]
   searchProviders: SearchProviderInfo[]
+  fetchOverview: FetchOverview | null
   availableTools: AgentToolInfo[]
   messages: Record<string, Message[]>
   messageSources: Record<string, SourceBindingView[]>
@@ -365,6 +367,7 @@ let state: State = {
   preferences: DEFAULT_PREFERENCES,
   stylePacks: [],
   searchProviders: [],
+  fetchOverview: null,
   availableTools: [],
   messages: {},
   messageSources: {},
@@ -530,13 +533,14 @@ export async function moveConversationToProject(conversationId: string, projectI
 
 export async function loadRuntimePreferences() {
   try {
-    const [preferences, availableTools, searchProviders, stylePacks] = await Promise.all([
+    const [preferences, availableTools, searchProviders, fetchOverview, stylePacks] = await Promise.all([
       api.runtimePreferencesGet(),
       api.agentToolList().catch(() => [] as AgentToolInfo[]),
       api.searchProviderList().catch(() => [] as SearchProviderInfo[]),
+      api.fetchOverviewGet().catch(() => null),
       api.stylePackList().catch(() => [] as CustomStylePack[]),
     ])
-    set({ preferences, availableTools, searchProviders, stylePacks, preferencesLoaded: true })
+    set({ preferences, availableTools, searchProviders, fetchOverview, stylePacks, preferencesLoaded: true })
   } catch (e) {
     set({ preferencesLoaded: true, loadError: toAppError(e) })
   }
@@ -582,6 +586,20 @@ export async function refreshSearchProviders(): Promise<SearchProviderInfo[]> {
   } catch {
     return state.searchProviders
   }
+}
+
+export async function refreshFetchOverview(): Promise<FetchOverview | null> {
+  try {
+    const fetchOverview = await api.fetchOverviewGet()
+    set({ fetchOverview })
+    return fetchOverview
+  } catch {
+    return state.fetchOverview
+  }
+}
+
+export function setFetchOverview(fetchOverview: FetchOverview) {
+  set({ fetchOverview })
 }
 
 export function getDraft(key: string): ConversationDraft {

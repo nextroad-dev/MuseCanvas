@@ -72,19 +72,13 @@ impl SearchQuery {
             return Err(AppError::invalid("search query must be 1-512 characters"));
         }
         let language = language
-            .map(validate_language)
-            .transpose()?
+            .and_then(normalize_language)
             .map(str::to_owned);
         let time_range = time_range
             .map(validate_time_range)
             .transpose()?
             .map(str::to_owned);
-        let max_results = max_results.unwrap_or(MAX_RESULTS);
-        if !(1..=MAX_RESULTS).contains(&max_results) {
-            return Err(AppError::invalid(
-                "search result count must be between 1 and 5",
-            ));
-        }
+        let max_results = max_results.unwrap_or(MAX_RESULTS).clamp(1, MAX_RESULTS);
         Ok(Self {
             query: query.to_owned(),
             language,
@@ -711,10 +705,10 @@ fn web_search_descriptor() -> ToolDescriptor {
             "type":"object",
             "properties":{
                 "query":{"type":"string","minLength":1,"maxLength":512},
-                "language":{"type":"string","maxLength":5,"description":"Optional ISO language code, e.g. en, en-us, zh, zh-cn, zh-tw"},
+                "language":{"type":"string","maxLength":16,"description":"Optional ISO language code, e.g. en, en-us, zh, zh-cn, zh-tw (case-insensitive)"},
                 "strictLanguageFilter":{"type":"boolean","description":"Only enable strict language filtering when explicitly requested (Tavily filter_by_language)"},
                 "timeRange":{"type":"string","enum":["day","week","month","year"]},
-                "maxResults":{"type":"integer","minimum":1,"maximum":5}
+                "maxResults":{"type":"integer","minimum":1,"maximum":50,"description":"Number of results (default 5; values above 5 are clamped to 5)"}
             },
             "required":["query"],
             "additionalProperties":false
@@ -832,36 +826,33 @@ struct BraveHit {
     page_age: Option<String>,
 }
 
-fn validate_language(language: &str) -> AppResult<&str> {
-    let valid = matches!(
-        language,
-        "en" | "en-us"
-            | "en-gb"
-            | "zh"
-            | "zh-cn"
-            | "zh-tw"
-            | "ja"
-            | "ko"
-            | "fr"
-            | "de"
-            | "es"
-            | "pt"
-            | "ru"
-    );
-    if valid {
-        Ok(language)
-    } else {
-        Err(AppError::invalid(
-            "search language must be a supported ISO language code",
-        ))
+fn normalize_language(language: &str) -> Option<&'static str> {
+    let normalized = language.trim().to_ascii_lowercase().replace('_', "-");
+    match normalized.as_str() {
+        "en" | "english" => Some("en"),
+        "en-us" => Some("en-us"),
+        "en-gb" | "en-uk" => Some("en-gb"),
+        "zh" | "chinese" | "cn" => Some("zh"),
+        "zh-cn" | "zh-hans" | "zh-hans-cn" | "zh-sg" => Some("zh-cn"),
+        "zh-tw" | "zh-hant" | "zh-hant-tw" | "zh-hk" => Some("zh-tw"),
+        "ja" | "jp" | "japanese" => Some("ja"),
+        "ko" | "kr" | "korean" => Some("ko"),
+        "fr" | "french" => Some("fr"),
+        "de" | "german" => Some("de"),
+        "es" | "spanish" => Some("es"),
+        "pt" | "pt-br" | "pt-pt" | "portuguese" => Some("pt"),
+        "ru" | "russian" => Some("ru"),
+        _ => None,
     }
 }
 
-fn validate_time_range(time_range: &str) -> AppResult<&str> {
-    if matches!(time_range, "day" | "week" | "month" | "year") {
-        Ok(time_range)
-    } else {
-        Err(AppError::invalid("search time range is invalid"))
+fn validate_time_range(time_range: &str) -> AppResult<&'static str> {
+    match time_range.trim().to_ascii_lowercase().as_str() {
+        "day" => Ok("day"),
+        "week" => Ok("week"),
+        "month" => Ok("month"),
+        "year" => Ok("year"),
+        _ => Err(AppError::invalid("search time range is invalid")),
     }
 }
 
@@ -1373,10 +1364,21 @@ mod tests {
 
     #[test]
     fn search_query_rejects_invalid_language_range_and_result_count() {
-        assert!(SearchQuery::new("x", Some("invalid"), None, None).is_err());
         assert!(SearchQuery::new("x", None, Some("decade"), None).is_err());
-        assert!(SearchQuery::new("x", None, None, Some(6)).is_err());
         assert!(SearchQuery::new("  ", None, None, None).is_err());
+        // Case-insensitive language / timeRange normalize cleanly and maxResults clamps to 1..=5.
+        let normalized = SearchQuery::new("x", Some("zh-CN"), Some("WEEK"), Some(10)).unwrap();
+        assert_eq!(normalized.language.as_deref(), Some("zh-cn"));
+        assert_eq!(normalized.time_range.as_deref(), Some("week"));
+        assert_eq!(normalized.max_results, 5);
+        let hans = SearchQuery::new("x", Some("zh_Hans"), None, Some(0)).unwrap();
+        assert_eq!(hans.language.as_deref(), Some("zh-cn"));
+        assert_eq!(hans.max_results, 1);
+        // Unrecognized language degrades to None instead of failing.
+        assert!(SearchQuery::new("x", Some("invalid"), None, None)
+            .unwrap()
+            .language
+            .is_none());
         assert_eq!(
             SearchQuery::new("  question  ", None, None, None)
                 .unwrap()

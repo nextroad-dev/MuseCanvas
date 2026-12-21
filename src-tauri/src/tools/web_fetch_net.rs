@@ -31,7 +31,7 @@ pub const MAX_DECOMPRESSED_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_URL_BYTES: usize = 2_048;
 
 const FETCH_USER_AGENT: &str = "MuseCanvas/1.0 (+local-first desktop workspace)";
-const FETCH_ACCEPT: &str = "text/html,application/xhtml+xml,text/plain;q=0.9";
+const FETCH_ACCEPT: &str = "text/markdown, text/html;q=0.95, application/xhtml+xml;q=0.9, text/plain;q=0.8";
 const FETCH_ACCEPT_ENCODING: &str = "gzip, deflate, identity";
 
 /// Optional guard called before following a redirect to a different `(scheme, host, port)`.
@@ -186,7 +186,7 @@ async fn fetch_with_policy(
         let mime = extract_mime_essence(&content_type_header);
         if !is_allowed_content_type(&mime) {
             return Err(AppError::invalid(format!(
-                "不支持的网页内容类型 '{}'，仅支持 text/html、application/xhtml+xml 和 text/plain",
+                "不支持的网页内容类型 '{}'，仅支持 text/html、application/xhtml+xml、text/markdown 和 text/plain",
                 if mime.is_empty() { "unknown" } else { &mime }
             )));
         }
@@ -289,7 +289,67 @@ fn extract_mime_essence(content_type: &str) -> String {
 }
 
 fn is_allowed_content_type(mime: &str) -> bool {
-    matches!(mime, "text/html" | "application/xhtml+xml" | "text/plain")
+    matches!(
+        mime,
+        "text/html" | "application/xhtml+xml" | "text/plain" | "text/markdown" | "text/x-markdown"
+    )
+}
+
+/// Returns `true` when `raw_url` targets localhost, a local/internal domain, or a
+/// loopback/private/link-local/reserved IP address. Used to prevent leaking intranet/local
+/// URLs to public third-party cloud scraping APIs and to classify self-hosted endpoints.
+pub fn is_local_or_private_url(raw_url: &str) -> bool {
+    let Ok(url) = Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    let Some(host) = url.host() else {
+        return false;
+    };
+    match host {
+        url::Host::Ipv4(ip) => is_non_public_ipv4(ip),
+        url::Host::Ipv6(ip) => is_non_public_ipv6(ip),
+        url::Host::Domain(domain) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".local")
+                || lower.ends_with(".internal")
+                || lower.ends_with(".lan")
+                || lower.ends_with(".home.arpa")
+                || !lower.contains('.')
+        }
+    }
+}
+
+fn is_non_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_multicast()
+        // Shared Address Space / CGNAT (100.64.0.0/10)
+        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64)
+        // Benchmarking / Fake-IP (198.18.0.0/15)
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+        // Reserved (240.0.0.0/4)
+        || o[0] >= 240
+}
+
+fn is_non_public_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_non_public_ipv4(v4);
+    }
+    let seg0 = ip.segments()[0];
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        // Unique local address fc00::/7
+        || (seg0 & 0xfe00) == 0xfc00
+        // Link-local fe80::/10
+        || (seg0 & 0xffc0) == 0xfe80
 }
 
 async fn read_bounded_stream(
@@ -432,6 +492,53 @@ mod tests {
         assert!(parse_and_validate_url("https://user:pass@example.com/a").is_err());
         assert!(parse_and_validate_url("file:///etc/passwd").is_err());
         assert!(parse_and_validate_url("ftp://example.com/a").is_err());
+    }
+
+    #[test]
+    fn detects_local_and_private_urls_for_cloud_leak_protection() {
+        assert!(is_local_or_private_url("http://localhost:11235/md"));
+        assert!(is_local_or_private_url("http://sub.localhost/a"));
+        assert!(is_local_or_private_url("http://127.0.0.1:8080/a"));
+        assert!(is_local_or_private_url("https://10.0.0.8/internal"));
+        assert!(is_local_or_private_url("https://192.168.1.10/docs"));
+        assert!(is_local_or_private_url("https://172.16.5.2/docs"));
+        assert!(is_local_or_private_url("https://100.64.0.5/a"));
+        assert!(is_local_or_private_url("https://198.18.0.1/a"));
+        assert!(is_local_or_private_url("http://[::1]:3000/a"));
+        assert!(is_local_or_private_url("https://printer.local/a"));
+        assert!(is_local_or_private_url("https://wiki.internal/doc"));
+        assert!(is_local_or_private_url("http://intranet/doc"));
+
+        assert!(!is_local_or_private_url("https://example.com/article"));
+        assert!(!is_local_or_private_url("https://docs.rs/reqwest"));
+        assert!(!is_local_or_private_url("https://1.1.1.1/"));
+    }
+
+    #[tokio::test]
+    async fn accepts_negotiated_text_markdown_content_type() {
+        let app = Router::new().route(
+            "/doc",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
+                    "# Markdown Endpoint\n\nThis page is served natively as clean markdown for agents.",
+                )
+            }),
+        );
+        let (base, handle) = spawn_server(app).await;
+        let doc = fetch_with_policy(
+            &format!("{base}/doc"),
+            CancellationToken::new(),
+            None,
+            test_policy(),
+        )
+        .await
+        .unwrap();
+        assert!(doc.content_type.starts_with("text/markdown"));
+        assert!(String::from_utf8(doc.body_bytes)
+            .unwrap()
+            .contains("# Markdown Endpoint"));
+        handle.abort();
     }
 
     #[tokio::test]

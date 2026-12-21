@@ -11,17 +11,71 @@ pub mod web_browser;
 pub mod web_fetch;
 pub mod web_fetch_html;
 pub mod web_fetch_net;
+pub mod web_fetch_pipeline;
+pub mod web_fetch_providers;
 pub mod web_search;
 
-use crate::contract::{AppError, AppResult, ArtifactType, ChatEvent, ComputeResultDetail, ToolApprovalDecision};
+use crate::contract::{AppError, AppResult, ArtifactType, ChatEvent, ComputeResultDetail, Protocol, ToolApprovalDecision};
 use crate::provider::ToolDefinition;
 use async_trait::async_trait;
-use serde_json::Value;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
+
+/// Coarse, privacy-safe failure classification for local tool-calling diagnostics.
+/// Never carries raw argument values, user prompts, or credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolFailureCategory {
+    ProtocolFinishReason,
+    JsonParse,
+    UnknownTool,
+    SchemaValidation,
+    PrecheckRejected,
+    GuideGate,
+    Timeout,
+    UpstreamError,
+    ExecutionError,
+}
+
+impl ToolFailureCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ProtocolFinishReason => "protocol_finish_reason",
+            Self::JsonParse => "json_parse",
+            Self::UnknownTool => "unknown_tool",
+            Self::SchemaValidation => "schema_validation",
+            Self::PrecheckRejected => "precheck_rejected",
+            Self::GuideGate => "guide_gate",
+            Self::Timeout => "timeout",
+            Self::UpstreamError => "upstream_error",
+            Self::ExecutionError => "execution_error",
+        }
+    }
+}
+
+/// Logs one structured, secret-free diagnostic line for local tool-call observability.
+pub fn log_tool_failure(
+    tool_name: &str,
+    protocol: Option<Protocol>,
+    category: ToolFailureCategory,
+    recovered: bool,
+) {
+    let protocol_label = match protocol {
+        Some(Protocol::OpenAiChat) => "openai-chat",
+        Some(Protocol::OpenAiResponses) => "openai-responses",
+        Some(Protocol::Anthropic) => "anthropic",
+        Some(Protocol::Gemini) => "gemini",
+        None => "unknown",
+    };
+    eprintln!(
+        "[tool-diag] tool={tool_name} protocol={protocol_label} category={} recovered={recovered}",
+        category.as_str()
+    );
+}
 
 const MAX_SCHEMA_BYTES: usize = 32 * 1024;
 const MAX_SCHEMA_NODES: usize = 256;
@@ -79,6 +133,12 @@ pub trait AgentTool: Send + Sync {
     fn precheck(&self, _context: &ToolContext, _arguments: &Value) -> AppResult<()> {
         Ok(())
     }
+
+    /// Optional human-readable wire name exposed to models while keeping `descriptor().name`
+    /// (`registry_name`) stable for persisted permissions.
+    fn wire_name_hint(&self) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -124,7 +184,10 @@ impl ToolRegistry {
     pub fn register(&self, handler: Arc<dyn AgentTool>) -> AppResult<()> {
         let descriptor = handler.descriptor();
         validate_descriptor(&descriptor)?;
-        let wire_name = protocol_alias(&descriptor.name)?;
+        let wire_name = match handler.wire_name_hint() {
+            Some(hint) => validate_wire_name(&hint)?,
+            None => protocol_alias(&descriptor.name)?,
+        };
         let mut tools = self
             .tools
             .write()
@@ -178,6 +241,42 @@ impl ToolRegistry {
             .ok_or_else(|| {
                 AppError::invalid(format!("model requested an unknown tool: {wire_name}"))
             })
+    }
+
+    /// Resolves a model-emitted tool name: prefers exact `wire_name`, then falls back to
+    /// exact `descriptor.name` (e.g. `artifact.create`) or normalized alias (`web_search`)
+    /// so prompt names and wire aliases never drift. Callers must still enforce `enabled_tools`.
+    pub fn resolve_model_tool_name(&self, requested_name: &str) -> AppResult<RegisteredTool> {
+        let trimmed = requested_name.trim();
+        let tools = self
+            .tools
+            .read()
+            .map_err(|_| AppError::internal("tool registry lock poisoned"))?;
+        if let Some(found) = tools.values().find(|tool| tool.wire_name == trimmed) {
+            return Ok(found.clone());
+        }
+        if let Some(found) = tools.get(trimmed) {
+            return Ok(found.clone());
+        }
+        if let Ok(aliased) = protocol_alias(trimmed) {
+            if let Some(found) = tools.values().find(|tool| tool.wire_name == aliased) {
+                return Ok(found.clone());
+            }
+        }
+        if let Some(stripped) = trimmed.strip_prefix("mc_") {
+            let mut matches = tools.values().filter(|tool| {
+                protocol_alias(&tool.descriptor.name)
+                    .ok()
+                    .and_then(|a| a.strip_prefix("mc_").map(|s| s == stripped))
+                    .unwrap_or(false)
+            });
+            if let (Some(only), None) = (matches.next(), matches.next()) {
+                return Ok(only.clone());
+            }
+        }
+        Err(AppError::invalid(format!(
+            "model requested an unknown tool: {trimmed}"
+        )))
     }
 
     pub fn unregister(&self, name: &str) -> AppResult<Option<RegisteredTool>> {
@@ -464,6 +563,133 @@ fn validate_schema_node(value: &Value, depth: usize, nodes: &mut usize) -> AppRe
     Ok(())
 }
 
+/// Parses raw JSON tool arguments, treating blank/empty strings (common from some providers
+/// for zero-argument tools) as `{}`.
+pub fn parse_tool_arguments_json(raw: &str) -> Result<Value, serde_json::Error> {
+    if raw.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_str(raw)
+}
+
+/// Computes a deterministic SHA-256 fingerprint for deduplicating repeated rejected tool calls.
+pub fn argument_fingerprint(tool_name: &str, arguments: &Value) -> AppResult<String> {
+    let bytes = serde_json::to_vec(&json!([tool_name, arguments]))?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+/// Applies schema-guided, lossless normalization before validation:
+/// - strips explicit `null` on optional (non-required) known properties,
+/// - coerces unambiguous scalar literals (e.g. `5.0` or `"5"` for `integer`, `"true"` for `boolean`).
+/// Required fields and unknown keys are left intact so validation still reports real errors.
+pub fn normalize_arguments(schema: &Value, arguments: &mut Value) {
+    normalize_schema_value(schema, arguments);
+}
+
+fn normalize_schema_value(schema: &Value, value: &mut Value) {
+    let Some(schema_obj) = schema.as_object() else {
+        return;
+    };
+    let expected = schema_obj.get("type").and_then(Value::as_str);
+    match expected {
+        Some("integer") => {
+            if let Some(f) = value.as_f64() {
+                if value.as_i64().is_none()
+                    && value.as_u64().is_none()
+                    && f.is_finite()
+                    && f.fract() == 0.0
+                    && f >= (i64::MIN as f64)
+                    && f <= (i64::MAX as f64)
+                {
+                    *value = Value::Number(serde_json::Number::from(f as i64));
+                }
+            } else if let Some(s) = value.as_str() {
+                if let Ok(parsed) = s.trim().parse::<i64>() {
+                    *value = Value::Number(serde_json::Number::from(parsed));
+                }
+            }
+        }
+        Some("number") => {
+            if let Some(s) = value.as_str() {
+                if let Ok(parsed) = s.trim().parse::<f64>() {
+                    if parsed.is_finite() {
+                        if let Some(num) = serde_json::Number::from_f64(parsed) {
+                            *value = Value::Number(num);
+                        }
+                    }
+                }
+            }
+        }
+        Some("boolean") => {
+            if let Some(s) = value.as_str() {
+                let trimmed = s.trim();
+                if trimmed.eq_ignore_ascii_case("true") {
+                    *value = Value::Bool(true);
+                } else if trimmed.eq_ignore_ascii_case("false") {
+                    *value = Value::Bool(false);
+                }
+            }
+        }
+        Some("string") => {
+            if let (Some(raw), Some(allowed)) = (
+                value.as_str(),
+                schema_obj.get("enum").and_then(Value::as_array),
+            ) {
+                let trimmed = raw.trim();
+                if !allowed.iter().any(|v| v.as_str() == Some(raw)) {
+                    let mut matches = allowed
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .filter(|candidate| candidate.eq_ignore_ascii_case(trimmed));
+                    if let (Some(canonical), None) = (matches.next(), matches.next()) {
+                        *value = Value::String(canonical.to_owned());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    match value {
+        Value::Object(map) => {
+            let required: HashSet<&str> = schema_obj
+                .get("required")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let Some(properties) = schema_obj.get("properties").and_then(Value::as_object) else {
+                return;
+            };
+            let null_optionals: Vec<String> = map
+                .iter()
+                .filter(|(k, v)| {
+                    v.is_null()
+                        && properties.contains_key(k.as_str())
+                        && !required.contains(k.as_str())
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in null_optionals {
+                map.remove(&key);
+            }
+            for (key, child) in map.iter_mut() {
+                if let Some(child_schema) = properties.get(key) {
+                    normalize_schema_value(child_schema, child);
+                }
+            }
+        }
+        Value::Array(items) => {
+            if let Some(item_schema) = schema_obj.get("items") {
+                for item in items.iter_mut() {
+                    normalize_schema_value(item_schema, item);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn validate_arguments(schema: &Value, arguments: &Value) -> AppResult<()> {
     if !arguments.is_object() {
         return Err(AppError::invalid("tool arguments must be a JSON object"));
@@ -600,6 +826,20 @@ fn protocol_alias(name: &str) -> AppResult<String> {
         return Err(AppError::invalid("tool protocol alias exceeds 64 bytes"));
     }
     Ok(alias)
+}
+
+fn validate_wire_name(hint: &str) -> AppResult<String> {
+    if hint.is_empty()
+        || hint.len() > MAX_TOOL_NAME_BYTES
+        || !hint
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return Err(AppError::invalid(
+            "tool wire name hint must be 1-64 ASCII letters, digits, underscore or hyphen",
+        ));
+    }
+    Ok(hint.to_owned())
 }
 
 #[cfg(test)]
@@ -813,5 +1053,128 @@ mod tests {
             .await
             .is_err());
         assert!(manager.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn normalize_arguments_strips_optional_nulls_and_coerces_scalars_and_enums() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "minLength": 1},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 10},
+                "strict": {"type": "boolean"},
+                "range": {"type": "string", "enum": ["day", "week", "month"]},
+                "cursor": {"type": "string"}
+            },
+            "required": ["query"],
+            "additionalProperties": false
+        });
+        let mut args = json!({
+            "query": "rust",
+            "limit": "5",
+            "strict": "TRUE",
+            "range": "WEEK",
+            "cursor": null
+        });
+        normalize_arguments(&schema, &mut args);
+        assert!(args.get("cursor").is_none());
+        assert_eq!(args["limit"], 5);
+        assert_eq!(args["strict"], true);
+        assert_eq!(args["range"], "week");
+        assert!(validate_arguments(&schema, &args).is_ok());
+
+        // Whole float `4.0` coerces to integer `4`.
+        let mut float_args = json!({"query": "rust", "limit": 4.0});
+        normalize_arguments(&schema, &mut float_args);
+        assert_eq!(float_args["limit"], 4);
+        assert!(validate_arguments(&schema, &float_args).is_ok());
+
+        // Required `null` is preserved so validation reports the real failure.
+        let mut req_null = json!({"query": null});
+        normalize_arguments(&schema, &mut req_null);
+        assert!(validate_arguments(&schema, &req_null).is_err());
+
+        // Empty tool argument payloads parse cleanly as `{}`.
+        assert_eq!(parse_tool_arguments_json("   ").unwrap(), json!({}));
+    }
+
+    #[test]
+    fn resolve_model_tool_name_supports_wire_name_raw_name_and_custom_hint() {
+        struct HintedTool(ToolDescriptor);
+        #[async_trait]
+        impl AgentTool for HintedTool {
+            fn descriptor(&self) -> ToolDescriptor {
+                self.0.clone()
+            }
+            fn wire_name_hint(&self) -> Option<String> {
+                Some("mcp_search_docs_1234567890".into())
+            }
+            async fn execute(
+                &self,
+                _context: ToolContext,
+                _arguments: Value,
+                _cancel: CancellationToken,
+            ) -> AppResult<ToolOutput> {
+                unreachable!()
+            }
+        }
+        let registry = ToolRegistry::new();
+        registry
+            .register(fake("web.search", json!({"type":"object"})))
+            .unwrap();
+        registry
+            .register(Arc::new(HintedTool(ToolDescriptor {
+                name: "mcp.srv1.abcdef0123456789".into(),
+                description: "MCP docs".into(),
+                input_schema: json!({"type":"object"}),
+                permission: "mcp.call".into(),
+                target: "srv1".into(),
+                outbound_fields: Vec::new(),
+                result_destination: "model".into(),
+                timeout: Duration::from_secs(5),
+                max_result_bytes: 1024,
+            })))
+            .unwrap();
+
+        assert_eq!(
+            registry
+                .resolve_model_tool_name("mc_web_search")
+                .unwrap()
+                .descriptor
+                .name,
+            "web.search"
+        );
+        assert_eq!(
+            registry
+                .resolve_model_tool_name("web.search")
+                .unwrap()
+                .descriptor
+                .name,
+            "web.search"
+        );
+        assert_eq!(
+            registry
+                .resolve_model_tool_name("web_search")
+                .unwrap()
+                .descriptor
+                .name,
+            "web.search"
+        );
+        assert_eq!(
+            registry
+                .resolve_model_tool_name("mcp_search_docs_1234567890")
+                .unwrap()
+                .descriptor
+                .name,
+            "mcp.srv1.abcdef0123456789"
+        );
+        assert_eq!(
+            registry
+                .resolve_model_tool_name("mcp.srv1.abcdef0123456789")
+                .unwrap()
+                .descriptor
+                .name,
+            "mcp.srv1.abcdef0123456789"
+        );
     }
 }

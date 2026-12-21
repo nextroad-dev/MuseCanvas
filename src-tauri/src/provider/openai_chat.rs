@@ -233,9 +233,24 @@ struct PartialToolCall {
     arguments: String,
 }
 
+fn merge_stream_identifier(slot: &mut String, incoming: &str) {
+    if incoming.is_empty() {
+        return;
+    }
+    if slot.is_empty() {
+        slot.push_str(incoming);
+    } else if slot == incoming || slot.ends_with(incoming) {
+        // Some OpenAI-compatible gateways repeat the full id/name on every delta chunk.
+    } else if incoming.starts_with(slot.as_str()) {
+        *slot = incoming.to_owned();
+    } else {
+        slot.push_str(incoming);
+    }
+}
+
 fn finish_reason(reason: &str) -> TurnFinishReason {
     match reason {
-        "tool_calls" => TurnFinishReason::ToolCalls,
+        "tool_calls" | "function_call" => TurnFinishReason::ToolCalls,
         "stop" => TurnFinishReason::Stop,
         "length" => TurnFinishReason::Length,
         _ => TurnFinishReason::Other,
@@ -314,14 +329,39 @@ impl SseHandler for OpenAiStream {
                     .and_then(Value::as_array)
                 {
                     for delta in deltas {
-                        let index = delta.get("index").and_then(Value::as_u64).unwrap_or(0);
+                        let incoming_id = delta
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty());
+                        let index = match delta.get("index").and_then(Value::as_u64) {
+                            Some(idx) => idx,
+                            None => {
+                                if let Some(id) = incoming_id {
+                                    if let Some((&existing_idx, _)) =
+                                        self.tool_calls.iter().find(|(_, p)| p.id == id)
+                                    {
+                                        existing_idx
+                                    } else if self.tool_calls.values().any(|p| !p.id.is_empty()) {
+                                        self.tool_calls
+                                            .keys()
+                                            .next_back()
+                                            .map(|last| last + 1)
+                                            .unwrap_or(0)
+                                    } else {
+                                        0
+                                    }
+                                } else {
+                                    self.tool_calls.keys().next_back().copied().unwrap_or(0)
+                                }
+                            }
+                        };
                         let partial = self.tool_calls.entry(index).or_default();
-                        if let Some(id) = delta.get("id").and_then(Value::as_str) {
-                            partial.id.push_str(id);
+                        if let Some(id) = incoming_id {
+                            merge_stream_identifier(&mut partial.id, id);
                         }
                         if let Some(function) = delta.get("function") {
                             if let Some(name) = function.get("name").and_then(Value::as_str) {
-                                partial.name.push_str(name);
+                                merge_stream_identifier(&mut partial.name, name);
                             }
                             if let Some(arguments) =
                                 function.get("arguments").and_then(Value::as_str)
@@ -345,7 +385,11 @@ impl SseHandler for OpenAiStream {
                 .map(|call| ToolCall {
                     id: call.id.clone(),
                     name: call.name.clone(),
-                    arguments: call.arguments.clone(),
+                    arguments: if call.arguments.trim().is_empty() {
+                        "{}".into()
+                    } else {
+                        call.arguments.clone()
+                    },
                 })
                 .collect::<Vec<_>>();
             if !calls.is_empty() && self.preserve_reasoning && !self.reasoning_content.is_empty() {
@@ -358,10 +402,17 @@ impl SseHandler for OpenAiStream {
             } else if let Ok(mut continuation) = self.continuation.lock() {
                 *continuation = None;
             }
+            let has_calls = !calls.is_empty();
             chunks.extend(calls.into_iter().map(StreamChunk::ToolCall));
-            chunks.push(StreamChunk::TurnComplete(
-                self.finish_reason.unwrap_or(TurnFinishReason::Other),
-            ));
+            // Tolerate OpenAI-compatible gateways that emit `stop` / null finish_reason
+            // after complete tool_calls, while preserving `Length` truncation as an error.
+            let resolved_finish =
+                if has_calls && !matches!(self.finish_reason, Some(TurnFinishReason::Length)) {
+                    TurnFinishReason::ToolCalls
+                } else {
+                    self.finish_reason.unwrap_or(TurnFinishReason::Other)
+                };
+            chunks.push(StreamChunk::TurnComplete(resolved_finish));
         }
         chunks.extend(self.usage.take().map(StreamChunk::Usage));
         chunks
@@ -442,5 +493,98 @@ impl ProviderAdapter for OpenAiChatAdapter {
         )
         .await?;
         parse_remote_models(&v)
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    fn sse(payload: Value) -> SseEvent {
+        SseEvent {
+            event: None,
+            data: payload.to_string(),
+        }
+    }
+
+    #[test]
+    fn openai_stream_deduplicates_repeated_id_and_name_and_tolerates_stop_finish() {
+        let mut handler = OpenAiStream {
+            track_tools: true,
+            ..Default::default()
+        };
+        // Gateway repeats full id & name on every delta chunk and ends with finish_reason="stop".
+        handler
+            .on_event(sse(json!({
+                "choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_1", "function": {"name": "mc_web_search", "arguments": "{\"query\":"}}]}, "finish_reason": null}]
+            })))
+            .unwrap();
+        handler
+            .on_event(sse(json!({
+                "choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_1", "function": {"name": "mc_web_search", "arguments": "\"rust\"}"}}]}, "finish_reason": "stop"}]
+            })))
+            .unwrap();
+        let chunks = handler.on_end();
+        assert_eq!(
+            chunks,
+            vec![
+                StreamChunk::ToolCall(ToolCall {
+                    id: "call_1".into(),
+                    name: "mc_web_search".into(),
+                    arguments: r#"{"query":"rust"}"#.into(),
+                }),
+                StreamChunk::TurnComplete(TurnFinishReason::ToolCalls),
+            ]
+        );
+    }
+
+    #[test]
+    fn openai_stream_splits_unindexed_parallel_calls_defaults_empty_args_and_preserves_length() {
+        let mut handler = OpenAiStream {
+            track_tools: true,
+            ..Default::default()
+        };
+        // Parallel calls without `index` and with empty arguments string.
+        handler
+            .on_event(sse(json!({
+                "choices": [{"delta": {"tool_calls": [
+                    {"id": "call_a", "function": {"name": "mc_artifact_list", "arguments": ""}},
+                    {"id": "call_b", "function": {"name": "mc_web_search", "arguments": "{\"query\":\"a\"}"}}
+                ]}, "finish_reason": null}]
+            })))
+            .unwrap();
+        let chunks = handler.on_end();
+        assert_eq!(
+            chunks,
+            vec![
+                StreamChunk::ToolCall(ToolCall {
+                    id: "call_a".into(),
+                    name: "mc_artifact_list".into(),
+                    arguments: "{}".into(),
+                }),
+                StreamChunk::ToolCall(ToolCall {
+                    id: "call_b".into(),
+                    name: "mc_web_search".into(),
+                    arguments: r#"{"query":"a"}"#.into(),
+                }),
+                StreamChunk::TurnComplete(TurnFinishReason::ToolCalls),
+            ]
+        );
+
+        // Truncation (`length`) must NOT be promoted to ToolCalls.
+        let mut truncated = OpenAiStream {
+            track_tools: true,
+            ..Default::default()
+        };
+        truncated
+            .on_event(sse(json!({
+                "choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_cut", "function": {"name": "mc_web_search", "arguments": "{\"query\":\"trun"}}]}, "finish_reason": "length"}]
+            })))
+            .unwrap();
+        let chunks = truncated.on_end();
+        assert!(matches!(
+            chunks.last(),
+            Some(StreamChunk::TurnComplete(TurnFinishReason::Length))
+        ));
     }
 }

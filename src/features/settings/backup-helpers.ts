@@ -17,6 +17,7 @@ const EXCLUDED_CATEGORY_LABELS: Readonly<Record<string, string>> = {
 const RECONFIGURE_ACTION_LABELS: Readonly<Record<BackupReconfigureKind, string>> = {
   modelProvider: '需重新配置密钥或登录',
   searchProvider: '需重新填写密钥',
+  fetchProvider: '需重新填写抓取密钥',
   mcpServer: '需检查配置并手动连接',
 }
 

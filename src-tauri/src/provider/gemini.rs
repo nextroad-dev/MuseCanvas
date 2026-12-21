@@ -199,12 +199,57 @@ fn request_body(
             "functionDeclarations": req.tools.iter().map(|tool| json!({
                 "name": tool.name,
                 "description": tool.description,
-                "parameters": tool.parameters,
+                "parameters": sanitize_gemini_schema(&tool.parameters),
             })).collect::<Vec<_>>(),
         }]);
         body["toolConfig"] = json!({ "functionCallingConfig": { "mode": "AUTO" } });
     }
     Ok(body)
+}
+
+/// Strips JSON Schema keywords that Gemini's OpenAPI-subset `Schema` object rejects
+/// (such as `additionalProperties`, `$schema`, `minLength`, `maxLength`, `const`),
+/// while preserving core types, enums, required fields, and nested structures.
+pub(crate) fn sanitize_gemini_schema(schema: &Value) -> Value {
+    let Some(obj) = schema.as_object() else {
+        return schema.clone();
+    };
+    let mut out = serde_json::Map::new();
+    for (key, value) in obj {
+        match key.as_str() {
+            "$schema"
+            | "additionalProperties"
+            | "minLength"
+            | "maxLength"
+            | "minProperties"
+            | "maxProperties"
+            | "default"
+            | "examples" => continue,
+            "const" => {
+                if !obj.contains_key("enum") {
+                    out.insert("enum".into(), Value::Array(vec![value.clone()]));
+                }
+            }
+            "properties" => {
+                if let Some(props) = value.as_object() {
+                    let sanitized = props
+                        .iter()
+                        .map(|(prop_name, prop_schema)| {
+                            (prop_name.clone(), sanitize_gemini_schema(prop_schema))
+                        })
+                        .collect();
+                    out.insert("properties".into(), Value::Object(sanitized));
+                }
+            }
+            "items" => {
+                out.insert("items".into(), sanitize_gemini_schema(value));
+            }
+            _ => {
+                out.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    Value::Object(out)
 }
 
 #[derive(Debug)]
@@ -384,11 +429,15 @@ impl SseHandler for GeminiStream {
                 *continuation = None;
             }
             chunks.extend(calls.into_iter().map(StreamChunk::ToolCall));
-            chunks.push(StreamChunk::TurnComplete(if !self.calls.is_empty() {
-                TurnFinishReason::ToolCalls
-            } else {
-                self.finish_reason.unwrap_or(TurnFinishReason::Other)
-            }));
+            chunks.push(StreamChunk::TurnComplete(
+                if !self.calls.is_empty()
+                    && !matches!(self.finish_reason, Some(TurnFinishReason::Length))
+                {
+                    TurnFinishReason::ToolCalls
+                } else {
+                    self.finish_reason.unwrap_or(TurnFinishReason::Other)
+                },
+            ));
         }
         chunks.extend(self.usage.take().map(StreamChunk::Usage));
         chunks

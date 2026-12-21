@@ -7,6 +7,9 @@ import type {
   CapabilitySource,
   CapabilityState,
   FeatureState,
+  FetchCostTier,
+  FetchOverview,
+  FetchProviderInfo,
   McpServerInfo,
   RuntimePreferences,
   SearchProviderInfo,
@@ -89,6 +92,73 @@ export function deriveSearchProviderStatus(sp: SearchProviderInfo): DerivedStatu
       return { text: '连接失败', tone: 'danger' }
     default:
       return { text: sp.isDefault ? '默认' : '已配置', tone: 'neutral' }
+  }
+}
+
+export function fetchCostTierLabel(tier: FetchCostTier): string {
+  switch (tier) {
+    case 'freeLocal':
+      return '免费 · 本地'
+    case 'freeRemote':
+      return '免费 · 云端限额'
+    case 'reusedQuota':
+      return '复用额度'
+    case 'paidApi':
+      return '独立付费'
+  }
+}
+
+export function fetchCostTierVariant(tier: FetchCostTier): 'success' | 'info' | 'warning' | 'neutral' {
+  switch (tier) {
+    case 'freeLocal':
+      return 'success'
+    case 'freeRemote':
+      return 'info'
+    case 'reusedQuota':
+      return 'warning'
+    case 'paidApi':
+      return 'neutral'
+  }
+}
+
+export function deriveWebFetchOverviewStatus(overview: FetchOverview | null): DerivedStatus {
+  if (!overview) return { text: '本地优先', tone: 'neutral' }
+  const enabledSteps = overview.config.steps.filter((s) => s.enabled)
+  if (enabledSteps.length === 0) return { text: '已全部停用', tone: 'warning' }
+  if (overview.config.paidFallbackPolicy === 'localOnly') {
+    return { text: '仅免费本地', tone: 'neutral' }
+  }
+  const hasRemote = enabledSteps.some(
+    (s) => s.target.kind !== 'localHttp' && s.target.kind !== 'localBrowser',
+  )
+  if (!hasRemote) return { text: '本地优先', tone: 'success' }
+  return { text: `已启用 ${enabledSteps.length} 个源`, tone: 'success' }
+}
+
+export function deriveToolProvidersOverviewStatus(
+  searchProviders: SearchProviderInfo[],
+  overview: FetchOverview | null,
+): DerivedStatus {
+  const modelCount = overview?.modelCandidates.length ?? 0
+  const fetchCount = overview?.fetchProviders.length ?? 0
+  const total = modelCount + searchProviders.length + fetchCount
+  if (total === 0) return { text: '未配置', tone: 'neutral' }
+  return { text: `已配置 ${total} 项`, tone: 'success' }
+}
+
+export function deriveFetchProviderStatus(fp: FetchProviderInfo): DerivedStatus {
+  if (!fp.hasKey && !fp.authOptional) return { text: '缺少密钥', tone: 'warning' }
+  switch (fp.lastTestStatus) {
+    case 'ok':
+      return { text: '可用', tone: 'success' }
+    case 'authFailed':
+      return { text: '认证失败', tone: 'danger' }
+    case 'rateLimited':
+      return { text: '已限流', tone: 'warning' }
+    case 'error':
+      return { text: '连接失败', tone: 'danger' }
+    default:
+      return { text: fp.hasKey ? '已配置' : '无密钥模式', tone: 'neutral' }
   }
 }
 

@@ -18,6 +18,7 @@ pub const KEY_ARTIFACT_PARTIAL_NOTICE: &str = "artifact.partialMigrationNotice";
 pub const KEY_WEB_SEARCH_ENABLED: &str = "web.search.enabled";
 pub const KEY_WEB_SEARCH_MODE: &str = "web.search.mode";
 pub const KEY_DEFAULT_SEARCH_PROVIDER_ID: &str = "web.search.defaultProviderId";
+pub const KEY_WEB_FETCH_PIPELINE: &str = "web.fetch.pipeline.v1";
 pub const KEY_REASONING_SUMMARY_MODE: &str = "agent.reasoningSummaryMode";
 pub const KEY_STYLE_PROFILE: &str = "agent.styleProfile";
 

@@ -63,7 +63,7 @@ export function McpListPage({
   if (servers.length === 0) {
     return (
       <div className="flex w-full flex-1 flex-col items-center justify-center gap-3 text-center">
-        <p className="text-sm text-muted-foreground">尚未添加 MCP 服务</p>
+        <span className="text-sm text-muted-foreground">尚未添加 MCP 服务</span>
         <button type="button" onClick={onAdd} className={buttonClass('primary', 'sm')}>
           <PlusIcon weight="bold" className={iconSize.xs} aria-hidden="true" />
           添加服务
@@ -220,9 +220,9 @@ export function McpDetailPage({
         </div>
       </div>
 
-      {error && <p role="alert" className="text-xs text-danger">{error}</p>}
+      {error && <div role="alert" className="text-xs text-danger">{error}</div>}
       {server.statusMessage && !error && (
-        <p className="text-xs text-muted-foreground">{server.statusMessage}</p>
+        <div className="text-xs text-muted-foreground">{server.statusMessage}</div>
       )}
 
       <div className="flex flex-col">
@@ -409,7 +409,7 @@ function McpConfigForm({
         </>
       )}
 
-      {error && <p role="alert" className="text-xs text-danger">{error}</p>}
+      {error && <div role="alert" className="text-xs text-danger">{error}</div>}
       <div className="flex justify-end">
         <button type="submit" disabled={busy || !form.name.trim()} className={buttonClass('primary', 'sm')}>
           {busy ? '保存中…' : isNew ? '添加' : '保存'}
@@ -477,9 +477,9 @@ export function McpCredentialsPage({
   if (credNames.length === 0) {
     return (
       <div className="flex w-full flex-1 flex-col items-center justify-center text-center">
-        <p className="text-sm text-muted-foreground">
+        <span className="text-sm text-muted-foreground">
           未声明环境变量。可在「连接配置」中添加。
-        </p>
+        </span>
       </div>
     )
   }
@@ -518,7 +518,7 @@ export function McpCredentialsPage({
           </form>
         )
       })}
-      {error && <p role="alert" className="text-xs text-danger">{error}</p>}
+      {error && <div role="alert" className="text-xs text-danger">{error}</div>}
     </div>
   )
 }
@@ -553,9 +553,9 @@ export function McpToolsPage({
   if (server.tools.length === 0) {
     return (
       <div className="flex w-full flex-1 flex-col items-center justify-center gap-3 text-center">
-        <p className="text-sm text-muted-foreground">
+        <span className="text-sm text-muted-foreground">
           {server.connected ? '暂无可用工具' : '尚未连接'}
-        </p>
+        </span>
         {!server.connected && (
           <button
             type="button"
@@ -566,7 +566,7 @@ export function McpToolsPage({
             {connecting ? '连接中…' : '连接'}
           </button>
         )}
-        {connectError && <p role="alert" className="text-xs text-danger">{connectError}</p>}
+        {connectError && <div role="alert" className="text-xs text-danger">{connectError}</div>}
       </div>
     )
   }

@@ -383,6 +383,247 @@ pub struct SearchProviderTestResult {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FetchProviderKind {
+    Firecrawl,
+    Jina,
+    Tavily,
+    Exa,
+    Zhipu,
+    Unifuncs,
+    Spider,
+    Olostep,
+    Parallel,
+    Cloudflare,
+    Crawl4ai,
+}
+text_enum!(FetchProviderKind {
+    Firecrawl => "firecrawl",
+    Jina => "jina",
+    Tavily => "tavily",
+    Exa => "exa",
+    Zhipu => "zhipu",
+    Unifuncs => "unifuncs",
+    Spider => "spider",
+    Olostep => "olostep",
+    Parallel => "parallel",
+    Cloudflare => "cloudflare",
+    Crawl4ai => "crawl4ai",
+});
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FetchCostTier {
+    FreeLocal,
+    FreeRemote,
+    ReusedQuota,
+    PaidApi,
+}
+text_enum!(FetchCostTier {
+    FreeLocal => "freeLocal",
+    FreeRemote => "freeRemote",
+    ReusedQuota => "reusedQuota",
+    PaidApi => "paidApi",
+});
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FetchPaidFallbackPolicy {
+    #[default]
+    AskBeforePaid,
+    AutoFallback,
+    LocalOnly,
+}
+text_enum!(FetchPaidFallbackPolicy {
+    AskBeforePaid => "askBeforePaid",
+    AutoFallback => "autoFallback",
+    LocalOnly => "localOnly",
+});
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FetchTestStatus {
+    Ok,
+    AuthFailed,
+    RateLimited,
+    Error,
+}
+text_enum!(FetchTestStatus {
+    Ok => "ok",
+    AuthFailed => "authFailed",
+    RateLimited => "rateLimited",
+    Error => "error",
+});
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FetchReuseSourceCategory {
+    ModelProvider,
+    SearchProvider,
+}
+text_enum!(FetchReuseSourceCategory {
+    ModelProvider => "modelProvider",
+    SearchProvider => "searchProvider",
+});
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum FetchStepTarget {
+    LocalHttp,
+    LocalBrowser,
+    #[serde(rename_all = "camelCase")]
+    ReusedModelProvider {
+        provider_id: String,
+        adapter_kind: FetchProviderKind,
+    },
+    #[serde(rename_all = "camelCase")]
+    ReusedSearchProvider {
+        search_provider_id: String,
+        adapter_kind: FetchProviderKind,
+    },
+    #[serde(rename_all = "camelCase")]
+    FetchProvider {
+        fetch_provider_id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchPipelineStep {
+    pub id: String,
+    pub target: FetchStepTarget,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchPipelineConfig {
+    #[serde(default)]
+    pub paid_fallback_policy: FetchPaidFallbackPolicy,
+    pub steps: Vec<FetchPipelineStep>,
+}
+
+impl Default for FetchPipelineConfig {
+    fn default() -> Self {
+        Self {
+            paid_fallback_policy: FetchPaidFallbackPolicy::AskBeforePaid,
+            steps: vec![
+                FetchPipelineStep {
+                    id: "local-http".to_owned(),
+                    target: FetchStepTarget::LocalHttp,
+                    enabled: true,
+                },
+                FetchPipelineStep {
+                    id: "local-browser".to_owned(),
+                    target: FetchStepTarget::LocalBrowser,
+                    enabled: true,
+                },
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchProviderInfo {
+    pub id: String,
+    pub kind: FetchProviderKind,
+    pub name: String,
+    pub base_url: Option<String>,
+    pub account_id: Option<String>,
+    pub auth_optional: bool,
+    pub revision: u32,
+    pub has_key: bool,
+    pub cost_tier: FetchCostTier,
+    pub last_test_at: Option<i64>,
+    pub last_test_status: Option<FetchTestStatus>,
+    pub last_test_error: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchReusableCandidate {
+    pub source_category: FetchReuseSourceCategory,
+    pub source_id: String,
+    pub source_name: String,
+    pub adapter_kind: FetchProviderKind,
+    pub has_key: bool,
+    pub available: bool,
+    pub unavailable_reason: Option<String>,
+    pub cost_tier: FetchCostTier,
+    pub step_id: Option<String>,
+    pub enabled_in_pipeline: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchOverview {
+    pub config: FetchPipelineConfig,
+    pub model_candidates: Vec<FetchReusableCandidate>,
+    pub search_candidates: Vec<FetchReusableCandidate>,
+    pub fetch_providers: Vec<FetchProviderInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchProviderCreateInput {
+    pub kind: FetchProviderKind,
+    pub name: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub auth_optional: bool,
+    #[serde(default = "default_true")]
+    pub add_to_pipeline: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchProviderUpdateInput {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub clear_base_url: bool,
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub clear_account_id: bool,
+    #[serde(default)]
+    pub auth_optional: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchProviderTestPreview {
+    pub provider_name: String,
+    pub kind: FetchProviderKind,
+    pub cost_tier: FetchCostTier,
+    pub endpoint: String,
+    pub test_url: String,
+    pub potential_cost_note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchProviderTestResult {
+    pub provider: Option<FetchProviderInfo>,
+    pub status: FetchTestStatus,
+    pub duration_ms: u64,
+    pub message: String,
+    pub title: Option<String>,
+    pub excerpt_chars: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RuntimePreferences {
@@ -2205,6 +2446,7 @@ pub struct BackupExportResult {
 pub enum BackupReconfigureKind {
     ModelProvider,
     SearchProvider,
+    FetchProvider,
     McpServer,
 }
 

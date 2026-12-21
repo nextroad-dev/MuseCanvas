@@ -130,6 +130,7 @@ fn delete(state: &AppState, id: &str) -> AppResult<()> {
                 repo::settings::delete(&tx, repo::settings::KEY_DEFAULT_MODEL_ID)?;
             }
         }
+        let _ = repo::fetch::remove_steps_for_model_provider(&tx, id);
         tx.commit()?;
     }
     state.creds.delete(id)?;
@@ -1094,6 +1095,7 @@ mod tests {
                 approval_policy: crate::contract::ToolApprovalPolicy::Ask,
                 pinned_search: None,
                 browser: None,
+                fetch_pipeline: None,
                 db: Some(state.db.clone()),
                 attachment_excerpts: Vec::new(),
             };
@@ -1150,6 +1152,7 @@ mod tests {
                 approval_policy: crate::contract::ToolApprovalPolicy::Ask,
                 pinned_search: None,
                 browser: None,
+                fetch_pipeline: None,
                 db: Some(state.db.clone()),
                 attachment_excerpts: Vec::new(),
             };

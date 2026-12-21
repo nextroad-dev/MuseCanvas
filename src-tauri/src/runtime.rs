@@ -29,7 +29,8 @@ use crate::provider::{
 use crate::repo;
 use crate::tools::web_search::{self, PinnedSearchProvider, SearchProvider};
 use crate::tools::{
-    ApprovalPresentation, ToolApprovalManager, ToolContext, ToolDescriptor, ToolRegistry,
+    ApprovalPresentation, ToolApprovalManager, ToolContext, ToolDescriptor, ToolFailureCategory,
+    ToolRegistry,
 };
 use futures_util::StreamExt;
 use rusqlite::Connection;
@@ -1606,7 +1607,7 @@ fn conversation_context_with_caches(
     if composed.text.is_some() && capabilities.system_instruction != CapabilityState::Supported {
         // Explain the restriction in user-facing Chinese: which capability state blocks the send,
         // which instruction layers are currently in effect (so the user knows what to clear), and
-        // how to recover. The gate itself is intentional (docs/model-agent-compatibility):
+        // how to recover. The gate itself is intentional (specs/archive/009-model-agent-compatibility):
         // instructions are never silently merged into the user message.
         let project_name = conversation
             .project_id
@@ -2232,15 +2233,66 @@ pub struct ToolRunContext {
     pub approval_policy: ToolApprovalPolicy,
     pub pinned_search: Option<(PinnedSearchProvider, Arc<dyn SearchProvider>)>,
     pub browser: Option<Arc<dyn crate::tools::web_browser::BrowserBackend>>,
+    pub fetch_pipeline: Option<crate::tools::web_fetch_pipeline::ResolvedFetchPipeline>,
     pub db: Option<Arc<Mutex<Connection>>>,
     pub attachment_excerpts: Vec<String>,
 }
 
 const MAX_TOOL_ARGUMENT_BYTES: usize = 64 * 1024;
 const MAX_TOOL_SUMMARY_CHARS: usize = 240;
-/// Identical retries of an already rejected artifact call that are fed back to the model
+/// Identical retries of an already rejected tool call that are fed back to the model
 /// before the turn is stopped.
 const MAX_IDENTICAL_RETRIES: u32 = 2;
+/// Maximum consecutive validation/precheck failures (excluding `artifact.guide` gate)
+/// in a single turn before stopping to prevent infinite retry loops.
+const MAX_CONSECUTIVE_VALIDATION_FAILURES: u32 = 4;
+/// Hard upper bound on tool-loop provider round-trips in a single assistant turn.
+const MAX_TOOL_LOOP_TURNS: usize = 40;
+
+enum PreparedToolCall {
+    Unknown {
+        call: ToolCall,
+        requested_name: String,
+    },
+    Resolved {
+        call: ToolCall,
+        registered: crate::tools::RegisteredTool,
+        arguments: Value,
+        validation_error: Option<(ToolFailureCategory, AppError)>,
+    },
+}
+
+impl PreparedToolCall {
+    fn history_call(&self) -> &ToolCall {
+        match self {
+            Self::Unknown { call, .. } | Self::Resolved { call, .. } => call,
+        }
+    }
+}
+
+fn non_artifact_validation_feedback(
+    tool_name: &str,
+    category: ToolFailureCategory,
+    error: &AppError,
+) -> (String, String) {
+    let detail: String = error
+        .message
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(220)
+        .collect();
+    let label = match category {
+        ToolFailureCategory::JsonParse => "工具参数 JSON 格式有误，等待模型修正",
+        ToolFailureCategory::UnknownTool => "请求了当前不可用的工具",
+        ToolFailureCategory::PrecheckRejected => "工具前置条件未满足，未执行",
+        _ => "工具参数不符合要求，等待模型修正",
+    };
+    let hint = format!(
+        "Tool `{tool_name}` was NOT executed and no user approval was requested ({code}: {detail}). Fix the invalid argument(s) to match the tool schema and retry, or answer directly without this tool. Do not repeat identical invalid arguments.",
+        code = category.as_str(),
+    );
+    (label.to_owned(), hint)
+}
 
 /// Draft staging only keeps the composition in memory for preview; the write approval is
 /// requested once before the turn's drafts are committed.
@@ -2380,10 +2432,10 @@ where
     let drafts=crate::tools::artifact::drafts::Drafts::default();
     let mut summaries: Vec<ToolCallSummary> = Vec::new();
     let mut seen_call_ids = HashSet::new();
-    let mut validation_errors = std::collections::HashMap::new();
     let mut unfinished_edits = HashSet::new();
     let mut rejected_inputs = HashSet::new();
     let mut repeat_counts: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    let mut consecutive_validation_failures: u32 = 0;
 
     let result: AppResult<()> = async {
         let mut request_count = 0usize;
@@ -2392,6 +2444,11 @@ where
                 break;
             }
             request_count += 1;
+            if request_count > MAX_TOOL_LOOP_TURNS {
+                return Err(AppError::invalid(
+                    "本轮工具调用轮次已达上限，已停止继续执行。请缩小范围或分步重试。",
+                ));
+            }
 
             let active_adapter = refreshed_adapter.as_deref().unwrap_or(adapter);
             let turn_images = if request_count == 1
@@ -2530,10 +2587,18 @@ where
                 break;
             }
             if finish_reason != Some(TurnFinishReason::ToolCalls) {
-                return Err(AppError::new(
-                    ErrorKind::Provider,
-                    "provider returned tool calls without a complete tool-call finish reason",
-                ));
+                crate::tools::log_tool_failure(
+                    "_protocol",
+                    None,
+                    ToolFailureCategory::ProtocolFinishReason,
+                    false,
+                );
+                let message = if finish_reason == Some(TurnFinishReason::Length) {
+                    "provider truncated tool call arguments at max output length; no tool was executed"
+                } else {
+                    "provider returned tool calls without a complete tool-call finish reason"
+                };
+                return Err(AppError::new(ErrorKind::Provider, message));
             }
             if request.tools.is_empty() || tool_runtime.is_none() {
                 return Err(AppError::new(
@@ -2542,8 +2607,8 @@ where
                 ));
             }
             let runtime = tool_runtime.as_ref().expect("checked above");
-            let mut validated = Vec::with_capacity(turn_calls.len());
-            for call in turn_calls {
+            let mut validated: Vec<PreparedToolCall> = Vec::with_capacity(turn_calls.len());
+            for mut call in turn_calls {
                 if call.id.trim().is_empty() || call.id.len() > 256 {
                     return Err(AppError::new(
                         ErrorKind::Provider,
@@ -2557,48 +2622,99 @@ where
                     ));
                 }
                 let oversized = call.arguments.len() > MAX_TOOL_ARGUMENT_BYTES;
-                let registered = runtime.registry.resolve_wire_name(&call.name)?;
-                if !runtime
-                    .enabled_tools
-                    .iter()
-                    .any(|name| name == &registered.descriptor.name)
-                {
-                    return Err(AppError::new(
-                        ErrorKind::Provider,
-                        "provider requested a tool not enabled by this assistant",
-                    ));
-                }
+                let resolved = runtime
+                    .registry
+                    .resolve_model_tool_name(&call.name)
+                    .ok()
+                    .filter(|registered| {
+                        runtime
+                            .enabled_tools
+                            .iter()
+                            .any(|name| name == &registered.descriptor.name)
+                    });
+                let Some(registered) = resolved else {
+                    let requested_name: String = call
+                        .name
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(80)
+                        .collect();
+                    if oversized || crate::tools::parse_tool_arguments_json(&call.arguments).is_err() {
+                        call.arguments = "{}".into();
+                    }
+                    validated.push(PreparedToolCall::Unknown {
+                        call,
+                        requested_name,
+                    });
+                    continue;
+                };
                 let artifact = registered.descriptor.name.starts_with("artifact.");
                 if oversized {
-                    if !artifact { return Err(AppError::invalid("tool arguments exceed 64 KiB")); }
-                    validation_errors.insert(call.id.clone(),AppError::invalid("arguments exceed 64 KiB; split the report into smaller calls"));
-                    let mut call=call;
-                    call.arguments="{}".into();
-                    validated.push((call,registered,serde_json::json!({})));
+                    let err = if artifact {
+                        AppError::invalid("arguments exceed 64 KiB; split the report into smaller calls")
+                    } else {
+                        AppError::invalid("tool arguments exceed 64 KiB; reduce payload size and retry")
+                    };
+                    call.arguments = "{}".into();
+                    validated.push(PreparedToolCall::Resolved {
+                        call,
+                        registered,
+                        arguments: serde_json::json!({}),
+                        validation_error: Some((ToolFailureCategory::SchemaValidation, err)),
+                    });
                     continue;
                 }
-                let mut arguments: Value = match serde_json::from_str(&call.arguments) {
-                    Ok(args)=>args,
-                    Err(e) if artifact=>{
-                        validation_errors.insert(call.id.clone(),AppError::invalid(format!("invalid JSON at line {}, column {}; return complete tool arguments",e.line(),e.column())));
-                        let mut call=call;
-                        call.arguments="{}".into();
-                        validated.push((call,registered,serde_json::json!({})));
-                        continue;
-                    }
-                    Err(_)=>return Err(AppError::new(ErrorKind::Provider,"provider returned malformed tool arguments; no tool was executed")),
-                };
+                let mut arguments: Value =
+                    match crate::tools::parse_tool_arguments_json(&call.arguments) {
+                        Ok(args) => args,
+                        Err(e) => {
+                            let err = AppError::invalid(format!(
+                                "invalid JSON at line {}, column {}; return complete tool arguments",
+                                e.line(),
+                                e.column()
+                            ));
+                            call.arguments = "{}".into();
+                            validated.push(PreparedToolCall::Resolved {
+                                call,
+                                registered,
+                                arguments: serde_json::json!({}),
+                                validation_error: Some((ToolFailureCategory::JsonParse, err)),
+                            });
+                            continue;
+                        }
+                    };
+                if call.arguments.trim().is_empty() {
+                    call.arguments = "{}".into();
+                }
+                crate::tools::normalize_arguments(
+                    &registered.descriptor.input_schema,
+                    &mut arguments,
+                );
                 if artifact {
-                    crate::tools::artifact::normalize_fields(&registered.descriptor.name,&mut arguments);
+                    crate::tools::artifact::normalize_fields(
+                        &registered.descriptor.name,
+                        &mut arguments,
+                    );
                     // Bind the user's validated "让 AI 修改" target when the model omitted it,
                     // before schema validation / approval presentation / fingerprinting.
-                    inject_edit_target(&mut arguments, &registered.descriptor.name, edit_target.as_ref());
+                    inject_edit_target(
+                        &mut arguments,
+                        &registered.descriptor.name,
+                        edit_target.as_ref(),
+                    );
                 }
-                if let Err(error)=crate::tools::validate_arguments(&registered.descriptor.input_schema, &arguments){
-                    if !artifact{return Err(error)}
-                    validation_errors.insert(call.id.clone(),error);
-                }
-                validated.push((call, registered, arguments));
+                let validation_error = crate::tools::validate_arguments(
+                    &registered.descriptor.input_schema,
+                    &arguments,
+                )
+                .err()
+                .map(|err| (ToolFailureCategory::SchemaValidation, err));
+                validated.push(PreparedToolCall::Resolved {
+                    call,
+                    registered,
+                    arguments,
+                    validation_error,
+                });
             }
 
             request.messages.push(ChatMessage {
@@ -2609,7 +2725,85 @@ where
                 tool_call_name: None,
                 images: Vec::new(),
             });
-            for (call, registered, arguments) in validated {
+            for prepared in validated {
+                let (call, registered, arguments, validation_error) = match prepared {
+                    PreparedToolCall::Unknown {
+                        call,
+                        requested_name,
+                    } => {
+                        append_tool_call_block(&mut blocks, &call.id);
+                        let _ = store.save_progress_with_reasoning(
+                            assistant_message_id,
+                            &content,
+                            if reasoning_content.is_empty() {
+                                None
+                            } else {
+                                Some(reasoning_content.as_str())
+                            },
+                            &blocks,
+                        );
+                        last_persist = Instant::now();
+                        crate::tools::log_tool_failure(
+                            &requested_name,
+                            None,
+                            ToolFailureCategory::UnknownTool,
+                            true,
+                        );
+                        let fp = crate::tools::argument_fingerprint(
+                            "_unknown_tool",
+                            &serde_json::json!({ "name": requested_name }),
+                        )?;
+                        let repeated = rejected_inputs.contains(&fp);
+                        if repeated {
+                            let count = repeat_counts.entry(fp.clone()).or_insert(0);
+                            *count += 1;
+                            if *count > MAX_IDENTICAL_RETRIES {
+                                return Err(AppError::invalid(
+                                    "模型多次请求不可用的工具，这次先停下来了。请调整要求后再试。",
+                                ));
+                            }
+                        }
+                        rejected_inputs.insert(fp);
+                        consecutive_validation_failures += 1;
+                        if consecutive_validation_failures > MAX_CONSECUTIVE_VALIDATION_FAILURES {
+                            return Err(AppError::invalid(
+                                "连续多次工具调用未通过检查，这次先停下来了。请调整要求后再试。",
+                            ));
+                        }
+                        let summary = ToolCallSummary {
+                            call_id: call.id.clone(),
+                            tool_name: requested_name.clone(),
+                            status: ToolCallStatus::Failed,
+                            summary: "请求了当前不可用的工具".into(),
+                            side_effect_committed: false,
+                            outcome_uncertain: false,
+                            artifact_id: None,
+                            artifact_version_id: None,
+                            artifact_title: None,
+                            artifact_type: None,
+                            artifact_operation: None,
+                            compute_result: None,
+                        };
+                        persist_tool_summary(
+                            store,
+                            assistant_message_id,
+                            &mut summaries,
+                            summary.clone(),
+                        )?;
+                        emit_tool_status(&mut emit, &summary);
+                        let hint = format!(
+                            "Tool `{requested_name}` is not available or not enabled in this conversation (no tool was executed). Only call tools explicitly provided in the tool definitions for this turn, or answer directly."
+                        );
+                        request.messages.push(tool_result_message(&call, &hint));
+                        continue;
+                    }
+                    PreparedToolCall::Resolved {
+                        call,
+                        registered,
+                        arguments,
+                        validation_error,
+                    } => (call, registered, arguments, validation_error),
+                };
                 append_tool_call_block(&mut blocks, &call.id);
                 let _ = store.save_progress_with_reasoning(
                     assistant_message_id,
@@ -2655,41 +2849,105 @@ where
                 let artifact = descriptor.name.starts_with("artifact.");
                 let editing = matches!(descriptor.name.as_str(),"artifact.create"|"artifact.patch"|"artifact.update");
                 let edit_key = (descriptor.name.clone(),arguments.get("artifactId").and_then(Value::as_str).unwrap_or_default().to_owned());
-                let fingerprint = if artifact { crate::tools::artifact::fingerprint(&descriptor.name,&arguments)? } else { String::new() };
+                let fingerprint = if artifact {
+                    crate::tools::artifact::fingerprint(&descriptor.name, &arguments)?
+                } else {
+                    crate::tools::argument_fingerprint(&descriptor.name, &arguments)?
+                };
                 let repeated = rejected_inputs.contains(&fingerprint);
-                if let Some(error)=validation_errors.remove(&call.id).or_else(||repeated.then(||AppError::invalid("identical rejected input; do not repeat"))) {
-                    if editing && descriptor.name=="artifact.patch" {unfinished_edits.insert(edit_key);}
+                if let Some((category, error)) = validation_error.or_else(|| {
+                    repeated.then(|| {
+                        (
+                            ToolFailureCategory::SchemaValidation,
+                            AppError::invalid("identical rejected input; do not repeat"),
+                        )
+                    })
+                }) {
+                    if editing && descriptor.name == "artifact.patch" {
+                        unfinished_edits.insert(edit_key);
+                    }
+                    crate::tools::log_tool_failure(&descriptor.name, None, category, true);
                     if repeated {
                         // Let the model recover from one identical retry; stop only when it loops.
                         let count = repeat_counts.entry(fingerprint.clone()).or_insert(0);
                         *count += 1;
                         if *count > MAX_IDENTICAL_RETRIES {
-                            return Err(AppError::invalid("同一内容多次未通过检查，这次先停下来了。请调整要求后再试。"));
+                            return Err(AppError::invalid(
+                                "同一内容多次未通过检查，这次先停下来了。请调整要求后再试。",
+                            ));
                         }
                     }
                     rejected_inputs.insert(fingerprint);
-                    let (label,hint)=crate::tools::artifact::feedback(&error);
-                    summary.status=ToolCallStatus::Failed;
-                    summary.summary=label.into();
-                    persist_tool_summary(store,assistant_message_id,&mut summaries,summary.clone())?;
-                    emit_tool_status(&mut emit,&summary);
-                    request.messages.push(tool_result_message(&call,&hint));
+                    consecutive_validation_failures += 1;
+                    if consecutive_validation_failures > MAX_CONSECUTIVE_VALIDATION_FAILURES {
+                        return Err(AppError::invalid(
+                            "连续多次工具调用未通过检查，这次先停下来了。请调整要求后再试。",
+                        ));
+                    }
+                    let (label, hint) = if artifact {
+                        let (l, h) = crate::tools::artifact::feedback(&error);
+                        (l.to_owned(), h)
+                    } else {
+                        non_artifact_validation_feedback(&descriptor.name, category, &error)
+                    };
+                    summary.status = ToolCallStatus::Failed;
+                    summary.summary = label;
+                    persist_tool_summary(
+                        store,
+                        assistant_message_id,
+                        &mut summaries,
+                        summary.clone(),
+                    )?;
+                    emit_tool_status(&mut emit, &summary);
+                    request.messages.push(tool_result_message(&call, &hint));
                     continue;
                 }
-                if artifact {
-                    // Refuse before asking the user to approve a call that cannot run yet
-                    // (e.g. the type's guide was not read). Not recorded as a rejected input, so
-                    // the unchanged retry after reading the guide is allowed.
-                    if let Err(error)=registered.precheck(&context,&arguments) {
-                        if editing && descriptor.name=="artifact.patch" {unfinished_edits.insert(edit_key.clone());}
-                        let (label,hint)=crate::tools::artifact::feedback(&error);
-                        summary.status=ToolCallStatus::Failed;
-                        summary.summary=label.into();
-                        persist_tool_summary(store,assistant_message_id,&mut summaries,summary.clone())?;
-                        emit_tool_status(&mut emit,&summary);
-                        request.messages.push(tool_result_message(&call,&hint));
-                        continue;
+                // Run precheck for ALL tools before asking for user approval so invalid calls
+                // (missing guide, unavailable sandbox, invalid URL/mode, etc.) never prompt.
+                if let Err(error) = registered.precheck(&context, &arguments) {
+                    if editing && descriptor.name == "artifact.patch" {
+                        unfinished_edits.insert(edit_key.clone());
                     }
+                    let is_guide_gate =
+                        artifact && crate::tools::artifact::is_guide_required(&error);
+                    let category = if is_guide_gate {
+                        ToolFailureCategory::GuideGate
+                    } else {
+                        ToolFailureCategory::PrecheckRejected
+                    };
+                    crate::tools::log_tool_failure(&descriptor.name, None, category, true);
+                    if !is_guide_gate {
+                        rejected_inputs.insert(fingerprint);
+                        consecutive_validation_failures += 1;
+                        if consecutive_validation_failures > MAX_CONSECUTIVE_VALIDATION_FAILURES {
+                            return Err(AppError::invalid(
+                                "连续多次工具调用未通过前置检查，这次先停下来了。请调整要求后再试。",
+                            ));
+                        }
+                    }
+                    let (label, hint) = if artifact {
+                        let (l, h) = crate::tools::artifact::feedback(&error);
+                        (l.to_owned(), h)
+                    } else if is_read_only_builtin_tool(&descriptor.name) {
+                        read_only_tool_failure_feedback(&descriptor.name, &error)
+                    } else {
+                        non_artifact_validation_feedback(
+                            &descriptor.name,
+                            ToolFailureCategory::PrecheckRejected,
+                            &error,
+                        )
+                    };
+                    summary.status = ToolCallStatus::Failed;
+                    summary.summary = label;
+                    persist_tool_summary(
+                        store,
+                        assistant_message_id,
+                        &mut summaries,
+                        summary.clone(),
+                    )?;
+                    emit_tool_status(&mut emit, &summary);
+                    request.messages.push(tool_result_message(&call, &hint));
+                    continue;
                 }
                 let running_summary_label = match runtime.approval_policy {
                     ToolApprovalPolicy::Deny => {
@@ -2742,12 +3000,38 @@ where
                             summary.clone(),
                         )?;
 
-                        let (approval_descriptor, presentation) = approval_presentation(
+                        let (mut approval_descriptor, mut presentation) = approval_presentation(
                             descriptor,
                             &arguments,
                             runtime.pinned_search.as_ref().map(|(p, _)| p),
                             runtime.db.as_ref(),
                         );
+                        if descriptor.name == "web.fetch" {
+                            if let Some(pipeline) = runtime.fetch_pipeline.as_ref() {
+                                if let Some(first_step) = pipeline.steps.first() {
+                                    if first_step.cost_tier != crate::contract::FetchCostTier::FreeLocal {
+                                        let tier_label = crate::tools::web_fetch_pipeline::cost_tier_label(first_step.cost_tier);
+                                        let target_url = arguments.get("url").and_then(Value::as_str).unwrap_or("");
+                                        approval_descriptor.target = format!(
+                                            "{} ({})",
+                                            first_step.display_name, first_step.endpoint_display
+                                        );
+                                        presentation.headline = Some(format!(
+                                            "使用 {}（{}）抓取网页？",
+                                            first_step.display_name, tier_label
+                                        ));
+                                        presentation.outbound_preview = Some(format!(
+                                            "拟通过「{} · {}」（{}）抓取：{}\n费用说明：{}",
+                                            first_step.source_label,
+                                            first_step.display_name,
+                                            tier_label,
+                                            target_url,
+                                            first_step.cost_note
+                                        ));
+                                    }
+                                }
+                            }
+                        }
                         let decision = runtime
                             .approvals
                             .request_with_presentation(
@@ -2855,48 +3139,123 @@ where
                         }
                     }
                 } else if descriptor.name == "web.fetch" {
-                    let args_for_fallback = arguments.clone();
-                    let fetched = tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => None,
-                        result = tokio::time::timeout(
-                            descriptor.timeout,
-                            crate::tools::web_fetch::execute_web_fetch(arguments, cancel.clone(), None),
-                        ) => Some(result),
-                    };
-                    match fetched {
-                        None => None,
-                        Some(Ok(Ok(exec))) => {
-                            pending_web_snapshots.push(exec.snapshot);
-                            Some(Ok(Ok(exec.output)))
-                        }
-                        Some(primary_failure) => {
-                            let primary_err = match primary_failure {
-                                Err(_elapsed) => AppError::new(ErrorKind::Network, "网页读取超时"),
-                                Ok(Err(err)) => err,
-                                Ok(Ok(_)) => unreachable!(),
+                    let parsed_fetch = crate::tools::web_fetch::parse_args(arguments);
+                    match parsed_fetch {
+                        Err(err) => Some(Ok(Err(err))),
+                        Ok(fetch_args) => {
+                            let pipeline = runtime
+                                .fetch_pipeline
+                                .clone()
+                                .unwrap_or_else(
+                                    crate::tools::web_fetch_pipeline::ResolvedFetchPipeline::default_local,
+                                );
+                            let url_is_private =
+                                crate::tools::web_fetch_net::is_local_or_private_url(
+                                    &fetch_args.url,
+                                );
+                            let (pinned_step_id, inner_cursor) =
+                                crate::tools::web_fetch_pipeline::parse_step_cursor(
+                                    fetch_args.cursor.as_deref(),
+                                );
+
+                            let steps_to_try: AppResult<
+                                Vec<crate::tools::web_fetch_pipeline::ResolvedFetchStep>,
+                            > = if let Some(pin_id) = pinned_step_id {
+                                match pipeline.steps.iter().find(|s| s.id == pin_id) {
+                                    Some(step) => Ok(vec![step.clone()]),
+                                    None => Err(AppError::invalid(
+                                        "该分页游标对应的抓取服务已停用或移除，请不传 cursor 重新抓取网页。",
+                                    )),
+                                }
+                            } else if pipeline.steps.is_empty() {
+                                Err(AppError::invalid(
+                                    "当前未启用任何网页抓取方式，请前往「设置 → 工具与连接 → 网页抓取」至少开启一项。",
+                                ))
+                            } else {
+                                Ok(pipeline.steps.clone())
                             };
-                            let should_fallback = crate::tools::web_browser::should_fallback_to_browser(
-                                &primary_err,
-                                &cancel,
-                            );
-                            let can_use_browser = should_fallback
-                                && runtime.browser.is_some()
-                                && runtime.enabled_tools.iter().any(|t| t == "web.browse");
-                            if can_use_browser {
-                                let parsed_fetch =
-                                    crate::tools::web_fetch::parse_args(args_for_fallback);
-                                if let (Some(browser), Ok(fetch_args)) =
-                                    (runtime.browser.as_ref(), parsed_fetch)
-                                {
-                                    let fallback_approved = match runtime.approval_policy {
-                                        ToolApprovalPolicy::Allow => Ok(true),
-                                        ToolApprovalPolicy::Deny => Ok(false),
-                                        ToolApprovalPolicy::Ask => {
+
+                            match steps_to_try {
+                                Err(err) => Some(Ok(Err(err))),
+                                Ok(steps) => {
+                                    let mut last_err: Option<AppError> = None;
+                                    let mut attempt_errors: Vec<String> = Vec::new();
+                                    let mut skipped_notes: Vec<String> = Vec::new();
+                                    let mut result_exec: Option<
+                                        Result<AppResult<crate::tools::ToolOutput>, tokio::time::error::Elapsed>,
+                                    > = None;
+                                    let mut attempted_count = 0usize;
+
+                                    for step in steps {
+                                        let is_browser_step = matches!(
+                                            step.executor,
+                                            crate::tools::web_fetch_pipeline::ResolvedFetchExecutor::LocalBrowser
+                                        );
+                                        if is_browser_step
+                                            && (runtime.browser.is_none()
+                                                || !runtime
+                                                    .enabled_tools
+                                                    .iter()
+                                                    .any(|t| t == "web.browse"))
+                                        {
+                                            continue;
+                                        }
+
+                                        if let Err(skip_reason) =
+                                            crate::tools::web_fetch_pipeline::check_step_eligibility(
+                                                &step,
+                                                url_is_private,
+                                                pipeline.paid_fallback_policy,
+                                            )
+                                        {
+                                            skipped_notes.push(format!(
+                                                "{}（{}）",
+                                                step.display_name, skip_reason
+                                            ));
+                                            continue;
+                                        }
+
+                                        let is_fallback = attempted_count > 0;
+                                        let needs_confirm =
+                                            crate::tools::web_fetch_pipeline::step_requires_confirmation(
+                                                &step,
+                                                pipeline.paid_fallback_policy,
+                                                runtime.approval_policy,
+                                                is_fallback,
+                                            );
+
+                                        if needs_confirm {
+                                            if runtime.approval_policy == ToolApprovalPolicy::Deny {
+                                                skipped_notes.push(format!(
+                                                    "{}（当前权限策略禁止）",
+                                                    step.display_name
+                                                ));
+                                                continue;
+                                            }
+                                            let tier_label =
+                                                crate::tools::web_fetch_pipeline::cost_tier_label(
+                                                    step.cost_tier,
+                                                );
+                                            let prev_err_note = last_err
+                                                .as_ref()
+                                                .map(|e| {
+                                                    format!(
+                                                        "上一步失败（{}），",
+                                                        safe_summary(&e.message)
+                                                    )
+                                                })
+                                                .unwrap_or_default();
+
                                             summary.status = ToolCallStatus::AwaitingApproval;
-                                            summary.summary =
+                                            summary.summary = if is_browser_step {
                                                 "静态抓取失败，等待确认是否改用内部浏览器重试"
-                                                    .into();
+                                                    .into()
+                                            } else {
+                                                format!(
+                                                    "等待确认是否使用 {}（{}）抓取网页",
+                                                    step.display_name, tier_label
+                                                )
+                                            };
                                             persist_tool_summary(
                                                 store,
                                                 assistant_message_id,
@@ -2905,25 +3264,53 @@ where
                                             )?;
                                             emit_tool_status(&mut emit, &summary);
 
-                                            let browse_desc =
-                                                crate::tools::web_browser::descriptor();
+                                            let base_desc = if is_browser_step {
+                                                crate::tools::web_browser::descriptor()
+                                            } else {
+                                                descriptor.clone()
+                                            };
                                             let fallback_args_json =
                                                 serde_json::json!({ "url": fetch_args.url });
                                             let (mut approval_desc, mut presentation) =
                                                 approval_presentation(
-                                                    &browse_desc,
+                                                    &base_desc,
                                                     &fallback_args_json,
                                                     None,
                                                     runtime.db.as_ref(),
                                                 );
-                                            approval_desc.target = fetch_args.url.clone();
-                                            presentation.headline =
-                                                Some("静态抓取失败，改用内部浏览器重试？".into());
-                                            presentation.outbound_preview = Some(format!(
-                                                "静态抓取失败（{}），拟改用内部无痕浏览器重新渲染读取：{}",
-                                                safe_summary(&primary_err.message),
-                                                fetch_args.url
-                                            ));
+                                            approval_desc.target = if is_browser_step {
+                                                fetch_args.url.clone()
+                                            } else {
+                                                format!(
+                                                    "{} ({})",
+                                                    step.display_name, step.endpoint_display
+                                                )
+                                            };
+                                            presentation.headline = Some(if is_browser_step {
+                                                "静态抓取失败，改用内部浏览器重试？".into()
+                                            } else {
+                                                format!(
+                                                    "使用 {}（{}）抓取网页？",
+                                                    step.display_name, tier_label
+                                                )
+                                            });
+                                            presentation.outbound_preview =
+                                                Some(if is_browser_step {
+                                                    format!(
+                                                        "{}拟改用内部无痕浏览器重新渲染读取：{}",
+                                                        prev_err_note, fetch_args.url
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "{}拟通过「{} · {}」（{}）抓取：{}\n费用说明：{}",
+                                                        prev_err_note,
+                                                        step.source_label,
+                                                        step.display_name,
+                                                        tier_label,
+                                                        fetch_args.url,
+                                                        step.cost_note
+                                                    )
+                                                });
                                             let decision = runtime
                                                 .approvals
                                                 .request_with_presentation(
@@ -2936,24 +3323,45 @@ where
                                                 )
                                                 .await;
                                             match decision {
-                                                Ok(ToolApprovalDecision::AllowOnce) => Ok(true),
-                                                Ok(ToolApprovalDecision::Deny) => Ok(false),
-                                                Err(_) if cancel.is_cancelled() => Err(()),
-                                                Err(_) => Ok(false),
+                                                Ok(ToolApprovalDecision::AllowOnce) => {}
+                                                Ok(ToolApprovalDecision::Deny) => {
+                                                    skipped_notes.push(format!(
+                                                        "{}（用户已拒绝）",
+                                                        step.display_name
+                                                    ));
+                                                    continue;
+                                                }
+                                                Err(_) if cancel.is_cancelled() => {
+                                                    cancelled_during_fallback_approval = true;
+                                                    result_exec = None;
+                                                    break;
+                                                }
+                                                Err(_) => {
+                                                    skipped_notes.push(format!(
+                                                        "{}（确认失败）",
+                                                        step.display_name
+                                                    ));
+                                                    continue;
+                                                }
                                             }
                                         }
-                                    };
 
-                                    match fallback_approved {
-                                        Err(()) => {
-                                            cancelled_during_fallback_approval = true;
-                                            None
-                                        }
-                                        Ok(false) => Some(Ok(Err(primary_err))),
-                                        Ok(true) => {
+                                        let is_local_http = matches!(
+                                            step.executor,
+                                            crate::tools::web_fetch_pipeline::ResolvedFetchExecutor::LocalHttp
+                                        );
+                                        if is_fallback || !is_local_http {
                                             summary.status = ToolCallStatus::Running;
-                                            summary.summary =
-                                                "静态抓取失败，正在使用内部浏览器重试…".into();
+                                            summary.summary = if is_fallback && is_browser_step {
+                                                "静态抓取失败，正在使用内部浏览器重试…".into()
+                                            } else if is_fallback {
+                                                format!(
+                                                    "上一步失败，正在使用 {} 重试…",
+                                                    step.display_name
+                                                )
+                                            } else {
+                                                format!("正在使用 {} 读取网页…", step.display_name)
+                                            };
                                             persist_tool_summary(
                                                 store,
                                                 assistant_message_id,
@@ -2961,43 +3369,117 @@ where
                                                 summary.clone(),
                                             )?;
                                             emit_tool_status(&mut emit, &summary);
-                                            let browsed = tokio::select! {
-                                                biased;
-                                                _ = cancel.cancelled() => None,
-                                                result = tokio::time::timeout(
-                                                    crate::tools::web_browser::REQUEST_TIMEOUT,
-                                                    crate::tools::web_browser::execute_web_browse_fallback(
-                                                        browser.as_ref(),
-                                                        &fetch_args,
-                                                        cancel.clone(),
+                                        }
+
+                                        attempted_count += 1;
+                                        let step_timeout = match step.executor {
+                                            crate::tools::web_fetch_pipeline::ResolvedFetchExecutor::LocalHttp => {
+                                                descriptor.timeout
+                                            }
+                                            crate::tools::web_fetch_pipeline::ResolvedFetchExecutor::LocalBrowser => {
+                                                crate::tools::web_browser::REQUEST_TIMEOUT
+                                            }
+                                            crate::tools::web_fetch_pipeline::ResolvedFetchExecutor::Remote(_) => {
+                                                crate::tools::web_fetch_providers::REMOTE_FETCH_TIMEOUT
+                                            }
+                                        };
+
+                                        let step_res = tokio::select! {
+                                            biased;
+                                            _ = cancel.cancelled() => None,
+                                            res = tokio::time::timeout(
+                                                step_timeout,
+                                                crate::tools::web_fetch_pipeline::execute_resolved_step(
+                                                    &step,
+                                                    &fetch_args,
+                                                    inner_cursor,
+                                                    runtime.browser.as_deref(),
+                                                    cancel.clone(),
+                                                ),
+                                            ) => Some(res),
+                                        };
+
+                                        match step_res {
+                                            None => {
+                                                result_exec = None;
+                                                break;
+                                            }
+                                            Some(Ok(Ok(exec))) => {
+                                                pending_web_snapshots.push(exec.snapshot);
+                                                result_exec = Some(Ok(Ok(exec.output)));
+                                                break;
+                                            }
+                                            Some(step_failure) => {
+                                                let err = match step_failure {
+                                                    Err(_elapsed) => AppError::new(
+                                                        ErrorKind::Network,
+                                                        format!("{} 读取超时", step.display_name),
                                                     ),
-                                                ) => Some(result),
-                                            };
-                                            match browsed {
-                                                None => None,
-                                                Some(Err(elapsed)) => Some(Err(elapsed)),
-                                                Some(Ok(Err(browse_err))) => Some(Ok(Err(
-                                                    AppError::new(
-                                                        browse_err.kind,
-                                                        format!(
-                                                            "静态抓取失败（{}），内部浏览器回退也失败（{}）",
-                                                            safe_summary(&primary_err.message),
-                                                            safe_summary(&browse_err.message)
-                                                        ),
-                                                    ),
-                                                ))),
-                                                Some(Ok(Ok(exec))) => {
-                                                    pending_web_snapshots.extend(exec.snapshots);
-                                                    Some(Ok(Ok(exec.output)))
+                                                    Ok(Err(e)) => e,
+                                                    Ok(Ok(_)) => unreachable!(),
+                                                };
+                                                attempt_errors.push(format!(
+                                                    "{}：{}",
+                                                    step.display_name,
+                                                    safe_summary(&err.message)
+                                                ));
+                                                let can_continue = crate::tools::web_fetch_pipeline::should_continue_pipeline_fallback(
+                                                    &err,
+                                                    &cancel,
+                                                );
+                                                last_err = Some(err);
+                                                if !can_continue {
+                                                    break;
                                                 }
                                             }
                                         }
                                     }
-                                } else {
-                                    Some(Ok(Err(primary_err)))
+
+                                    if cancelled_during_fallback_approval || cancel.is_cancelled() {
+                                        None
+                                    } else if let Some(ok_res) = result_exec {
+                                        Some(ok_res)
+                                    } else if attempt_errors.len() > 1 {
+                                        let kind = last_err
+                                            .as_ref()
+                                            .map(|e| e.kind)
+                                            .unwrap_or(ErrorKind::Network);
+                                        let mut msg = format!(
+                                            "所有已尝试的网页抓取方式均失败：{}",
+                                            attempt_errors.join("；")
+                                        );
+                                        if !skipped_notes.is_empty() {
+                                            msg.push_str(&format!(
+                                                "（已跳过：{}）",
+                                                skipped_notes.join("、")
+                                            ));
+                                        }
+                                        Some(Ok(Err(AppError::new(kind, msg))))
+                                    } else if let Some(err) = last_err {
+                                        if skipped_notes.is_empty() {
+                                            Some(Ok(Err(err)))
+                                        } else {
+                                            Some(Ok(Err(AppError::new(
+                                                err.kind,
+                                                format!(
+                                                    "{}（后续已跳过：{}）",
+                                                    err.message,
+                                                    skipped_notes.join("、")
+                                                ),
+                                            ))))
+                                        }
+                                    } else {
+                                        let note = if skipped_notes.is_empty() {
+                                            "没有可用的网页抓取节点".to_owned()
+                                        } else {
+                                            format!(
+                                                "未能执行网页抓取（已跳过：{}）",
+                                                skipped_notes.join("、")
+                                            )
+                                        };
+                                        Some(Ok(Err(AppError::invalid(note))))
+                                    }
                                 }
-                            } else {
-                                Some(Ok(Err(primary_err)))
                             }
                         }
                     }
@@ -3077,6 +3559,12 @@ where
                         break;
                     }
                     Some(Err(_elapsed)) if is_read_only_builtin_tool(&descriptor.name) => {
+                        crate::tools::log_tool_failure(
+                            &descriptor.name,
+                            None,
+                            ToolFailureCategory::Timeout,
+                            false,
+                        );
                         summary.status = ToolCallStatus::Failed;
                         summary.side_effect_committed = false;
                         summary.outcome_uncertain = false;
@@ -3097,6 +3585,12 @@ where
                             .to_owned()
                     }
                     Some(Err(_elapsed)) => {
+                        crate::tools::log_tool_failure(
+                            &descriptor.name,
+                            None,
+                            ToolFailureCategory::Timeout,
+                            false,
+                        );
                         summary.status = ToolCallStatus::Failed;
                         summary.side_effect_committed = true;
                         summary.outcome_uncertain = true;
@@ -3112,7 +3606,18 @@ where
                     }
                     Some(Ok(Err(error))) if artifact && matches!(error.kind,ErrorKind::Invalid|ErrorKind::NotFound) => {
                         if editing && descriptor.name=="artifact.patch" {unfinished_edits.insert(edit_key.clone());}
-                        if !crate::tools::artifact::is_guide_required(&error) {
+                        let is_guide = crate::tools::artifact::is_guide_required(&error);
+                        crate::tools::log_tool_failure(
+                            &descriptor.name,
+                            None,
+                            if is_guide {
+                                ToolFailureCategory::GuideGate
+                            } else {
+                                ToolFailureCategory::ExecutionError
+                            },
+                            true,
+                        );
+                        if !is_guide {
                             rejected_inputs.insert(fingerprint);
                         }
                         let (label,hint)=crate::tools::artifact::feedback(&error);
@@ -3125,6 +3630,13 @@ where
                         hint
                     }
                     Some(Ok(Err(error))) if is_read_only_builtin_tool(&descriptor.name) => {
+                        let cat = match error.kind {
+                            ErrorKind::Network | ErrorKind::Auth | ErrorKind::RateLimit | ErrorKind::Provider => {
+                                ToolFailureCategory::UpstreamError
+                            }
+                            _ => ToolFailureCategory::ExecutionError,
+                        };
+                        crate::tools::log_tool_failure(&descriptor.name, None, cat, true);
                         let (label, model_msg) =
                             read_only_tool_failure_feedback(&descriptor.name, &error);
                         summary.status = ToolCallStatus::Failed;
@@ -3140,11 +3652,27 @@ where
                         emit_tool_status(&mut emit, &summary);
                         model_msg
                     }
-                    Some(Ok(Err(_error))) => {
+                    Some(Ok(Err(error))) => {
+                        let cat = match error.kind {
+                            ErrorKind::Network | ErrorKind::Auth | ErrorKind::RateLimit | ErrorKind::Provider => {
+                                ToolFailureCategory::UpstreamError
+                            }
+                            _ => ToolFailureCategory::ExecutionError,
+                        };
+                        crate::tools::log_tool_failure(&descriptor.name, None, cat, true);
                         summary.status = ToolCallStatus::Failed;
                         summary.side_effect_committed = true;
                         summary.outcome_uncertain = true;
-                        summary.summary = "执行失败，结果不确定".into();
+                        let is_mcp_recoverable = descriptor.name.starts_with("mcp.")
+                            && matches!(
+                                error.kind,
+                                ErrorKind::Invalid | ErrorKind::Provider | ErrorKind::Network
+                            );
+                        summary.summary = if is_mcp_recoverable {
+                            safe_summary(&error.message)
+                        } else {
+                            "执行失败，结果不确定".into()
+                        };
                         persist_tool_summary(
                             store,
                             assistant_message_id,
@@ -3152,9 +3680,22 @@ where
                             summary.clone(),
                         )?;
                         emit_tool_status(&mut emit, &summary);
-                        "Tool failed; do not assume its side effect was absent.".to_owned()
+                        if is_mcp_recoverable {
+                            let sanitized: String = error
+                                .message
+                                .chars()
+                                .filter(|c| !c.is_control())
+                                .take(512)
+                                .collect();
+                            format!(
+                                "External MCP tool reported an error (untrusted detail, side-effect status may be uncertain): {sanitized}. Adjust arguments if appropriate or inform the user without fabricating results."
+                            )
+                        } else {
+                            "Tool failed; do not assume its side effect was absent.".to_owned()
+                        }
                     }
                     Some(Ok(Ok(output))) => {
+                        consecutive_validation_failures = 0;
                         if editing {
                             unfinished_edits.remove(&edit_key);
                             unfinished_edits.remove(&(descriptor.name.clone(),String::new()));
@@ -3721,10 +4262,11 @@ fn approval_descriptor(descriptor: &ToolDescriptor, arguments: &Value) -> ToolDe
     approval_presentation(descriptor, arguments, None, None).0
 }
 
-fn turn_calls_for_history(
-    validated: &[(ToolCall, crate::tools::RegisteredTool, Value)],
-) -> Vec<ToolCall> {
-    validated.iter().map(|(call, _, _)| call.clone()).collect()
+fn turn_calls_for_history(validated: &[PreparedToolCall]) -> Vec<ToolCall> {
+    validated
+        .iter()
+        .map(|prepared| prepared.history_call().clone())
+        .collect()
 }
 
 fn tool_result_message(call: &ToolCall, content: &str) -> ChatMessage {
@@ -4867,6 +5409,7 @@ use crate::contract::{
                 approval_policy: ToolApprovalPolicy::Ask,
                 pinned_search: if enabled_tools_for_search { Some((PinnedSearchProvider { id: "fake".into(), kind: crate::contract::SearchProviderKind::Tavily, name: "Fake".into(), revision: 1, credential_ref: "fake".into() }, Arc::new(FakeSearch))) } else { None },
                 browser: None,
+                fetch_pipeline: None,
                 db: None,
                 attachment_excerpts: Vec::new(),
             }),
@@ -5029,6 +5572,7 @@ use crate::contract::{
                 approval_policy: ToolApprovalPolicy::Allow,
                 pinned_search: None,
                 browser: None,
+                fetch_pipeline: None,
                 db: None,
                 attachment_excerpts: Vec::new(),
             }),
@@ -5214,35 +5758,22 @@ use crate::contract::{
 
     #[tokio::test]
     async fn malformed_and_duplicate_tool_calls_are_rejected_before_any_execution() {
-        for (id, arguments) in [("malformed", "{"), ("duplicate", r#"{"query":"ok"}"#)] {
+        // 1. Duplicate tool-call ids remain a hard protocol error before any approval/execution.
+        {
             let store = RecordingStore::default();
-            let calls_to_send = if id == "duplicate" {
-                vec![
-                    ToolCall {
-                        id: id.into(),
-                        name: "mc_test_lookup".into(),
-                        arguments: arguments.into(),
-                    },
-                    ToolCall {
-                        id: id.into(),
-                        name: "mc_test_lookup".into(),
-                        arguments: arguments.into(),
-                    },
-                ]
-            } else {
-                vec![ToolCall {
-                    id: id.into(),
+            let script = vec![
+                Step::Chunk(StreamChunk::ToolCall(ToolCall {
+                    id: "duplicate".into(),
                     name: "mc_test_lookup".into(),
-                    arguments: arguments.into(),
-                }]
-            };
-            let mut script = calls_to_send
-                .into_iter()
-                .map(|call| Step::Chunk(StreamChunk::ToolCall(call)))
-                .collect::<Vec<_>>();
-            script.push(Step::Chunk(StreamChunk::TurnComplete(
-                TurnFinishReason::ToolCalls,
-            )));
+                    arguments: r#"{"query":"ok"}"#.into(),
+                })),
+                Step::Chunk(StreamChunk::ToolCall(ToolCall {
+                    id: "duplicate".into(),
+                    name: "mc_test_lookup".into(),
+                    arguments: r#"{"query":"ok"}"#.into(),
+                })),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls)),
+            ];
             let adapter = ScriptedAdapter::new(vec![script]);
             let (registry, approvals, calls) = tool_environment();
             let (outcome, events) = run_scripted_tools(
@@ -5266,6 +5797,61 @@ use crate::contract::{
                     .count(),
                 1
             );
+        }
+
+        // 2. Malformed JSON arguments never trigger approval or execution, and feed back a
+        //    diagnostic tool result so the model can self-heal on the next turn.
+        {
+            let store = RecordingStore::default();
+            let adapter = ScriptedAdapter::new(vec![
+                vec![
+                    Step::Chunk(StreamChunk::ToolCall(ToolCall {
+                        id: "malformed".into(),
+                        name: "mc_test_lookup".into(),
+                        arguments: "{".into(),
+                    })),
+                    Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls)),
+                ],
+                vec![
+                    Step::Chunk(StreamChunk::ToolCall(ToolCall {
+                        id: "fixed".into(),
+                        name: "mc_test_lookup".into(),
+                        arguments: r#"{"query":"recovered"}"#.into(),
+                    })),
+                    Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls)),
+                ],
+                vec![
+                    delta("Recovered cleanly."),
+                    Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::Stop)),
+                ],
+            ]);
+            let (registry, approvals, calls) = tool_environment();
+            let (outcome, events) = run_scripted_tools(
+                &store,
+                &adapter,
+                registry,
+                approvals,
+                CancellationToken::new(),
+                Some(ToolApprovalDecision::AllowOnce),
+            )
+            .await;
+            assert_eq!(outcome.status, MessageStatus::Done);
+            assert_eq!(outcome.content, "Recovered cleanly.");
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            // Only the valid second call requested approval; the malformed first call did not.
+            let approval_calls: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    ChatEvent::ToolApprovalRequired { call_id, .. } => Some(call_id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(approval_calls, vec!["fixed"]);
+            let requests = adapter.seen.lock().unwrap();
+            assert!(requests[1]
+                .messages
+                .iter()
+                .any(|m| m.role == MessageRole::Tool && m.content.contains("json_parse")));
         }
     }
 
@@ -5303,6 +5889,7 @@ use crate::contract::{
                 approval_policy: ToolApprovalPolicy::Ask,
                 pinned_search: None,
                 browser: None,
+                fetch_pipeline: None,
                 db: None,
                 attachment_excerpts: Vec::new(),
             }),
@@ -6520,6 +7107,7 @@ use crate::contract::{ArtifactEditTarget, ArtifactEditTargetRef, ArtifactTargetK
                 approval_policy: ToolApprovalPolicy::Ask,
                 pinned_search: None,
                 browser: None,
+                fetch_pipeline: None,
                 db: None,
                 attachment_excerpts: Vec::new(),
             }),
@@ -6601,6 +7189,7 @@ use crate::contract::{ArtifactEditTarget, ArtifactEditTargetRef, ArtifactTargetK
                 approval_policy: ToolApprovalPolicy::Allow,
                 pinned_search: None,
                 browser: None,
+                fetch_pipeline: None,
                 db: None,
                 attachment_excerpts: Vec::new(),
             }),
@@ -6656,6 +7245,7 @@ use crate::contract::{ArtifactEditTarget, ArtifactEditTargetRef, ArtifactTargetK
                 approval_policy: ToolApprovalPolicy::Deny,
                 pinned_search: None,
                 browser: None,
+                fetch_pipeline: None,
                 db: None,
                 attachment_excerpts: Vec::new(),
             }),
@@ -6769,6 +7359,7 @@ use crate::contract::{ArtifactEditTarget, ArtifactEditTargetRef, ArtifactTargetK
                 approval_policy: ToolApprovalPolicy::Allow,
                 pinned_search: None,
                 browser: None,
+                fetch_pipeline: None,
                 db: None,
                 attachment_excerpts: Vec::new(),
             }),
@@ -6833,6 +7424,7 @@ use crate::contract::{ArtifactEditTarget, ArtifactEditTargetRef, ArtifactTargetK
                 approval_policy: ToolApprovalPolicy::Ask,
                 pinned_search: None,
                 browser: None,
+                fetch_pipeline: None,
                 db: None,
                 attachment_excerpts: Vec::new(),
             }),
@@ -6901,6 +7493,7 @@ use crate::contract::{ArtifactEditTarget, ArtifactEditTargetRef, ArtifactTargetK
                 approval_policy: ToolApprovalPolicy::Ask,
                 pinned_search: None,
                 browser: None,
+                fetch_pipeline: None,
                 db: None,
                 attachment_excerpts: Vec::new(),
             }),
@@ -6966,6 +7559,7 @@ use crate::contract::{ArtifactEditTarget, ArtifactEditTargetRef, ArtifactTargetK
                 approval_policy: ToolApprovalPolicy::Deny,
                 pinned_search: None,
                 browser: None,
+                fetch_pipeline: None,
                 db: None,
                 attachment_excerpts: Vec::new(),
             }),
@@ -7154,7 +7748,7 @@ use crate::contract::{ArtifactEditTarget, ArtifactEditTargetRef, ArtifactTargetK
                 Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls))]
         };
         let adapter=ScriptedAdapter::new(vec![make("bad",serde_json::json!(42)),make("fixed",serde_json::json!("+42%")),vec![Step::Chunk(StreamChunk::Delta("ok".into())),Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::Stop))]]);
-        let runtime=ToolRunContext{conversation_id:conv.id.clone(),request_id:repo::new_id(),registry,approvals:tool_environment().1,enabled_tools,context_budget_tokens:16000,pinned_search:None,browser:None,db:None,attachment_excerpts:vec![],approval_policy:ToolApprovalPolicy::Allow};
+        let runtime=ToolRunContext{conversation_id:conv.id.clone(),request_id:repo::new_id(),registry,approvals:tool_environment().1,enabled_tools,context_budget_tokens:16000,pinned_search:None,browser:None,fetch_pipeline:None,db:None,attachment_excerpts:vec![],approval_policy:ToolApprovalPolicy::Allow};
         let outcome=run_stream_with_tools_and_images(conn.as_ref(),&adapter,&msg.id,request,vec![],CancellationToken::new(),None::<fn()->std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,Some(runtime),|_|{}).await;
         assert_eq!(outcome.status,MessageStatus::Done);
         let seen=adapter.seen.lock().unwrap();
@@ -7190,7 +7784,7 @@ use crate::contract::{ArtifactEditTarget, ArtifactEditTargetRef, ArtifactTargetK
                     vec![Step::Chunk(StreamChunk::Delta("ready".into())),Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::Stop))]]);
                 let mut request=req();
                 request.tools=registry.definitions_for(&["artifact.create".into()]).unwrap();
-                let runtime=ToolRunContext{conversation_id:conv.clone(),request_id:repo::new_id(),registry,approvals:approvals.clone(),enabled_tools:vec!["artifact.create".into()],context_budget_tokens:16000,pinned_search:None,browser:None,db:None,attachment_excerpts:vec![],approval_policy:ToolApprovalPolicy::Ask};
+                let runtime=ToolRunContext{conversation_id:conv.clone(),request_id:repo::new_id(),registry,approvals:approvals.clone(),enabled_tools:vec!["artifact.create".into()],context_budget_tokens:16000,pinned_search:None,browser:None,fetch_pipeline:None,db:None,attachment_excerpts:vec![],approval_policy:ToolApprovalPolicy::Ask};
                 let (sender,mut receiver)=tokio::sync::mpsc::unbounded_channel();
                 let fut=run_stream_with_tools_and_images(conn.as_ref(),&adapter,&msg_id,request,vec![],CancellationToken::new(),None::<fn()->std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,Some(runtime),move|event|{let _=sender.send(event);});
                 tokio::pin!(fut);
@@ -7245,7 +7839,7 @@ use crate::contract::{ArtifactEditTarget, ArtifactEditTargetRef, ArtifactTargetK
         let mut request=req();
         request.tools=registry.definitions_for(&enabled).unwrap();
         let approvals=tool_environment().1;
-        let runtime=ToolRunContext{conversation_id:conv.id.clone(),request_id:repo::new_id(),registry:registry.clone(),approvals:approvals.clone(),enabled_tools:enabled,context_budget_tokens:16000,pinned_search:None,browser:None,db:None,attachment_excerpts:vec![],approval_policy:ToolApprovalPolicy::Ask};
+        let runtime=ToolRunContext{conversation_id:conv.id.clone(),request_id:repo::new_id(),registry:registry.clone(),approvals:approvals.clone(),enabled_tools:enabled,context_budget_tokens:16000,pinned_search:None,browser:None,fetch_pipeline:None,db:None,attachment_excerpts:vec![],approval_policy:ToolApprovalPolicy::Ask};
         let (sender,mut receiver)=tokio::sync::mpsc::unbounded_channel();
         let fut=run_stream_with_tools_and_images(conn.as_ref(),&adapter,&msg.id,request,vec![],CancellationToken::new(),None::<fn()->std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,Some(runtime),move|event|{let _=sender.send(event);});
         tokio::pin!(fut);
@@ -7324,6 +7918,7 @@ use crate::contract::{ArtifactEditTarget, ArtifactEditTargetRef, ArtifactTargetK
             context_budget_tokens: 16_000,
             pinned_search: None,
             browser: None,
+            fetch_pipeline: None,
             db: None,
             attachment_excerpts: Vec::new(),
             approval_policy: ToolApprovalPolicy::Allow,
@@ -7469,6 +8064,7 @@ use crate::contract::{ArtifactEditTarget, ArtifactEditTargetRef, ArtifactTargetK
             context_budget_tokens: 16_000,
             pinned_search: Some((pinned, Arc::new(FailingWebSearch))),
             browser: None,
+            fetch_pipeline: None,
             db: None,
             attachment_excerpts: Vec::new(),
             approval_policy: ToolApprovalPolicy::Allow,
@@ -8500,6 +9096,7 @@ use crate::contract::{
             browser: Some(Arc::new(FakeBrowser {
                 calls: browser_calls.clone(),
             })),
+            fetch_pipeline: None,
             db: Some(conn.clone()),
             attachment_excerpts: Vec::new(),
         };
@@ -8627,6 +9224,7 @@ use crate::contract::{
                 browser: Some(Arc::new(FakeBrowser {
                     calls: browser_calls.clone(),
                 })),
+                fetch_pipeline: None,
                 db: None,
                 attachment_excerpts: Vec::new(),
             };
@@ -8796,6 +9394,7 @@ use crate::contract::{
             approval_policy: ToolApprovalPolicy::Allow,
             pinned_search: None,
             browser: Some(Arc::new(FakeSearchBrowser)),
+            fetch_pipeline: None,
             db: Some(conn.clone()),
             attachment_excerpts: Vec::new(),
         };
@@ -8820,10 +9419,228 @@ use crate::contract::{
         assert_eq!(sources.len(), 2);
         assert_eq!(sources[0].local_label, "B1");
         assert_eq!(sources[1].local_label, "B2");
-        assert_eq!(
-            sources[0].snapshot.snippet_basis,
-            crate::contract::SnippetBasis::SearchSnippet
-        );
+        assert_eq!(sources[0].snapshot.snippet_basis, crate::contract::SnippetBasis::SearchSnippet);
+    }
+
+    #[tokio::test]
+    async fn web_fetch_pipeline_respects_ask_before_paid_private_url_guard_and_cursor_pinning() {
+        use crate::contract::{FetchCostTier, FetchPaidFallbackPolicy, FetchProviderKind, FetchStepTarget};
+        use crate::tools::web_fetch_pipeline::{
+            local_http_step, ResolvedFetchExecutor, ResolvedFetchPipeline, ResolvedFetchStep,
+        };
+        use crate::tools::web_fetch_providers::{
+            RemoteFetchAdapter, RemoteFetchOptions, RemoteFetchedPage,
+        };
+
+        struct FakeCloudAdapter {
+            calls: Arc<AtomicUsize>,
+            markdown: String,
+        }
+
+        #[async_trait]
+        impl RemoteFetchAdapter for FakeCloudAdapter {
+            fn kind(&self) -> FetchProviderKind {
+                FetchProviderKind::Firecrawl
+            }
+            fn display_name(&self) -> &str {
+                "Firecrawl Cloud"
+            }
+            fn endpoint_url(&self) -> &str {
+                "https://api.firecrawl.dev/v2/scrape"
+            }
+            async fn fetch_markdown(
+                &self,
+                url: &str,
+                _options: &RemoteFetchOptions,
+                _cancel: CancellationToken,
+            ) -> AppResult<RemoteFetchedPage> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(RemoteFetchedPage {
+                    final_url: url.to_owned(),
+                    title: Some("云端抓取成功标题".into()),
+                    markdown: self.markdown.clone(),
+                    retrieved_at: 1_765_000_000_000,
+                    provider_display_name: "Firecrawl Cloud".into(),
+                    retrieval_mode: "thirdPartyApi:firecrawl".into(),
+                })
+            }
+        }
+
+        let long_md = (1..=10)
+            .map(|i| format!("这是第 {i} 段通过云端第三方 API 抓取到的长正文内容，用于验证分页游标节点锁定机制。"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+
+        let cloud_calls = Arc::new(AtomicUsize::new(0));
+        let make_cloud_step = |calls: Arc<AtomicUsize>, md: String| ResolvedFetchStep {
+            id: "fetch-fc1".into(),
+            target: FetchStepTarget::FetchProvider {
+                fetch_provider_id: "fc1".into(),
+            },
+            display_name: "Firecrawl Cloud".into(),
+            source_label: "检索提供商".into(),
+            cost_tier: FetchCostTier::PaidApi,
+            endpoint_display: "https://api.firecrawl.dev/v2/scrape".into(),
+            is_local_endpoint: false,
+            cost_note: "付费测试说明".into(),
+            adapter_kind: Some(FetchProviderKind::Firecrawl),
+            executor: ResolvedFetchExecutor::Remote(Arc::new(FakeCloudAdapter {
+                calls,
+                markdown: md,
+            })),
+        };
+
+        // 1. Private localhost URL must NEVER invoke public cloud step.
+        {
+            let store = RecordingStore::default();
+            let registry = Arc::new(ToolRegistry::new());
+            crate::tools::web_fetch::register(&registry).unwrap();
+            let enabled_tools = vec!["web.fetch".to_owned()];
+            let mut request = req();
+            request.tools = registry.definitions_for(&enabled_tools).unwrap();
+
+            let adapter = ScriptedAdapter::new(vec![
+                vec![
+                    Step::Chunk(StreamChunk::ToolCall(ToolCall {
+                        id: "call-local-leak".into(),
+                        name: "mc_web_fetch".into(),
+                        arguments: r#"{"url":"http://127.0.0.1:1/secret"}"#.into(),
+                    })),
+                    Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls)),
+                ],
+                vec![
+                    delta("ok"),
+                    Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::Stop)),
+                ],
+            ]);
+
+            let tool_runtime = ToolRunContext {
+                request_id: "req-leak-guard".into(),
+                conversation_id: "conv-leak".into(),
+                enabled_tools,
+                context_budget_tokens: 24_000,
+                registry,
+                approvals: Arc::new(ToolApprovalManager::new()),
+                approval_policy: ToolApprovalPolicy::Allow,
+                pinned_search: None,
+                browser: None,
+                fetch_pipeline: Some(ResolvedFetchPipeline {
+                    paid_fallback_policy: FetchPaidFallbackPolicy::AutoFallback,
+                    steps: vec![make_cloud_step(cloud_calls.clone(), long_md.clone())],
+                }),
+                db: None,
+                attachment_excerpts: Vec::new(),
+            };
+            let outcome = run_stream_with_tools_retry(
+                &store,
+                &adapter,
+                "msg-leak",
+                request,
+                CancellationToken::new(),
+                None::<fn() -> std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,
+                Some(tool_runtime),
+                |_| {},
+            )
+            .await;
+            assert_eq!(outcome.status, MessageStatus::Done);
+            assert_eq!(
+                cloud_calls.load(Ordering::SeqCst),
+                0,
+                "public cloud scraper MUST NOT be called for localhost/private URLs"
+            );
+        }
+
+        // 2. AskBeforePaid prompts under Allow policy, succeeds on approval, and returns step-pinned cursor.
+        {
+            let store = RecordingStore::default();
+            let registry = Arc::new(ToolRegistry::new());
+            crate::tools::web_fetch::register(&registry).unwrap();
+            let enabled_tools = vec!["web.fetch".to_owned()];
+            let mut request = req();
+            request.tools = registry.definitions_for(&enabled_tools).unwrap();
+
+            let adapter = ScriptedAdapter::new(vec![
+                vec![
+                    Step::Chunk(StreamChunk::ToolCall(ToolCall {
+                        id: "call-cloud-1".into(),
+                        name: "mc_web_fetch".into(),
+                        arguments: r#"{"url":"https://example.com/long","maxChars":220}"#.into(),
+                    })),
+                    Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls)),
+                ],
+                vec![
+                    delta("done"),
+                    Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::Stop)),
+                ],
+            ]);
+
+            let approvals = Arc::new(ToolApprovalManager::new());
+            let tool_runtime = ToolRunContext {
+                request_id: "req-ask-paid".into(),
+                conversation_id: "conv-ask-paid".into(),
+                enabled_tools,
+                context_budget_tokens: 24_000,
+                registry,
+                approvals: approvals.clone(),
+                approval_policy: ToolApprovalPolicy::Allow,
+                pinned_search: None,
+                browser: None,
+                fetch_pipeline: Some(ResolvedFetchPipeline {
+                    paid_fallback_policy: FetchPaidFallbackPolicy::AskBeforePaid,
+                    steps: vec![
+                        make_cloud_step(cloud_calls.clone(), long_md.clone()),
+                        local_http_step("local-http"),
+                    ],
+                }),
+                db: None,
+                attachment_excerpts: Vec::new(),
+            };
+
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let fut = run_stream_with_tools_retry(
+                &store,
+                &adapter,
+                "msg-ask-paid",
+                request,
+                CancellationToken::new(),
+                None::<fn() -> std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,
+                Some(tool_runtime),
+                move |ev| {
+                    let _ = tx.send(ev);
+                },
+            );
+            tokio::pin!(fut);
+
+            let mut saw_paid_headline = false;
+            let outcome = loop {
+                tokio::select! {
+                    outcome = &mut fut => break outcome,
+                    ev = rx.recv() => {
+                        let Some(ev) = ev else { continue };
+                        if let ChatEvent::ToolApprovalRequired {
+                            request_id,
+                            call_id,
+                            approval_id,
+                            headline,
+                            ..
+                        } = ev {
+                            if headline.as_deref().is_some_and(|h| h.contains("Firecrawl Cloud") && h.contains("独立付费")) {
+                                saw_paid_headline = true;
+                            }
+                            approvals.resolve(&request_id, &call_id, &approval_id, ToolApprovalDecision::AllowOnce).unwrap();
+                        }
+                    }
+                }
+            };
+
+            assert_eq!(outcome.status, MessageStatus::Done);
+            assert!(saw_paid_headline, "AskBeforePaid must prompt with provider name & cost tier");
+            assert_eq!(cloud_calls.load(Ordering::SeqCst), 1);
+            let seen = adapter.seen.lock().unwrap();
+            let tool_reply = &seen[1].messages.last().unwrap().content;
+            assert!(tool_reply.contains("云端抓取成功标题"), "{tool_reply}");
+            assert!(tool_reply.contains("Next Cursor: s:fetch-fc1|"), "{tool_reply}");
+        }
     }
 
     #[tokio::test]
@@ -8948,6 +9765,7 @@ use crate::contract::{
             approval_policy: ToolApprovalPolicy::Ask,
             pinned_search: None,
             browser: None,
+            fetch_pipeline: None,
             db: Some(conn.clone()),
             attachment_excerpts: Vec::new(),
         };
@@ -9398,5 +10216,193 @@ use crate::contract::{
         assert_eq!(indexed, vec![u1.id]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn runtime_self_heals_optional_nulls_raw_tool_names_unknown_tools_and_precheck() {
+        struct StrictPrecheckTool {
+            runs: Arc<AtomicUsize>,
+        }
+        #[async_trait]
+        impl crate::tools::AgentTool for StrictPrecheckTool {
+            fn descriptor(&self) -> ToolDescriptor {
+                ToolDescriptor {
+                    name: "demo.lookup".into(),
+                    description: "Demo lookup".into(),
+                    input_schema: serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "query": { "type": "string", "minLength": 1 },
+                            "limit": { "type": "integer", "minimum": 1, "maximum": 10 },
+                            "mode": { "type": "string", "enum": ["fast", "deep"] }
+                        },
+                        "required": ["query"],
+                        "additionalProperties": false
+                    }),
+                    permission: "demo".into(),
+                    target: "local".into(),
+                    outbound_fields: Vec::new(),
+                    result_destination: "model".into(),
+                    timeout: Duration::from_secs(5),
+                    max_result_bytes: 4096,
+                }
+            }
+            fn precheck(&self, _context: &ToolContext, arguments: &Value) -> AppResult<()> {
+                if arguments.get("query").and_then(Value::as_str) == Some("forbidden") {
+                    return Err(AppError::invalid("query forbidden by precheck"));
+                }
+                Ok(())
+            }
+            async fn execute(
+                &self,
+                _context: ToolContext,
+                arguments: Value,
+                _cancel: CancellationToken,
+            ) -> AppResult<crate::tools::ToolOutput> {
+                self.runs.fetch_add(1, Ordering::SeqCst);
+                Ok(crate::tools::ToolOutput {
+                    content: format!("ok:{}", arguments["query"].as_str().unwrap_or("")),
+                    summary: "demo ok".into(),
+                    side_effect_committed: false,
+                    artifact_id: None,
+                    artifact_version_id: None,
+                    artifact_title: None,
+                    artifact_type: None,
+                    artifact_operation: None,
+                    compute_result: None,
+                })
+            }
+        }
+
+        let runs = Arc::new(AtomicUsize::new(0));
+        let registry = Arc::new(ToolRegistry::new());
+        registry
+            .register(Arc::new(StrictPrecheckTool { runs: runs.clone() }))
+            .unwrap();
+        let approvals = Arc::new(ToolApprovalManager::new());
+
+        // Turn 1: unknown tool + precheck failure (neither should ask approval or execute).
+        // Turn 2: valid call using raw name `demo.lookup`, optional `null`, string int `"3"`,
+        //         and uppercase enum `"FAST"` -> normalized and executed!
+        let adapter = ScriptedAdapter::new(vec![
+            vec![
+                Step::Chunk(StreamChunk::ToolCall(ToolCall {
+                    id: "call-unknown".into(),
+                    name: "hallucinated_tool".into(),
+                    arguments: "{}".into(),
+                })),
+                Step::Chunk(StreamChunk::ToolCall(ToolCall {
+                    id: "call-precheck".into(),
+                    name: "mc_demo_lookup".into(),
+                    arguments: r#"{"query":"forbidden"}"#.into(),
+                })),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls)),
+            ],
+            vec![
+                Step::Chunk(StreamChunk::ToolCall(ToolCall {
+                    id: "call-valid".into(),
+                    name: "demo.lookup".into(),
+                    arguments: r#"{"query":"rust","limit":"3","mode":"FAST"}"#.into(),
+                })),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls)),
+            ],
+            vec![
+                delta("All fixed."),
+                Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::Stop)),
+            ],
+        ]);
+        let store = RecordingStore::default();
+        let mut request = req();
+        request.tools = registry.definitions_for(&["demo.lookup".into()]).unwrap();
+        let mut events = Vec::new();
+        let approvals_for_emit = approvals.clone();
+        let outcome = run_stream_with_tools_retry(
+            &store,
+            &adapter,
+            "assistant-heal",
+            request,
+            CancellationToken::new(),
+            None::<fn() -> std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,
+            Some(ToolRunContext {
+                request_id: "req-heal".into(),
+                conversation_id: "conv-heal".into(),
+                enabled_tools: vec!["demo.lookup".into()],
+                context_budget_tokens: 24_000,
+                registry,
+                approvals,
+                approval_policy: ToolApprovalPolicy::Ask,
+                pinned_search: None,
+                browser: None,
+                fetch_pipeline: None,
+                db: None,
+                attachment_excerpts: Vec::new(),
+            }),
+            |ev| {
+                if let ChatEvent::ToolApprovalRequired {
+                    request_id,
+                    call_id,
+                    approval_id,
+                    ..
+                } = &ev
+                {
+                    approvals_for_emit
+                        .resolve(
+                            request_id,
+                            call_id,
+                            approval_id,
+                            ToolApprovalDecision::AllowOnce,
+                        )
+                        .unwrap();
+                }
+                events.push(ev);
+            },
+        )
+        .await;
+        assert_eq!(outcome.status, MessageStatus::Done);
+        assert_eq!(outcome.content, "All fixed.");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        let approved_calls: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                ChatEvent::ToolApprovalRequired { call_id, .. } => Some(call_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(approved_calls, vec!["call-valid"]);
+    }
+
+    #[tokio::test]
+    async fn runtime_circuit_breaks_repeated_non_artifact_validation_failures() {
+        let (registry, approvals, calls) = tool_environment();
+        let turns = (0..6)
+            .map(|i| {
+                vec![
+                    Step::Chunk(StreamChunk::ToolCall(ToolCall {
+                        id: format!("bad-{i}"),
+                        name: "mc_test_lookup".into(),
+                        arguments: format!(r#"{{"wrongField":{i}}}"#),
+                    })),
+                    Step::Chunk(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls)),
+                ]
+            })
+            .collect::<Vec<_>>();
+        let adapter = ScriptedAdapter::new(turns);
+        let store = RecordingStore::default();
+        let (outcome, events) = run_scripted_tools(
+            &store,
+            &adapter,
+            registry,
+            approvals,
+            CancellationToken::new(),
+            Some(ToolApprovalDecision::AllowOnce),
+        )
+        .await;
+        assert_eq!(outcome.status, MessageStatus::Error);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, ChatEvent::ToolApprovalRequired { .. })));
+        // Circuit breaker stops at MAX_CONSECUTIVE_VALIDATION_FAILURES + 1 (5th consecutive error).
+        assert_eq!(adapter.seen.lock().unwrap().len(), 5);
     }
 }

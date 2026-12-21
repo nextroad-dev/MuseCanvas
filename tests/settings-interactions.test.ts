@@ -403,8 +403,7 @@ describe('settings UI static hygiene & status derivation', () => {
 
     const searchSrc = readFileSync('src/features/settings/web-search-settings.tsx', 'utf8')
     expect(searchSrc).toContain('className="flex flex-1 flex-col gap-5"')
-    expect(searchSrc).toContain('className="flex flex-1 flex-col gap-3 border-t border-border pt-4"')
-    expect(searchSrc).toContain('className="flex flex-1 items-center justify-center py-8 text-center"')
+    expect(searchSrc).toContain('管理提供商配置')
 
     const memorySrc = readFileSync('src/features/settings/memory-settings.tsx', 'utf8')
     expect(memorySrc).toContain('className="flex flex-1 flex-col gap-4"')
@@ -417,9 +416,6 @@ describe('settings UI static hygiene & status derivation', () => {
     )
     expect(modalSrc).toContain(
       "effectiveRoute.top === 'tools' && effectiveRoute.page === 'mcp' && mcpServers.length === 0",
-    )
-    expect(modalSrc).toContain(
-      "effectiveRoute.top === 'tools' && effectiveRoute.page === 'web-search' && searchProviders.length === 0",
     )
     expect(modalSrc).toContain(
       "(effectiveRoute.page === 'providers' || effectiveRoute.page === 'add')",
@@ -436,7 +432,9 @@ describe('settings UI static hygiene & status derivation', () => {
       'src/features/settings/memory-settings.tsx',
       'src/features/settings/models-settings.tsx',
       'src/features/settings/tools-settings.tsx',
+      'src/features/settings/tool-providers-settings.tsx',
       'src/features/settings/web-search-settings.tsx',
+      'src/features/settings/web-fetch-settings.tsx',
       'src/features/settings/mcp-hierarchy.tsx',
     ]
 
@@ -450,8 +448,16 @@ describe('settings UI static hygiene & status derivation', () => {
       }
     }
 
-    const toolsSrc = readFileSync('src/features/settings/tools-settings.tsx', 'utf8')
-    expect(toolsSrc).not.toMatch(/<p[\s>]/i)
+    for (const toolsFile of [
+      'src/features/settings/tools-settings.tsx',
+      'src/features/settings/tool-providers-settings.tsx',
+      'src/features/settings/web-search-settings.tsx',
+      'src/features/settings/web-fetch-settings.tsx',
+      'src/features/settings/mcp-hierarchy.tsx',
+    ]) {
+      const src = readFileSync(toolsFile, 'utf8')
+      expect(src, `${toolsFile} must not contain <p> tags`).not.toMatch(/<p[\s>]/i)
+    }
 
     const personalizationSrc = readFileSync('src/features/settings/personalization-settings.tsx', 'utf8')
     expect(personalizationSrc).not.toContain('hint="用于之后发送的消息。"')

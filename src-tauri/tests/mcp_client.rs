@@ -262,6 +262,16 @@ async fn streamable_http_lists_pages_isolates_servers_and_closes_dead_sessions()
         "same remote names are service-scoped"
     );
     assert_eq!(registry.list().unwrap().len(), 8);
+    // Persisted registry_name stays hash-scoped, while model-facing wire_name is human-readable.
+    let first_def = registry
+        .definitions_for(&[first_name.to_owned()])
+        .unwrap()
+        .remove(0);
+    assert!(
+        first_def.name.starts_with("mcp_echo_"),
+        "expected readable wire_name, got {}",
+        first_def.name
+    );
 
     let echoed = execute_registered(
         &registry,
@@ -290,6 +300,11 @@ async fn streamable_http_lists_pages_isolates_servers_and_closes_dead_sessions()
     .await
     .unwrap_err();
     assert_eq!(failure.kind, musecanvas_lib::contract::ErrorKind::Provider);
+    assert!(
+        failure.message.contains("fixture tool error"),
+        "remote MCP error detail should be preserved: {}",
+        failure.message
+    );
 
     let large_name = first
         .tools
@@ -306,8 +321,9 @@ async fn streamable_http_lists_pages_isolates_servers_and_closes_dead_sessions()
         CancellationToken::new(),
     )
     .await
-    .unwrap_err();
-    assert!(large.message.contains("32 KiB limit"));
+    .unwrap();
+    assert!(large.contains("[MCP output truncated at 32 KiB]"));
+    assert!(large.len() <= 32 * 1024);
 
     let wait_name = first
         .tools

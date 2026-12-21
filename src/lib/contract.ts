@@ -127,6 +127,120 @@ export interface SearchProviderTestResult {
   message: string
 }
 
+export type FetchProviderKind =
+  | 'firecrawl'
+  | 'jina'
+  | 'tavily'
+  | 'exa'
+  | 'zhipu'
+  | 'unifuncs'
+  | 'spider'
+  | 'olostep'
+  | 'parallel'
+  | 'cloudflare'
+  | 'crawl4ai'
+
+export type FetchCostTier = 'freeLocal' | 'freeRemote' | 'reusedQuota' | 'paidApi'
+
+export type FetchPaidFallbackPolicy = 'askBeforePaid' | 'autoFallback' | 'localOnly'
+
+export type FetchTestStatus = 'ok' | 'authFailed' | 'rateLimited' | 'error'
+
+export type FetchReuseSourceCategory = 'modelProvider' | 'searchProvider'
+
+export type FetchStepTarget =
+  | { kind: 'localHttp' }
+  | { kind: 'localBrowser' }
+  | { kind: 'reusedModelProvider'; providerId: string; adapterKind: FetchProviderKind }
+  | { kind: 'reusedSearchProvider'; searchProviderId: string; adapterKind: FetchProviderKind }
+  | { kind: 'fetchProvider'; fetchProviderId: string }
+
+export interface FetchPipelineStep {
+  id: string
+  target: FetchStepTarget
+  enabled: boolean
+}
+
+export interface FetchPipelineConfig {
+  paidFallbackPolicy: FetchPaidFallbackPolicy
+  steps: FetchPipelineStep[]
+}
+
+export interface FetchProviderInfo {
+  id: string
+  kind: FetchProviderKind
+  name: string
+  baseUrl: string | null
+  accountId: string | null
+  authOptional: boolean
+  revision: number
+  hasKey: boolean
+  costTier: FetchCostTier
+  lastTestAt: number | null
+  lastTestStatus: FetchTestStatus | null
+  lastTestError: string | null
+  createdAt: number
+  updatedAt: number
+}
+
+export interface FetchReusableCandidate {
+  sourceCategory: FetchReuseSourceCategory
+  sourceId: string
+  sourceName: string
+  adapterKind: FetchProviderKind
+  hasKey: boolean
+  available: boolean
+  unavailableReason: string | null
+  costTier: FetchCostTier
+  stepId: string | null
+  enabledInPipeline: boolean
+}
+
+export interface FetchOverview {
+  config: FetchPipelineConfig
+  modelCandidates: FetchReusableCandidate[]
+  searchCandidates: FetchReusableCandidate[]
+  fetchProviders: FetchProviderInfo[]
+}
+
+export interface FetchProviderCreateInput {
+  kind: FetchProviderKind
+  name: string
+  apiKey?: string | null
+  baseUrl?: string | null
+  accountId?: string | null
+  authOptional?: boolean
+  addToPipeline?: boolean
+}
+
+export interface FetchProviderUpdateInput {
+  id: string
+  name?: string
+  baseUrl?: string | null
+  clearBaseUrl?: boolean
+  accountId?: string | null
+  clearAccountId?: boolean
+  authOptional?: boolean
+}
+
+export interface FetchProviderTestPreview {
+  providerName: string
+  kind: FetchProviderKind
+  costTier: FetchCostTier
+  endpoint: string
+  testUrl: string
+  potentialCostNote: string
+}
+
+export interface FetchProviderTestResult {
+  provider: FetchProviderInfo | null
+  status: FetchTestStatus
+  durationMs: number
+  message: string
+  title: string | null
+  excerptChars: number
+}
+
 export interface RuntimePreferences {
   globalInstructions: string
   contextBudgetTokens: number | null
@@ -1263,7 +1377,7 @@ export interface BackupExportResult {
   manifest: BackupManifest
 }
 
-export type BackupReconfigureKind = 'modelProvider' | 'searchProvider' | 'mcpServer'
+export type BackupReconfigureKind = 'modelProvider' | 'searchProvider' | 'fetchProvider' | 'mcpServer'
 
 export interface BackupReconfigureNotice {
   kind: BackupReconfigureKind

@@ -20,4 +20,5 @@ pub mod settings;
 pub mod style;
 pub mod task_progress;
 pub mod tools;
+pub mod web_fetch;
 pub mod web_search;

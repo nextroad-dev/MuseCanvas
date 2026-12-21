@@ -47,6 +47,14 @@ import type {
   CustomStylePack,
   CustomStylePackInput,
   ExportedSourceManifest,
+  FetchOverview,
+  FetchPipelineConfig,
+  FetchProviderCreateInput,
+  FetchProviderInfo,
+  FetchProviderTestPreview,
+  FetchProviderTestResult,
+  FetchProviderUpdateInput,
+  FetchStepTarget,
   LibraryListQuery,
   LibraryListResult,
   LocalSearchCapability,
@@ -666,6 +674,39 @@ export const searchProviderTest = (id: string) =>
 
 export const webSearchCancel = (searchId: string) =>
   invoke<void>('web_search_cancel', { searchId })
+
+// ---- multi-provider web fetch
+
+export const fetchOverviewGet = () => invoke<FetchOverview>('fetch_overview_get')
+
+export const fetchPipelineUpdate = (config: FetchPipelineConfig) =>
+  invoke<FetchOverview>('fetch_pipeline_update', { config })
+
+export const fetchProviderCreate = (input: FetchProviderCreateInput) =>
+  invoke<FetchProviderInfo>('fetch_provider_create', { input })
+
+export const fetchProviderUpdate = (input: FetchProviderUpdateInput) =>
+  invoke<FetchProviderInfo>('fetch_provider_update', { input })
+
+export const fetchProviderSetKey = (id: string, key: string) =>
+  invoke<FetchProviderInfo>('fetch_provider_set_key', { id, key })
+
+export const fetchProviderClearKey = (id: string) =>
+  invoke<FetchProviderInfo>('fetch_provider_clear_key', { id })
+
+export const fetchProviderDelete = (id: string) => invoke<void>('fetch_provider_delete', { id })
+
+export const fetchProviderTestPreview = (id: string) =>
+  invoke<FetchProviderTestPreview>('fetch_provider_test_preview', { id })
+
+export const fetchProviderTest = (id: string) =>
+  invoke<FetchProviderTestResult>('fetch_provider_test', { id })
+
+export const fetchReusedTestPreview = (target: FetchStepTarget) =>
+  invoke<FetchProviderTestPreview>('fetch_reused_test_preview', { target })
+
+export const fetchReusedTest = (target: FetchStepTarget) =>
+  invoke<FetchProviderTestResult>('fetch_reused_test', { target })
 
 export const webSearchExecute = (
   providerId: string | null,

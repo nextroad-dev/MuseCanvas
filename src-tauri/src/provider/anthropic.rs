@@ -433,7 +433,9 @@ impl SseHandler for AnthropicStream {
             }
             chunks.extend(calls.into_iter().map(StreamChunk::ToolCall));
             chunks.push(StreamChunk::TurnComplete(
-                if !self.partial_calls.is_empty() {
+                if !self.partial_calls.is_empty()
+                    && !matches!(self.finish_reason, Some(TurnFinishReason::Length))
+                {
                     TurnFinishReason::ToolCalls
                 } else {
                     self.finish_reason.unwrap_or(TurnFinishReason::Other)

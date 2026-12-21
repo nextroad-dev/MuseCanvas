@@ -19,7 +19,7 @@ import { initAppearance } from '@/lib/appearance'
 import { api } from '@/lib/backend'
 import { cn } from '@/lib/cn'
 import { dialogPanelVariants, settingsDrillVariants, TRANSITION_FAST } from '@/lib/motion'
-import type { McpServerInfo, SearchProviderInfo } from '@/lib/contract'
+import type { FetchOverview, McpServerInfo, SearchProviderInfo } from '@/lib/contract'
 import {
   bumpCapabilitiesRevision,
   clearSettingsTarget,
@@ -29,8 +29,10 @@ import {
   loadRuntimePreferences,
   loadStylePacks,
   refreshAvailableTools,
+  refreshFetchOverview,
   refreshProjects,
   refreshSearchProviders,
+  setFetchOverview,
   useStore,
 } from '@/state/store'
 import { AppearanceSettings } from './appearance-settings'
@@ -52,7 +54,9 @@ import {
 import { StylePreferencesPage } from './style-settings'
 import { AddModelPage, NewProviderPanel, ProviderDetailPanel } from './providers-settings'
 import { ToolsOverview } from './tools-settings'
-import { WebSearchDetailPage, WebSearchNewPage, WebSearchOverviewPage } from './web-search-settings'
+import { ToolProviderNewPage, ToolProvidersOverviewPage } from './tool-providers-settings'
+import { WebFetchDetailPage, WebFetchOverviewPage } from './web-fetch-settings'
+import { WebSearchDetailPage, WebSearchOverviewPage } from './web-search-settings'
 
 type TopSection = 'appearance' | 'personalization' | 'models' | 'tools' | 'backup'
 
@@ -63,8 +67,9 @@ type SettingsRoute =
   | { top: 'models'; page: 'provider-new'; forModel?: boolean }
   | { top: 'models'; page: 'add'; initialId?: string; fromDetail?: boolean }
   | { top: 'models'; page: 'provider-detail'; providerId: string }
-  | { top: 'tools'; page: 'overview' | 'web-search' | 'web-search-new' | 'mcp' | 'mcp-new' }
+  | { top: 'tools'; page: 'overview' | 'providers' | 'provider-new' | 'web-search' | 'web-fetch' | 'mcp' | 'mcp-new' }
   | { top: 'tools'; page: 'web-search-detail'; searchProviderId: string }
+  | { top: 'tools'; page: 'web-fetch-detail'; fetchProviderId: string }
   | { top: 'tools'; page: 'mcp-detail' | 'mcp-config' | 'mcp-credentials' | 'mcp-tools'; serverId: string }
   | { top: 'backup'; page: 'overview' }
 
@@ -115,11 +120,15 @@ function parentRoute(route: SettingsRoute): SettingsRoute | null {
       return { top: 'models', page: 'providers' }
     case 'tools':
       if (route.page === 'overview') return null
-      if (route.page === 'web-search' || route.page === 'mcp') {
+      if (route.page === 'providers' || route.page === 'web-search' || route.page === 'web-fetch' || route.page === 'mcp') {
         return { top: 'tools', page: 'overview' }
       }
-      if (route.page === 'web-search-new' || route.page === 'web-search-detail') {
-        return { top: 'tools', page: 'web-search' }
+      if (
+        route.page === 'provider-new' ||
+        route.page === 'web-search-detail' ||
+        route.page === 'web-fetch-detail'
+      ) {
+        return { top: 'tools', page: 'providers' }
       }
       if (route.page === 'mcp-new' || route.page === 'mcp-detail') {
         return { top: 'tools', page: 'mcp' }
@@ -134,6 +143,7 @@ function parentRoute(route: SettingsRoute): SettingsRoute | null {
 function routeKey(route: SettingsRoute): string {
   if ('providerId' in route) return `${route.top}:${route.page}:${route.providerId}`
   if ('searchProviderId' in route) return `${route.top}:${route.page}:${route.searchProviderId}`
+  if ('fetchProviderId' in route) return `${route.top}:${route.page}:${route.fetchProviderId}`
   if ('serverId' in route) return `${route.top}:${route.page}:${route.serverId}`
   return `${route.top}:${route.page}`
 }
@@ -151,7 +161,9 @@ function parseSettingsTarget(target: string): SettingsRoute | null {
   if (target === 'models') return { top: 'models', page: 'overview' }
   if (target === 'tools') return { top: 'tools', page: 'overview' }
   if (target === 'backup') return { top: 'backup', page: 'overview' }
+  if (target === 'tools:providers') return { top: 'tools', page: 'providers' }
   if (target === 'tools:web-search') return { top: 'tools', page: 'web-search' }
+  if (target === 'tools:web-fetch') return { top: 'tools', page: 'web-fetch' }
   if (target === 'tools:mcp') return { top: 'tools', page: 'mcp' }
   if (target === 'tools:artifacts') return { top: 'tools', page: 'overview' }
   if (target.startsWith('models:provider:')) {
@@ -184,6 +196,7 @@ export function SettingsModal() {
   const [mcpServers, setMcpServers] = useState<McpServerInfo[]>([])
   const [memoryEnabled, setMemoryEnabled] = useState<boolean | null>(null)
   const searchProviders = useStore((s) => s.searchProviders)
+  const fetchOverview = useStore((s) => s.fetchOverview)
   const [dirty, setDirty] = useState(false)
   const [pendingLeave, setPendingLeave] = useState<PendingLeave | null>(null)
   const [portalContainer, setPortalContainer] = useState<HTMLDivElement | null>(null)
@@ -218,6 +231,7 @@ export function SettingsModal() {
     window.addEventListener('smart-refresh', loadMemoryStatus)
     void loadStylePacks()
     void refreshSearchProviders()
+    void refreshFetchOverview()
     void refreshAvailableTools()
     return () => {
       active = false
@@ -298,7 +312,12 @@ export function SettingsModal() {
     }
     if (route.top === 'tools' && route.page === 'web-search-detail') {
       if (!searchProviders.some((s) => s.id === route.searchProviderId)) {
-        return { top: 'tools', page: 'web-search' }
+        return { top: 'tools', page: 'providers' }
+      }
+    }
+    if (route.top === 'tools' && route.page === 'web-fetch-detail') {
+      if (!fetchOverview?.fetchProviders.some((f) => f.id === route.fetchProviderId)) {
+        return { top: 'tools', page: 'providers' }
       }
     }
     if (route.top === 'tools' && 'serverId' in route) {
@@ -429,10 +448,22 @@ export function SettingsModal() {
     effectiveRoute.top === 'tools' && effectiveRoute.page === 'web-search-detail'
       ? searchProviders.find((s) => s.id === effectiveRoute.searchProviderId)
       : undefined
+  const activeFetchProvider =
+    effectiveRoute.top === 'tools' && effectiveRoute.page === 'web-fetch-detail'
+      ? fetchOverview?.fetchProviders.find((f) => f.id === effectiveRoute.fetchProviderId)
+      : undefined
   const activeServer =
     effectiveRoute.top === 'tools' && 'serverId' in effectiveRoute
       ? mcpServers.find((s) => s.config.id === effectiveRoute.serverId)
       : undefined
+
+  // Refresh passive fetch overview when entering providers/web-fetch so model/search provider edits reflect immediately.
+  useEffect(() => {
+    if (!open) return
+    if (effectiveRoute.top === 'tools' && (effectiveRoute.page === 'providers' || effectiveRoute.page === 'web-fetch')) {
+      void refreshFetchOverview()
+    }
+  }, [open, effectiveRoute.top, effectiveRoute.page])
 
   const backTarget = parentRoute(effectiveRoute)
   const headerTitle = (() => {
@@ -450,9 +481,12 @@ export function SettingsModal() {
         if (effectiveRoute.page === 'provider-detail') return activeProvider?.name ?? '厂商详情'
         return '模型'
       case 'tools':
+        if (effectiveRoute.page === 'providers') return '提供商配置'
+        if (effectiveRoute.page === 'provider-new') return '添加提供商'
         if (effectiveRoute.page === 'web-search') return '联网检索'
-        if (effectiveRoute.page === 'web-search-new') return '添加搜索服务'
-        if (effectiveRoute.page === 'web-search-detail') return activeSearchProvider?.name ?? '搜索服务详情'
+        if (effectiveRoute.page === 'web-search-detail') return activeSearchProvider?.name ?? '提供商详情'
+        if (effectiveRoute.page === 'web-fetch') return '网页抓取'
+        if (effectiveRoute.page === 'web-fetch-detail') return activeFetchProvider?.name ?? '提供商详情'
         if (effectiveRoute.page === 'mcp') return 'MCP 服务'
         if (effectiveRoute.page === 'mcp-new') return '添加 MCP 服务'
         if (effectiveRoute.page === 'mcp-detail') return activeServer?.config.name ?? '服务详情'
@@ -466,7 +500,15 @@ export function SettingsModal() {
   })()
 
   const syncSearchChange = async (_updated?: SearchProviderInfo) => {
-    await Promise.all([refreshSearchProviders(), loadRuntimePreferences()])
+    await Promise.all([refreshSearchProviders(), refreshFetchOverview(), loadRuntimePreferences()])
+  }
+
+  const syncFetchChange = (next?: FetchOverview) => {
+    if (next) {
+      setFetchOverview(next)
+      return
+    }
+    void refreshFetchOverview()
   }
 
   const upsertMcpServer = (updated: McpServerInfo) => {
@@ -478,8 +520,12 @@ export function SettingsModal() {
   }
 
   const isCenteredEmpty =
+    (effectiveRoute.top === 'tools' &&
+      effectiveRoute.page === 'providers' &&
+      searchProviders.length === 0 &&
+      (fetchOverview?.fetchProviders.length ?? 0) === 0 &&
+      (fetchOverview?.modelCandidates.length ?? 0) === 0) ||
     (effectiveRoute.top === 'tools' && effectiveRoute.page === 'mcp' && mcpServers.length === 0) ||
-    (effectiveRoute.top === 'tools' && effectiveRoute.page === 'web-search' && searchProviders.length === 0) ||
     (effectiveRoute.top === 'tools' &&
       effectiveRoute.page === 'mcp-credentials' &&
       Boolean(
@@ -640,37 +686,79 @@ export function SettingsModal() {
                   <ToolsOverview
                     mcpServers={mcpServers}
                     searchProviders={searchProviders}
+                    fetchOverview={fetchOverview}
+                    onOpenToolProviders={() => pushRoute({ top: 'tools', page: 'providers' })}
                     onOpenWebSearch={() => pushRoute({ top: 'tools', page: 'web-search' })}
+                    onOpenWebFetch={() => pushRoute({ top: 'tools', page: 'web-fetch' })}
                     onOpenMcp={() => pushRoute({ top: 'tools', page: 'mcp' })}
+                  />
+                )}
+                {effectiveRoute.top === 'tools' && effectiveRoute.page === 'providers' && (
+                  <ToolProvidersOverviewPage
+                    searchProviders={searchProviders}
+                    fetchOverview={fetchOverview}
+                    onOverviewChange={syncFetchChange}
+                    onOpenModelProviders={() => pushRoute({ top: 'models', page: 'providers' })}
+                    onAddProvider={() => pushRoute({ top: 'tools', page: 'provider-new' })}
+                    onSelectSearchProvider={(searchProviderId) =>
+                      pushRoute({ top: 'tools', page: 'web-search-detail', searchProviderId })
+                    }
+                    onSelectFetchProvider={(fetchProviderId) =>
+                      pushRoute({ top: 'tools', page: 'web-fetch-detail', fetchProviderId })
+                    }
+                  />
+                )}
+                {effectiveRoute.top === 'tools' && effectiveRoute.page === 'provider-new' && (
+                  <ToolProviderNewPage
+                    hasExistingSearch={searchProviders.length > 0}
+                    fetchOverview={fetchOverview}
+                    onDirtyChange={handleDirtyChange}
+                    onSavedSearch={(created) => {
+                      void syncSearchChange(created).then(() => {
+                        navigateNow({ top: 'tools', page: 'web-search-detail', searchProviderId: created.id }, false)
+                      })
+                    }}
+                    onSavedFetch={(created) => {
+                      void refreshFetchOverview().then(() => {
+                        navigateNow({ top: 'tools', page: 'web-fetch-detail', fetchProviderId: created.id }, false)
+                      })
+                    }}
+                  />
+                )}
+                {effectiveRoute.top === 'tools' && effectiveRoute.page === 'web-fetch' && (
+                  <WebFetchOverviewPage
+                    overview={fetchOverview}
+                    onOverviewChange={syncFetchChange}
+                    onOpenProviders={() => pushRoute({ top: 'tools', page: 'providers' })}
+                  />
+                )}
+                {effectiveRoute.top === 'tools' && effectiveRoute.page === 'web-fetch-detail' && activeFetchProvider && (
+                  <WebFetchDetailPage
+                    provider={activeFetchProvider}
+                    onDirtyChange={handleDirtyChange}
+                    onUpdated={() => void refreshFetchOverview()}
+                    onDeleted={() => {
+                      void refreshFetchOverview()
+                      navigateNow({ top: 'tools', page: 'providers' }, true)
+                    }}
                   />
                 )}
                 {effectiveRoute.top === 'tools' && effectiveRoute.page === 'web-search' && (
                   <WebSearchOverviewPage
                     providers={searchProviders}
-                    onAddProvider={() => pushRoute({ top: 'tools', page: 'web-search-new' })}
-                    onSelectProvider={(searchProviderId) =>
-                      pushRoute({ top: 'tools', page: 'web-search-detail', searchProviderId })
-                    }
-                  />
-                )}
-                {effectiveRoute.top === 'tools' && effectiveRoute.page === 'web-search-new' && (
-                  <WebSearchNewPage
-                    hasExisting={searchProviders.length > 0}
-                    onDirtyChange={handleDirtyChange}
-                    onSaved={(created) => {
-                      void syncSearchChange(created)
-                      navigateNow({ top: 'tools', page: 'web-search-detail', searchProviderId: created.id }, false)
-                    }}
+                    onOpenProviders={() => pushRoute({ top: 'tools', page: 'providers' })}
                   />
                 )}
                 {effectiveRoute.top === 'tools' && effectiveRoute.page === 'web-search-detail' && activeSearchProvider && (
                   <WebSearchDetailPage
                     provider={activeSearchProvider}
+                    fetchOverview={fetchOverview}
+                    onOverviewChange={syncFetchChange}
                     onDirtyChange={handleDirtyChange}
                     onUpdated={(updated) => void syncSearchChange(updated)}
                     onDeleted={() => {
                       void syncSearchChange()
-                      navigateNow({ top: 'tools', page: 'web-search' }, true)
+                      navigateNow({ top: 'tools', page: 'providers' }, true)
                     }}
                   />
                 )}
@@ -734,6 +822,7 @@ export function SettingsModal() {
                         loadStylePacks(),
                         loadProviders(),
                         refreshSearchProviders(),
+                        refreshFetchOverview(),
                         refreshAvailableTools(),
                         api.mcpServerList().then(setMcpServers, () => setMcpServers([])),
                       ])

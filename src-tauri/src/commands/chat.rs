@@ -811,6 +811,17 @@ fn start(
     let enabled_tools = prepared.enabled_tools.clone();
     let context_budget_tokens = prepared.context_budget_tokens;
     let (result, request) = prepared.into_result(request_id.clone());
+    let fetch_pipeline = state
+        .db
+        .lock()
+        .ok()
+        .and_then(|conn| {
+            crate::tools::web_fetch_pipeline::ResolvedFetchPipeline::resolve_from_db(
+                &conn,
+                state.creds.clone(),
+            )
+            .ok()
+        });
     let tool_runtime = (!request.tools.is_empty()).then(|| runtime::ToolRunContext {
         request_id: request_id.clone(),
         conversation_id,
@@ -821,6 +832,7 @@ fn start(
         approval_policy,
         pinned_search,
         browser: state.browser.clone(),
+        fetch_pipeline,
         db: Some(state.db.clone()),
         attachment_excerpts,
     });

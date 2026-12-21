@@ -1,22 +1,29 @@
 import { useEffect, useRef, useState } from 'react'
-import { CircleNotchIcon, PlusIcon, TrashIcon } from '@/components/icons/muse'
+import { CircleNotchIcon, TrashIcon } from '@/components/icons/muse'
 import { Badge } from '@/components/ui/badge'
 import { buttonClass, inputClass } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { Field } from '@/components/ui/field'
 import { PreferenceRow } from '@/components/ui/preference-row'
+import { SegmentedControl, type SegmentedOption } from '@/components/ui/segmented-control'
 import { Select } from '@/components/ui/select'
 import { iconSize } from '@/components/ui/size'
 import { Switch } from '@/components/ui/switch'
 import { api } from '@/lib/backend'
 import { cn } from '@/lib/cn'
 import type {
+  FetchOverview,
+  FetchProviderKind,
+  FetchProviderTestPreview,
+  FetchStepTarget,
   SearchProviderInfo,
   SearchProviderKind,
+  WebSearchMode,
 } from '@/lib/contract'
 import { toAppError, updateRuntimePreferences, useStore } from '@/state/store'
 import { SettingsDrillRow } from './settings-drill-row'
 import { deriveSearchProviderStatus } from './settings-status'
+import { buildPipelineWithReuseToggled } from './tool-providers-settings'
 
 const KIND_META: Record<SearchProviderKind, { label: string; endpoint: string; keyHint: string }> = {
   tavily: { label: 'Tavily', endpoint: 'api.tavily.com', keyHint: 'tvly-…' },
@@ -24,14 +31,18 @@ const KIND_META: Record<SearchProviderKind, { label: string; endpoint: string; k
   brave: { label: 'Brave Search', endpoint: 'api.search.brave.com', keyHint: 'BSA…' },
 }
 
+const SEARCH_MODE_OPTIONS: readonly SegmentedOption<WebSearchMode>[] = [
+  { value: 'off', label: '关闭' },
+  { value: 'manual', label: '仅手动' },
+  { value: 'model', label: '允许模型' },
+]
+
 export function WebSearchOverviewPage({
   providers,
-  onAddProvider,
-  onSelectProvider,
+  onOpenProviders,
 }: {
   providers: SearchProviderInfo[]
-  onAddProvider: () => void
-  onSelectProvider: (providerId: string) => void
+  onOpenProviders: () => void
 }) {
   const preferences = useStore((s) => s.preferences)
   const [error, setError] = useState<string | null>(null)
@@ -44,9 +55,23 @@ export function WebSearchOverviewPage({
     if (!updated) setError('无法更新，请重试。')
   }
 
+  const changeMode = async (webSearchMode: WebSearchMode) => {
+    setError(null)
+    const updated = await updateRuntimePreferences({ webSearchMode })
+    if (!updated) setError('无法更新，请重试。')
+  }
+
   return (
     <div className="flex flex-1 flex-col gap-5">
-      <section aria-label="检索策略">
+      <section aria-label="联网检索" className="settings-card flex flex-col">
+        <PreferenceRow title="检索模式">
+          <SegmentedControl<WebSearchMode>
+            aria-label="检索模式"
+            value={preferences.webSearchMode}
+            onChange={(next) => void changeMode(next)}
+            options={SEARCH_MODE_OPTIONS}
+          />
+        </PreferenceRow>
         <PreferenceRow title="默认服务商">
           <Select
             id="default-search-provider"
@@ -66,55 +91,19 @@ export function WebSearchOverviewPage({
             className="w-56"
           />
         </PreferenceRow>
+        <SettingsDrillRow
+          data-focus-key="web-search:providers"
+          title="管理提供商配置"
+          status={providers.length > 0 ? `${providers.length} 个可用` : '去配置'}
+          onClick={onOpenProviders}
+        />
       </section>
 
       {error && (
-        <p role="alert" className="text-xs text-danger">
+        <div role="alert" className="text-xs text-danger">
           {error}
-        </p>
-      )}
-
-      <section aria-label="搜索服务" className="flex flex-1 flex-col gap-3 border-t border-border pt-4">
-        <div className="flex items-center justify-between gap-2">
-          <h2 className="text-sm font-medium text-foreground">搜索服务</h2>
-          <button type="button" onClick={onAddProvider} className={buttonClass('tonal', 'sm')}>
-            <PlusIcon weight="bold" className={iconSize.xs} aria-hidden="true" />
-            添加服务
-          </button>
         </div>
-
-        {providers.length === 0 ? (
-          <div className="flex flex-1 items-center justify-center py-8 text-center">
-            <p className="text-sm text-muted-foreground">尚未添加搜索服务</p>
-          </div>
-        ) : (
-          <div className="flex flex-col border-t border-border">
-            {providers.map((sp) => {
-              const st = deriveSearchProviderStatus(sp)
-              return (
-                <SettingsDrillRow
-                  key={sp.id}
-                  data-focus-key={`search:${sp.id}`}
-                  title={sp.name}
-                  status={
-                    <span
-                      className={cn(
-                        st.tone === 'success' && 'text-success',
-                        st.tone === 'warning' && 'text-warning',
-                        st.tone === 'danger' && 'text-danger',
-                        st.tone === 'neutral' && 'text-muted-foreground',
-                      )}
-                    >
-                      {st.text}
-                    </span>
-                  }
-                  onClick={() => onSelectProvider(sp.id)}
-                />
-              )
-            })}
-          </div>
-        )}
-      </section>
+      )}
     </div>
   )
 }
@@ -215,9 +204,9 @@ export function WebSearchNewPage({
       </PreferenceRow>
 
       {error && (
-        <p role="alert" className="text-xs text-danger">
+        <div role="alert" className="text-xs text-danger">
           {error}
-        </p>
+        </div>
       )}
       <div className="flex justify-end gap-2">
         <button type="submit" disabled={busy || !apiKey.trim()} className={buttonClass('primary', 'sm')}>
@@ -231,11 +220,15 @@ export function WebSearchNewPage({
 
 export function WebSearchDetailPage({
   provider,
+  fetchOverview,
+  onOverviewChange,
   onUpdated,
   onDeleted,
   onDirtyChange,
 }: {
   provider: SearchProviderInfo
+  fetchOverview: FetchOverview | null
+  onOverviewChange: (next: FetchOverview) => void
   onUpdated: (provider: SearchProviderInfo) => void
   onDeleted: (providerId: string) => void
   onDirtyChange?: (dirty: boolean) => void
@@ -243,11 +236,14 @@ export function WebSearchDetailPage({
   const [name, setName] = useState(provider.name)
   const [savingName, setSavingName] = useState(false)
   const [savingKey, setSavingKey] = useState(false)
+  const [savingFetchToggle, setSavingFetchToggle] = useState(false)
   const [testing, setTesting] = useState(false)
+  const [testingFetch, setTestingFetch] = useState(false)
   const [testNotice, setTestNotice] = useState<{ ok: boolean; text: string } | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [confirmTest, setConfirmTest] = useState(false)
+  const [fetchTestPreview, setFetchTestPreview] = useState<FetchProviderTestPreview | null>(null)
   const keyInputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
@@ -262,6 +258,11 @@ export function WebSearchDetailPage({
 
   const meta = KIND_META[provider.kind]
   const st = deriveSearchProviderStatus(provider)
+  const supportsFetch = provider.kind === 'tavily' || provider.kind === 'exa'
+  const fetchAdapterKind: FetchProviderKind | null =
+    provider.kind === 'exa' ? 'exa' : provider.kind === 'tavily' ? 'tavily' : null
+  const reuseCandidate = fetchOverview?.searchCandidates.find((c) => c.sourceId === provider.id)
+  const fetchEnabled = Boolean(reuseCandidate?.enabledInPipeline)
 
   const saveName = async () => {
     const trimmed = name.trim()
@@ -285,6 +286,75 @@ export function WebSearchDetailPage({
       onUpdated(updated)
     } catch (cause) {
       setError(toAppError(cause).message)
+    }
+  }
+
+  const toggleFetchReuse = async (checked: boolean) => {
+    if (!fetchAdapterKind || savingFetchToggle) return
+    setSavingFetchToggle(true)
+    setError(null)
+    try {
+      const baseOverview = fetchOverview ?? (await api.fetchOverviewGet())
+      const target: FetchStepTarget = {
+        kind: 'reusedSearchProvider',
+        searchProviderId: provider.id,
+        adapterKind: fetchAdapterKind,
+      }
+      const nextSteps = buildPipelineWithReuseToggled(
+        baseOverview,
+        target,
+        'search',
+        provider.id,
+        checked,
+      )
+      const updated = await api.fetchPipelineUpdate({
+        paidFallbackPolicy: baseOverview.config.paidFallbackPolicy,
+        steps: nextSteps,
+      })
+      onOverviewChange(updated)
+    } catch (cause) {
+      setError(toAppError(cause).message)
+    } finally {
+      setSavingFetchToggle(false)
+    }
+  }
+
+  const openFetchTestPreview = async () => {
+    if (!fetchAdapterKind || !provider.hasKey) return
+    setError(null)
+    setTestNotice(null)
+    try {
+      const preview = await api.fetchReusedTestPreview({
+        kind: 'reusedSearchProvider',
+        searchProviderId: provider.id,
+        adapterKind: fetchAdapterKind,
+      })
+      setFetchTestPreview(preview)
+    } catch (cause) {
+      setError(toAppError(cause).message)
+    }
+  }
+
+  const runFetchTest = async () => {
+    setFetchTestPreview(null)
+    if (!fetchAdapterKind || testingFetch || !provider.hasKey) return
+    setTestingFetch(true)
+    setError(null)
+    setTestNotice(null)
+    try {
+      const res = await api.fetchReusedTest({
+        kind: 'reusedSearchProvider',
+        searchProviderId: provider.id,
+        adapterKind: fetchAdapterKind,
+      })
+      setTestNotice({
+        ok: res.status === 'ok',
+        text: `网页抓取：${res.message}`,
+      })
+    } catch (cause) {
+      setError(toAppError(cause).message)
+    } finally {
+      setTestingFetch(false)
     }
   }
 
@@ -358,32 +428,47 @@ export function WebSearchDetailPage({
   return (
     <div className="flex flex-col gap-5">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-4">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <span className="text-sm font-medium text-foreground">{meta.label}</span>
+          <Badge variant="info">搜索</Badge>
+          {supportsFetch && <Badge variant="warning">抓取复用</Badge>}
           <Badge variant={st.tone === 'success' ? 'success' : st.tone === 'danger' ? 'danger' : st.tone === 'warning' ? 'warning' : 'neutral'}>
             {st.text}
           </Badge>
         </div>
-        <button
-          type="button"
-          disabled={testing || !provider.hasKey}
-          onClick={() => setConfirmTest(true)}
-          className={buttonClass('tonal', 'sm')}
-        >
-          {testing && <CircleNotchIcon className={cn(iconSize.xs, 'motion-spin')} aria-hidden="true" />}
-          {testing ? '测试中…' : '测试连接…'}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={testing || !provider.hasKey}
+            onClick={() => setConfirmTest(true)}
+            className={buttonClass('tonal', 'sm')}
+          >
+            {testing && <CircleNotchIcon className={cn(iconSize.xs, 'motion-spin')} aria-hidden="true" />}
+            {testing ? '测试中…' : '测试搜索…'}
+          </button>
+          {supportsFetch && (
+            <button
+              type="button"
+              disabled={testingFetch || !provider.hasKey}
+              onClick={() => void openFetchTestPreview()}
+              className={buttonClass('tonal', 'sm')}
+            >
+              {testingFetch && <CircleNotchIcon className={cn(iconSize.xs, 'motion-spin')} aria-hidden="true" />}
+              {testingFetch ? '测试中…' : '测试抓取…'}
+            </button>
+          )}
+        </div>
       </div>
 
       {testNotice && (
-        <p role="status" className={cn('text-xs', testNotice.ok ? 'text-success' : 'text-danger')}>
+        <div role="status" className={cn('text-xs', testNotice.ok ? 'text-success' : 'text-danger')}>
           {testNotice.text}
-        </p>
+        </div>
       )}
       {error && (
-        <p role="alert" className="text-xs text-danger">
+        <div role="alert" className="text-xs text-danger">
           {error}
-        </p>
+        </div>
       )}
 
       <section className="flex flex-col gap-3">
@@ -408,14 +493,25 @@ export function WebSearchDetailPage({
             {savingName ? '保存中…' : '保存'}
           </button>
         </div>
-        <PreferenceRow title="设为默认">
+        <PreferenceRow title="设为默认搜索">
           <Switch
             id={`sp-default-${provider.id}`}
             checked={provider.isDefault}
-            aria-label="设为默认服务商"
+            aria-label="设为默认搜索服务商"
             onCheckedChange={(checked) => void toggleDefault(checked)}
           />
         </PreferenceRow>
+        {supportsFetch && (
+          <PreferenceRow title="用于网页抓取">
+            <Switch
+              id={`sp-fetch-reuse-${provider.id}`}
+              checked={fetchEnabled}
+              disabled={savingFetchToggle || (!fetchEnabled && !provider.hasKey)}
+              aria-label="同时用于网页抓取"
+              onCheckedChange={(checked) => void toggleFetchReuse(checked)}
+            />
+          </PreferenceRow>
+        )}
       </section>
 
       <section aria-label="API Key" className="flex flex-col gap-3 border-t border-border pt-4">
@@ -461,6 +557,20 @@ export function WebSearchDetailPage({
         confirmVariant="primary"
         onCancel={() => setConfirmTest(false)}
         onConfirm={() => void runTest()}
+      />
+
+      <ConfirmDialog
+        open={fetchTestPreview !== null}
+        title="测试网页抓取连接？"
+        description={
+          fetchTestPreview
+            ? `将使用「${provider.name}」的共享密钥向 ${fetchTestPreview.endpoint} 发送 1 次 ${fetchTestPreview.testUrl} 提取测试。\n${fetchTestPreview.potentialCostNote}`
+            : ''
+        }
+        confirmLabel="发送测试"
+        confirmVariant="primary"
+        onCancel={() => setFetchTestPreview(null)}
+        onConfirm={() => void runFetchTest()}
       />
 
       <ConfirmDialog

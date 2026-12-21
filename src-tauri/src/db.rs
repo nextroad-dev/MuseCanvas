@@ -33,6 +33,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0018_conversation_task_progress.sql"),
     include_str!("../migrations/0019_smart_memory.sql"),
     include_str!("../migrations/0020_personalization_styles.sql"),
+    include_str!("../migrations/0021_web_fetch_providers.sql"),
 ];
 
 pub fn open(path: &Path) -> Result<Connection, DbError> {
@@ -113,6 +114,49 @@ mod tests {
         assert_eq!(schema_version(&conn).unwrap(), MIGRATIONS.len() as i64);
         migrate(&mut conn).unwrap();
         assert_eq!(schema_version(&conn).unwrap(), MIGRATIONS.len() as i64);
+    }
+
+    #[test]
+    fn migration_0021_adds_fetch_providers_and_preserves_existing_rows() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        for (i, sql) in MIGRATIONS.iter().take(20).enumerate() {
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(sql).unwrap();
+            tx.pragma_update(None, "user_version", (i + 1) as i64)
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute(
+            "INSERT INTO search_providers (id, kind, name, revision, credential_ref, created_at, updated_at)
+             VALUES ('sp1', 'tavily', 'Tavily', 1, 'musecanvas:search:tavily:sp1', 100, 100)",
+            [],
+        )
+        .unwrap();
+
+        migrate(&mut conn).unwrap();
+        assert_eq!(schema_version(&conn).unwrap(), MIGRATIONS.len() as i64);
+        // Existing search_providers row remains untouched.
+        let sp_count: i64 = conn
+            .query_row("SELECT count(*) FROM search_providers WHERE id = 'sp1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sp_count, 1);
+
+        // New fetch_providers table enforces kind and status constraints.
+        conn.execute(
+            "INSERT INTO fetch_providers (id, kind, name, base_url, account_id, auth_optional, revision, credential_ref, created_at, updated_at)
+             VALUES ('fp1', 'firecrawl', 'Firecrawl', NULL, NULL, 0, 1, 'musecanvas:fetch:firecrawl:fp1', 200, 200)",
+            [],
+        )
+        .unwrap();
+        assert!(conn
+            .execute(
+                "INSERT INTO fetch_providers (id, kind, name, auth_optional, revision, credential_ref, created_at, updated_at)
+                 VALUES ('fp_bad', 'unknown_kind', 'Bad', 0, 1, 'ref', 200, 200)",
+                [],
+            )
+            .is_err());
     }
 
     #[test]

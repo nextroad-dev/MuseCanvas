@@ -200,6 +200,7 @@ fn delete_provider(state: &AppState, id: &str) -> AppResult<()> {
     state.creds.delete(&rec.credential_ref)?;
     let conn = lock_db(state)?;
     repo::search::delete(&conn, id)?;
+    let _ = repo::fetch::remove_steps_for_search_provider(&conn, id);
     let current_default =
         repo::settings::get(&conn, repo::settings::KEY_DEFAULT_SEARCH_PROVIDER_ID)?;
     if current_default.as_deref() == Some(id) {

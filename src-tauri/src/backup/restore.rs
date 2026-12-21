@@ -111,6 +111,33 @@ fn collect_reconfigure_notices(conn: &Connection) -> AppResult<Vec<BackupReconfi
         }
     }
 
+    if table_exists(conn, "fetch_providers")? {
+        let mut stmt = conn.prepare(
+            "SELECT id, name, kind, auth_optional FROM fetch_providers ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)? != 0,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (id, name, kind, auth_optional) in rows {
+            if !auth_optional {
+                notices.push(BackupReconfigureNotice {
+                    kind: BackupReconfigureKind::FetchProvider,
+                    id,
+                    name: format!("{name} ({kind})"),
+                    message: "备份不包含网页抓取 API Key / Token；恢复后请前往「工具与连接 → 网页抓取」重新配置密钥。"
+                        .to_owned(),
+                });
+            }
+        }
+    }
+
     if table_exists(conn, "settings")? {
         if let Ok(raw) = conn.query_row::<String, _, _>(
             "SELECT value FROM settings WHERE key = 'mcp.servers.v1'",
@@ -500,5 +527,62 @@ pub fn restore_backup_with_fault(
                 Err(swap_err)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backup::snapshot::scrub_snapshot_db;
+    use crate::contract::{FetchProviderCreateInput, FetchProviderKind, FetchTestStatus};
+    use crate::repo;
+
+    #[test]
+    fn scrub_and_reconfigure_notices_cover_fetch_providers_safely() {
+        let conn = repo::test_conn();
+        let paid = repo::fetch::create(
+            &conn,
+            &FetchProviderCreateInput {
+                kind: FetchProviderKind::Firecrawl,
+                name: "Firecrawl Work".into(),
+                api_key: None,
+                base_url: None,
+                account_id: None,
+                auth_optional: false,
+                add_to_pipeline: true,
+            },
+        )
+        .unwrap();
+        let _ = repo::fetch::record_test_result(&conn, &paid.id, FetchTestStatus::Error, Some("boom"))
+            .unwrap();
+
+        let _keyless = repo::fetch::create(
+            &conn,
+            &FetchProviderCreateInput {
+                kind: FetchProviderKind::Jina,
+                name: "Jina Free".into(),
+                api_key: None,
+                base_url: None,
+                account_id: None,
+                auth_optional: true,
+                add_to_pipeline: true,
+            },
+        )
+        .unwrap();
+
+        scrub_snapshot_db(&conn).unwrap();
+        let after = repo::fetch::get(&conn, &paid.id).unwrap();
+        assert_eq!(after.last_test_at, None);
+        assert_eq!(after.last_test_status, None);
+        assert_eq!(after.last_test_error, None);
+
+        let notices = collect_reconfigure_notices(&conn).unwrap();
+        let fetch_notices: Vec<_> = notices
+            .iter()
+            .filter(|n| n.kind == BackupReconfigureKind::FetchProvider)
+            .collect();
+        assert_eq!(fetch_notices.len(), 1);
+        assert_eq!(fetch_notices[0].id, paid.id);
+        assert!(fetch_notices[0].name.contains("Firecrawl Work"));
     }
 }

@@ -57,6 +57,17 @@ import type {
   CustomStylePackInput,
   ExportedSourceManifest,
   FeatureStatus,
+  FetchCostTier,
+  FetchOverview,
+  FetchPipelineConfig,
+  FetchProviderCreateInput,
+  FetchProviderInfo,
+  FetchProviderKind,
+  FetchProviderTestPreview,
+  FetchProviderTestResult,
+  FetchProviderUpdateInput,
+  FetchReusableCandidate,
+  FetchStepTarget,
   LibraryListQuery,
   LibraryListResult,
   LocalSearchCapability,
@@ -232,6 +243,73 @@ export function createMockApi(): Api {
   const mcpCredentials = new Map<string, string>()
   const searchProviders: SearchProviderInfo[] = []
   const searchKeys = new Map<string, string>()
+  const fetchProviders: FetchProviderInfo[] = []
+  const fetchKeys = new Map<string, string>()
+  let fetchPipeline: FetchPipelineConfig = {
+    paidFallbackPolicy: 'askBeforePaid',
+    steps: [
+      { id: 'local-http', target: { kind: 'localHttp' }, enabled: true },
+      { id: 'local-browser', target: { kind: 'localBrowser' }, enabled: true },
+    ],
+  }
+  const mockFetchCostTier = (
+    kind: FetchProviderKind,
+    baseUrl: string | null,
+    authOptional: boolean,
+    hasKey: boolean,
+  ): FetchCostTier => {
+    const isLocal = Boolean(baseUrl && /^https?:\/\/(localhost|127\.0\.0\.1|10\.|192\.168\.)/i.test(baseUrl))
+    if (kind === 'crawl4ai' || kind === 'firecrawl') return isLocal ? 'freeLocal' : 'paidApi'
+    if (kind === 'jina') return authOptional && !hasKey ? 'freeRemote' : 'paidApi'
+    return 'paidApi'
+  }
+  const mockBuildFetchOverview = (): FetchOverview => {
+    const modelCandidates: FetchReusableCandidate[] = providers
+      .filter((p) => p.authMode === 'api-key' && (p.presetId === 'zhipu' || p.baseUrl.includes('bigmodel.cn')))
+      .map((p) => {
+        const step = fetchPipeline.steps.find(
+          (s) => s.target.kind === 'reusedModelProvider' && s.target.providerId === p.id,
+        )
+        return {
+          sourceCategory: 'modelProvider',
+          sourceId: p.id,
+          sourceName: p.name,
+          adapterKind: 'zhipu',
+          hasKey: p.hasKey,
+          available: p.enabled && p.hasKey,
+          unavailableReason: !p.enabled ? '该模型厂商已停用' : !p.hasKey ? '尚未设置 API Key' : null,
+          costTier: 'reusedQuota',
+          stepId: step?.id ?? null,
+          enabledInPipeline: Boolean(step?.enabled),
+        }
+      })
+    const searchCandidates: FetchReusableCandidate[] = searchProviders
+      .filter((sp) => sp.kind === 'tavily' || sp.kind === 'exa')
+      .map((sp) => {
+        const adapterKind: FetchProviderKind = sp.kind === 'exa' ? 'exa' : 'tavily'
+        const step = fetchPipeline.steps.find(
+          (s) => s.target.kind === 'reusedSearchProvider' && s.target.searchProviderId === sp.id,
+        )
+        return {
+          sourceCategory: 'searchProvider',
+          sourceId: sp.id,
+          sourceName: sp.name,
+          adapterKind,
+          hasKey: sp.hasKey,
+          available: sp.hasKey,
+          unavailableReason: sp.hasKey ? null : '尚未设置 API Key',
+          costTier: 'reusedQuota',
+          stepId: step?.id ?? null,
+          enabledInPipeline: Boolean(step?.enabled),
+        }
+      })
+    return {
+      config: { ...fetchPipeline, steps: [...fetchPipeline.steps] },
+      modelCandidates,
+      searchCandidates,
+      fetchProviders: [...fetchProviders],
+    }
+  }
   const codexSync = new Map<string, ModelSyncStatus>()
   const codexMeta = new Map<string, RemoteModel[]>()
   const codexLogins = new Map<string, CodexAuthStatus & { providerId?: string; timer?: ReturnType<typeof setTimeout> }>()
@@ -2374,6 +2452,160 @@ export function createMockApi(): Api {
     },
     async webSearchCancel(_searchId: string): Promise<void> {
       return later(undefined)
+    },
+    async fetchOverviewGet(): Promise<FetchOverview> {
+      return later(mockBuildFetchOverview())
+    },
+    async fetchPipelineUpdate(config: FetchPipelineConfig): Promise<FetchOverview> {
+      fetchPipeline = { ...config, steps: [...config.steps] }
+      return later(mockBuildFetchOverview())
+    },
+    async fetchProviderCreate(input: FetchProviderCreateInput): Promise<FetchProviderInfo> {
+      const now = Date.now()
+      const hasKey = Boolean(input.apiKey?.trim())
+      const rec: FetchProviderInfo = {
+        id: id(),
+        kind: input.kind,
+        name: input.name.trim() || input.kind,
+        baseUrl: input.baseUrl?.trim() || null,
+        accountId: input.accountId?.trim() || null,
+        authOptional: Boolean(input.authOptional),
+        revision: 1,
+        hasKey,
+        costTier: mockFetchCostTier(input.kind, input.baseUrl?.trim() || null, Boolean(input.authOptional), hasKey),
+        lastTestAt: null,
+        lastTestStatus: null,
+        lastTestError: null,
+        createdAt: now,
+        updatedAt: now,
+      }
+      fetchProviders.push(rec)
+      if (input.apiKey?.trim()) fetchKeys.set(rec.id, input.apiKey.trim())
+      if (input.addToPipeline !== false) {
+        fetchPipeline.steps.push({
+          id: `fetch-${rec.id}`,
+          target: { kind: 'fetchProvider', fetchProviderId: rec.id },
+          enabled: true,
+        })
+      }
+      return later(rec)
+    },
+    async fetchProviderUpdate(input: FetchProviderUpdateInput): Promise<FetchProviderInfo> {
+      const idx = fetchProviders.findIndex((f) => f.id === input.id)
+      if (idx < 0) throw err('notFound', '抓取服务不存在')
+      const cur = fetchProviders[idx]
+      const baseUrl = input.clearBaseUrl ? null : (input.baseUrl !== undefined ? input.baseUrl : cur.baseUrl)
+      const accountId = input.clearAccountId ? null : (input.accountId !== undefined ? input.accountId : cur.accountId)
+      const authOptional = input.authOptional ?? cur.authOptional
+      const next: FetchProviderInfo = {
+        ...cur,
+        name: input.name?.trim() || cur.name,
+        baseUrl,
+        accountId,
+        authOptional,
+        costTier: mockFetchCostTier(cur.kind, baseUrl, authOptional, cur.hasKey),
+        revision: cur.revision + 1,
+        updatedAt: Date.now(),
+      }
+      fetchProviders[idx] = next
+      return later(next)
+    },
+    async fetchProviderSetKey(providerId: string, key: string): Promise<FetchProviderInfo> {
+      const idx = fetchProviders.findIndex((f) => f.id === providerId)
+      if (idx < 0) throw err('notFound', '抓取服务不存在')
+      fetchKeys.set(providerId, key.trim())
+      const cur = fetchProviders[idx]
+      const next: FetchProviderInfo = {
+        ...cur,
+        hasKey: true,
+        costTier: mockFetchCostTier(cur.kind, cur.baseUrl, cur.authOptional, true),
+        revision: cur.revision + 1,
+        updatedAt: Date.now(),
+      }
+      fetchProviders[idx] = next
+      return later(next)
+    },
+    async fetchProviderClearKey(providerId: string): Promise<FetchProviderInfo> {
+      const idx = fetchProviders.findIndex((f) => f.id === providerId)
+      if (idx < 0) throw err('notFound', '抓取服务不存在')
+      fetchKeys.delete(providerId)
+      const cur = fetchProviders[idx]
+      const next: FetchProviderInfo = {
+        ...cur,
+        hasKey: false,
+        costTier: mockFetchCostTier(cur.kind, cur.baseUrl, cur.authOptional, false),
+        revision: cur.revision + 1,
+        updatedAt: Date.now(),
+      }
+      fetchProviders[idx] = next
+      return later(next)
+    },
+    async fetchProviderDelete(providerId: string): Promise<void> {
+      const idx = fetchProviders.findIndex((f) => f.id === providerId)
+      if (idx >= 0) fetchProviders.splice(idx, 1)
+      fetchKeys.delete(providerId)
+      fetchPipeline.steps = fetchPipeline.steps.filter(
+        (s) => !(s.target.kind === 'fetchProvider' && s.target.fetchProviderId === providerId),
+      )
+      return later(undefined)
+    },
+    async fetchProviderTestPreview(providerId: string): Promise<FetchProviderTestPreview> {
+      const fp = fetchProviders.find((f) => f.id === providerId)
+      if (!fp) throw err('notFound', '抓取服务不存在')
+      return later({
+        providerName: fp.name,
+        kind: fp.kind,
+        costTier: fp.costTier,
+        endpoint: fp.baseUrl ?? `https://api.${fp.kind}.example`,
+        testUrl: 'https://example.com',
+        potentialCostNote: '将发送 1 次模拟测试请求（开发预览模式）。',
+      })
+    },
+    async fetchProviderTest(providerId: string): Promise<FetchProviderTestResult> {
+      const idx = fetchProviders.findIndex((f) => f.id === providerId)
+      if (idx < 0) throw err('notFound', '抓取服务不存在')
+      const cur = fetchProviders[idx]
+      const ok = cur.hasKey || cur.authOptional
+      const next: FetchProviderInfo = {
+        ...cur,
+        lastTestAt: Date.now(),
+        lastTestStatus: ok ? 'ok' : 'authFailed',
+        lastTestError: ok ? null : '缺少 API Key',
+        updatedAt: Date.now(),
+      }
+      fetchProviders[idx] = next
+      return later({
+        provider: next,
+        status: ok ? 'ok' : 'authFailed',
+        durationMs: 120,
+        message: ok ? '连接成功，提取正文约 320 字符。' : '缺少 API Key，请先配置。',
+        title: ok ? 'Example Domain' : null,
+        excerptChars: ok ? 320 : 0,
+      })
+    },
+    async fetchReusedTestPreview(target: FetchStepTarget): Promise<FetchProviderTestPreview> {
+      const kind: FetchProviderKind =
+        target.kind === 'reusedModelProvider' || target.kind === 'reusedSearchProvider'
+          ? target.adapterKind
+          : 'tavily'
+      return later({
+        providerName: kind,
+        kind,
+        costTier: 'reusedQuota',
+        endpoint: `https://api.${kind}.example`,
+        testUrl: 'https://example.com',
+        potentialCostNote: '将复用已有服务商凭据发送 1 次抓取测试请求。',
+      })
+    },
+    async fetchReusedTest(_target: FetchStepTarget): Promise<FetchProviderTestResult> {
+      return later({
+        provider: null,
+        status: 'ok',
+        durationMs: 110,
+        message: '复用连接成功，提取正文约 280 字符。',
+        title: 'Example Domain',
+        excerptChars: 280,
+      })
     },
     async researchRunCreate(
       conversationId: string,

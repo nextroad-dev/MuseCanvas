@@ -1,7 +1,9 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { AnimatePresence, motion } from 'motion/react'
 import {
+  ArchiveBoxIcon,
+  ArchiveIcon,
   ChatCircleIcon,
   ChatTextIcon,
   DotsThreeIcon,
@@ -29,6 +31,7 @@ import { cn } from '@/lib/cn'
 import { dialogPanelVariants, menuPanelVariants } from '@/lib/motion'
 import type { Conversation, ProjectSummary, SystemPromptMode } from '@/lib/contract'
 import {
+  archiveConversation,
   configureConversation,
   deleteConversation,
   isStreaming,
@@ -38,14 +41,17 @@ import {
   selectConversation,
   useStore,
 } from '@/state/store'
+import { resolveSidebarScrollTarget } from './sidebar-helpers'
 
-export type SidebarView = 'chat' | 'search' | 'library' | 'projects'
+export type SidebarView = 'chat' | 'search' | 'library' | 'projects' | 'archived'
 
 interface SidebarProps {
   collapsed: boolean
   onToggleCollapse: () => void
   activeView?: SidebarView
   onChangeView?: (view: SidebarView) => void
+  onNewConversation?: () => void
+  scrollToActiveSeq?: number
   projects?: ProjectSummary[]
   onMoveConversationToProject?: (conversationId: string, projectId: string | null) => Promise<void>
 }
@@ -66,10 +72,13 @@ export function Sidebar({
   collapsed,
   activeView = 'chat',
   onChangeView,
+  onNewConversation,
+  scrollToActiveSeq = 0,
   projects = [],
   onMoveConversationToProject,
 }: SidebarProps) {
   const conversations = useStore((s) => s.conversations)
+  const activeConversations = conversations.filter((c) => !c.archived)
   const activeId = useStore((s) => s.activeId)
   const settingsOpen = useStore((s) => s.settingsOpen)
   const loadError = useStore((s) => s.loadError)
@@ -79,9 +88,43 @@ export function Sidebar({
   const [menuFor, setMenuFor] = useState<{ conversation: Conversation; anchor: DOMRect } | null>(null)
   const [promptTarget, setPromptTarget] = useState<Conversation | null>(null)
   const [moveTarget, setMoveTarget] = useState<Conversation | null>(null)
+  const listNavRef = useRef<HTMLElement>(null)
+  const rowRefs = useRef<Map<string, HTMLLIElement>>(new Map())
+  const handledScrollSeqRef = useRef(0)
+
+  const setRowRef = useCallback((id: string, el: HTMLLIElement | null) => {
+    if (el) rowRefs.current.set(id, el)
+    else rowRefs.current.delete(id)
+  }, [])
+
+  const handleNewClick = useCallback(() => {
+    if (onNewConversation) {
+      onNewConversation()
+      return
+    }
+    onChangeView?.('chat')
+    void newConversation()
+  }, [onNewConversation, onChangeView])
+
+  useEffect(() => {
+    if (!scrollToActiveSeq || scrollToActiveSeq === handledScrollSeqRef.current) return
+    const target = resolveSidebarScrollTarget(activeConversations, activeId)
+    if (target === 'wait') return
+    const frameId = requestAnimationFrame(() => {
+      handledScrollSeqRef.current = scrollToActiveSeq
+      if (target === 'top') {
+        if (listNavRef.current) listNavRef.current.scrollTop = 0
+        return
+      }
+      if (activeId) {
+        rowRefs.current.get(activeId)?.scrollIntoView({ block: 'nearest' })
+      }
+    })
+    return () => cancelAnimationFrame(frameId)
+  }, [scrollToActiveSeq, activeId, activeConversations, collapsed])
 
   const projectNames = new Map(projects.map((p) => [p.project.id, p.project.name]))
-  const groupedConversations = groupConversationsByTime(conversations)
+  const groupedConversations = groupConversationsByTime(activeConversations)
 
   return (
     <aside
@@ -95,7 +138,7 @@ export function Sidebar({
         {collapsed ? (
           <button
             type="button"
-            onClick={() => void newConversation()}
+            onClick={handleNewClick}
             aria-label="新建会话"
             title="新建会话 (Ctrl+N)"
             className={cn(buttonClass('primary', 'sm'), 'px-0', controlSquare.sm)}
@@ -105,7 +148,7 @@ export function Sidebar({
         ) : (
           <button
             type="button"
-            onClick={() => void newConversation()}
+            onClick={handleNewClick}
             aria-label="新建会话"
             title="新建会话 (Ctrl+N)"
             className={cn(
@@ -129,6 +172,7 @@ export function Sidebar({
               { id: 'search' as const, label: '搜索', icon: MagnifyingGlassIcon },
               { id: 'library' as const, label: '作品库', icon: PaletteIcon },
               { id: 'projects' as const, label: '项目', icon: SquaresFourIcon },
+              { id: 'archived' as const, label: '已归档', icon: ArchiveBoxIcon },
             ] as const
           ).map((item) => {
             const Icon = item.icon
@@ -156,8 +200,8 @@ export function Sidebar({
         </ul>
       </nav>
 
-      <nav aria-label="会话列表" className="scroll-fade-y min-h-0 flex-1 overflow-y-auto px-2 py-2.5">
-        {!collapsed && loaded && conversations.length === 0 && (
+      <nav ref={listNavRef} aria-label="会话列表" className="scroll-fade-y min-h-0 flex-1 overflow-y-auto px-2 py-2.5">
+        {!collapsed && loaded && activeConversations.length === 0 && (
           <p className="px-2.5 py-2 text-xs text-muted-foreground">暂无会话</p>
         )}
         {!collapsed && loadError && (
@@ -167,7 +211,7 @@ export function Sidebar({
         )}
         {collapsed ? (
           <ul className="flex flex-col gap-0.5">
-            {conversations.map((c) => (
+            {activeConversations.map((c) => (
               <ConversationRow
                 key={c.id}
                 conversation={c}
@@ -176,6 +220,7 @@ export function Sidebar({
                 collapsed={collapsed}
                 editing={editingId === c.id}
                 menuOpen={menuFor?.conversation.id === c.id}
+                onRowRef={setRowRef}
                 onSelect={() => {
                   onChangeView?.('chat')
                   selectConversation(c.id)
@@ -208,6 +253,7 @@ export function Sidebar({
                       collapsed={false}
                       editing={editingId === c.id}
                       menuOpen={menuFor?.conversation.id === c.id}
+                      onRowRef={setRowRef}
                       onSelect={() => {
                         onChangeView?.('chat')
                         selectConversation(c.id)
@@ -267,6 +313,10 @@ export function Sidebar({
         onRename={(id) => {
           setMenuFor(null)
           setEditingId(id)
+        }}
+        onArchive={(target) => {
+          setMenuFor(null)
+          void archiveConversation(target.id)
         }}
         onDelete={(target) => {
           setMenuFor(null)
@@ -335,6 +385,7 @@ interface RowProps {
   collapsed: boolean
   editing: boolean
   menuOpen: boolean
+  onRowRef: (id: string, el: HTMLLIElement | null) => void
   onSelect: () => void
   onEdit: () => void
   onEditDone: (title: string | null) => void
@@ -348,6 +399,7 @@ function ConversationRow({
   collapsed,
   editing,
   menuOpen,
+  onRowRef,
   onSelect,
   onEdit,
   onEditDone,
@@ -364,7 +416,11 @@ function ConversationRow({
     .join(' · ')
 
   return (
-    <li className="group relative">
+    <li
+      ref={(el) => onRowRef(c.id, el)}
+      data-conversation-id={c.id}
+      className="group relative"
+    >
       {editing && !collapsed ? (
         <RenameInput initial={c.title} onDone={onEditDone} />
       ) : (
@@ -433,6 +489,7 @@ function ConversationActionMenu({
   onInstructions,
   onMoveProject,
   onRename,
+  onArchive,
   onDelete,
 }: {
   menuFor: { conversation: Conversation; anchor: DOMRect } | null
@@ -441,6 +498,7 @@ function ConversationActionMenu({
   onInstructions: (conversation: Conversation) => void
   onMoveProject: (conversation: Conversation) => void
   onRename: (id: string) => void
+  onArchive: (conversation: Conversation) => void
   onDelete: (conversation: Conversation) => void
 }) {
   const menuRef = useRef<HTMLDivElement>(null)
@@ -448,6 +506,7 @@ function ConversationActionMenu({
   if (menuFor) lastRef.current = menuFor
   const current = menuFor ?? lastRef.current
   const open = menuFor !== null
+  const currentStreaming = useStore((s) => (current ? isStreaming(s, current.conversation.id) : false))
 
   useEffect(() => {
     if (!open) return
@@ -517,6 +576,20 @@ function ConversationActionMenu({
           >
             <PencilSimpleIcon className={iconSize.sm} aria-hidden="true" />
             <span>重命名</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            disabled={currentStreaming}
+            title={currentStreaming ? '正在生成回复，请先停止后再归档' : '归档会话'}
+            onClick={() => onArchive(current.conversation)}
+            className={cn(
+              MENU_OPTION_BASE,
+              'hover:bg-tonal-hover disabled:cursor-not-allowed disabled:opacity-50',
+            )}
+          >
+            <ArchiveIcon className={iconSize.sm} aria-hidden="true" />
+            <span>归档</span>
           </button>
           <div className="my-0.5 border-t border-border" />
           <button

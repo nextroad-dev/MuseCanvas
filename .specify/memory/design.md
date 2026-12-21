@@ -61,13 +61,13 @@ UI ──命令──▶ Agent Runtime(Rust)
                 └─ 事件流 ──▶ UI(增量文本、工具状态、Artifact 变更)
 ```
 - 单一内置 Agent Runtime：全局自定义指令、默认自动的上下文预算（手动上限收进高级设置）、模型管理和工具权限集中于分层设置（外观与阅读 / 个性化 / 模型 / 工具与连接），新会话沿用本机上次手选的有效模型，已有会话优先恢复自身选择，失效后需重选。设置 → 模型 → 添加模型支持批量获取与手动录入。不再提供用户自定义助手 CRUD 或助手切换。
-- 工具权限：内置工具、作品（Artifact）与联网检索默认启用（联网检索支持 Tavily、Exa、Brave Search 多实例自带密钥；MCP 工具默认不自动连接）。聊天输入框底部工具栏直接提供按会话持久化的**工具授权策略**（`每次询问` 默认 / `自动允许` 含内置与已连接 MCP / `拒绝工具` 仅禁模型自主调用、不影响手动操作）与独立的**联网搜索开关按钮**（模型选择器旁，默认启用、点击灰态关闭）。
-- 聊天交互：每会话独立保存草稿、结构化来源附件、工具授权策略与联网搜索开关；`+` 菜单收纳专题研究与必要提示；用户气泡仅保留原文，Token 与模型记录收纳至消息详情。
+- 工具权限：内置工具、作品（Artifact）、历史会话检索（`conversation.search` / `conversation.read`，覆盖活跃与已归档会话并严格排除无痕会话）与联网检索默认启用（联网检索支持 Tavily、Exa、Brave Search 多实例自带密钥；MCP 工具默认不自动连接）。聊天输入框底部工具栏直接提供单次运行期间全局保持的**工具授权策略**（每次启动默认 `每次询问`，修改后在本次打开期间对所有会话与新建对话一致生效，重启后恢复 `每次询问`；含 `每次询问` / `自动允许` 含内置与已连接 MCP / `拒绝工具` 仅禁模型自主调用、不影响手动操作）与按会话持久化的独立**联网搜索开关按钮**（模型选择器旁，默认启用、点击灰态关闭）。
+- 聊天交互：防空白「新会话」无限堆积（全局最多保留 1 个空白默认新会话并自动跳转复用）；支持会话归档与独立「已归档」导航视图管理（点开已归档会话可直接续聊，发送/重试/编辑重发自动取消归档）；每会话独立保存草稿、结构化来源附件与联网搜索开关，工具授权策略在单次应用运行期间全局一致保持；`+` 菜单收纳专题研究与必要提示；用户气泡仅保留原文，Token 与模型记录收纳至消息详情。
 - MCP 客户端：已接入本机 stdio 与远程 Streamable HTTP 工具子集，采用列表 → 详情 → 配置/凭据/工具逐级导航，默认不自动连接。
 - 可取消、可重试、token 用量统计。
 
 ## 6. 数据模型(SQLite 草图)
-`conversations`（含 `system_prompt_mode` / `system_prompt_override` / `context_budget_tokens` / `preferred_model_id` / `tool_approval_policy` / `web_search_enabled`；保留旧 `agents` 表与 `agent_id` 列供历史兼容恢复）/ `messages`（含 `tool_calls`、`usage`、`sources`）/ `artifacts` / `artifact_versions` / `providers`（不含密钥）/ `models` / `model_capability_cache`（按厂商/端点/协议/认证/账户/型号隔离的非敏感元数据）/ `model_capability_catalog`（本地 SQLite 缓存的第三方公开模型能力目录）/ `model_sync_state` / `search_providers`（仅存实例信息与 `credential_ref`，不含密钥）/ `settings`（存储全局指令、旧版默认模型兼容字段、上下文预算、默认搜索服务商等）。Artifact 内容较大时存文件、库内存路径与哈希。
+`conversations`（含 `system_prompt_mode` / `system_prompt_override` / `context_budget_tokens` / `preferred_model_id` / `tool_approval_policy` / `web_search_enabled` / `archived` / `archived_at`；保留旧 `agents` 表与 `agent_id` 列供历史兼容恢复）/ `messages`（含 `tool_calls`、`usage`、`sources`）/ `artifacts` / `artifact_versions` / `providers`（不含密钥）/ `models` / `model_capability_cache`（按厂商/端点/协议/认证/账户/型号隔离的非敏感元数据）/ `model_capability_catalog`（本地 SQLite 缓存的第三方公开模型能力目录）/ `model_sync_state` / `search_providers`（仅存实例信息与 `credential_ref`，不含密钥）/ `settings`（存储全局指令、旧版默认模型兼容字段、上下文预算、默认搜索服务商等）。Artifact 内容较大时存文件、库内存路径与哈希。
 
 ## 7. 里程碑
 1. **M0 脚手架**:Tauri 2 + React,主题与品牌接入,SQLite 迁移框架,左右布局空壳。

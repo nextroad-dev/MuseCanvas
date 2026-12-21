@@ -13,6 +13,7 @@ import {
   type PreviewTargetIdentity,
 } from '@/features/artifact/preview-recovery'
 import { sanitizeArtifact } from '@/features/artifact/sanitize'
+import { ArchivedView } from '@/features/archive/archived-view'
 import { ChatPane } from '@/features/chat/chat-pane'
 import { LibraryView } from '@/features/library/library-view'
 import { SearchView } from '@/features/library/search-view'
@@ -35,6 +36,8 @@ import type {
   SourceBindingView,
 } from '@/lib/contract'
 import {
+  archiveConversation,
+  deleteConversation,
   isStreaming,
   jumpToMessage,
   loadConversations,
@@ -47,6 +50,7 @@ import {
   setPendingArtifactTarget,
   toggleSettings,
   toAppError,
+  unarchiveConversation,
   useStore,
 } from '@/state/store'
 
@@ -69,7 +73,7 @@ interface SidebarUiState {
 }
 
 function isSidebarView(value: unknown): value is SidebarView {
-  return value === 'chat' || value === 'search' || value === 'library' || value === 'projects'
+  return value === 'chat' || value === 'search' || value === 'library' || value === 'projects' || value === 'archived'
 }
 
 function loadSidebarUi(): SidebarUiState {
@@ -151,7 +155,11 @@ export function App() {
   const [highlightMessageId, setHighlightMessageId] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const [recoverySnap, setRecoverySnap] = useState<PreviewRecoverySnapshot | null>(null)
+  const [sidebarScrollSeq, setSidebarScrollSeq] = useState(0)
+  const [composerFocusRequestSeq, setComposerFocusRequestSeq] = useState(0)
   const mainRef = useRef<HTMLDivElement>(null)
+  const newChatNavOpRef = useRef(0)
+  const focusRafRef = useRef<number | null>(null)
   const controllerRef = useRef<PreviewRecoveryController | null>(null)
   const listsByResultRef = useRef<WeakMap<object, ArtifactSummary[]>>(new WeakMap())
   const docsByResultRef = useRef<WeakMap<object, ArtifactDocument>>(new WeakMap())
@@ -284,13 +292,48 @@ export function App() {
     void refreshProjects()
   }, [])
 
+  const scheduleComposerFocus = useCallback((expectedOp: number) => {
+    if (focusRafRef.current !== null) {
+      cancelAnimationFrame(focusRafRef.current)
+      focusRafRef.current = null
+    }
+    // Wait two frames so passive cleanup effects (such as SettingsModal's opener.focus()) settle first.
+    focusRafRef.current = requestAnimationFrame(() => {
+      focusRafRef.current = requestAnimationFrame(() => {
+        focusRafRef.current = null
+        if (newChatNavOpRef.current === expectedOp) {
+          setComposerFocusRequestSeq((n) => n + 1)
+        }
+      })
+    })
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (focusRafRef.current !== null) {
+        cancelAnimationFrame(focusRafRef.current)
+        focusRafRef.current = null
+      }
+    }
+  }, [])
+
+  const handleNewConversation = useCallback(async () => {
+    const op = ++newChatNavOpRef.current
+    setSidebarView('chat')
+    setExpanded(false)
+    await newConversation()
+    if (op !== newChatNavOpRef.current) return
+    setSidebarScrollSeq((n) => n + 1)
+    scheduleComposerFocus(op)
+  }, [scheduleComposerFocus])
+
   useEffect(() => {
     return installDesktopGuards({
-      onNewConversation: () => void newConversation(),
+      onNewConversation: () => void handleNewConversation(),
       onToggleSidebar: () => setCollapsed((v) => !v),
       onToggleSettings: toggleSettings,
     })
-  }, [])
+  }, [handleNewConversation])
 
   useEffect(() => {
     if (isResizing) return
@@ -712,6 +755,19 @@ export function App() {
         hasUnreadArtifactUpdate={activeId ? Boolean(unreadUpdates[activeId]) : false}
         backgroundStreamingCount={backgroundStreamingCount}
         onOpenWorkspace={openWorkspace}
+        conversationArchived={Boolean(activeConversation?.archived)}
+        conversationStreaming={activeStreaming}
+        onToggleArchive={
+          activeConversation
+            ? () => {
+                if (activeConversation.archived) {
+                  void unarchiveConversation(activeConversation.id)
+                } else {
+                  void archiveConversation(activeConversation.id)
+                }
+              }
+            : undefined
+        }
       />
       <div className="flex min-h-0 flex-1 gap-(--workspace-pane-gap) overflow-hidden px-(--workspace-outer-gap) pt-(--workspace-top-gap) pb-(--workspace-outer-gap)">
         <Sidebar
@@ -719,6 +775,8 @@ export function App() {
           onToggleCollapse={() => setCollapsed((v) => !v)}
           activeView={sidebarView}
           onChangeView={setSidebarView}
+          onNewConversation={() => void handleNewConversation()}
+          scrollToActiveSeq={sidebarScrollSeq}
           projects={projects}
           onMoveConversationToProject={(cid, pid) => moveConversationToProject(cid, pid)}
         />
@@ -739,8 +797,12 @@ export function App() {
                   selectedProjectId={selectedProjectId}
                   onSelectProject={setSelectedProjectId}
                   onOpenConversation={(cid) => {
+                    const op = ++newChatNavOpRef.current
                     setSidebarView('chat')
-                    void selectConversation(cid)
+                    setExpanded(false)
+                    selectConversation(cid)
+                    setSidebarScrollSeq((n) => n + 1)
+                    scheduleComposerFocus(op)
                   }}
                   onOpenArtifact={(cid, aid, vid) => void handleOpenJumpArtifact(cid, aid, vid)}
                   onProjectsChanged={() => {
@@ -787,6 +849,34 @@ export function App() {
                 />
               </motion.div>
             )}
+            {sidebarView === 'archived' && (
+              <motion.div
+                key="view-archived"
+                variants={viewFadeVariants}
+                initial="initial"
+                animate="animate"
+                exit="exit"
+                className="flex min-h-0 min-w-0 flex-1 overflow-hidden rounded-workspace-panel bg-workspace-panel"
+              >
+                <ArchivedView
+                  conversations={conversations}
+                  projects={projects}
+                  onOpenConversation={(cid) => {
+                    const op = ++newChatNavOpRef.current
+                    setSidebarView('chat')
+                    setExpanded(false)
+                    selectConversation(cid)
+                    scheduleComposerFocus(op)
+                  }}
+                  onUnarchive={async (cid) => {
+                    await unarchiveConversation(cid)
+                  }}
+                  onDelete={async (cid) => {
+                    await deleteConversation(cid)
+                  }}
+                />
+              </motion.div>
+            )}
             {sidebarView === 'chat' && (
               <motion.div
                 key="view-chat"
@@ -819,6 +909,7 @@ export function App() {
                       highlightMessageId={highlightMessageId}
                       onClearHighlightMessage={handleClearHighlightMessage}
                       onOpenSources={handleOpenSources}
+                      focusRequestSeq={composerFocusRequestSeq}
                     />
                   </ErrorBoundary>
                 </div>

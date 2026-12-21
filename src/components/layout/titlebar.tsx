@@ -2,6 +2,7 @@ import { useSessionMemory } from '@/features/chat/smart-memory'
 import { DetectiveIcon } from '@/components/icons/muse'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
+  ArchiveIcon,
   CopySimpleIcon,
   DotsThreeIcon,
   MinusIcon,
@@ -10,6 +11,7 @@ import {
   SquaresFourIcon,
   XIcon,
 } from '@/components/icons/muse'
+import { Badge } from '@/components/ui/badge'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { AnimatedPopoverMenu } from '@/components/ui/motion-primitives'
 import { FLOATING_MENU_PANEL, MENU_OPTION_BASE } from '@/components/ui/selection-classes'
@@ -128,6 +130,9 @@ export interface TitlebarProps {
   hasUnreadArtifactUpdate?: boolean
   backgroundStreamingCount?: number
   onOpenWorkspace?: () => void
+  conversationArchived?: boolean
+  conversationStreaming?: boolean
+  onToggleArchive?: () => void
 }
 
 /**
@@ -146,6 +151,9 @@ export function Titlebar({
   hasUnreadArtifactUpdate = false,
   backgroundStreamingCount = 0,
   onOpenWorkspace,
+  conversationArchived = false,
+  conversationStreaming = false,
+  onToggleArchive,
 }: TitlebarProps) {
   const privacy = useSessionMemory()
   const [menuOpen, setMenuOpen] = useState(false)
@@ -214,6 +222,11 @@ export function Titlebar({
           >
             {title}
           </span>
+        )}
+        {showConversationMenu && conversationArchived && (
+          <Badge variant="warning" className="shrink-0">
+            已归档
+          </Badge>
         )}
         {privacy.hidden && (
           <span className="inline-flex shrink-0 items-center" title="无痕会话，不读取或写入长期记忆">
@@ -310,6 +323,33 @@ export function Titlebar({
                   </span>
                 )}
               </button>
+              {onToggleArchive && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={!conversationArchived && conversationStreaming}
+                  title={
+                    !conversationArchived && conversationStreaming
+                      ? '正在生成回复，请先停止后再归档'
+                      : conversationArchived
+                        ? '恢复到活跃会话列表'
+                        : '收纳到已归档视图'
+                  }
+                  onClick={() => {
+                    closeMenu(false)
+                    onToggleArchive()
+                  }}
+                  className={cn(
+                    MENU_OPTION_BASE,
+                    'popover-menu-item justify-between rounded-popover px-2.5 py-2 disabled:cursor-not-allowed disabled:opacity-50',
+                  )}
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <ArchiveIcon className={cn(iconSize.sm, 'shrink-0 text-muted-foreground')} aria-hidden="true" />
+                    <span>{conversationArchived ? '取消归档' : '归档会话'}</span>
+                  </span>
+                </button>
+              )}
             </AnimatedPopoverMenu>
           </div>
         )}

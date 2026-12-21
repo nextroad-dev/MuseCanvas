@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
 import {
+  ArchiveIcon,
   ArrowClockwiseIcon,
   ArrowDownIcon,
   ArrowUUpLeftIcon,
@@ -9,6 +10,7 @@ import {
   BrainIcon,
   CanvasIcon,
   CaretRightIcon,
+  ChatTextIcon,
   CheckIcon,
   CircleNotchIcon,
   CopyIcon,
@@ -17,6 +19,7 @@ import {
   GlobeIcon,
   LinkSimpleIcon,
   ListBulletsIcon,
+  MagnifyingGlassIcon,
   MonitorIcon,
   PaperclipIcon,
   PencilSimpleIcon,
@@ -106,16 +109,16 @@ import {
   selectActiveLiveTps,
   selectModel,
   send,
-  setConversationToolApprovalPolicy,
   setConversationWebSearchEnabled,
   setMessageSources,
   setPendingArtifactTarget,
   setResearchProgress,
+  setToolApprovalPolicy,
   toAppError,
+  unarchiveConversation,
   updateDraftSources,
   updateDraftTempSearchProvider,
   updateDraftText,
-  updateDraftToolApprovalPolicy,
   updateDraftWebSearchEnabled,
   useStore,
   type PendingToolApproval,
@@ -225,6 +228,7 @@ export interface ChatPaneProps {
   highlightMessageId?: string | null
   onClearHighlightMessage?: () => void
   onOpenSources?: (sources: SourceBindingView[], selectedLabel?: string | null) => void
+  focusRequestSeq?: number
 }
 
 export function ChatPane({
@@ -233,6 +237,7 @@ export function ChatPane({
   highlightMessageId = null,
   onClearHighlightMessage,
   onOpenSources,
+  focusRequestSeq = 0,
 }: ChatPaneProps = {}) {
   const activeId = useStore((s) => s.activeId)
   const draftKey = activeId ?? NEW_DRAFT_KEY
@@ -280,7 +285,7 @@ export function ChatPane({
   const searchProviders = useStore((s) => s.searchProviders)
   const activeConversation = useStore((s) => s.conversations.find((c) => c.id === s.activeId) ?? null)
   const projects = useStore((s) => s.projects)
-  const toolApprovalPolicy: ToolApprovalPolicy = activeConversation?.toolApprovalPolicy ?? draft.toolApprovalPolicy
+  const toolApprovalPolicy = useStore((s) => s.toolApprovalPolicy)
   const webSearchEnabled: boolean = activeConversation?.webSearchEnabled ?? draft.webSearchEnabled
   const providersLoaded = useStore((s) => s.providersLoaded)
   const settingsOpen = useStore((s) => s.settingsOpen)
@@ -481,12 +486,8 @@ export function ChatPane({
   }, [streaming, editingSubmitting])
 
   const handleChangeToolPolicy = useCallback((next: ToolApprovalPolicy) => {
-    if (activeId) {
-      void setConversationToolApprovalPolicy(activeId, next)
-    } else {
-      updateDraftToolApprovalPolicy(draftKey, next)
-    }
-  }, [activeId, draftKey])
+    setToolApprovalPolicy(next)
+  }, [])
 
   const handleToggleWebSearch = useCallback(() => {
     setSearchSetupNotice(null)
@@ -1823,6 +1824,25 @@ export function ChatPane({
         </div>
       )}
 
+      {activeConversation?.archived && (
+        <div
+          role="status"
+          className="mx-auto flex w-full max-w-reading items-center justify-between gap-2 px-6 pb-1 text-xs text-muted-foreground"
+        >
+          <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
+            <ArchiveIcon className={cn(iconSize.xs, 'shrink-0')} aria-hidden="true" />
+            <span className="truncate">当前为已归档会话，直接发送消息将自动取消归档。</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => void unarchiveConversation(activeConversation.id)}
+            className="shrink-0 underline hover:text-foreground"
+          >
+            取消归档
+          </button>
+        </div>
+      )}
+
       {sendError && (
         <div role="alert" className="mx-auto flex w-full max-w-reading items-center justify-between gap-2 px-6 pb-1 text-xs text-danger">
           <span>{sendError}</span>
@@ -1934,7 +1954,7 @@ export function ChatPane({
             添加模型
           </button>
         ) : <span />}
-        focusKey={`${activeId ?? ''}:${composerFocusSeq}`}
+        focusKey={`${activeId ?? ''}:${composerFocusSeq}:${focusRequestSeq}`}
       />
       <AttachmentPreviewModal
         open={previewLocalId !== null}
@@ -2202,7 +2222,7 @@ function ToolPermissionPicker({
     : <ShieldCheckIcon className={cn(iconSize.xs, 'shrink-0 text-muted-foreground')} aria-hidden="true" />
 
   return (
-    <span className="inline-flex shrink-0" title="工具授权策略（按会话记忆）">
+    <span className="inline-flex shrink-0" title="工具授权策略（本次打开期间全局保持，重启后恢复询问）">
       <Select
         aria-label="工具授权策略"
         value={value}
@@ -3034,6 +3054,10 @@ function ToolGlyph({
       return <ListBulletsIcon className={className} aria-hidden="true" />
     case 'attachment.read_authorized':
       return <PaperclipIcon className={className} aria-hidden="true" />
+    case 'conversation.search':
+      return <MagnifyingGlassIcon className={className} aria-hidden="true" />
+    case 'conversation.read':
+      return <ChatTextIcon className={className} aria-hidden="true" />
     default:
       if (typeof toolName === 'string' && toolName.startsWith('mcp.')) {
         return <PlugIcon className={className} aria-hidden="true" />

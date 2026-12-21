@@ -955,7 +955,46 @@ pub struct ArtifactVersion {
     pub change_summary: Option<String>,
     pub reverted_from_version_id: Option<String>,
     pub sha256: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub milestone: bool,
+    #[serde(default)]
+    pub branch_id: Option<String>,
     pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactPreviewViewport {
+    pub pane_id: String,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub rotated: bool,
+    pub theme: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverflowRect {
+    pub selector: String,
+    pub left: f64,
+    pub right: f64,
+    pub top: f64,
+    pub height: f64,
+    pub overflow_px: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HtmlCaptureMetrics {
+    pub viewport_width: u32,
+    pub viewport_height: u32,
+    pub full_height: u32,
+    pub requires_tiling: bool,
+    pub tile_count: u32,
+    pub overflow_rects: Vec<OverflowRect>,
 }
 
 /// Result of registering an HTML Artifact preview document.
@@ -1774,9 +1813,20 @@ pub struct ArtifactDiff {
     pub to_title: String,
     pub lines: Vec<ArtifactDiffLine>,
     pub nodes: Vec<ArtifactNodeDiff>,
+    #[serde(default)]
+    pub summary_items: Vec<String>,
     pub identical: bool,
     pub from_content: String,
     pub to_content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactMultiCompareResult {
+    pub artifact_id: String,
+    pub base_version_id: String,
+    pub compare_ids: Vec<String>,
+    pub diffs: Vec<ArtifactDiff>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1786,6 +1836,49 @@ pub enum ArtifactExportMode {
     SafeStatic,
     Png,
     Pdf,
+    Zip,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportRiskItem {
+    pub kind: String,
+    pub detail: String,
+    pub severity: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactExportPreview {
+    pub artifact_id: String,
+    pub version_id: String,
+    pub mode: ArtifactExportMode,
+    pub page_breaks: Vec<u32>,
+    pub page_count: u32,
+    pub manifest: Vec<ExportRiskItem>,
+    pub digest: String,
+    pub has_inline_scripts: bool,
+    pub missing_images: Vec<String>,
+    pub external_links: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfflineZipEntry {
+    pub relative_path: String,
+    pub sha256: String,
+    pub bytes: u64,
+    #[serde(default)]
+    pub source_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfflineZipManifest {
+    pub written_path: String,
+    pub entries: Vec<OfflineZipEntry>,
+    pub blocked: Vec<String>,
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

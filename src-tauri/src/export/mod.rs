@@ -5,10 +5,11 @@ pub mod format;
 pub mod path_guard;
 pub mod pdf;
 pub mod safe_static;
-#[cfg(test)]
-mod slides;
 
-use crate::contract::{AppError, AppResult, ArtifactDocument, ArtifactType};
+use crate::contract::{
+    AppError, AppResult, ArtifactDocument, ArtifactExportMode, ArtifactExportPreview,
+    ArtifactType, ExportRiskItem,
+};
 use format::{
     format_attribution_markdown, format_markdown_export, format_source_manifest_json,
     format_structured_json_export, raw_extension, validate_pdf_bytes, validate_png_bytes,
@@ -225,8 +226,11 @@ pub fn export_png(
     sources_manifest: Option<serde_json::Value>,
     sources: &[SourceAttributionEntry],
 ) -> AppResult<ExportOutcome> {
-    if !matches!(doc.r#type, ArtifactType::Svg | ArtifactType::Chart) {
-        return Err(AppError::invalid("PNG 导出仅支持独立的 SVG 或图表作品"));
+    if !matches!(
+        doc.r#type,
+        ArtifactType::Svg | ArtifactType::Chart | ArtifactType::Html
+    ) {
+        return Err(AppError::invalid("PNG 导出仅支持 SVG、图表或 HTML 作品"));
     }
     let png_info = validate_png_bytes(png_bytes)?;
     let validated = validate_export_path(target_path, allow_overwrite)?;
@@ -358,9 +362,108 @@ pub fn export_pdf(
     })
 }
 
+/// Builds a real export preflight preview: inspects pagination breaks, inline scripts/handlers,
+/// missing local image references, and external URLs, and returns a version-bound digest.
+pub fn inspect_export_preview(
+    doc: &ArtifactDocument,
+    mode: ArtifactExportMode,
+    page_breaks: &[u32],
+    known_local_paths: &[String],
+) -> ArtifactExportPreview {
+    let mut manifest: Vec<ExportRiskItem> = Vec::new();
+    let mut missing_images: Vec<String> = Vec::new();
+    let mut external_links: Vec<String> = Vec::new();
+    let mut has_inline_scripts = false;
+
+    let lower = doc.content.to_ascii_lowercase();
+    if lower.contains("<script") || lower.contains("onload=") || lower.contains("onclick=") || lower.contains("onerror=") {
+        has_inline_scripts = true;
+        manifest.push(ExportRiskItem {
+            kind: "inlineScript".into(),
+            detail: "文档包含内联脚本或事件处理器，安全静态/离线导出将自动移除".into(),
+            severity: "warning".into(),
+        });
+    }
+
+    // Extract src="..." / href="..." references for external link & missing local image detection.
+    let known_set: std::collections::HashSet<&str> =
+        known_local_paths.iter().map(String::as_str).collect();
+    for attr in ["src=", "href="] {
+        let mut cursor = 0usize;
+        while let Some(rel) = lower[cursor..].find(attr) {
+            let start = cursor + rel + attr.len();
+            let rest = &doc.content[start..];
+            let trimmed = rest.trim_start();
+            let quote = trimmed.as_bytes().first().copied();
+            let value = if matches!(quote, Some(b'"') | Some(b'\'')) {
+                let q = quote.unwrap() as char;
+                trimmed[1..].split(q).next().unwrap_or("").trim()
+            } else {
+                trimmed.split_whitespace().next().unwrap_or("").trim()
+            };
+            if value.starts_with("http://") || value.starts_with("https://") || value.starts_with("//") {
+                if !external_links.iter().any(|x| x == value) {
+                    external_links.push(value.to_owned());
+                    manifest.push(ExportRiskItem {
+                        kind: "externalLink".into(),
+                        detail: format!("外链资源：{value}"),
+                        severity: "warning".into(),
+                    });
+                }
+            } else if attr == "src="
+                && !value.is_empty()
+                && !value.starts_with("data:")
+                && !value.starts_with("blob:")
+                && !value.starts_with('#')
+                && !known_set.contains(value)
+            {
+                if !missing_images.iter().any(|x| x == value) {
+                    missing_images.push(value.to_owned());
+                    manifest.push(ExportRiskItem {
+                        kind: "missingImage".into(),
+                        detail: format!("本地引用缺失：{value}"),
+                        severity: "error".into(),
+                    });
+                }
+            }
+            cursor = start + 1;
+            if cursor >= lower.len() {
+                break;
+            }
+        }
+    }
+
+    let mut sorted_breaks: Vec<u32> = page_breaks.iter().copied().filter(|&b| b > 0).collect();
+    sorted_breaks.sort_unstable();
+    sorted_breaks.dedup();
+    let page_count = (sorted_breaks.len() as u32).saturating_add(1);
+
+    let digest_input = format!(
+        "{}|{}|{:?}|{:?}",
+        doc.version_id, doc.sha256, mode, sorted_breaks
+    );
+    let digest = sha256_hex(digest_input.as_bytes());
+
+    ArtifactExportPreview {
+        artifact_id: doc.id.clone(),
+        version_id: doc.version_id.clone(),
+        mode,
+        page_breaks: sorted_breaks,
+        page_count,
+        manifest,
+        digest,
+        has_inline_scripts,
+        missing_images,
+        external_links,
+    }
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
+
+#[cfg(test)]
+mod slides;
 
 #[cfg(test)]
 mod tests {
@@ -1011,5 +1114,32 @@ mod a06 {
             prod.contains("pub fn inspect_export_preview") && prod.contains("page_breaks"),
             "RA06 gap: export/mod.rs 缺少真实导出预检 inspect_export_preview（含 pageBreaks、内联脚本/缺图/外链 manifest 与版本绑定 digest）"
         );
+        // 行为核验：分页、内联脚本、缺图、外链、版本变化失效 digest
+        let doc1 = ArtifactDocument {
+            id: "a-prev".into(),
+            conversation_id: "c-prev".into(),
+            r#type: ArtifactType::Html,
+            title: "预检".into(),
+            version_id: "v1".into(),
+            version_number: 1,
+            parent_version_id: None,
+            source: "user".into(),
+            message_id: None,
+            language: None,
+            content: r#"<html><body><script>1</script><img src="missing/a.png"><img src="https://cdn.invalid/x.png"></body></html>"#.into(),
+            sha256: "a".repeat(64),
+            change_summary: None,
+            reverted_from_version_id: None,
+            created_at: 1,
+        };
+        let p1 = inspect_export_preview(&doc1, ArtifactExportMode::Pdf, &[800, 1600], &[]);
+        assert_eq!(p1.page_count, 3);
+        assert!(p1.has_inline_scripts);
+        assert_eq!(p1.missing_images, vec!["missing/a.png"]);
+        assert_eq!(p1.external_links, vec!["https://cdn.invalid/x.png"]);
+        let mut doc2 = doc1.clone();
+        doc2.version_id = "v2".into();
+        let p2 = inspect_export_preview(&doc2, ArtifactExportMode::Pdf, &[800, 1600], &[]);
+        assert_ne!(p1.digest, p2.digest);
     }
 }

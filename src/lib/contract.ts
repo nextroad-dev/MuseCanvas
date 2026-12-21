@@ -467,7 +467,36 @@ export interface ArtifactVersion {
   changeSummary: string | null
   revertedFromVersionId: string | null
   sha256: string
+  label?: string | null
+  milestone?: boolean
+  branchId?: string | null
   createdAt: number
+}
+
+export interface ArtifactPreviewViewport {
+  paneId: string
+  width: number
+  height: number
+  rotated?: boolean
+  theme: 'light' | 'dark' | 'system' | string
+}
+
+export interface OverflowRect {
+  selector: string
+  left: number
+  right: number
+  top: number
+  height: number
+  overflowPx: number
+}
+
+export interface HtmlCaptureMetrics {
+  viewportWidth: number
+  viewportHeight: number
+  fullHeight: number
+  requiresTiling: boolean
+  tileCount: number
+  overflowRects: OverflowRect[]
 }
 
 export interface ActiveArtifactContext {
@@ -940,12 +969,53 @@ export interface ArtifactDiff {
   toTitle: string
   lines: ArtifactDiffLine[]
   nodes: ArtifactNodeDiff[]
+  summaryItems?: string[]
   identical: boolean
   fromContent: string
   toContent: string
 }
 
-export type ArtifactExportMode = 'raw' | 'safeStatic' | 'png' | 'pdf'
+export interface ArtifactMultiCompareResult {
+  artifactId: string
+  baseVersionId: string
+  compareIds: string[]
+  diffs: ArtifactDiff[]
+}
+
+export type ArtifactExportMode = 'raw' | 'safeStatic' | 'png' | 'pdf' | 'zip'
+
+export interface ExportRiskItem {
+  kind: string
+  detail: string
+  severity: string
+}
+
+export interface ArtifactExportPreview {
+  artifactId: string
+  versionId: string
+  mode: ArtifactExportMode
+  pageBreaks: number[]
+  pageCount: number
+  manifest: ExportRiskItem[]
+  digest: string
+  hasInlineScripts: boolean
+  missingImages: string[]
+  externalLinks: string[]
+}
+
+export interface OfflineZipEntry {
+  relativePath: string
+  sha256: string
+  bytes: number
+  sourceRef?: string | null
+}
+
+export interface OfflineZipManifest {
+  writtenPath: string
+  entries: OfflineZipEntry[]
+  blocked: string[]
+  sha256: string
+}
 
 export type ArtifactExportSourcesFormat = 'none' | 'markdown' | 'json'
 

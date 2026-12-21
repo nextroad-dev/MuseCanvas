@@ -86,3 +86,64 @@ export function injectPreviewStyle(html: string, css: string): string {
   }
   return `${css}${html}`
 }
+
+export interface PreviewViewportSize {
+  id?: string
+  label?: string
+  width: number
+  height: number
+  rotated?: boolean
+}
+
+export const DEVICE_VIEWPORT_PRESETS: Record<'mobile' | 'tablet' | 'desktop', PreviewViewportSize> = {
+  mobile: { id: 'mobile', label: '手机 390×844', width: 390, height: 844, rotated: false },
+  tablet: { id: 'tablet', label: '平板 768×1024', width: 768, height: 1024, rotated: false },
+  desktop: { id: 'desktop', label: '桌面 1280×800', width: 1280, height: 800, rotated: false },
+}
+
+export type PreviewPaneTheme = 'light' | 'dark' | 'system'
+
+export interface PreviewPaneState {
+  paneId: string
+  width: number
+  height: number
+  rotated: boolean
+  theme: PreviewPaneTheme
+}
+
+/** Swaps viewport width and height and toggles rotation flag without mutating input. */
+export function rotateViewport(v: { width: number; height: number; rotated?: boolean }): {
+  width: number
+  height: number
+  rotated: boolean
+} {
+  return {
+    width: v.height,
+    height: v.width,
+    rotated: !v.rotated,
+  }
+}
+
+/** Creates an isolated per-pane viewport & theme state that never mutates app theme. */
+export function createPreviewPaneState(
+  paneId: string,
+  preset: 'mobile' | 'tablet' | 'desktop' = 'desktop',
+  theme: PreviewPaneTheme = 'light',
+): PreviewPaneState {
+  const base = DEVICE_VIEWPORT_PRESETS[preset]
+  return {
+    paneId,
+    width: base.width,
+    height: base.height,
+    rotated: false,
+    theme,
+  }
+}
+
+/** Generates preview-scoped CSS variables targeting only the preview iframe document. */
+export function buildScopedThemeStyle(theme: PreviewPaneTheme, paneId?: string): string {
+  if (theme === 'system') return ''
+  const scheme = theme === 'dark' ? 'dark' : 'light'
+  const marker = paneId ? `/* pane:${paneId} */` : ''
+  return `<style data-muse-preview-theme="${scheme}">${marker}:root{color-scheme:${scheme};--preview-bg:Canvas;--preview-fg:CanvasText;}html,body{background-color:Canvas;color:CanvasText;}</style>`
+}

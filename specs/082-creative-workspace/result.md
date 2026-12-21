@@ -147,3 +147,19 @@
   - `cargo test --lib "db::tests::migrations_apply"` → 退出码 `0`（1 passed，验证 0001→0023 迁移幂等）
 - **六组扩展覆盖**：1 正常（手选延续/搜索隔离/开关严格离线）、2 取消失败（开启离线取消在途/禁用模型阻断）、3 重启（DB `manual_model_id`/`preferred_model_id`/`strict_offline` 持久化及启动恢复预览离线态）、4 迁移（0021→0022→0023 幂等无冲突）、5 离线（全出口阻断与零外联 CSP）、6 拒绝（禁用/删除模型与严格离线拒发）。
 - **下个断点**：批次 2（`A02–A07`：版本命名里程碑、分支多方案比较、设备视口主题、长截图溢出、真实导出预检、离线便携 ZIP）。
+
+### 批次 2：A02–A07（版本命名里程碑、历史分支多方案比较、设备视口主题、长截图溢出、真实导出预检、离线便携 ZIP）
+
+- **故事与动作**：`IA02`/`VA02`、`IA03`/`VA03`、`IA04`/`VA04`、`IA05`/`VA05`、`IA06`/`VA06`、`IA07`/`VA07`
+- **主要改动**：
+  - `src-tauri/migrations/0024_artifact_version_branches_and_meta.sql` + `src-tauri/src/db.rs`：`artifact_versions` 向前新增 `label`、`milestone`、`branch_id` 及分支索引。
+  - `src-tauri/src/repo/artifact.rs`、`commands/artifact.rs`、`lib.rs`：新增 `artifact_set_version_meta`（命名/标星不改源码哈希）、`artifact_branch`（从任意历史版本派生分支）、`artifact_compare_multi`（多方案对比与基准切换），`diff_versions_contract` 产出逐段 `summary_items`。
+  - `src-tauri/src/artifact_preview.rs`、`commands/artifact_preview.rs`、`src/features/artifact/html-preview.ts`、`artifact-renderer.tsx`：新增 `ArtifactPreviewViewport`/`ArtifactPreviewPane`/`register_pane`、设备预设（390×844）旋转宽高互换、独立 `paneId` 作用域主题（零裸色令牌）、`measure_html_layout` 与 `artifact_preview_measure`；`export_png` 放行 `ArtifactType::Html`；`export-client.ts` 新增 `planFullPageCaptureTiles` 与 `detectHorizontalOverflow`。
+  - `src-tauri/src/export/mod.rs`、`export/safe_static.rs`、`src/features/artifact/export-dialog.tsx`：新增 `inspect_export_preview` / `artifact_export_preview`（分页、内联脚本、缺图、外链风险清单与版本绑定 `digest`）、`ArtifactExportMode::Zip` 与 `package_offline_zip` / `artifact_export_zip`（复用安全原子 ZIP 写入、同名图片按哈希生成唯一路径、外链阻断报告、拒绝 `..` 路径越界）。
+- **验证命令与结果**：
+  - `bun test tests/A02.test.ts .. tests/A07.test.ts tests/artifact-export-pdf.test.ts` → 退出码 `0`（**24 pass / 0 fail / 122 expect() calls**）
+  - `bun run typecheck` → 退出码 `0`
+  - `bun run check:tokens` → 退出码 `0`（115 files scanned, 193 tokens loaded）
+  - `bun run build` → 退出码 `0`
+  - `cargo test --lib "a02::" .. "a07::"` + `db::tests::migrations_apply` → 退出码 `0`（12 passed, 0 failed，零编译警告）
+- **下个断点**：批次 3（`A08–A13`：命令面板快捷键、收藏智能筛选、批量归档移动标签导出、回收站恢复、专注全屏独立窗口、主动截图标注打码）。

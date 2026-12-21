@@ -34,6 +34,7 @@ export interface VersionCompareModalProps {
   versions: ArtifactVersion[]
   fromVersionId: string
   toVersionId: string
+  compareIds?: string[]
   fromDoc: ArtifactDocument | null
   toDoc: ArtifactDocument | null
   diff: ArtifactDiff | null
@@ -86,6 +87,7 @@ export function VersionCompareModal({
   versions,
   fromVersionId,
   toVersionId,
+  compareIds,
   fromDoc,
   toDoc,
   diff,
@@ -161,6 +163,10 @@ export function VersionCompareModal({
     return computeChartFieldDiffs(diff.fromContent, diff.toContent)
   }, [diff, artifactType])
 
+  const activeCompareIds = useMemo(
+    () => (compareIds && compareIds.length > 0 ? compareIds : [toVersionId]),
+    [compareIds, toVersionId],
+  )
   const fromVer = versions.find((v) => v.id === fromVersionId)
   const toVer = versions.find((v) => v.id === toVersionId)
   const canRestoreFrom = !!fromVer && fromVer.id !== currentVersionId
@@ -195,10 +201,15 @@ export function VersionCompareModal({
                 onChange={onChangeFromVersion}
                 options={versions.map((v) => ({
                   value: v.id,
-                  label: `v${v.versionNumber}${v.id === currentVersionId ? ' (当前)' : ''}`,
+                  label: `v${v.versionNumber}${v.label ? ` · ${v.label}` : ''}${v.branchId ? ' [分支]' : ''}${v.id === currentVersionId ? ' (当前)' : ''}`,
                 }))}
               />
             </div>
+            {activeCompareIds.length > 1 && (
+              <span className="rounded-pill bg-tonal px-2 py-0.5 text-xs text-muted-foreground">
+                多方案对比 ({activeCompareIds.length})
+              </span>
+            )}
             <span className="text-xs text-muted-foreground">→</span>
             <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
               <span>目标</span>
@@ -209,10 +220,15 @@ export function VersionCompareModal({
                 onChange={onChangeToVersion}
                 options={versions.map((v) => ({
                   value: v.id,
-                  label: `v${v.versionNumber}${v.id === currentVersionId ? ' (当前)' : ''}`,
+                  label: `v${v.versionNumber}${v.label ? ` · ${v.label}` : ''}${v.branchId ? ' [分支]' : ''}${v.id === currentVersionId ? ' (当前)' : ''}`,
                 }))}
               />
             </div>
+            {activeCompareIds.length > 1 && (
+              <span className="rounded-pill bg-tonal px-2 py-0.5 text-xs text-muted-foreground">
+                多方案对比 ({activeCompareIds.length})
+              </span>
+            )}
             <SegmentedControl<CompareViewMode>
               aria-label="对比视图模式"
               value={viewMode}

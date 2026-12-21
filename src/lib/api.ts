@@ -13,8 +13,11 @@ import type {
   ArtifactEditTarget,
   ArtifactEditTargetRef,
   ArtifactExportInput,
+  ArtifactExportMode,
   ArtifactExportPathSelection,
+  ArtifactExportPreview,
   ArtifactExportResult,
+  ArtifactMultiCompareResult,
   ArtifactPreviewRegistration,
   ArtifactSummary,
   ArtifactTargetResolved,
@@ -55,6 +58,7 @@ import type {
   FetchProviderTestResult,
   FetchProviderUpdateInput,
   FetchStepTarget,
+  HtmlCaptureMetrics,
   LibraryListQuery,
   LibraryListResult,
   LocalSearchCapability,
@@ -73,6 +77,7 @@ import type {
   McpServerInfo,
   McpServerInput,
   NewProvider,
+  OfflineZipManifest,
   OutboundAuditEntry,
   Project,
   ProjectAssetBinding,
@@ -1027,3 +1032,99 @@ export const outboundAuditList = (limit: number | null = null) =>
 
 export const outboundAuditClear = () =>
   invoke<number>('outbound_audit_clear')
+
+// ---- artifact version meta, branching, multi-compare, preview measure, export preview & offline zip (A02-A07)
+
+export const artifactSetVersionMeta = (
+  conversationId: string,
+  artifactId: string,
+  versionId: string,
+  label: string | null = null,
+  clearLabel = false,
+  milestone: boolean | null = null,
+) =>
+  invoke<ArtifactVersion>('artifact_set_version_meta', {
+    conversationId,
+    artifactId,
+    versionId,
+    label,
+    clearLabel,
+    milestone,
+  })
+
+export const artifactBranch = (
+  conversationId: string,
+  artifactId: string,
+  fromVersionId: string,
+  content: string,
+  branchLabel: string | null = null,
+  title: string | null = null,
+) =>
+  invoke<ArtifactDocument>('artifact_branch', {
+    conversationId,
+    artifactId,
+    fromVersionId,
+    branchLabel,
+    content,
+    title,
+  })
+
+export const artifactCompareMulti = (
+  conversationId: string,
+  artifactId: string,
+  baseVersionId: string,
+  compareIds: string[],
+) =>
+  invoke<ArtifactMultiCompareResult>('artifact_compare_multi', {
+    conversationId,
+    artifactId,
+    baseVersionId,
+    compareIds,
+  })
+
+export const artifactPreviewMeasure = (
+  html: string,
+  viewportWidth: number,
+  viewportHeight: number,
+  maxSingleHeight: number | null = null,
+) =>
+  invoke<HtmlCaptureMetrics>('artifact_preview_measure', {
+    html,
+    viewportWidth,
+    viewportHeight,
+    maxSingleHeight,
+  })
+
+export const artifactExportPreview = (
+  conversationId: string,
+  artifactId: string,
+  mode: ArtifactExportMode,
+  versionId: string | null = null,
+  pageBreaks: number[] | null = null,
+  knownLocalPaths: string[] | null = null,
+) =>
+  invoke<ArtifactExportPreview>('artifact_export_preview', {
+    conversationId,
+    artifactId,
+    versionId,
+    mode,
+    pageBreaks,
+    knownLocalPaths,
+  })
+
+export const artifactExportZip = (
+  conversationId: string,
+  artifactId: string,
+  targetPath: string,
+  versionId: string | null = null,
+  allowOverwrite = false,
+  localAssets: Array<[string, string]> | null = null,
+) =>
+  invoke<OfflineZipManifest>('artifact_export_zip', {
+    conversationId,
+    artifactId,
+    versionId,
+    targetPath,
+    allowOverwrite,
+    localAssets,
+  })

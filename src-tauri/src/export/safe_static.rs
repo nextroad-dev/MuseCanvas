@@ -12,7 +12,16 @@
 //! - Injects a strict `<meta http-equiv="Content-Security-Policy" ...>` header for exported HTML.
 //! - Exported safe copies are explicitly distinguished from raw HTML/SVG exports.
 
-use std::collections::HashSet;
+use crate::backup::archive::{
+    validate_archive_rel_path, write_zip_archive_with_overwrite, ArchiveLimits, ArchiveSource,
+};
+use crate::contract::{
+    AppError, AppResult, ArtifactDocument, OfflineZipEntry, OfflineZipManifest,
+};
+use crate::export::path_guard::validate_export_path;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
 
 pub const SAFE_STATIC_CSP: &str = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'none'; connect-src 'none'; font-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'; navigate-to 'none'";
 
@@ -978,6 +987,124 @@ fn wrap_html_with_csp(
     )
 }
 
+/// Packages an HTML/SVG/Markdown/Code artifact into a self-contained offline portable ZIP archive.
+/// - Rejects any path traversal or unsafe asset path (`..`, absolute, drive letters).
+/// - Assigns unique hash-prefixed relative paths to duplicate-named local assets (e.g. `assets/logo.png` & `other/logo.png`).
+/// - Strips all scripts, event handlers, and external URLs, recording every stripped external URL in `blocked`.
+/// - Writes the archive atomically with SHA-256 digests for every entry and the archive itself.
+pub fn package_offline_zip(
+    doc: &ArtifactDocument,
+    target_path: &str,
+    local_assets: &[(String, Vec<u8>)],
+    allow_overwrite: bool,
+) -> AppResult<OfflineZipManifest> {
+    let validated = validate_export_path(target_path, allow_overwrite)?;
+    let mut blocked: Vec<String> = Vec::new();
+    let lower = doc.content.to_ascii_lowercase();
+    for attr in ["src=", "href="] {
+        let mut cursor = 0usize;
+        while let Some(rel) = lower[cursor..].find(attr) {
+            let start = cursor + rel + attr.len();
+            let trimmed = doc.content[start..].trim_start();
+            let quote = trimmed.as_bytes().first().copied();
+            let value = if matches!(quote, Some(b'"') | Some(b'\'')) {
+                let q = quote.unwrap() as char;
+                trimmed[1..].split(q).next().unwrap_or("").trim()
+            } else {
+                trimmed.split_whitespace().next().unwrap_or("").trim()
+            };
+            if (value.starts_with("http://") || value.starts_with("https://") || value.starts_with("//"))
+                && !blocked.iter().any(|b| b == value)
+            {
+                blocked.push(value.to_owned());
+            }
+            cursor = start + 1;
+            if cursor >= lower.len() {
+                break;
+            }
+        }
+    }
+
+    let mut rewritten_html = doc.content.clone();
+    let mut zip_sources: BTreeMap<String, ArchiveSource> = BTreeMap::new();
+    let mut manifest_entries: Vec<OfflineZipEntry> = Vec::new();
+    let mut used_paths: HashSet<String> = HashSet::new();
+
+    for (raw_ref, bytes) in local_assets {
+        validate_archive_rel_path(raw_ref)?;
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        let file_name = Path::new(raw_ref)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| AppError::invalid(format!("无效的资源路径：{raw_ref}")))?;
+        let mut rel_path = format!("assets/{}-{file_name}", &digest[..8]);
+        let mut counter = 1u32;
+        while used_paths.contains(&rel_path.to_ascii_lowercase()) {
+            rel_path = format!("assets/{}-{counter}-{file_name}", &digest[..8]);
+            counter += 1;
+        }
+        validate_archive_rel_path(&rel_path)?;
+        used_paths.insert(rel_path.to_ascii_lowercase());
+        rewritten_html = rewritten_html.replace(raw_ref, &rel_path);
+        manifest_entries.push(OfflineZipEntry {
+            relative_path: rel_path.clone(),
+            sha256: digest,
+            bytes: bytes.len() as u64,
+            source_ref: Some(raw_ref.clone()),
+        });
+        zip_sources.insert(rel_path, ArchiveSource::Bytes(bytes.clone()));
+    }
+
+    let sanitized = sanitize_html_copy(&rewritten_html);
+    let index_bytes = sanitized.content.into_bytes();
+    let index_sha = format!("{:x}", Sha256::digest(&index_bytes));
+    manifest_entries.insert(
+        0,
+        OfflineZipEntry {
+            relative_path: "index.html".into(),
+            sha256: index_sha,
+            bytes: index_bytes.len() as u64,
+            source_ref: None,
+        },
+    );
+    zip_sources.insert("index.html".into(), ArchiveSource::Bytes(index_bytes));
+
+    let manifest_json = serde_json::to_vec_pretty(&serde_json::json!({
+        "artifactId": doc.id,
+        "versionId": doc.version_id,
+        "title": doc.title,
+        "entries": manifest_entries,
+        "blocked": blocked,
+    }))?;
+    let manifest_sha = format!("{:x}", Sha256::digest(&manifest_json));
+    manifest_entries.push(OfflineZipEntry {
+        relative_path: "manifest.json".into(),
+        sha256: manifest_sha,
+        bytes: manifest_json.len() as u64,
+        source_ref: None,
+    });
+    zip_sources.insert("manifest.json".into(), ArchiveSource::Bytes(manifest_json));
+
+    write_zip_archive_with_overwrite(
+        &validated.target_path,
+        &zip_sources,
+        ArchiveLimits::default(),
+        allow_overwrite,
+    )?;
+
+    let archive_bytes = std::fs::read(&validated.target_path)
+        .map_err(|e| AppError::internal(format!("无法读取已生成的离线 ZIP：{e}")))?;
+    let archive_sha = format!("{:x}", Sha256::digest(&archive_bytes));
+
+    Ok(OfflineZipManifest {
+        written_path: validated.target_path.to_string_lossy().into_owned(),
+        entries: manifest_entries,
+        blocked,
+        sha256: archive_sha,
+    })
+}
+
 #[cfg(test)]
 mod a07 {
     use super::*;
@@ -1006,5 +1133,49 @@ mod a07 {
             prod.contains("pub fn package_offline_zip"),
             "RA07 gap: export/safe_static.rs 缺少 package_offline_zip（同名资源去重路径唯一、外链阻断清单、SHA-256 entries、拒绝越界路径）"
         );
+        // 行为核验：同名图片唯一路径、外链阻断报告、越界路径拒绝
+        let dir = std::env::temp_dir().join(format!("mc-a07-zip-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_zip = dir.join("portable.zip");
+        let doc = ArtifactDocument {
+            id: "a-zip".into(),
+            conversation_id: "c-zip".into(),
+            r#type: crate::contract::ArtifactType::Html,
+            title: "离线包".into(),
+            version_id: "v1".into(),
+            version_number: 1,
+            parent_version_id: None,
+            source: "user".into(),
+            message_id: None,
+            language: None,
+            content: r#"<html><body><img src="assets/logo.png"><img src="other/logo.png"><img src="https://tracker.invalid/p.png"><script>alert(1)</script></body></html>"#.into(),
+            sha256: "0".repeat(64),
+            change_summary: None,
+            reverted_from_version_id: None,
+            created_at: 1,
+        };
+        let manifest = package_offline_zip(
+            &doc,
+            out_zip.to_str().unwrap(),
+            &[
+                ("assets/logo.png".into(), b"PNG_A".to_vec()),
+                ("other/logo.png".into(), b"PNG_B".to_vec()),
+            ],
+            true,
+        ).unwrap();
+        assert!(out_zip.exists());
+        assert_eq!(manifest.blocked, vec!["https://tracker.invalid/p.png"]);
+        let asset_paths: Vec<&str> = manifest.entries.iter().filter(|e| e.relative_path.starts_with("assets/")).map(|e| e.relative_path.as_str()).collect();
+        assert_eq!(asset_paths.len(), 2);
+        assert_ne!(asset_paths[0], asset_paths[1]);
+        // 拒绝越界路径
+        let bad = package_offline_zip(
+            &doc,
+            out_zip.to_str().unwrap(),
+            &[("../escape.png".into(), b"X".to_vec())],
+            true,
+        );
+        assert!(bad.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

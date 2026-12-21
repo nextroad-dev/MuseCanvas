@@ -21,6 +21,7 @@ import {
   RobotIcon,
   ShieldCheckIcon,
   SparkleIcon,
+  StarIcon,
   UserIcon,
   WarningCircleIcon,
   XIcon,
@@ -956,9 +957,50 @@ export function ArtifactPanel({
                             {ver.source === 'agent'
                               ? <RobotIcon className={cn(iconSize.xs, 'text-muted-foreground')} aria-label="Agent" />
                               : <UserIcon className={cn(iconSize.xs, 'text-accent')} aria-label="用户手动修改" />}
-                            v{ver.versionNumber} · {isCurrent ? '当前版本' : ver.source === 'agent' ? 'Agent' : '用户'}
+                            v{ver.versionNumber}{ver.label ? ` · ${ver.label}` : ''} · {isCurrent ? '当前版本' : ver.source === 'agent' ? 'Agent' : '用户'}
+                            {ver.milestone && (
+                              <StarIcon className={cn(iconSize.xs, 'text-warning')} aria-label="里程碑版本" />
+                            )}
                           </span>
                           <span className="flex items-center gap-1 text-muted-foreground tabular-nums">
+                            {conversationId && displayed && (
+                              <span
+                                role="button"
+                                tabIndex={0}
+                                aria-label={ver.milestone ? '取消里程碑标星' : '标记为里程碑'}
+                                onClick={(ev) => {
+                                  ev.stopPropagation()
+                                  void api.artifactSetVersionMeta(
+                                    conversationId,
+                                    displayed.id,
+                                    ver.id,
+                                    null,
+                                    false,
+                                    !ver.milestone,
+                                  )
+                                }}
+                                onKeyDown={(ev) => {
+                                  if (ev.key === 'Enter' || ev.key === ' ') {
+                                    ev.preventDefault()
+                                    ev.stopPropagation()
+                                    void api.artifactSetVersionMeta(
+                                      conversationId,
+                                      displayed.id,
+                                      ver.id,
+                                      null,
+                                      false,
+                                      !ver.milestone,
+                                    )
+                                  }
+                                }}
+                                className="inline-flex items-center rounded-sm p-0.5 hover:bg-tonal-hover"
+                              >
+                                <StarIcon
+                                  className={cn(iconSize.xs, ver.milestone ? 'text-warning' : 'text-muted-foreground')}
+                                  aria-hidden="true"
+                                />
+                              </span>
+                            )}
                             {new Date(ver.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                             {isSelected && <CheckIcon className={iconSize.xs} aria-hidden="true" />}
                           </span>

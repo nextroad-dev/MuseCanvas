@@ -119,3 +119,75 @@ export function base64ToBlob(base64: string, mime: string): Blob {
   }
   return new Blob([bytes], { type: mime })
 }
+
+export interface CaptureTile {
+  y: number
+  height: number
+}
+
+export interface FullPageCapturePlan {
+  requiresTiling: boolean
+  totalHeight: number
+  viewportWidth: number
+  tiles: CaptureTile[]
+}
+
+/** Plans full-page screenshot tiles covering from y=0 through the final row; never silently truncates. */
+export function planFullPageCaptureTiles(
+  viewport: { width: number; height: number },
+  fullHeight: number,
+  maxSingleHeight = MAX_RASTER_EDGE,
+): FullPageCapturePlan {
+  const safeWidth = Math.max(1, Math.round(viewport.width))
+  const safeHeight = Math.max(1, Math.round(fullHeight))
+  const safeMax = Math.max(Math.max(1, Math.round(viewport.height)), Math.round(maxSingleHeight))
+  if (safeHeight <= safeMax) {
+    return {
+      requiresTiling: false,
+      totalHeight: safeHeight,
+      viewportWidth: safeWidth,
+      tiles: [{ y: 0, height: safeHeight }],
+    }
+  }
+  const tiles: CaptureTile[] = []
+  let y = 0
+  while (y < safeHeight) {
+    const height = Math.min(safeMax, safeHeight - y)
+    tiles.push({ y, height })
+    y += height
+  }
+  return {
+    requiresTiling: true,
+    totalHeight: safeHeight,
+    viewportWidth: safeWidth,
+    tiles,
+  }
+}
+
+export interface MeasuredElementRect {
+  selector: string
+  left: number
+  right: number
+  top: number
+  height: number
+}
+
+export interface DetectedOverflowRect extends MeasuredElementRect {
+  overflowPx: number
+}
+
+/** Reports every element whose right edge exceeds `viewportWidth` with exact horizontal overflow in px. */
+export function detectHorizontalOverflow(
+  viewportWidth: number,
+  elements: MeasuredElementRect[],
+): DetectedOverflowRect[] {
+  const limit = Math.max(1, viewportWidth)
+  const out: DetectedOverflowRect[] = []
+  for (const el of elements) {
+    const overflowPx = Math.round((el.right - limit) * 100) / 100
+    if (overflowPx > 0) {
+      out.push({ ...el, overflowPx })
+    }
+  }
+  return out
+}

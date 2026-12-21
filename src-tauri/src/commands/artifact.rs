@@ -6,9 +6,9 @@ use crate::citations;
 use crate::contract::{
     AppError, AppResult, ArtifactDiff, ArtifactDocument, ArtifactEditProposal,
     ArtifactEditProposalCreateInput, ArtifactEditTarget, ArtifactExportInput,
-    ArtifactExportMode, ArtifactExportPathSelection, ArtifactExportResult,
-    ArtifactExportSourcesFormat, ArtifactSummary, ArtifactTargetResolved, ArtifactType,
-    ArtifactVersion,
+    ArtifactExportMode, ArtifactExportPathSelection, ArtifactExportPreview, ArtifactExportResult,
+    ArtifactExportSourcesFormat, ArtifactMultiCompareResult, ArtifactSummary,
+    ArtifactTargetResolved, ArtifactType, ArtifactVersion, OfflineZipManifest,
 };
 use crate::export::{
     self,
@@ -227,6 +227,137 @@ pub fn artifact_proposal_reject(
     proposal_id: String,
 ) -> AppResult<ArtifactEditProposal> {
     repo::artifact::proposal_reject(&*lock_db(&state)?, &conversation_id, &proposal_id)
+}
+
+#[tauri::command]
+pub fn artifact_set_version_meta(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    artifact_id: String,
+    version_id: String,
+    label: Option<String>,
+    clear_label: Option<bool>,
+    milestone: Option<bool>,
+) -> AppResult<ArtifactVersion> {
+    let label_patch = if clear_label == Some(true) {
+        Some(None)
+    } else {
+        label.as_deref().map(Some)
+    };
+    repo::artifact::set_version_meta(
+        &*lock_db(&state)?,
+        &conversation_id,
+        &artifact_id,
+        &version_id,
+        label_patch,
+        milestone,
+    )
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn artifact_branch(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    artifact_id: String,
+    from_version_id: String,
+    branch_label: Option<String>,
+    content: String,
+    title: Option<String>,
+) -> AppResult<ArtifactDocument> {
+    let conn = lock_db(&state)?;
+    let doc = repo::artifact::create_branch(
+        &conn,
+        &state.data_dir,
+        &conversation_id,
+        &artifact_id,
+        &from_version_id,
+        branch_label.as_deref(),
+        &content,
+        title.as_deref(),
+        "user",
+    )?;
+    let _ = crate::local_search::index::upsert_artifact(&conn, &state.data_dir, &doc.id);
+    Ok(doc)
+}
+
+#[tauri::command]
+pub fn artifact_compare_multi(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    artifact_id: String,
+    base_version_id: String,
+    compare_ids: Vec<String>,
+) -> AppResult<ArtifactMultiCompareResult> {
+    repo::artifact::compare_multi(
+        &*lock_db(&state)?,
+        &state.data_dir,
+        &conversation_id,
+        &artifact_id,
+        &base_version_id,
+        &compare_ids,
+    )
+}
+
+#[tauri::command]
+pub fn artifact_export_preview(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    artifact_id: String,
+    version_id: Option<String>,
+    mode: ArtifactExportMode,
+    page_breaks: Option<Vec<u32>>,
+    known_local_paths: Option<Vec<String>>,
+) -> AppResult<ArtifactExportPreview> {
+    let conn = lock_db(&state)?;
+    let doc = repo::artifact::read_scoped(
+        &conn,
+        &state.data_dir,
+        &conversation_id,
+        &artifact_id,
+        version_id.as_deref(),
+    )?;
+    Ok(export::inspect_export_preview(
+        &doc,
+        mode,
+        page_breaks.as_deref().unwrap_or(&[]),
+        known_local_paths.as_deref().unwrap_or(&[]),
+    ))
+}
+
+#[tauri::command]
+pub fn artifact_export_zip(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    artifact_id: String,
+    version_id: Option<String>,
+    target_path: String,
+    allow_overwrite: Option<bool>,
+    local_assets: Option<Vec<(String, String)>>,
+) -> AppResult<OfflineZipManifest> {
+    let doc = {
+        let conn = lock_db(&state)?;
+        repo::artifact::read_scoped(
+            &conn,
+            &state.data_dir,
+            &conversation_id,
+            &artifact_id,
+            version_id.as_deref(),
+        )?
+    };
+    let mut decoded_assets: Vec<(String, Vec<u8>)> = Vec::new();
+    for (rel_path, b64) in local_assets.unwrap_or_default() {
+        let raw = BASE64_STANDARD
+            .decode(b64.trim())
+            .map_err(|_| AppError::invalid(format!("资源 {rel_path} 的 base64 数据无效")))?;
+        decoded_assets.push((rel_path, raw));
+    }
+    export::safe_static::package_offline_zip(
+        &doc,
+        &target_path,
+        &decoded_assets,
+        allow_overwrite.unwrap_or(false),
+    )
 }
 
 fn sanitize_export_extension(raw: Option<&str>) -> String {
@@ -562,6 +693,9 @@ pub(crate) fn execute_export_with_bindings(
         )?,
         ArtifactExportMode::Pdf => {
             return Err(AppError::invalid("PDF 导出请通过 artifact_export_pdf 命令调用"));
+        }
+        ArtifactExportMode::Zip => {
+            return Err(AppError::invalid("离线 ZIP 导出请通过 artifact_export_zip 命令调用"));
         }
     };
 

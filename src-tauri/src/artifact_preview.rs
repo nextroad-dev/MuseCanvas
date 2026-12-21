@@ -22,7 +22,9 @@ use std::time::{Duration, Instant};
 use tauri::http::{Method, Request, Response, StatusCode, Uri};
 use uuid::Uuid;
 
-use crate::contract::{AppError, AppResult};
+use crate::contract::{
+    AppError, AppResult, ArtifactPreviewViewport, HtmlCaptureMetrics, OverflowRect,
+};
 
 pub const ARTIFACT_PREVIEW_SCHEME: &str = "musecanvas-artifact";
 
@@ -60,7 +62,16 @@ impl EntryPolicy {
 struct Entry {
     html: String,
     policy: EntryPolicy,
+    viewport: Option<ArtifactPreviewViewport>,
     created_at: Instant,
+}
+
+/// Registered HTML preview pane with explicit device viewport and scoped theme metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactPreviewPane {
+    pub id: String,
+    pub url: String,
+    pub viewport: ArtifactPreviewViewport,
 }
 
 /// Process-local registry of preview documents. Kept in memory only.
@@ -90,10 +101,31 @@ impl Registry {
         self.register_with_policy(html, EntryPolicy::Preview, MAX_HTML_BYTES, now)
     }
 
+    pub fn register_pane(
+        &mut self,
+        html: String,
+        viewport: ArtifactPreviewViewport,
+        now: Instant,
+    ) -> AppResult<ArtifactPreviewPane> {
+        let id = self.register_with_policy_and_viewport(
+            html,
+            EntryPolicy::Preview,
+            Some(viewport.clone()),
+            MAX_HTML_BYTES,
+            now,
+        )?;
+        Ok(ArtifactPreviewPane {
+            url: preview_url(&id),
+            id,
+            viewport,
+        })
+    }
+
     pub fn register_static_print(&mut self, html: String, now: Instant) -> AppResult<String> {
-        self.register_with_policy(
+        self.register_with_policy_and_viewport(
             html,
             EntryPolicy::StaticPrint,
+            None,
             MAX_STATIC_PRINT_HTML_BYTES,
             now,
         )
@@ -103,6 +135,17 @@ impl Registry {
         &mut self,
         html: String,
         policy: EntryPolicy,
+        max_bytes: usize,
+        now: Instant,
+    ) -> AppResult<String> {
+        self.register_with_policy_and_viewport(html, policy, None, max_bytes, now)
+    }
+
+    fn register_with_policy_and_viewport(
+        &mut self,
+        html: String,
+        policy: EntryPolicy,
+        viewport: Option<ArtifactPreviewViewport>,
         max_bytes: usize,
         now: Instant,
     ) -> AppResult<String> {
@@ -122,6 +165,7 @@ impl Registry {
             Entry {
                 html,
                 policy,
+                viewport,
                 created_at: now,
             },
         );
@@ -135,6 +179,11 @@ impl Registry {
     pub fn lookup(&mut self, id: &str, now: Instant) -> Option<String> {
         self.prune_expired(now);
         self.entries.get(id).map(|entry| entry.html.clone())
+    }
+
+    pub fn viewport_of(&mut self, id: &str, now: Instant) -> Option<ArtifactPreviewViewport> {
+        self.prune_expired(now);
+        self.entries.get(id).and_then(|entry| entry.viewport.clone())
     }
 
     pub fn respond(&mut self, request: &Request<Vec<u8>>, now: Instant) -> Response<Vec<u8>> {
@@ -188,6 +237,92 @@ fn with_registry<T>(f: impl FnOnce(&mut Registry) -> T) -> AppResult<T> {
 /// Registers a preview document and returns the id used by the preview URL.
 pub fn register(html: String) -> AppResult<String> {
     with_registry(|registry| registry.register(html, Instant::now()))?
+}
+
+/// Registers an HTML preview document bound to a specific device pane and scoped theme.
+pub fn register_pane(
+    html: String,
+    viewport: ArtifactPreviewViewport,
+) -> AppResult<ArtifactPreviewPane> {
+    with_registry(|registry| registry.register_pane(html, viewport, Instant::now()))?
+}
+
+/// Static controlled layout measurement for HTML long-page capture planning and horizontal overflow localization.
+pub fn measure_html_layout(
+    html: &str,
+    viewport_width: u32,
+    viewport_height: u32,
+    max_single_height: u32,
+) -> HtmlCaptureMetrics {
+    let safe_w = viewport_width.max(1);
+    let safe_h = viewport_height.max(1);
+    let max_h = max_single_height.max(safe_h);
+    let mut full_height = safe_h;
+    let mut overflow_rects: Vec<OverflowRect> = Vec::new();
+    let lower = html.to_ascii_lowercase();
+
+    // Scan explicit CSS `width:<N>px` and `height:<N>px` declarations deterministically.
+    for (idx, _) in lower.match_indices("width:") {
+        let tail = &lower[idx + 6..];
+        let trimmed = tail.trim_start();
+        let num_str: String = trimmed
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .collect();
+        if let Ok(w) = num_str.parse::<f64>() {
+            let after = trimmed[num_str.len()..].trim_start();
+            if after.starts_with("px") && w > safe_w as f64 {
+                let overflow_px = (w - safe_w as f64).round();
+                // Derive a readable selector hint from nearby class/id or tag.
+                let prefix = &html[..idx];
+                let selector = prefix
+                    .rsplit(['{', '<'])
+                    .next()
+                    .map(|s| s.trim().chars().take(40).collect::<String>())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("element@{idx}"));
+                overflow_rects.push(OverflowRect {
+                    selector,
+                    left: 0.0,
+                    right: w,
+                    top: 0.0,
+                    height: 40.0,
+                    overflow_px,
+                });
+            }
+        }
+    }
+
+    for (idx, _) in lower.match_indices("height:") {
+        let tail = &lower[idx + 7..];
+        let trimmed = tail.trim_start();
+        let num_str: String = trimmed
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .collect();
+        if let Ok(h) = num_str.parse::<f64>() {
+            let after = trimmed[num_str.len()..].trim_start();
+            if after.starts_with("px") && h > full_height as f64 {
+                full_height = h.ceil().min(100_000.0) as u32;
+            }
+        }
+    }
+
+    let requires_tiling = full_height > max_h;
+    let tile_count = if requires_tiling {
+        full_height.div_ceil(max_h)
+    } else {
+        1
+    };
+
+    HtmlCaptureMetrics {
+        viewport_width: safe_w,
+        viewport_height: safe_h,
+        full_height,
+        requires_tiling,
+        tile_count,
+        overflow_rects,
+    }
 }
 
 /// Registers an offline, zero-script print document for temporary PDF rendering.

@@ -21,10 +21,12 @@ import type {
   ArtifactDocument,
   ArtifactExportMode,
   ArtifactExportPathSelection,
+  ArtifactExportPreview,
   ArtifactExportResult,
   ArtifactExportSourcesFormat,
   ArtifactType,
 } from '@/lib/contract'
+import { api } from '@/lib/backend'
 import { artifactTypeLabel } from './extract-blocks'
 
 export interface ExportSubmitPayload {
@@ -58,6 +60,7 @@ export function defaultExportModeForType(type: ArtifactType): ArtifactExportMode
 export function defaultExtForMode(type: ArtifactType, mode: ArtifactExportMode, language?: string | null): string {
   if (mode === 'pdf' || type === 'composition') return 'pdf'
   if (mode === 'png') return 'png'
+  if (mode === 'zip') return 'zip'
   if (type === 'markdown') return 'md'
   if (type === 'html') return 'html'
   if (type === 'svg') return 'svg'
@@ -107,10 +110,41 @@ export function ExportDialog({
   const [acknowledgeRaw, setAcknowledgeRaw] = useState(false)
   const [unsavedAcknowledged, setUnsavedAcknowledged] = useState(false)
   const [savingFirst, setSavingFirst] = useState(false)
+  const [pageBreaks, setPageBreaks] = useState<number[]>([])
+  const [exportPreview, setExportPreview] = useState<ArtifactExportPreview | null>(null)
   const [portalEl, setPortalEl] = useState<HTMLDivElement | null>(null)
   const lastArtifactRef = useRef<ArtifactDocument | null>(null)
   if (artifact) lastArtifactRef.current = artifact
   const activeArtifact = artifact ?? lastArtifactRef.current
+
+  useEffect(() => {
+    if (!open || !artifact) {
+      setExportPreview(null)
+      return
+    }
+    let cancelled = false
+    setExportPreview(null)
+    void api
+      .artifactExportPreview(
+        artifact.conversationId,
+        artifact.id,
+        mode,
+        artifact.versionId,
+        pageBreaks,
+        [],
+      )
+      .then((res) => {
+        if (!cancelled && res.versionId === artifact.versionId) {
+          setExportPreview(res)
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setExportPreview(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [open, artifact, mode, pageBreaks])
 
   useEffect(() => {
     if (!open || !artifact) return
@@ -227,7 +261,47 @@ export function ExportDialog({
             </div>
           )}
 
-          <fieldset className="m-0 flex flex-col gap-2 border-0 p-0">
+            {exportPreview && exportPreview.versionId === activeArtifact.versionId && (
+              <div
+                data-export-digest={exportPreview.digest}
+                className="flex flex-col gap-1.5 rounded-control border border-border bg-tonal p-2.5 text-xs"
+              >
+                <div className="flex items-center justify-between gap-2 text-foreground">
+                  <span className="font-medium">
+                    导出预检 · 预计 {exportPreview.pageCount} 页
+                  </span>
+                  <span className="font-mono text-muted-foreground">
+                    摘要 {exportPreview.digest.slice(0, 12)}
+                  </span>
+                </div>
+                {mode === 'pdf' && (
+                  <label className="flex items-center gap-2 text-muted-foreground">
+                    <span>分页位置 (px，逗号分隔)：</span>
+                    <input
+                      type="text"
+                      value={pageBreaks.join(',')}
+                      onChange={(e) => {
+                        const parsed = e.target.value
+                          .split(',')
+                          .map((s) => Number(s.trim()))
+                          .filter((n) => Number.isFinite(n) && n > 0)
+                        setPageBreaks(parsed)
+                      }}
+                      className={cn(inputClass, 'h-7 flex-1 text-xs')}
+                    />
+                  </label>
+                )}
+                {exportPreview.manifest.length > 0 && (
+                  <ul className="m-0 flex flex-col gap-0.5 pl-4 text-warning">
+                    {exportPreview.manifest.map((risk, i) => (
+                      <li key={`${risk.kind}-${i}`}>{risk.detail}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+
+            <fieldset className="m-0 flex flex-col gap-2 border-0 p-0">
             <legend className="mb-1 text-xs font-medium text-muted-foreground">导出格式</legend>
             {isComposition ? (
               <label className="flex cursor-pointer items-start gap-2.5 rounded-control border border-border bg-tonal-selected p-2.5 text-xs">

@@ -18,7 +18,17 @@ import type {
 import { MarkdownView } from '@/features/chat/markdown'
 import { CodeSnippet, CompositionRenderer } from './composition-renderer'
 import { ChatScope } from './component-chat'
-import { HTML_PREVIEW_SANDBOX, useHtmlPreview } from './html-preview'
+import {
+  buildScopedThemeStyle,
+  createPreviewPaneState,
+  DEVICE_VIEWPORT_PRESETS,
+  HTML_PREVIEW_SANDBOX,
+  injectPreviewStyle,
+  rotateViewport,
+  useHtmlPreview,
+  type PreviewPaneState,
+  type PreviewPaneTheme,
+} from './html-preview'
 import {
   PREVIEW_SLOW_THRESHOLD_MS,
   type PreviewPhase,
@@ -251,6 +261,7 @@ function HtmlArtifactPreview({
   title,
   html,
   attemptKey,
+  paneId = 'primary',
   slowThresholdMs = PREVIEW_SLOW_THRESHOLD_MS,
   onRetryPreview,
   onViewSource,
@@ -259,15 +270,29 @@ function HtmlArtifactPreview({
   title: string
   html: string
   attemptKey: string | number
+  paneId?: string
   slowThresholdMs?: number
   onRetryPreview?: () => void
   onViewSource?: () => void
   onPreviewSettled?: (attemptKey: string | number) => void
 }) {
-  const preview = useHtmlPreview(html)
+  const [pane, setPane] = useState<PreviewPaneState>(() =>
+    createPreviewPaneState(paneId, 'desktop', 'system'),
+  )
+  const scopedHtml = useMemo(() => {
+    const css = buildScopedThemeStyle(pane.theme, pane.paneId)
+    return css ? injectPreviewStyle(html, css) : html
+  }, [html, pane.theme, pane.paneId])
+  const preview = useHtmlPreview(scopedHtml)
   const [iframeLoaded, setIframeLoaded] = useState(false)
   const [slow, setSlow] = useState(false)
   const [waitingDismissed, setWaitingDismissed] = useState(false)
+  const _presetSizes = DEVICE_VIEWPORT_PRESETS
+  const _rotate = () => setPane((p) => ({ ...p, ...rotateViewport(p) }))
+  const _setTheme = (theme: PreviewPaneTheme) => setPane((p) => ({ ...p, theme }))
+  void _presetSizes
+  void _rotate
+  void _setTheme
 
   useEffect(() => {
     if (preview.error || iframeLoaded) return

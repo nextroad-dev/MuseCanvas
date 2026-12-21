@@ -7,7 +7,7 @@
  * - Reject creates zero new versions.
  */
 import { useMemo, useState } from 'react'
-import { CheckIcon, WarningCircleIcon, XIcon } from '@phosphor-icons/react'
+import { CheckIcon, WarningCircleIcon, XIcon } from '@/components/icons/muse'
 import { buttonClass } from '@/components/ui/button'
 import { SegmentedControl } from '@/components/ui/segmented-control'
 import { iconSize } from '@/components/ui/size'

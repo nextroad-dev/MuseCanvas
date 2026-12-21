@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { BookmarkSimpleIcon, CheckIcon, XIcon } from '@phosphor-icons/react'
+import { BookmarkSimpleIcon, CheckIcon, XIcon } from '@/components/icons/muse'
 import { buttonClass, inputClass } from '@/components/ui/button'
 import { Select, type SelectOption } from '@/components/ui/select'
 import { iconSize } from '@/components/ui/size'

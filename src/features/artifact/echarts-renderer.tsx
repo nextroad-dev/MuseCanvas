@@ -26,7 +26,7 @@ import {
   VisualMapComponent,
 } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
-import { ChartBarIcon, TableIcon } from '@phosphor-icons/react'
+import { ChartBarIcon, TableIcon } from '@/components/icons/muse'
 import { cn } from '@/lib/cn'
 import { iconSize } from '@/components/ui/size'
 import type { ChartSpec } from './spec'

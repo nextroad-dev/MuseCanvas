@@ -34,7 +34,7 @@ All conversations, artifacts, local indexes, and settings remain on your machine
   - `html`: Origin-isolated preview served over a custom application protocol with a dedicated artifact CSP and `sandbox="allow-scripts"` (forbidding `allow-same-origin`, `allow-top-navigation`, `allow-popups`, `allow-forms`, and `allow-downloads`). Scripts and `https` assets work inside the sandbox without any access to app DOM, storage, or IPC.
   - `svg`: Sanitized static sandbox preview (`sandbox=""`, no script execution) with fit-to-window and zoom controls.
   - `chart`: Local on-demand Apache ECharts rendering supporting line, area, bar, stacked bar, pie/donut, scatter, radar, and heatmap charts plus data-table toggling.
-  - `composition`: Constrained JSON composition pages powered by 21 built-in components and a static Phosphor icon allowlist, with no arbitrary JS or JSX execution.
+  - `composition`: Constrained JSON composition pages powered by 21 built-in components and a static MuseCanvas icon allowlist, with no arbitrary JS or JSX execution.
 - **Full Version History & Seamless Editing**:
   - Agent creations and updates automatically append versions; manual source/title edits auto-save after a 1.5s pause or immediately via `Ctrl/Cmd+S` with no-op deduplication and conflict protection.
   - Past versions stay read-only; restoring any version appends a new version preserving full lineage (`agent`/`user` provenance and SHA-256 hashes).
@@ -169,5 +169,6 @@ GitHub Actions CI and release workflows build installers for **Windows x64** (NS
 
 ## Attribution & License
 
+- [Local SVG icons](src/components/icons/muse.tsx) use a 24 × 24 grid, 1.55-unit strokes, round caps and subtle corners. They support static and interactive states without external icon packages.
 - Static SVG model and vendor icons are sourced unmodified from [`@lobehub/icons-static-svg`](https://github.com/lobehub/lobe-icons) (MIT License). All logos remain trademarks of their respective owners — see [src/assets/models/ATTRIBUTION.md](src/assets/models/ATTRIBUTION.md).
 - Licensed under the [Apache License 2.0](LICENSE).

@@ -20,7 +20,7 @@ import {
   WarningCircleIcon,
   WrenchIcon,
   XIcon,
-} from '@phosphor-icons/react'
+} from '@/components/icons/muse'
 import { ArtifactTypeGlyph } from '@/features/artifact/icon-map'
 import { buttonClass, inputClass } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'

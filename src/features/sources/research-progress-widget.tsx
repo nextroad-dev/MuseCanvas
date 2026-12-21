@@ -1,4 +1,4 @@
-import { CaretRightIcon, CheckIcon } from '@phosphor-icons/react'
+import { CaretRightIcon, CheckIcon } from '@/components/icons/muse'
 import { Badge } from '@/components/ui/badge'
 import { buttonClass } from '@/components/ui/button'
 import { iconSize } from '@/components/ui/size'

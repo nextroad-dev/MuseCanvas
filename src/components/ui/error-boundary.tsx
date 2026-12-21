@@ -1,5 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react'
-import { ArrowClockwiseIcon, WarningCircleIcon } from '@phosphor-icons/react'
+import { ArrowClockwiseIcon, WarningCircleIcon } from '@/components/icons/muse'
 import { buttonClass } from '@/components/ui/button'
 import { iconSize } from '@/components/ui/size'
 import { cn } from '@/lib/cn'

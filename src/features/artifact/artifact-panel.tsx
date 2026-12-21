@@ -23,7 +23,7 @@ import {
   UserIcon,
   WarningCircleIcon,
   XIcon,
-} from '@phosphor-icons/react'
+} from '@/components/icons/muse'
 import { cn } from '@/lib/cn'
 import { api } from '@/lib/backend'
 import { DURATION_FAST, EASE_IN, EASE_OUT, TRANSITION_FAST } from '@/lib/motion'

@@ -9,7 +9,7 @@ import {
   PaletteIcon,
   PenNibIcon,
   SparkleIcon,
-} from '@phosphor-icons/react'
+} from '@/components/icons/muse'
 
 export type ProjectIconId =
   | 'folder'

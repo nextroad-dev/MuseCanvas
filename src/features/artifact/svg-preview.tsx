@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { CornersOutIcon, MinusIcon, PlusIcon } from '@phosphor-icons/react'
+import { CornersOutIcon, MinusIcon, PlusIcon } from '@/components/icons/muse'
 import { iconSize } from '@/components/ui/size'
 import { cn } from '@/lib/cn'
 import { sanitizeArtifact } from './sanitize'

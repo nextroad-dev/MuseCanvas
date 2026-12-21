@@ -121,7 +121,7 @@ describe('user message rollback & edit-resend helpers', () => {
     ).toBe(true)
   })
 
-  it('wires both edit and rollback actions onto every user message with ConfirmDialog and Phosphor icons', () => {
+  it('wires both edit and rollback actions onto every user message with ConfirmDialog and Muse icons', () => {
     const chatPane = readFileSync(join(process.cwd(), 'src', 'features', 'chat', 'chat-pane.tsx'), 'utf8')
     expect(chatPane).toContain('ArrowUUpLeftIcon')
     expect(chatPane).toContain('PencilSimpleIcon')

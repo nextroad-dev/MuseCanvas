@@ -122,8 +122,8 @@ describe('task progress status helpers', () => {
 })
 
 describe('TaskProgressCard design & contract invariants', () => {
-  it('uses Phosphor icons, design tokens, and required status/action labels', () => {
-    expect(cardSource).toContain("from '@phosphor-icons/react'")
+  it('uses Muse icons, design tokens, and required status/action labels', () => {
+    expect(cardSource).toContain("from '@/components/icons/muse'")
     expect(cardSource).toContain('CheckCircleIcon')
     expect(cardSource).toContain('CircleIcon')
     expect(cardSource).toContain('XCircleIcon')

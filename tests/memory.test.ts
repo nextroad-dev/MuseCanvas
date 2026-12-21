@@ -85,12 +85,12 @@ describe('memory UI privacy disclosures and design-token guards', () => {
     expect(cardSrc).toContain("proposal.status !== 'pending'")
   })
 
-  test('components use only Phosphor icons, strict TS, and valid design tokens', () => {
+  test('components use only Muse icons, strict TS, and valid design tokens', () => {
     for (const [name, src] of [
       ['memory-settings.tsx', settingsSrc],
       ['memory-proposal-card.tsx', cardSrc],
     ] as const) {
-      expect(src, `${name} should use Phosphor icons`).toContain('@phosphor-icons/react')
+      expect(src, `${name} should use Muse icons`).toContain('@/components/icons/muse')
       expect(src, `${name} should not use lucide-react`).not.toContain('lucide-react')
       expect(src, `${name} should not contain hex colors`).not.toMatch(/#[0-9a-fA-F]{3,8}\b/)
       expect(src, `${name} should not contain ': any'`).not.toMatch(/:\s*any\b/)

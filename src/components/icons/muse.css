@@ -1,0 +1,152 @@
+/* All gestures target a named SVG part. The viewport stays still. */
+@media (prefers-reduced-motion: no-preference) {
+  [data-muse] > [data-part] {
+    transform-box: fill-box;
+    transform-origin: center;
+  }
+  :where(button, a, [role="button"], [role="menuitem"], [role="option"], summary):is(:hover, :focus-visible):not(:disabled, [aria-disabled="true"])
+    [data-muse]:not([data-muse="static"], .animate-spin) > [data-part] {
+    animation: var(--part-motion, none) 480ms cubic-bezier(.37,0,.24,1) var(--part-delay, 0ms);
+  }
+  [data-muse]:not([data-muse="static"]) > :is([data-part="trace"], [data-part="tick"], [data-part="thread"], [data-part="sweep"]) {
+    stroke-dasharray: 1 1;
+    stroke-dashoffset: 0;
+  }
+  [data-muse] > :is([data-part="bar"], [data-part="wave"], [data-part="dot"], [data-part="write"], [data-part="blink"], [data-part="twinkle"], [data-part="tick"]) {
+    &:nth-child(2) { --part-delay: 36ms; }
+    &:nth-child(3) { --part-delay: 72ms; }
+    &:nth-child(4) { --part-delay: 108ms; }
+    &:nth-child(5) { --part-delay: 144ms; }
+  }
+  [data-muse] > [data-part="blink"] { --part-motion: muse-blink; }
+  [data-muse] > [data-part="smile"] { --part-motion: muse-smile; transform-origin: center top; }
+  [data-muse] > [data-part="trace"] { --part-motion: muse-trace; }
+  [data-muse] > [data-part="write"] { --part-motion: muse-write; transform-origin: left; }
+  [data-muse] > [data-part="pen"] { --part-motion: muse-pen; transform-origin: bottom left; }
+  [data-muse] > [data-part="wave"] { --part-motion: muse-wave; }
+  [data-muse] > [data-part="meridian"] { --part-motion: muse-meridian; }
+  [data-muse] > [data-part="latitude"] { --part-motion: muse-latitude; }
+  [data-muse] > [data-part="dialA"] { --part-motion: muse-dialA; }
+  [data-muse] > [data-part="dialB"] { --part-motion: muse-dialB; }
+  [data-muse] > [data-part="scan"] { --part-motion: muse-scan; transform-box: view-box; transform-origin: 10.5px 10.5px; }
+  [data-muse] > [data-part="lid"] { --part-motion: muse-lid; transform-origin: left bottom; }
+  [data-muse] > [data-part="collapse"] { --part-motion: muse-collapse; transform-origin: bottom; }
+  [data-muse] > [data-part="duplicate"] { --part-motion: muse-duplicate; transform-origin: bottom right; }
+  [data-muse] > [data-part="thread"] { --part-motion: muse-thread; }
+  [data-muse] > [data-part="receive"] { --part-motion: muse-receive; transform-origin: bottom; }
+  [data-muse] > [data-part="partition"] { --part-motion: muse-partition; }
+  [data-muse] > [data-part="tile"] { --part-motion: muse-tile; }
+  [data-muse] > [data-part="openLeft"] { --part-motion: muse-openLeft; }
+  [data-muse] > [data-part="openRight"] { --part-motion: muse-openRight; }
+  [data-muse] > [data-part="layerTop"] { --part-motion: muse-layerTop; }
+  [data-muse] > [data-part="layerBase"] { --part-motion: muse-layerBase; }
+  [data-muse] > [data-part="bloom"] { --part-motion: muse-bloom; }
+  [data-muse] > [data-part="twinkle"] { --part-motion: muse-twinkle; }
+  [data-muse] > [data-part="round"] { --part-motion: muse-round; }
+  [data-muse] > [data-part="dot"] { --part-motion: muse-dot; }
+  [data-muse] > [data-part="flap"] { --part-motion: muse-flap; transform-origin: bottom left; }
+  [data-muse] > [data-part="launch"] { --part-motion: muse-launch; transform-origin: top; }
+  [data-muse] > [data-part="foldX"] { --part-motion: muse-foldX; transform-origin: top; }
+  [data-muse] > [data-part="foldY"] { --part-motion: muse-foldY; }
+  [data-muse] > [data-part="sweep"] { --part-motion: muse-sweep; }
+  [data-muse] > [data-part="tick"] { --part-motion: muse-tick; }
+  [data-muse] > [data-part="unfold"] { --part-motion: muse-unfold; transform-origin: bottom; }
+  [data-muse] > [data-part="bar"] { --part-motion: muse-bar; transform-origin: bottom; }
+  [data-muse] > [data-part="alert"] { --part-motion: muse-alert; transform-origin: top; }
+  [data-muse] > [data-part="hand"] { --part-motion: muse-hand; transform-origin: bottom; }
+  [data-muse] > [data-part="hour"] { --part-motion: muse-hour; transform-origin: top left; }
+  [data-muse] > [data-part="rewind"] { --part-motion: muse-rewind; transform-origin: bottom; }
+  [data-muse] > [data-part="needle"] { --part-motion: muse-needle; transform-origin: bottom left; }
+  [data-muse] > [data-part="sand"] { --part-motion: muse-sand; }
+  [data-muse] > [data-part="page"] { --part-motion: muse-page; transform-origin: left; }
+  [data-muse] > [data-part="sector"] { --part-motion: muse-sector; transform-origin: bottom left; }
+  [data-muse] > [data-part="cursor"] { --part-motion: muse-cursor; }
+  [data-muse] > [data-part="coin"] { --part-motion: muse-coin; }
+  [data-muse] > [data-part="compass"] { --part-motion: muse-compass; }
+  [data-muse] > [data-part="flame"] { --part-motion: muse-flame; transform-origin: bottom; }
+  [data-muse] > [data-part="flag"] { --part-motion: muse-flag; transform-origin: left; }
+  [data-muse] > [data-part="liquid"] { --part-motion: muse-liquid; }
+  [data-muse] > [data-part="bubble"] { --part-motion: muse-bubble; }
+  [data-muse] > [data-part="sunrise"] { --part-motion: muse-sunrise; }
+  [data-muse] > [data-part="unlock"] { --part-motion: muse-unlock; transform-origin: bottom left; }
+  [data-muse] > [data-part="ping"] { --part-motion: muse-ping; }
+  [data-muse] > [data-part="sound"] { --part-motion: muse-sound; }
+  [data-muse] > [data-part="eclipse"] { --part-motion: muse-eclipse; }
+  [data-muse] > [data-part="exit"] { --part-motion: muse-exit; transform-origin: left; }
+  [data-muse] > [data-part="rays"] { --part-motion: muse-rays; }
+  [data-muse] > [data-part="latch"] { --part-motion: muse-latch; transform-origin: right; }
+  [data-muse] > [data-part="jaw"] { --part-motion: muse-jaw; transform-origin: left top; }
+
+  [data-muse] > [data-part="facet"] { --part-motion: muse-facet; }
+
+  /* A running task owns its motion even if the pointer stays on the control. */
+  .muse-thinking-active [data-muse="Thinking"] > [data-part="wave"]:nth-child(n) {
+    animation: muse-wave 1280ms ease-in-out var(--part-delay, 0ms) infinite alternate;
+  }
+  .muse-searching [data-muse="Globe"] > [data-part="meridian"]:nth-child(n) {
+    animation: muse-meridian 1.85s ease-in-out infinite;
+  }
+  .muse-search-toggle [data-muse="Globe"] > [data-part="meridian"]:nth-child(n) {
+    animation: muse-meridian 560ms ease-in-out;
+  }
+}
+
+@keyframes muse-blink { 48% { transform: scaleY(.08); } }
+@keyframes muse-smile { 48% { transform: scaleY(1.5); } }
+@keyframes muse-trace { from { stroke-dasharray: 1 1; stroke-dashoffset: .86; } }
+@keyframes muse-write { from { transform: scaleX(.12); } }
+@keyframes muse-pen { 48% { transform: rotate(-12deg); } }
+@keyframes muse-wave { 48% { transform: scaleY(.32); } }
+@keyframes muse-meridian { 48% { transform: scaleX(.1); } }
+@keyframes muse-latitude { 48% { transform: scaleY(-.7); } }
+@keyframes muse-dialA { 48% { transform: translateX(3px); } }
+@keyframes muse-dialB { 48% { transform: translateX(-3px); } }
+@keyframes muse-scan { 48% { transform: rotate(135deg); } }
+@keyframes muse-lid { 48% { transform: rotate(-11deg); } }
+@keyframes muse-collapse { 48% { transform: scaleY(.15); } }
+@keyframes muse-duplicate { 48% { transform: translate(2.5px,2.5px) scale(.92); } }
+@keyframes muse-thread { from { stroke-dasharray: 1 1; stroke-dashoffset: -.72; } }
+@keyframes muse-receive { 48% { transform: scaleY(.55); } }
+@keyframes muse-partition { 48% { transform: translateX(3px); } }
+@keyframes muse-tile { 48% { transform: rotate(90deg); } }
+@keyframes muse-openLeft { 48% { transform: translateX(-1.5px); } }
+@keyframes muse-openRight { 48% { transform: translateX(1.5px); } }
+@keyframes muse-layerTop { 48% { transform: translateY(-1.2px) scaleX(.92); } }
+@keyframes muse-layerBase { 48% { transform: translateY(1.2px) scaleX(1.04); } }
+@keyframes muse-bloom { 48% { transform: scaleX(.68) scaleY(1.08); } }
+@keyframes muse-twinkle { 48% { transform: rotate(75deg) scale(.48); } }
+@keyframes muse-round { 48% { d: path("M11 5H13q6 0 6 6V13q0 6-6 6H11q-6 0-6-6V11q0-6 6-6Z"); } }
+@keyframes muse-dot { 48% { transform: scale(.5); opacity: .42; } }
+@keyframes muse-flap { 48% { transform: skewX(-9deg) scaleY(.64); } }
+@keyframes muse-launch { 48% { transform: scaleY(.5); } }
+@keyframes muse-foldX { 48% { transform: scaleX(.63); } }
+@keyframes muse-foldY { 48% { transform: scaleY(.6); } }
+@keyframes muse-sweep { from { stroke-dasharray: 1 1; stroke-dashoffset: .5; } }
+@keyframes muse-tick { from { stroke-dasharray: 1 1; stroke-dashoffset: .97; } }
+@keyframes muse-unfold { from { transform: scaleY(.15); } }
+@keyframes muse-bar { 48% { transform: scaleY(.28); } }
+@keyframes muse-alert { 48% { transform: scaleY(.45); } }
+@keyframes muse-hand { 48% { transform: rotate(105deg); } }
+@keyframes muse-hour { 48% { transform: rotate(22deg); } }
+@keyframes muse-rewind { 48% { transform: rotate(-120deg); } }
+@keyframes muse-needle { 48% { transform: rotate(-50deg); } }
+@keyframes muse-sand { 48% { transform: scaleX(.1) translateY(5px); } }
+@keyframes muse-page { 48% { transform: scaleX(-.85); } }
+@keyframes muse-sector { 48% { transform: rotate(-32deg); } }
+@keyframes muse-cursor { 48% { opacity: 0; } }
+@keyframes muse-coin { 48% { transform: scaleX(.14); } }
+@keyframes muse-compass { 48% { transform: rotate(-60deg); } }
+@keyframes muse-flame { 48% { transform: scale(.5, .63) rotate(8deg); } }
+@keyframes muse-flag { 48% { transform: skewY(-9deg) scaleX(.85); } }
+@keyframes muse-liquid { 48% { transform: rotate(14deg); } }
+@keyframes muse-bubble { 48% { transform: translateY(-5px) scale(1.6); opacity: .35; } }
+@keyframes muse-sunrise { 48% { transform: translateY(2px) scale(.7); } }
+@keyframes muse-unlock { 48% { transform: rotate(-28deg); } }
+@keyframes muse-ping { 48% { transform: scale(1.5); opacity: .35; } }
+@keyframes muse-sound { 48% { transform: scale(1.3); opacity: .35; } }
+@keyframes muse-eclipse { 48% { transform: rotate(-32deg); } }
+@keyframes muse-exit { 48% { transform: scaleX(.55); } }
+@keyframes muse-rays { 48% { transform: rotate(45deg); } }
+@keyframes muse-latch { 48% { transform: scaleX(.4); } }
+@keyframes muse-jaw { 48% { transform: rotate(15deg); } }
+@keyframes muse-facet { 48% { d: path("M3 7 12 10l9-3M12 10v12"); } }

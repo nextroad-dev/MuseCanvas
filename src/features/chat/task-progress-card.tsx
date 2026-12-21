@@ -6,7 +6,7 @@ import {
   PauseCircleIcon,
   XCircleIcon,
   XIcon,
-} from '@phosphor-icons/react'
+} from '@/components/icons/muse'
 import { AnimatedDisclosure } from '@/components/ui/motion-primitives'
 import { cn } from '@/lib/cn'
 import type { ConversationTask, TaskProgressStep, TaskStepStatus } from '@/lib/contract'

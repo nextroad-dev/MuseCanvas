@@ -5,7 +5,7 @@
  * heavy card-on-card nesting, and adapts grids to pane width via CSS container queries.
  */
 import { createContext, lazy, Suspense, useContext, useState } from 'react'
-import { CheckIcon, CopyIcon } from '@phosphor-icons/react'
+import { CheckIcon, CopyIcon } from '@/components/icons/muse'
 import { cn } from '@/lib/cn'
 import { iconSize } from '@/components/ui/size'
 import { MarkdownView } from '@/features/chat/markdown'

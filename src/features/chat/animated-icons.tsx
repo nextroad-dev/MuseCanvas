@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import { motion, useReducedMotion } from 'motion/react'
-import { GlobeIcon, LightbulbIcon } from '@phosphor-icons/react'
+import { GlobeIcon, ThinkingIcon } from '@/components/icons/muse'
 import { iconSize } from '@/components/ui/size'
 import { cn } from '@/lib/cn'
 import type { ThinkingOption } from '@/lib/contract'
-import { EASE_OUT, SPRING_SNAPPY } from '@/lib/motion'
+import { SPRING_SNAPPY } from '@/lib/motion'
 
 export type ThinkingIntensity = 0 | 1 | 2 | 3 | 4
 
@@ -60,7 +60,7 @@ export interface AnimatedThinkingBulbProps {
 }
 
 /**
- * Lightbulb icon that lights up with a warm semantic halo during active thinking
+ * Thinking waveform that lights up with a warm semantic halo during active thinking
  * and scales its luminance, weight, and glow with the selected thinking intensity.
  */
 export function AnimatedThinkingBulb({
@@ -120,10 +120,10 @@ export function AnimatedThinkingBulb({
           className={cn(
             'inline-flex items-center justify-center transition-colors',
             colorClass,
-            active && !reducedMotion && 'animate-pulse',
+            active && !reducedMotion && 'muse-thinking-active',
           )}
         >
-          <LightbulbIcon weight="regular" className={iconSize[size]} aria-hidden="true" />
+          <ThinkingIcon weight="regular" className={iconSize[size]} aria-hidden="true" />
         </span>
       </motion.span>
     </span>
@@ -131,7 +131,7 @@ export function AnimatedThinkingBulb({
 }
 
 export interface AnimatedGlobeIconProps {
-  /** Incremented on every click to spin the globe one full 360° revolution. */
+  /** Incremented on every click to restart the meridian sweep. */
   spinCount: number
   /** Whether web search is enabled and usable. */
   active: boolean
@@ -141,10 +141,7 @@ export interface AnimatedGlobeIconProps {
   className?: string
 }
 
-/**
- * Globe icon that spins 360° smoothly on every toggle click and gently orbits
- * while an active web search is in progress.
- */
+/** Keep the globe outline stationary while the meridian rotates. */
 export function AnimatedGlobeIcon({
   spinCount,
   active,
@@ -152,22 +149,17 @@ export function AnimatedGlobeIcon({
   size = 'sm',
   className,
 }: AnimatedGlobeIconProps) {
-  const reducedMotion = useReducedMotion()
-
   return (
-    <motion.span
-      animate={{ rotate: reducedMotion ? 0 : spinCount * 360 }}
-      transition={{ duration: 0.48, ease: EASE_OUT }}
-      className={cn('inline-flex items-center justify-center', className)}
+    <span
+      key={spinCount}
+      className={cn(
+        'inline-flex items-center justify-center',
+        searching ? 'muse-searching' : spinCount > 0 && 'muse-search-toggle',
+        className,
+      )}
       aria-hidden="true"
     >
-      <span className={cn('inline-flex items-center justify-center', searching && !reducedMotion && 'motion-globe-orbit')}>
-        <GlobeIcon
-          weight={active ? 'duotone' : 'regular'}
-          className={iconSize[size]}
-          aria-hidden="true"
-        />
-      </span>
-    </motion.span>
+      <GlobeIcon weight={active ? 'duotone' : 'regular'} className={iconSize[size]} />
+    </span>
   )
 }

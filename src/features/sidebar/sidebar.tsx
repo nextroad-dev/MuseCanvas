@@ -5,14 +5,14 @@ import {
   ChatCircleIcon,
   ChatTextIcon,
   DotsThreeIcon,
-  FolderSimpleIcon,
+  SquaresFourIcon,
   GearSixIcon,
   MagnifyingGlassIcon,
   PaletteIcon,
   PencilSimpleIcon,
-  PlusIcon,
+  NewChatIcon,
   TrashIcon,
-} from '@phosphor-icons/react'
+} from '@/components/icons/muse'
 import { buttonClass, inputClass } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { Field } from '@/components/ui/field'
@@ -100,7 +100,7 @@ export function Sidebar({
             title="新建会话 (Ctrl+N)"
             className={cn(buttonClass('primary', 'sm'), 'px-0', controlSquare.sm)}
           >
-            <PlusIcon weight="bold" className={iconSize.sm} aria-hidden="true" />
+            <NewChatIcon weight="bold" className={iconSize.sm} aria-hidden="true" />
           </button>
         ) : (
           <button
@@ -114,7 +114,7 @@ export function Sidebar({
             )}
           >
             <span className="inline-flex items-center gap-2">
-              <PlusIcon weight="bold" className={iconSize.xs} aria-hidden="true" />
+              <NewChatIcon weight="bold" className={iconSize.xs} aria-hidden="true" />
               新建会话
             </span>
             <kbd className="kbd-hint">Ctrl+N</kbd>
@@ -128,7 +128,7 @@ export function Sidebar({
             [
               { id: 'search' as const, label: '搜索', icon: MagnifyingGlassIcon },
               { id: 'library' as const, label: '作品库', icon: PaletteIcon },
-              { id: 'projects' as const, label: '项目', icon: FolderSimpleIcon },
+              { id: 'projects' as const, label: '项目', icon: SquaresFourIcon },
             ] as const
           ).map((item) => {
             const Icon = item.icon
@@ -505,7 +505,7 @@ function ConversationActionMenu({
               onClick={() => onMoveProject(current.conversation)}
               className={cn(MENU_OPTION_BASE, 'hover:bg-tonal-hover')}
             >
-              <FolderSimpleIcon className={iconSize.sm} aria-hidden="true" />
+              <SquaresFourIcon className={iconSize.sm} aria-hidden="true" />
               <span>移入项目…</span>
             </button>
           )}

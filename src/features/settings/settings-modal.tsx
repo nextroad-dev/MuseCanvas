@@ -8,7 +8,7 @@ import {
   PlugIcon,
   SlidersHorizontalIcon,
   XIcon,
-} from '@phosphor-icons/react'
+} from '@/components/icons/muse'
 import { buttonClass } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { AnimatedModalShell } from '@/components/ui/motion-primitives'

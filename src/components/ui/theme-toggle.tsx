@@ -1,6 +1,6 @@
 import { useCallback } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
-import { MoonIcon as Moon, SunIcon as Sun } from '@phosphor-icons/react'
+import { MoonIcon as Moon, SunIcon as Sun } from '@/components/icons/muse'
 import { resolveEffectiveTheme, updateAppearance, useAppearance } from '@/lib/appearance'
 import { cn } from '@/lib/cn'
 import { TRANSITION_FAST } from '@/lib/motion'

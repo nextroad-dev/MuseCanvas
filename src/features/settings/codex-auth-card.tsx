@@ -8,7 +8,7 @@ import {
   CircleNotchIcon,
   CopyIcon,
   SignOutIcon,
-} from '@phosphor-icons/react'
+} from '@/components/icons/muse'
 import { Badge } from '@/components/ui/badge'
 import { buttonClass, inputClass } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'

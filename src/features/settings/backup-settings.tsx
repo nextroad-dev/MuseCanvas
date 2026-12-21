@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { CaretRightIcon } from '@phosphor-icons/react'
+import { CaretRightIcon } from '@/components/icons/muse'
 import { buttonClass, inputClass } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { PreferenceRow } from '@/components/ui/preference-row'

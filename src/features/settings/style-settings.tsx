@@ -10,7 +10,7 @@ import {
   PlusIcon,
   TrashIcon,
   XIcon,
-} from '@phosphor-icons/react'
+} from '@/components/icons/muse'
 import { buttonClass, inputClass } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { Field } from '@/components/ui/field'

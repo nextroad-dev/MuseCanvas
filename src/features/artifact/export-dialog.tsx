@@ -9,7 +9,7 @@
  */
 import { useEffect, useRef, useState } from 'react'
 import { motion } from 'motion/react'
-import { DownloadSimpleIcon, ShieldCheckIcon, WarningCircleIcon, XIcon } from '@phosphor-icons/react'
+import { DownloadSimpleIcon, ShieldCheckIcon, WarningCircleIcon, XIcon } from '@/components/icons/muse'
 import { cn } from '@/lib/cn'
 import { dialogPanelVariants } from '@/lib/motion'
 import { buttonClass, inputClass } from '@/components/ui/button'

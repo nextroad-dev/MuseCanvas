@@ -3,22 +3,21 @@
  *
  * Model icons are stored locally under `src/assets/models/` (sourced unmodified
  * from `@lobehub/icons-static-svg`, MIT License; see `src/assets/models/ATTRIBUTION.md`).
- * Provider-only icons are selectively imported from `@lobehub/icons-static-svg`
- * so Vite tree-shakes unused icons and never bundles the full icon catalog.
+ * Provider-only originals are stored in src/assets/providers/.
  */
-import { CubeIcon, SparkleIcon } from '@phosphor-icons/react'
-import anthropicMono from '@lobehub/icons-static-svg/icons/anthropic.svg'
-import lmstudioMono from '@lobehub/icons-static-svg/icons/lmstudio.svg'
-import moonshotMono from '@lobehub/icons-static-svg/icons/moonshot.svg'
-import ollamaMono from '@lobehub/icons-static-svg/icons/ollama.svg'
-import openrouterColor from '@lobehub/icons-static-svg/icons/openrouter-color.svg'
-import openrouterMono from '@lobehub/icons-static-svg/icons/openrouter.svg'
-import siliconcloudColor from '@lobehub/icons-static-svg/icons/siliconcloud-color.svg'
-import siliconcloudMono from '@lobehub/icons-static-svg/icons/siliconcloud.svg'
-import volcengineColor from '@lobehub/icons-static-svg/icons/volcengine-color.svg'
-import volcengineMono from '@lobehub/icons-static-svg/icons/volcengine.svg'
-import zhipuColor from '@lobehub/icons-static-svg/icons/zhipu-color.svg'
-import zhipuMono from '@lobehub/icons-static-svg/icons/zhipu.svg'
+import { CubeIcon, SparkleIcon } from '@/components/icons/muse'
+import anthropicMono from '@/assets/providers/anthropic.svg'
+import lmstudioMono from '@/assets/providers/lmstudio.svg'
+import moonshotMono from '@/assets/providers/moonshot.svg'
+import ollamaMono from '@/assets/providers/ollama.svg'
+import openrouterColor from '@/assets/providers/openrouter-color.svg'
+import openrouterMono from '@/assets/providers/openrouter.svg'
+import siliconcloudColor from '@/assets/providers/siliconcloud-color.svg'
+import siliconcloudMono from '@/assets/providers/siliconcloud.svg'
+import volcengineColor from '@/assets/providers/volcengine-color.svg'
+import volcengineMono from '@/assets/providers/volcengine.svg'
+import zhipuColor from '@/assets/providers/zhipu-color.svg'
+import zhipuMono from '@/assets/providers/zhipu.svg'
 
 import ai21Mono from '@/assets/models/ai21.svg'
 import baichuanColor from '@/assets/models/baichuan-color.svg'

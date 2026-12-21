@@ -1,5 +1,5 @@
 import { useSessionMemory } from '@/features/chat/smart-memory'
-import { DetectiveIcon } from '@phosphor-icons/react'
+import { DetectiveIcon } from '@/components/icons/muse'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   CopySimpleIcon,
@@ -9,7 +9,7 @@ import {
   SquareIcon,
   SquaresFourIcon,
   XIcon,
-} from '@phosphor-icons/react'
+} from '@/components/icons/muse'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { AnimatedPopoverMenu } from '@/components/ui/motion-primitives'
 import { FLOATING_MENU_PANEL, MENU_OPTION_BASE } from '@/components/ui/selection-classes'
@@ -206,13 +206,15 @@ export function Titlebar({
 
       {/* Center: current session title + lightweight menu with generous drag space */}
       <div data-tauri-drag-region className="flex h-full min-w-0 flex-1 items-center justify-center gap-2 px-4 pt-(--workspace-top-gap)">
-        <span
-          data-tauri-drag-region
-          className="pointer-events-none max-w-md truncate text-xs font-medium text-foreground/85"
-          title={title}
-        >
-          {title}
-        </span>
+        {title && (
+          <span
+            data-tauri-drag-region
+            className="pointer-events-none max-w-md truncate text-xs font-medium text-foreground/85"
+            title={title}
+          >
+            {title}
+          </span>
+        )}
         {privacy.hidden && (
           <span className="inline-flex shrink-0 items-center" title="无痕会话，不读取或写入长期记忆">
             <DetectiveIcon aria-label="无痕会话" className={iconSize.sm} />

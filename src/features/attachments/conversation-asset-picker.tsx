@@ -9,7 +9,7 @@ import {
   Image as ImageIcon,
   Prohibit,
   WarningCircle,
-} from '@phosphor-icons/react'
+} from '@/components/icons/muse'
 import { Badge } from '@/components/ui/badge'
 import { buttonClass } from '@/components/ui/button'
 import { iconSize } from '@/components/ui/size'

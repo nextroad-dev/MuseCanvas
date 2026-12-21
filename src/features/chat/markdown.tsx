@@ -1,7 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import Markdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { CheckIcon, CopyIcon } from '@phosphor-icons/react'
+import { CheckIcon, CopyIcon } from '@/components/icons/muse'
 import { CitationBadge } from '@/features/sources/citation-badge'
 import { cn } from '@/lib/cn'
 import type { SourceBindingView } from '@/lib/contract'

@@ -7,7 +7,7 @@ import {
   PlusIcon,
   SlidersHorizontalIcon,
   TrashIcon,
-} from '@phosphor-icons/react'
+} from '@/components/icons/muse'
 import { ModelIcon, ProviderIcon } from '@/components/icons/provider-icon'
 import { Badge, type BadgeVariant } from '@/components/ui/badge'
 import { buttonClass, inputClass } from '@/components/ui/button'

@@ -7,7 +7,7 @@
  * inside `sandbox=""`.
  */
 import { lazy, Suspense, useMemo } from 'react'
-import { PencilSimpleIcon } from '@phosphor-icons/react'
+import { PencilSimpleIcon } from '@/components/icons/muse'
 import { iconSize } from '@/components/ui/size'
 import type {
   ArtifactDocument,

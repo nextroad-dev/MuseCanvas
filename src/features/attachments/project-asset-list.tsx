@@ -1,4 +1,4 @@
-import { Eye, FileText, Trash, Warning } from '@phosphor-icons/react'
+import { Eye, FileText, Trash, Warning } from '@/components/icons/muse'
 import { Badge } from '@/components/ui/badge'
 import { buttonClass } from '@/components/ui/button'
 import { controlSquare, iconSize } from '@/components/ui/size'

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import { BrainIcon, ArrowUUpLeftIcon } from '@phosphor-icons/react'
+import { BrainIcon, ArrowUUpLeftIcon } from '@/components/icons/muse'
 import { listen } from '@tauri-apps/api/event'
 import { api, usingMock } from '@/lib/backend'
 import { createConversation, openSettings, useStore } from '@/state/store'

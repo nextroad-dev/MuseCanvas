@@ -9,7 +9,7 @@
  */
 import { useEffect, useMemo, useState } from 'react'
 import { motion } from 'motion/react'
-import { ArrowCounterClockwiseIcon, ColumnsIcon, SwapIcon, XIcon } from '@phosphor-icons/react'
+import { ArrowCounterClockwiseIcon, ColumnsIcon, SwapIcon, XIcon } from '@/components/icons/muse'
 import { cn } from '@/lib/cn'
 import { dialogPanelVariants } from '@/lib/motion'
 import { buttonClass } from '@/components/ui/button'

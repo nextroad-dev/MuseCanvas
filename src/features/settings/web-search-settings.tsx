@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { CircleNotchIcon, PlusIcon, TrashIcon } from '@phosphor-icons/react'
+import { CircleNotchIcon, PlusIcon, TrashIcon } from '@/components/icons/muse'
 import { Badge } from '@/components/ui/badge'
 import { buttonClass, inputClass } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'

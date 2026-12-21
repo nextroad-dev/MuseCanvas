@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { motion } from 'motion/react'
-import { CopyIcon } from '@phosphor-icons/react'
+import { CopyIcon } from '@/components/icons/muse'
 import { buttonClass } from '@/components/ui/button'
 import { Field } from '@/components/ui/field'
 import { AnimatedModalShell } from '@/components/ui/motion-primitives'

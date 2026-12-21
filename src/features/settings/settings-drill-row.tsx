@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { CaretRightIcon } from '@phosphor-icons/react'
+import { CaretRightIcon } from '@/components/icons/muse'
 import { cn } from '@/lib/cn'
 import { iconSize } from '@/components/ui/size'
 

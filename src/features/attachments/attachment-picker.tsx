@@ -12,13 +12,13 @@ import {
   FileCsv,
   FileDoc,
   FilePdf,
-  FilePlusIcon,
+  PaperclipIcon,
   FileText,
   FileXls,
   Image as ImageIcon,
   WarningCircle,
   X,
-} from '@phosphor-icons/react'
+} from '@/components/icons/muse'
 import { Badge } from '@/components/ui/badge'
 import { buttonClass } from '@/components/ui/button'
 import { controlSquare, iconSize } from '@/components/ui/size'
@@ -118,7 +118,7 @@ export function AttachmentPickerButton({
             : cn(buttonClass('ghost', 'sm'), controlSquare.sm, 'px-0', className)
         }
       >
-        <FilePlusIcon className={iconSize.sm} aria-hidden="true" />
+        <PaperclipIcon className={iconSize.sm} aria-hidden="true" />
       </button>
     </>
   )

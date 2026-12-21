@@ -34,7 +34,7 @@
   - `html`：通过应用自定义协议在独立来源中运行，配合作品专用 CSP 与 `sandbox="allow-scripts"`（禁止 `allow-same-origin`、`allow-top-navigation`、`allow-popups`、`allow-forms`、`allow-downloads`），允许执行脚本与 `https` 外链，同时严格隔绝应用 DOM、存储与 IPC。
   - `svg`：净化后的静态隔离预览（`sandbox=""`，禁止脚本执行），支持适应窗口与缩放。
   - `chart`：本地按需加载 Apache ECharts，支持折线、面积、柱状、堆叠柱状、饼/环、散点、雷达、热力图以及数据表切换。
-  - `composition`：受限 JSON 组合页面，内置 21 种布局/内容组件与静态 Phosphor 图标白名单，禁止任意脚本或 JSX 执行。
+  - `composition`：受限 JSON 组合页面，内置 21 种布局/内容组件与静态 MuseCanvas 图标白名单，禁止任意脚本或 JSX 执行。
 - **完整版本链与无缝编辑**：
   - Agent 创建或更新作品时自动生成新版本；用户编辑源码或标题支持停顿 1.5 秒自动保存与 `Ctrl/Cmd+S` 立即保存，具备无变化去重与版本冲突保护。
   - 历史版本只读可追溯，恢复历史版本时生成新版本并保留完整演进链路（含 `agent`/`user` 来源与 SHA-256 校验）。
@@ -169,5 +169,6 @@ bun run app:build
 
 ## 图标署名与开源协议
 
+- 功能图标采用[本地微圆角 SVG 组件](src/components/icons/muse.tsx)，24 × 24 画布、1.55 线宽、圆端点，支持静态与交互反馈。详见[绘制与动效规范](src/components/icons/README.md)。不依赖外部图标包。
 - 模型与厂商静态 SVG 图标未经修改地引用自 [`@lobehub/icons-static-svg`](https://github.com/lobehub/lobe-icons)（MIT License），相关商标归各权利方所有，详见 [src/assets/models/ATTRIBUTION.md](src/assets/models/ATTRIBUTION.md)。
 - 本项目基于 [Apache License 2.0](LICENSE) 开源。

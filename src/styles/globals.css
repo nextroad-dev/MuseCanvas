@@ -200,7 +200,9 @@
   --control-xs: 26px;
   --control-composer: 28px;
   --control-sm: 34px;
+  --control-toolbar: 36px;
   --control-md: 40px;
+  --control-search: 44px;
   --control-lg: 46px;
   --control-xl: 52px;
 
@@ -231,6 +233,8 @@
 
   /* `max-w-*` / `w-*` sizes generated from --container-* */
   --container-content: 1200px;
+  --container-workspace-wide: 980px;
+  --container-workspace-search: 840px;
   --container-form: 600px;
   --container-reading: 760px;
   --container-sidebar: 260px;
@@ -996,12 +1000,6 @@ textarea,
   }
 }
 
-/* Active web search globe slow orbit. */
-@keyframes mc-globe-orbit {
-  to {
-    transform: rotate(360deg);
-  }
-}
 
 /* Composer streaming border chromatic flow (Houdini @property for seamless corner interpolation). */
 @property --composer-border-angle {
@@ -1172,6 +1170,22 @@ textarea,
     transition-timing-function: var(--ease-standard);
   }
 
+  /* Row-level secondary actions: hidden at rest, revealed smoothly on row hover or keyboard focus. */
+  .row-hover-actions {
+    opacity: 0;
+    pointer-events: none;
+    transition-property: opacity;
+    transition-duration: var(--motion-fast);
+    transition-timing-function: var(--ease-standard);
+  }
+  .group:hover .row-hover-actions,
+  .group:focus-within .row-hover-actions,
+  .row-hover-actions:focus-within,
+  .row-hover-actions[data-visible='true'] {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
   /* Loading skeleton. Base state is the static, visible placeholder; the
      animation only moves the highlight, so reduced motion keeps a legible box. */
   .motion-shimmer {
@@ -1254,12 +1268,6 @@ textarea,
     animation-iteration-count: infinite;
   }
 
-  .motion-globe-orbit {
-    animation-name: mc-globe-orbit;
-    animation-duration: 2.4s;
-    animation-timing-function: linear;
-    animation-iteration-count: infinite;
-  }
 
   /* Dialog lifecycle: `.motion-fade-in` / `.motion-fade-out` go on the scrim,
      the pair below on the panel. */
@@ -1317,8 +1325,10 @@ textarea,
 
   /* On touch-first devices, actions must be discoverable without a hover state. */
   @media (hover: none), (pointer: coarse) {
-    .media-tile-actions {
+    .media-tile-actions,
+    .row-hover-actions {
       opacity: 1;
+      pointer-events: auto;
     }
   }
 }

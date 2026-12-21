@@ -5,8 +5,8 @@ import { dirname, join, relative, sep } from 'node:path'
 /**
  * Icon policy guard.
  *
- * - Functional UI icons must come from the agreed icon library (`@phosphor-icons/react`).
- * - Hand-drawn inline `<svg>` markup is only allowed in `src/components/brand-icons.tsx`,
+ * - Functional UI icons must come from the agreed icon library (`@/components/icons/muse`).
+ * - Hand-drawn inline `<svg>` markup is restricted to the Muse glyph module and brand module,
  *   which holds the GitHub / Google brand marks (official brand resources must not be
  *   recolored or swapped for a library icon).
  * - Vendor / model icons come from the static lobehub assets behind
@@ -15,13 +15,13 @@ import { dirname, join, relative, sep } from 'node:path'
 
 const SRC_DIR = join(process.cwd(), 'src')
 
-const HAND_DRAWN_SVG_ALLOWLIST = new Set(['components/brand-icons.tsx'])
+const HAND_DRAWN_SVG_ALLOWLIST = new Set(['components/brand-icons.tsx', 'components/icons/muse.tsx'])
 
 /** JSX-shaped `<svg …>` / `<svg>` markup (regex and string literals do not match). */
 const JSX_SVG_PATTERN = /<svg(\s+[A-Za-z][A-Za-z0-9-]*\s*=|\s*\/?>)/
 
 const APPROVED_ICON_MODULES = new Set([
-  '@phosphor-icons/react',
+  '@/components/icons/muse',
   '@/components/brand-icons',
   '@/components/icons/provider-icon',
   '@/features/artifact/icon-map',
@@ -30,6 +30,8 @@ const APPROVED_ICON_MODULES = new Set([
 ])
 
 const FORBIDDEN_ICON_PACKAGES = [
+  '@phosphor-icons/react',
+  '@lobehub/icons-static-svg',
   'lucide-react',
   'react-icons',
   '@heroicons/react',
@@ -84,11 +86,51 @@ function resolveModule(file: SourceFile, module: string): string {
 }
 
 describe('icon library policy', () => {
+  it('keeps external icon packages and their subpaths out of the app', () => {
+    const manifest = readFileSync(join(SRC_DIR, '..', 'package.json'), 'utf8')
+    const lock = readFileSync(join(SRC_DIR, '..', 'bun.lock'), 'utf8')
+    for (const pkg of ['@phosphor-icons/react', '@lobehub/icons-static-svg']) {
+      expect(manifest).not.toContain(pkg)
+      expect(lock).not.toContain(pkg)
+      for (const file of sources) {
+        expect(file.content).not.toMatch(new RegExp('[\\"\\x27]' + pkg + '(?:/|[\\"\\x27])'))
+      }
+    }
+  })
+
+  it('preserves the v5 outlines and offers static and interactive rendering', async () => {
+    const { createElement } = await import('react')
+    const { renderToStaticMarkup } = await import('react-dom/server')
+    const icons = await import('../src/components/icons/muse')
+    const reference = JSON.parse(readFileSync('tests/fixtures/muse-icons-v5.json', 'utf8'))
+    const glyphs = Object.entries(icons).filter(([name]) => name.endsWith('Icon'))
+    const css = readFileSync(join(SRC_DIR, 'components/icons/muse.css'), 'utf8')
+    expect(glyphs.length).toBeGreaterThanOrEqual(138)
+    for (const [name, Icon] of glyphs) {
+      const markup = renderToStaticMarkup(createElement(Icon))
+      expect(markup).toContain('viewBox="0 0 24 24"')
+      expect(markup).not.toContain('data-muse="static"')
+      expect(renderToStaticMarkup(createElement(Icon, { motion: 'static' }))).toContain('data-muse="static"')
+      const paths = [...markup.matchAll(/<path\b[^>]*>/g)].map(([tag]) => {
+        const d = tag.match(/ d="([^"]+)"/)?.[1]
+        return (tag.includes('stroke="none"') ? '!' : '') + d
+      })
+      expect(paths).toEqual(reference[name.slice(0, -4)])
+      const parts = [...markup.matchAll(/data-part="([^"]+)"/g)]
+      expect(parts.length).toBeGreaterThan(0)
+      for (const [, action] of parts) {
+        expect(css).toContain('@keyframes muse-' + action + ' ')
+        expect(css).toContain('[data-part="' + action + '"]')
+      }
+    }
+    expect(css).toContain('prefers-reduced-motion: no-preference')
+  })
+
   it('scans the whole frontend source tree', () => {
     expect(sources.length).toBeGreaterThan(50)
   })
 
-  it('keeps hand-drawn inline SVG inside the brand icon module only', () => {
+  it('keeps hand-drawn inline SVG inside the approved icon modules', () => {
     const offenders = sources
       .filter((file) => file.relative.endsWith('.tsx') && JSX_SVG_PATTERN.test(file.content))
       .map((file) => toPosix(file.relative))
@@ -126,7 +168,7 @@ describe('icon library policy', () => {
     expect(exported).toEqual(['GithubIcon', 'GoogleIcon'])
   })
 
-  it('sources every artifact icon from the Phosphor allowlist module', () => {
+  it('sources every artifact icon from the Muse allowlist module', () => {
     const iconMap = readFileSync(join(SRC_DIR, 'features', 'artifact', 'icon-map.ts'), 'utf8')
     const statements = importStatements(iconMap)
     const runtimeModules = statements
@@ -135,7 +177,7 @@ describe('icon library policy', () => {
     const typeOnlyModules = statements
       .filter((statement) => statement.names.trimStart().startsWith('type '))
       .map((statement) => statement.module)
-    expect(runtimeModules).toEqual(['react', '@phosphor-icons/react'])
+    expect(runtimeModules).toEqual(['react', '@/components/icons/muse'])
     expect(typeOnlyModules).toEqual(['@/lib/contract'])
     expect(iconMap).not.toMatch(/<svg[\s>]/)
   })

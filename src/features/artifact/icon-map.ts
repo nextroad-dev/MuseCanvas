@@ -1,5 +1,5 @@
 /**
- * Static allowlist mapping stable kebab-case icon keys to local `@phosphor-icons/react`
+ * Static allowlist mapping stable kebab-case icon keys to local `@/components/icons/muse`
  * components. Zero dynamic imports, zero external URLs, zero brand icon recoloring.
  */
 import { createElement, type ComponentType } from 'react'
@@ -37,7 +37,7 @@ import {
   GlobeIcon,
   HourglassIcon,
   InfoIcon,
-  LayoutIcon,
+  CanvasIcon,
   LightbulbIcon,
   LightningIcon,
   LinkIcon,
@@ -69,10 +69,10 @@ import {
   WarningCircleIcon,
   WarningIcon,
   WrenchIcon,
-} from '@phosphor-icons/react'
+} from '@/components/icons/muse'
 import type { ArtifactType } from '@/lib/contract'
 
-export type PhosphorIcon = ComponentType<{
+export type MuseGlyph = ComponentType<{
   className?: string
   weight?: 'thin' | 'light' | 'regular' | 'bold' | 'fill' | 'duotone'
   'aria-hidden'?: boolean | 'true' | 'false'
@@ -95,12 +95,12 @@ export function ArtifactTypeGlyph({
           : type === 'chart'
             ? ChartBarIcon
             : type === 'composition'
-              ? LayoutIcon
+              ? CanvasIcon
               : SquaresFourIcon
   return createElement(Icon, { className, 'aria-hidden': true })
 }
 
-export const ARTIFACT_ICON_MAP: Record<string, PhosphorIcon> = {
+export const ARTIFACT_ICON_MAP: Record<string, MuseGlyph> = {
   // Trends
   'trend-up': TrendUpIcon,
   'trend-down': TrendDownIcon,
@@ -172,7 +172,7 @@ export const ARTIFACT_ICON_MAP: Record<string, PhosphorIcon> = {
   cube: CubeIcon,
 }
 
-export function resolveArtifactIcon(name: string | undefined): PhosphorIcon {
+export function resolveArtifactIcon(name: string | undefined): MuseGlyph {
   if (!name) return CircleIcon
   return ARTIFACT_ICON_MAP[name] ?? CircleIcon
 }

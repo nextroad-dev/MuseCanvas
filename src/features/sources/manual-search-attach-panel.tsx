@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { CircleNotchIcon, MagnifyingGlassIcon, XIcon } from '@phosphor-icons/react'
+import { CircleNotchIcon, MagnifyingGlassIcon, XIcon } from '@/components/icons/muse'
 import { Badge } from '@/components/ui/badge'
 import { buttonClass, inputClass } from '@/components/ui/button'
 import { Select } from '@/components/ui/select'

@@ -9,7 +9,7 @@ import {
   TerminalWindow,
   WarningCircle,
   XCircle,
-} from '@phosphor-icons/react'
+} from '@/components/icons/muse'
 import { Badge, type BadgeVariant } from '@/components/ui/badge'
 import { iconSize } from '@/components/ui/size'
 import { cn } from '@/lib/cn'

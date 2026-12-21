@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { ArrowsClockwiseIcon, PlusIcon } from '@phosphor-icons/react'
+import { ArrowsClockwiseIcon, PlusIcon } from '@/components/icons/muse'
 import { ProviderIcon } from '@/components/icons/provider-icon'
 import { buttonClass } from '@/components/ui/button'
 import { PreferenceRow } from '@/components/ui/preference-row'

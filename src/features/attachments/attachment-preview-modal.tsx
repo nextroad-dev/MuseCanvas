@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { motion } from 'motion/react'
-import { CheckCircle, Warning, WarningCircle, X } from '@phosphor-icons/react'
+import { CheckCircle, Warning, WarningCircle, X } from '@/components/icons/muse'
 import { Badge } from '@/components/ui/badge'
 import { buttonClass, inputClass } from '@/components/ui/button'
 import { Field } from '@/components/ui/field'

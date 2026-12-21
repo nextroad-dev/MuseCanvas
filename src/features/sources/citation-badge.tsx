@@ -1,4 +1,4 @@
-import { WarningIcon } from '@phosphor-icons/react'
+import { WarningIcon } from '@/components/icons/muse'
 import { iconSize } from '@/components/ui/size'
 import { cn } from '@/lib/cn'
 import type { SourceBindingView } from '@/lib/contract'

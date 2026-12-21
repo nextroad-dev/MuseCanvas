@@ -1,4 +1,4 @@
-import { GlobeIcon, PlugIcon } from '@phosphor-icons/react'
+import { GlobeIcon, PlugIcon } from '@/components/icons/muse'
 import { iconSize } from '@/components/ui/size'
 import { cn } from '@/lib/cn'
 import type { McpServerInfo, SearchProviderInfo } from '@/lib/contract'

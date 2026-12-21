@@ -1,4 +1,4 @@
-import { ArrowCounterClockwiseIcon, MonitorIcon, MoonIcon, SunIcon } from '@phosphor-icons/react'
+import { ArrowCounterClockwiseIcon, MonitorIcon, MoonIcon, SunIcon } from '@/components/icons/muse'
 import { buttonClass } from '@/components/ui/button'
 import { PreferenceRow } from '@/components/ui/preference-row'
 import { SegmentedControl, type SegmentedOption } from '@/components/ui/segmented-control'

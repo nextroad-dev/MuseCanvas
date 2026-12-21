@@ -163,6 +163,11 @@ pub fn conversation_batch_action(
 }
 
 #[tauri::command]
+pub fn conversation_list_trash(state: State<'_, AppState>) -> AppResult<Vec<Conversation>> {
+    repo::conversation::list_trash(&*lock_db(&state)?)
+}
+
+#[tauri::command]
 pub fn conversation_trash(
     state: State<'_, AppState>,
     conversation_id: String,

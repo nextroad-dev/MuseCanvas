@@ -26,6 +26,57 @@ pub(super) fn lock_db(state: &AppState) -> AppResult<MutexGuard<'_, Connection>>
         .map_err(|_| AppError::internal("database lock poisoned"))
 }
 
+/// Parses `@[label](kind:id)` inline mentions from user message text (B03).
+fn parse_inline_mentions(content: &str) -> Vec<crate::contract::MentionReference> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = content[cursor..].find("@[") {
+        let start = cursor + rel;
+        let after_bracket = start + 2;
+        let Some(close_bracket_rel) = content[after_bracket..].find("](") else {
+            break;
+        };
+        let label = &content[after_bracket..after_bracket + close_bracket_rel];
+        let after_paren = after_bracket + close_bracket_rel + 2;
+        let Some(close_paren_rel) = content[after_paren..].find(')') else {
+            break;
+        };
+        let spec = &content[after_paren..after_paren + close_paren_rel];
+        cursor = after_paren + close_paren_rel + 1;
+        if let Some((kind_str, id_part)) = spec.split_once(':') {
+            let kind = match kind_str.trim() {
+                "artifactVersion" => Some(crate::contract::MentionKind::ArtifactVersion),
+                "file" => Some(crate::contract::MentionKind::File),
+                "conversation" => Some(crate::contract::MentionKind::Conversation),
+                "project" => Some(crate::contract::MentionKind::Project),
+                "message" => Some(crate::contract::MentionKind::Message),
+                "source" => Some(crate::contract::MentionKind::Source),
+                "memory" => Some(crate::contract::MentionKind::Memory),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                let (id, version_id) = match id_part.split_once('@') {
+                    Some((i, v)) => (i.trim().to_owned(), Some(v.trim().to_owned())),
+                    None => (id_part.trim().to_owned(), None),
+                };
+                if !id.is_empty() {
+                    out.push(crate::contract::MentionReference {
+                        kind,
+                        id,
+                        version_id,
+                        scope: kind_str.trim().to_owned(),
+                        excerpt_hash: String::new(),
+                        label: label.to_owned(),
+                        valid: false,
+                        error: None,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
 #[tauri::command]
 pub fn chat_tool_availability(
     state: State<'_, AppState>,
@@ -504,6 +555,30 @@ pub async fn chat_send(
             mut context_notes,
             image_parts,
         } = prepare_turn_attachments(&conn, &state, &conversation_id, &target, &selected_attachments)?;
+        // B03: Re-verify inline @[label](kind:id) mentions BEFORE writing message rows or sending
+        let inline_mentions = parse_inline_mentions(&content);
+        if !inline_mentions.is_empty() {
+            let checked = crate::commands::workspace_b::mention_resolve_and_verify_inner(
+                &conn,
+                &state.data_dir,
+                &conversation_id,
+                inline_mentions,
+                None,
+            )?;
+            for m in &checked {
+                if !m.valid {
+                    return Err(AppError::invalid(format!(
+                        "引用「{}」已失权、过期或越界：{}",
+                        m.label,
+                        m.error.as_deref().unwrap_or("无访问权限")
+                    )));
+                }
+                context_notes.push(format!(
+                    "[精确引用 {:?} id={} scope={} hash={}]",
+                    m.kind, m.id, m.scope, m.excerpt_hash
+                ));
+            }
+        }
         let adapter = adapter_for(target.config.clone(), state.http.clone())?;
         let config = target.config.clone();
         let availability = runtime::resolve_effective_tools_with_options(

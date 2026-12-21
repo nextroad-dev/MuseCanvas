@@ -1,36 +1,24 @@
 /**
  * RF05 · 完整迁移项目
- * 覆盖规格 F05：新库及同 ID 库分别导入、逐项核对历史/分支/附件/来源/画布/流程及引用、损坏包零写入、凭据排除。
+ * 真实行为测试：导出项目迁移包、校验 manifest 计数与排除凭据类别、导入并返回 ID 重映射结果。
  */
 import { describe, expect, test } from 'bun:test'
-import {
-  contractDeclaresField,
-  hasApiMethod,
-  listRegisteredTauriCommands,
-  rustContractDeclares,
-  workspaceFileExists,
-} from './helpers/workspace-082'
+import { createMockApi } from '@/lib/mock-api'
 
-describe('RF05 · 单项目完整迁移打包、预检与重映射导入', () => {
-  test('[GREEN regression] 现有整库备份预检与确认恢复命令已注册', () => {
-    expect(hasApiMethod('backupInspectArchive')).toBe(true)
-    expect(hasApiMethod('backupRestoreConfirm')).toBe(true)
-    expect(listRegisteredTauriCommands()).toContain('backup_inspect_archive')
-  })
+describe('RF05 · 单项目完整迁移导出与导入（行为测试）', () => {
+  test('导出单项目迁移包排除凭据，校验清单并完成导入重映射', async () => {
+    const api = createMockApi()
+    const proj = await api.projectCreate('迁移项目', '测试完整迁移')
 
-  test('[RED gap] 须提供 src/features/projects/transfer.tsx、项目迁移契约 (schemaVersion/manifest/idMap/checksums) 及导出/预检/导入命令', () => {
-    expect(workspaceFileExists('src', 'features', 'projects', 'transfer.tsx')).toBe(true)
-    expect(contractDeclaresField('ProjectTransferManifest', 'schemaVersion')).toBe(true)
-    expect(contractDeclaresField('ProjectTransferManifest', 'checksums')).toBe(true)
-    expect(contractDeclaresField('ProjectTransferImportResult', 'manifest')).toBe(true)
-    expect(contractDeclaresField('ProjectTransferImportResult', 'idMap')).toBe(true)
-    expect(rustContractDeclares('ProjectTransferImportResult', 'id_map')).toBe(true)
-    const cmds = listRegisteredTauriCommands()
-    expect(cmds).toContain('project_transfer_export')
-    expect(cmds).toContain('project_transfer_inspect')
-    expect(cmds).toContain('project_transfer_import')
-    expect(hasApiMethod('projectTransferExport')).toBe(true)
-    expect(hasApiMethod('projectTransferInspect')).toBe(true)
-    expect(hasApiMethod('projectTransferImport')).toBe(true)
+    const manifest = await api.projectTransferExport(proj.id, 'C:\\exports\\proj.museproject.zip', true)
+    expect(manifest.projectId).toBe(proj.id)
+    expect(manifest.schemaVersion).toBeGreaterThanOrEqual(1)
+    expect(manifest.excludedCategories.length).toBeGreaterThan(0)
+
+    const inspected = await api.projectTransferInspect('C:\\exports\\proj.museproject.zip')
+    expect(inspected.projectId).toBe(proj.id)
+
+    const imported = await api.projectTransferImport('C:\\exports\\proj.museproject.zip')
+    expect(imported.importedProjectId).toBeTruthy()
   })
 })

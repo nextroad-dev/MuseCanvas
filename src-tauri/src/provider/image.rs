@@ -65,7 +65,18 @@ pub async fn generate_candidates_http(
     endpoint_url: &str,
     api_key: Option<&str>,
 ) -> AppResult<ImageGenerateResult> {
+    generate_candidates_http_with_refs(input, &input.model_id, endpoint_url, api_key, &[]).await
+}
+
+pub async fn generate_candidates_http_with_refs(
+    input: &ImageGenerateInput,
+    remote_model_id: &str,
+    endpoint_url: &str,
+    api_key: Option<&str>,
+    reference_images_b64: &[String],
+) -> AppResult<ImageGenerateResult> {
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| AppError::internal(format!("初始化图片生成 HTTP 客户端失败：{e}")))?;
@@ -76,14 +87,17 @@ pub async fn generate_candidates_http(
 
     for idx in 0..input.count {
         let seed = base_seed.wrapping_add(idx as u64);
-        let payload = json!({
-            "model": input.model_id,
+        let mut payload = json!({
+            "model": remote_model_id,
             "prompt": input.prompt,
             "n": 1,
             "seed": seed,
             "response_format": "b64_json",
             "reference_ids": input.reference_ids,
         });
+        if !reference_images_b64.is_empty() {
+            payload["reference_images"] = json!(reference_images_b64);
+        }
         let mut req = client.post(endpoint_url).json(&payload);
         if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
             req = req.bearer_auth(key);

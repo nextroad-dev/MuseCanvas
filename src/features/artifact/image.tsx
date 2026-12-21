@@ -75,8 +75,8 @@ export function ImageArtifactView({
     try {
       const doc = await api.imageCommitCandidate(
         artifact.conversationId,
-        artifact.title,
         candidateId,
+        artifact.title,
       )
       setGenResult(null)
       onUpdated?.(doc)

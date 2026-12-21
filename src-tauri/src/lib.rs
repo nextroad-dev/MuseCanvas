@@ -203,6 +203,7 @@ pub fn run() {
             commands::conversation::smart_filter_save,
             commands::conversation::smart_filter_delete,
             commands::conversation::conversation_batch_action,
+            commands::conversation::conversation_list_trash,
             commands::conversation::conversation_trash,
             commands::conversation::conversation_restore,
             commands::conversation::conversation_purge,

@@ -1,6 +1,7 @@
 //! Single-project portable transfer bundle export, inspection, and collision-safe ID-remapped import (F05).
 //! Excludes credentials/secrets, verifies SHA-256 checksums, guarantees zero writes on corrupt bundles,
-//! and remaps all IDs cleanly when importing into a database that already contains the original IDs.
+//! preserves boards, workflows, assets/blobs, source snapshots/bindings, version metadata (`label`/
+//! `milestone`/`branch_id`), and disk-backed large artifact content, and remaps all IDs cleanly on collision.
 
 use crate::backup::archive::{
     extract_zip_archive, write_zip_archive_with_overwrite, ArchiveLimits, ArchiveSource,
@@ -12,7 +13,7 @@ use crate::contract::{
 use crate::repo;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,8 +27,22 @@ struct ProjectTransferBundle {
     messages: Vec<TransferMessage>,
     artifacts: Vec<TransferArtifact>,
     artifact_versions: Vec<TransferArtifactVersion>,
-    board_json: Option<String>,
-    workflows_json: Vec<String>,
+    #[serde(default)]
+    board: Option<TransferBoard>,
+    #[serde(default)]
+    workflows: Vec<TransferWorkflow>,
+    #[serde(default)]
+    assets: Vec<TransferAsset>,
+    #[serde(default)]
+    project_assets: Vec<TransferProjectAsset>,
+    #[serde(default)]
+    message_assets: Vec<TransferMessageAsset>,
+    #[serde(default)]
+    source_snapshots: Vec<TransferSourceSnapshot>,
+    #[serde(default)]
+    message_sources: Vec<TransferMessageSource>,
+    #[serde(default)]
+    artifact_version_sources: Vec<TransferArtifactVersionSource>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,14 +88,133 @@ struct TransferArtifactVersion {
     source: String,
     language: Option<String>,
     content: Option<String>,
+    #[serde(default)]
+    disk_blob_key: Option<String>,
     sha256: Option<String>,
     title: Option<String>,
     change_summary: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    milestone: bool,
+    #[serde(default)]
+    branch_id: Option<String>,
+    created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TransferBoard {
+    nodes_json: String,
+    edges_json: String,
+    transform_json: String,
+    updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TransferWorkflow {
+    id: String,
+    name: String,
+    steps_json: String,
+    params_json: String,
+    created_at: i64,
+    updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TransferAsset {
+    id: String,
+    sha256: String,
+    original_name: String,
+    kind: String,
+    mime: String,
+    size_bytes: i64,
+    relative_path: String,
+    parse_status: String,
+    confirmed: bool,
+    blob_key: Option<String>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TransferProjectAsset {
+    asset_id: String,
+    display_name: Option<String>,
+    selected_for_context: bool,
+    added_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TransferMessageAsset {
+    id: String,
+    message_id: String,
+    asset_id: String,
+    local_label: Option<String>,
+    slice_json: Option<String>,
+    selected_for_send: bool,
+    created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TransferSourceSnapshot {
+    id: String,
+    kind: String,
+    title: String,
+    safe_url: Option<String>,
+    canonical_url: Option<String>,
+    domain: Option<String>,
+    retrieved_at: i64,
+    published_at: Option<String>,
+    snippet: String,
+    snippet_basis: String,
+    supports_facts: bool,
+    created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TransferMessageSource {
+    id: String,
+    message_id: String,
+    source_id: String,
+    local_label: String,
+    label_group: String,
+    position: Option<i64>,
+    created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TransferArtifactVersionSource {
+    id: String,
+    artifact_id: String,
+    version_id: String,
+    source_id: String,
+    local_label: String,
+    label_group: String,
+    position: Option<i64>,
+    verification_status: String,
     created_at: i64,
 }
 
 pub fn export_project_transfer(
     conn: &Connection,
+    project_id: &str,
+    target_path: &str,
+    allow_overwrite: bool,
+) -> AppResult<ProjectTransferManifest> {
+    export_project_transfer_with_data_dir(conn, Path::new(""), project_id, target_path, allow_overwrite)
+}
+
+pub fn export_project_transfer_with_data_dir(
+    conn: &Connection,
+    data_dir: &Path,
     project_id: &str,
     target_path: &str,
     allow_overwrite: bool,
@@ -112,6 +246,12 @@ pub fn export_project_transfer(
     let mut messages = Vec::new();
     let mut artifacts = Vec::new();
     let mut artifact_versions = Vec::new();
+    let mut message_assets = Vec::new();
+    let mut message_sources = Vec::new();
+    let mut artifact_version_sources = Vec::new();
+    let mut referenced_asset_ids: HashSet<String> = HashSet::new();
+    let mut referenced_source_ids: HashSet<String> = HashSet::new();
+    let mut extra_blobs: BTreeMap<String, Vec<u8>> = BTreeMap::new();
 
     for c in &conversations {
         let mut m_stmt = conn.prepare(
@@ -132,6 +272,52 @@ pub fn export_project_transfer(
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
+        for m in &m_rows {
+            let mut ma_stmt = conn.prepare(
+                "SELECT id, message_id, asset_id, local_label, slice_json, selected_for_send, created_at
+                 FROM message_assets WHERE message_id = ?1",
+            )?;
+            let ma_rows = ma_stmt
+                .query_map([&m.id], |r| {
+                    let sel: i64 = r.get(5)?;
+                    Ok(TransferMessageAsset {
+                        id: r.get(0)?,
+                        message_id: r.get(1)?,
+                        asset_id: r.get(2)?,
+                        local_label: r.get(3)?,
+                        slice_json: r.get(4)?,
+                        selected_for_send: sel != 0,
+                        created_at: r.get(6)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for ma in ma_rows {
+                referenced_asset_ids.insert(ma.asset_id.clone());
+                message_assets.push(ma);
+            }
+
+            let mut ms_stmt = conn.prepare(
+                "SELECT id, message_id, source_id, local_label, label_group, position, created_at
+                 FROM message_sources WHERE message_id = ?1",
+            )?;
+            let ms_rows = ms_stmt
+                .query_map([&m.id], |r| {
+                    Ok(TransferMessageSource {
+                        id: r.get(0)?,
+                        message_id: r.get(1)?,
+                        source_id: r.get(2)?,
+                        local_label: r.get(3)?,
+                        label_group: r.get(4)?,
+                        position: r.get(5)?,
+                        created_at: r.get(6)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for ms in ms_rows {
+                referenced_source_ids.insert(ms.source_id.clone());
+                message_sources.push(ms);
+            }
+        }
         messages.extend(m_rows);
 
         let mut a_stmt = conn.prepare(
@@ -153,45 +339,198 @@ pub fn export_project_transfer(
             .collect::<rusqlite::Result<_>>()?;
         for a in &a_rows {
             let mut v_stmt = conn.prepare(
-                "SELECT id, artifact_id, parent_id, source, language, content, sha256, title, change_summary, created_at
+                "SELECT id, artifact_id, parent_id, source, language, content, file_path, sha256, title, change_summary, label, milestone, branch_id, created_at
                  FROM artifact_versions WHERE artifact_id = ?1 ORDER BY created_at ASC",
             )?;
-            let v_rows: Vec<TransferArtifactVersion> = v_stmt
+            let raw_versions: Vec<(TransferArtifactVersion, Option<String>)> = v_stmt
                 .query_map([&a.id], |r| {
-                    Ok(TransferArtifactVersion {
-                        id: r.get(0)?,
-                        artifact_id: r.get(1)?,
-                        parent_id: r.get(2)?,
-                        source: r.get(3)?,
-                        language: r.get(4)?,
-                        content: r.get(5)?,
-                        sha256: r.get(6)?,
-                        title: r.get(7)?,
-                        change_summary: r.get(8)?,
-                        created_at: r.get(9)?,
-                    })
+                    let ms_i: i64 = r.get::<_, Option<i64>>(11)?.unwrap_or(0);
+                    let file_path: Option<String> = r.get(6)?;
+                    Ok((
+                        TransferArtifactVersion {
+                            id: r.get(0)?,
+                            artifact_id: r.get(1)?,
+                            parent_id: r.get(2)?,
+                            source: r.get(3)?,
+                            language: r.get(4)?,
+                            content: r.get(5)?,
+                            disk_blob_key: None,
+                            sha256: r.get(7)?,
+                            title: r.get(8)?,
+                            change_summary: r.get(9)?,
+                            label: r.get(10)?,
+                            milestone: ms_i != 0,
+                            branch_id: r.get(12)?,
+                            created_at: r.get(13)?,
+                        },
+                        file_path,
+                    ))
                 })?
                 .collect::<rusqlite::Result<_>>()?;
-            artifact_versions.extend(v_rows);
+            for (mut v, file_path) in raw_versions {
+                if v.content.is_none() {
+                    if let Some(rel) = file_path.as_deref() {
+                        if !data_dir.as_os_str().is_empty() {
+                            let abs = data_dir.join(rel);
+                            if let Ok(bytes) = std::fs::read(&abs) {
+                                let blob_key = format!("blobs/artifact-{}.bin", v.id);
+                                extra_blobs.insert(blob_key.clone(), bytes);
+                                v.disk_blob_key = Some(blob_key);
+                            }
+                        }
+                    }
+                }
+                let mut avs_stmt = conn.prepare(
+                    "SELECT id, artifact_id, version_id, source_id, local_label, label_group, position, verification_status, created_at
+                     FROM artifact_version_sources WHERE version_id = ?1",
+                )?;
+                let avs_rows = avs_stmt
+                    .query_map([&v.id], |r| {
+                        Ok(TransferArtifactVersionSource {
+                            id: r.get(0)?,
+                            artifact_id: r.get(1)?,
+                            version_id: r.get(2)?,
+                            source_id: r.get(3)?,
+                            local_label: r.get(4)?,
+                            label_group: r.get(5)?,
+                            position: r.get(6)?,
+                            verification_status: r.get(7)?,
+                            created_at: r.get(8)?,
+                        })
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                for avs in avs_rows {
+                    referenced_source_ids.insert(avs.source_id.clone());
+                    artifact_version_sources.push(avs);
+                }
+                artifact_versions.push(v);
+            }
         }
         artifacts.extend(a_rows);
     }
 
-    let board_json: Option<String> = conn
+    // Project assets
+    let mut pa_stmt = conn.prepare(
+        "SELECT asset_id, display_name, selected_for_context, added_at
+         FROM project_assets WHERE project_id = ?1",
+    )?;
+    let project_assets: Vec<TransferProjectAsset> = pa_stmt
+        .query_map([project_id], |r| {
+            let sel: i64 = r.get(2)?;
+            Ok(TransferProjectAsset {
+                asset_id: r.get(0)?,
+                display_name: r.get(1)?,
+                selected_for_context: sel != 0,
+                added_at: r.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for pa in &project_assets {
+        referenced_asset_ids.insert(pa.asset_id.clone());
+    }
+
+    let mut assets = Vec::new();
+    for aid in &referenced_asset_ids {
+        if let Some(mut a) = conn
+            .query_row(
+                "SELECT id, sha256, original_name, kind, mime, size_bytes, relative_path, parse_status, confirmed, created_at, updated_at
+                 FROM assets WHERE id = ?1",
+                [aid],
+                |r| {
+                    let conf: i64 = r.get(8)?;
+                    Ok(TransferAsset {
+                        id: r.get(0)?,
+                        sha256: r.get(1)?,
+                        original_name: r.get(2)?,
+                        kind: r.get(3)?,
+                        mime: r.get(4)?,
+                        size_bytes: r.get(5)?,
+                        relative_path: r.get(6)?,
+                        parse_status: r.get(7)?,
+                        confirmed: conf != 0,
+                        blob_key: None,
+                        created_at: r.get(9)?,
+                        updated_at: r.get(10)?,
+                    })
+                },
+            )
+            .optional()?
+        {
+            if !data_dir.as_os_str().is_empty() {
+                if let Ok(bytes) =
+                    crate::attachments::store::read_object_bytes(data_dir, &a.relative_path, &a.sha256)
+                {
+                    let key = format!("blobs/asset-{}.bin", a.sha256);
+                    extra_blobs.insert(key.clone(), bytes);
+                    a.blob_key = Some(key);
+                }
+            }
+            assets.push(a);
+        }
+    }
+
+    let mut source_snapshots = Vec::new();
+    for sid in &referenced_source_ids {
+        if let Some(snap) = conn
+            .query_row(
+                "SELECT id, kind, title, safe_url, canonical_url, domain, retrieved_at, published_at, snippet, snippet_basis, supports_facts, created_at
+                 FROM source_snapshots WHERE id = ?1",
+                [sid],
+                |r| {
+                    let sf: i64 = r.get(10)?;
+                    Ok(TransferSourceSnapshot {
+                        id: r.get(0)?,
+                        kind: r.get(1)?,
+                        title: r.get(2)?,
+                        safe_url: r.get(3)?,
+                        canonical_url: r.get(4)?,
+                        domain: r.get(5)?,
+                        retrieved_at: r.get(6)?,
+                        published_at: r.get(7)?,
+                        snippet: r.get(8)?,
+                        snippet_basis: r.get(9)?,
+                        supports_facts: sf != 0,
+                        created_at: r.get(11)?,
+                    })
+                },
+            )
+            .optional()?
+        {
+            source_snapshots.push(snap);
+        }
+    }
+
+    let board: Option<TransferBoard> = conn
         .query_row(
-            "SELECT json_object('nodes', json(nodes_json), 'edges', json(edges_json), 'transform', json(transform_json))
+            "SELECT nodes_json, edges_json, transform_json, updated_at
              FROM project_boards WHERE project_id = ?1",
             [project_id],
-            |r| r.get(0),
+            |r| {
+                Ok(TransferBoard {
+                    nodes_json: r.get(0)?,
+                    edges_json: r.get(1)?,
+                    transform_json: r.get(2)?,
+                    updated_at: r.get(3)?,
+                })
+            },
         )
         .optional()?;
 
     let mut wf_stmt = conn.prepare(
-        "SELECT json_object('id', id, 'name', name, 'steps', json(steps_json), 'params', json(params_json))
+        "SELECT id, name, steps_json, params_json, created_at, updated_at
          FROM project_workflows WHERE project_id = ?1",
     )?;
-    let workflows_json: Vec<String> = wf_stmt
-        .query_map([project_id], |r| r.get(0))?
+    let workflows: Vec<TransferWorkflow> = wf_stmt
+        .query_map([project_id], |r| {
+            Ok(TransferWorkflow {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                steps_json: r.get(2)?,
+                params_json: r.get(3)?,
+                created_at: r.get(4)?,
+                updated_at: r.get(5)?,
+            })
+        })?
         .collect::<rusqlite::Result<_>>()?;
 
     let bundle = ProjectTransferBundle {
@@ -203,8 +542,14 @@ pub fn export_project_transfer(
         messages,
         artifacts,
         artifact_versions,
-        board_json,
-        workflows_json,
+        board,
+        workflows,
+        assets,
+        project_assets,
+        message_assets,
+        source_snapshots,
+        message_sources,
+        artifact_version_sources,
     };
 
     let data_bytes = serde_json::to_vec_pretty(&bundle)?;
@@ -212,16 +557,22 @@ pub fn export_project_transfer(
 
     let mut checksums = BTreeMap::new();
     checksums.insert("project.json".into(), data_sha);
+    for (k, v) in &extra_blobs {
+        checksums.insert(k.clone(), sha256_bytes(v));
+    }
 
     let mut counts = BTreeMap::new();
     counts.insert("conversations".into(), bundle.conversations.len() as u64);
     counts.insert("messages".into(), bundle.messages.len() as u64);
     counts.insert("artifacts".into(), bundle.artifacts.len() as u64);
     counts.insert("artifactVersions".into(), bundle.artifact_versions.len() as u64);
-    counts.insert("workflows".into(), bundle.workflows_json.len() as u64);
+    counts.insert("workflows".into(), bundle.workflows.len() as u64);
+    counts.insert("assets".into(), bundle.assets.len() as u64);
+    counts.insert("sources".into(), bundle.source_snapshots.len() as u64);
+    counts.insert("boards".into(), if bundle.board.is_some() { 1 } else { 0 });
 
     let manifest = ProjectTransferManifest {
-        schema_version: 1,
+        schema_version: 2,
         project_id: project_id.to_owned(),
         project_name: name,
         checksums,
@@ -233,6 +584,9 @@ pub fn export_project_transfer(
     let mut entries = BTreeMap::new();
     entries.insert("manifest.json".into(), ArchiveSource::Bytes(manifest_bytes));
     entries.insert("project.json".into(), ArchiveSource::Bytes(data_bytes));
+    for (k, v) in extra_blobs {
+        entries.insert(k, ArchiveSource::Bytes(v));
+    }
 
     let validated = crate::export::path_guard::validate_export_path(target_path, allow_overwrite)?;
     write_zip_archive_with_overwrite(
@@ -247,11 +601,11 @@ pub fn export_project_transfer(
 
 fn read_and_verify_bundle(
     archive_path: &Path,
-) -> AppResult<(ProjectTransferManifest, ProjectTransferBundle)> {
+) -> AppResult<(ProjectTransferManifest, ProjectTransferBundle, BTreeMap<String, Vec<u8>>)> {
     let staging = std::env::temp_dir().join(format!("musecanvas-xfer-{}", repo::new_id()));
     std::fs::create_dir_all(&staging)
         .map_err(|e| AppError::internal(format!("创建校验暂存目录失败：{e}")))?;
-    let outcome = (|| -> AppResult<(ProjectTransferManifest, ProjectTransferBundle)> {
+    let outcome = (|| -> AppResult<(ProjectTransferManifest, ProjectTransferBundle, BTreeMap<String, Vec<u8>>)> {
         extract_zip_archive(archive_path, &staging, ArchiveLimits::default())?;
         let manifest_bytes = std::fs::read(staging.join("manifest.json"))
             .map_err(|_| AppError::invalid("迁移包损坏：缺少 manifest.json"))?;
@@ -267,16 +621,31 @@ fn read_and_verify_bundle(
         if &actual_sha != expected_sha {
             return Err(AppError::invalid("迁移包校验和不匹配，已拒绝导入（零写入）"));
         }
+        let mut blobs = BTreeMap::new();
+        for (rel, expected) in &manifest.checksums {
+            if rel == "project.json" {
+                continue;
+            }
+            crate::backup::archive::validate_archive_rel_path(rel)?;
+            let blob_bytes = std::fs::read(staging.join(rel))
+                .map_err(|_| AppError::invalid(format!("迁移包损坏：缺少附件数据 {rel}")))?;
+            if &sha256_bytes(&blob_bytes) != expected {
+                return Err(AppError::invalid(format!(
+                    "迁移包附件校验和不匹配（{rel}），已拒绝导入（零写入）"
+                )));
+            }
+            blobs.insert(rel.clone(), blob_bytes);
+        }
         let bundle: ProjectTransferBundle = serde_json::from_slice(&data_bytes)
             .map_err(|_| AppError::invalid("迁移包损坏：project.json 结构无效"))?;
-        Ok((manifest, bundle))
+        Ok((manifest, bundle, blobs))
     })();
     let _ = std::fs::remove_dir_all(&staging);
     outcome
 }
 
 pub fn inspect_project_transfer(archive_path: &Path) -> AppResult<ProjectTransferManifest> {
-    let (manifest, _) = read_and_verify_bundle(archive_path)?;
+    let (manifest, _, _) = read_and_verify_bundle(archive_path)?;
     Ok(manifest)
 }
 
@@ -284,7 +653,15 @@ pub fn import_project_transfer(
     conn: &Connection,
     archive_path: &Path,
 ) -> AppResult<ProjectTransferImportResult> {
-    let (manifest, bundle) = read_and_verify_bundle(archive_path)?;
+    import_project_transfer_with_data_dir(conn, Path::new(""), archive_path)
+}
+
+pub fn import_project_transfer_with_data_dir(
+    conn: &Connection,
+    data_dir: &Path,
+    archive_path: &Path,
+) -> AppResult<ProjectTransferImportResult> {
+    let (manifest, bundle, blobs) = read_and_verify_bundle(archive_path)?;
     let exists: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
         [&bundle.project_id],
@@ -361,20 +738,46 @@ pub fn import_project_transfer(
         let new_vid = remap(&v.id, &mut id_map, exists);
         let new_aid = remap(&v.artifact_id, &mut id_map, exists);
         let new_parent = v.parent_id.as_deref().map(|p| remap(p, &mut id_map, exists));
+        let (restored_content, restored_file_path) = if let Some(ref c) = v.content {
+            (Some(c.clone()), None)
+        } else if let Some(ref key) = v.disk_blob_key {
+            if let Some(bytes) = blobs.get(key) {
+                if !data_dir.as_os_str().is_empty() {
+                    let rel = format!("artifacts/{new_aid}/{new_vid}.content");
+                    let abs = data_dir.join(&rel);
+                    if let Some(parent) = abs.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    std::fs::write(&abs, bytes)
+                        .map_err(|e| AppError::internal(format!("写入迁移作品大文件失败：{e}")))?;
+                    (None, Some(rel))
+                } else {
+                    (Some(String::from_utf8_lossy(bytes).into_owned()), None)
+                }
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
         tx.execute(
             "INSERT INTO artifact_versions
-             (id, artifact_id, parent_id, source, language, content, sha256, title, change_summary, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             (id, artifact_id, parent_id, source, language, content, file_path, sha256, title, change_summary, label, milestone, branch_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 new_vid,
                 new_aid,
                 new_parent,
                 v.source,
                 v.language,
-                v.content,
+                restored_content,
+                restored_file_path,
                 v.sha256,
                 v.title,
                 v.change_summary,
+                v.label,
+                if v.milestone { 1 } else { 0 },
+                v.branch_id,
                 v.created_at
             ],
         )?;
@@ -389,6 +792,201 @@ pub fn import_project_transfer(
                 params![new_vid, new_aid],
             )?;
         }
+    }
+
+    // Restore deduplicated assets and their binary blobs
+    for asset in &bundle.assets {
+        let existing_asset_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM assets WHERE sha256 = ?1",
+                [&asset.sha256],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let target_asset_id = if let Some(eid) = existing_asset_id {
+            id_map.insert(asset.id.clone(), eid.clone());
+            eid
+        } else {
+            let new_aid = remap(&asset.id, &mut id_map, exists);
+            let rel_path = asset.relative_path.clone();
+            if let Some(ref key) = asset.blob_key {
+                if let Some(bytes) = blobs.get(key) {
+                    if !data_dir.as_os_str().is_empty() {
+                        crate::backup::archive::validate_archive_rel_path(&rel_path)?;
+                        let abs = data_dir.join(&rel_path);
+                        if let Some(parent) = abs.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        std::fs::write(&abs, bytes)
+                            .map_err(|e| AppError::internal(format!("写入迁移附件失败：{e}")))?;
+                    }
+                }
+            }
+            tx.execute(
+                "INSERT INTO assets (id, sha256, original_name, kind, mime, size_bytes, relative_path, parse_status, ref_count, confirmed, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10, ?11)",
+                params![
+                    new_aid,
+                    asset.sha256,
+                    asset.original_name,
+                    asset.kind,
+                    asset.mime,
+                    asset.size_bytes,
+                    rel_path,
+                    asset.parse_status,
+                    if asset.confirmed { 1 } else { 0 },
+                    asset.created_at,
+                    asset.updated_at,
+                ],
+            )?;
+            new_aid
+        };
+        let _ = target_asset_id;
+    }
+
+    for pa in &bundle.project_assets {
+        let target_asset_id = remap(&pa.asset_id, &mut id_map, exists);
+        tx.execute(
+            "INSERT OR IGNORE INTO project_assets (project_id, asset_id, display_name, selected_for_context, added_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                new_project_id,
+                target_asset_id,
+                pa.display_name,
+                if pa.selected_for_context { 1 } else { 0 },
+                pa.added_at,
+            ],
+        )?;
+        tx.execute(
+            "UPDATE assets SET ref_count = ref_count + 1 WHERE id = ?1",
+            [&target_asset_id],
+        )?;
+    }
+
+    for ma in &bundle.message_assets {
+        let new_id = remap(&ma.id, &mut id_map, exists);
+        let new_mid = remap(&ma.message_id, &mut id_map, exists);
+        let target_asset_id = remap(&ma.asset_id, &mut id_map, exists);
+        tx.execute(
+            "INSERT INTO message_assets (id, message_id, asset_id, local_label, slice_json, selected_for_send, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                new_id,
+                new_mid,
+                target_asset_id,
+                ma.local_label,
+                ma.slice_json,
+                if ma.selected_for_send { 1 } else { 0 },
+                ma.created_at,
+            ],
+        )?;
+        tx.execute(
+            "UPDATE assets SET ref_count = ref_count + 1 WHERE id = ?1",
+            [&target_asset_id],
+        )?;
+    }
+
+    for snap in &bundle.source_snapshots {
+        let new_sid = remap(&snap.id, &mut id_map, exists);
+        tx.execute(
+            "INSERT OR IGNORE INTO source_snapshots
+             (id, kind, title, safe_url, canonical_url, domain, retrieved_at, published_at, snippet, snippet_basis, supports_facts, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                new_sid,
+                snap.kind,
+                snap.title,
+                snap.safe_url,
+                snap.canonical_url,
+                snap.domain,
+                snap.retrieved_at,
+                snap.published_at,
+                snap.snippet,
+                snap.snippet_basis,
+                if snap.supports_facts { 1 } else { 0 },
+                snap.created_at,
+            ],
+        )?;
+    }
+
+    for ms in &bundle.message_sources {
+        let new_id = remap(&ms.id, &mut id_map, exists);
+        let new_mid = remap(&ms.message_id, &mut id_map, exists);
+        let new_sid = remap(&ms.source_id, &mut id_map, exists);
+        tx.execute(
+            "INSERT INTO message_sources (id, message_id, source_id, local_label, label_group, position, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                new_id,
+                new_mid,
+                new_sid,
+                ms.local_label,
+                ms.label_group,
+                ms.position,
+                ms.created_at,
+            ],
+        )?;
+    }
+
+    for avs in &bundle.artifact_version_sources {
+        let new_id = remap(&avs.id, &mut id_map, exists);
+        let new_aid = remap(&avs.artifact_id, &mut id_map, exists);
+        let new_vid = remap(&avs.version_id, &mut id_map, exists);
+        let new_sid = remap(&avs.source_id, &mut id_map, exists);
+        tx.execute(
+            "INSERT INTO artifact_version_sources (id, artifact_id, version_id, source_id, local_label, label_group, position, verification_status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                new_id,
+                new_aid,
+                new_vid,
+                new_sid,
+                avs.local_label,
+                avs.label_group,
+                avs.position,
+                avs.verification_status,
+                avs.created_at,
+            ],
+        )?;
+    }
+
+    // Restore project_boards (F01/F05)
+    if let Some(ref board) = bundle.board {
+        let mut remapped_nodes = board.nodes_json.clone();
+        if exists {
+            for (old_id, new_id) in &id_map {
+                remapped_nodes = remapped_nodes.replace(old_id, new_id);
+            }
+        }
+        tx.execute(
+            "INSERT INTO project_boards (project_id, nodes_json, edges_json, transform_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                new_project_id,
+                remapped_nodes,
+                board.edges_json,
+                board.transform_json,
+                board.updated_at,
+            ],
+        )?;
+    }
+
+    // Restore project_workflows (F03/F05)
+    for wf in &bundle.workflows {
+        let new_wf_id = remap(&wf.id, &mut id_map, exists);
+        tx.execute(
+            "INSERT INTO project_workflows (id, project_id, name, steps_json, params_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                new_wf_id,
+                new_project_id,
+                wf.name,
+                wf.steps_json,
+                wf.params_json,
+                wf.created_at,
+                wf.updated_at,
+            ],
+        )?;
     }
 
     tx.commit()?;

@@ -718,13 +718,57 @@ fn diff_lines(old_text: &str, new_text: &str) -> Vec<SourceRefreshDiffLine> {
     out
 }
 
-/// Fetches source URL text over HTTP when online (bounded timeout, no credentials leaked).
+/// Validates that a refresh target URL is public HTTPS/HTTP (blocks loopback/private/link-local SSRF).
+pub fn validate_refresh_url(url: &str) -> AppResult<url::Url> {
+    let parsed = crate::tools::web_fetch_net::parse_and_validate_url(url)?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| AppError::invalid("刷新 URL 缺少有效主机名"))?
+        .trim()
+        .to_ascii_lowercase();
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+    {
+        return Err(AppError::invalid("禁止刷新本机或内网域名地址（SSRF 防护）"));
+    }
+    let ip_candidate = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = ip_candidate.parse::<std::net::IpAddr>() {
+        let disallowed = match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+                    || v4.is_multicast()
+                    || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        };
+        if disallowed {
+            return Err(AppError::invalid("禁止刷新内网或回环 IP 地址（SSRF 防护）"));
+        }
+    }
+    Ok(parsed)
+}
+
+/// Fetches source URL text over HTTP when online (SSRF-guarded, no redirects, bounded timeout).
 pub async fn fetch_source_text_http(url: &str) -> Option<String> {
+    let validated = validate_refresh_url(url).ok()?;
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .build()
         .ok()?;
-    let resp = client.get(url).send().await.ok()?;
+    let resp = client.get(validated).send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -846,18 +890,16 @@ pub async fn source_snapshot_refresh(
     })
 }
 
-#[tauri::command]
-pub fn source_binding_confirm_update(
-    state: State<'_, AppState>,
-    refresh_id: String,
+pub(crate) fn source_binding_confirm_update_inner(
+    conn: &rusqlite::Connection,
+    refresh_id: &str,
     confirm: bool,
 ) -> AppResult<SourceRefreshPreview> {
-    let conn = lock_db(&state)?;
     let row: Option<(String, String, Option<String>, String, String, i64, i64)> = conn
         .query_row(
             "SELECT binding_id, old_snapshot_id, new_snapshot_id, new_hash, diff_json, changed, offline_fallback
              FROM source_refresh_records WHERE id = ?1",
-            [&refresh_id],
+            [refresh_id],
             |r| {
                 Ok((
                     r.get(0)?,
@@ -875,20 +917,30 @@ pub fn source_binding_confirm_update(
         row.ok_or_else(|| AppError::not_found("刷新记录不存在"))?;
 
     if confirm {
-        if let Some(ref new_sid) = new_snapshot_id {
-            let _ = conn.execute(
-                "UPDATE source_bindings SET source_id = ?1 WHERE id = ?2",
-                params![new_sid, binding_id],
-            );
-            conn.execute(
-                "UPDATE source_refresh_records SET confirmed = 1 WHERE id = ?1",
-                [&refresh_id],
-            )?;
+        let new_sid = new_snapshot_id
+            .as_deref()
+            .ok_or_else(|| AppError::invalid("该刷新记录无新版本快照可供换绑"))?;
+        let updated_msg = conn.execute(
+            "UPDATE message_sources SET source_id = ?1 WHERE id = ?2",
+            params![new_sid, binding_id],
+        )?;
+        let updated_art = conn.execute(
+            "UPDATE artifact_version_sources SET source_id = ?1 WHERE id = ?2",
+            params![new_sid, binding_id],
+        )?;
+        if updated_msg + updated_art == 0 {
+            return Err(AppError::not_found(format!(
+                "未找到可更新的来源绑定记录：{binding_id}"
+            )));
         }
+        conn.execute(
+            "UPDATE source_refresh_records SET confirmed = 1 WHERE id = ?1",
+            [refresh_id],
+        )?;
     }
 
     Ok(SourceRefreshPreview {
-        id: refresh_id,
+        id: refresh_id.to_owned(),
         old_snapshot_id,
         new_hash,
         diff: serde_json::from_str(&diff_raw).unwrap_or_default(),
@@ -899,10 +951,78 @@ pub fn source_binding_confirm_update(
     })
 }
 
+#[tauri::command]
+pub fn source_binding_confirm_update(
+    state: State<'_, AppState>,
+    refresh_id: String,
+    confirm: bool,
+) -> AppResult<SourceRefreshPreview> {
+    let conn = lock_db(&state)?;
+    source_binding_confirm_update_inner(&conn, &refresh_id, confirm)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::repo::test_conn;
+
+    #[test]
+    fn d05_confirm_rebind_updates_real_message_sources_and_blocks_ssrf() {
+        let conn = test_conn();
+        let conv = repo::conversation::create(&conn, "d05-conv").unwrap();
+        let msg = repo::message::insert(
+            &conn,
+            &conv.id,
+            crate::contract::MessageRole::Assistant,
+            "带引用回答",
+            crate::contract::MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        let old_sid = repo::new_id();
+        let new_sid = repo::new_id();
+        let binding_id = repo::new_id();
+        let refresh_id = repo::new_id();
+
+        conn.execute(
+            "INSERT INTO source_snapshots (id, kind, title, safe_url, retrieved_at, snippet, snippet_basis, supports_facts, created_at)
+             VALUES (?1, 'web', '旧快照', 'https://example.com/a', 100, '旧文本', 'searchSnippet', 1, 100)",
+            [&old_sid],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO source_snapshots (id, kind, title, safe_url, retrieved_at, snippet, snippet_basis, supports_facts, created_at)
+             VALUES (?1, 'web', '新快照', 'https://example.com/a', 200, '新文本', 'searchSnippet', 1, 200)",
+            [&new_sid],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO message_sources (id, message_id, source_id, local_label, label_group, position, created_at)
+             VALUES (?1, ?2, ?3, 'A1', 'manual', 0, 100)",
+            params![&binding_id, &msg.id, &old_sid],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO source_refresh_records (id, binding_id, old_snapshot_id, new_snapshot_id, old_hash, new_hash, diff_json, changed, offline_fallback, confirmed, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'oldhash', 'newhash', '[]', 1, 0, 0, 200)",
+            params![&refresh_id, &binding_id, &old_sid, &new_sid],
+        ).unwrap();
+
+        let confirmed = source_binding_confirm_update_inner(&conn, &refresh_id, true).unwrap();
+        assert!(confirmed.confirmed);
+
+        let bound_source: String = conn
+            .query_row(
+                "SELECT source_id FROM message_sources WHERE id = ?1",
+                [&binding_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bound_source, new_sid, "Q02-06: 确认换绑后 message_sources.source_id 必须更新为新快照 ID");
+
+        // SSRF check blocks private/loopback/metadata addresses
+        assert!(validate_refresh_url("http://127.0.0.1/admin").is_err());
+        assert!(validate_refresh_url("http://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_refresh_url("http://10.0.0.1/internal").is_err());
+        assert!(validate_refresh_url("https://example.com/public").is_ok());
+    }
 
     #[test]
     fn d01_fallback_respects_consent_auth_and_preserves_manual_model() {

@@ -25,6 +25,10 @@ use std::path::Path;
 
 pub const SAFE_STATIC_CSP: &str = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'none'; connect-src 'none'; font-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'; navigate-to 'none'";
 
+/// Dedicated CSP for offline portable ZIP exports (A07): permits only relative `'self'` assets
+/// packaged inside the ZIP alongside `data:` images, with zero scripts and zero external network.
+pub const SAFE_OFFLINE_ZIP_CSP: &str = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'none'; connect-src 'none'; font-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'; navigate-to 'none'";
+
 const DANGEROUS_ELEMENTS: &[&str] = &[
     "script",
     "iframe",
@@ -80,7 +84,23 @@ const MAX_PRINT_HTML_DATA_IMG_LEN: usize = 8 * 1024 * 1024;
 
 /// Sanitizes raw HTML into a self-contained static HTML copy with strict CSP meta injected.
 pub fn sanitize_html_copy(raw: &str) -> SafeStaticResult {
-    sanitize_html_with_options(raw, MAX_SAFE_STATIC_DATA_IMG_LEN, true)
+    sanitize_html_with_options(raw, MAX_SAFE_STATIC_DATA_IMG_LEN, true, None, SAFE_STATIC_CSP)
+}
+
+/// Sanitizes HTML for an offline portable ZIP archive (A07): preserves only verified
+/// relative `assets/*` image references bundled in the ZIP while stripping all scripts,
+/// event handlers, and external URLs, injecting `SAFE_OFFLINE_ZIP_CSP`.
+pub fn sanitize_html_for_offline_zip(
+    raw: &str,
+    allowed_local_srcs: &HashSet<String>,
+) -> SafeStaticResult {
+    sanitize_html_with_options(
+        raw,
+        MAX_SAFE_STATIC_DATA_IMG_LEN,
+        true,
+        Some(allowed_local_srcs),
+        SAFE_OFFLINE_ZIP_CSP,
+    )
 }
 
 /// Sanitizes offline print HTML for offscreen PDF rendering.
@@ -88,13 +108,15 @@ pub fn sanitize_html_copy(raw: &str) -> SafeStaticResult {
 /// while allowing high-resolution embedded raster `data:image/*;base64,` payloads (such as
 /// offscreen-rendered ECharts PNGs) up to 8 MiB each and omitting the safe-static file notice.
 pub fn sanitize_print_html(raw: &str) -> SafeStaticResult {
-    sanitize_html_with_options(raw, MAX_PRINT_HTML_DATA_IMG_LEN, false)
+    sanitize_html_with_options(raw, MAX_PRINT_HTML_DATA_IMG_LEN, false, None, SAFE_STATIC_CSP)
 }
 
 fn sanitize_html_with_options(
     raw: &str,
     max_data_img_len: usize,
     wrap_with_safe_copy_notice: bool,
+    allowed_local_srcs: Option<&HashSet<String>>,
+    csp: &str,
 ) -> SafeStaticResult {
     let mut removed_tags = HashSet::new();
     let mut removed_external_refs = 0usize;
@@ -112,6 +134,7 @@ fn sanitize_html_with_options(
         &mut removed_external_refs,
         &mut removed_handlers,
         Some(max_data_img_len),
+        allowed_local_srcs,
     );
     working = downgrade_buttons(&working);
 
@@ -119,7 +142,7 @@ fn sanitize_html_with_options(
     tags.sort();
 
     let content = if wrap_with_safe_copy_notice {
-        wrap_html_with_csp(&working, &tags, removed_external_refs, removed_handlers)
+        wrap_html_with_csp(&working, &tags, removed_external_refs, removed_handlers, csp)
     } else {
         working
     };
@@ -148,6 +171,7 @@ pub fn sanitize_svg_copy(raw: &str) -> SafeStaticResult {
         &valid_ids,
         &mut removed_external_refs,
         &mut removed_handlers,
+        None,
         None,
     );
     working = ensure_svg_xmlns(&working);
@@ -582,6 +606,7 @@ fn sanitize_tag_attributes(
     external_refs: &mut usize,
     removed_handlers: &mut usize,
     max_data_img_len: Option<usize>,
+    allowed_local_srcs: Option<&HashSet<String>>,
 ) -> String {
     let mut out = String::with_capacity(input.len());
     let mut pos = 0usize;
@@ -631,7 +656,18 @@ fn sanitize_tag_attributes(
                     continue;
                 }
                 if lower == "src" {
-                    if let Some(max_len) = max_data_img_len {
+                    let is_allowed_local_asset = allowed_local_srcs
+                        .map(|set| {
+                            trimmed.starts_with("assets/")
+                                && !trimmed.contains("..")
+                                && set.contains(&trimmed.to_ascii_lowercase())
+                        })
+                        .unwrap_or(false);
+                    if is_allowed_local_asset {
+                        rebuilt.push_str(" src=\"");
+                        rebuilt.push_str(&escape_attr(trimmed));
+                        rebuilt.push('"');
+                    } else if let Some(max_len) = max_data_img_len {
                         if is_safe_data_image(trimmed, max_len) {
                             rebuilt.push_str(" src=\"");
                             rebuilt.push_str(&escape_attr(trimmed));
@@ -932,9 +968,10 @@ fn wrap_html_with_csp(
     removed_tags: &[String],
     removed_external_refs: usize,
     removed_handlers: usize,
+    csp: &str,
 ) -> String {
     let csp_meta = format!(
-        "<meta charset=\"utf-8\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"{SAFE_STATIC_CSP}\">"
+        "<meta charset=\"utf-8\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"{csp}\">"
     );
     let notice = format!(
         "<!-- MuseCanvas 安全静态 HTML 副本：已注入严格 CSP 并移除脚本、活动内容与外部引用（移除标签: {}, 外部引用: {}, 事件处理: {}） -->\n",
@@ -1056,7 +1093,7 @@ pub fn package_offline_zip(
         zip_sources.insert(rel_path, ArchiveSource::Bytes(bytes.clone()));
     }
 
-    let sanitized = sanitize_html_copy(&rewritten_html);
+    let sanitized = sanitize_html_for_offline_zip(&rewritten_html, &used_paths);
     let index_bytes = sanitized.content.into_bytes();
     let index_sha = format!("{:x}", Sha256::digest(&index_bytes));
     manifest_entries.insert(
@@ -1125,15 +1162,7 @@ mod a07 {
             serde_json::from_str::<ArtifactExportMode>("\"zip\"").is_ok(),
             "RA07 gap: ArtifactExportMode 尚未包含 zip 模式（离线便携包）"
         );
-        let prod = include_str!("safe_static.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap_or("");
-        assert!(
-            prod.contains("pub fn package_offline_zip"),
-            "RA07 gap: export/safe_static.rs 缺少 package_offline_zip（同名资源去重路径唯一、外链阻断清单、SHA-256 entries、拒绝越界路径）"
-        );
-        // 行为核验：同名图片唯一路径、外链阻断报告、越界路径拒绝
+        // 行为核验：同名图片唯一路径、解压 index.html 保留本地图片且零脚本零外链、越界路径拒绝
         let dir = std::env::temp_dir().join(format!("mc-a07-zip-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&dir).unwrap();
         let out_zip = dir.join("portable.zip");
@@ -1168,6 +1197,23 @@ mod a07 {
         let asset_paths: Vec<&str> = manifest.entries.iter().filter(|e| e.relative_path.starts_with("assets/")).map(|e| e.relative_path.as_str()).collect();
         assert_eq!(asset_paths.len(), 2);
         assert_ne!(asset_paths[0], asset_paths[1]);
+
+        // 解压核验 index.html 保留改写后的唯一本地图片路径且零脚本零外链 (Q02-05)
+        let unpacked = dir.join("unpacked");
+        std::fs::create_dir_all(&unpacked).unwrap();
+        crate::backup::archive::extract_zip_archive(&out_zip, &unpacked, ArchiveLimits::default()).unwrap();
+        let unpacked_html = std::fs::read_to_string(unpacked.join("index.html")).unwrap();
+        assert!(
+            unpacked_html.contains(asset_paths[0]) && unpacked_html.contains(asset_paths[1]),
+            "Q02-05 RED: 解压后的 index.html 丢失了本地打包图片路径！实际 HTML：{unpacked_html}"
+        );
+        assert!(
+            unpacked_html.contains("img-src 'self' data:"),
+            "Q02-05 RED: 离线 ZIP CSP 必须允许 'self' 本地图片，实际 HTML：{unpacked_html}"
+        );
+        assert!(!unpacked_html.contains("tracker.invalid"));
+        assert!(!unpacked_html.to_ascii_lowercase().contains("<script"));
+
         // 拒绝越界路径
         let bad = package_offline_zip(
             &doc,

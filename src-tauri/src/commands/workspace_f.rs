@@ -649,8 +649,9 @@ pub fn project_transfer_export(
     allow_overwrite: Option<bool>,
 ) -> AppResult<ProjectTransferManifest> {
     let conn = lock_db(&state)?;
-    crate::backup::project_transfer::export_project_transfer(
+    crate::backup::project_transfer::export_project_transfer_with_data_dir(
         &conn,
+        &state.data_dir,
         &project_id,
         &target_path,
         allow_overwrite.unwrap_or(false),
@@ -668,7 +669,11 @@ pub fn project_transfer_import(
     archive_path: String,
 ) -> AppResult<ProjectTransferImportResult> {
     let conn = lock_db(&state)?;
-    crate::backup::project_transfer::import_project_transfer(&conn, Path::new(&archive_path))
+    crate::backup::project_transfer::import_project_transfer_with_data_dir(
+        &conn,
+        &state.data_dir,
+        Path::new(&archive_path),
+    )
 }
 
 // ---------------------------------------------------------------- F07: Declarative Custom Artifact Types
@@ -832,6 +837,41 @@ mod tests {
         assert!(crate::backup::project_transfer::import_project_transfer(&conn, &bad_path).is_err());
         let after_count: i64 = conn.query_row("SELECT COUNT(*) FROM projects", [], |r| r.get(0)).unwrap();
         assert_eq!(before_count, after_count);
+
+        // Q02-07 RED: Verify boards, workflows, version label/milestone/branch_id, sources & assets survive export+import!
+        let p_full = repo::new_id();
+        conn.execute(
+            "INSERT INTO projects (id, name, description, icon, archived, created_at, updated_at)
+             VALUES (?1, '完整迁移项目', 'desc', 'folder', 0, 1, 1)",
+            [&p_full],
+        ).unwrap();
+        let c_full = conversation::create(&conn, "full-conv").unwrap();
+        conn.execute("UPDATE conversations SET project_id = ?1 WHERE id = ?2", params![&p_full, &c_full.id]).unwrap();
+        let a_full = repo::artifact::create(&conn, &dir, &c_full.id, ArtifactType::Markdown, "文档", "# Full", None, "user", None, None, None, None).unwrap();
+        conn.execute(
+            "UPDATE artifact_versions SET label = '里程碑1', milestone = 1, branch_id = 'br-main' WHERE id = ?1",
+            [&a_full.version_id],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO project_boards (project_id, nodes_json, edges_json, transform_json, updated_at)
+             VALUES (?1, '[{\"id\":\"n1\",\"kind\":\"note\",\"label\":\"便签1\"}]', '[{\"id\":\"e1\",\"from\":\"n1\",\"to\":\"n1\"}]', '{\"x\":10,\"y\":20,\"zoom\":1.5}', 1)",
+            [&p_full],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO project_workflows (id, project_id, name, steps_json, params_json, created_at, updated_at)
+             VALUES (?1, ?2, '迁移流程', '[{\"id\":\"s1\",\"title\":\"步骤1\"}]', '[]', 1, 1)",
+            params![repo::new_id(), &p_full],
+        ).unwrap();
+        let full_zip = dir.join("full_transfer.zip");
+        crate::backup::project_transfer::export_project_transfer(&conn, &p_full, full_zip.to_str().unwrap(), true).unwrap();
+        let fresh = test_conn();
+        let imp = crate::backup::project_transfer::import_project_transfer(&fresh, &full_zip).unwrap();
+        let board_count: i64 = fresh.query_row("SELECT COUNT(*) FROM project_boards WHERE project_id = ?1", [&imp.imported_project_id], |r| r.get(0)).unwrap();
+        let wf_count: i64 = fresh.query_row("SELECT COUNT(*) FROM project_workflows WHERE project_id = ?1", [&imp.imported_project_id], |r| r.get(0)).unwrap();
+        let label_opt: Option<String> = fresh.query_row("SELECT label FROM artifact_versions LIMIT 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(board_count, 1, "Q02-07 RED: 项目迁移导入后丢失 project_boards！");
+        assert_eq!(wf_count, 1, "Q02-07 RED: 项目迁移导入后丢失 project_workflows！");
+        assert_eq!(label_opt.as_deref(), Some("里程碑1"), "Q02-07 RED: 项目迁移导入后丢失版本 label/milestone/branch_id！");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

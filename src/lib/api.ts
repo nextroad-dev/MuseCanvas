@@ -1226,6 +1226,9 @@ export const smartFilterDelete = (id: string) =>
 export const conversationBatchAction = (input: ConversationBatchInput) =>
   invoke<ConversationBatchResult>('conversation_batch_action', { input })
 
+export const conversationListTrash = () =>
+  invoke<Conversation[]>('conversation_list_trash')
+
 export const conversationTrash = (conversationId: string) =>
   invoke<Conversation>('conversation_trash', { conversationId })
 

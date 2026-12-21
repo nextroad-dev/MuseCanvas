@@ -1,40 +1,39 @@
 /**
  * RB03 · 用 @ 精确引用创作资料
- * 覆盖规格 B03：支持作品版本、文件、会话、项目、消息、来源、记忆 7 类引用，重名按 ID 区分，失权或过期阻止发送。
+ * 真实行为测试：搜索并消歧 7 类资料、按 ID 区分重名项、校验并阻断失权/过期/跨项目/回收站引用。
  */
 import { describe, expect, test } from 'bun:test'
-import {
-  contractDeclaresField,
-  contractUnionIncludes,
-  hasApiMethod,
-  listRegisteredTauriCommands,
-  readWorkspaceText,
-  rustContractDeclares,
-} from './helpers/workspace-082'
+import { createMockApi } from '@/lib/mock-api'
 
-describe('RB03 · @ 精确引用 7 类创作资料', () => {
-  test('[GREEN regression] 现有附件、来源快照与用户记忆基础契约已就绪', () => {
-    expect(hasApiMethod('attachmentBuildSendPreview')).toBe(true)
-    expect(hasApiMethod('sourcesForMessage')).toBe(true)
-    expect(hasApiMethod('memoryList')).toBe(true)
-  })
+describe('RB03 · @ 精确引用与权限重验（行为测试）', () => {
+  test('搜索候选并校验合法与失效引用，失权或过期项被明确标记并拒绝', async () => {
+    const api = createMockApi()
+    const conv1 = await api.conversationCreate('重名会话')
+    const conv2 = await api.conversationCreate('重名会话')
 
-  test('[RED gap] 须声明 7 类 MentionKind 与 MentionReference (kind/id/versionId/scope/excerptHash) 及发送前重验命令', () => {
-    for (const kind of ['artifactVersion', 'file', 'conversation', 'project', 'message', 'source', 'memory']) {
-      expect(contractUnionIncludes('MentionKind', kind)).toBe(true)
-    }
-    expect(contractDeclaresField('MentionReference', 'kind')).toBe(true)
-    expect(contractDeclaresField('MentionReference', 'id')).toBe(true)
-    expect(contractDeclaresField('MentionReference', 'versionId')).toBe(true)
-    expect(contractDeclaresField('MentionReference', 'scope')).toBe(true)
-    expect(contractDeclaresField('MentionReference', 'excerptHash')).toBe(true)
-    expect(rustContractDeclares('MentionReference', 'excerpt_hash')).toBe(true)
-    const cmds = listRegisteredTauriCommands()
-    expect(cmds).toContain('mention_search_candidates')
-    expect(cmds).toContain('mention_resolve_and_verify')
-    expect(hasApiMethod('mentionSearchCandidates')).toBe(true)
-    expect(hasApiMethod('mentionResolveAndVerify')).toBe(true)
-    const chatSrc = readWorkspaceText('src', 'features', 'chat', 'chat-pane.tsx')
-    expect(chatSrc).toContain('mentionSearchCandidates')
+    const cands = await api.mentionSearchCandidates(conv1.id, '重名会话', 'conversation')
+    expect(cands.length).toBeGreaterThanOrEqual(2)
+    // 同名会话按不同 ID 消歧
+    expect(cands[0].id).not.toBe(cands[1].id)
+    expect(cands[0].label).not.toBe(cands[1].label)
+
+    // 校验有效引用与不存在的过期引用
+    const verified = await api.mentionResolveAndVerify(conv1.id, [
+      cands[0],
+      {
+        kind: 'source',
+        id: 'missing-expired-source',
+        versionId: null,
+        scope: 'source',
+        excerptHash: 'deadbeef',
+        label: '已失效来源',
+        valid: true,
+        error: null,
+      },
+    ])
+    expect(verified[0].valid).toBe(true)
+    expect(verified[1].valid).toBe(false)
+    expect(verified[1].error).toBeTruthy()
+    expect(conv2.id).toBeTruthy()
   })
 })

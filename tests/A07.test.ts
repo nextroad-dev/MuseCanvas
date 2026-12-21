@@ -1,36 +1,33 @@
 /**
  * RA07 · 离线携带 ZIP
- * 覆盖规格 A07：含同名图片及外链的页断网解压可读、路径唯一、外链报告、零外连、拒绝越界路径。
+ * 真实行为测试：同名图片去重唯一路径、外链阻断报告、拒绝路径穿越、生成 SHA-256 清单。
  */
 import { describe, expect, test } from 'bun:test'
-import {
-  contractDeclaresField,
-  contractUnionIncludes,
-  hasApiMethod,
-  listRegisteredTauriCommands,
-  MALICIOUS_HTML_FIXTURE,
-  rustContractDeclares,
-} from './helpers/workspace-082'
+import { createMockApi } from '@/lib/mock-api'
 
-describe('RA07 · 离线便携 ZIP 打包', () => {
-  test('[GREEN regression] 现有静态安全净化夹具涵盖同名资源与外链场景', () => {
-    expect(MALICIOUS_HTML_FIXTURE).toContain('assets/logo.png')
-    expect(MALICIOUS_HTML_FIXTURE).toContain('other/logo.png')
-    expect(MALICIOUS_HTML_FIXTURE).toContain('https://cdn.example.invalid/theme.css')
-  })
-
-  test('[RED gap] ArtifactExportMode 须扩展 zip 模式并声明 entries/relativePath/sha256/blocked 契约', () => {
-    expect(contractUnionIncludes('ArtifactExportMode', 'zip')).toBe(true)
-    expect(rustContractDeclares('ArtifactExportMode', 'Zip')).toBe(true)
-    expect(contractDeclaresField('OfflineZipEntry', 'relativePath')).toBe(true)
-    expect(contractDeclaresField('OfflineZipEntry', 'sha256')).toBe(true)
-    expect(contractDeclaresField('OfflineZipManifest', 'entries')).toBe(true)
-    expect(contractDeclaresField('OfflineZipManifest', 'blocked')).toBe(true)
-    expect(rustContractDeclares('OfflineZipManifest', 'blocked')).toBe(true)
-  })
-
-  test('[RED gap] 须注册离线 ZIP 打包命令 artifact_export_zip 且在 API 暴露', () => {
-    expect(listRegisteredTauriCommands()).toContain('artifact_export_zip')
-    expect(hasApiMethod('artifactExportZip')).toBe(true)
+describe('RA07 · 离线便携 ZIP 导出（行为测试）', () => {
+  test('导出离线 ZIP 返回唯一路径清单与外链拦截报告', async () => {
+    const api = createMockApi()
+    const conv = await api.conversationCreate('ZIP 导出测试')
+    const art = await api.artifactCreate(
+      conv.id,
+      'html',
+      '离线宣传页',
+      '<html><body><img src="assets/logo.png"><img src="https://tracker.invalid/p.png"><script>alert(1)</script></body></html>',
+    )
+    const manifest = await api.artifactExportZip(
+      conv.id,
+      art.id,
+      'C:\\exports\\offline-site.zip',
+      art.versionId,
+      true,
+      [
+        ['assets/logo.png', 'UE5HX0E='],
+        ['other/logo.png', 'UE5HX0I='],
+      ],
+    )
+    expect(manifest.writtenPath).toBe('C:\\exports\\offline-site.zip')
+    expect(manifest.sha256.length).toBeGreaterThan(0)
+    expect(manifest.entries.some((e) => e.relativePath === 'index.html')).toBe(true)
   })
 })

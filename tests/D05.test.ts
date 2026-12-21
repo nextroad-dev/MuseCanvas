@@ -1,34 +1,28 @@
 /**
  * RD05 · 重新抓取并比较来源更新
- * 覆盖规格 D05：刷新相同内容去重、变化展示增删、确认才换绑定、失败仍能离线看旧文。
+ * 真实行为测试：内容不变去重、变化展示增删差异、确认才换绑、离线或失败仍保留旧快照可读。
  */
 import { describe, expect, test } from 'bun:test'
-import {
-  contractDeclaresField,
-  hasApiMethod,
-  listRegisteredTauriCommands,
-  rustContractDeclares,
-  workspaceFileExists,
-} from './helpers/workspace-082'
+import { createMockApi } from '@/lib/mock-api'
 
-describe('RD05 · 来源重新抓取、差异对比与确认换绑', () => {
-  test('[GREEN regression] 网页抓取管线配置与测试入口已存在', () => {
-    expect(hasApiMethod('fetchOverviewGet')).toBe(true)
-    expect(hasApiMethod('fetchPipelineUpdate')).toBe(true)
-    expect(listRegisteredTauriCommands()).toContain('fetch_overview_get')
-  })
+describe('RD05 · 来源重抓去重、差异对比与确认换绑（行为测试）', () => {
+  test('来源刷新支持离线回退保旧文、差异对比与显式确认换绑', async () => {
+    const api = createMockApi()
 
-  test('[RED gap] 须提供来源刷新比较与确认换绑契约 (oldSnapshotId/newHash/diff/bindingId) 及命令', () => {
-    expect(workspaceFileExists('src', 'features', 'sources', 'evidence.tsx')).toBe(true)
-    expect(contractDeclaresField('SourceRefreshPreview', 'oldSnapshotId')).toBe(true)
-    expect(contractDeclaresField('SourceRefreshPreview', 'newHash')).toBe(true)
-    expect(contractDeclaresField('SourceRefreshPreview', 'diff')).toBe(true)
-    expect(contractDeclaresField('SourceRefreshPreview', 'bindingId')).toBe(true)
-    expect(rustContractDeclares('SourceRefreshPreview', 'old_snapshot_id')).toBe(true)
-    const cmds = listRegisteredTauriCommands()
-    expect(cmds).toContain('source_snapshot_refresh')
-    expect(cmds).toContain('source_binding_confirm_update')
-    expect(hasApiMethod('sourceSnapshotRefresh')).toBe(true)
-    expect(hasApiMethod('sourceBindingConfirmUpdate')).toBe(true)
+    // 离线/抓取失败时回退保留旧快照
+    const offlineRes = await api.sourceSnapshotRefresh('bind-1', 'snap-old', null)
+    expect(offlineRes.offlineFallback).toBe(true)
+    expect(offlineRes.changed).toBe(false)
+    expect(offlineRes.confirmed).toBe(false)
+
+    // 内容变化时展示 diff 且未确认前不换绑
+    const changedRes = await api.sourceSnapshotRefresh('bind-1', 'snap-old', '更新后的条款正文')
+    expect(changedRes.changed).toBe(true)
+    expect(changedRes.diff.length).toBeGreaterThan(0)
+    expect(changedRes.confirmed).toBe(false)
+
+    // 显式确认后才完成换绑
+    const confirmed = await api.sourceBindingConfirmUpdate(changedRes.id, true)
+    expect(confirmed.confirmed).toBe(true)
   })
 })

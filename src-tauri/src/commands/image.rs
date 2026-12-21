@@ -182,20 +182,23 @@ pub async fn image_generate_candidates(
     state: State<'_, AppState>,
     input: ImageGenerateInput,
 ) -> AppResult<ImageGenerateResult> {
-    let (endpoint_url, api_key) = {
+    let (remote_model_id, endpoint_url, api_key, ref_images_b64) = {
         let conn = lock_db(&state)?;
-        let provider_row: Option<(String, Option<String>)> = conn
+        let provider_row: Option<(String, String, Option<String>, i64)> = conn
             .query_row(
-                "SELECT p.id, p.base_url
+                "SELECT m.remote_id, p.id, p.base_url, p.enabled
                  FROM models m
                  JOIN providers p ON p.id = m.provider_id
                  WHERE m.id = ?1",
                 [&input.model_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let (provider_id, base_url) = provider_row
+        let (remote_id, provider_id, base_url, enabled) = provider_row
             .ok_or_else(|| AppError::invalid("未找到所选图片生成模型对应的提供商配置"))?;
+        if enabled == 0 {
+            return Err(AppError::invalid("当前图片生成模型所属提供商已停用"));
+        }
         let base = base_url
             .as_deref()
             .map(str::trim)
@@ -207,13 +210,40 @@ pub async fn image_generate_candidates(
             format!("{}/images/generations", base.trim_end_matches('/'))
         };
         crate::provider::image::validate_image_generation_input(&conn, &input, &endpoint)?;
+        // Load real authorized reference image payloads for each reference_id
+        let mut ref_images = Vec::with_capacity(input.reference_ids.len());
+        for ref_id in &input.reference_ids {
+            crate::repo::asset::validate_conversation_asset_access(
+                &conn,
+                &input.conversation_id,
+                ref_id,
+            )?;
+            let (rec, rel) = crate::repo::asset::get_with_path(&conn, ref_id)?;
+            if !rec.confirmed {
+                return Err(AppError::invalid(format!(
+                    "参考图「{}」尚未确认授权，无法发送给图片生成接口",
+                    rec.original_name
+                )));
+            }
+            let bytes = crate::attachments::store::read_object_bytes(
+                &state.data_dir,
+                &rel,
+                &rec.sha256,
+            )?;
+            ref_images.push(base64::engine::general_purpose::STANDARD.encode(&bytes));
+        }
         let key = state.creds.get(&provider_id).ok().flatten();
-        (endpoint, key)
+        (remote_id, endpoint, key, ref_images)
     };
 
-    let result =
-        crate::provider::image::generate_candidates_http(&input, &endpoint_url, api_key.as_deref())
-            .await?;
+    let result = crate::provider::image::generate_candidates_http_with_refs(
+        &input,
+        &remote_model_id,
+        &endpoint_url,
+        api_key.as_deref(),
+        &ref_images_b64,
+    )
+    .await?;
 
     let conn = lock_db(&state)?;
     let now = repo::now_ms();

@@ -81,7 +81,8 @@ export function Sidebar({
 }: SidebarProps) {
   const conversations = useStore((s) => s.conversations)
   const activeConversations = conversations.filter((c) => !c.archived).filter((c) => !c.deletedAt)
-  const trashedConversations = conversations.filter((c) => Boolean(c.deletedAt))
+  const [trashedConversations, setTrashedConversations] = useState<Conversation[]>([])
+  const [restoreProjectMap, setRestoreProjectMap] = useState<Record<string, string>>({})
   const [smartFilters, setSmartFilters] = useState<SmartFilter[]>([])
   const [activeSmartFilterId, setActiveSmartFilterId] = useState<string | null>(null)
   const [newFilterName, setNewFilterName] = useState('')
@@ -92,9 +93,21 @@ export function Sidebar({
   const [purgeTarget, setPurgeTarget] = useState<Conversation | null>(null)
   const activeSmartFilter = smartFilters.find((f) => f.id === activeSmartFilterId) ?? null
 
+  const refreshTrashList = useCallback(() => {
+    void api
+      .conversationListTrash()
+      .then(setTrashedConversations)
+      .catch(() => {})
+  }, [])
+
   useEffect(() => {
     void api.smartFilterList().then(setSmartFilters).catch(() => {})
-  }, [])
+    refreshTrashList()
+  }, [refreshTrashList])
+
+  useEffect(() => {
+    if (trashOpen) refreshTrashList()
+  }, [trashOpen, refreshTrashList])
 
   const filteredConversations = activeSmartFilter
     ? activeConversations.filter((c) => {
@@ -136,8 +149,9 @@ export function Sidebar({
   const moveConversationToTrash = useCallback(async (conversationId: string) => {
     const res = await api.conversationTrash(conversationId)
     void loadConversations()
+    refreshTrashList()
     return res
-  }, [])
+  }, [refreshTrashList])
   const activeId = useStore((s) => s.activeId)
   const settingsOpen = useStore((s) => s.settingsOpen)
   const loadError = useStore((s) => s.loadError)
@@ -371,27 +385,59 @@ export function Sidebar({
                 {trashedConversations.length === 0 ? (
                   <p className="m-0 text-muted-foreground">回收站为空</p>
                 ) : (
-                  trashedConversations.map((tc) => (
-                    <div key={tc.id} className="flex items-center justify-between gap-1 rounded-sm bg-tonal/50 px-1.5 py-1">
-                      <span className="truncate text-foreground">{tc.title}</span>
-                      <div className="flex shrink-0 items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => void api.conversationRestore(tc.id).then(() => loadConversations())}
-                          className={buttonClass('ghost', 'sm')}
-                        >
-                          恢复
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setPurgeTarget(tc)}
-                          className={buttonClass('danger', 'sm')}
-                        >
-                          彻底删除
-                        </button>
+                  trashedConversations.map((tc) => {
+                    const origMissing =
+                      Boolean(tc.originalProjectId) &&
+                      !projects.some((p) => p.project.id === tc.originalProjectId)
+                    const chosenTarget = restoreProjectMap[tc.id] ?? ''
+                    return (
+                      <div key={tc.id} className="flex flex-col gap-1 rounded-sm bg-tonal/50 px-1.5 py-1">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="truncate text-foreground">{tc.title}</span>
+                          <div className="flex shrink-0 items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void api
+                                  .conversationRestore(tc.id, origMissing ? (chosenTarget || null) : null)
+                                  .then(() => {
+                                    void loadConversations()
+                                    refreshTrashList()
+                                  })
+                              }
+                              className={buttonClass('ghost', 'sm')}
+                            >
+                              恢复
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setPurgeTarget(tc)}
+                              className={buttonClass('danger', 'sm')}
+                            >
+                              彻底删除
+                            </button>
+                          </div>
+                        </div>
+                        {origMissing && (
+                          <select
+                            aria-label="原项目已删除，选择恢复目标项目"
+                            value={chosenTarget}
+                            onChange={(e) =>
+                              setRestoreProjectMap((prev) => ({ ...prev, [tc.id]: e.target.value }))
+                            }
+                            className="rounded-control border border-border bg-surface px-1.5 py-0.5 text-2xs text-foreground"
+                          >
+                            <option value="">恢复到无所属项目</option>
+                            {projects.map((p) => (
+                              <option key={p.project.id} value={p.project.id}>
+                                恢复到项目：{p.project.name}
+                              </option>
+                            ))}
+                          </select>
+                        )}
                       </div>
-                    </div>
-                  ))
+                    )
+                  })
                 )}
               </div>
             )}

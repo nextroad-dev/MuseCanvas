@@ -335,17 +335,50 @@ pub fn artifact_export_zip(
     allow_overwrite: Option<bool>,
     local_assets: Option<Vec<(String, String)>>,
 ) -> AppResult<OfflineZipManifest> {
-    let doc = {
+    let (doc, auto_assets) = {
         let conn = lock_db(&state)?;
-        repo::artifact::read_scoped(
+        let doc = repo::artifact::read_scoped(
             &conn,
             &state.data_dir,
             &conversation_id,
             &artifact_id,
             version_id.as_deref(),
-        )?
+        )?;
+        let mut resolved: Vec<(String, Vec<u8>)> = Vec::new();
+        if local_assets.as_ref().map(|v| v.is_empty()).unwrap_or(true) {
+            if let Ok(conv) = repo::conversation::get(&conn, &conversation_id) {
+                if let Some(pid) = conv.project_id.as_deref() {
+                    if let Ok(bindings) = repo::asset::list_for_project(&conn, pid) {
+                        for b in bindings {
+                            if !b.asset.confirmed {
+                                continue;
+                            }
+                            let name = if b.display_name.trim().is_empty() {
+                                b.asset.original_name.clone()
+                            } else {
+                                b.display_name.clone()
+                            };
+                            let candidates = [
+                                name.clone(),
+                                format!("assets/{name}"),
+                                b.asset.original_name.clone(),
+                                format!("assets/{}", b.asset.original_name),
+                            ];
+                            if let Some(matched_ref) = candidates.into_iter().find(|c| !c.is_empty() && doc.content.contains(c.as_str())) {
+                                if let Ok((rec, rel)) = repo::asset::get_with_path(&conn, &b.asset.id) {
+                                    if let Ok(bytes) = crate::attachments::store::read_object_bytes(&state.data_dir, &rel, &rec.sha256) {
+                                        resolved.push((matched_ref, bytes));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (doc, resolved)
     };
-    let mut decoded_assets: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut decoded_assets: Vec<(String, Vec<u8>)> = auto_assets;
     for (rel_path, b64) in local_assets.unwrap_or_default() {
         let raw = BASE64_STANDARD
             .decode(b64.trim())

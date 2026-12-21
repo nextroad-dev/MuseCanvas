@@ -1,36 +1,38 @@
 /**
  * RA11 · 回收和恢复会话
- * 覆盖规格 A11：移入回收站后搜索与工具均隐藏，恢复带回消息和作品，原项目已删时选目标，永久删除二次确认。
+ * 真实行为测试：移入回收站后隐藏于活跃列表、通过 conversationListTrash 找回、支持指定目标项目恢复、永久删除需 purgeConfirmed 二次确认。
  */
 import { describe, expect, test } from 'bun:test'
-import {
-  contractDeclaresField,
-  hasApiMethod,
-  listRegisteredTauriCommands,
-  readWorkspaceText,
-  rustContractDeclares,
-} from './helpers/workspace-082'
+import { createMockApi } from '@/lib/mock-api'
 
-describe('RA11 · 会话回收站、恢复与二次确认永久删除', () => {
-  test('[GREEN regression] 现有硬删除命令已注册', () => {
-    expect(hasApiMethod('conversationDelete')).toBe(true)
-    expect(listRegisteredTauriCommands()).toContain('conversation_delete')
-  })
+describe('RA11 · 独立回收站、恢复与二次确认永久删除（行为测试）', () => {
+  test('移入回收站、独立列表可见、恢复与永久删除二次确认闭环', async () => {
+    const api = createMockApi()
+    const conv = await api.conversationCreate('待回收会话')
 
-  test('[RED gap] Conversation 须具备独立于归档的 deletedAt/originalProjectId 字段及回收/恢复/确认彻底删除命令', () => {
-    expect(contractDeclaresField('Conversation', 'deletedAt')).toBe(true)
-    expect(contractDeclaresField('Conversation', 'originalProjectId')).toBe(true)
-    expect(rustContractDeclares('Conversation', 'deleted_at')).toBe(true)
-    expect(rustContractDeclares('Conversation', 'original_project_id')).toBe(true)
-    expect(contractDeclaresField('ConversationPurgeInput', 'purgeConfirmed')).toBe(true)
-    const cmds = listRegisteredTauriCommands()
-    expect(cmds).toContain('conversation_trash')
-    expect(cmds).toContain('conversation_restore')
-    expect(cmds).toContain('conversation_purge')
-    expect(hasApiMethod('conversationTrash')).toBe(true)
-    expect(hasApiMethod('conversationRestore')).toBe(true)
-    expect(hasApiMethod('conversationPurge')).toBe(true)
-    const sidebarSrc = readWorkspaceText('src', 'features', 'sidebar', 'sidebar.tsx')
-    expect(sidebarSrc).toContain('conversationTrash')
+    // 移入回收站
+    const trashed = await api.conversationTrash(conv.id)
+    expect(trashed.deletedAt).not.toBeNull()
+
+    // 回收站独立查询可找回
+    const trashList = await api.conversationListTrash()
+    expect(trashList.some((c) => c.id === conv.id)).toBe(true)
+
+    // 恢复带回会话
+    const restored = await api.conversationRestore(conv.id, null)
+    expect(restored.deletedAt).toBeNull()
+    const trashAfterRestore = await api.conversationListTrash()
+    expect(trashAfterRestore.some((c) => c.id === conv.id)).toBe(false)
+
+    // 再次移入回收站，未二次确认的永久删除必须被拒绝
+    await api.conversationTrash(conv.id)
+    await expect(
+      api.conversationPurge({ conversationId: conv.id, purgeConfirmed: false }),
+    ).rejects.toThrow(/确认/)
+
+    // 二次确认后彻底删除
+    await api.conversationPurge({ conversationId: conv.id, purgeConfirmed: true })
+    const finalTrash = await api.conversationListTrash()
+    expect(finalTrash.some((c) => c.id === conv.id)).toBe(false)
   })
 })

@@ -659,40 +659,74 @@ export function ArtifactPanel({
             throw new Error(`图表配置校验失败：${parsed.error}`)
           }
           pngBase64 = await renderChartToPngBase64(parsed.value, 960, 540, 2)
+        } else if (doc.type === 'image') {
+          try {
+            const parsed = JSON.parse(doc.content) as { pngBase64?: string }
+            if (!parsed.pngBase64) throw new Error('图片作品缺少 PNG 像素数据')
+            pngBase64 = parsed.pngBase64
+          } catch (e) {
+            throw new Error(e instanceof Error ? e.message : '图片作品内容无效，无法导出 PNG')
+          }
+        } else if (doc.type === 'html') {
+          const metrics = await api.artifactPreviewMeasure(doc.content, 1280, 720, 4096)
+          if (metrics.requiresTiling) {
+            setVisualStatus(`检测到长页面（高 ${metrics.fullHeight}px，建议分 ${metrics.tileCount} 片渲染），正在按整页高度导出`)
+          }
+          const safeSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="${metrics.viewportWidth}" height="${Math.min(metrics.fullHeight, 4096)}"><foreignObject width="100%" height="100%"><div xmlns="http://www.w3.org/1999/xhtml">${doc.content.replace(/<script[\s\S]*?<\/script>/gi, '')}</div></foreignObject></svg>`
+          pngBase64 = await renderSvgToPngBase64(safeSvg, 1)
         } else {
-          throw new Error('PNG 导出仅支持独立的 SVG 或图表作品')
+          throw new Error('PNG 导出仅支持 SVG、图表、图片或 HTML 作品')
         }
       } else if (payload.mode === 'pdf') {
-        if (doc.type !== 'composition') {
-          throw new Error('PDF 导出仅适用于组合页面作品')
+        if (doc.type === 'composition') {
+          const parsed = parseCompositionSpec(doc.content)
+          if (!parsed.ok) {
+            throw new Error(`组合页面配置校验失败：${parsed.error}`)
+          }
+          const chatNodeIds = collectChatNodeIds(parsed.value.root)
+          const chatHistories: Record<string, ComponentChatTurn[]> = {}
+          if (chatNodeIds.length > 0) {
+            await Promise.all(
+              chatNodeIds.map(async (nodeId) => {
+                try {
+                  const rows = await api.componentHistory(doc.id, nodeId, doc.versionId)
+                  chatHistories[nodeId] = rows.map((row) => ({
+                    question: row.question,
+                    answer: row.answer,
+                  }))
+                } catch {
+                  chatHistories[nodeId] = []
+                }
+              }),
+            )
+          }
+          pdfHtml = await renderCompositionToPrintHtml(parsed.value, {
+            title: doc.title,
+            versionNumber: doc.versionNumber,
+            sources,
+            chatHistories,
+          })
+        } else if (doc.type === 'slides') {
+          try {
+            const deck = JSON.parse(doc.content) as {
+              theme?: string
+              slides?: Array<{ title?: string; body?: string; notes?: string }>
+            }
+            const pages = (deck.slides ?? [])
+              .map(
+                (s, i) =>
+                  `<section style="page-break-after:always;padding:48px;min-height:90vh;box-sizing:border-box;"><h1>${(s.title ?? `幻灯片 ${i + 1}`).replace(/</g, '&lt;')}</h1><p>${(s.body ?? '').replace(/</g, '&lt;')}</p></section>`,
+              )
+              .join('')
+            pdfHtml = `<!doctype html><html><head><meta charset="utf-8"><title>${doc.title.replace(/</g, '&lt;')}</title></head><body>${pages}</body></html>`
+          } catch {
+            throw new Error('演示文稿内容无效，无法导出 PDF')
+          }
+        } else if (doc.type === 'html') {
+          pdfHtml = doc.content
+        } else {
+          throw new Error('PDF 导出仅适用于组合页面、演示文稿或 HTML 作品')
         }
-        const parsed = parseCompositionSpec(doc.content)
-        if (!parsed.ok) {
-          throw new Error(`组合页面配置校验失败：${parsed.error}`)
-        }
-        const chatNodeIds = collectChatNodeIds(parsed.value.root)
-        const chatHistories: Record<string, ComponentChatTurn[]> = {}
-        if (chatNodeIds.length > 0) {
-          await Promise.all(
-            chatNodeIds.map(async (nodeId) => {
-              try {
-                const rows = await api.componentHistory(doc.id, nodeId, doc.versionId)
-                chatHistories[nodeId] = rows.map((row) => ({
-                  question: row.question,
-                  answer: row.answer,
-                }))
-              } catch {
-                chatHistories[nodeId] = []
-              }
-            }),
-          )
-        }
-        pdfHtml = await renderCompositionToPrintHtml(parsed.value, {
-          title: doc.title,
-          versionNumber: doc.versionNumber,
-          sources,
-          chatHistories,
-        })
       }
       return onExportArtifact({
         conversationId: conversationId ?? doc.conversationId,

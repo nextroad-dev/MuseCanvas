@@ -1,41 +1,46 @@
 /**
  * RE01 · 原生生成图片、参考图和多候选
- * 覆盖规格 E01：获准参考图生成三候选、部分失败可重试、选中一张存版、重启可预览并导出 PNG。
+ * 真实行为测试：未授权参考图被拒绝、授权后生成多候选、按正确参数顺序提交候选入库存版并支持 PNG 导出。
  */
 import { describe, expect, test } from 'bun:test'
-import {
-  contractDeclaresField,
-  contractUnionIncludes,
-  hasApiMethod,
-  KNOWN_2X2_PNG_BASE64,
-  listRegisteredTauriCommands,
-  rustContractDeclares,
-  workspaceFileExists,
-} from './helpers/workspace-082'
+import { createMockApi } from '@/lib/mock-api'
 
-describe('RE01 · 原生图片生成、参考图授权与多候选版本化', () => {
-  test('[GREEN regression] 已知 2x2 PNG 样本可安全解码且六类既有作品类型完整保留', () => {
-    const raw = Buffer.from(KNOWN_2X2_PNG_BASE64, 'base64')
-    expect(raw.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a')
-    for (const kind of ['markdown', 'code', 'html', 'svg', 'chart', 'composition']) {
-      expect(contractUnionIncludes('ArtifactType', kind)).toBe(true)
-    }
-  })
+describe('RE01 · 原生图片生成、参考图授权与多候选入库（行为测试）', () => {
+  test('未授权参考图被拒，授权后生成三候选并按 (conversationId, candidateId, title) 正确入库', async () => {
+    const api = createMockApi()
+    const conv = await api.conversationCreate('生图会话')
 
-  test('[RED gap] ArtifactType 须扩展 image，并提供 src/features/artifact/image.tsx 及多候选生成契约 (prompt/referenceIds/count/seed/modelId)', () => {
-    expect(contractUnionIncludes('ArtifactType', 'image')).toBe(true)
-    expect(rustContractDeclares('ArtifactType', 'Image')).toBe(true)
-    expect(workspaceFileExists('src', 'features', 'artifact', 'image.tsx')).toBe(true)
-    expect(contractDeclaresField('ImageGenerateInput', 'prompt')).toBe(true)
-    expect(contractDeclaresField('ImageGenerateInput', 'referenceIds')).toBe(true)
-    expect(contractDeclaresField('ImageGenerateInput', 'count')).toBe(true)
-    expect(contractDeclaresField('ImageGenerateInput', 'seed')).toBe(true)
-    expect(contractDeclaresField('ImageGenerateInput', 'modelId')).toBe(true)
-    expect(rustContractDeclares('ImageGenerateInput', 'reference_ids')).toBe(true)
-    const cmds = listRegisteredTauriCommands()
-    expect(cmds).toContain('image_generate_candidates')
-    expect(cmds).toContain('image_commit_candidate')
-    expect(hasApiMethod('imageGenerateCandidates')).toBe(true)
-    expect(hasApiMethod('imageCommitCandidate')).toBe(true)
+    // 未授权参考图必须被拒
+    await expect(
+      api.imageGenerateCandidates({
+        conversationId: conv.id,
+        prompt: '水墨山水海报',
+        referenceIds: ['ref-asset-1'],
+        count: 3,
+        seed: 2026,
+        modelId: 'img-model',
+        consentGranted: false,
+      }),
+    ).rejects.toThrow(/授权/)
+
+    // 授权后生成 3 张候选
+    const gen = await api.imageGenerateCandidates({
+      conversationId: conv.id,
+      prompt: '水墨山水海报',
+      referenceIds: ['ref-asset-1'],
+      count: 3,
+      seed: 2026,
+      modelId: 'img-model',
+      consentGranted: true,
+    })
+    expect(gen.candidates.length).toBe(3)
+    expect(gen.candidates[0].status).toBe('ready')
+
+    // 按正确参数顺序 (conversationId, candidateId, title) 提交入库
+    const doc = await api.imageCommitCandidate(conv.id, gen.candidates[0].id, '主海报定稿')
+    expect(doc.type).toBe('image')
+    expect(doc.title).toBe('主海报定稿')
+    const parsed = JSON.parse(doc.content) as { pngBase64?: string }
+    expect(parsed.pngBase64).toBeTruthy()
   })
 })

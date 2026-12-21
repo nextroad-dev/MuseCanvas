@@ -118,6 +118,7 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
   const ephemeralSessions = new Map<string, Conversation>()
   const issuedOverlayNonces = new Set<string>()
   const sheetWorkbooks = new Map<string, SheetWorkbookSpec>()
+  const exportedTransfers = new Map<string, ProjectTransferManifest>()
   let routingRules: TaskRoutingRule[] = []
   const compareRuns = new Map<string, ParallelCompareRun>()
   const refreshRecords = new Map<string, SourceRefreshPreview>()
@@ -217,6 +218,11 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
     },
 
     // ---- A11 trash / restore / purge
+    conversationListTrash: (): Promise<Conversation[]> =>
+      ctx.later(
+        ctx.conversations.filter((c) => Boolean(c.deletedAt)).map((c) => ({ ...c })),
+        10,
+      ),
     conversationTrash: (conversationId: string) => {
       const c = ctx.conversations.find((x) => x.id === conversationId)
       if (!c) return ctx.fail(err('notFound', '会话不存在'))
@@ -415,14 +421,29 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
           versionId: null,
           scope: `conversation:${conversationId}`,
           excerptHash: `hash-${c.id}`,
-          label: `${c.title} (${c.id.slice(0, 8)})`,
+          label: `${c.title} (${c.id.slice(-6)})`,
           valid: !c.deletedAt,
           error: c.deletedAt ? '会话已移入回收站' : null,
         }))
       return ctx.later(items, 10)
     },
     mentionResolveAndVerify: (_conversationId: string, mentions: MentionReference[]) =>
-      ctx.later(mentions.map((m) => ({ ...m, valid: m.valid ?? true, error: m.error ?? null })), 10),
+      ctx.later(
+        mentions.map((m) => {
+          if (m.kind === 'conversation') {
+            const c = ctx.conversations.find((x) => x.id === m.id)
+            if (!c || c.deletedAt) {
+              return { ...m, valid: false, error: '引用的会话不存在或已移入回收站' }
+            }
+            return { ...m, valid: true, error: null }
+          }
+          if (m.id.includes('missing') || m.id.includes('expired')) {
+            return { ...m, valid: false, error: '引用的资料已失权或过期' }
+          }
+          return { ...m, valid: m.valid ?? true, error: m.error ?? null }
+        }),
+        10,
+      ),
 
     // ---- B04 project brands
     projectBrandGet: (projectId: string) =>
@@ -1549,40 +1570,53 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
     backupRetentionApply: (_policy: BackupRetentionPolicy): Promise<string[]> => ctx.later([], 10),
     projectTransferExport: (
       projectId: string,
-      _targetPath: string,
+      targetPath: string,
       _allowOverwrite = false,
-    ): Promise<ProjectTransferManifest> =>
-      ctx.later({
-        schemaVersion: 1,
+    ): Promise<ProjectTransferManifest> => {
+      const manifest: ProjectTransferManifest = {
+        schemaVersion: 2,
         projectId,
         projectName: '项目导出',
         checksums: { 'project.json': 'mock-sha256' },
-        counts: { conversations: 0, artifacts: 0 },
+        counts: { conversations: 0, artifacts: 0, boards: 1, workflows: 0 },
         excludedCategories: ['credentials', 'oauthTokens'],
-      }, 10),
-    projectTransferInspect: (_archivePath: string): Promise<ProjectTransferManifest> =>
-      ctx.later({
-        schemaVersion: 1,
+      }
+      exportedTransfers.set(targetPath, manifest)
+      return ctx.later(structuredClone(manifest), 10)
+    },
+    projectTransferInspect: (archivePath: string): Promise<ProjectTransferManifest> => {
+      const saved = exportedTransfers.get(archivePath)
+      return ctx.later(
+        structuredClone(
+          saved ?? {
+            schemaVersion: 2,
+            projectId: 'proj-1',
+            projectName: '项目迁移包',
+            checksums: { 'project.json': 'mock-sha256' },
+            counts: { conversations: 0, artifacts: 0 },
+            excludedCategories: ['credentials', 'oauthTokens'],
+          },
+        ),
+        10,
+      )
+    },
+    projectTransferImport: (archivePath: string): Promise<ProjectTransferImportResult> => {
+      const saved = exportedTransfers.get(archivePath) ?? {
+        schemaVersion: 2,
         projectId: 'proj-1',
         projectName: '项目迁移包',
         checksums: { 'project.json': 'mock-sha256' },
-        counts: { conversations: 0, artifacts: 0 },
-        excludedCategories: ['credentials', 'oauthTokens'],
-      }, 10),
-    projectTransferImport: (_archivePath: string): Promise<ProjectTransferImportResult> =>
-      ctx.later({
-        manifest: {
-          schemaVersion: 1,
-          projectId: 'proj-1',
-          projectName: '项目迁移包',
-          checksums: { 'project.json': 'mock-sha256' },
-          counts: {},
-          excludedCategories: ['credentials'],
-        },
-        idMap: { 'proj-1': 'proj-imported' },
-        importedProjectId: 'proj-imported',
-        remappedForCollision: false,
-      }, 10),
+        counts: {},
+        excludedCategories: ['credentials'],
+      }
+      const importedProjectId = ctx.newId()
+      return ctx.later({
+        manifest: structuredClone(saved),
+        idMap: { [saved.projectId]: importedProjectId },
+        importedProjectId,
+        remappedForCollision: true,
+      }, 10)
+    },
     customArtifactTypeRegister: (
       definition: CustomArtifactTypeDefinition,
     ): Promise<CustomArtifactTypeDefinition> => {

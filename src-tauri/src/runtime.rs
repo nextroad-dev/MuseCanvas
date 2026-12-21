@@ -11703,6 +11703,13 @@ mod f06 {
             .set(&crate::auth::codex::codex_refresh_key(&prov.id), "rt-secret")
             .unwrap();
         repo::settings::set_strict_offline(&conn, true).unwrap();
+        struct ResetStrictOffline;
+        impl Drop for ResetStrictOffline {
+            fn drop(&mut self) {
+                crate::runtime::set_strict_offline_active(false);
+            }
+        }
+        let _guard = ResetStrictOffline;
 
         let state = crate::AppState::new(conn, creds);
         let cfg = crate::auth::codex::CodexOAuthConfig {
@@ -11749,6 +11756,13 @@ mod f06 {
         repo::settings::set(&conn, "web.search.mode", "model").unwrap();
         repo::settings::set(&conn, "web.search.default_provider_id", &sp.id).unwrap();
         repo::settings::set_strict_offline(&conn, true).unwrap();
+        struct ResetStrictOffline;
+        impl Drop for ResetStrictOffline {
+            fn drop(&mut self) {
+                crate::runtime::set_strict_offline_active(false);
+            }
+        }
+        let _guard = ResetStrictOffline;
 
         let reg = crate::tools::ToolRegistry::new();
         crate::tools::web_search::register_unpinned(&reg).unwrap();

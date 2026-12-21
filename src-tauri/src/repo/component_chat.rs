@@ -74,6 +74,19 @@ fn clone_with_fresh_ids(node: &Value) -> Value {
     copy
 }
 
+fn collect_inline_locked_ids(node: &Value, out: &mut std::collections::HashSet<String>) {
+    if node.get("locked").and_then(Value::as_bool) == Some(true) {
+        if let Some(id) = node.get("id").and_then(Value::as_str) {
+            out.insert(id.to_owned());
+        }
+    }
+    if let Some(children) = node.get("children").and_then(Value::as_array) {
+        for child in children {
+            collect_inline_locked_ids(child, out);
+        }
+    }
+}
+
 /// Applies drag-reorder, resize, duplicate (fresh UUID v7 ID), delete, and lock/unlock operations
 /// on a Composition JSON tree while enforcing lock protection and forbidding circular nesting (C02).
 pub fn apply_visual_node_ops(
@@ -93,6 +106,9 @@ pub fn apply_visual_node_ops(
                 locked_ids.insert(s.to_owned());
             }
         }
+    }
+    if let Some(root_val) = doc.get(root_key) {
+        collect_inline_locked_ids(root_val, &mut locked_ids);
     }
 
     for op in ops {
@@ -199,16 +215,57 @@ pub fn apply_visual_node_ops(
 
 #[cfg(test)]
 mod c02 {
+    use super::*;
+    use crate::contract::VisualNodeOperation;
+
     #[test]
     fn gap_visual_node_ops_lock_duplicate_resize_and_cycle_guard() {
-        let prod = include_str!("component_chat.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap_or("");
-        assert!(
-            prod.contains("fn apply_visual_node_ops") && prod.contains("locked"),
-            "RC02 gap: repo/component_chat.rs 缺少节点拖排/调尺寸/复制生成新 ID/删除/锁定及环形嵌套拒绝逻辑"
+        let src = r#"{"schemaVersion":1,"root":{"id":"root","type":"Page","children":[{"id":"g1","type":"Stack","children":[{"id":"n1","type":"Text","text":"A","locked":true},{"id":"n2","type":"Text","text":"B"}]}]}}"#;
+        // 1. Locked node cannot be deleted
+        let del_locked = apply_visual_node_ops(
+            src,
+            &[VisualNodeOperation {
+                op: "delete".into(),
+                node_id: "n1".into(),
+                parent_id: None,
+                index: None,
+                rect: None,
+                locked: None,
+            }],
         );
+        assert!(del_locked.is_err(), "锁定节点必须禁止删除");
+
+        // 2. Duplicate generates a fresh unique node ID inside container g1
+        let duplicated = apply_visual_node_ops(
+            src,
+            &[VisualNodeOperation {
+                op: "duplicate".into(),
+                node_id: "n2".into(),
+                parent_id: Some("g1".into()),
+                index: None,
+                rect: None,
+                locked: None,
+            }],
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&duplicated).unwrap();
+        let children = parsed["root"]["children"][0]["children"].as_array().unwrap();
+        assert_eq!(children.len(), 3);
+        assert_ne!(children[1]["id"], children[2]["id"]);
+
+        // 3. Circular nesting (moving parent g1 into its own child n2) must be rejected
+        let cycle = apply_visual_node_ops(
+            src,
+            &[VisualNodeOperation {
+                op: "move".into(),
+                node_id: "g1".into(),
+                parent_id: Some("n2".into()),
+                index: Some(0),
+                rect: None,
+                locked: None,
+            }],
+        );
+        assert!(cycle.is_err(), "环形嵌套必须被拒绝");
     }
 }
 

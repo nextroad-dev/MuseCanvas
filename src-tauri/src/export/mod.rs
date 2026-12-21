@@ -1116,14 +1116,6 @@ mod a06 {
 
     #[test]
     fn gap_real_export_preview_manifest_page_breaks_and_digest_reuse() {
-        let prod = include_str!("mod.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap_or("");
-        assert!(
-            prod.contains("pub fn inspect_export_preview") && prod.contains("page_breaks"),
-            "RA06 gap: export/mod.rs 缺少真实导出预检 inspect_export_preview（含 pageBreaks、内联脚本/缺图/外链 manifest 与版本绑定 digest）"
-        );
         // 行为核验：分页、内联脚本、缺图、外链、版本变化失效 digest
         let doc1 = ArtifactDocument {
             id: "a-prev".into(),

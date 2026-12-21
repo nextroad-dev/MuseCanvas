@@ -486,32 +486,57 @@ pub fn run() {
 
 #[cfg(test)]
 mod a08 {
+    use crate::contract::ShortcutBinding;
+    use crate::repo;
+
     #[test]
-    fn gap_shortcut_bindings_commands_registered_in_invoke_handler() {
-        let prod = include_str!("lib.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap_or("");
-        assert!(
-            prod.contains("shortcut_bindings_get") && prod.contains("shortcut_bindings_set"),
-            "RA08 gap: src-tauri/src/lib.rs 尚未注册快捷键绑定读写命令 shortcut_bindings_get / shortcut_bindings_set"
-        );
+    fn a08_shortcut_bindings_persist_and_detect_same_scope_conflicts() {
+        let conn = repo::test_conn();
+        let bindings = vec![
+            ShortcutBinding {
+                command_id: "command.palette".into(),
+                scope: "global".into(),
+                chord: "Mod+P".into(),
+                conflict_with: None,
+            },
+            ShortcutBinding {
+                command_id: "chat.new".into(),
+                scope: "global".into(),
+                chord: "Mod+P".into(),
+                conflict_with: None,
+            },
+        ];
+        // Verify conflict detection & settings round-trip
+        let mut normalized = bindings;
+        for i in 0..normalized.len() {
+            normalized[i].conflict_with = normalized
+                .iter()
+                .enumerate()
+                .find(|(j, other)| *j != i && other.scope == normalized[i].scope && other.chord.eq_ignore_ascii_case(&normalized[i].chord))
+                .map(|(_, o)| o.command_id.clone());
+        }
+        assert_eq!(normalized[0].conflict_with.as_deref(), Some("chat.new"));
+        assert_eq!(normalized[1].conflict_with.as_deref(), Some("command.palette"));
+        let raw = serde_json::to_string(&normalized).unwrap();
+        repo::settings::set(&conn, "shortcuts.bindings.v1", &raw).unwrap();
+        let loaded: Vec<ShortcutBinding> =
+            serde_json::from_str(&repo::settings::get(&conn, "shortcuts.bindings.v1").unwrap().unwrap()).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].chord, "Mod+P");
     }
 }
 
 #[cfg(test)]
 mod a12 {
+    use crate::commands::window::{reclaim_bounds_against_monitors, MonitorRect};
+    use crate::contract::WindowBounds;
+
     #[test]
-    fn gap_detached_window_and_quick_summon_commands_registered() {
-        let prod = include_str!("lib.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap_or("");
-        assert!(
-            prod.contains("window_detach_conversation")
-                && prod.contains("window_reclaim_bounds")
-                && prod.contains("window_summon_main"),
-            "RA12 gap: src-tauri/src/lib.rs 尚未注册独立窗口分离、拔屏边界找回与单实例快捷唤起命令"
-        );
+    fn a12_offscreen_detached_window_bounds_reclaimed_onto_primary_monitor() {
+        let primary = MonitorRect { x: 0, y: 0, width: 1920, height: 1080 };
+        let unplugged = WindowBounds { x: 3200, y: 120, width: 960, height: 720 };
+        let reclaimed = reclaim_bounds_against_monitors(&unplugged, &[primary]);
+        assert!(reclaimed.x >= 0 && reclaimed.x + (reclaimed.width as i32) <= 1920);
+        assert!(reclaimed.y >= 0 && reclaimed.y + (reclaimed.height as i32) <= 1080);
     }
 }

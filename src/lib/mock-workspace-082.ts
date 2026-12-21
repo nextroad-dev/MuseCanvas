@@ -123,6 +123,7 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
   const compareRuns = new Map<string, ParallelCompareRun>()
   const refreshRecords = new Map<string, SourceRefreshPreview>()
   const boards = new Map<string, ProjectBoardState>()
+  const depEdges: Array<{ source: string; target: string; pinnedVersionId: string | null }> = []
   const workflows: ProjectWorkflow[] = []
   const customTypes = new Map<string, CustomArtifactTypeDefinition>()
   let syncConfig: SyncConfig = { enabled: false, endpoint: null, projectIds: [], pairedDeviceId: null }
@@ -515,11 +516,19 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       if (!tpl) return ctx.fail(err('notFound', '模板不存在'))
       let out = tpl.content
       const escaped: Record<string, string> = {}
+      const escapeHtml = (s: string) =>
+        s
+          .replaceAll('&', '&amp;')
+          .replaceAll('<', '&lt;')
+          .replaceAll('>', '&gt;')
+          .replaceAll('"', '&quot;')
+          .replaceAll("'", '&#39;')
       for (const p of tpl.params) {
         const raw = values[p.key] ?? tpl.defaults[p.key] ?? p.defaultValue ?? ''
         if (p.required && !raw.trim()) return ctx.fail(err('invalid', `缺少必填模板参数：${p.key}`))
-        escaped[p.key] = raw
-        out = out.replaceAll(`{{${p.key}}}`, raw)
+        const rendered = tpl.artifactType === 'html' ? escapeHtml(raw) : raw
+        escaped[p.key] = rendered
+        out = out.replaceAll(`{{${p.key}}}`, rendered)
       }
       return ctx.later({ content: out, artifactType: tpl.artifactType, escapedParams: escaped }, 10)
     },
@@ -680,6 +689,14 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       patch: CompositionVisualPatch,
     ): Promise<ArtifactDocument> => {
       if (patch.nodeIds.length === 0) return ctx.fail(err('invalid', '至少选择一个节点'))
+      if (patch.stylePatch) {
+        const allowed = new Set(['tone', 'size', 'level', 'columns', 'gap', 'direction', 'align'])
+        for (const k of Object.keys(patch.stylePatch)) {
+          if (!allowed.has(k) || /^on/i.test(k) || k === '__proto__') {
+            return ctx.fail(err('invalid', `拒绝非法或不安全的可视化样式属性：${k}`))
+          }
+        }
+      }
       const now = Date.now()
       return ctx.later({
         id: artifactId,
@@ -708,6 +725,11 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       operations: VisualNodeOperation[],
     ): Promise<ArtifactDocument> => {
       if (operations.length === 0) return ctx.fail(err('invalid', '操作列表不能为空'))
+      for (const op of operations) {
+        if (op.op.toLowerCase() === 'move' && op.parentId && op.parentId === op.nodeId) {
+          return ctx.fail(err('invalid', '禁止环形嵌套：不能将节点移入自身'))
+        }
+      }
       const now = Date.now()
       return ctx.later({
         id: artifactId,
@@ -1497,20 +1519,74 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       return ctx.later({ projectId, selection, previewItems: items, consentRequired: true }, 10)
     },
     artifactDependencyLink: (
-      _sourceArtifactId: string,
-      _targetArtifactId: string,
-      _pinnedVersionId: string | null = null,
-    ) => ctx.later(true, 10),
+      sourceArtifactId: string,
+      targetArtifactId: string,
+      pinnedVersionId: string | null = null,
+    ) => {
+      if (sourceArtifactId === targetArtifactId) {
+        return ctx.fail(err('invalid', '禁止作品自我依赖形成环路'))
+      }
+      // Check cycle: can target reach source?
+      const visited = new Set<string>()
+      const stack = [targetArtifactId]
+      while (stack.length > 0) {
+        const cur = stack.pop()!
+        if (cur === sourceArtifactId) {
+          return ctx.fail(err('invalid', '检测到依赖环路，已拒绝建立连接'))
+        }
+        if (visited.has(cur)) continue
+        visited.add(cur)
+        for (const e of depEdges) {
+          if (e.source === cur) stack.push(e.target)
+        }
+      }
+      const existing = depEdges.find((e) => e.source === sourceArtifactId && e.target === targetArtifactId)
+      if (existing) existing.pinnedVersionId = pinnedVersionId
+      else depEdges.push({ source: sourceArtifactId, target: targetArtifactId, pinnedVersionId })
+      return ctx.later(true, 10)
+    },
     artifactDependencyImpact: (
-      _sourceArtifactId: string,
+      sourceArtifactId: string,
       fromVersion: string,
       toVersion: string,
-    ): Promise<DependencyImpactPreview> =>
-      ctx.later({ fromVersion, toVersion, affectedIds: [], cycleDetected: false, warnings: [] }, 10),
+    ): Promise<DependencyImpactPreview> => {
+      const affected = new Set<string>()
+      const queue = [sourceArtifactId]
+      while (queue.length > 0) {
+        const cur = queue.shift()!
+        for (const e of depEdges) {
+          if (e.source === cur && !affected.has(e.target)) {
+            affected.add(e.target)
+            queue.push(e.target)
+          }
+        }
+      }
+      return ctx.later({
+        fromVersion,
+        toVersion,
+        affectedIds: [...affected],
+        cycleDetected: false,
+        warnings: [],
+      }, 10)
+    },
     artifactDependencyUpdateSelected: (
       input: DependencyUpdateInput,
-    ): Promise<DependencyUpdateResult> =>
-      ctx.later({ updatedIds: input.updateSet, staleIds: [], preservedOldPointers: [] }, 10),
+    ): Promise<DependencyUpdateResult> => {
+      const downstream = depEdges.filter((e) => e.source === input.artifactId)
+      const updatedIds: string[] = []
+      const staleIds: string[] = []
+      const preservedOldPointers: string[] = []
+      for (const e of downstream) {
+        if (input.updateSet.includes(e.target)) {
+          e.pinnedVersionId = input.toVersion
+          updatedIds.push(e.target)
+        } else {
+          staleIds.push(e.target)
+          preservedOldPointers.push(e.target)
+        }
+      }
+      return ctx.later({ updatedIds, staleIds, preservedOldPointers }, 10)
+    },
     workflowSaveFromSession: (
       projectId: string | null,
       name: string,
@@ -1631,6 +1707,13 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
     customArtifactTypeRegister: (
       definition: CustomArtifactTypeDefinition,
     ): Promise<CustomArtifactTypeDefinition> => {
+      const allowedKeys = new Set(['layout', 'fields', 'titleField', 'subtitleField', 'badgeField', 'emptyText'])
+      const renderer = definition.renderer as Record<string, unknown>
+      for (const k of Object.keys(renderer ?? {})) {
+        if (!allowedKeys.has(k)) {
+          return ctx.fail(err('invalid', `拒绝非声明式白名单渲染键：${k}`))
+        }
+      }
       const saved = { ...structuredClone(definition), active: true }
       customTypes.set(definition.typeKey, saved)
       return ctx.later(structuredClone(saved), 10)
@@ -1663,14 +1746,24 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       syncConfig = { enabled: true, endpoint, projectIds, pairedDeviceId }
       return ctx.later(structuredClone(syncConfig), 10)
     },
-    syncRunOnce: (): Promise<SyncState> =>
-      ctx.later({
+    syncRunOnce: (): Promise<SyncState> => {
+      if (ctx.isStrictOffline?.()) {
+        return ctx.later({
+          cursor: 'paused',
+          tombstones: structuredClone(syncTombstones),
+          conflicts: [],
+          pausedOffline: true,
+          syncedObjects: 0,
+        }, 10)
+      }
+      return ctx.later({
         cursor: syncConfig.enabled ? `cur-${Date.now()}` : 'disabled',
         tombstones: structuredClone(syncTombstones),
         conflicts: [],
         pausedOffline: false,
         syncedObjects: syncConfig.enabled ? syncConfig.projectIds.length : 0,
-      }, 10),
+      }, 10)
+    },
     syncDisableAndRevoke: (): Promise<SyncConfig> => {
       syncConfig = { enabled: false, endpoint: syncConfig.endpoint, projectIds: [], pairedDeviceId: null }
       return ctx.later(structuredClone(syncConfig), 10)

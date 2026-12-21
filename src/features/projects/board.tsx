@@ -197,25 +197,35 @@ export function ProjectBoardView({
           }}
           className="pointer-events-none relative h-full w-full"
         >
-          <svg className="pointer-events-none absolute inset-0 h-full w-full overflow-visible">
+          <div className="pointer-events-none absolute inset-0 h-full w-full overflow-visible">
             {board.edges.map((edge) => {
               const src = board.nodes.find((n) => n.id === edge.fromId)
               const dst = board.nodes.find((n) => n.id === edge.toId)
               if (!src || !dst) return null
+              const x1 = src.x + src.width / 2
+              const y1 = src.y + src.height / 2
+              const x2 = dst.x + dst.width / 2
+              const y2 = dst.y + dst.height / 2
+              const dx = x2 - x1
+              const dy = y2 - y1
+              const length = Math.hypot(dx, dy)
+              const angle = Math.atan2(dy, dx)
               return (
-                <line
+                <div
                   key={edge.id}
-                  x1={src.x + src.width / 2}
-                  y1={src.y + src.height / 2}
-                  x2={dst.x + dst.width / 2}
-                  y2={dst.y + dst.height / 2}
-                  stroke="currentColor"
-                  strokeWidth={1.5}
-                  className="text-muted-foreground"
+                  style={{
+                    left: `${x1}px`,
+                    top: `${y1}px`,
+                    width: `${length}px`,
+                    height: '1.5px',
+                    transformOrigin: '0 50%',
+                    transform: `rotate(${angle}rad)`,
+                  }}
+                  className="pointer-events-none absolute bg-muted-foreground/70"
                 />
               )
             })}
-          </svg>
+          </div>
           {board.nodes.map((node) => {
             const active = selectedIds.includes(node.id)
             return (

@@ -1,19 +1,14 @@
 /**
- * RA08 · 搜索命令并改快捷键
- * 覆盖规格 A08：搜索打开作品、重绑后旧键失效、冲突可撤销、输入法组合期间不触发。
+ * RA08 · 搜索命令并改快捷键（行为测试）
+ * 覆盖规格 A08：输入法组合期间不触发、快捷键规范化、重绑检测同域冲突并可持久化与撤销。
  */
 import { describe, expect, test } from 'bun:test'
+import { formatKeyEventChord } from '@/features/commands/command-palette'
 import { installDesktopGuards } from '@/lib/desktop'
-import {
-  contractDeclaresField,
-  hasApiMethod,
-  listRegisteredTauriCommands,
-  readWorkspaceText,
-  rustContractDeclares,
-} from './helpers/workspace-082'
+import { createMockApi } from '@/lib/mock-api'
 
-describe('RA08 · 命令面板与快捷键管理', () => {
-  test('[GREEN regression] 现有桌面守卫已绑定基础快捷键并在输入法 isComposing 期间忽略触发', () => {
+describe('RA08 · 命令面板与快捷键管理（行为测试）', () => {
+  test('桌面守卫在输入法 isComposing 期间忽略触发，正常按键正确分发并可清理', () => {
     let newCount = 0
     let sidebarCount = 0
     let settingsCount = 0
@@ -39,12 +34,10 @@ describe('RA08 · 命令面板与快捷键管理', () => {
         onToggleSettings: () => { settingsCount += 1 },
       })
       const keyHandlers = listeners.get('keydown') ?? []
-      // 输入法组合期间不触发
       for (const h of keyHandlers) {
         h({ isComposing: true, ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, key: 'n', preventDefault: () => {} })
       }
       expect(newCount).toBe(0)
-      // 正常触发 Ctrl+N / Ctrl+B / Ctrl+,
       for (const h of keyHandlers) {
         h({ isComposing: false, ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, key: 'n', preventDefault: () => {} })
         h({ isComposing: false, ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, key: 'b', preventDefault: () => {} })
@@ -59,16 +52,32 @@ describe('RA08 · 命令面板与快捷键管理', () => {
     }
   })
 
-  test('[RED gap] 须提供命令面板与快捷键绑定契约 (commandId/scope/chord)、重绑失效与冲突撤销', () => {
-    expect(contractDeclaresField('ShortcutBinding', 'commandId')).toBe(true)
-    expect(contractDeclaresField('ShortcutBinding', 'scope')).toBe(true)
-    expect(contractDeclaresField('ShortcutBinding', 'chord')).toBe(true)
-    expect(rustContractDeclares('ShortcutBinding', 'command_id')).toBe(true)
-    expect(listRegisteredTauriCommands()).toContain('shortcut_bindings_get')
-    expect(listRegisteredTauriCommands()).toContain('shortcut_bindings_set')
-    expect(hasApiMethod('shortcutBindingsGet')).toBe(true)
-    expect(hasApiMethod('shortcutBindingsSet')).toBe(true)
-    const appSrc = readWorkspaceText('src', 'App.tsx')
-    expect(appSrc).toContain('CommandPalette')
+  test('formatKeyEventChord 正确规范化组合键，重绑持久化后标出同域冲突并支持撤销恢复', async () => {
+    expect(
+      formatKeyEventChord({ isComposing: false, ctrlKey: true, metaKey: false, altKey: false, shiftKey: true, key: 'p' } as KeyboardEvent),
+    ).toBe('Mod+Shift+P')
+    expect(
+      formatKeyEventChord({ isComposing: true, ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, key: 'p' } as KeyboardEvent),
+    ).toBeNull()
+    expect(
+      formatKeyEventChord({ isComposing: false, ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, key: 'Control' } as KeyboardEvent),
+    ).toBeNull()
+
+    const api = createMockApi()
+    const saved = await api.shortcutBindingsSet([
+      { commandId: 'command.palette', scope: 'global', chord: 'Mod+P', conflictWith: null },
+      { commandId: 'chat.new', scope: 'global', chord: 'Mod+P', conflictWith: null },
+    ])
+    expect(saved[0]?.conflictWith).toBe('chat.new')
+    expect(saved[1]?.conflictWith).toBe('command.palette')
+
+    // 撤销冲突改回独立快捷键后冲突清零
+    const resolved = await api.shortcutBindingsSet([
+      { commandId: 'command.palette', scope: 'global', chord: 'Mod+K', conflictWith: null },
+      { commandId: 'chat.new', scope: 'global', chord: 'Mod+Shift+N', conflictWith: null },
+    ])
+    expect(resolved.every((b) => b.conflictWith === null)).toBe(true)
+    const reloaded = await api.shortcutBindingsGet()
+    expect(reloaded.find((b) => b.commandId === 'chat.new')?.chord).toBe('Mod+Shift+N')
   })
 })

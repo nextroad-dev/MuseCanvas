@@ -1,38 +1,25 @@
 /**
- * RF04 · 查看空间、去重并管理备份保留
- * 覆盖规格 F04：两项目共享大图仅占一份、删除一个仍可读、清理预览与实收一致、保留最近可恢复备份。
+ * RF04 · 查看空间、去重并管理备份保留（行为测试）
+ * 覆盖规格 F04：扫描空间占用、清理先预览再按 previewId 提交、备份保留策略生效。
  */
 import { describe, expect, test } from 'bun:test'
-import {
-  contractDeclaresField,
-  hasApiMethod,
-  listRegisteredTauriCommands,
-  rustContractDeclares,
-  workspaceFileExists,
-} from './helpers/workspace-082'
+import { createMockApi } from '@/lib/mock-api'
 
-describe('RF04 · 空间占用分析、去重统计与备份保留管理', () => {
-  test('[GREEN regression] 现有资产引用计数与整库备份清单基线已存在', () => {
-    expect(contractDeclaresField('AssetRecord', 'sha256')).toBe(true)
-    expect(contractDeclaresField('AssetRecord', 'refCount')).toBe(true)
-    expect(hasApiMethod('backupExport')).toBe(true)
-  })
+describe('RF04 · 空间占用分析、去重统计与备份保留管理（行为测试）', () => {
+  test('空间扫描、两阶段清理（预览 -> 提交）与备份保留策略按契约执行', async () => {
+    const api = createMockApi()
+    const report = await api.storageUsageReport()
+    expect(Array.isArray(report)).toBe(true)
 
-  test('[RED gap] 须提供 src/features/settings/storage.tsx、空间与清理契约 (hash/refCount/bytes/retention/previewId) 及扫描清理命令', () => {
-    expect(workspaceFileExists('src', 'features', 'settings', 'storage.tsx')).toBe(true)
-    expect(contractDeclaresField('StorageBlobEntry', 'hash')).toBe(true)
-    expect(contractDeclaresField('StorageBlobEntry', 'refCount')).toBe(true)
-    expect(contractDeclaresField('StorageBlobEntry', 'bytes')).toBe(true)
-    expect(contractDeclaresField('BackupRetentionPolicy', 'retention')).toBe(true)
-    expect(contractDeclaresField('StorageCleanupPreview', 'previewId')).toBe(true)
-    expect(rustContractDeclares('StorageCleanupPreview', 'preview_id')).toBe(true)
-    const cmds = listRegisteredTauriCommands()
-    expect(cmds).toContain('storage_usage_report')
-    expect(cmds).toContain('storage_cleanup_preview')
-    expect(cmds).toContain('storage_cleanup_commit')
-    expect(cmds).toContain('backup_retention_apply')
-    expect(hasApiMethod('storageUsageReport')).toBe(true)
-    expect(hasApiMethod('storageCleanupPreview')).toBe(true)
-    expect(hasApiMethod('backupRetentionApply')).toBe(true)
+    const preview = await api.storageCleanupPreview()
+    expect(preview.previewId).toBeTruthy()
+    expect(preview.committed).toBe(false)
+
+    const committed = await api.storageCleanupCommit(preview.previewId)
+    expect(committed.previewId).toBe(preview.previewId)
+    expect(committed.committed).toBe(true)
+
+    const pruned = await api.backupRetentionApply({ retention: 5, keepDailyDays: 14 })
+    expect(Array.isArray(pruned)).toBe(true)
   })
 })

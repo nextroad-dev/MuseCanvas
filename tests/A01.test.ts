@@ -4,16 +4,13 @@
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { Conversation, Message, Model, Provider } from '@/lib/contract'
+import { createMockApi } from '@/lib/mock-api'
 import {
-  contractDeclaresField,
   createMemoryStorage,
-  hasApiMethod,
-  listRegisteredTauriCommands,
   makeTestConversation,
   makeTestMessage,
   makeTestModel,
   makeTestProvider,
-  rustContractDeclares,
 } from './helpers/workspace-082'
 
 const originalStorage = globalThis.localStorage
@@ -170,10 +167,14 @@ describe('RA01 · 会话选模与搜索隔离', () => {
     expect(sent).toBe(false)
     expect(sendInvocations).toBe(0)
 
-    // 契约与后端持久化：需提供 conversationSetPreferredModel / manualModelId 跨重启持久化
-    expect(hasApiMethod('conversationSetPreferredModel')).toBe(true)
-    expect(listRegisteredTauriCommands()).toContain('conversation_set_preferred_model')
-    expect(contractDeclaresField('RuntimePreferences', 'manualModelId')).toBe(true)
-    expect(rustContractDeclares('RuntimePreferences', 'manual_model_id')).toBe(true)
+    // 行为持久化校验：runtimePreferences.manualModelId 与 conversationSetPreferredModel 真实往返
+    const mock = createMockApi()
+    const created = await mock.conversationCreate('持久化验证')
+    const updatedConv = await mock.conversationSetPreferredModel(created.id, modelB.id)
+    expect(updatedConv.preferredModelId).toBe(modelB.id)
+    const prefs = await mock.runtimePreferencesUpdate({ manualModelId: modelB.id })
+    expect(prefs.manualModelId).toBe(modelB.id)
+    const reloaded = await mock.runtimePreferencesGet()
+    expect(reloaded.manualModelId).toBe(modelB.id)
   })
 })

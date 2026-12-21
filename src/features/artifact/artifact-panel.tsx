@@ -61,7 +61,7 @@ import {
   suggestedExportFileName,
   type ExportSubmitPayload,
 } from './export-dialog'
-import { renderChartToPngBase64, renderSvgToPngBase64 } from './export-client'
+import { buildHtmlForeignObjectSvg, renderChartToPngBase64, renderSvgToPngBase64 } from './export-client'
 import { artifactTypeLabel } from './extract-blocks'
 import { ArtifactTypeGlyph } from './icon-map'
 import type { PreviewRecoverySnapshot, PreviewTargetIdentity } from './preview-recovery'
@@ -672,7 +672,7 @@ export function ArtifactPanel({
           if (metrics.requiresTiling) {
             setVisualStatus(`检测到长页面（高 ${metrics.fullHeight}px，建议分 ${metrics.tileCount} 片渲染），正在按整页高度导出`)
           }
-          const safeSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="${metrics.viewportWidth}" height="${Math.min(metrics.fullHeight, 4096)}"><foreignObject width="100%" height="100%"><div xmlns="http://www.w3.org/1999/xhtml">${doc.content.replace(/<script[\s\S]*?<\/script>/gi, '')}</div></foreignObject></svg>`
+          const safeSvg = buildHtmlForeignObjectSvg(doc.content, metrics.viewportWidth, metrics.fullHeight)
           pngBase64 = await renderSvgToPngBase64(safeSvg, 1)
         } else {
           throw new Error('PNG 导出仅支持 SVG、图表、图片或 HTML 作品')

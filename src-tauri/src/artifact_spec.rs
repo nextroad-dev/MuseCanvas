@@ -1149,14 +1149,29 @@ mod c01 {
 
     #[test]
     fn gap_composition_visual_patch_supports_multi_node_text_style_and_asset_patch() {
-        let prod = include_str!("artifact_spec.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap_or("");
-        assert!(
-            prod.contains("pub fn apply_visual_patch"),
-            "RC01 gap: artifact_spec.rs 缺少多节点受限可视化补丁函数 apply_visual_patch（仅改选区文字/样式/图片并拒绝非法属性）"
-        );
+        let doc = r#"{"schemaVersion":1,"root":{"id":"page-1","type":"Page","children":[{"id":"t1","type":"Text","text":"旧标题"},{"id":"t2","type":"Text","text":"保持不变"}]}}"#;
+        let patch = crate::contract::CompositionVisualPatch {
+            node_ids: vec!["t1".into()],
+            text: Some("新标题".into()),
+            style_patch: Some(serde_json::json!({"tone": "accent", "size": "lg"})),
+            asset_id: None,
+        };
+        let patched = apply_visual_patch(doc, &patch).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&patched).unwrap();
+        assert_eq!(v["root"]["children"][0]["text"], "新标题");
+        assert_eq!(v["root"]["children"][0]["tone"], "accent");
+        assert_eq!(v["root"]["children"][0]["size"], "lg");
+        assert_eq!(v["root"]["children"][1]["text"], "保持不变");
+        assert!(v["root"]["children"][1].get("tone").is_none());
+
+        // Reject forbidden style/event keys
+        let bad_patch = crate::contract::CompositionVisualPatch {
+            node_ids: vec!["t1".into()],
+            text: None,
+            style_patch: Some(serde_json::json!({"onclick": "alert(1)"})),
+            asset_id: None,
+        };
+        assert!(apply_visual_patch(doc, &bad_patch).is_err());
     }
 }
 

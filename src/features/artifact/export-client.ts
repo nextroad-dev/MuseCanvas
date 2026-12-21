@@ -19,6 +19,13 @@ function extractSvgDataUrlFromSrcDoc(srcDoc: string): string | null {
   return match ? match[1] : null
 }
 
+export function buildHtmlForeignObjectSvg(html: string, width: number, height: number): string {
+  const safeW = Math.max(1, Math.min(MAX_RASTER_EDGE, Math.round(width)))
+  const safeH = Math.max(1, Math.min(MAX_RASTER_EDGE, Math.round(height)))
+  const stripped = html.replace(/<script[\s\S]*?<\/script>/gi, '')
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${safeW}" height="${safeH}"><foreignObject width="100%" height="100%"><div xmlns="http://www.w3.org/1999/xhtml">${stripped}</div></foreignObject></svg>`
+}
+
 function clampScale(width: number, height: number, desiredScale: number): { outW: number; outH: number } {
   const safeW = Math.max(1, width)
   const safeH = Math.max(1, height)

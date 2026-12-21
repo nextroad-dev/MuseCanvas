@@ -1,38 +1,54 @@
 /**
- * RA13 · 主动截图标注并提问
- * 覆盖规格 A13：框选双屏区域、打码后预览并确认才附加、取消清临时图、发送仅含合成图。
+ * RA13 · 主动截图标注并提问（行为测试）
+ * 覆盖规格 A13：框选区域暂存预览、打码确认后才生成附件、取消清临时图且不可再次提交。
  */
 import { describe, expect, test } from 'bun:test'
-import {
-  contractDeclaresField,
-  hasApiMethod,
-  KNOWN_2X2_PNG_BASE64,
-  listRegisteredTauriCommands,
-  readWorkspaceText,
-  rustContractDeclares,
-} from './helpers/workspace-082'
+import { createMockApi } from '@/lib/mock-api'
+import { KNOWN_2X2_PNG_BASE64 } from './helpers/workspace-082'
 
-describe('RA13 · 主动截图标注、本地打码扁平化与提问', () => {
-  test('[GREEN regression] 附件系统已支持导入 PNG 字节流并在发送前校验视觉能力', () => {
-    expect(hasApiMethod('attachmentImportBytes')).toBe(true)
-    expect(listRegisteredTauriCommands()).toContain('attachment_import_bytes')
-    expect(KNOWN_2X2_PNG_BASE64.length).toBeGreaterThan(20)
-  })
+describe('RA13 · 主动截图标注、本地打码扁平化与临时图清理（行为测试）', () => {
+  test('框选暂存 -> 标注打码确认生成附件；取消路径彻底清理临时图且拒绝二次提交', async () => {
+    const api = createMockApi()
 
-  test('[RED gap] 须提供截图标注契约 (region/strokes/redactions/attachmentId)、本地打码扁平化与取消清理命令', () => {
-    expect(contractDeclaresField('ScreenCaptureRequest', 'region')).toBe(true)
-    expect(contractDeclaresField('ScreenCaptureAnnotation', 'strokes')).toBe(true)
-    expect(contractDeclaresField('ScreenCaptureAnnotation', 'redactions')).toBe(true)
-    expect(contractDeclaresField('ScreenCaptureCommitResult', 'attachmentId')).toBe(true)
-    expect(rustContractDeclares('ScreenCaptureAnnotation', 'redactions')).toBe(true)
-    const cmds = listRegisteredTauriCommands()
-    expect(cmds).toContain('capture_screen_region')
-    expect(cmds).toContain('capture_commit_annotated')
-    expect(cmds).toContain('capture_cancel_temp')
-    expect(hasApiMethod('captureScreenRegion')).toBe(true)
-    expect(hasApiMethod('captureCommitAnnotated')).toBe(true)
-    expect(hasApiMethod('captureCancelTemp')).toBe(true)
-    const chatSrc = readWorkspaceText('src', 'features', 'chat', 'chat-pane.tsx')
-    expect(chatSrc).toContain('captureScreenRegion')
+    // 1. 正常确认路径
+    const staged = await api.captureScreenRegion({
+      region: { x: 100, y: 120, width: 640, height: 360, monitorId: 'primary' },
+      pngBase64: KNOWN_2X2_PNG_BASE64,
+    })
+    expect(staged.tempId).toBeTruthy()
+    expect(staged.width).toBe(640)
+    expect(staged.height).toBe(360)
+
+    const committed = await api.captureCommitAnnotated({
+      tempId: staged.tempId,
+      strokes: [{ points: [{ x: 4, y: 4 }, { x: 40, y: 20 }], color: '#ff0000', width: 2 }],
+      redactions: [{ x: 8, y: 8, width: 48, height: 24 }],
+    })
+    expect(committed.attachmentId).toBeTruthy()
+    expect(committed.sha256).toBeTruthy()
+
+    // 已提交的临时图不得重复提交
+    await expect(
+      api.captureCommitAnnotated({
+        tempId: staged.tempId,
+        strokes: [],
+        redactions: [],
+      }),
+    ).rejects.toThrow()
+
+    // 2. 取消路径：临时截图立即清理且无法提交
+    const stagedCancel = await api.captureScreenRegion({
+      region: { x: 0, y: 0, width: 320, height: 200, monitorId: null },
+      pngBase64: KNOWN_2X2_PNG_BASE64,
+    })
+    const cancelled = await api.captureCancelTemp(stagedCancel.tempId)
+    expect(cancelled).toBe(true)
+    await expect(
+      api.captureCommitAnnotated({
+        tempId: stagedCancel.tempId,
+        strokes: [],
+        redactions: [{ x: 0, y: 0, width: 10, height: 10 }],
+      }),
+    ).rejects.toThrow()
   })
 })

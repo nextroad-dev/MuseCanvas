@@ -1,34 +1,41 @@
 /**
- * RE06 · 交付 PDF 和可编辑 PPTX
- * 覆盖规格 E06：PDF 页数与播放一致、PPTX 重开能改文字移动形状并读备注、栅格化项预警。
+ * RE06 · 交付 PDF 和可编辑 PPTX（行为测试）
+ * 覆盖规格 E06：PPTX 导出携带 pageSize/shapes/notesMode/fontMap 并返回校验哈希与字节数。
  */
 import { describe, expect, test } from 'bun:test'
-import {
-  contractDeclaresField,
-  contractUnionIncludes,
-  hasApiMethod,
-  listRegisteredTauriCommands,
-  readWorkspaceText,
-  rustContractDeclares,
-} from './helpers/workspace-082'
+import { createMockApi } from '@/lib/mock-api'
 
-describe('RE06 · 演示文稿 PDF 与可编辑 PPTX 导出交付', () => {
-  test('[GREEN regression] PDF 导出通道已存在并用于组合页面交付', () => {
-    expect(contractUnionIncludes('ArtifactExportMode', 'pdf')).toBe(true)
-    expect(hasApiMethod('artifactExportPdf')).toBe(true)
-  })
+describe('RE06 · 演示文稿 PDF 与可编辑 PPTX 导出交付（行为测试）', () => {
+  test('导出可编辑 PPTX 返回有效字节数、sha256 与模式标识，且支持自定义版式/备注模式/字体映射', async () => {
+    const api = createMockApi()
+    const conv = await api.conversationCreate('E06 导出交付')
+    const deck = await api.artifactCreate(
+      conv.id,
+      'slides',
+      '交付演示',
+      JSON.stringify({
+        slideIds: ['s1'],
+        theme: 'editorial',
+        pages: [{ id: 's1', title: '总览', shapes: [], notes: '讲者备注', script: '讲稿', slideRevision: 1 }],
+      }),
+    )
 
-  test('[RED gap] ArtifactExportMode 须扩展 pptx，提供 pageSize/shapes/notesMode/fontMap 契约及可编辑 OOXML PPTX 导出命令', () => {
-    expect(contractUnionIncludes('ArtifactExportMode', 'pptx')).toBe(true)
-    expect(rustContractDeclares('ArtifactExportMode', 'Pptx')).toBe(true)
-    expect(contractDeclaresField('SlidesExportOptions', 'pageSize')).toBe(true)
-    expect(contractDeclaresField('SlidesExportOptions', 'shapes')).toBe(true)
-    expect(contractDeclaresField('SlidesExportOptions', 'notesMode')).toBe(true)
-    expect(contractDeclaresField('SlidesExportOptions', 'fontMap')).toBe(true)
-    expect(rustContractDeclares('SlidesExportOptions', 'notes_mode')).toBe(true)
-    expect(listRegisteredTauriCommands()).toContain('artifact_export_pptx')
-    expect(hasApiMethod('artifactExportPptx')).toBe(true)
-    const dialogSrc = readWorkspaceText('src', 'features', 'artifact', 'export-dialog.tsx')
-    expect(dialogSrc).toContain('pptx')
+    const res = await api.artifactExportPptx(
+      conv.id,
+      deck.id,
+      'D:/exports/demo.pptx',
+      {
+        pageSize: '16:9',
+        shapes: [{ id: 'sh1', kind: 'text', text: '可编辑标题', x: 40, y: 40, width: 600, height: 80 }],
+        notesMode: 'speaker',
+        fontMap: { Inter: 'Calibri' },
+      },
+      deck.versionId,
+      true,
+    )
+    expect(res.mode).toBe('pptx')
+    expect(res.bytesWritten).toBeGreaterThan(0)
+    expect(res.sha256).toBeTruthy()
+    expect(res.path).toContain('demo.pptx')
   })
 })

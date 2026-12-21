@@ -928,14 +928,37 @@ mod a04 {
 
     #[test]
     fn gap_preview_pane_viewport_and_scoped_theme_metadata_contract() {
-        let prod = include_str!("artifact_preview.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap_or("");
-        assert!(
-            prod.contains("struct ArtifactPreviewPane") || prod.contains("fn register_pane"),
-            "RA04 gap: artifact_preview.rs 尚未支持按 paneId 绑定设备宽高 (390x844 旋转互换) 与独立深浅主题元数据"
-        );
+        let mut registry = Registry::default();
+        let now = Instant::now();
+        let pane_mobile = ArtifactPreviewViewport {
+            pane_id: "pane-mobile".into(),
+            width: 844,
+            height: 390,
+            rotated: true,
+            theme: "dark".into(),
+        };
+        let pane_desktop = ArtifactPreviewViewport {
+            pane_id: "pane-desktop".into(),
+            width: 1280,
+            height: 800,
+            rotated: false,
+            theme: "light".into(),
+        };
+        let p1 = registry
+            .register_pane("<html><body>mobile</body></html>".into(), pane_mobile.clone(), now)
+            .unwrap();
+        let p2 = registry
+            .register_pane("<html><body>desktop</body></html>".into(), pane_desktop.clone(), now)
+            .unwrap();
+        assert_ne!(p1.id, p2.id);
+        assert_eq!(p1.viewport.theme, "dark");
+        assert!(p1.viewport.rotated);
+        assert_eq!(p2.viewport.theme, "light");
+        assert!(!p2.viewport.rotated);
+        let req1 = Request::builder().method(Method::GET).uri(&p1.url).body(Vec::new()).unwrap();
+        let req2 = Request::builder().method(Method::GET).uri(&p2.url).body(Vec::new()).unwrap();
+        assert_eq!(registry.respond(&req1, now).status(), StatusCode::OK);
+        assert_eq!(registry.respond(&req2, now).status(), StatusCode::OK);
     }
 }
 

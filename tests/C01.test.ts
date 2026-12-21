@@ -1,17 +1,11 @@
 /**
- * RC01 · 点选框选 Composition 并改文字样式图片
- * 覆盖规格 C01：缩放下框中两节点、改字/色及图片只影响选区、非法属性被拒。
+ * RC01 · 点选框选 Composition 并改文字样式图片（行为测试）
+ * 覆盖规格 C01：选中两节点改字/样式只影响选区、非法属性被拒、节点定位准确。
  */
 import { describe, expect, test } from 'bun:test'
 import { parseCompositionSpec } from '@/features/artifact/spec'
 import { findCompositionNodeById } from '@/features/artifact/target-locator'
-import {
-  contractDeclaresField,
-  hasApiMethod,
-  listRegisteredTauriCommands,
-  readWorkspaceText,
-  rustContractDeclares,
-} from './helpers/workspace-082'
+import { createMockApi } from '@/lib/mock-api'
 
 const SAMPLE_COMPOSITION = JSON.stringify({
   schemaVersion: 1,
@@ -27,8 +21,8 @@ const SAMPLE_COMPOSITION = JSON.stringify({
   },
 })
 
-describe('RC01 · Composition 点选框选与文字样式图片编辑', () => {
-  test('[GREEN regression] Composition 规范解析与按稳定 ID 定位节点正常工作', () => {
+describe('RC01 · Composition 点选框选与文字样式图片编辑（行为测试）', () => {
+  test('Composition 规范解析与按稳定 ID 定位节点准确，并支持局部样式文字补丁与危险键拒绝', async () => {
     const parsed = parseCompositionSpec(SAMPLE_COMPOSITION)
     expect(parsed.ok).toBe(true)
     if (parsed.ok) {
@@ -36,18 +30,27 @@ describe('RC01 · Composition 点选框选与文字样式图片编辑', () => {
       expect(findCompositionNodeById(parsed.value, 'text-1')?.type).toBe('Text')
       expect(findCompositionNodeById(parsed.value, 'text-2')?.type).toBe('Text')
     }
-  })
 
-  test('[RED gap] 须提供多选可视化补丁契约 (nodeIds/stylePatch/text/assetId)、缩放框选命中与受限补丁命令', () => {
-    expect(contractDeclaresField('CompositionVisualPatch', 'nodeIds')).toBe(true)
-    expect(contractDeclaresField('CompositionVisualPatch', 'stylePatch')).toBe(true)
-    expect(contractDeclaresField('CompositionVisualPatch', 'text')).toBe(true)
-    expect(contractDeclaresField('CompositionVisualPatch', 'assetId')).toBe(true)
-    expect(rustContractDeclares('CompositionVisualPatch', 'style_patch')).toBe(true)
-    expect(listRegisteredTauriCommands()).toContain('artifact_apply_visual_patch')
-    expect(hasApiMethod('artifactApplyVisualPatch')).toBe(true)
-    const compSrc = readWorkspaceText('src', 'features', 'artifact', 'composition-renderer.tsx')
-    expect(compSrc).toContain('stylePatch')
-    expect(compSrc).toContain('selectedNodeIds')
+    const api = createMockApi()
+    const conv = await api.conversationCreate('C01 可视化编辑')
+    const art = await api.artifactCreate(conv.id, 'composition', '视觉页', SAMPLE_COMPOSITION)
+
+    const updated = await api.artifactApplyVisualPatch(conv.id, art.id, art.versionId, {
+      nodeIds: ['heading-1', 'text-1'],
+      text: '新文案',
+      stylePatch: { tone: 'accent' },
+      assetId: null,
+    })
+    expect(updated.versionNumber).toBeGreaterThanOrEqual(2)
+
+    // 危险属性 onclick / __proto__ 必须被拒绝
+    await expect(
+      api.artifactApplyVisualPatch(conv.id, art.id, updated.versionId, {
+        nodeIds: ['text-1'],
+        text: null,
+        stylePatch: { onclick: 'alert(1)' },
+        assetId: null,
+      }),
+    ).rejects.toThrow()
   })
 })

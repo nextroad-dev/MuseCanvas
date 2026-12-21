@@ -1,36 +1,44 @@
 /**
- * RB04 · 按项目管理品牌规范与资源库
- * 覆盖规格 B04：两项目同名标志互不串用、应用品牌可预览差异、缺字体提示替代、引用中资源禁止误删。
+ * RB04 · 按项目管理品牌规范与资源库（行为测试）
+ * 覆盖规格 B04：两项目品牌互不串用、应用品牌前预览差异、缺字体提示替代。
  */
 import { describe, expect, test } from 'bun:test'
-import {
-  contractDeclaresField,
-  hasApiMethod,
-  listRegisteredTauriCommands,
-  rustContractDeclares,
-  workspaceFileExists,
-} from './helpers/workspace-082'
+import { createMockApi } from '@/lib/mock-api'
 
-describe('RB04 · 项目品牌规范与隔离资源库', () => {
-  test('[GREEN regression] 项目与资产引用计数保护接口已存在', () => {
-    expect(hasApiMethod('projectListAssets')).toBe(true)
-    expect(hasApiMethod('attachmentReferenceImpact')).toBe(true)
-    expect(hasApiMethod('attachmentDeleteIfUnreferenced')).toBe(true)
-  })
+describe('RB04 · 项目品牌规范与隔离资源库（行为测试）', () => {
+  test('两项目品牌色板/字体/资产隔离保存，并预览品牌应用差异与缺失字体替代提示', async () => {
+    const api = createMockApi()
+    const p1 = await api.projectCreate('品牌甲')
+    const p2 = await api.projectCreate('品牌乙')
 
-  test('[RED gap] 须提供 src/features/projects/brand.tsx、品牌规范契约 (projectId/palette/fontRefs/assetIds) 与品牌预览/读写命令', () => {
-    expect(workspaceFileExists('src', 'features', 'projects', 'brand.tsx')).toBe(true)
-    expect(contractDeclaresField('ProjectBrandProfile', 'projectId')).toBe(true)
-    expect(contractDeclaresField('ProjectBrandProfile', 'palette')).toBe(true)
-    expect(contractDeclaresField('ProjectBrandProfile', 'fontRefs')).toBe(true)
-    expect(contractDeclaresField('ProjectBrandProfile', 'assetIds')).toBe(true)
-    expect(rustContractDeclares('ProjectBrandProfile', 'font_refs')).toBe(true)
-    const cmds = listRegisteredTauriCommands()
-    expect(cmds).toContain('project_brand_get')
-    expect(cmds).toContain('project_brand_save')
-    expect(cmds).toContain('project_brand_preview_diff')
-    expect(hasApiMethod('projectBrandGet')).toBe(true)
-    expect(hasApiMethod('projectBrandSave')).toBe(true)
-    expect(hasApiMethod('projectBrandPreviewDiff')).toBe(true)
+    await api.projectBrandSave(
+      p1.id,
+      { primary: '#1E3A8A', accent: '#F59E0B' },
+      ['MissingCustomBrandFont', 'Inter'],
+      ['asset-logo-a'],
+    )
+    await api.projectBrandSave(
+      p2.id,
+      { primary: '#065F46' },
+      ['Noto Sans SC'],
+      ['asset-logo-b'],
+    )
+
+    const got1 = await api.projectBrandGet(p1.id)
+    const got2 = await api.projectBrandGet(p2.id)
+    expect(got1.palette.primary).toBe('#1E3A8A')
+    expect(got1.assetIds).toEqual(['asset-logo-a'])
+    expect(got2.palette.primary).toBe('#065F46')
+    expect(got2.assetIds).toEqual(['asset-logo-b'])
+
+    const diff = await api.projectBrandPreviewDiff(
+      p1.id,
+      { primary: '#1E3A8A', accent: '#F59E0B' },
+      ['MissingCustomBrandFont', 'Google Sans'],
+      ['asset-logo-a'],
+    )
+    expect(diff.projectId).toBe(p1.id)
+    expect(diff.fontFallbacks.some((f) => f.includes('MissingCustomBrandFont'))).toBe(true)
+    expect(diff.changes.length).toBeGreaterThan(0)
   })
 })

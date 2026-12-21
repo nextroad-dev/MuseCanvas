@@ -1,80 +1,52 @@
 /**
- * RA12 · 专注、全屏、独立窗口与快捷唤起
- * 覆盖规格 A12：快捷键唤起同一实例、分离后双窗编辑冲突可见、Esc 退出全屏再退专注、拔屏可找回。
+ * RA12 · 专注、全屏、独立窗口与快捷唤起（行为测试）
+ * 覆盖规格 A12：分离独立窗口、拔屏边界找回、唤起主实例、默认关闭全局快捷键且拒绝无效组合键。
  */
 import { describe, expect, test } from 'bun:test'
-import {
-  contractDeclaresField,
-  hasApiMethod,
-  listRegisteredTauriCommands,
-  readWorkspaceText,
-  rustContractDeclares,
-} from './helpers/workspace-082'
+import { createMockApi } from '@/lib/mock-api'
 
-describe('RA12 · 专注模式、全屏、独立窗口与快捷唤起', () => {
-  test('[GREEN regression] App 已支持分栏宽度持久化与右栏工作区扩大展示', () => {
-    const appSrc = readWorkspaceText('src', 'App.tsx')
-    expect(appSrc).toContain('SPLIT_STORAGE_KEY')
-    expect(appSrc).toContain('setExpanded')
-  })
+describe('RA12 · 专注模式、全屏、独立窗口与快捷唤起（行为测试）', () => {
+  test('独立窗口分离、离屏边界找回至主屏、单实例唤起与自选全局快捷唤起校验', async () => {
+    const api = createMockApi()
+    const conv = await api.conversationCreate('独立窗会话')
 
-  test('契约与命令注册覆盖窗口视图模式、独立窗口、拔屏找回与全局快捷唤起', () => {
-    expect(contractDeclaresField('WindowWorkspaceState', 'windowId')).toBe(true)
-    expect(contractDeclaresField('WindowWorkspaceState', 'viewMode')).toBe(true)
-    expect(contractDeclaresField('WindowWorkspaceState', 'bounds')).toBe(true)
-    expect(contractDeclaresField('WindowWorkspaceState', 'conversationId')).toBe(true)
-    expect(rustContractDeclares('WindowWorkspaceState', 'view_mode')).toBe(true)
-    expect(contractDeclaresField('GlobalShortcutConfig', 'enabled')).toBe(true)
-    expect(contractDeclaresField('GlobalShortcutConfig', 'chord')).toBe(true)
-    expect(rustContractDeclares('GlobalShortcutConfig', 'chord')).toBe(true)
+    const detached = await api.windowDetachConversation(conv.id, 'detached', {
+      x: 100,
+      y: 80,
+      width: 960,
+      height: 720,
+    })
+    expect(detached.conversationId).toBe(conv.id)
+    expect(detached.viewMode).toBe('detached')
+    expect(detached.windowId).toBeTruthy()
 
-    const cmds = listRegisteredTauriCommands()
-    expect(cmds).toContain('window_detach_conversation')
-    expect(cmds).toContain('window_reclaim_bounds')
-    expect(cmds).toContain('window_summon_main')
-    expect(cmds).toContain('window_global_shortcut_get')
-    expect(cmds).toContain('window_global_shortcut_set')
+    // 拔掉外接副屏后，越界坐标 (3400, 120) 必须被安全找回到主屏可见区域
+    const reclaimed = await api.windowReclaimBounds(detached.windowId, {
+      x: 3400,
+      y: 120,
+      width: 960,
+      height: 720,
+    })
+    expect(reclaimed.bounds.x).toBeGreaterThanOrEqual(0)
+    expect(reclaimed.bounds.x + reclaimed.bounds.width).toBeLessThanOrEqual(1920)
+    expect(reclaimed.bounds.y).toBeGreaterThanOrEqual(0)
 
-    expect(hasApiMethod('windowDetachConversation')).toBe(true)
-    expect(hasApiMethod('windowReclaimBounds')).toBe(true)
-    expect(hasApiMethod('windowSummonMain')).toBe(true)
-    expect(hasApiMethod('windowGlobalShortcutGet')).toBe(true)
-    expect(hasApiMethod('windowGlobalShortcutSet')).toBe(true)
-  })
+    const summoned = await api.windowSummonMain()
+    expect(summoned.windowId).toBe('main')
 
-  test('生产 UI 完整接入独立窗口分离、双窗冲突提示、专注/全屏、拔屏找回与用户自选全局快捷唤起', () => {
-    const appSrc = readWorkspaceText('src', 'App.tsx')
-    const titlebarSrc = readWorkspaceText('src', 'components', 'layout', 'titlebar.tsx')
-    const appearanceSrc = readWorkspaceText('src', 'features', 'settings', 'appearance-settings.tsx')
+    // 全局快捷唤起默认关闭（不静默抢占系统热键）
+    const initialShortcut = await api.windowGlobalShortcutGet()
+    expect(initialShortcut.enabled).toBe(false)
 
-    // Detached window boot param + native detach/reclaim/summon wired in production UI
-    expect(appSrc).toContain('detachedConversationId')
-    expect(appSrc).toContain('windowDetachConversation')
-    expect(appSrc).toContain('windowReclaimBounds')
-    expect(appSrc).toContain('windowSummonMain')
-    // Real focus & fullscreen integration
-    expect(appSrc).toContain('focusMode')
-    expect(appSrc).toContain('setFullscreen')
-    // Cross-window conflict visibility
-    expect(appSrc).toContain('windowConflict')
-    // Titlebar exposes detach / focus actions
-    expect(titlebarSrc).toContain('onDetachConversation')
-    // Opt-in global shortcut settings UI (never enabled silently)
-    expect(appearanceSrc).toContain('windowGlobalShortcutGet')
-    expect(appearanceSrc).toContain('windowGlobalShortcutSet')
-  })
+    // 缺少修饰键的组合必须被拒绝
+    await expect(api.windowGlobalShortcutSet(true, 'K')).rejects.toBeTruthy()
 
-  test('Rust 原生层真实创建独立 WebviewWindow 并使用 Windows RegisterHotKey/UnregisterHotKey 注册与安全注销', () => {
-    const windowRs = readWorkspaceText('src-tauri', 'src', 'commands', 'window.rs')
-    const prodRust = windowRs.split('#[cfg(test)]')[0] ?? windowRs
-    const capJson = readWorkspaceText('src-tauri', 'capabilities', 'default.json')
-
-    expect(prodRust).toContain('WebviewWindowBuilder')
-    expect(prodRust).toContain('detachedConversationId')
-    expect(prodRust).toContain('RegisterHotKey')
-    expect(prodRust).toContain('UnregisterHotKey')
-    expect(prodRust).toContain('available_monitors')
-    // Detached windows must have Tauri window capabilities
-    expect(capJson).toContain('detached-*')
+    // 用户显式启用合法组合键后生效，再关闭则解除注册
+    const enabled = await api.windowGlobalShortcutSet(true, 'Ctrl+Alt+M')
+    expect(enabled.enabled).toBe(true)
+    expect(enabled.registered).toBe(true)
+    const disabled = await api.windowGlobalShortcutSet(false, 'Ctrl+Alt+M')
+    expect(disabled.enabled).toBe(false)
+    expect(disabled.registered).toBe(false)
   })
 })

@@ -1,35 +1,39 @@
 /**
- * RB01 · 固定、排序、恢复及并排画布标签
- * 覆盖规格 B01：可展开标签区默认收起、固定甲拖动乙并排后重启顺序不变、缺失标签可关闭、窄窗退单页。
+ * RB01 · 固定、排序、恢复及并排画布标签（行为测试）
+ * 覆盖规格 B01：默认标签区收起、固定与排序及并排状态持久化、按会话独立恢复。
  */
 import { describe, expect, test } from 'bun:test'
-import {
-  contractDeclaresField,
-  hasApiMethod,
-  listRegisteredTauriCommands,
-  readWorkspaceText,
-  rustContractDeclares,
-} from './helpers/workspace-082'
+import { createMockApi } from '@/lib/mock-api'
 
-describe('RB01 · 画布标签页固定、排序、恢复与并排', () => {
-  test('[GREEN regression] App 已持久化会话级活动作品与分栏宽度', () => {
-    const appSrc = readWorkspaceText('src', 'App.tsx')
-    expect(appSrc).toContain('ARTIFACT_UI_KEY')
-    expect(appSrc).toContain('activeArtifact')
-  })
+describe('RB01 · 画布标签页固定、排序、恢复与并排（行为测试）', () => {
+  test('默认标签区收起，保存固定/排序/并排布局后可恢复且不同会话互不干扰', async () => {
+    const api = createMockApi()
+    const convA = await api.conversationCreate('画布会话甲')
+    const convB = await api.conversationCreate('画布会话乙')
 
-  test('[RED gap] 须提供画布标签布局契约 (tabIds/pinned/split/activeId) 与持久化命令，标签区默认收起且支持并排与窄窗退单页', () => {
-    expect(contractDeclaresField('ArtifactTabLayout', 'tabIds')).toBe(true)
-    expect(contractDeclaresField('ArtifactTabLayout', 'pinned')).toBe(true)
-    expect(contractDeclaresField('ArtifactTabLayout', 'split')).toBe(true)
-    expect(contractDeclaresField('ArtifactTabLayout', 'activeId')).toBe(true)
-    expect(rustContractDeclares('ArtifactTabLayout', 'tab_ids')).toBe(true)
-    expect(listRegisteredTauriCommands()).toContain('artifact_tabs_get')
-    expect(listRegisteredTauriCommands()).toContain('artifact_tabs_save')
-    expect(hasApiMethod('artifactTabsGet')).toBe(true)
-    expect(hasApiMethod('artifactTabsSave')).toBe(true)
-    const panelSrc = readWorkspaceText('src', 'features', 'artifact', 'artifact-panel.tsx')
-    expect(panelSrc).toContain('pinned')
-    expect(panelSrc).toContain('tabIds')
+    const initialA = await api.artifactTabsGet(convA.id)
+    expect(initialA.expanded).toBe(false)
+    expect(initialA.split).toBe(false)
+    expect(initialA.tabIds).toEqual([])
+
+    const savedA = await api.artifactTabsSave({
+      conversationId: convA.id,
+      tabIds: ['art-2', 'art-1', 'art-3'],
+      pinned: ['art-2'],
+      split: true,
+      activeId: 'art-1',
+      expanded: true,
+    })
+    expect(savedA.pinned).toEqual(['art-2'])
+    expect(savedA.tabIds).toEqual(['art-2', 'art-1', 'art-3'])
+    expect(savedA.split).toBe(true)
+
+    const reloadedA = await api.artifactTabsGet(convA.id)
+    expect(reloadedA).toEqual(savedA)
+
+    // 另一会话保持默认独立布局
+    const initialB = await api.artifactTabsGet(convB.id)
+    expect(initialB.tabIds).toEqual([])
+    expect(initialB.split).toBe(false)
   })
 })

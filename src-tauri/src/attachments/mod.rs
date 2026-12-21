@@ -63,14 +63,6 @@ mod a13 {
 
     #[test]
     fn gap_screen_capture_annotation_redaction_flattening_pipeline() {
-        let prod = include_str!("mod.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap_or("");
-        assert!(
-            prod.contains("pub mod capture") || prod.contains("fn flatten_annotated_capture"),
-            "RA13 gap: attachments/mod.rs 缺少主动截图区域采集、本地打码扁平化合成与取消清临时图管线"
-        );
         // 行为核验：框选暂存 -> 取消清临时图；框选暂存 -> 打码扁平化提交成确认附件并清临时图
         let dir = std::env::temp_dir().join(format!("mc-a13-cap-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&dir).unwrap();

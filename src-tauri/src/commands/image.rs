@@ -498,14 +498,10 @@ mod e02 {
 
     #[test]
     fn gap_image_editing_commands_mask_outpaint_crop_upscale_matting() {
-        let lib_prod = include_str!("../lib.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap_or("");
-        assert!(
-            lib_prod.contains("image_edit_apply") && lib_prod.contains("image_capabilities_get"),
-            "RE02 gap: commands/image.rs 尚未实现并注册蒙版重绘/扩图/裁剪/放大/抠图与能力声明命令"
-        );
+        let caps_full = image_capabilities_get(Some("gpt-image-1".into())).unwrap();
+        assert!(caps_full.inpaint && caps_full.outpaint && caps_full.crop && caps_full.upscale && caps_full.matting);
+        let caps_basic = image_capabilities_get(Some("basic-readonly".into())).unwrap();
+        assert!(!caps_basic.inpaint && !caps_basic.outpaint && !caps_basic.matting);
         // Behavioral pixel verification on deterministic 4x4 PNG
         let src_png = crate::provider::image::synthesize_candidate_png(4, 4, 7).unwrap();
         let (w, h, rgba) = decode_rgba_png(&src_png).unwrap();

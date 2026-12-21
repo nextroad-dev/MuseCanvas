@@ -868,6 +868,8 @@ export function App() {
         input.artifactId,
         input.targetPath,
         { pageSize: '16:9', shapes: [], notesMode: 'speaker', fontMap: {} },
+        input.versionId ?? null,
+        input.allowOverwrite ?? false,
       )
     }
     return api.artifactExport(input)

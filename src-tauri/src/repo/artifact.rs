@@ -572,21 +572,74 @@ pub fn update_with_options(
     tool_call_id: Option<&str>,
     call_hash: Option<&str>,
 ) -> AppResult<ArtifactDocument> {
+    let tx = conn.unchecked_transaction()?;
+    let mut created_files = Vec::new();
+    let result = update_with_options_in_tx(
+        &tx,
+        data_dir,
+        artifact_id,
+        base_version_id,
+        content,
+        new_title,
+        source,
+        change_summary,
+        reverted_from_version_id,
+        message_id,
+        request_id,
+        tool_call_id,
+        call_hash,
+        &mut created_files,
+    );
+    match result {
+        Ok(doc) => {
+            tx.commit()?;
+            Ok(doc)
+        }
+        Err(err) => {
+            for path in &created_files {
+                let _ = fs::remove_file(path);
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Transaction-aware variant of `update_with_options`: the caller owns the SQLite
+/// transaction (no nested `BEGIN`), so batch operations can atomically apply several
+/// versioned updates and roll them back together. Any stored content file created by
+/// this call is appended to `created_files` so the caller can clean it up on rollback.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn update_with_options_in_tx(
+    tx: &Connection,
+    data_dir: &Path,
+    artifact_id: &str,
+    base_version_id: &str,
+    content: &str,
+    new_title: Option<&str>,
+    source: &str,
+    change_summary: Option<&str>,
+    reverted_from_version_id: Option<&str>,
+    message_id: Option<&str>,
+    request_id: Option<&str>,
+    tool_call_id: Option<&str>,
+    call_hash: Option<&str>,
+    created_files: &mut Vec<PathBuf>,
+) -> AppResult<ArtifactDocument> {
     validate_content(content)?;
     validate_source(source)?;
     let change_summary = validate_change_summary(change_summary)?;
     validate_idempotency(request_id, tool_call_id, call_hash)?;
-    if let Some(existing) = existing_idempotent_version(conn, request_id, tool_call_id, call_hash)?
+    if let Some(existing) = existing_idempotent_version(tx, request_id, tool_call_id, call_hash)?
     {
         if existing.0 != artifact_id {
             return Err(AppError::invalid(
                 "tool-call id was already committed to a different artifact",
             ));
         }
-        return read(conn, data_dir, &existing.0, Some(&existing.1));
+        return read(tx, data_dir, &existing.0, Some(&existing.1));
     }
 
-    let current_doc = read(conn, data_dir, artifact_id, None)?;
+    let current_doc = read(tx, data_dir, artifact_id, None)?;
     if current_doc.version_id != base_version_id {
         return Err(AppError::invalid(
             "artifact changed since it was read; reload before updating",
@@ -619,9 +672,11 @@ pub fn update_with_options(
 
     let version_id = new_id();
     let stored = store_content(data_dir, &version_id, content)?;
+    if let Some(path) = stored.absolute_file.clone() {
+        created_files.push(path);
+    }
     let created_at = now_ms();
     let write_result = (|| -> AppResult<()> {
-        let tx = conn.unchecked_transaction()?;
         let current: String = tx.query_row(
             "SELECT current_version_id FROM artifacts WHERE id = ?1",
             [artifact_id],
@@ -633,7 +688,7 @@ pub fn update_with_options(
             ));
         }
         insert_version(
-            &tx,
+            tx,
             &version_id,
             artifact_id,
             Some(base_version_id),
@@ -660,16 +715,18 @@ pub fn update_with_options(
             ));
         }
         if current_doc.r#type == ArtifactType::Composition && serde_json::from_str::<Value>(content)?["schemaVersion"]==2 {
-            copy_version_source_bindings(&tx,artifact_id,base_version_id,&version_id)?;
+            copy_version_source_bindings(tx,artifact_id,base_version_id,&version_id)?;
         }
-        tx.commit()?;
         Ok(())
     })();
     if write_result.is_err() {
         cleanup_stored_file(&stored);
+        if let Some(path) = stored.absolute_file.as_ref() {
+            created_files.retain(|p| p != path);
+        }
     }
     write_result?;
-    read(conn, data_dir, artifact_id, Some(&version_id))
+    read(tx, data_dir, artifact_id, Some(&version_id))
 }
 
 pub fn revert(

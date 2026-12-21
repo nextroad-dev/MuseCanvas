@@ -387,7 +387,19 @@ pub fn inspect_isolated_source_tree(source: &str, is_svg: bool) -> Vec<IsolatedN
             .unwrap_or("")
             .to_ascii_lowercase();
         if !allowed_tags.contains(&tag_name.as_str()) {
-            pos = tag_end;
+            // Skip the entire element body for script/style so markup-like text inside
+            // `<script>` is never exposed as an editable node (C04).
+            if tag_name == "script" || tag_name == "style" {
+                let self_closing_tag = header.trim_end().ends_with('/');
+                let skip_to = if self_closing_tag {
+                    tag_end
+                } else {
+                    find_matching_close_tag(&lower, &tag_name, tag_end).unwrap_or(tag_end)
+                };
+                pos = skip_to.max(tag_end);
+            } else {
+                pos = tag_end;
+            }
             continue;
         }
         let self_closing = header.trim_end().ends_with('/');
@@ -402,6 +414,7 @@ pub fn inspect_isolated_source_tree(source: &str, is_svg: bool) -> Vec<IsolatedN
             || slice.to_ascii_lowercase().contains("onclick=");
         let id_attr = extract_attr(header, "id");
         let text_preview = slice.chars().take(60).collect();
+        let is_script_like = tag_name == "script" || tag_name == "style";
         nodes.push(IsolatedNodeSelection {
             tag: tag_name,
             id_attr,
@@ -410,7 +423,11 @@ pub fn inspect_isolated_source_tree(source: &str, is_svg: bool) -> Vec<IsolatedN
             dynamic_readonly,
             text_preview,
         });
-        pos = tag_end;
+        pos = if is_script_like {
+            full_end.max(tag_end)
+        } else {
+            tag_end
+        };
     }
     nodes
 }
@@ -492,6 +509,157 @@ fn is_safe_attr_name(attr_name: &str) -> bool {
     )
 }
 
+fn tag_header_has_event_handler(tag_slice: &str) -> bool {
+    let Some(open_end) = tag_slice.find('>') else {
+        return false;
+    };
+    let header = &tag_slice[..open_end];
+    let bytes = header.as_bytes();
+    let mut i = 1usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            i += 1;
+            while i < bytes.len() && bytes[i] != quote {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_whitespace() || b == b'/' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        if i == start {
+            i += 1;
+            continue;
+        }
+        let name = &header[start..i];
+        let mut j = i;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j] == b'=' {
+            let lower = name.to_ascii_lowercase();
+            if lower.len() > 2 && lower.starts_with("on") {
+                return true;
+            }
+            j += 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                let quote = bytes[j];
+                j += 1;
+                while j < bytes.len() && bytes[j] != quote {
+                    j += 1;
+                }
+                j = (j + 1).min(bytes.len());
+            } else {
+                while j < bytes.len() && !bytes[j].is_ascii_whitespace() && bytes[j] != b'>' {
+                    j += 1;
+                }
+            }
+            i = j;
+        }
+    }
+    false
+}
+
+/// Inserts or replaces a single attribute in the opening tag of an isolated source node,
+/// so repeated `setAttr` edits keep valid XML/HTML without duplicate attributes (C04).
+fn upsert_tag_attribute(tag_slice: &str, attr_name: &str, safe_val: &str) -> Option<String> {
+    let open_end = tag_slice.find('>')?;
+    let trimmed_header_len = tag_slice[..open_end].trim_end().len();
+    let self_closing = tag_slice[..open_end].trim_end().ends_with('/');
+    let insert_at = if self_closing {
+        trimmed_header_len.saturating_sub(1)
+    } else {
+        open_end
+    };
+    let header = &tag_slice[..insert_at];
+    let bytes = header.as_bytes();
+    let mut i = 1usize;
+    let mut found: Option<(usize, usize)> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() || b == b'/' {
+            i += 1;
+            continue;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let name = &header[name_start..i];
+        let mut j = i;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j] == b'=' {
+            j += 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let after;
+            if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                let quote = bytes[j];
+                j += 1;
+                while j < bytes.len() && bytes[j] != quote {
+                    j += 1;
+                }
+                after = (j + 1).min(bytes.len());
+            } else {
+                while j < bytes.len() && !bytes[j].is_ascii_whitespace() && bytes[j] != b'>' {
+                    j += 1;
+                }
+                after = j;
+            }
+            if name.eq_ignore_ascii_case(attr_name) {
+                found = Some((name_start, after));
+                break;
+            }
+            i = after;
+        } else if name.eq_ignore_ascii_case(attr_name) {
+            found = Some((name_start, i));
+            break;
+        }
+    }
+    let mut out = String::with_capacity(tag_slice.len() + attr_name.len() + safe_val.len() + 4);
+    if let Some((start, end)) = found {
+        out.push_str(&tag_slice[..start]);
+        out.push_str(attr_name);
+        out.push_str("=\"");
+        out.push_str(safe_val);
+        out.push('"');
+        out.push_str(&tag_slice[end..]);
+    } else {
+        out.push_str(&tag_slice[..insert_at]);
+        out.push(' ');
+        out.push_str(attr_name);
+        out.push_str("=\"");
+        out.push_str(safe_val);
+        out.push('"');
+        out.push_str(&tag_slice[insert_at..]);
+    }
+    Some(out)
+}
+
 fn extract_attr(header: &str, name: &str) -> Option<String> {
     let lower = header.to_ascii_lowercase();
     let needle = format!("{name}=");
@@ -529,6 +697,9 @@ pub fn apply_isolated_source_edits(
     let target_lower = target_slice.to_ascii_lowercase();
     if target_lower.starts_with("<script") || target_lower.contains("data-dynamic") {
         return Err(AppError::invalid("脚本生成或动态节点为只读状态，不可直接可视化编辑"));
+    }
+    if tag_header_has_event_handler(target_slice) {
+        return Err(AppError::invalid("节点包含 on* 事件属性，属于动态节点，禁止直接编辑"));
     }
 
     let mut edited = target_slice.to_owned();
@@ -584,8 +755,13 @@ pub fn apply_isolated_source_edits(
                         .replace('\'', "&#39;")
                         .replace('<', "&lt;")
                         .replace('>', "&gt;");
-                    let insert_pos = if edited[..gt].ends_with('/') { gt - 1 } else { gt };
-                    edited.insert_str(insert_pos, &format!(" {attr_name}=\"{safe_val}\""));
+                    let _ = gt;
+                    match upsert_tag_attribute(&edited, attr_name, &safe_val) {
+                        Some(next) => edited = next,
+                        None => {
+                            return Err(AppError::invalid("隔离编辑目标缺少合法的起始标签"));
+                        }
+                    }
                 }
             }
             other => {

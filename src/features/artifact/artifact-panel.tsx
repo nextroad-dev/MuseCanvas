@@ -64,8 +64,9 @@ import {
 } from './export-dialog'
 import {
   buildPaginatedPrintableHtml,
+  collectLocalAssetRefs,
   detectHorizontalOverflow,
-  measureHtmlLayoutFromMarkup,
+  measureHtmlLayoutWithDom,
   planFullPageCaptureTiles,
   renderChartToPngBase64,
   renderHtmlLongScreenshotToPngBase64,
@@ -753,6 +754,7 @@ export function ArtifactPanel({
         throw new Error('当前环境尚未接入导出服务')
       }
       let pngBase64: string | null = null
+      let pngTilesBase64: string[] = []
       let pdfHtml: string | null = null
       if (payload.mode === 'png') {
         if (doc.type === 'svg') {
@@ -772,9 +774,9 @@ export function ArtifactPanel({
             throw new Error(e instanceof Error ? e.message : '图片作品内容无效，无法导出 PNG')
           }
         } else if (doc.type === 'html') {
-          const measured = measureHtmlLayoutFromMarkup(doc.content, 390, 844)
+          const domMeasured = await measureHtmlLayoutWithDom(doc.content, 390, 844)
           const metrics = await api.artifactPreviewMeasure(doc.content, 390, 844, 4096)
-          const effectiveHeight = Math.max(measured.fullHeight, metrics.fullHeight)
+          const effectiveHeight = Math.max(domMeasured.fullHeight, metrics.fullHeight)
           const rendered = await renderHtmlLongScreenshotToPngBase64(
             doc.content,
             { width: metrics.viewportWidth, height: metrics.viewportHeight },
@@ -788,6 +790,7 @@ export function ArtifactPanel({
             setVisualStatus(rendered.tiledWarning)
           }
           pngBase64 = rendered.pngBase64
+          pngTilesBase64 = rendered.pngTilesBase64
         } else {
           throw new Error('PNG 导出仅支持 SVG、图表、图片或 HTML 作品')
         }
@@ -841,7 +844,11 @@ export function ArtifactPanel({
         sourcesFormat: payload.sourcesFormat,
         acknowledgeRawUntrusted: payload.acknowledgeRawUntrusted,
         pngBase64,
+        pngTilesBase64,
         pdfHtml,
+        previewDigest: payload.previewDigest ?? null,
+        previewPageBreaks: payload.pageBreaks ?? [],
+        knownLocalPaths: collectLocalAssetRefs(doc.content),
       })
     },
     [conversationId, onExportArtifact, sources],
@@ -2075,7 +2082,7 @@ export function ArtifactPanel({
                         type="button"
                         onClick={() => {
                           void api
-                            .artifactIsolatedInspectTree(current.id, current.versionId)
+                            .artifactIsolatedInspectTree(conversationId, current.id, current.versionId)
                             .then((nodes) => {
                               setIsolatedNodes(nodes)
                               setVisualStatus(`解析到 ${nodes.length} 个隔离源码节点`)
@@ -2090,11 +2097,11 @@ export function ArtifactPanel({
                         <button
                           type="button"
                           onClick={() => {
-                            const localMeasured = measureHtmlLayoutFromMarkup(current.content, 390, 844)
-                            const localOverflows = detectHorizontalOverflow(390, localMeasured.elements)
-                            void api
-                              .artifactPreviewMeasure(current.content, 390, 844, 4096)
-                              .then((m) => {
+                            void (async () => {
+                              const localMeasured = await measureHtmlLayoutWithDom(current.content, 390, 844)
+                              const localOverflows = detectHorizontalOverflow(390, localMeasured.elements)
+                              try {
+                                const m = await api.artifactPreviewMeasure(current.content, 390, 844, 4096)
                                 const plan = planFullPageCaptureTiles(
                                   { width: 390, height: 844 },
                                   Math.max(localMeasured.fullHeight, m.fullHeight),
@@ -2113,8 +2120,10 @@ export function ArtifactPanel({
                                 setVisualStatus(
                                   `长图检测：总高 ${plan.totalHeight}px（${plan.requiresTiling ? `需分 ${plan.tiles.length} 片` : '单图完整'}）· ${overflowSummary}`,
                                 )
-                              })
-                              .catch((e) => setVisualStatus(e instanceof Error ? e.message : '溢出检测失败'))
+                              } catch (e) {
+                                setVisualStatus(e instanceof Error ? e.message : '溢出检测失败')
+                              }
+                            })()
                           }}
                           className={buttonClass('tonal', 'sm')}
                         >
@@ -2249,14 +2258,19 @@ export function ArtifactPanel({
                           ? async (decisions) => {
                               setProposalBusyId(proposal.id)
                               try {
-                                await api.artifactProposalResolveBatch({
+                                const batchResult = await api.artifactProposalResolveBatch({
                                   conversationId,
                                   artifactId: current.id,
                                   baseVersionId: current.versionId,
                                   proposalIds: decisions.map((d) => d.proposalId),
                                   decisions,
                                 })
-                                setVisualStatus('已完成批量提案逐项取舍')
+                                setVisualStatus(
+                                  `已完成批量提案逐项取舍（接受 ${batchResult.acceptedIds.length} / 拒绝 ${batchResult.rejectedIds.length} / 保留 ${batchResult.keptIds.length}）`,
+                                )
+                                onRetryLoad()
+                              } catch (e) {
+                                setVisualStatus(e instanceof Error ? e.message : '批量提案提交失败')
                               } finally {
                                 setProposalBusyId(null)
                               }

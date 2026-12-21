@@ -230,7 +230,7 @@ pub async fn fetch_provider_test(
         RemoteFetchConfig {
             kind: rec.kind,
             display_name: rec.name.clone(),
-            endpoint,
+            endpoint: endpoint.clone(),
             credential_ref: Some(rec.credential_ref.clone()),
             auth_optional: rec.auth_optional,
         },
@@ -238,17 +238,35 @@ pub async fn fetch_provider_test(
     )?;
 
     let started = Instant::now();
+    let cancel = CancellationToken::new();
+    let inflight_key = format!("fetch-test:{id}:{}", repo::new_id());
+    if let Ok(mut map) = state.inflight.lock() {
+        map.insert(inflight_key.clone(), cancel.clone());
+    }
     let result = adapter
         .fetch_markdown(
             PROVIDER_TEST_URL,
             &RemoteFetchOptions::default(),
-            CancellationToken::new(),
+            cancel.clone(),
         )
         .await;
+    if let Ok(mut map) = state.inflight.lock() {
+        map.remove(&inflight_key);
+    }
     let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
 
     let (status, error_msg, message, title, excerpt_chars) = match result {
         Ok(page) => {
+            let bytes = page.markdown.len() as u64;
+            crate::runtime::record_outbound_audit_db(
+                state.db.as_ref(),
+                &endpoint,
+                "fetch",
+                bytes,
+                "allowed",
+                None,
+                Some(&inflight_key),
+            );
             let chars = page.markdown.chars().count();
             (
                 FetchTestStatus::Ok,
@@ -259,6 +277,16 @@ pub async fn fetch_provider_test(
             )
         }
         Err(err) => {
+            let audit_outcome = if cancel.is_cancelled() { "cancelled" } else { "error" };
+            crate::runtime::record_outbound_audit_db(
+                state.db.as_ref(),
+                &endpoint,
+                "fetch",
+                0,
+                audit_outcome,
+                None,
+                Some(&inflight_key),
+            );
             let status = match err.kind {
                 ErrorKind::Auth => FetchTestStatus::AuthFailed,
                 ErrorKind::RateLimit => FetchTestStatus::RateLimited,
@@ -308,25 +336,50 @@ pub async fn fetch_reused_test(
     state: State<'_, AppState>,
     target: FetchStepTarget,
 ) -> AppResult<FetchProviderTestResult> {
-    let adapter = {
-        let conn = lock_db(&state)?;
-        let (_, _, _, _, adapter) =
+    fetch_reused_test_inner(&state, target).await
+}
+
+pub(crate) async fn fetch_reused_test_inner(
+    state: &AppState,
+    target: FetchStepTarget,
+) -> AppResult<FetchProviderTestResult> {
+    let (endpoint, adapter) = {
+        let conn = lock_db(state)?;
+        let (_, _, _, endpoint, adapter) =
             resolve_reused_target_for_test(&conn, state.creds.clone(), &target)?;
-        adapter
+        crate::runtime::ensure_outbound_allowed(&conn, &endpoint, "fetch", None, None)?;
+        (endpoint, adapter)
     };
 
     let started = Instant::now();
+    let cancel = CancellationToken::new();
+    let inflight_key = format!("fetch-reused-test:{}", repo::new_id());
+    if let Ok(mut map) = state.inflight.lock() {
+        map.insert(inflight_key.clone(), cancel.clone());
+    }
     let result = adapter
         .fetch_markdown(
             PROVIDER_TEST_URL,
             &RemoteFetchOptions::default(),
-            CancellationToken::new(),
+            cancel.clone(),
         )
         .await;
+    if let Ok(mut map) = state.inflight.lock() {
+        map.remove(&inflight_key);
+    }
     let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
 
     let (status, message, title, excerpt_chars) = match result {
         Ok(page) => {
+            crate::runtime::record_outbound_audit_db(
+                state.db.as_ref(),
+                &endpoint,
+                "fetch",
+                page.markdown.len() as u64,
+                "allowed",
+                None,
+                Some(&inflight_key),
+            );
             let chars = page.markdown.chars().count();
             (
                 FetchTestStatus::Ok,
@@ -336,6 +389,16 @@ pub async fn fetch_reused_test(
             )
         }
         Err(err) => {
+            let audit_outcome = if cancel.is_cancelled() { "cancelled" } else { "error" };
+            crate::runtime::record_outbound_audit_db(
+                state.db.as_ref(),
+                &endpoint,
+                "fetch",
+                0,
+                audit_outcome,
+                None,
+                Some(&inflight_key),
+            );
             let status = match err.kind {
                 ErrorKind::Auth => FetchTestStatus::AuthFailed,
                 ErrorKind::RateLimit => FetchTestStatus::RateLimited,

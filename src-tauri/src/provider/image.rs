@@ -75,6 +75,25 @@ pub async fn generate_candidates_http_with_refs(
     api_key: Option<&str>,
     reference_images_b64: &[String],
 ) -> AppResult<ImageGenerateResult> {
+    generate_candidates_http_with_refs_cancelable(
+        input,
+        remote_model_id,
+        endpoint_url,
+        api_key,
+        reference_images_b64,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+}
+
+pub async fn generate_candidates_http_with_refs_cancelable(
+    input: &ImageGenerateInput,
+    remote_model_id: &str,
+    endpoint_url: &str,
+    api_key: Option<&str>,
+    reference_images_b64: &[String],
+    cancel: tokio_util::sync::CancellationToken,
+) -> AppResult<ImageGenerateResult> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
@@ -86,6 +105,12 @@ pub async fn generate_candidates_http_with_refs(
     let mut partial_failure = false;
 
     for idx in 0..input.count {
+        if cancel.is_cancelled() || crate::runtime::is_strict_offline_active() {
+            return Err(AppError::new(
+                crate::contract::ErrorKind::Network,
+                "图片生成已取消或已切换为严格离线模式",
+            ));
+        }
         let seed = base_seed.wrapping_add(idx as u64);
         let mut payload = json!({
             "model": remote_model_id,
@@ -102,7 +127,16 @@ pub async fn generate_candidates_http_with_refs(
         if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
             req = req.bearer_auth(key);
         }
-        match req.send().await {
+        let send_res = tokio::select! {
+            _ = cancel.cancelled() => {
+                return Err(AppError::new(
+                    crate::contract::ErrorKind::Network,
+                    "图片生成已取消",
+                ));
+            }
+            res = req.send() => res,
+        };
+        match send_res {
             Ok(resp) if resp.status().is_success() => {
                 let body: serde_json::Value = match resp.json().await {
                     Ok(v) => v,

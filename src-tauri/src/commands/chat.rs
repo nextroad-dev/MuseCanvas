@@ -125,51 +125,116 @@ pub(super) async fn ensure_oauth_if_needed(state: &AppState, model_id: &str) -> 
     Ok(oauth_provider_id)
 }
 
-/// Streams a single ephemeral (zero-persistence) turn directly through the resolved
-/// `ProviderAdapter`, storing messages and audit metadata ONLY in memory.
-pub(crate) async fn execute_ephemeral_turn(
+/// Starts an asynchronous, cancellable ephemeral (zero-persistence) turn directly through
+/// the resolved `ProviderAdapter`, storing messages and audit metadata ONLY in memory.
+fn start_ephemeral_turn(
+    app: AppHandle,
     state: &AppState,
     conversation_id: &str,
     model_id: &str,
     content: &str,
     thinking: Option<ThinkingSetting>,
-    mut emit: impl FnMut(ChatEvent),
+    on_event: Channel<ChatEvent>,
 ) -> AppResult<ChatSendResult> {
-    let (target, adapter, history) = {
-        let conn = lock_db(state)?;
-        if repo::settings::is_strict_offline(&conn) {
-            crate::commands::workspace_b::record_ephemeral_audit(
-                conversation_id,
-                crate::contract::OutboundAuditEntry {
-                    id: repo::new_id(),
-                    timestamp: repo::now_ms(),
-                    destination: "blocked-offline".into(),
-                    category: "model".into(),
-                    bytes: 0,
-                    outcome: "blocked_offline".into(),
-                    conversation_id: Some(conversation_id.to_owned()),
-                    request_id: None,
-                },
-            );
-            return Err(AppError::new(
-                crate::contract::ErrorKind::Network,
-                "严格离线模式已开启，已阻止外部网络连接",
-            ));
-        }
-        // Resolve model/provider/credentials read-only (zero DB writes for ephemeral)
-        let target = runtime::resolve_target(&conn, &*state.creds, model_id)?;
-        let adapter = adapter_for(target.config.clone(), state.http.clone())?;
-        let history = crate::commands::workspace_b::get_ephemeral_messages(conversation_id)
-            .ok_or_else(|| AppError::not_found("临时会话不存在或已关闭"))?;
-        (target, adapter, history)
-    };
+    let (target, adapter, history) = prepare_ephemeral_turn(state, conversation_id, model_id)?;
 
     let request_id = repo::new_id();
     let user_message_id = repo::new_id();
     let assistant_message_id = repo::new_id();
+    let (req, cancel) = enqueue_ephemeral_user_turn(
+        state,
+        conversation_id,
+        &request_id,
+        &user_message_id,
+        content,
+        thinking,
+        &target,
+        history,
+    );
+
+    let conv_id = conversation_id.to_owned();
+    let mid = model_id.to_owned();
+    let req_id = request_id.clone();
+    let umid = user_message_id.clone();
+    let amid = assistant_message_id.clone();
+    let dest = target.config.base_url.clone();
+    let req_bytes = content.len() as u64;
+
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        run_ephemeral_stream(
+            state.inner(),
+            &conv_id,
+            &mid,
+            &dest,
+            req_bytes,
+            &req_id,
+            &umid,
+            &amid,
+            adapter,
+            req,
+            cancel,
+            |ev| {
+                let _ = on_event.send(ev);
+            },
+        )
+        .await;
+    });
+
+    Ok(ChatSendResult {
+        request_id,
+        user_message_id,
+        assistant_message_id,
+    })
+}
+
+fn prepare_ephemeral_turn(
+    state: &AppState,
+    conversation_id: &str,
+    model_id: &str,
+) -> AppResult<(runtime::ChatTarget, Box<dyn ProviderAdapter>, Vec<crate::contract::Message>)> {
+    let conn = lock_db(state)?;
+    if repo::settings::is_strict_offline(&conn) || runtime::is_strict_offline_active() {
+        crate::commands::workspace_b::record_ephemeral_audit(
+            conversation_id,
+            crate::contract::OutboundAuditEntry {
+                id: repo::new_id(),
+                timestamp: repo::now_ms(),
+                destination: "blocked-offline".into(),
+                category: "model".into(),
+                bytes: 0,
+                outcome: "blocked_offline".into(),
+                conversation_id: Some(conversation_id.to_owned()),
+                request_id: None,
+            },
+        );
+        return Err(AppError::new(
+            crate::contract::ErrorKind::Network,
+            "严格离线模式已开启，已阻止外部网络连接",
+        ));
+    }
+    // Resolve model/provider/credentials read-only (zero SQLite writes for ephemeral)
+    let target = runtime::resolve_target(&conn, &*state.creds, model_id)?;
+    let adapter = adapter_for(target.config.clone(), state.http.clone())?;
+    let history = crate::commands::workspace_b::get_ephemeral_messages(conversation_id)
+        .ok_or_else(|| AppError::not_found("临时会话不存在或已关闭"))?;
+    Ok((target, adapter, history))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enqueue_ephemeral_user_turn(
+    state: &AppState,
+    conversation_id: &str,
+    request_id: &str,
+    user_message_id: &str,
+    content: &str,
+    thinking: Option<ThinkingSetting>,
+    target: &runtime::ChatTarget,
+    history: Vec<crate::contract::Message>,
+) -> (ChatRequest, CancellationToken) {
     let now = repo::now_ms();
     let user_msg = crate::contract::Message {
-        id: user_message_id.clone(),
+        id: user_message_id.to_owned(),
         conversation_id: conversation_id.to_owned(),
         role: crate::contract::MessageRole::User,
         content: content.to_owned(),
@@ -189,7 +254,7 @@ pub(crate) async fn execute_ephemeral_turn(
         variant_id: None,
         created_at: now,
     };
-    crate::commands::workspace_b::push_ephemeral_message(conversation_id, user_msg.clone());
+    crate::commands::workspace_b::push_ephemeral_message(conversation_id, user_msg);
 
     let mut provider_messages: Vec<crate::provider::ChatMessage> = history
         .into_iter()
@@ -224,9 +289,26 @@ pub(crate) async fn execute_ephemeral_turn(
 
     let cancel = CancellationToken::new();
     if let Ok(mut map) = state.inflight.lock() {
-        map.insert(request_id.clone(), cancel.clone());
+        map.insert(request_id.to_owned(), cancel.clone());
     }
+    (req, cancel)
+}
 
+#[allow(clippy::too_many_arguments)]
+async fn run_ephemeral_stream(
+    state: &AppState,
+    conversation_id: &str,
+    model_id: &str,
+    destination: &str,
+    req_bytes: u64,
+    request_id: &str,
+    user_message_id: &str,
+    assistant_message_id: &str,
+    adapter: Box<dyn ProviderAdapter>,
+    req: ChatRequest,
+    cancel: CancellationToken,
+    mut emit: impl FnMut(ChatEvent),
+) {
     let mut full_text = String::new();
     let mut reasoning_text = String::new();
     let mut usage = None;
@@ -238,6 +320,10 @@ pub(crate) async fn execute_ephemeral_turn(
         Ok(mut stream) => {
             use futures_util::StreamExt;
             while let Some(item) = stream.next().await {
+                if cancel.is_cancelled() {
+                    final_status = crate::contract::MessageStatus::Cancelled;
+                    break;
+                }
                 match item {
                     Ok(crate::provider::StreamChunk::Delta(delta)) => {
                         full_text.push_str(&delta);
@@ -262,22 +348,47 @@ pub(crate) async fn execute_ephemeral_turn(
             }
         }
         Err(e) => {
-            final_status = crate::contract::MessageStatus::Error;
-            final_error = Some(e.clone());
-            emit(ChatEvent::Error { error: e });
+            if cancel.is_cancelled() {
+                final_status = crate::contract::MessageStatus::Cancelled;
+            } else {
+                final_status = crate::contract::MessageStatus::Error;
+                final_error = Some(e.clone());
+                emit(ChatEvent::Error { error: e });
+            }
         }
     }
 
     if let Ok(mut map) = state.inflight.lock() {
-        map.remove(&request_id);
+        map.remove(request_id);
     }
 
-    if final_status == crate::contract::MessageStatus::Done {
+    if final_status == crate::contract::MessageStatus::Done
+        || final_status == crate::contract::MessageStatus::Cancelled
+    {
         emit(ChatEvent::Done);
     }
 
+    // Memory-only audit entry for ephemeral sessions (never writes SQLite)
+    crate::commands::workspace_b::record_ephemeral_audit(
+        conversation_id,
+        crate::contract::OutboundAuditEntry {
+            id: repo::new_id(),
+            timestamp: repo::now_ms(),
+            destination: destination.to_owned(),
+            category: "model".into(),
+            bytes: req_bytes.saturating_add(full_text.len() as u64),
+            outcome: match final_status {
+                crate::contract::MessageStatus::Done => "allowed".into(),
+                crate::contract::MessageStatus::Cancelled => "cancelled".into(),
+                _ => "error".into(),
+            },
+            conversation_id: Some(conversation_id.to_owned()),
+            request_id: Some(request_id.to_owned()),
+        },
+    );
+
     let assistant_msg = crate::contract::Message {
-        id: assistant_message_id.clone(),
+        id: assistant_message_id.to_owned(),
         conversation_id: conversation_id.to_owned(),
         role: crate::contract::MessageRole::Assistant,
         content: full_text,
@@ -297,12 +408,53 @@ pub(crate) async fn execute_ephemeral_turn(
         project_instruction_revision_id: None,
         project_instruction_revision: None,
         favorite: false,
-        parent_message_id: Some(user_message_id.clone()),
+        parent_message_id: Some(user_message_id.to_owned()),
         variant_id: None,
         created_at: repo::now_ms(),
     };
     crate::commands::workspace_b::push_ephemeral_message(conversation_id, assistant_msg);
+}
 
+/// Streams a single ephemeral (zero-persistence) turn directly through the resolved
+/// `ProviderAdapter`, storing messages and audit metadata ONLY in memory (awaitable helper for tests).
+#[cfg(test)]
+pub(crate) async fn execute_ephemeral_turn(
+    state: &AppState,
+    conversation_id: &str,
+    model_id: &str,
+    content: &str,
+    thinking: Option<ThinkingSetting>,
+    emit: impl FnMut(ChatEvent),
+) -> AppResult<ChatSendResult> {
+    let (target, adapter, history) = prepare_ephemeral_turn(state, conversation_id, model_id)?;
+    let request_id = repo::new_id();
+    let user_message_id = repo::new_id();
+    let assistant_message_id = repo::new_id();
+    let (req, cancel) = enqueue_ephemeral_user_turn(
+        state,
+        conversation_id,
+        &request_id,
+        &user_message_id,
+        content,
+        thinking,
+        &target,
+        history,
+    );
+    run_ephemeral_stream(
+        state,
+        conversation_id,
+        model_id,
+        &target.config.base_url,
+        content.len() as u64,
+        &request_id,
+        &user_message_id,
+        &assistant_message_id,
+        adapter,
+        req,
+        cancel,
+        emit,
+    )
+    .await;
     Ok(ChatSendResult {
         request_id,
         user_message_id,
@@ -529,20 +681,19 @@ pub async fn chat_send(
     edit_target: Option<ArtifactEditTargetRef>,
     on_event: Channel<ChatEvent>,
 ) -> AppResult<ChatSendResult> {
-    let oauth_provider_id = ensure_oauth_if_needed(&state, &model_id).await?;
+    // Check ephemeral FIRST so ephemeral sessions never write SQLite audit entries or touch DB
     if crate::commands::workspace_b::is_ephemeral_session(&conversation_id) {
-        return execute_ephemeral_turn(
+        return start_ephemeral_turn(
+            app,
             &state,
             &conversation_id,
             &model_id,
             &content,
             thinking,
-            |ev| {
-                let _ = on_event.send(ev);
-            },
-        )
-        .await;
+            on_event,
+        );
     }
+    let oauth_provider_id = ensure_oauth_if_needed(&state, &model_id).await?;
     let selected_attachments = attachments.unwrap_or_default();
     let (prepared, adapter, config, pinned_search, attachment_excerpts, message_images, effective_policy) = {
         let conn = lock_db(&state)?;
@@ -1171,6 +1322,12 @@ async fn stream_task(
     };
 
     let model = request.model.clone();
+    let req_bytes: u64 = request
+        .messages
+        .iter()
+        .map(|m| m.content.len() as u64)
+        .sum::<u64>()
+        .saturating_add(request.system.as_deref().map_or(0, |s| s.len() as u64));
     let request_for_fallback = request.clone();
     let outcome = if let Some((provider_id, mut cfg)) = oauth_ctx {
         let app_for_refresh = app.clone();
@@ -1214,6 +1371,39 @@ async fn stream_task(
         )
         .await
     };
+    // Record real online outbound audit (sanitized host + category + real bytes + outcome; never body/secrets)
+    if let Ok(conn) = state.db.lock() {
+        let meta: Option<(String, String)> = conn
+            .query_row(
+                "SELECT m.conversation_id, COALESCE(p.base_url, 'model.remote')
+                 FROM messages m
+                 LEFT JOIN models mo ON mo.id = m.model_id
+                 LEFT JOIN providers p ON p.id = mo.provider_id
+                 WHERE m.id = ?1",
+                [&assistant_message_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+        if let Some((conv_id, dest)) = meta {
+            let audit_outcome = if outcome.status == crate::contract::MessageStatus::Done && outcome.error.is_none() {
+                "allowed"
+            } else if outcome.status == crate::contract::MessageStatus::Cancelled || cancel.is_cancelled() {
+                "cancelled"
+            } else {
+                "error"
+            };
+            let total_bytes = req_bytes.saturating_add(outcome.content.len() as u64);
+            let _ = repo::settings::record_outbound_audit(
+                &conn,
+                &dest,
+                "model",
+                total_bytes,
+                audit_outcome,
+                Some(&conv_id),
+                Some(&request_id),
+            );
+        }
+    }
     // D01: On HTTP 429 RateLimit with zero committed content, try consented compatible fallback without mutating manualModelId
     let outcome = if outcome
         .error

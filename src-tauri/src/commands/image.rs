@@ -334,14 +334,57 @@ pub async fn image_generate_candidates(
         (remote_id, endpoint, key, ref_images)
     };
 
-    let result = crate::provider::image::generate_candidates_http_with_refs(
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let inflight_key = format!("image:{}:{}", input.conversation_id, repo::new_id());
+    if let Ok(mut map) = state.inflight.lock() {
+        map.insert(inflight_key.clone(), cancel.clone());
+    }
+    let gen_res = crate::provider::image::generate_candidates_http_with_refs_cancelable(
         &input,
         &remote_model_id,
         &endpoint_url,
         api_key.as_deref(),
         &ref_images_b64,
+        cancel.clone(),
     )
-    .await?;
+    .await;
+    if let Ok(mut map) = state.inflight.lock() {
+        map.remove(&inflight_key);
+    }
+    let result = match gen_res {
+        Ok(res) => {
+            let bytes: u64 = res
+                .candidates
+                .iter()
+                .filter_map(|c| c.png_base64.as_deref())
+                .map(|b| b.len() as u64)
+                .sum::<u64>()
+                .saturating_add(input.prompt.len() as u64);
+            crate::runtime::record_outbound_audit_db(
+                state.db.as_ref(),
+                &endpoint_url,
+                "image",
+                bytes.max(1),
+                "allowed",
+                Some(&input.conversation_id),
+                Some(&inflight_key),
+            );
+            res
+        }
+        Err(err) => {
+            let outcome = if cancel.is_cancelled() { "cancelled" } else { "error" };
+            crate::runtime::record_outbound_audit_db(
+                state.db.as_ref(),
+                &endpoint_url,
+                "image",
+                0,
+                outcome,
+                Some(&input.conversation_id),
+                Some(&inflight_key),
+            );
+            return Err(err);
+        }
+    };
 
     let conn = lock_db(&state)?;
     let now = repo::now_ms();

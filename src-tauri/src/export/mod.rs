@@ -323,8 +323,11 @@ pub fn export_pdf(
     sources_manifest: Option<serde_json::Value>,
     sources: &[SourceAttributionEntry],
 ) -> AppResult<ExportOutcome> {
-    if !matches!(doc.r#type, ArtifactType::Composition | ArtifactType::Slides) {
-        return Err(AppError::invalid("PDF 导出仅适用于组合页面作品"));
+    if !matches!(
+        doc.r#type,
+        ArtifactType::Composition | ArtifactType::Slides | ArtifactType::Html | ArtifactType::Markdown
+    ) {
+        return Err(AppError::invalid("PDF 导出仅支持组合页面、演示文稿、HTML 或 Markdown 作品"));
     }
     validate_pdf_bytes(pdf_bytes)?;
     let validated = validate_export_path(target_path, allow_overwrite)?;

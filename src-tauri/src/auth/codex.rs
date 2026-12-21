@@ -428,6 +428,14 @@ async fn finish_login_from_url(
 
     cancel.cancel();
 
+    {
+        let conn = lock_db(state)?;
+        if let Err(e) = crate::runtime::ensure_outbound_allowed(&conn, &cfg.token_url, "oauth", None, None) {
+            mark_login_failed(state, login_id, e.clone());
+            return Err(e);
+        }
+    }
+
     let tokens = match post_token_form(
         &state.http,
         &cfg.token_url,
@@ -441,8 +449,28 @@ async fn finish_login_from_url(
     )
     .await
     {
-        Ok(t) => t,
+        Ok(t) => {
+            crate::runtime::record_outbound_audit_db(
+                state.db.as_ref(),
+                &cfg.token_url,
+                "oauth",
+                (t.access_token.len() + t.refresh_token.as_deref().map_or(0, str::len)) as u64,
+                "allowed",
+                None,
+                Some(login_id),
+            );
+            t
+        }
         Err(e) => {
+            crate::runtime::record_outbound_audit_db(
+                state.db.as_ref(),
+                &cfg.token_url,
+                "oauth",
+                0,
+                "error",
+                None,
+                Some(login_id),
+            );
             mark_login_failed(state, login_id, e.clone());
             return Err(e);
         }
@@ -471,41 +499,69 @@ async fn finish_login_from_url(
 
     let mut synced_remote = false;
     if !had_models_before {
-        let adapter_cfg = crate::provider::ProviderConfig {
-            protocol: provider.protocol,
-            base_url: provider.base_url.clone(),
-            api_key: access_for_sync,
-            auth_mode: AuthMode::CodexOAuth,
-            account_id: provider
-                .account_meta
-                .as_ref()
-                .and_then(|m| m.account_id.clone()),
-        };
-        if let Ok(adapter) = crate::provider::adapter_for(adapter_cfg, state.http.clone()) {
-            if let Ok(Ok(remote_models)) =
-                tokio::time::timeout(Duration::from_secs(8), adapter.list_models()).await
-            {
-                if !remote_models.is_empty() {
-                    if let Ok(conn) = lock_db(state) {
-                        if let Ok(rec) = repo::provider::get(&conn, &provider.id) {
-                            let _ = crate::provider::capabilities::store_remote_metadata(
-                                &conn,
-                                &state.model_meta_cache,
-                                &rec,
-                                &remote_models,
-                                repo::now_ms(),
-                            );
-                        }
-                        if let Ok(existing) = repo::model::list_for_provider(&conn, &provider.id) {
-                            for m in existing {
-                                let _ = repo::model::delete(&conn, &m.id);
+        let can_list_models = lock_db(state)
+            .ok()
+            .and_then(|conn| {
+                crate::runtime::ensure_outbound_allowed(
+                    &conn,
+                    &provider.base_url,
+                    "model",
+                    None,
+                    Some(login_id),
+                )
+                .ok()
+            })
+            .is_some();
+        if can_list_models {
+            let adapter_cfg = crate::provider::ProviderConfig {
+                protocol: provider.protocol,
+                base_url: provider.base_url.clone(),
+                api_key: access_for_sync,
+                auth_mode: AuthMode::CodexOAuth,
+                account_id: provider
+                    .account_meta
+                    .as_ref()
+                    .and_then(|m| m.account_id.clone()),
+            };
+            if let Ok(adapter) = crate::provider::adapter_for(adapter_cfg, state.http.clone()) {
+                if let Ok(Ok(remote_models)) =
+                    tokio::time::timeout(Duration::from_secs(8), adapter.list_models()).await
+                {
+                    crate::runtime::record_outbound_audit_db(
+                        state.db.as_ref(),
+                        &provider.base_url,
+                        "model",
+                        (remote_models.len() * 64) as u64,
+                        "allowed",
+                        None,
+                        Some(login_id),
+                    );
+                    if !remote_models.is_empty() {
+                        if let Ok(conn) = lock_db(state) {
+                            if let Ok(rec) = repo::provider::get(&conn, &provider.id) {
+                                let _ = crate::provider::capabilities::store_remote_metadata(
+                                    &conn,
+                                    &state.model_meta_cache,
+                                    &rec,
+                                    &remote_models,
+                                    repo::now_ms(),
+                                );
                             }
-                            for rm in remote_models {
-                                let _ =
-                                    repo::model::add(&conn, &provider.id, &rm.remote_id, &rm.name);
+                            if let Ok(existing) = repo::model::list_for_provider(&conn, &provider.id) {
+                                for m in existing {
+                                    let _ = repo::model::delete(&conn, &m.id);
+                                }
+                                for rm in remote_models {
+                                    let _ = repo::model::add(
+                                        &conn,
+                                        &provider.id,
+                                        &rm.remote_id,
+                                        &rm.name,
+                                    );
+                                }
                             }
+                            synced_remote = true;
                         }
-                        synced_remote = true;
                     }
                 }
             }

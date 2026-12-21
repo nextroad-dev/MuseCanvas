@@ -67,7 +67,14 @@ pub fn validate_composition_json(content: &str) -> AppResult<()> {
     let value = parse_json(content)?;
     let obj = expect_object(&value, "$")?;
     if value["schemaVersion"] == 2 { return composer::validate(&value); }
-    check_keys(obj, &["schemaVersion", "root"], "$")?;
+    check_keys(
+        obj,
+        &["schemaVersion", "root", "_lockedNodeIds"],
+        "$",
+    )?;
+    if let Some(locked) = obj.get("_lockedNodeIds") {
+        validate_locked_node_ids_value(locked, "$._lockedNodeIds")?;
+    }
     let schema_version = require_u64(obj, "schemaVersion", "$")?;
     if schema_version != 1 {
         return Err(err(
@@ -119,6 +126,68 @@ fn check_keys(obj: &Map<String, Value>, allowed: &[&str], path: &str) -> AppResu
         }
         if !allowed.contains(&key.as_str()) {
             return Err(err(path, &format!("unknown property \"{key}\"")));
+        }
+    }
+    Ok(())
+}
+
+/// Composition node keys additionally accept the restricted visual-editing metadata
+/// `rect` (bounded finite box) and `locked` (boolean legacy inline marker).
+fn check_node_keys(obj: &Map<String, Value>, allowed: &[&str], path: &str) -> AppResult<()> {
+    for key in obj.keys() {
+        if DANGEROUS_KEYS.contains(&key.as_str()) {
+            return Err(err(path, &format!("forbidden object key \"{key}\"")));
+        }
+        if !allowed.contains(&key.as_str()) && key != "rect" && key != "locked" {
+            return Err(err(path, &format!("unknown property \"{key}\"")));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_node_rect(value: &Value, path: &str) -> AppResult<()> {
+    let obj = expect_object(value, path)?;
+    check_keys(obj, &["x", "y", "width", "height"], path)?;
+    for key in ["x", "y", "width", "height"] {
+        let n = require_finite_f64(require_field(obj, key, path)?, &format!("{path}.{key}"))?;
+        if !(-1_000_000.0..=1_000_000.0).contains(&n) {
+            return Err(err(
+                &format!("{path}.{key}"),
+                "rect coordinate must be within ±1,000,000",
+            ));
+        }
+    }
+    let width = require_finite_f64(require_field(obj, "width", path)?, &format!("{path}.width"))?;
+    let height = require_finite_f64(require_field(obj, "height", path)?, &format!("{path}.height"))?;
+    if width <= 0.0 || height <= 0.0 {
+        return Err(err(path, "rect width and height must be greater than 0"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_locked_node_ids_value(value: &Value, path: &str) -> AppResult<()> {
+    let arr = expect_array(value, path)?;
+    if arr.len() > MAX_NODES {
+        return Err(err(path, &format!("at most {MAX_NODES} locked node ids")));
+    }
+    let mut seen = HashSet::new();
+    for (i, item) in arr.iter().enumerate() {
+        let s = item
+            .as_str()
+            .ok_or_else(|| err(&format!("{path}[{i}]"), "locked node id must be a string"))?;
+        if s.is_empty()
+            || s.len() > 64
+            || !s
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(err(
+                &format!("{path}[{i}]"),
+                "locked node id must contain only ASCII letters, digits, underscores, or hyphens",
+            ));
+        }
+        if !seen.insert(s) {
+            return Err(err(&format!("{path}[{i}]"), "duplicate locked node id"));
         }
     }
     Ok(())
@@ -600,23 +669,31 @@ fn validate_node(value: &Value, path: &str, depth: usize, ctx: &mut Context) -> 
     if !ctx.ids.insert(id.to_owned()) {
         return Err(err(&format!("{path}.id"), &format!("duplicate node id \"{id}\"")));
     }
+    if let Some(rect) = obj.get("rect") {
+        validate_node_rect(rect, &format!("{path}.rect"))?;
+    }
+    if let Some(locked) = obj.get("locked") {
+        if !locked.is_boolean() {
+            return Err(err(&format!("{path}.locked"), "must be a boolean"));
+        }
+    }
 
     let node_type = require_str(obj, "type", path, 40, false)?;
     match node_type {
         "Page" => {
-            check_keys(obj, &["id", "type", "title", "subtitle", "children"], path)?;
+            check_node_keys(obj, &["id", "type", "title", "subtitle", "children"], path)?;
             let _ = opt_str(obj, "title", path, 160, true)?;
             let _ = opt_str(obj, "subtitle", path, 280, true)?;
             validate_children(obj, path, depth, ctx)?;
         }
         "Section" => {
-            check_keys(obj, &["id", "type", "title", "description", "children"], path)?;
+            check_node_keys(obj, &["id", "type", "title", "description", "children"], path)?;
             let _ = opt_str(obj, "title", path, 160, true)?;
             let _ = opt_str(obj, "description", path, 400, true)?;
             validate_children(obj, path, depth, ctx)?;
         }
         "Grid" => {
-            check_keys(obj, &["id", "type", "columns", "gap", "children"], path)?;
+            check_node_keys(obj, &["id", "type", "columns", "gap", "children"], path)?;
             let cols = require_u64(obj, "columns", path)?;
             if !(1..=4).contains(&cols) {
                 return Err(err(&format!("{path}.columns"), "must be an integer between 1 and 4"));
@@ -625,18 +702,18 @@ fn validate_node(value: &Value, path: &str, depth: usize, ctx: &mut Context) -> 
             validate_children(obj, path, depth, ctx)?;
         }
         "Stack" => {
-            check_keys(obj, &["id", "type", "direction", "gap", "align", "children"], path)?;
+            check_node_keys(obj, &["id", "type", "direction", "gap", "align", "children"], path)?;
             opt_enum(obj, "direction", path, &["vertical", "horizontal"])?;
             opt_enum(obj, "gap", path, &["sm", "md", "lg"])?;
             opt_enum(obj, "align", path, &["start", "center", "end", "stretch"])?;
             validate_children(obj, path, depth, ctx)?;
         }
         "Divider" => {
-            check_keys(obj, &["id", "type", "label"], path)?;
+            check_node_keys(obj, &["id", "type", "label"], path)?;
             let _ = opt_str(obj, "label", path, 80, true)?;
         }
         "Heading" => {
-            check_keys(obj, &["id", "type", "text", "level"], path)?;
+            check_node_keys(obj, &["id", "type", "text", "level"], path)?;
             require_str(obj, "text", path, 240, false)?;
             if let Some(level) = obj.get("level") {
                 let n = level
@@ -648,21 +725,21 @@ fn validate_node(value: &Value, path: &str, depth: usize, ctx: &mut Context) -> 
             }
         }
         "Text" => {
-            check_keys(obj, &["id", "type", "text", "tone", "size"], path)?;
+            check_node_keys(obj, &["id", "type", "text", "tone", "size"], path)?;
             require_str(obj, "text", path, 16_000, false)?;
             opt_enum(obj, "tone", path, &["default", "muted", "accent", "success", "warning", "danger"])?;
             opt_enum(obj, "size", path, &["sm", "base", "lg"])?;
         }
         "Html" => {
-            check_keys(obj,&["id","type","content"],path)?;
+            check_node_keys(obj,&["id","type","content"],path)?;
             require_str(obj,"content",path,256000,false)?;
         }
         "Chat" => {
-            check_keys(obj,&["id","type","title"],path)?;
+            check_node_keys(obj,&["id","type","title"],path)?;
             require_str(obj,"title",path,160,false)?;
         }
         "ChatSnapshot" => {
-            check_keys(obj,&["id","type","messages"],path)?;
+            check_node_keys(obj,&["id","type","messages"],path)?;
             let rows=expect_array(require_field(obj,"messages",path)?,path)?;
             if rows.is_empty() || rows.len()>100 {return Err(err(path,"invalid message count"));}
             for row in rows {
@@ -673,29 +750,29 @@ fn validate_node(value: &Value, path: &str, depth: usize, ctx: &mut Context) -> 
             }
         }
         "Markdown" => {
-            check_keys(obj, &["id", "type", "content"], path)?;
+            check_node_keys(obj, &["id", "type", "content"], path)?;
             require_str(obj, "content", path, 64_000, false)?;
         }
         "Callout" => {
-            check_keys(obj, &["id", "type", "tone", "title", "text", "icon"], path)?;
+            check_node_keys(obj, &["id", "type", "tone", "title", "text", "icon"], path)?;
             opt_enum(obj, "tone", path, &["info", "success", "warning", "danger", "neutral"])?;
             let _ = opt_str(obj, "title", path, 160, true)?;
             require_str(obj, "text", path, 4_000, false)?;
             check_icon_key(obj, "icon", path)?;
         }
         "Quote" => {
-            check_keys(obj, &["id", "type", "text", "author"], path)?;
+            check_node_keys(obj, &["id", "type", "text", "author"], path)?;
             require_str(obj, "text", path, 4_000, false)?;
             let _ = opt_str(obj, "author", path, 120, true)?;
         }
         "Code" => {
-            check_keys(obj, &["id", "type", "code", "language", "title"], path)?;
+            check_node_keys(obj, &["id", "type", "code", "language", "title"], path)?;
             require_str(obj, "code", path, 64_000, true)?;
             let _ = opt_str(obj, "language", path, 48, true)?;
             let _ = opt_str(obj, "title", path, 120, true)?;
         }
         "Icon" => {
-            check_keys(obj, &["id", "type", "name", "label", "size", "tone"], path)?;
+            check_node_keys(obj, &["id", "type", "name", "label", "size", "tone"], path)?;
             let name = require_str(obj, "name", path, 48, false)?;
             if !name
                 .bytes()
@@ -711,13 +788,13 @@ fn validate_node(value: &Value, path: &str, depth: usize, ctx: &mut Context) -> 
             opt_enum(obj, "tone", path, &["default", "muted", "accent", "success", "warning", "danger"])?;
         }
         "Badge" => {
-            check_keys(obj, &["id", "type", "text", "tone", "icon"], path)?;
+            check_node_keys(obj, &["id", "type", "text", "tone", "icon"], path)?;
             require_str(obj, "text", path, 48, false)?;
             opt_enum(obj, "tone", path, &["neutral", "accent", "success", "warning", "danger", "info"])?;
             check_icon_key(obj, "icon", path)?;
         }
         "List" => {
-            check_keys(obj, &["id", "type", "ordered", "items"], path)?;
+            check_node_keys(obj, &["id", "type", "ordered", "items"], path)?;
             let _ = opt_bool(obj, "ordered", path)?;
             let items = expect_array(require_field(obj, "items", path)?, &format!("{path}.items"))?;
             if items.is_empty() || items.len() > MAX_LIST_ITEMS {
@@ -740,7 +817,7 @@ fn validate_node(value: &Value, path: &str, depth: usize, ctx: &mut Context) -> 
             }
         }
         "Timeline" => {
-            check_keys(obj, &["id", "type", "items"], path)?;
+            check_node_keys(obj, &["id", "type", "items"], path)?;
             let items = expect_array(require_field(obj, "items", path)?, &format!("{path}.items"))?;
             if items.is_empty() || items.len() > MAX_LIST_ITEMS {
                 return Err(err(
@@ -760,7 +837,7 @@ fn validate_node(value: &Value, path: &str, depth: usize, ctx: &mut Context) -> 
             }
         }
         "Steps" => {
-            check_keys(obj, &["id", "type", "items"], path)?;
+            check_node_keys(obj, &["id", "type", "items"], path)?;
             let items = expect_array(require_field(obj, "items", path)?, &format!("{path}.items"))?;
             if items.is_empty() || items.len() > 24 {
                 return Err(err(&format!("{path}.items"), "must contain 1 to 24 steps"));
@@ -794,7 +871,7 @@ fn validate_node(value: &Value, path: &str, depth: usize, ctx: &mut Context) -> 
             check_icon_key(obj, "icon", path)?;
         }
         "Progress" => {
-            check_keys(obj, &["id", "type", "label", "value", "max", "unit", "tone", "showValue"], path)?;
+            check_node_keys(obj, &["id", "type", "label", "value", "max", "unit", "tone", "showValue"], path)?;
             require_str(obj, "label", path, 120, false)?;
             let val = require_finite_f64(require_field(obj, "value", path)?, &format!("{path}.value"))?;
             if val < 0.0 {
@@ -811,7 +888,7 @@ fn validate_node(value: &Value, path: &str, depth: usize, ctx: &mut Context) -> 
             let _ = opt_bool(obj, "showValue", path)?;
         }
         "Table" => {
-            check_keys(obj, &["id", "type", "caption", "columns", "rows"], path)?;
+            check_node_keys(obj, &["id", "type", "caption", "columns", "rows"], path)?;
             let _ = opt_str(obj, "caption", path, 160, true)?;
             let cols = expect_array(require_field(obj, "columns", path)?, &format!("{path}.columns"))?;
             if cols.is_empty() || cols.len() > MAX_TABLE_COLS {
@@ -873,12 +950,12 @@ fn validate_node(value: &Value, path: &str, depth: usize, ctx: &mut Context) -> 
             }
         }
         "Chart" => {
-            check_keys(obj, &["id", "type", "spec"], path)?;
+            check_node_keys(obj, &["id", "type", "spec"], path)?;
             let spec = require_field(obj, "spec", path)?;
             validate_chart_value(spec, &format!("{path}.spec"), ctx)?;
         }
         "Svg" => {
-            check_keys(obj, &["id", "type", "content", "title", "height"], path)?;
+            check_node_keys(obj, &["id", "type", "content", "title", "height"], path)?;
             let content = require_str(obj, "content", path, MAX_SVG_BYTES, false)?;
             if content.len() > MAX_SVG_BYTES {
                 return Err(err(&format!("{path}.content"), "SVG exceeds 512 KiB"));

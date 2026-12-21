@@ -100,9 +100,13 @@ fn validate_inner(v: &Value, require_uuid: bool) -> AppResult<()> {
             "tray",
             "theme",
             "variants",
+            "_lockedNodeIds",
         ],
         "$",
     )?;
+    if let Some(locked) = v.get("_lockedNodeIds") {
+        validate_locked_node_ids_value(locked, "$._lockedNodeIds")?;
+    }
     if let Some(variants) = v.get("variants") {
         let variants = expect_object(variants, "variants")?;
         if variants.len() > 6 {

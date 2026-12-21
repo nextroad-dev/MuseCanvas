@@ -555,8 +555,11 @@ pub async fn artifact_export_pdf(
             &input.artifact_id,
             input.version_id.as_deref(),
         )?;
-        if doc.r#type != ArtifactType::Composition {
-            return Err(AppError::invalid("PDF 导出仅适用于组合页面作品"));
+        if !matches!(
+            doc.r#type,
+            ArtifactType::Composition | ArtifactType::Slides | ArtifactType::Html | ArtifactType::Markdown
+        ) {
+            return Err(AppError::invalid("PDF 导出仅适用于组合页面、演示文稿、HTML 或 Markdown 作品"));
         }
         let sources = repo::artifact::load_version_sources(&conn, &doc.id, &doc.version_id)?;
         let bound_views = citations::binding::list_version_sources(&conn, &doc.id, &doc.version_id)?;
@@ -629,6 +632,24 @@ pub(crate) fn execute_export_with_bindings(
 ) -> AppResult<ArtifactExportResult> {
     let include_sources_markdown = matches!(input.sources_format, ArtifactExportSourcesFormat::Markdown);
     let include_sources_json = matches!(input.sources_format, ArtifactExportSourcesFormat::Json);
+    if let Some(expected_digest) = input
+        .preview_digest
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let actual = export::inspect_export_preview(
+            doc,
+            input.mode,
+            &input.preview_page_breaks,
+            &input.known_local_paths,
+        );
+        if actual.digest != expected_digest {
+            return Err(AppError::invalid(
+                "导出预览摘要已过期或作品版本已变化，请重新打开导出预览后再确认导出",
+            ));
+        }
+    }
     let manifest_value = if !bound_views.is_empty() {
         Some(serde_json::to_value(citations::export::to_json_manifest(
             "artifact",
@@ -643,32 +664,86 @@ pub(crate) fn execute_export_with_bindings(
 
     let outcome = match input.mode {
         ArtifactExportMode::Png => {
-            let encoded = input
-                .png_base64
-                .as_deref()
-                .ok_or_else(|| AppError::invalid("PNG export requires rendered pngBase64 data"))?;
-            let stripped = encoded
-                .strip_prefix("data:image/png;base64,")
-                .unwrap_or(encoded)
-                .trim();
+            // Support single PNG or multi-tile long-screenshot PNG parts (A05) — never scale/truncate silently.
+            let mut tiles: Vec<String> = input
+                .png_tiles_base64
+                .iter()
+                .map(|s| {
+                    s.strip_prefix("data:image/png;base64,")
+                        .unwrap_or(s)
+                        .trim()
+                        .to_owned()
+                })
+                .filter(|s| !s.is_empty())
+                .collect();
+            if tiles.is_empty() {
+                let encoded = input
+                    .png_base64
+                    .as_deref()
+                    .ok_or_else(|| AppError::invalid("PNG export requires rendered pngBase64 data"))?;
+                tiles.push(
+                    encoded
+                        .strip_prefix("data:image/png;base64,")
+                        .unwrap_or(encoded)
+                        .trim()
+                        .to_owned(),
+                );
+            }
             // Reject oversized base64 payloads BEFORE allocating the decoded buffer.
             const MAX_PNG_BASE64_BYTES: usize = (export::format::MAX_PNG_BYTES / 3 + 1) * 4 + 16;
-            if stripped.len() > MAX_PNG_BASE64_BYTES {
-                return Err(AppError::invalid("PNG payload exceeds 20 MiB limit"));
+            let mut decoded_tiles: Vec<Vec<u8>> = Vec::with_capacity(tiles.len());
+            for (idx, tile) in tiles.iter().enumerate() {
+                if tile.len() > MAX_PNG_BASE64_BYTES {
+                    return Err(AppError::invalid(format!(
+                        "PNG 第 {} 片超过 20 MiB 上限",
+                        idx + 1
+                    )));
+                }
+                let bytes = BASE64_STANDARD
+                    .decode(tile)
+                    .map_err(|_| AppError::invalid(format!("PNG 第 {} 片 base64 数据无效", idx + 1)))?;
+                decoded_tiles.push(bytes);
             }
-            let bytes = BASE64_STANDARD
-                .decode(stripped)
-                .map_err(|_| AppError::invalid("PNG base64 payload is invalid"))?;
-            export::export_png(
-                doc,
-                &input.target_path,
-                &bytes,
-                input.allow_overwrite,
-                include_sources_markdown,
-                include_sources_json,
-                manifest_value,
-                sources,
-            )?
+            let mut first_outcome: Option<export::ExportOutcome> = None;
+            let mut extra_paths: Vec<String> = Vec::new();
+            for (idx, bytes) in decoded_tiles.iter().enumerate() {
+                let tile_target = if idx == 0 {
+                    input.target_path.clone()
+                } else {
+                    let path = std::path::Path::new(&input.target_path);
+                    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("export");
+                    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("png");
+                    let parent = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+                    parent
+                        .join(format!("{stem}-part{}.{ext}", idx + 1))
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                let outcome = export::export_png(
+                    doc,
+                    &tile_target,
+                    bytes,
+                    input.allow_overwrite,
+                    idx == 0 && include_sources_markdown,
+                    idx == 0 && include_sources_json,
+                    if idx == 0 { manifest_value.clone() } else { None },
+                    if idx == 0 { sources } else { &[] },
+                )?;
+                if idx == 0 {
+                    first_outcome = Some(outcome);
+                } else {
+                    extra_paths.push(outcome.written_path);
+                }
+            }
+            let mut outcome = first_outcome.ok_or_else(|| AppError::invalid("PNG 分片为空"))?;
+            if !extra_paths.is_empty() {
+                outcome.warnings.push(format!(
+                    "长截图已按 {} 片完整导出（未压缩截断）；其余分片：{}",
+                    extra_paths.len() + 1,
+                    extra_paths.join("、")
+                ));
+            }
+            outcome
         }
         ArtifactExportMode::Raw => {
             if matches!(doc.r#type, ArtifactType::Html | ArtifactType::Svg)
@@ -954,6 +1029,10 @@ mod tests {
                 acknowledge_raw_untrusted: false,
                 png_base64: None,
                 pdf_html: None,
+                png_tiles_base64: Vec::new(),
+                preview_digest: None,
+                preview_page_breaks: Vec::new(),
+                known_local_paths: Vec::new(),
             },
         )
         .is_err());
@@ -973,6 +1052,10 @@ mod tests {
                 acknowledge_raw_untrusted: false,
                 png_base64: None,
                 pdf_html: None,
+                png_tiles_base64: Vec::new(),
+                preview_digest: None,
+                preview_page_breaks: Vec::new(),
+                known_local_paths: Vec::new(),
             },
         )
         .unwrap();
@@ -998,6 +1081,10 @@ mod tests {
                 acknowledge_raw_untrusted: false,
                 png_base64: Some(huge_b64),
                 pdf_html: None,
+                png_tiles_base64: Vec::new(),
+                preview_digest: None,
+                preview_page_breaks: Vec::new(),
+                known_local_paths: Vec::new(),
             },
         )
         .unwrap_err()
@@ -1062,6 +1149,10 @@ mod tests {
                 acknowledge_raw_untrusted: false,
                 png_base64: None,
                 pdf_html: None,
+                png_tiles_base64: Vec::new(),
+                preview_digest: None,
+                preview_page_breaks: Vec::new(),
+                known_local_paths: Vec::new(),
             },
         )
         .unwrap();
@@ -1103,6 +1194,10 @@ mod tests {
                 acknowledge_raw_untrusted: false,
                 png_base64: None,
                 pdf_html: None,
+                png_tiles_base64: Vec::new(),
+                preview_digest: None,
+                preview_page_breaks: Vec::new(),
+                known_local_paths: Vec::new(),
             },
         )
         .unwrap();

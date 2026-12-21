@@ -125,7 +125,10 @@ impl AppState {
             db,
             data_dir,
             creds,
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("http client"),
             inflight: Mutex::new(HashMap::new()),
             codex_logins: Mutex::new(HashMap::new()),
             refresh_locks: Mutex::new(HashMap::new()),

@@ -202,7 +202,7 @@ fn redact_sensitive_text(input: &str) -> (String, u32) {
         break;
     }
 
-    // 2. Bearer / Authorization header tokens across whitespace boundaries
+    // 2. Bearer / Authorization header tokens across whitespace and JSON quotes
     let mut out = String::with_capacity(text.len());
     let mut tokens: Vec<(&str, &str)> = Vec::new();
     for seg in text.split_inclusive(char::is_whitespace) {
@@ -210,33 +210,61 @@ fn redact_sensitive_text(input: &str) -> (String, u32) {
         let ws = &seg[trimmed.len()..];
         tokens.push((trimmed, ws));
     }
+    fn trim_wrappers<'a>(s: &'a str) -> (&'a str, &'a str, &'a str) {
+        let lead_end = s
+            .find(|c: char| !matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}'))
+            .unwrap_or(s.len());
+        let rest = &s[lead_end..];
+        let trail_start = rest
+            .rfind(|c: char| !matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}'))
+            .map(|idx| idx + rest[idx..].chars().next().map_or(0, char::len_utf8))
+            .unwrap_or(0);
+        (&s[..lead_end], &rest[..trail_start], &rest[trail_start..])
+    }
     let mut i = 0usize;
     while i < tokens.len() {
         let (tok, ws) = tokens[i];
-        let lower = tok.to_ascii_lowercase();
+        let (lead, core, trail) = trim_wrappers(tok);
+        let lower = core.to_ascii_lowercase();
         if (lower == "bearer" || lower == "basic" || lower == "token")
             && i + 1 < tokens.len()
             && !tokens[i + 1].0.is_empty()
         {
-            out.push_str(tok);
-            out.push_str(ws);
-            out.push_str("[已脱敏]");
-            out.push_str(tokens[i + 1].1);
-            count += 1;
-            i += 2;
-            continue;
+            let (n_lead, n_core, n_trail) = trim_wrappers(tokens[i + 1].0);
+            if !n_core.is_empty() {
+                out.push_str(tok);
+                out.push_str(ws);
+                out.push_str(n_lead);
+                out.push_str("[已脱敏]");
+                out.push_str(n_trail);
+                out.push_str(tokens[i + 1].1);
+                count += 1;
+                i += 2;
+                continue;
+            }
         }
-        if lower == "authorization:" && i + 1 < tokens.len() {
-            let next_lower = tokens[i + 1].0.to_ascii_lowercase();
+        let is_auth_header = lower == "authorization:"
+            || (core.ends_with(':')
+                && core[..core.len() - 1]
+                    .trim_matches(|c: char| matches!(c, '"' | '\''))
+                    .eq_ignore_ascii_case("authorization"));
+        if is_auth_header && i + 1 < tokens.len() {
+            let (n1_lead, n1_core, n1_trail) = trim_wrappers(tokens[i + 1].0);
+            let next_lower = n1_core.to_ascii_lowercase();
             if (next_lower == "bearer" || next_lower == "basic" || next_lower == "token")
                 && i + 2 < tokens.len()
                 && !tokens[i + 2].0.is_empty()
             {
+                let (n2_lead, _, n2_trail) = trim_wrappers(tokens[i + 2].0);
                 out.push_str(tok);
                 out.push_str(ws);
-                out.push_str(tokens[i + 1].0);
+                out.push_str(n1_lead);
+                out.push_str(n1_core);
+                out.push_str(n1_trail);
                 out.push_str(tokens[i + 1].1);
+                out.push_str(n2_lead);
                 out.push_str("[已脱敏]");
+                out.push_str(n2_trail);
                 out.push_str(tokens[i + 2].1);
                 count += 1;
                 i += 3;
@@ -244,34 +272,45 @@ fn redact_sensitive_text(input: &str) -> (String, u32) {
             }
             out.push_str(tok);
             out.push_str(ws);
+            out.push_str(n1_lead);
             out.push_str("[已脱敏]");
+            out.push_str(n1_trail);
             out.push_str(tokens[i + 1].1);
             count += 1;
             i += 2;
             continue;
         }
 
-        // Check key=value / key:value secret patterns or standalone secrets/emails
-        let stripped_punct = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']'));
-        let stripped_lower = stripped_punct.to_ascii_lowercase();
+        // Check key=value / key:value secret patterns or standalone secrets/JWTs/emails
+        let stripped_punct = core;
+        let stripped_lower = lower;
+        let is_jwt = stripped_punct.starts_with("eyJ")
+            && stripped_punct.matches('.').count() >= 2
+            && stripped_punct.len() >= 16;
         let has_inline_secret = stripped_lower.starts_with("sk-")
             || stripped_lower.starts_with("ghp_")
             || stripped_lower.starts_with("gho_")
             || stripped_lower.starts_with("xoxb-")
             || stripped_lower.starts_with("xoxp-")
             || stripped_lower.starts_with("aiza")
+            || is_jwt
             || (stripped_punct.contains('@')
                 && stripped_punct.contains('.')
                 && stripped_punct.len() >= 5
                 && !stripped_punct.starts_with('@'));
 
         if has_inline_secret {
+            out.push_str(lead);
             out.push_str("[已脱敏]");
+            out.push_str(trail);
             out.push_str(ws);
             count += 1;
         } else if let Some((k, v)) = tok.split_once('=').or_else(|| tok.split_once(':')) {
-            let kl = k.to_ascii_lowercase();
-            let vl = v.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';')).to_ascii_lowercase();
+            let kl = k
+                .trim_matches(|c: char| matches!(c, '"' | '\'' | '{' | '[' | '('))
+                .to_ascii_lowercase();
+            let (v_lead, v_core, v_trail) = trim_wrappers(v);
+            let vl = v_core.to_ascii_lowercase();
             let sensitive_key = kl.ends_with("key")
                 || kl.ends_with("token")
                 || kl.ends_with("secret")
@@ -280,12 +319,15 @@ fn redact_sensitive_text(input: &str) -> (String, u32) {
             let sensitive_val = vl.starts_with("sk-")
                 || vl.starts_with("ghp_")
                 || vl.starts_with("xoxb-")
-                || vl.starts_with("bearer");
-            if (sensitive_key && !v.trim().is_empty()) || sensitive_val {
+                || vl.starts_with("bearer")
+                || (v_core.starts_with("eyJ") && v_core.matches('.').count() >= 2);
+            if (sensitive_key && !v_core.is_empty()) || sensitive_val {
                 let sep = if tok.contains('=') { '=' } else { ':' };
                 out.push_str(k);
                 out.push(sep);
+                out.push_str(v_lead);
                 out.push_str("[已脱敏]");
+                out.push_str(v_trail);
                 out.push_str(ws);
                 count += 1;
             } else {
@@ -299,6 +341,30 @@ fn redact_sensitive_text(input: &str) -> (String, u32) {
         i += 1;
     }
     (out, count)
+}
+
+/// Records an online or blocked outbound network audit entry (sanitized host + category + real byte count).
+/// Never logs request bodies, prompts, or credentials.
+pub fn record_outbound_audit_db(
+    db: &std::sync::Mutex<Connection>,
+    destination: &str,
+    category: &str,
+    bytes: u64,
+    outcome: &str,
+    conversation_id: Option<&str>,
+    request_id: Option<&str>,
+) {
+    if let Ok(conn) = db.lock() {
+        let _ = repo::settings::record_outbound_audit(
+            &conn,
+            destination,
+            category,
+            bytes,
+            outcome,
+            conversation_id,
+            request_id,
+        );
+    }
 }
 
 /// Checks Strict Offline mode before any outbound network operation and writes a sanitized audit entry when blocked.
@@ -11810,6 +11876,127 @@ mod f06 {
             "Q02-01 RED: 严格离线模式应返回 strict_offline blocker"
         );
     }
+
+    #[tokio::test]
+    async fn f06_q02r2_01_strict_offline_blocks_fetch_reused_cancels_codex_and_disables_http_redirects() {
+        use axum::{http::StatusCode, routing::get, Router};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        struct OfflineGuard;
+        impl Drop for OfflineGuard {
+            fn drop(&mut self) {
+                set_strict_offline_active(false);
+            }
+        }
+        let _guard = OfflineGuard;
+
+        // 1. AppState.http MUST NOT follow HTTP 302 redirects
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = target_hits.clone();
+        let app = Router::new()
+            .route(
+                "/redir",
+                get(|| async {
+                    (StatusCode::FOUND, [("location", "/final")], "")
+                }),
+            )
+            .route(
+                "/final",
+                get(move || {
+                    let h = hits_clone.clone();
+                    async move {
+                        h.fetch_add(1, Ordering::SeqCst);
+                        "should-not-follow"
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let conn = test_conn();
+        let creds = Arc::new(MemCreds::default());
+        let state = crate::AppState::new(conn, creds.clone());
+        let resp = state
+            .http
+            .get(format!("http://{addr}/redir"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FOUND, "AppState.http 不得自动跟随 302 重定向");
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+        server.abort();
+
+        // 2. Online audit helper writes sanitized host + real byte count + allowed outcome
+        record_outbound_audit_db(
+            state.db.as_ref(),
+            "https://api.example.com/v1/chat?secret=sk-leak",
+            "model",
+            4321,
+            "allowed",
+            Some("conv-1"),
+            Some("req-1"),
+        );
+        let logs = {
+            let conn = state.db.lock().unwrap();
+            repo::settings::list_outbound_audit(&conn, Some(10)).unwrap()
+        };
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].destination, "api.example.com");
+        assert_eq!(logs[0].bytes, 4321);
+        assert_eq!(logs[0].outcome, "allowed");
+
+        // 3. Switching to strict offline cancels pending codex_logins token & inflight_searches
+        let login_cancel = tokio_util::sync::CancellationToken::new();
+        {
+            let mut logins = state.codex_logins.lock().unwrap();
+            logins.insert(
+                "login-1".into(),
+                crate::auth::codex::PendingLogin {
+                    login_id: "login-1".into(),
+                    provider_id: None,
+                    state_param: "st".into(),
+                    code_verifier: "cv".into(),
+                    redirect_uri: "http://localhost:1455/auth/callback".into(),
+                    config: crate::auth::codex::CodexOAuthConfig::default(),
+                    status: crate::contract::CodexAuthState::Pending,
+                    provider: None,
+                    error: None,
+                    cancel: login_cancel.clone(),
+                },
+            );
+        }
+        {
+            let conn = state.db.lock().unwrap();
+            repo::settings::set_strict_offline(&conn, true).unwrap();
+        }
+        crate::commands::settings::apply_strict_offline_runtime(&state, true).await;
+        assert!(login_cancel.is_cancelled(), "切换严格离线必须取消待决 OAuth loopback 监听器");
+        assert!(state.codex_logins.lock().unwrap().is_empty());
+
+        // 4. fetch_reused_test_inner MUST be blocked under strict offline
+        let search_rec = {
+            let conn = state.db.lock().unwrap();
+            let rec = repo::search::create(&conn, crate::contract::SearchProviderKind::Tavily, "T1").unwrap();
+            creds.set(&rec.credential_ref, "tvly-key").unwrap();
+            rec
+        };
+        let err = crate::commands::web_fetch::fetch_reused_test_inner(
+            &state,
+            crate::contract::FetchStepTarget::ReusedSearchProvider {
+                search_provider_id: search_rec.id,
+                adapter_kind: crate::contract::FetchProviderKind::Tavily,
+            },
+        )
+        .await
+        .expect_err("严格离线必须阻断 fetch_reused_test");
+        assert!(err.message.contains("离线"), "实得错误：{:?}", err);
+    }
 }
 
 #[cfg(test)]
@@ -11857,6 +12044,13 @@ mod b07 {
         assert!(!serialized.contains("MIIEvQIBADAN"), "Q02-03 RED: 私钥块未脱敏！输出：{serialized}");
         assert!(preview.redacted_segments >= 5);
         assert!(preview.ephemeral);
+
+        // Q02R2-02: JSON-quoted "Authorization": "Bearer eyJ..." MUST also be redacted!
+        let json_payload = format!(r#"{{"headers": {{"Authorization": "Bearer {secret_jwt}", "X-Api-Key": "{secret_sk}"}}}}"#);
+        let (clean_json, redactions) = redact_sensitive_text(&json_payload);
+        assert!(!clean_json.contains(secret_jwt), "Q02R2-02 RED: JSON 引号内 Bearer JWT 泄漏！输出：{clean_json}");
+        assert!(!clean_json.contains(secret_sk), "Q02R2-02 RED: JSON 引号内 API Key 泄漏！输出：{clean_json}");
+        assert!(redactions >= 2);
     }
 
     #[tokio::test]

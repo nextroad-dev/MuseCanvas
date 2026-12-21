@@ -342,7 +342,45 @@ pub async fn capability_catalog_sync(
         let conn = lock_db(&state)?;
         crate::runtime::ensure_outbound_allowed(&conn, "models.dev", "catalog", None, None)?;
     }
-    let entries = provider::catalog::fetch_models_dev(&state.http).await?;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let inflight_key = format!("catalog-sync:{}", repo::new_id());
+    if let Ok(mut map) = state.inflight.lock() {
+        map.insert(inflight_key.clone(), cancel.clone());
+    }
+    let fetch_res = tokio::select! {
+        _ = cancel.cancelled() => Err(AppError::new(crate::contract::ErrorKind::Network, "目录同步已取消")),
+        res = provider::catalog::fetch_models_dev(&state.http) => res,
+    };
+    if let Ok(mut map) = state.inflight.lock() {
+        map.remove(&inflight_key);
+    }
+    let entries = match fetch_res {
+        Ok(entries) => {
+            crate::runtime::record_outbound_audit_db(
+                state.db.as_ref(),
+                "models.dev",
+                "catalog",
+                (entries.len() * 128) as u64,
+                "allowed",
+                None,
+                Some(&inflight_key),
+            );
+            entries
+        }
+        Err(err) => {
+            let outcome = if cancel.is_cancelled() { "cancelled" } else { "error" };
+            crate::runtime::record_outbound_audit_db(
+                state.db.as_ref(),
+                "models.dev",
+                "catalog",
+                0,
+                outcome,
+                None,
+                Some(&inflight_key),
+            );
+            return Err(err);
+        }
+    };
     let conn = lock_db(&state)?;
     provider::catalog::replace_catalog(
         &conn,
@@ -406,11 +444,15 @@ async fn probe_model(
         thinking,
         reasoning_summary: crate::contract::ReasoningSummaryMode::Off,
     };
+    let base_url_for_audit = target.config.base_url.clone();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let inflight_key = format!("probe:{model_id}:{}", repo::new_id());
+    if let Ok(mut map) = state.inflight.lock() {
+        map.insert(inflight_key.clone(), cancel.clone());
+    }
     let started = std::time::Instant::now();
     let check = async {
-        let mut stream = adapter
-            .stream(request, tokio_util::sync::CancellationToken::new())
-            .await?;
+        let mut stream = adapter.stream(request, cancel.clone()).await?;
         let mut response_text_observed = false;
         let mut output_bytes = 0usize;
         while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
@@ -437,16 +479,55 @@ async fn probe_model(
                 crate::provider::StreamChunk::TurnComplete(_) => {}
             }
         }
-        Ok::<bool, AppError>(response_text_observed)
+        Ok::<(bool, usize), AppError>((response_text_observed, output_bytes))
     };
-    let response_text_observed = tokio::time::timeout(std::time::Duration::from_secs(20), check)
-        .await
-        .map_err(|_| {
-            AppError::new(
+    let probe_res = tokio::time::timeout(std::time::Duration::from_secs(20), check).await;
+    if let Ok(mut map) = state.inflight.lock() {
+        map.remove(&inflight_key);
+    }
+    let (response_text_observed, output_bytes) = match probe_res {
+        Ok(Ok(v)) => {
+            crate::runtime::record_outbound_audit_db(
+                state.db.as_ref(),
+                &base_url_for_audit,
+                "model",
+                (v.1 as u64).max(64),
+                "allowed",
+                None,
+                Some(&inflight_key),
+            );
+            v
+        }
+        Ok(Err(err)) => {
+            let outcome = if cancel.is_cancelled() { "cancelled" } else { "error" };
+            crate::runtime::record_outbound_audit_db(
+                state.db.as_ref(),
+                &base_url_for_audit,
+                "model",
+                0,
+                outcome,
+                None,
+                Some(&inflight_key),
+            );
+            return Err(err);
+        }
+        Err(_) => {
+            crate::runtime::record_outbound_audit_db(
+                state.db.as_ref(),
+                &base_url_for_audit,
+                "model",
+                0,
+                "error",
+                None,
+                Some(&inflight_key),
+            );
+            return Err(AppError::new(
                 crate::contract::ErrorKind::Network,
                 "capability probe timed out",
-            )
-        })??;
+            ));
+        }
+    };
+    let _ = output_bytes;
     Ok(ModelProbeResult {
         request_accepted: true,
         response_text_observed,

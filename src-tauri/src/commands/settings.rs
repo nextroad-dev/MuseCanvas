@@ -52,23 +52,27 @@ pub async fn runtime_preferences_update(
     Ok(updated)
 }
 
-async fn apply_strict_offline_runtime(state: &AppState, strict_offline: bool) {
+pub(crate) async fn apply_strict_offline_runtime(state: &AppState, strict_offline: bool) {
     crate::runtime::set_strict_offline_active(strict_offline);
     crate::artifact_preview::set_strict_offline(strict_offline);
     if strict_offline {
-        // Cancel all in-flight chat, research, and parallel compare tasks immediately.
+        // Cancel all in-flight chat, research, sync, image, probe, fetch, and parallel compare tasks immediately.
         if let Ok(mut inflight) = state.inflight.lock() {
             for (_, token) in inflight.drain() {
                 token.cancel();
             }
         }
+        // Cancel all in-flight manual web searches.
+        crate::commands::web_search::cancel_all_inflight_searches();
         // Pause any active research runs in DB so none resume automatically.
         if let Ok(conn) = lock_db(state) {
             let _ = crate::research::pause_active_runs_for_restart(&conn);
         }
-        // Cancel pending OAuth flows.
+        // Cancel pending OAuth flows & shut down loopback listeners before clearing!
         if let Ok(mut logins) = state.codex_logins.lock() {
-            logins.clear();
+            for (_, pending) in logins.drain() {
+                pending.cancel.cancel();
+            }
         }
         // Disconnect all MCP servers so no background transport remains active.
         let server_ids: Vec<String> = lock_db(state)

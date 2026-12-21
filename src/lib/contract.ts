@@ -1266,7 +1266,11 @@ export interface ArtifactExportInput {
   sourcesFormat?: ArtifactExportSourcesFormat
   acknowledgeRawUntrusted?: boolean
   pngBase64?: string | null
+  pngTilesBase64?: string[]
   pdfHtml?: string | null
+  previewDigest?: string | null
+  previewPageBreaks?: number[]
+  knownLocalPaths?: string[]
 }
 
 export interface ArtifactExportResult {

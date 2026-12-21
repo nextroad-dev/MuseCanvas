@@ -29,8 +29,10 @@ import type {
 import { api } from '@/lib/backend'
 import { artifactTypeLabel } from './extract-blocks'
 import {
+  collectLocalAssetRefs,
   detectHorizontalOverflow,
   measureHtmlLayoutFromMarkup,
+  measureHtmlLayoutWithDom,
   planFullPageCaptureTiles,
 } from './export-client'
 
@@ -145,6 +147,10 @@ export function ExportDialog({
   const [pageBreaks, setPageBreaks] = useState<number[]>([])
   const [allowTiledLongScreenshot, setAllowTiledLongScreenshot] = useState(false)
   const [exportPreview, setExportPreview] = useState<ArtifactExportPreview | null>(null)
+  const [domHtmlLayout, setDomHtmlLayout] = useState<{
+    fullHeight: number
+    elements: Array<{ selector: string; left: number; right: number; top: number; height: number }>
+  } | null>(null)
   const [portalEl, setPortalEl] = useState<HTMLDivElement | null>(null)
   const lastArtifactRef = useRef<ArtifactDocument | null>(null)
   if (artifact) lastArtifactRef.current = artifact
@@ -157,6 +163,7 @@ export function ExportDialog({
     }
     let cancelled = false
     setExportPreview(null)
+    const knownLocalPaths = collectLocalAssetRefs(artifact.content)
     void api
       .artifactExportPreview(
         artifact.conversationId,
@@ -164,7 +171,7 @@ export function ExportDialog({
         mode,
         artifact.versionId,
         pageBreaks,
-        [],
+        knownLocalPaths,
       )
       .then((res) => {
         if (!cancelled && res.versionId === artifact.versionId) {
@@ -178,6 +185,21 @@ export function ExportDialog({
       cancelled = true
     }
   }, [open, artifact, mode, pageBreaks])
+
+  useEffect(() => {
+    if (!open || !artifact || artifact.type !== 'html') {
+      setDomHtmlLayout(null)
+      return
+    }
+    let cancelled = false
+    setDomHtmlLayout(null)
+    void measureHtmlLayoutWithDom(artifact.content, 390, 844).then((measured) => {
+      if (!cancelled) setDomHtmlLayout(measured)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [open, artifact])
 
   useEffect(() => {
     if (!open || !artifact) return
@@ -216,7 +238,8 @@ export function ExportDialog({
   const htmlLongPlan =
     activeArtifact?.type === 'html'
       ? (() => {
-          const measured = measureHtmlLayoutFromMarkup(activeArtifact.content, 390, 844)
+          const measured =
+            domHtmlLayout ?? measureHtmlLayoutFromMarkup(activeArtifact.content, 390, 844)
           return {
             overflows: detectHorizontalOverflow(390, measured.elements),
             plan: planFullPageCaptureTiles({ width: 390, height: 844 }, measured.fullHeight, 4096),

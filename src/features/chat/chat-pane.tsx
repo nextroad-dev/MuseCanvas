@@ -409,6 +409,9 @@ export function ChatPane({
   const [mentionResults, setMentionResults] = useState<Awaited<ReturnType<typeof api.mentionSearchCandidates>>>([])
   const [ephemeralMode, setEphemeralMode] = useState(false)
   const [ephemeralSessionId, setEphemeralSessionId] = useState<string | null>(null)
+  const [ephemeralMessages, setEphemeralMessages] = useState<Message[]>([])
+  const [ephemeralStreaming, setEphemeralStreaming] = useState(false)
+  const [ephemeralRequestId, setEphemeralRequestId] = useState<string | null>(null)
   const [redactedPreview, setRedactedPreview] = useState<Record<string, unknown> | null>(null)
   const [branchModelId, setBranchModelId] = useState<string>('')
   const [favoriteMessageIds, setFavoriteMessageIds] = useState<Record<string, boolean>>({})
@@ -500,18 +503,27 @@ export function ChatPane({
       if (enabled) {
         const created = await api.ephemeralSessionCreate(null)
         setEphemeralSessionId(created.id)
+        setEphemeralMessages([])
+        setEphemeralStreaming(false)
+        setEphemeralRequestId(null)
         setEphemeralMode(true)
-        setWorkspaceToolNotice(`已开启临时会话 (${created.id.slice(0, 8)})，关闭后零落盘`)
+        setWorkspaceToolNotice(`已开启临时会话 (${created.id.slice(0, 8)})，消息仅保存在内存，关闭后零落盘`)
       } else {
+        if (ephemeralRequestId) {
+          await api.chatCancel(ephemeralRequestId).catch(() => {})
+        }
         if (ephemeralSessionId) {
           await api.ephemeralSessionClose(ephemeralSessionId).catch(() => {})
         }
         setEphemeralSessionId(null)
+        setEphemeralMessages([])
+        setEphemeralStreaming(false)
+        setEphemeralRequestId(null)
         setEphemeralMode(false)
         setWorkspaceToolNotice('已关闭并清空临时会话内存')
       }
     },
-    [ephemeralSessionId, modelId],
+    [ephemeralSessionId, ephemeralRequestId],
   )
 
   const handleToggleMessageFavorite = useCallback(async (messageId: string, nextFav: boolean) => {
@@ -545,12 +557,13 @@ export function ChatPane({
 
   const handleInspectRedactedPreview = useCallback(
     async (draftContent: string, ephemeral = ephemeralMode) => {
-      if (!activeId || !modelId) return null
-      const preview = await api.chatPreviewRedactedRequest(activeId, modelId, draftContent, ephemeral)
+      const targetConvId = ephemeral && ephemeralSessionId ? ephemeralSessionId : activeId
+      if (!targetConvId || !modelId) return null
+      const preview = await api.chatPreviewRedactedRequest(targetConvId, modelId, draftContent, ephemeral)
       setRedactedPreview(preview.redactedPreview)
       return preview.redactedPreview
     },
-    [activeId, modelId, ephemeralMode],
+    [activeId, ephemeralSessionId, modelId, ephemeralMode],
   )
   const handleStartParallelCompare = useCallback(async () => {
     if (!activeId) return
@@ -1360,7 +1373,127 @@ export function ChatPane({
 
   const onSend = useCallback(async () => {
     const text = draft.text.trim()
-    if (!text || !modelId || streaming || submittingRef.current) return
+    if (!text || !modelId || streaming || ephemeralStreaming || submittingRef.current) return
+    // B07: Ephemeral sessions MUST route exclusively through ephemeralSessionId in memory (zero DB/localStorage writes)
+    if (ephemeralMode && ephemeralSessionId) {
+      submittingRef.current = true
+      setSubmitting(true)
+      setSendError(null)
+      setEphemeralStreaming(true)
+      const now = Date.now()
+      const userTmpId = `eph-u-${now}`
+      const asstTmpId = `eph-a-${now}`
+      const userMsg: Message = {
+        id: userTmpId,
+        conversationId: ephemeralSessionId,
+        role: 'user',
+        content: text,
+        reasoningContent: null,
+        status: 'done',
+        modelId: null,
+        usage: null,
+        error: null,
+        toolCalls: [],
+        blocks: [],
+        sources: [],
+        attachments: [],
+        createdAt: now,
+      }
+      const asstMsg: Message = {
+        id: asstTmpId,
+        conversationId: ephemeralSessionId,
+        role: 'assistant',
+        content: '',
+        reasoningContent: null,
+        status: 'streaming',
+        modelId,
+        usage: null,
+        error: null,
+        toolCalls: [],
+        blocks: [],
+        sources: [],
+        attachments: [],
+        createdAt: now + 1,
+      }
+      setEphemeralMessages((prev) => [...prev, userMsg, asstMsg])
+      updateDraftText(draftKey, '')
+      try {
+        const res = await api.chatSend(
+          ephemeralSessionId,
+          modelId,
+          text,
+          selectedThinkingOption?.setting ?? null,
+          (ev) => {
+            if (ev.type === 'delta') {
+              setEphemeralMessages((prev) =>
+                prev.map((m) => (m.id === asstTmpId ? { ...m, content: m.content + ev.text } : m)),
+              )
+            } else if (ev.type === 'reasoningDelta') {
+              setEphemeralMessages((prev) =>
+                prev.map((m) =>
+                  m.id === asstTmpId
+                    ? { ...m, reasoningContent: (m.reasoningContent ?? '') + ev.text }
+                    : m,
+                ),
+              )
+            } else if (ev.type === 'usage') {
+              setEphemeralMessages((prev) =>
+                prev.map((m) =>
+                  m.id === asstTmpId
+                    ? {
+                        ...m,
+                        usage: {
+                          inputTokens: ev.inputTokens,
+                          outputTokens: ev.outputTokens,
+                          reasoningTokens: ev.reasoningTokens ?? null,
+                          durationMs: ev.durationMs ?? null,
+                          tps: ev.tps ?? null,
+                        },
+                      }
+                    : m,
+                ),
+              )
+            } else if (ev.type === 'error') {
+              setEphemeralMessages((prev) =>
+                prev.map((m) =>
+                  m.id === asstTmpId ? { ...m, status: 'error', error: ev.error } : m,
+                ),
+              )
+              setEphemeralStreaming(false)
+              setEphemeralRequestId(null)
+            } else if (ev.type === 'done') {
+              setEphemeralMessages((prev) =>
+                prev.map((m) =>
+                  m.id === asstTmpId && m.status === 'streaming' ? { ...m, status: 'done' } : m,
+                ),
+              )
+              setEphemeralStreaming(false)
+              setEphemeralRequestId(null)
+            }
+          },
+          null,
+          [],
+          null,
+          [],
+          'ask',
+          false,
+          null,
+        )
+        setEphemeralRequestId(res.requestId)
+      } catch (err) {
+        const appErr = toAppError(err)
+        setSendError(appErr.message)
+        setEphemeralMessages((prev) =>
+          prev.map((m) => (m.id === asstTmpId ? { ...m, status: 'error', error: appErr } : m)),
+        )
+        setEphemeralStreaming(false)
+        setEphemeralRequestId(null)
+      } finally {
+        submittingRef.current = false
+        setSubmitting(false)
+      }
+      return
+    }
     submittingRef.current = true
     setSubmitting(true)
     setSendError(null)
@@ -1413,7 +1546,7 @@ export function ChatPane({
         }
       })
     }
-  }, [draft, draftKey, modelId, streaming, selectedThinkingOption, activeArtifactContext, stagedAssets, toolApprovalPolicy, webSearchEnabled, scopedTarget])
+  }, [draft, draftKey, modelId, streaming, ephemeralStreaming, ephemeralMode, ephemeralSessionId, selectedThinkingOption, activeArtifactContext, stagedAssets, toolApprovalPolicy, webSearchEnabled, scopedTarget])
 
   const handleRetryMessage = useCallback(
     (conversationId: string, messageId: string) => {
@@ -1714,6 +1847,50 @@ export function ChatPane({
                 )
               }}
             />
+          )}
+        </div>
+      )}
+      {ephemeralMode && ephemeralSessionId && (
+        <div
+          data-testid="ephemeral-session-banner"
+          className="mx-auto flex w-full max-w-reading flex-col gap-2 px-6 pb-2"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-card border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-foreground">
+            <span>
+              临时会话进行中（{ephemeralSessionId.slice(0, 12)}）· 仅内存留存，不写 SQLite / 搜索 / 记忆 / 备份
+            </span>
+            <div className="flex items-center gap-1.5">
+              {ephemeralStreaming && ephemeralRequestId && (
+                <button
+                  type="button"
+                  onClick={() => void api.chatCancel(ephemeralRequestId).catch(() => {})}
+                  className={buttonClass('danger', 'sm')}
+                >
+                  停止生成
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void handleToggleEphemeralMode(false)}
+                className={buttonClass('tonal', 'sm')}
+              >
+                关闭并清空临时会话
+              </button>
+            </div>
+          </div>
+          {ephemeralMessages.length > 0 && (
+            <div className="flex max-h-60 flex-col gap-1.5 overflow-y-auto rounded-card border border-border bg-surface p-3 text-xs">
+              {ephemeralMessages.map((em) => (
+                <div key={em.id} className="flex flex-col gap-0.5 rounded-sm bg-tonal/40 px-2.5 py-1.5">
+                  <span className="font-medium text-muted-foreground">
+                    {em.role === 'user' ? '你（临时）' : `助手（临时 · ${em.status}）`}
+                  </span>
+                  <div className="whitespace-pre-wrap text-foreground">
+                    {em.content || (em.error ? em.error.message : '生成中…')}
+                  </div>
+                </div>
+              ))}
+            </div>
           )}
         </div>
       )}

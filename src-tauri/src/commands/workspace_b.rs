@@ -1048,7 +1048,43 @@ pub fn chat_preview_redacted_request(
         hist
     } else {
         let conn = lock_db(&state)?;
-        let mut hist = repo::message::list(&conn, &conversation_id)?;
+        let raw_hist = repo::message::list(&conn, &conversation_id)?;
+        // Align preview with real send path: follow active branch (B02) & exclude context exclusions (B06)
+        let branched = filter_active_branch_history(&conn, &conversation_id, raw_hist);
+        let ctx_plan = build_context_plan(&conn, &conversation_id)?;
+        let excluded_set: std::collections::HashSet<String> =
+            ctx_plan.excluded.into_iter().collect();
+        let mut hist: Vec<Message> = branched
+            .into_iter()
+            .filter(|m| !excluded_set.contains(&m.id))
+            .collect();
+        let summary = ctx_plan.summary_text.trim();
+        if !summary.is_empty() {
+            hist.insert(
+                0,
+                Message {
+                    id: "context-summary".into(),
+                    conversation_id: conversation_id.clone(),
+                    role: MessageRole::System,
+                    content: format!("[已确认的上下文压缩摘要] {summary}"),
+                    reasoning_content: None,
+                    status: MessageStatus::Done,
+                    model_id: None,
+                    usage: None,
+                    error: None,
+                    tool_calls: Vec::new(),
+                    blocks: Vec::new(),
+                    sources: Vec::new(),
+                    attachments: Vec::new(),
+                    project_instruction_revision_id: None,
+                    project_instruction_revision: None,
+                    favorite: false,
+                    parent_message_id: None,
+                    variant_id: None,
+                    created_at: 0,
+                },
+            );
+        }
         if !draft_content.trim().is_empty() {
             hist.push(Message {
                 id: "draft".into(),

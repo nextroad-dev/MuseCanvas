@@ -447,12 +447,58 @@ pub async fn sync_run_once(state: State<'_, AppState>) -> AppResult<SyncState> {
         (endpoint, prev_cursor, envelopes, tombstones)
     };
 
-    let (next_cursor, conflicts, synced_objects) =
-        sync_run_once_http(&endpoint, &prev_cursor, envelopes).await?;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let inflight_key = format!("sync:{}", repo::new_id());
+    if let Ok(mut map) = state.inflight.lock() {
+        map.insert(inflight_key.clone(), cancel.clone());
+    }
+    let payload_bytes: u64 = serde_json::to_vec(&envelopes)
+        .map(|v| v.len() as u64)
+        .unwrap_or(0);
+    let push_res = tokio::select! {
+        _ = cancel.cancelled() => Err(AppError::new(crate::contract::ErrorKind::Network, "跨设备同步已取消")),
+        res = sync_run_once_http(&endpoint, &prev_cursor, envelopes) => res,
+    };
+    let (next_cursor, conflicts, synced_objects) = match push_res {
+        Ok(v) => {
+            crate::runtime::record_outbound_audit_db(
+                state.db.as_ref(),
+                &endpoint,
+                "sync",
+                payload_bytes,
+                "allowed",
+                None,
+                Some(&inflight_key),
+            );
+            v
+        }
+        Err(err) => {
+            if let Ok(mut map) = state.inflight.lock() {
+                map.remove(&inflight_key);
+            }
+            let outcome = if cancel.is_cancelled() { "cancelled" } else { "error" };
+            crate::runtime::record_outbound_audit_db(
+                state.db.as_ref(),
+                &endpoint,
+                "sync",
+                0,
+                outcome,
+                None,
+                Some(&inflight_key),
+            );
+            return Err(err);
+        }
+    };
 
     // Pull & decrypt any remote encrypted objects from endpoint, preserving local conflict copies
     // whenever a pulled object targets an artifact modified locally (F08 bidirectional sync).
-    let pulled_objects = sync_pull_remote_objects_http(&endpoint, &prev_cursor).await.unwrap_or_default();
+    let pulled_objects = tokio::select! {
+        _ = cancel.cancelled() => Vec::new(),
+        res = sync_pull_remote_objects_http(&endpoint, &prev_cursor) => res.unwrap_or_default(),
+    };
+    if let Ok(mut map) = state.inflight.lock() {
+        map.remove(&inflight_key);
+    }
     let conn = lock_db(&state)?;
     if !pulled_objects.is_empty() {
         if let Ok(Some(key_b64)) = state.creds.get(CRED_SYNC_KEY) {

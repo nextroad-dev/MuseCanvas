@@ -87,6 +87,38 @@ fn collect_inline_locked_ids(node: &Value, out: &mut std::collections::HashSet<S
     }
 }
 
+fn clear_inline_locked(node: &mut Value, target_id: &str) {
+    if node.get("id").and_then(Value::as_str) == Some(target_id) {
+        if let Some(obj) = node.as_object_mut() {
+            obj.remove("locked");
+        }
+    }
+    if let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) {
+        for child in children {
+            clear_inline_locked(child, target_id);
+        }
+    }
+}
+
+fn subtree_locked_id(
+    node: &Value,
+    locked_ids: &std::collections::HashSet<String>,
+) -> Option<String> {
+    if let Some(id) = node.get("id").and_then(Value::as_str) {
+        if locked_ids.contains(id) {
+            return Some(id.to_owned());
+        }
+    }
+    if let Some(children) = node.get("children").and_then(Value::as_array) {
+        for child in children {
+            if let Some(id) = subtree_locked_id(child, locked_ids) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
 /// Applies drag-reorder, resize, duplicate (fresh UUID v7 ID), delete, and lock/unlock operations
 /// on a Composition JSON tree while enforcing lock protection and forbidding circular nesting (C02).
 pub fn apply_visual_node_ops(
@@ -120,6 +152,9 @@ pub fn apply_visual_node_ops(
             } else {
                 locked_ids.remove(&op.node_id);
             }
+            if let Some(root) = doc.get_mut(root_key) {
+                clear_inline_locked(root, &op.node_id);
+            }
             continue;
         }
         if locked_ids.contains(&op.node_id) {
@@ -131,6 +166,16 @@ pub fn apply_visual_node_ops(
         let root = doc
             .get_mut(root_key)
             .ok_or_else(|| crate::contract::AppError::invalid("缺少画布根节点"))?;
+        if matches!(action.as_str(), "move" | "delete") {
+            if let Some(node) = find_node(root, &op.node_id) {
+                if let Some(locked_child) = subtree_locked_id(node, &locked_ids) {
+                    return Err(crate::contract::AppError::invalid(format!(
+                        "节点「{}」或其子节点「{locked_child}」已锁定，禁止移动或删除",
+                        op.node_id
+                    )));
+                }
+            }
+        }
         match action.as_str() {
             "move" => {
                 let target_parent = op
@@ -139,6 +184,11 @@ pub fn apply_visual_node_ops(
                     .ok_or_else(|| crate::contract::AppError::invalid("move 操作需要 parentId"))?;
                 if op.node_id == target_parent {
                     return Err(crate::contract::AppError::invalid("禁止环形嵌套：不能将节点移入自身"));
+                }
+                if locked_ids.contains(target_parent) {
+                    return Err(crate::contract::AppError::invalid(format!(
+                        "目标容器「{target_parent}」已锁定，禁止移入"
+                    )));
                 }
                 if let Some(moving_node) = find_node(root, &op.node_id) {
                     if contains_descendant(moving_node, target_parent) {
@@ -266,6 +316,78 @@ mod c02 {
             }],
         );
         assert!(cycle.is_err(), "环形嵌套必须被拒绝");
+
+        // 4. Q02R2-03: resize rect & _lockedNodeIds must survive strict composition validation,
+        //    unlocking clears inline locked markers, and locked descendants block container delete.
+        let resized = apply_visual_node_ops(
+            src,
+            &[
+                VisualNodeOperation {
+                    op: "resize".into(),
+                    node_id: "n2".into(),
+                    parent_id: None,
+                    index: None,
+                    rect: Some(crate::contract::VisualNodeRect {
+                        x: 10.0,
+                        y: 20.0,
+                        width: 240.0,
+                        height: 96.0,
+                    }),
+                    locked: None,
+                },
+                VisualNodeOperation {
+                    op: "lock".into(),
+                    node_id: "n2".into(),
+                    parent_id: None,
+                    index: None,
+                    rect: None,
+                    locked: Some(true),
+                },
+            ],
+        )
+        .unwrap();
+        crate::artifact_spec::validate_composition_json(&resized).unwrap();
+        assert!(resized.contains("\"rect\""));
+        assert!(resized.contains("\"_lockedNodeIds\""));
+        // Locked container child prevents deleting the container.
+        let delete_container = apply_visual_node_ops(
+            &resized,
+            &[VisualNodeOperation {
+                op: "delete".into(),
+                node_id: "g1".into(),
+                parent_id: None,
+                index: None,
+                rect: None,
+                locked: None,
+            }],
+        );
+        assert!(delete_container.is_err(), "含锁定子节点的容器禁止删除");
+        // Unlocking clears both _lockedNodeIds and the legacy inline locked marker.
+        let unlocked = apply_visual_node_ops(
+            &resized,
+            &[
+                VisualNodeOperation {
+                    op: "unlock".into(),
+                    node_id: "n1".into(),
+                    parent_id: None,
+                    index: None,
+                    rect: None,
+                    locked: Some(false),
+                },
+                VisualNodeOperation {
+                    op: "unlock".into(),
+                    node_id: "n2".into(),
+                    parent_id: None,
+                    index: None,
+                    rect: None,
+                    locked: Some(false),
+                },
+            ],
+        )
+        .unwrap();
+        assert!(!unlocked.contains("\"locked\""));
+        assert!(!unlocked.contains("\"_lockedNodeIds\""));
+        crate::artifact_spec::validate_composition_json(&unlocked).unwrap();
     }
 }
 

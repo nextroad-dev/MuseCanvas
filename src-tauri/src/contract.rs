@@ -2349,7 +2349,15 @@ pub struct ArtifactExportInput {
     #[serde(default)]
     pub png_base64: Option<String>,
     #[serde(default)]
+    pub png_tiles_base64: Vec<String>,
+    #[serde(default)]
     pub pdf_html: Option<String>,
+    #[serde(default)]
+    pub preview_digest: Option<String>,
+    #[serde(default)]
+    pub preview_page_breaks: Vec<u32>,
+    #[serde(default)]
+    pub known_local_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

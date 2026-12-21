@@ -24,6 +24,14 @@ fn inflight_searches() -> &'static Mutex<HashMap<String, CancellationToken>> {
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+pub(crate) fn cancel_all_inflight_searches() {
+    if let Ok(mut map) = inflight_searches().lock() {
+        for (_, token) in map.drain() {
+            token.cancel();
+        }
+    }
+}
+
 fn has_non_empty_key(state: &AppState, cred_ref: &str) -> AppResult<bool> {
     Ok(state
         .creds
@@ -366,17 +374,42 @@ pub async fn web_search_execute(
         strict_language_filter.unwrap_or(false),
     )?;
     let cancel = CancellationToken::new();
-    let tracking_id = search_id.filter(|s| !s.trim().is_empty());
-    if let Some(ref sid) = tracking_id {
-        if let Ok(mut map) = inflight_searches().lock() {
-            map.insert(sid.clone(), cancel.clone());
-        }
+    let tracking_id = search_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(repo::new_id);
+    if let Ok(mut map) = inflight_searches().lock() {
+        map.insert(tracking_id.clone(), cancel.clone());
     }
     let adapter = provider_from_record(&pinned, state.creds.clone())?;
-    let result = adapter.search(&parsed_query, cancel).await;
-    if let Some(ref sid) = tracking_id {
-        if let Ok(mut map) = inflight_searches().lock() {
-            map.remove(sid);
+    let result = adapter.search(&parsed_query, cancel.clone()).await;
+    if let Ok(mut map) = inflight_searches().lock() {
+        map.remove(&tracking_id);
+    }
+    let endpoint = endpoint_for(pinned.kind);
+    match &result {
+        Ok(res) => {
+            let bytes = serde_json::to_vec(res).map(|v| v.len() as u64).unwrap_or(0);
+            crate::runtime::record_outbound_audit_db(
+                state.db.as_ref(),
+                endpoint,
+                "search",
+                bytes,
+                "allowed",
+                None,
+                Some(&tracking_id),
+            );
+        }
+        Err(_) => {
+            let outcome = if cancel.is_cancelled() { "cancelled" } else { "error" };
+            crate::runtime::record_outbound_audit_db(
+                state.db.as_ref(),
+                endpoint,
+                "search",
+                0,
+                outcome,
+                None,
+                Some(&tracking_id),
+            );
         }
     }
     result

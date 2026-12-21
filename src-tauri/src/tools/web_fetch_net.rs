@@ -86,6 +86,12 @@ async fn fetch_with_policy(
     cross_origin_guard: Option<CrossOriginGuard>,
     policy: FetchPolicy,
 ) -> AppResult<FetchedDocument> {
+    if crate::runtime::is_strict_offline_active() {
+        return Err(AppError::new(
+            ErrorKind::Network,
+            "严格离线模式已开启，已阻止外部网络连接",
+        ));
+    }
     let deadline = tokio::time::Instant::now() + policy.request_timeout;
     let requested_url = raw_url.trim().to_owned();
     let mut current_url = parse_and_validate_url(&requested_url)?;
@@ -93,6 +99,12 @@ async fn fetch_with_policy(
     let client = build_http_client(policy)?;
 
     loop {
+        if crate::runtime::is_strict_offline_active() {
+            return Err(AppError::new(
+                ErrorKind::Network,
+                "严格离线模式已开启，已阻止外部网络连接",
+            ));
+        }
         if cancel.is_cancelled() {
             return Err(AppError::new(ErrorKind::Network, "网页读取已取消"));
         }

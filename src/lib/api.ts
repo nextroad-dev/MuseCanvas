@@ -64,6 +64,8 @@ import type {
   MemoryCategory, MemoryChange, SmartSettings,
   MemoryProposal,
   Message,
+  MessageCursor,
+  MessagePage,
   Model,
   ModelCapabilities,
   ModelProbeResult,
@@ -152,6 +154,32 @@ export const conversationSetWebSearchEnabled = (
 
 export const messageList = (conversationId: string) =>
   invoke<Message[]>('message_list', { conversationId })
+
+export const messageListPage = (
+  conversationId: string,
+  before: MessageCursor | null = null,
+  after: MessageCursor | null = null,
+  limit: number | null = null,
+) =>
+  invoke<MessagePage>('message_list_page', {
+    conversationId,
+    before,
+    after,
+    limit,
+  })
+
+export const messageListAround = (
+  conversationId: string,
+  targetMessageId: string,
+  beforeLimit: number | null = null,
+  afterLimit: number | null = null,
+) =>
+  invoke<MessagePage>('message_list_around', {
+    conversationId,
+    targetMessageId,
+    beforeLimit,
+    afterLimit,
+  })
 
 // ---- built-in runtime tools
 
@@ -792,6 +820,12 @@ export const researchRunReject = (runId: string) =>
 
 export const sourcesForMessage = (messageId: string) =>
   invoke<SourceBindingView[]>('sources_for_message', { messageId })
+
+export const sourcesForMessages = (conversationId: string, messageIds: string[]) =>
+  invoke<Record<string, SourceBindingView[]>>('sources_for_messages', {
+    conversationId,
+    messageIds,
+  })
 
 export const sourcesForArtifactVersion = (artifactId: string, versionId: string) =>
   invoke<SourceBindingView[]>('sources_for_artifact_version', { artifactId, versionId })

@@ -1,7 +1,8 @@
 //! Conversation and message commands.
 
 use crate::contract::{
-    AppError, AppResult, Conversation, Message, SystemPromptMode, ToolApprovalPolicy,
+    AppError, AppResult, Conversation, Message, MessageCursor, MessagePage, SystemPromptMode,
+    ToolApprovalPolicy,
 };
 use crate::repo;
 use crate::AppState;
@@ -116,6 +117,75 @@ pub fn message_list(
     repo::message::list(&conn, &conversation_id)
 }
 
+#[tauri::command]
+pub fn message_list_page(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    before: Option<MessageCursor>,
+    after: Option<MessageCursor>,
+    limit: Option<u32>,
+) -> AppResult<MessagePage> {
+    message_list_page_inner(&state, &conversation_id, before.as_ref(), after.as_ref(), limit)
+}
+
+pub(crate) fn message_list_page_inner(
+    state: &AppState,
+    conversation_id: &str,
+    before: Option<&MessageCursor>,
+    after: Option<&MessageCursor>,
+    limit: Option<u32>,
+) -> AppResult<MessagePage> {
+    if before.is_some() && after.is_some() {
+        return Err(AppError::invalid(
+            "before 和 after 游标不能同时指定",
+        ));
+    }
+    let page_limit = limit
+        .map(|v| v as usize)
+        .unwrap_or(repo::message::DEFAULT_MESSAGE_PAGE_LIMIT);
+    let conn = lock_db(state)?;
+    repo::conversation::get(&conn, conversation_id)?;
+    match after {
+        Some(cursor) => repo::message::list_page_after(&conn, conversation_id, cursor, page_limit),
+        None => repo::message::list_page_before(&conn, conversation_id, before, page_limit),
+    }
+}
+
+#[tauri::command]
+pub fn message_list_around(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    target_message_id: String,
+    before_limit: Option<u32>,
+    after_limit: Option<u32>,
+) -> AppResult<MessagePage> {
+    message_list_around_inner(
+        &state,
+        &conversation_id,
+        &target_message_id,
+        before_limit,
+        after_limit,
+    )
+}
+
+pub(crate) fn message_list_around_inner(
+    state: &AppState,
+    conversation_id: &str,
+    target_message_id: &str,
+    before_limit: Option<u32>,
+    after_limit: Option<u32>,
+) -> AppResult<MessagePage> {
+    let conn = lock_db(state)?;
+    repo::conversation::get(&conn, conversation_id)?;
+    repo::message::list_page_around(
+        &conn,
+        conversation_id,
+        target_message_id,
+        before_limit.map(|v| v as usize).unwrap_or(50),
+        after_limit.map(|v| v as usize).unwrap_or(50),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,5 +273,65 @@ mod tests {
             create(&state, Some(" Ideas ".into())).unwrap().title,
             "Ideas"
         );
+    }
+
+    #[test]
+    fn message_list_page_and_around_validate_inputs_and_serialize_camel_case() {
+        let state = AppState::new(repo::test_conn(), Arc::new(InMemoryCredentialStore::new()));
+        let conv = create(&state, Some("Paged".into())).unwrap();
+        let m1 = repo::message::insert(
+            &*state.db.lock().unwrap(),
+            &conv.id,
+            crate::contract::MessageRole::User,
+            "first",
+            crate::contract::MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        let _m2 = repo::message::insert(
+            &*state.db.lock().unwrap(),
+            &conv.id,
+            crate::contract::MessageRole::Assistant,
+            "second",
+            crate::contract::MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+
+        // Missing conversation -> NotFound
+        assert_eq!(
+            message_list_page_inner(&state, "missing", None, None, Some(10))
+                .unwrap_err()
+                .kind,
+            crate::contract::ErrorKind::NotFound
+        );
+
+        // Both before and after -> Invalid
+        let cur = MessageCursor {
+            created_at: m1.created_at,
+            id: m1.id.clone(),
+        };
+        assert_eq!(
+            message_list_page_inner(&state, &conv.id, Some(&cur), Some(&cur), Some(10))
+                .unwrap_err()
+                .kind,
+            crate::contract::ErrorKind::Invalid
+        );
+
+        let page = message_list_page_inner(&state, &conv.id, None, None, Some(1)).unwrap();
+        assert_eq!(page.messages.len(), 1);
+        assert!(page.has_older);
+        assert!(!page.has_newer);
+        let json = serde_json::to_string(&page).unwrap();
+        assert!(json.contains("\"hasOlder\""));
+        assert!(json.contains("\"hasNewer\""));
+        assert!(json.contains("\"oldestCursor\""));
+        assert!(json.contains("\"newestCursor\""));
+        assert!(json.contains("\"createdAt\""));
+
+        let around = message_list_around_inner(&state, &conv.id, &m1.id, Some(5), Some(5)).unwrap();
+        assert_eq!(around.messages.len(), 2);
+        assert!(!around.has_older);
+        assert!(!around.has_newer);
     }
 }

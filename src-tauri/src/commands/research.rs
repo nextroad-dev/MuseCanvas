@@ -2,7 +2,7 @@
 
 use super::conversation::lock_db;
 use super::web_search::resolve_pinned_search_provider;
-use crate::citations::binding::{list_message_sources, list_version_sources};
+use crate::citations::binding::{list_message_sources, list_messages_sources, list_version_sources};
 use crate::provider::{adapter_for, ProviderAdapter};
 use crate::research::runner::{
     AdapterGeneratePort, RealSearchPort, ResearchGeneratePort, ResearchSearchPort, execute,
@@ -24,6 +24,7 @@ use crate::research::{
 };
 use crate::tools::web_search::{provider_from_record, PinnedSearchProvider, SearchQuery};
 use crate::AppState;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 use tauri::State;
 use tokio_util::sync::CancellationToken;
@@ -251,6 +252,8 @@ pub async fn research_run_execute(
     execute(&state, &run_id, &model_id, thinking, search_port.as_ref(), generate_port.as_ref(), &mut emit).await
 }
 
+pub const SOURCES_BATCH_LIMIT: usize = 100;
+
 #[tauri::command]
 pub fn sources_for_message(
     state: State<'_, AppState>,
@@ -258,6 +261,49 @@ pub fn sources_for_message(
 ) -> AppResult<Vec<SourceBindingView>> {
     let conn = lock_db(&state)?;
     list_message_sources(&conn, &message_id)
+}
+
+#[tauri::command]
+pub fn sources_for_messages(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    message_ids: Vec<String>,
+) -> AppResult<HashMap<String, Vec<SourceBindingView>>> {
+    sources_for_messages_inner(&state, &conversation_id, &message_ids)
+}
+
+pub(crate) fn sources_for_messages_inner(
+    state: &AppState,
+    conversation_id: &str,
+    message_ids: &[String],
+) -> AppResult<HashMap<String, Vec<SourceBindingView>>> {
+    let mut seen = HashSet::with_capacity(message_ids.len());
+    let unique_ids: Vec<String> = message_ids
+        .iter()
+        .filter(|id| !id.is_empty() && seen.insert(id.as_str()))
+        .cloned()
+        .collect();
+
+    // Always verify conversation existence so invalid conversation IDs surface as NotFound.
+    if unique_ids.is_empty() {
+        let conn = lock_db(state)?;
+        repo::conversation::get(&conn, conversation_id)?;
+        return Ok(HashMap::new());
+    }
+
+    let mut combined: HashMap<String, Vec<SourceBindingView>> = HashMap::new();
+    for (idx, chunk) in unique_ids.chunks(SOURCES_BATCH_LIMIT).enumerate() {
+        // Acquire and release the DB mutex per chunk to avoid holding the lock across large batches.
+        let conn = lock_db(state)?;
+        if idx == 0 {
+            repo::conversation::get(&conn, conversation_id)?;
+        }
+        let chunk_map = list_messages_sources(&conn, conversation_id, chunk)?;
+        for (mid, views) in chunk_map {
+            combined.insert(mid, views);
+        }
+    }
+    Ok(combined)
 }
 
 #[tauri::command]
@@ -499,5 +545,98 @@ pub async fn manual_search_with_snapshot(
             finish_batch(&conn, &batch.id, status, duration_ms, 0, Some(&err))?;
             Err(err)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::citations::binding::{bind_sources_to_message, insert_source_snapshot};
+    use crate::citations::{
+        CitationLabelGroup, SnippetBasis, SourceBindingDraft, SourceKind, SourceSnapshotInput,
+    };
+    use crate::contract::{InMemoryCredentialStore, MessageRole, MessageStatus};
+    use std::sync::Arc;
+
+    #[test]
+    fn sources_for_messages_command_enforces_conversation_and_camel_case_json() {
+        let state = AppState::new(repo::test_conn(), Arc::new(InMemoryCredentialStore::new()));
+        let (conv_a, conv_b, msg_a, msg_b) = {
+            let conn = state.db.lock().unwrap();
+            let conv_a = repo::conversation::create(&conn, "A").unwrap();
+            let conv_b = repo::conversation::create(&conn, "B").unwrap();
+            let msg_a = repo::message::insert(&conn, &conv_a.id, MessageRole::Assistant, "[A1]", MessageStatus::Done, None).unwrap();
+            let msg_b = repo::message::insert(&conn, &conv_b.id, MessageRole::Assistant, "[A1]", MessageStatus::Done, None).unwrap();
+            let snap = insert_source_snapshot(
+                &conn,
+                &SourceSnapshotInput {
+                    kind: SourceKind::Web,
+                    origin_key: Some("cmd-test:1".into()),
+                    title: "Cmd Ref".into(),
+                    safe_url: Some("https://example.invalid/cmd".into()),
+                    canonical_url: Some("https://example.invalid/cmd".into()),
+                    domain: Some("example.invalid".into()),
+                    retrieved_at: 1000,
+                    published_at: None,
+                    provider_id: None,
+                    provider_display_name: None,
+                    provider_kind: None,
+                    batch_id: None,
+                    run_id: None,
+                    query_text: None,
+                    snippet: "cmd snippet".into(),
+                    snippet_basis: SnippetBasis::SearchSnippet,
+                    supports_facts: true,
+                    asset_id: None,
+                    asset_sha256: None,
+                    asset_name: None,
+                    locator: None,
+                    warnings: vec![],
+                    duplicate_of_source_id: None,
+                    republication_of_source_id: None,
+                },
+            )
+            .unwrap();
+            let draft = [SourceBindingDraft {
+                source_id: snap.id,
+                local_label: "A1".into(),
+                label_group: CitationLabelGroup::Manual,
+                position: Some(0),
+                anchor: None,
+            }];
+            bind_sources_to_message(&conn, &msg_a.id, &draft).unwrap();
+            bind_sources_to_message(&conn, &msg_b.id, &draft).unwrap();
+            (conv_a, conv_b, msg_a, msg_b)
+        };
+
+        // Missing conversation returns NotFound
+        assert_eq!(
+            sources_for_messages_inner(&state, "missing-conv", &[msg_a.id.clone()])
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+
+        // Empty list for valid conversation returns empty map
+        assert!(sources_for_messages_inner(&state, &conv_a.id, &[]).unwrap().is_empty());
+
+        // Cross-conversation message B is strictly excluded when querying A
+        let res = sources_for_messages_inner(
+            &state,
+            &conv_a.id,
+            &[msg_a.id.clone(), msg_b.id.clone(), msg_a.id.clone()],
+        )
+        .unwrap();
+        assert_eq!(res.len(), 1);
+        assert!(res.contains_key(&msg_a.id));
+        assert!(!res.contains_key(&msg_b.id));
+
+        // Verify camelCase serialization matches TypeScript contract
+        let json = serde_json::to_string(&res).unwrap();
+        assert!(json.contains("\"bindingId\""));
+        assert!(json.contains("\"localLabel\""));
+        assert!(json.contains("\"verificationStatus\""));
+        assert!(!json.contains("\"binding_id\""));
+        let _ = conv_b;
     }
 }

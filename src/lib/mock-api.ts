@@ -77,6 +77,7 @@ import type {
   MemoryCategory,
   MemoryProposal,
   Message,
+  MessagePage,
   Model,
   ModelCapabilities,
   ModelProbeResult,
@@ -515,6 +516,63 @@ export function createMockApi(): Api {
       return later(conversation)
     },
     messageList: (cid) => later(messages.filter((m) => m.conversationId === cid)),
+    messageListPage: (cid, before = null, after = null, limit = 100) => {
+      if (before && after) return fail(err('invalid', 'before 和 after 游标不能同时指定'))
+      const sorted = messages
+        .filter((m) => m.conversationId === cid)
+        .sort((a, b) => (a.createdAt !== b.createdAt ? a.createdAt - b.createdAt : a.id.localeCompare(b.id)))
+      const pageSize = Math.min(Math.max(limit ?? 100, 1), 500)
+      if (after) {
+        const filtered = sorted.filter(
+          (m) => m.createdAt > after.createdAt || (m.createdAt === after.createdAt && m.id > after.id),
+        )
+        const hasNewer = filtered.length > pageSize
+        const slice = filtered.slice(0, pageSize)
+        const page: MessagePage = {
+          messages: slice,
+          hasOlder: true,
+          hasNewer,
+          oldestCursor: slice.length > 0 ? { createdAt: slice[0].createdAt, id: slice[0].id } : null,
+          newestCursor: slice.length > 0 ? { createdAt: slice[slice.length - 1].createdAt, id: slice[slice.length - 1].id } : null,
+        }
+        return later(page)
+      }
+      const filtered = before
+        ? sorted.filter(
+            (m) => m.createdAt < before.createdAt || (m.createdAt === before.createdAt && m.id < before.id),
+          )
+        : sorted
+      const hasOlder = filtered.length > pageSize
+      const slice = hasOlder ? filtered.slice(filtered.length - pageSize) : filtered
+      const page: MessagePage = {
+        messages: slice,
+        hasOlder,
+        hasNewer: Boolean(before),
+        oldestCursor: slice.length > 0 ? { createdAt: slice[0].createdAt, id: slice[0].id } : null,
+        newestCursor: slice.length > 0 ? { createdAt: slice[slice.length - 1].createdAt, id: slice[slice.length - 1].id } : null,
+      }
+      return later(page)
+    },
+    messageListAround: (cid, targetMessageId, beforeLimit = 50, afterLimit = 50) => {
+      const sorted = messages
+        .filter((m) => m.conversationId === cid)
+        .sort((a, b) => (a.createdAt !== b.createdAt ? a.createdAt - b.createdAt : a.id.localeCompare(b.id)))
+      const idx = sorted.findIndex((m) => m.id === targetMessageId)
+      if (idx === -1) return fail(err('notFound', '目标消息不存在或已被删除'))
+      const bLim = Math.min(Math.max(beforeLimit ?? 50, 0), 500)
+      const aLim = Math.min(Math.max(afterLimit ?? 50, 0), 500)
+      const start = Math.max(0, idx - bLim)
+      const end = Math.min(sorted.length, idx + 1 + aLim)
+      const slice = sorted.slice(start, end)
+      const page: MessagePage = {
+        messages: slice,
+        hasOlder: start > 0,
+        hasNewer: end < sorted.length,
+        oldestCursor: slice.length > 0 ? { createdAt: slice[0].createdAt, id: slice[0].id } : null,
+        newestCursor: slice.length > 0 ? { createdAt: slice[slice.length - 1].createdAt, id: slice[slice.length - 1].id } : null,
+      }
+      return later(page)
+    },
 
     agentToolList: () => later([...builtInTools]),
 
@@ -2702,6 +2760,21 @@ export function createMockApi(): Api {
     },
     async sourcesForMessage(messageId: string): Promise<SourceBindingView[]> {
       return later(mockMessageSources.get(messageId) ?? [])
+    },
+    async sourcesForMessages(
+      conversationId: string,
+      messageIds: string[],
+    ): Promise<Record<string, SourceBindingView[]>> {
+      const convMsgIds = new Set(messages.filter((m) => m.conversationId === conversationId).map((m) => m.id))
+      const out: Record<string, SourceBindingView[]> = {}
+      const seen = new Set<string>()
+      for (const mid of messageIds) {
+        if (!mid || seen.has(mid) || !convMsgIds.has(mid)) continue
+        seen.add(mid)
+        const list = mockMessageSources.get(mid)
+        if (list && list.length > 0) out[mid] = list
+      }
+      return later(out)
     },
     async sourcesForArtifactVersion(_artifactId: string, versionId: string): Promise<SourceBindingView[]> {
       return later(mockArtifactSources.get(versionId) ?? [])

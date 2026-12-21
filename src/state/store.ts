@@ -8,7 +8,47 @@ let api: Api = defaultApi
 
 /** @internal Test hook to override backend API methods without global module mocks. */
 export function __setStoreApiForTest(override: Partial<Api> | null) {
-  api = override ? ({ ...defaultApi, ...override } as Api) : defaultApi
+  if (!override) {
+    api = defaultApi
+    return
+  }
+  let syntheticPage: Api['messageListPage'] | undefined
+  // Backwards-compatible shim for unit tests that only mock `messageList`:
+  // synthesize a single-page `messageListPage` response from `override.messageList`.
+  if (override.messageList && !override.messageListPage) {
+    const customList = override.messageList
+    syntheticPage = async (
+      cid: string,
+      before: MessageCursor | null = null,
+      after: MessageCursor | null = null,
+    ): Promise<MessagePage> => {
+      if (before || after) {
+        return {
+          messages: [],
+          hasOlder: false,
+          hasNewer: false,
+          oldestCursor: null,
+          newestCursor: null,
+        }
+      }
+      const list = await customList(cid)
+      return {
+        messages: list,
+        hasOlder: false,
+        hasNewer: false,
+        oldestCursor: list.length > 0 ? { createdAt: list[0].createdAt, id: list[0].id } : null,
+        newestCursor:
+          list.length > 0
+            ? { createdAt: list[list.length - 1].createdAt, id: list[list.length - 1].id }
+            : null,
+      }
+    }
+  }
+  api = {
+    ...defaultApi,
+    ...override,
+    ...(syntheticPage ? { messageListPage: syntheticPage } : {}),
+  } as Api
 }
 import type {
   ActiveArtifactContext,
@@ -28,6 +68,8 @@ import type {
   MemoryProposal,
   Message,
   MessageBlock,
+  MessageCursor,
+  MessagePage,
   Model,
   ProjectSummary,
   Provider,
@@ -82,11 +124,139 @@ interface StreamTpsTracker {
   estimatedTokens: number
 }
 
+type ConversationResource =
+  | 'messages'
+  | 'olderMessages'
+  | 'newerMessages'
+  | 'sources'
+  | 'proposals'
+  | 'tasks'
+
+interface ConversationLifecycle {
+  alive: boolean
+  reqSeq: Record<ConversationResource, number>
+  /** Per-message source request sequence so disjoint page source loads never cancel each other. */
+  sourceSeqByMsgId: Map<string, number>
+}
+
 const streamBuffers = new Map<string, BufferedStreamEntry>()
 const streamTpsTrackers = new Map<string, StreamTpsTracker>()
 const stableMessageKeys = new Map<string, string>()
+const conversationLifecycles = new Map<string, ConversationLifecycle>()
+const inflightMessageLoads = new Map<string, Promise<void>>()
+const conversationSourceMessageIds = new Map<string, Set<string>>()
+const deletingConversations = new Set<string>()
 let streamFlushScheduled = false
 let streamFlushRafId: number | null = null
+
+function safeStorageGet(key: string): string | null {
+  if (typeof localStorage === 'undefined') return null
+  try {
+    return localStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
+
+function safeStorageSet(key: string, value: string): boolean {
+  if (typeof localStorage === 'undefined') return false
+  try {
+    localStorage.setItem(key, value)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function safeStorageRemove(key: string): boolean {
+  if (typeof localStorage === 'undefined') return false
+  try {
+    localStorage.removeItem(key)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function getOrCreateLifecycle(conversationId: string): ConversationLifecycle {
+  let lifecycle = conversationLifecycles.get(conversationId)
+  if (!lifecycle) {
+    lifecycle = {
+      alive: true,
+      reqSeq: {
+        messages: 0,
+        olderMessages: 0,
+        newerMessages: 0,
+        sources: 0,
+        proposals: 0,
+        tasks: 0,
+      },
+      sourceSeqByMsgId: new Map(),
+    }
+    conversationLifecycles.set(conversationId, lifecycle)
+  }
+  return lifecycle
+}
+
+function beginResourceRequest(
+  conversationId: string,
+  resource: ConversationResource,
+): { lifecycle: ConversationLifecycle; seq: number } {
+  const lifecycle = getOrCreateLifecycle(conversationId)
+  const seq = ++lifecycle.reqSeq[resource]
+  return { lifecycle, seq }
+}
+
+function isLifecycleAlive(conversationId: string, lifecycle: ConversationLifecycle): boolean {
+  return lifecycle.alive && conversationLifecycles.get(conversationId) === lifecycle
+}
+
+function isRequestCurrent(
+  conversationId: string,
+  resource: ConversationResource,
+  lifecycle: ConversationLifecycle,
+  seq: number,
+): boolean {
+  return isLifecycleAlive(conversationId, lifecycle) && lifecycle.reqSeq[resource] === seq
+}
+
+function invalidateConversationLifecycle(conversationId: string): Set<string> | undefined {
+  const existing = conversationLifecycles.get(conversationId)
+  if (existing) {
+    existing.alive = false
+    existing.sourceSeqByMsgId.clear()
+    conversationLifecycles.delete(conversationId)
+  }
+  inflightMessageLoads.delete(conversationId)
+  const trackedSources = conversationSourceMessageIds.get(conversationId)
+  conversationSourceMessageIds.delete(conversationId)
+  return trackedSources
+}
+
+function trackSourceMessageId(conversationId: string, messageId: string) {
+  let ids = conversationSourceMessageIds.get(conversationId)
+  if (!ids) {
+    ids = new Set<string>()
+    conversationSourceMessageIds.set(conversationId, ids)
+  }
+  ids.add(messageId)
+}
+
+function pruneLifecycles(liveConversationIds: ReadonlySet<string>) {
+  for (const [cid, lifecycle] of conversationLifecycles) {
+    if (!liveConversationIds.has(cid) && !isStreaming(state, cid)) {
+      lifecycle.alive = false
+      conversationLifecycles.delete(cid)
+      inflightMessageLoads.delete(cid)
+      conversationSourceMessageIds.delete(cid)
+    }
+  }
+}
+
+/** @internal Test helper verifying lifecycle tracking maps stay bounded after deletes. */
+export function __getLifecycleMapSizeForTest(): number {
+  return conversationLifecycles.size
+}
 
 /** Stable client render key that survives `adopt()` replacing a temp `local-*` id with the real id. */
 export function getStableMessageKey(messageId: string): string {
@@ -286,6 +456,25 @@ export interface ResearchProgressState {
   message: string
 }
 
+export const SOURCES_BATCH_SIZE = 100
+export const MESSAGE_PAGE_SIZE = 100
+
+export interface ConversationPaginationState {
+  hasOlder: boolean
+  hasNewer: boolean
+  oldestCursor: MessageCursor | null
+  newestCursor: MessageCursor | null
+  loadingOlder: boolean
+  loadingNewer: boolean
+  /** True when viewing a historical jump window that does not include the latest live tail. */
+  detachedFromTail: boolean
+}
+
+export interface SourceLoadErrorState {
+  error: AppError
+  failedMessageIds: string[]
+}
+
 export interface State {
   settingsOpen: boolean
   conversationsLoaded: boolean
@@ -299,6 +488,7 @@ export interface State {
   fetchOverview: FetchOverview | null
   availableTools: AgentToolInfo[]
   messages: Record<string, Message[]>
+  messagePagination: Record<string, ConversationPaginationState>
   messageSources: Record<string, SourceBindingView[]>
   pendingMemoryProposals: Record<string, MemoryProposal[]>
   conversationTasks: Record<string, ConversationTask[]>
@@ -318,6 +508,10 @@ export interface State {
   /** Monotonically incremented when model capabilities, probes, auth, or MCP connections change. */
   capabilitiesRevision: number
   loadError: AppError | null
+  /** Per-conversation message/attachment load errors so background failures never pollute the active conversation. */
+  messageLoadErrors: Record<string, AppError | null>
+  /** Per-conversation citation source batch load errors with failed message IDs for targeted retry. */
+  sourceLoadErrors: Record<string, SourceLoadErrorState | null>
   /** Requested Settings section when opened from a contextual hint (e.g. tool blocker). */
   settingsTarget: string | null
 }
@@ -370,6 +564,7 @@ let state: State = {
   fetchOverview: null,
   availableTools: [],
   messages: {},
+  messagePagination: {},
   messageSources: {},
   pendingMemoryProposals: {},
   conversationTasks: {},
@@ -384,9 +579,11 @@ let state: State = {
   providersLoaded: false,
   providers: [],
   models: {},
-  selectedModelId: typeof localStorage !== 'undefined' ? localStorage.getItem(MODEL_KEY) : null,
+  selectedModelId: safeStorageGet(MODEL_KEY),
   capabilitiesRevision: 0,
   loadError: null,
+  messageLoadErrors: {},
+  sourceLoadErrors: {},
   settingsTarget: null,
 }
 
@@ -442,7 +639,7 @@ export function effectiveModelId(
 ): string | null {
   let id = s.selectedModelId
   if (conversationId) {
-    const saved = typeof localStorage !== 'undefined' ? localStorage.getItem(MODEL_KEY + ':' + conversationId) : null
+    const saved = safeStorageGet(MODEL_KEY + ':' + conversationId)
     const conversation = s.conversations.find((c) => c.id === conversationId)
     const history = s.messages[conversationId]
     // Legacy conversations may only have a model recorded on the last reply.
@@ -492,8 +689,8 @@ export function toggleSettings() {
 }
 
 export function selectModel(id: string) {
-  if (state.activeId) localStorage.setItem(MODEL_KEY + ':' + state.activeId, id)
-  localStorage.setItem(MODEL_KEY, id)
+  if (state.activeId) safeStorageSet(MODEL_KEY + ':' + state.activeId, id)
+  safeStorageSet(MODEL_KEY, id)
   set({ selectedModelId: id })
 }
 
@@ -672,16 +869,19 @@ export async function setConversationToolApprovalPolicy(
 ): Promise<Conversation | null> {
   const previous = state.conversations.find((c) => c.id === conversationId)
   if (!previous) return null
+  const lifecycle = getOrCreateLifecycle(conversationId)
   set((s) => ({
     conversations: s.conversations.map((c) => (c.id === conversationId ? { ...c, toolApprovalPolicy: policy } : c)),
   }))
   try {
     const updated = await api.conversationSetToolApprovalPolicy(conversationId, policy)
+    if (!isLifecycleAlive(conversationId, lifecycle)) return null
     set((s) => ({
       conversations: s.conversations.map((c) => (c.id === conversationId ? updated : c)),
     }))
     return updated
   } catch (e) {
+    if (!isLifecycleAlive(conversationId, lifecycle)) return null
     set((s) => ({
       conversations: s.conversations.map((c) => (c.id === conversationId ? previous : c)),
       loadError: toAppError(e),
@@ -696,16 +896,19 @@ export async function setConversationWebSearchEnabled(
 ): Promise<Conversation | null> {
   const previous = state.conversations.find((c) => c.id === conversationId)
   if (!previous) return null
+  const lifecycle = getOrCreateLifecycle(conversationId)
   set((s) => ({
     conversations: s.conversations.map((c) => (c.id === conversationId ? { ...c, webSearchEnabled: enabled } : c)),
   }))
   try {
     const updated = await api.conversationSetWebSearchEnabled(conversationId, enabled)
+    if (!isLifecycleAlive(conversationId, lifecycle)) return null
     set((s) => ({
       conversations: s.conversations.map((c) => (c.id === conversationId ? updated : c)),
     }))
     return updated
   } catch (e) {
+    if (!isLifecycleAlive(conversationId, lifecycle)) return null
     set((s) => ({
       conversations: s.conversations.map((c) => (c.id === conversationId ? previous : c)),
       loadError: toAppError(e),
@@ -765,6 +968,7 @@ export async function configureConversation(
 ): Promise<Conversation | null> {
   const previous = state.conversations.find((conversation) => conversation.id === conversationId)
   if (!previous) return null
+  const lifecycle = getOrCreateLifecycle(conversationId)
   set((s) => ({
     conversations: s.conversations.map((conversation) => conversation.id === conversationId
       ? { ...conversation, systemPromptMode, systemPromptOverride }
@@ -772,11 +976,13 @@ export async function configureConversation(
   }))
   try {
     const updated = await api.conversationConfigure(conversationId, systemPromptMode, systemPromptOverride)
+    if (!isLifecycleAlive(conversationId, lifecycle)) return null
     set((s) => ({
       conversations: s.conversations.map((conversation) => conversation.id === conversationId ? updated : conversation),
     }))
     return updated
   } catch (e) {
+    if (!isLifecycleAlive(conversationId, lifecycle)) return null
     set((s) => ({
       conversations: s.conversations.map((conversation) => conversation.id === conversationId ? previous : conversation),
       loadError: toAppError(e),
@@ -785,17 +991,44 @@ export async function configureConversation(
   }
 }
 
+function hydrateActivatedConversation(
+  conversationId: string,
+  options: { awaitMessages?: boolean; skipMessages?: boolean } = {},
+): Promise<void> {
+  const existingLoad = inflightMessageLoads.get(conversationId)
+  const messagesPromise =
+    !options.skipMessages && !state.messages[conversationId]
+      ? (existingLoad ?? loadMessages(conversationId))
+      : Promise.resolve()
+  void loadMemoryProposals(conversationId)
+  void loadConversationTasks(conversationId)
+  return options.awaitMessages ? messagesPromise : Promise.resolve()
+}
+
 export async function loadConversations() {
   try {
     const conversations = await api.conversationList()
-    set((s) => ({
-      conversations,
-      conversationsLoaded: true,
-      loadError: null,
-      activeId: s.activeId && conversations.some((c) => c.id === s.activeId) ? s.activeId : (conversations[0]?.id ?? null),
-    }))
-    const active = state.activeId
-    if (active && !state.messages[active]) await loadMessages(active)
+    const liveIds = new Set(conversations.map((c) => c.id))
+    pruneLifecycles(liveIds)
+    let activatedId: string | null = null
+    set((s) => {
+      const nextActive =
+        s.activeId && conversations.some((c) => c.id === s.activeId)
+          ? s.activeId
+          : (conversations[0]?.id ?? null)
+      if (nextActive && (nextActive !== s.activeId || !s.conversationsLoaded || !s.messages[nextActive])) {
+        activatedId = nextActive
+      }
+      return {
+        conversations,
+        conversationsLoaded: true,
+        loadError: null,
+        activeId: nextActive,
+      }
+    })
+    if (activatedId && state.activeId === activatedId) {
+      await hydrateActivatedConversation(activatedId, { awaitMessages: true })
+    }
   } catch (e) {
     set({ conversationsLoaded: true, loadError: toAppError(e) })
   }
@@ -871,57 +1104,496 @@ export function mergeLoadedMessages(
   return merged
 }
 
-export async function loadMessages(conversationId: string) {
-  try {
-    const list = await api.messageList(conversationId)
-    // Keep live (inflight) messages and guard against stale snapshots when final persistence failed.
-    set((s) => ({
-      messages: {
-        ...s.messages,
-        [conversationId]: mergeLoadedMessages(list, s.messages[conversationId] ?? [], s.inflight),
-      },
-    }))
-    const citeCandidates = list.filter(
-      (m) =>
-        m.role === 'assistant' &&
-        (/\[\^?[ABF][1-9]\d*/.test(m.content) ||
-          m.toolCalls.some(
-            (tc) =>
-              tc.toolName === 'web.fetch' ||
-              tc.toolName === 'web.browse' ||
-              tc.toolName === 'web.search',
-          )),
-    )
-    if (citeCandidates.length > 0) {
-      const fetched = await Promise.all(
-        citeCandidates.map(async (m) => ({
-          id: m.id,
-          sources: await api.sourcesForMessage(m.id).catch(() => [] as SourceBindingView[]),
-        })),
+function extractCiteCandidateIds(messages: readonly Message[]): string[] {
+  const seen = new Set<string>()
+  const ids: string[] = []
+  for (const m of messages) {
+    if (m.role !== 'assistant' || !m.id || seen.has(m.id)) continue
+    const hasCitation =
+      /\[\^?[ABF][1-9]\d*/.test(m.content) ||
+      m.toolCalls.some(
+        (tc) =>
+          tc.toolName === 'web.fetch' ||
+          tc.toolName === 'web.browse' ||
+          tc.toolName === 'web.search',
       )
-      const loaded: Record<string, SourceBindingView[]> = {}
-      for (const entry of fetched) {
-        if (entry.sources.length > 0) loaded[entry.id] = entry.sources
-      }
-      if (Object.keys(loaded).length > 0) {
-        set((s) => ({ messageSources: { ...s.messageSources, ...loaded } }))
+    if (hasCitation) {
+      seen.add(m.id)
+      ids.push(m.id)
+    }
+  }
+  return ids
+}
+
+export async function loadSourcesForMessages(
+  conversationId: string,
+  messageIds: readonly string[],
+  expectedLifecycle?: ConversationLifecycle,
+): Promise<void> {
+  const uniqueIds: string[] = []
+  const seen = new Set<string>()
+  for (const id of messageIds) {
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    uniqueIds.push(id)
+  }
+  if (uniqueIds.length === 0) return
+  if (expectedLifecycle && !isLifecycleAlive(conversationId, expectedLifecycle)) return
+
+  const { lifecycle, seq: srcSeq } = beginResourceRequest(conversationId, 'sources')
+  if (expectedLifecycle && lifecycle !== expectedLifecycle) return
+  for (const mid of uniqueIds) {
+    lifecycle.sourceSeqByMsgId.set(mid, srcSeq)
+  }
+
+  let firstError: AppError | null = null
+  const failedMessageIds: string[] = []
+  const succeededMessageIds = new Set<string>()
+
+  for (let offset = 0; offset < uniqueIds.length; offset += SOURCES_BATCH_SIZE) {
+    if (!isLifecycleAlive(conversationId, lifecycle)) return
+    const batch = uniqueIds
+      .slice(offset, offset + SOURCES_BATCH_SIZE)
+      .filter((mid) => lifecycle.sourceSeqByMsgId.get(mid) === srcSeq)
+    if (batch.length === 0) continue
+    try {
+      const batchResult = await api.sourcesForMessages(conversationId, batch)
+      if (!isLifecycleAlive(conversationId, lifecycle)) return
+      const currentIds = new Set((state.messages[conversationId] ?? []).map((m) => m.id))
+      set((s) => {
+        let changed = false
+        let nextSources: Record<string, SourceBindingView[]> | null = null
+        for (const mid of batch) {
+          if (lifecycle.sourceSeqByMsgId.get(mid) !== srcSeq) continue
+          if (!currentIds.has(mid)) continue
+          succeededMessageIds.add(mid)
+          const entries = batchResult[mid]
+          if (entries && entries.length > 0) {
+            if (!nextSources) nextSources = { ...s.messageSources }
+            nextSources[mid] = entries
+            trackSourceMessageId(conversationId, mid)
+            changed = true
+          } else if (mid in s.messageSources) {
+            if (!nextSources) nextSources = { ...s.messageSources }
+            delete nextSources[mid]
+            changed = true
+          }
+        }
+        return changed && nextSources ? { messageSources: nextSources } : {}
+      })
+    } catch (e) {
+      if (!isLifecycleAlive(conversationId, lifecycle)) return
+      const stillOwned = batch.filter((mid) => lifecycle.sourceSeqByMsgId.get(mid) === srcSeq)
+      if (stillOwned.length > 0) {
+        if (!firstError) firstError = toAppError(e)
+        failedMessageIds.push(...stillOwned)
       }
     }
-  } catch (e) {
-    set({ loadError: toAppError(e) })
+  }
+
+  if (!isLifecycleAlive(conversationId, lifecycle)) return
+  set((s) => {
+    const prev = s.sourceLoadErrors[conversationId]
+    const remainingPrev = (prev?.failedMessageIds ?? []).filter(
+      (id) => !succeededMessageIds.has(id) && !failedMessageIds.includes(id),
+    )
+    const mergedFailed = [...remainingPrev, ...failedMessageIds]
+    const nextErr: SourceLoadErrorState | null =
+      mergedFailed.length > 0
+        ? { error: firstError ?? prev!.error, failedMessageIds: mergedFailed }
+        : null
+    if (!prev && !nextErr) return {}
+    return {
+      sourceLoadErrors: {
+        ...s.sourceLoadErrors,
+        [conversationId]: nextErr,
+      },
+    }
+  })
+}
+
+export async function retryLoadMessageSources(conversationId: string): Promise<void> {
+  const failed = state.sourceLoadErrors[conversationId]?.failedMessageIds
+  const targetIds =
+    failed && failed.length > 0
+      ? failed
+      : extractCiteCandidateIds(state.messages[conversationId] ?? [])
+  await loadSourcesForMessages(conversationId, targetIds)
+}
+
+export function dismissMessageLoadError(conversationId: string) {
+  set((s) => ({
+    messageLoadErrors: { ...s.messageLoadErrors, [conversationId]: null },
+  }))
+}
+
+export function dismissSourceLoadError(conversationId: string) {
+  set((s) => ({
+    sourceLoadErrors: { ...s.sourceLoadErrors, [conversationId]: null },
+  }))
+}
+
+function compareMessageOrder(a: Pick<Message, 'createdAt' | 'id'>, b: Pick<Message, 'createdAt' | 'id'>): number {
+  if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
+}
+
+function cursorOf(m: Pick<Message, 'createdAt' | 'id'>): MessageCursor {
+  return { createdAt: m.createdAt, id: m.id }
+}
+
+function persistedBounds(messages: readonly Message[]): {
+  oldestCursor: MessageCursor | null
+  newestCursor: MessageCursor | null
+} {
+  let oldest: Message | null = null
+  let newest: Message | null = null
+  for (const m of messages) {
+    if (isLocalId(m.id)) continue
+    if (!oldest) oldest = m
+    newest = m
+  }
+  return {
+    oldestCursor: oldest ? cursorOf(oldest) : null,
+    newestCursor: newest ? cursorOf(newest) : null,
   }
 }
 
-export function selectConversation(id: string) {
+/** Merges an incoming paginated slice (older or newer) with existing messages without duplicates or ordering drift. */
+export function mergeMessagePage(
+  existing: Message[],
+  incoming: Message[],
+  inflight: Record<string, Inflight>,
+): Message[] {
+  const byId = new Map<string, Message>()
+  for (const m of existing) {
+    byId.set(m.id, m)
+  }
+  for (const remote of incoming) {
+    if (inflight[remote.id] && byId.has(remote.id)) continue
+    const local = byId.get(remote.id)
+    if (local) {
+      byId.set(remote.id, mergeLoadedMessages([remote], [local], inflight)[0] ?? remote)
+    } else {
+      byId.set(remote.id, remote)
+    }
+  }
+  const persisted: Message[] = []
+  const localLive: Message[] = []
+  for (const m of byId.values()) {
+    if (isLocalId(m.id)) localLive.push(m)
+    else persisted.push(m)
+  }
+  persisted.sort(compareMessageOrder)
+  localLive.sort(compareMessageOrder)
+  return [...persisted, ...localLive]
+}
+
+export async function loadMessages(
+  conversationId: string,
+  options: { resetWindow?: boolean; limit?: number } = {},
+) {
+  const { lifecycle, seq } = beginResourceRequest(conversationId, 'messages')
+  if (options.resetWindow) {
+    beginResourceRequest(conversationId, 'olderMessages')
+    beginResourceRequest(conversationId, 'newerMessages')
+  }
+  const limit = options.limit ?? MESSAGE_PAGE_SIZE
+  const run = (async () => {
+    try {
+      const page = await api.messageListPage(conversationId, null, null, limit)
+      if (!isRequestCurrent(conversationId, 'messages', lifecycle, seq)) return
+      set((s) => {
+        const existing = s.messages[conversationId] ?? []
+        const prevPag = s.messagePagination[conversationId]
+        const preserveOlder =
+          !options.resetWindow &&
+          !prevPag?.detachedFromTail &&
+          existing.length > 0 &&
+          page.messages.length > 0
+
+        let nextList: Message[]
+        let hasOlder = page.hasOlder
+        if (preserveOlder) {
+          const oldestIncoming = page.messages[0]
+          const olderExisting = existing.filter(
+            (m) => !isLocalId(m.id) && !s.inflight[m.id] && compareMessageOrder(m, oldestIncoming) < 0,
+          )
+          const mergedTail = mergeLoadedMessages(page.messages, existing, s.inflight)
+          const tailIds = new Set(mergedTail.map((m) => m.id))
+          const dedupedOlder = olderExisting.filter((m) => !tailIds.has(m.id))
+          nextList = [...dedupedOlder, ...mergedTail]
+          if (dedupedOlder.length > 0 && prevPag) {
+            hasOlder = prevPag.hasOlder && page.hasOlder
+          }
+        } else {
+          nextList = mergeLoadedMessages(page.messages, existing, s.inflight)
+        }
+
+        const bounds = persistedBounds(nextList)
+        const messageLoadErrors = s.messageLoadErrors[conversationId]
+          ? { ...s.messageLoadErrors, [conversationId]: null }
+          : s.messageLoadErrors
+        return {
+          messages: {
+            ...s.messages,
+            [conversationId]: nextList,
+          },
+          messagePagination: {
+            ...s.messagePagination,
+            [conversationId]: {
+              hasOlder,
+              hasNewer: false,
+              oldestCursor: bounds.oldestCursor ?? page.oldestCursor,
+              newestCursor: bounds.newestCursor ?? page.newestCursor,
+              loadingOlder: false,
+              loadingNewer: false,
+              detachedFromTail: false,
+            },
+          },
+          messageLoadErrors,
+        }
+      })
+      const citeIds = extractCiteCandidateIds(page.messages)
+      if (citeIds.length > 0) {
+        await loadSourcesForMessages(conversationId, citeIds, lifecycle)
+      }
+    } catch (e) {
+      if (!isRequestCurrent(conversationId, 'messages', lifecycle, seq)) return
+      const err = toAppError(e)
+      set((s) => ({
+        messageLoadErrors: { ...s.messageLoadErrors, [conversationId]: err },
+        ...(s.activeId === conversationId ? { loadError: err } : {}),
+      }))
+    }
+  })()
+  inflightMessageLoads.set(conversationId, run)
+  try {
+    await run
+  } finally {
+    if (inflightMessageLoads.get(conversationId) === run) {
+      inflightMessageLoads.delete(conversationId)
+    }
+  }
+}
+
+export async function loadOlderMessages(
+  conversationId: string,
+  limit: number = MESSAGE_PAGE_SIZE,
+): Promise<number> {
+  const curPag = state.messagePagination[conversationId]
+  if (!curPag || curPag.loadingOlder || !curPag.hasOlder || !curPag.oldestCursor) return 0
+  const cursor = curPag.oldestCursor
+  const { lifecycle, seq } = beginResourceRequest(conversationId, 'olderMessages')
+  set((s) => {
+    const p = s.messagePagination[conversationId]
+    if (!p) return {}
+    return {
+      messagePagination: {
+        ...s.messagePagination,
+        [conversationId]: { ...p, loadingOlder: true },
+      },
+    }
+  })
+  try {
+    const page = await api.messageListPage(conversationId, cursor, null, limit)
+    if (!isRequestCurrent(conversationId, 'olderMessages', lifecycle, seq)) return 0
+    let addedCount = 0
+    set((s) => {
+      const existing = s.messages[conversationId] ?? []
+      const existingIds = new Set(existing.map((m) => m.id))
+      addedCount = page.messages.filter((m) => !existingIds.has(m.id)).length
+      const merged = mergeMessagePage(existing, page.messages, s.inflight)
+      const bounds = persistedBounds(merged)
+      const prev = s.messagePagination[conversationId]
+      return {
+        messages: { ...s.messages, [conversationId]: merged },
+        messagePagination: {
+          ...s.messagePagination,
+          [conversationId]: {
+            hasOlder: page.hasOlder,
+            hasNewer: prev?.hasNewer ?? false,
+            oldestCursor: bounds.oldestCursor ?? page.oldestCursor ?? prev?.oldestCursor ?? null,
+            newestCursor: bounds.newestCursor ?? prev?.newestCursor ?? null,
+            loadingOlder: false,
+            loadingNewer: prev?.loadingNewer ?? false,
+            detachedFromTail: prev?.detachedFromTail ?? false,
+          },
+        },
+        messageLoadErrors: s.messageLoadErrors[conversationId]
+          ? { ...s.messageLoadErrors, [conversationId]: null }
+          : s.messageLoadErrors,
+      }
+    })
+    const citeIds = extractCiteCandidateIds(page.messages)
+    if (citeIds.length > 0) {
+      void loadSourcesForMessages(conversationId, citeIds, lifecycle)
+    }
+    return addedCount
+  } catch (e) {
+    if (!isRequestCurrent(conversationId, 'olderMessages', lifecycle, seq)) return 0
+    const err = toAppError(e)
+    set((s) => {
+      const prev = s.messagePagination[conversationId]
+      return {
+        messagePagination: prev
+          ? { ...s.messagePagination, [conversationId]: { ...prev, loadingOlder: false } }
+          : s.messagePagination,
+        messageLoadErrors: { ...s.messageLoadErrors, [conversationId]: err },
+      }
+    })
+    return 0
+  }
+}
+
+export async function loadNewerMessages(
+  conversationId: string,
+  limit: number = MESSAGE_PAGE_SIZE,
+): Promise<number> {
+  const curPag = state.messagePagination[conversationId]
+  if (!curPag || curPag.loadingNewer || !curPag.hasNewer || !curPag.newestCursor) return 0
+  const cursor = curPag.newestCursor
+  const { lifecycle, seq } = beginResourceRequest(conversationId, 'newerMessages')
+  set((s) => {
+    const p = s.messagePagination[conversationId]
+    if (!p) return {}
+    return {
+      messagePagination: {
+        ...s.messagePagination,
+        [conversationId]: { ...p, loadingNewer: true },
+      },
+    }
+  })
+  try {
+    const page = await api.messageListPage(conversationId, null, cursor, limit)
+    if (!isRequestCurrent(conversationId, 'newerMessages', lifecycle, seq)) return 0
+    let addedCount = 0
+    set((s) => {
+      const existing = s.messages[conversationId] ?? []
+      const existingIds = new Set(existing.map((m) => m.id))
+      addedCount = page.messages.filter((m) => !existingIds.has(m.id)).length
+      const merged = mergeMessagePage(existing, page.messages, s.inflight)
+      const bounds = persistedBounds(merged)
+      const prev = s.messagePagination[conversationId]
+      return {
+        messages: { ...s.messages, [conversationId]: merged },
+        messagePagination: {
+          ...s.messagePagination,
+          [conversationId]: {
+            hasOlder: prev?.hasOlder ?? false,
+            hasNewer: page.hasNewer,
+            oldestCursor: bounds.oldestCursor ?? prev?.oldestCursor ?? null,
+            newestCursor: bounds.newestCursor ?? page.newestCursor ?? prev?.newestCursor ?? null,
+            loadingOlder: prev?.loadingOlder ?? false,
+            loadingNewer: false,
+            detachedFromTail: page.hasNewer,
+          },
+        },
+        messageLoadErrors: s.messageLoadErrors[conversationId]
+          ? { ...s.messageLoadErrors, [conversationId]: null }
+          : s.messageLoadErrors,
+      }
+    })
+    const citeIds = extractCiteCandidateIds(page.messages)
+    if (citeIds.length > 0) {
+      void loadSourcesForMessages(conversationId, citeIds, lifecycle)
+    }
+    return addedCount
+  } catch (e) {
+    if (!isRequestCurrent(conversationId, 'newerMessages', lifecycle, seq)) return 0
+    const err = toAppError(e)
+    set((s) => {
+      const prev = s.messagePagination[conversationId]
+      return {
+        messagePagination: prev
+          ? { ...s.messagePagination, [conversationId]: { ...prev, loadingNewer: false } }
+          : s.messagePagination,
+        messageLoadErrors: { ...s.messageLoadErrors, [conversationId]: err },
+      }
+    })
+    return 0
+  }
+}
+
+export async function jumpToMessage(
+  conversationId: string,
+  messageId: string,
+  beforeLimit = 50,
+  afterLimit = 50,
+): Promise<{ found: boolean; loadedFromServer: boolean; error?: AppError }> {
+  const existing = state.messages[conversationId]
+  if (existing && existing.some((m) => m.id === messageId)) {
+    return { found: true, loadedFromServer: false }
+  }
+  const { lifecycle, seq } = beginResourceRequest(conversationId, 'messages')
+  // Invalidate any in-flight older/newer page loads from a prior window.
+  beginResourceRequest(conversationId, 'olderMessages')
+  beginResourceRequest(conversationId, 'newerMessages')
+  try {
+    const page: MessagePage = await api.messageListAround(
+      conversationId,
+      messageId,
+      beforeLimit,
+      afterLimit,
+    )
+    if (!isRequestCurrent(conversationId, 'messages', lifecycle, seq)) {
+      return { found: false, loadedFromServer: true }
+    }
+    set((s) => {
+      const nextList = page.hasNewer
+        ? page.messages
+        : mergeLoadedMessages(page.messages, s.messages[conversationId] ?? [], s.inflight)
+      const bounds = persistedBounds(nextList)
+      return {
+        messages: { ...s.messages, [conversationId]: nextList },
+        messagePagination: {
+          ...s.messagePagination,
+          [conversationId]: {
+            hasOlder: page.hasOlder,
+            hasNewer: page.hasNewer,
+            oldestCursor: bounds.oldestCursor ?? page.oldestCursor,
+            newestCursor: bounds.newestCursor ?? page.newestCursor,
+            loadingOlder: false,
+            loadingNewer: false,
+            detachedFromTail: page.hasNewer,
+          },
+        },
+        messageLoadErrors: s.messageLoadErrors[conversationId]
+          ? { ...s.messageLoadErrors, [conversationId]: null }
+          : s.messageLoadErrors,
+      }
+    })
+    const citeIds = extractCiteCandidateIds(page.messages)
+    if (citeIds.length > 0) {
+      await loadSourcesForMessages(conversationId, citeIds, lifecycle)
+    }
+    return { found: true, loadedFromServer: true }
+  } catch (e) {
+    if (!isRequestCurrent(conversationId, 'messages', lifecycle, seq)) {
+      return { found: false, loadedFromServer: true }
+    }
+    const err = toAppError(e)
+    set((s) => ({
+      messageLoadErrors: { ...s.messageLoadErrors, [conversationId]: err },
+    }))
+    return { found: false, loadedFromServer: true, error: err }
+  }
+}
+
+export async function loadLatestMessages(conversationId: string): Promise<void> {
+  await loadMessages(conversationId, { resetWindow: true })
+}
+
+export function selectConversation(id: string, options?: { skipMessages?: boolean }) {
   set({ activeId: id, settingsOpen: false })
-  if (!state.messages[id]) void loadMessages(id)
-  void loadMemoryProposals(id)
-  void loadConversationTasks(id)
+  void hydrateActivatedConversation(id, { skipMessages: options?.skipMessages })
 }
 
 export async function loadMemoryProposals(conversationId: string) {
+  const { lifecycle, seq } = beginResourceRequest(conversationId, 'proposals')
   try {
     const list = await api.memoryProposalList(conversationId)
+    if (!isRequestCurrent(conversationId, 'proposals', lifecycle, seq)) return
     set((s) => ({
       pendingMemoryProposals: { ...s.pendingMemoryProposals, [conversationId]: list },
     }))
@@ -936,7 +1608,9 @@ export async function confirmMemoryProposal(
   editedContent?: string | null,
   editedCategory?: MemoryCategory | null,
 ) {
+  const lifecycle = getOrCreateLifecycle(conversationId)
   await api.memoryProposalConfirm(proposalId, editedContent, editedCategory)
+  if (!isLifecycleAlive(conversationId, lifecycle)) return
   set((s) => ({
     pendingMemoryProposals: {
       ...s.pendingMemoryProposals,
@@ -948,7 +1622,9 @@ export async function confirmMemoryProposal(
 }
 
 export async function rejectMemoryProposal(conversationId: string, proposalId: string) {
+  const lifecycle = getOrCreateLifecycle(conversationId)
   await api.memoryProposalReject(proposalId)
+  if (!isLifecycleAlive(conversationId, lifecycle)) return
   set((s) => ({
     pendingMemoryProposals: {
       ...s.pendingMemoryProposals,
@@ -960,8 +1636,10 @@ export async function rejectMemoryProposal(conversationId: string, proposalId: s
 }
 
 export async function loadConversationTasks(conversationId: string) {
+  const { lifecycle, seq } = beginResourceRequest(conversationId, 'tasks')
   try {
     const list = await api.taskProgressList(conversationId)
+    if (!isRequestCurrent(conversationId, 'tasks', lifecycle, seq)) return
     set((s) => ({
       conversationTasks: { ...s.conversationTasks, [conversationId]: list },
     }))
@@ -971,7 +1649,9 @@ export async function loadConversationTasks(conversationId: string) {
 }
 
 export async function cancelConversationTask(conversationId: string, taskId: string) {
+  const lifecycle = getOrCreateLifecycle(conversationId)
   const updated = await api.taskProgressCancel(conversationId, taskId)
+  if (!isLifecycleAlive(conversationId, lifecycle)) return
   set((s) => ({
     conversationTasks: {
       ...s.conversationTasks,
@@ -983,7 +1663,9 @@ export async function cancelConversationTask(conversationId: string, taskId: str
 }
 
 export async function resumeConversationTask(conversationId: string, taskId: string) {
+  const lifecycle = getOrCreateLifecycle(conversationId)
   const ctx = await api.taskProgressPrepareResume(conversationId, taskId)
+  if (!isLifecycleAlive(conversationId, lifecycle)) return
   set((s) => ({
     conversationTasks: {
       ...s.conversationTasks,
@@ -999,7 +1681,9 @@ export async function resumeConversationTask(conversationId: string, taskId: str
 }
 
 export async function dismissConversationTask(conversationId: string, taskId: string) {
+  const lifecycle = getOrCreateLifecycle(conversationId)
   await api.taskProgressDismiss(conversationId, taskId)
+  if (!isLifecycleAlive(conversationId, lifecycle)) return
   set((s) => ({
     conversationTasks: {
       ...s.conversationTasks,
@@ -1009,21 +1693,24 @@ export async function dismissConversationTask(conversationId: string, taskId: st
 }
 
 export async function createConversation(title: string = DEFAULT_TITLE): Promise<Conversation | null> {
+  const inherited = effectiveModelId(state, null)
+  let c: Conversation
   try {
-    const inherited = effectiveModelId(state, null)
-    const c = await api.conversationCreate(title)
-    if (inherited) localStorage.setItem(MODEL_KEY + ':' + c.id, inherited)
-    set((s) => ({
-      conversations: [c, ...s.conversations.filter((x) => x.id !== c.id)],
-      messages: { ...s.messages, [c.id]: [] },
-      activeId: c.id,
-      settingsOpen: false,
-    }))
-    return c
+    c = await api.conversationCreate(title)
   } catch (e) {
     set({ loadError: toAppError(e) })
     return null
   }
+  if (inherited) safeStorageSet(MODEL_KEY + ':' + c.id, inherited)
+  getOrCreateLifecycle(c.id)
+  set((s) => ({
+    conversations: [c, ...s.conversations.filter((x) => x.id !== c.id)],
+    messages: { ...s.messages, [c.id]: [] },
+    activeId: c.id,
+    settingsOpen: false,
+    loadError: null,
+  }))
+  return c
 }
 
 /** "New conversation": reuse the active one if it is still empty. */
@@ -1051,27 +1738,47 @@ export async function renameConversation(id: string, title: string) {
 }
 
 export async function deleteConversation(id: string) {
-  clearStreamBuffersForConversation(id)
-  for (const [mid, f] of Object.entries(state.inflight)) {
-    if (f.conversationId === id) {
-      streamTpsTrackers.delete(mid)
-      void cancel(mid)
-    }
-  }
+  if (deletingConversations.has(id)) return
+  deletingConversations.add(id)
   try {
-    await api.conversationDelete(id)
-    localStorage.removeItem(MODEL_KEY + ':' + id)
     clearStreamBuffersForConversation(id)
+    for (const [mid, f] of Object.entries(state.inflight)) {
+      if (f.conversationId === id) {
+        streamTpsTrackers.delete(mid)
+        void cancel(mid)
+      }
+    }
+    try {
+      await api.conversationDelete(id)
+    } catch (e) {
+      set({ loadError: toAppError(e) })
+      return
+    }
+    // Backend deletion succeeded: invalidate all in-flight/late requests for `id` immediately.
+    const trackedSourceIds = invalidateConversationLifecycle(id)
+    clearStreamBuffersForConversation(id)
+    // Preference cleanup is best-effort and isolated from database deletion state.
+    safeStorageRemove(MODEL_KEY + ':' + id)
+
+    let switchedTo: string | null = null
     set((s) => {
       const conversations = s.conversations.filter((c) => c.id !== id)
       const messages = { ...s.messages }
       const removedMessages = messages[id] ?? []
       delete messages[id]
+      const messagePagination = { ...s.messagePagination }
+      delete messagePagination[id]
       const messageSources = { ...s.messageSources }
       for (const m of removedMessages) {
         delete messageSources[m.id]
         stableMessageKeys.delete(m.id)
         streamTpsTrackers.delete(m.id)
+      }
+      if (trackedSourceIds) {
+        for (const mid of trackedSourceIds) {
+          delete messageSources[mid]
+          stableMessageKeys.delete(mid)
+        }
       }
       let inflightChanged = false
       const inflight = { ...s.inflight }
@@ -1082,34 +1789,53 @@ export async function deleteConversation(id: string) {
           inflightChanged = true
         }
       }
+      const pendingMemoryProposals = { ...s.pendingMemoryProposals }
+      delete pendingMemoryProposals[id]
+      const conversationTasks = { ...s.conversationTasks }
+      delete conversationTasks[id]
       const drafts = { ...s.drafts }
       delete drafts[id]
       const artifactDrafts = { ...s.artifactDrafts }
       delete artifactDrafts[id]
       const researchProgress = { ...s.researchProgress }
       delete researchProgress[id]
+      const messageLoadErrors = { ...s.messageLoadErrors }
+      delete messageLoadErrors[id]
+      const sourceLoadErrors = { ...s.sourceLoadErrors }
+      delete sourceLoadErrors[id]
       const pendingArtifactTarget =
         s.pendingArtifactTarget?.conversationId === id ? null : s.pendingArtifactTarget
       const pendingToolApprovals = s.pendingToolApprovals.filter((a) => a.conversationId !== id)
       const idx = s.conversations.findIndex((c) => c.id === id)
-      const next = s.activeId === id ? (conversations[Math.min(idx, conversations.length - 1)]?.id ?? null) : s.activeId
+      const wasActive = s.activeId === id
+      const next = wasActive
+        ? (conversations[Math.min(idx, conversations.length - 1)]?.id ?? null)
+        : s.activeId
+      switchedTo = wasActive && next !== null ? next : null
       return {
         conversations,
         messages,
+        messagePagination,
         messageSources,
+        pendingMemoryProposals,
+        conversationTasks,
         drafts,
         artifactDrafts,
         researchProgress,
+        messageLoadErrors,
+        sourceLoadErrors,
         pendingArtifactTarget,
         pendingToolApprovals,
         ...(inflightChanged ? { inflight } : {}),
         activeId: next,
+        loadError: null,
       }
     })
-    const active = state.activeId
-    if (active && !state.messages[active]) void loadMessages(active)
-  } catch (e) {
-    set({ loadError: toAppError(e) })
+    if (switchedTo && state.activeId === switchedTo) {
+      void hydrateActivatedConversation(switchedTo)
+    }
+  } finally {
+    deletingConversations.delete(id)
   }
 }
 
@@ -1202,8 +1928,9 @@ function upsertToolCall(message: Message, summary: ToolCallSummary): Message {
   }
 }
 
-function eventHandler(conversationId: string, ref: { id: string }) {
+function eventHandler(conversationId: string, ref: { id: string }, lifecycle: ConversationLifecycle) {
   return (e: ChatEvent) => {
+    if (!isLifecycleAlive(conversationId, lifecycle)) return
     const mid = ref.id
     if (e.type === 'delta' || e.type === 'reasoningDelta') {
       enqueueStreamDelta(conversationId, mid, e.type, e.text)
@@ -1316,11 +2043,13 @@ function eventHandler(conversationId: string, ref: { id: string }) {
         }))
         break
       case 'sourcesUpdated':
+        trackSourceMessageId(conversationId, e.messageId)
         set((s) => ({
           messageSources: { ...s.messageSources, [e.messageId]: e.sources },
         }))
         break
       case 'memoryProposalCreated':
+        if (e.proposal.conversationId !== conversationId) break
         set((s) => {
           const cid = e.proposal.conversationId
           const cur = s.pendingMemoryProposals[cid] ?? []
@@ -1334,6 +2063,7 @@ function eventHandler(conversationId: string, ref: { id: string }) {
         })
         break
       case 'taskProgressUpdated':
+        if (e.task.conversationId !== conversationId) break
         set((s) => {
           const cid = e.task.conversationId
           const cur = s.conversationTasks[cid] ?? []
@@ -1369,14 +2099,14 @@ function eventHandler(conversationId: string, ref: { id: string }) {
         break
       case 'error':
         patchMessage(conversationId, mid, () => ({ status: 'error', error: e.error }))
-        finish(conversationId, mid)
+        finish(conversationId, mid, lifecycle)
         break
       case 'done': {
         const cancelled = state.inflight[mid]?.cancelRequested
         patchMessage(conversationId, mid, (m) =>
           m.status === 'error' || m.status === 'cancelled' ? {} : { status: cancelled ? 'cancelled' : 'done' },
         )
-        finish(conversationId, mid)
+        finish(conversationId, mid, lifecycle)
         break
       }
     }
@@ -1400,31 +2130,55 @@ export function artifactChanged(
   }))
 }
 
-function finish(conversationId: string, mid: string) {
+function finish(conversationId: string, mid: string, lifecycle?: ConversationLifecycle) {
   flushStreamBuffer(mid)
   streamTpsTrackers.delete(mid)
+  const alive = !lifecycle || isLifecycleAlive(conversationId, lifecycle)
   if (!state.inflight[mid]) return
   set((s) => {
     const inflight = { ...s.inflight }
     delete inflight[mid]
+    const artifactDrafts = { ...s.artifactDrafts }
+    delete artifactDrafts[conversationId]
     return {
-      artifactDrafts: {...s.artifactDrafts,[conversationId]:undefined},
+      artifactDrafts,
       inflight,
       pendingToolApprovals: s.pendingToolApprovals.filter(
         (approval) => approval.conversationId !== conversationId || approval.assistantMessageId !== mid,
       ),
     }
   })
+  if (!alive) return
   void refreshConversations()
-  // Sync with the stored truth only once nothing is streaming in this conversation
-  // and the message already has its real id.
-  if (!isLocalId(mid) && !isStreaming(state, conversationId)) void loadMessages(conversationId)
+  // Sync with the stored truth only once nothing is streaming in this conversation,
+  // the message already has its real id, and the user is not viewing an older detached window.
+  if (
+    !isLocalId(mid) &&
+    !isStreaming(state, conversationId) &&
+    !state.messagePagination[conversationId]?.detachedFromTail
+  ) {
+    void loadMessages(conversationId)
+  }
 }
 
 /** Swap a temp id for the backend's ids once `chatSend`/`chatRetry` resolves. */
-function adopt(conversationId: string, ref: { id: string }, userTemp: string | null, r: ChatSendResult) {
+function adopt(
+  conversationId: string,
+  ref: { id: string },
+  userTemp: string | null,
+  r: ChatSendResult,
+  lifecycle: ConversationLifecycle,
+) {
   const old = ref.id
   const real = r.assistantMessageId
+  if (!isLifecycleAlive(conversationId, lifecycle)) {
+    clearStreamBuffersForConversation(conversationId)
+    streamTpsTrackers.delete(old)
+    stableMessageKeys.delete(old)
+    if (userTemp) stableMessageKeys.delete(userTemp)
+    void api.chatCancel(r.requestId).catch(() => {})
+    return
+  }
   flushStreamBuffer(old)
   if (old !== real) {
     const assistantKey = stableMessageKeys.get(old) ?? old
@@ -1472,10 +2226,12 @@ function adopt(conversationId: string, ref: { id: string }, userTemp: string | n
   }
 }
 
-function failStart(conversationId: string, ref: { id: string }, e: unknown) {
+function failStart(conversationId: string, ref: { id: string }, e: unknown, lifecycle: ConversationLifecycle) {
   flushStreamBuffer(ref.id)
-  patchMessage(conversationId, ref.id, () => ({ status: 'error', error: toAppError(e) }))
-  finish(conversationId, ref.id)
+  if (isLifecycleAlive(conversationId, lifecycle)) {
+    patchMessage(conversationId, ref.id, () => ({ status: 'error', error: toAppError(e) }))
+  }
+  finish(conversationId, ref.id, lifecycle)
 }
 
 export function setResearchProgress(
@@ -1543,8 +2299,14 @@ export async function send(
   }
   const cid = conversationId!
   if (isStreaming(state, cid)) return false
+  const lifecycle = getOrCreateLifecycle(cid)
+  // If user jumped to an older historical window, snap back to the live tail before appending a new turn.
+  if (state.messagePagination[cid]?.detachedFromTail) {
+    await loadMessages(cid, { resetWindow: true })
+    if (!isLifecycleAlive(cid, lifecycle)) return false
+  }
 
-  localStorage.setItem(MODEL_KEY + ':' + cid, modelId)
+  safeStorageSet(MODEL_KEY + ':' + cid, modelId)
   const effectivePolicy = toolApprovalPolicy ?? conv.toolApprovalPolicy ?? 'ask'
   const effectiveWebSearch = webSearchEnabled ?? conv.webSearchEnabled ?? true
 
@@ -1576,7 +2338,7 @@ export async function send(
       modelId,
       text,
       thinking,
-      eventHandler(cid, ref),
+      eventHandler(cid, ref, lifecycle),
       activeArtifact,
       sources,
       searchProviderId,
@@ -1585,11 +2347,11 @@ export async function send(
       effectiveWebSearch,
       editTarget,
     )
-    adopt(cid, ref, userTemp, r)
+    adopt(cid, ref, userTemp, r, lifecycle)
     if (draftSnapshot) clearDraftSnapshot(draftSnapshot.key, draftSnapshot)
     return true
   } catch (e) {
-    failStart(cid, ref, e)
+    failStart(cid, ref, e, lifecycle)
     return false
   }
 }
@@ -1619,6 +2381,7 @@ export async function retry(
     }
     return
   }
+  const lifecycle = getOrCreateLifecycle(conversationId)
   const previous = (state.messages[conversationId] ?? []).find((m) => m.id === assistantId) ?? null
   const ref = { id: assistantId }
   patchMessage(conversationId, assistantId, () => ({ content: '', reasoningContent: null, blocks: [], toolCalls: [], status: 'pending', error: null, usage: null, modelId }))
@@ -1641,18 +2404,18 @@ export async function retry(
       assistantId,
       modelId,
       thinking,
-      eventHandler(conversationId, ref),
+      eventHandler(conversationId, ref, lifecycle),
       activeArtifact,
       searchProviderId,
       effectivePolicy,
       effectiveWebSearch,
     )
-    adopt(conversationId, ref, null, r)
+    adopt(conversationId, ref, null, r, lifecycle)
   } catch (e) {
     streamBuffers.delete(ref.id)
     streamTpsTrackers.delete(ref.id)
     cancelScheduledStreamFlushIfEmpty()
-    if (previous) {
+    if (previous && isLifecycleAlive(conversationId, lifecycle)) {
       patchMessage(conversationId, assistantId, () => ({
         content: previous.content,
         reasoningContent: previous.reasoningContent ?? null,
@@ -1661,7 +2424,7 @@ export async function retry(
         usage: previous.usage,
       }))
     }
-    failStart(cidOrFallback(conversationId), ref, e)
+    failStart(cidOrFallback(conversationId), ref, e, lifecycle)
   }
 }
 
@@ -1705,7 +2468,11 @@ export async function rollbackUserMessage(
       cancelledProposalCount: 0,
     }
   }
+  const lifecycle = getOrCreateLifecycle(conversationId)
   const result = await api.chatRollback(conversationId, userMessageId)
+  if (!isLifecycleAlive(conversationId, lifecycle)) return result
+  beginResourceRequest(conversationId, 'olderMessages')
+  beginResourceRequest(conversationId, 'newerMessages')
   const removedSet = new Set(result.removedMessageIds)
   set((s) => {
     const nextSources = { ...s.messageSources }
@@ -1713,11 +2480,22 @@ export async function rollbackUserMessage(
       delete nextSources[id]
       stableMessageKeys.delete(id)
     }
+    const nextPag = s.messagePagination[conversationId]
+      ? {
+          ...s.messagePagination,
+          [conversationId]: {
+            ...s.messagePagination[conversationId],
+            hasNewer: false,
+            detachedFromTail: false,
+          },
+        }
+      : s.messagePagination
     return {
       messages: {
         ...s.messages,
         [conversationId]: (s.messages[conversationId] ?? []).filter((m) => !removedSet.has(m.id)),
       },
+      messagePagination: nextPag,
       messageSources: nextSources,
       lastTimelineReset: {
         seq: (s.lastTimelineReset?.seq ?? 0) + 1,
@@ -1726,7 +2504,7 @@ export async function rollbackUserMessage(
     }
   })
   void refreshConversations()
-  void loadMessages(conversationId)
+  void loadMessages(conversationId, { resetWindow: true })
   void loadMemoryProposals(conversationId)
   void loadConversationTasks(conversationId)
   return result
@@ -1784,7 +2562,8 @@ export async function editAndResendUserMessage(
     return
   }
 
-  localStorage.setItem(MODEL_KEY + ':' + conversationId, modelId)
+  const lifecycle = getOrCreateLifecycle(conversationId)
+  safeStorageSet(MODEL_KEY + ':' + conversationId, modelId)
   const previousMessages = list
   const removedIds = previousMessages.slice(pos + 1).map((m) => m.id)
   const now = Date.now()
@@ -1829,21 +2608,35 @@ export async function editAndResendUserMessage(
       text,
       modelId,
       thinking,
-      eventHandler(conversationId, ref),
+      eventHandler(conversationId, ref, lifecycle),
       activeArtifact,
       searchProviderId,
       effectivePolicy,
       effectiveWebSearch,
     )
-    adopt(conversationId, ref, null, r)
+    adopt(conversationId, ref, null, r, lifecycle)
+    if (!isLifecycleAlive(conversationId, lifecycle)) return
+    beginResourceRequest(conversationId, 'olderMessages')
+    beginResourceRequest(conversationId, 'newerMessages')
     set((s) => {
       const nextSources = { ...s.messageSources }
       for (const id of removedIds) {
         delete nextSources[id]
         stableMessageKeys.delete(id)
       }
+      const nextPag = s.messagePagination[conversationId]
+        ? {
+            ...s.messagePagination,
+            [conversationId]: {
+              ...s.messagePagination[conversationId],
+              hasNewer: false,
+              detachedFromTail: false,
+            },
+          }
+        : s.messagePagination
       return {
         messageSources: nextSources,
+        messagePagination: nextPag,
         lastTimelineReset: {
           seq: (s.lastTimelineReset?.seq ?? 0) + 1,
           conversationId,
@@ -1859,8 +2652,11 @@ export async function editAndResendUserMessage(
     set((s) => {
       const inflight = { ...s.inflight }
       delete inflight[ref.id]
+      const messages = isLifecycleAlive(conversationId, lifecycle)
+        ? { ...s.messages, [conversationId]: previousMessages }
+        : s.messages
       return {
-        messages: { ...s.messages, [conversationId]: previousMessages },
+        messages,
         inflight,
         pendingToolApprovals: s.pendingToolApprovals.filter(
           (approval) => approval.conversationId !== conversationId || approval.assistantMessageId !== ref.id,

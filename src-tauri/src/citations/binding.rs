@@ -155,6 +155,28 @@ pub fn bind_sources_to_message(
     list_message_sources(conn, message_id)
 }
 
+pub const MESSAGE_SOURCES_SQL_CHUNK_SIZE: usize = 100;
+
+fn source_binding_view_from_row(row: &Row<'_>, off: usize) -> rusqlite::Result<SourceBindingView> {
+    let label_group = row
+        .get::<_, String>(off + 2)?
+        .parse::<CitationLabelGroup>()
+        .unwrap_or(CitationLabelGroup::AutoBatch);
+    let anchor_raw: Option<String> = row.get(off + 4)?;
+    let anchor = anchor_raw.and_then(|s| serde_json::from_str(&s).ok());
+    let snapshot = snapshot_from_row_offset(row, off + 5)?;
+    let verification_status = derive_verification_status(&snapshot);
+    Ok(SourceBindingView {
+        binding_id: row.get(off)?,
+        local_label: row.get(off + 1)?,
+        label_group,
+        position: row.get(off + 3)?,
+        anchor,
+        verification_status,
+        snapshot,
+    })
+}
+
 pub fn list_message_sources(
     conn: &Connection,
     message_id: &str,
@@ -171,26 +193,67 @@ pub fn list_message_sources(
          WHERE ms.message_id = ?1
          ORDER BY COALESCE(ms.position, 999999) ASC, ms.local_label ASC",
     )?;
-    let rows = stmt.query_map([message_id], |row| {
-        let label_group = row
-            .get::<_, String>(2)?
-            .parse::<CitationLabelGroup>()
-            .unwrap_or(CitationLabelGroup::AutoBatch);
-        let anchor_raw: Option<String> = row.get(4)?;
-        let anchor = anchor_raw.and_then(|s| serde_json::from_str(&s).ok());
-        let snapshot = snapshot_from_row_offset(row, 5)?;
-        let verification_status = derive_verification_status(&snapshot);
-        Ok(SourceBindingView {
-            binding_id: row.get(0)?,
-            local_label: row.get(1)?,
-            label_group,
-            position: row.get(3)?,
-            anchor,
-            verification_status,
-            snapshot,
-        })
-    })?;
+    let rows = stmt.query_map([message_id], |row| source_binding_view_from_row(row, 0))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Batch-loads bound sources for a set of message IDs scoped strictly to `conversation_id`.
+/// Deduplicates input IDs, ignores non-existent/deleted/cross-conversation IDs, executes one
+/// set-based SQL query per chunk (up to `MESSAGE_SOURCES_SQL_CHUNK_SIZE` IDs), and preserves
+/// the exact per-message ordering and verification semantics of `list_message_sources`.
+pub fn list_messages_sources(
+    conn: &Connection,
+    conversation_id: &str,
+    message_ids: &[String],
+) -> AppResult<HashMap<String, Vec<SourceBindingView>>> {
+    let mut map: HashMap<String, Vec<SourceBindingView>> = HashMap::new();
+    if message_ids.is_empty() {
+        return Ok(map);
+    }
+    let mut seen = HashSet::with_capacity(message_ids.len());
+    let unique_ids: Vec<&str> = message_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !id.is_empty() && seen.insert(*id))
+        .collect();
+    if unique_ids.is_empty() {
+        return Ok(map);
+    }
+    for chunk in unique_ids.chunks(MESSAGE_SOURCES_SQL_CHUNK_SIZE) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT ms.message_id, ms.id, ms.local_label, ms.label_group, ms.position, ms.anchor_json,
+                    s.id, s.kind, s.title, s.safe_url, s.canonical_url, s.domain, s.retrieved_at,
+                    s.published_at, s.provider_id, s.provider_display_name, s.provider_kind,
+                    s.batch_id, s.run_id, s.query_text, s.snippet, s.snippet_basis, s.supports_facts,
+                    s.asset_id, s.asset_sha256, s.asset_name, s.locator_json, s.warnings_json,
+                    s.duplicate_of_source_id, s.republication_of_source_id, s.created_at
+             FROM message_sources ms
+             JOIN messages m ON m.id = ms.message_id
+             JOIN source_snapshots s ON s.id = ms.source_id
+             WHERE m.conversation_id = ?
+               AND ms.message_id IN ({placeholders})
+             ORDER BY ms.message_id ASC, COALESCE(ms.position, 999999) ASC, ms.local_label ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut params_vec: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+        params_vec.push(&conversation_id);
+        for id in chunk {
+            params_vec.push(id);
+        }
+        let rows = stmt.query_map(params_vec.as_slice(), |row| {
+            let message_id: String = row.get(0)?;
+            let view = source_binding_view_from_row(row, 1)?;
+            Ok((message_id, view))
+        })?;
+        for entry in rows {
+            let (message_id, view) = entry?;
+            map.entry(message_id).or_default().push(view);
+        }
+    }
+    Ok(map)
 }
 
 /// Binds stable source snapshots to an artifact version inside S1's write transaction.
@@ -489,4 +552,182 @@ fn snapshot_from_row_offset(row: &Row<'_>, off: usize) -> rusqlite::Result<Sourc
         republication_of_source_id: row.get(off + 23)?,
         created_at: row.get(off + 24)?,
     })
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    use crate::contract::{MessageRole, MessageStatus};
+    use crate::repo::{conversation, message, test_conn};
+    use rusqlite::ffi;
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    unsafe extern "C" fn count_stmt_cb(
+        _mask: std::ffi::c_uint,
+        ctx: *mut c_void,
+        _p: *mut c_void,
+        _x: *mut c_void,
+    ) -> std::ffi::c_int {
+        if !ctx.is_null() {
+            let counter = &*(ctx as *const AtomicUsize);
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+        0
+    }
+
+    fn seed_snapshot(conn: &Connection, tag: &str) -> SourceSnapshot {
+        insert_source_snapshot(
+            conn,
+            &SourceSnapshotInput {
+                kind: SourceKind::Web,
+                origin_key: Some(format!("batch-test:{tag}")),
+                title: format!("Source {tag}"),
+                safe_url: Some(format!("https://example.invalid/{tag}")),
+                canonical_url: Some(format!("https://example.invalid/{tag}")),
+                domain: Some("example.invalid".to_owned()),
+                retrieved_at: 1000,
+                published_at: None,
+                provider_id: Some("sp1".to_owned()),
+                provider_display_name: Some("Search".to_owned()),
+                provider_kind: None,
+                batch_id: None,
+                run_id: None,
+                query_text: Some("query".to_owned()),
+                snippet: format!("Snippet {tag}"),
+                snippet_basis: SnippetBasis::SearchSnippet,
+                supports_facts: true,
+                asset_id: None,
+                asset_sha256: None,
+                asset_name: None,
+                locator: None,
+                warnings: Vec::new(),
+                duplicate_of_source_id: None,
+                republication_of_source_id: None,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn batch_sources_match_single_query_with_dedup_cross_conversation_and_sql_count() {
+        let conn = test_conn();
+        let conv_a = conversation::create(&conn, "conv-a").unwrap();
+        let conv_b = conversation::create(&conn, "conv-b").unwrap();
+
+        let s1 = seed_snapshot(&conn, "s1");
+        let s2 = seed_snapshot(&conn, "s2");
+        let s3 = seed_snapshot(&conn, "s3");
+
+        let m_a1 = message::insert(&conn, &conv_a.id, MessageRole::Assistant, "[A1] [B1]", MessageStatus::Done, None).unwrap();
+        let m_a2 = message::insert(&conn, &conv_a.id, MessageRole::Assistant, "no sources", MessageStatus::Done, None).unwrap();
+        let m_b1 = message::insert(&conn, &conv_b.id, MessageRole::Assistant, "[A1]", MessageStatus::Done, None).unwrap();
+
+        // Bind with intentional position ordering (position 2 before position 0, plus NULL position)
+        bind_sources_to_message(
+            &conn,
+            &m_a1.id,
+            &[
+                SourceBindingDraft {
+                    source_id: s2.id.clone(),
+                    local_label: "B2".to_owned(),
+                    label_group: CitationLabelGroup::AutoBatch,
+                    position: Some(2),
+                    anchor: None,
+                },
+                SourceBindingDraft {
+                    source_id: s1.id.clone(),
+                    local_label: "A1".to_owned(),
+                    label_group: CitationLabelGroup::Manual,
+                    position: Some(0),
+                    anchor: None,
+                },
+                SourceBindingDraft {
+                    source_id: s3.id.clone(),
+                    local_label: "A2".to_owned(),
+                    label_group: CitationLabelGroup::Manual,
+                    position: None,
+                    anchor: None,
+                },
+            ],
+        )
+        .unwrap();
+        bind_sources_to_message(
+            &conn,
+            &m_b1.id,
+            &[SourceBindingDraft {
+                source_id: s1.id.clone(),
+                local_label: "A1".to_owned(),
+                label_group: CitationLabelGroup::Manual,
+                position: Some(0),
+                anchor: None,
+            }],
+        )
+        .unwrap();
+
+        // Empty input returns empty map
+        assert!(list_messages_sources(&conn, &conv_a.id, &[]).unwrap().is_empty());
+
+        // Duplicate IDs + missing ID + cross-conversation ID
+        let batch = list_messages_sources(
+            &conn,
+            &conv_a.id,
+            &[
+                m_a1.id.clone(),
+                m_a1.id.clone(),
+                m_a2.id.clone(),
+                m_b1.id.clone(),
+                "non-existent-id".to_owned(),
+            ],
+        )
+        .unwrap();
+
+        // Exact parity with single-message query
+        let single_a1 = list_message_sources(&conn, &m_a1.id).unwrap();
+        assert_eq!(batch.get(&m_a1.id).unwrap(), &single_a1);
+        assert_eq!(
+            single_a1.iter().map(|v| v.local_label.as_str()).collect::<Vec<_>>(),
+            vec!["A1", "B2", "A2"]
+        );
+        // No-source message, missing ID, and cross-conversation message must be absent
+        assert!(!batch.contains_key(&m_a2.id));
+        assert!(!batch.contains_key(&m_b1.id));
+        assert!(!batch.contains_key("non-existent-id"));
+
+        // Verify SQL statement count for 205 messages is 3 (ceil(205 / 100)), NOT 205
+        let mut ids_205 = Vec::with_capacity(205);
+        for i in 0..205 {
+            let m = message::insert(&conn, &conv_a.id, MessageRole::Assistant, &format!("[A1] #{i}"), MessageStatus::Done, None).unwrap();
+            bind_sources_to_message(
+                &conn,
+                &m.id,
+                &[SourceBindingDraft {
+                    source_id: s1.id.clone(),
+                    local_label: "A1".to_owned(),
+                    label_group: CitationLabelGroup::Manual,
+                    position: Some(0),
+                    anchor: None,
+                }],
+            )
+            .unwrap();
+            ids_205.push(m.id);
+        }
+
+        let counter = Box::new(AtomicUsize::new(0));
+        let ptr = &*counter as *const AtomicUsize as *mut c_void;
+        unsafe {
+            ffi::sqlite3_trace_v2(
+                conn.handle(),
+                ffi::SQLITE_TRACE_STMT as std::ffi::c_uint,
+                Some(count_stmt_cb),
+                ptr,
+            );
+        }
+        let batch_205 = list_messages_sources(&conn, &conv_a.id, &ids_205).unwrap();
+        unsafe {
+            ffi::sqlite3_trace_v2(conn.handle(), 0, None, std::ptr::null_mut());
+        }
+        assert_eq!(batch_205.len(), 205);
+        assert_eq!(counter.load(Ordering::Relaxed), 3);
+    }
 }

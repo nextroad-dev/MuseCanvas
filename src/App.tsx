@@ -36,8 +36,8 @@ import type {
 } from '@/lib/contract'
 import {
   isStreaming,
+  jumpToMessage,
   loadConversations,
-  loadMessages,
   loadProviders,
   loadRuntimePreferences,
   moveConversationToProject,
@@ -549,11 +549,15 @@ export function App() {
 
   const handleOpenJumpMessage = useCallback(async (conversationId: string, messageId: string) => {
     setSidebarView('chat')
-    setHighlightMessageId(messageId)
     if (activeIdRef.current !== conversationId) {
-      await selectConversation(conversationId)
+      selectConversation(conversationId, { skipMessages: true })
     }
-    await loadMessages(conversationId)
+    const result = await jumpToMessage(conversationId, messageId)
+    if (result.found) {
+      setHighlightMessageId(messageId)
+    } else {
+      setHighlightMessageId(null)
+    }
   }, [])
 
   const handleSelectArtifactTarget = useCallback((targetRef: ArtifactEditTargetRef) => {

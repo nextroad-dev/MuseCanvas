@@ -116,6 +116,8 @@ const staticComponents: Components = {
 }
 
 const CITATION_TOKEN_RE = /\[([ABF][1-9]\d{0,3})\]/g
+const CITATION_TOKEN_TEST_RE = /\[[ABF][1-9]\d{0,3}\]/
+const REMARK_PLUGINS = [remarkGfm]
 
 function renderInlineCitations(
   children: ReactNode,
@@ -169,17 +171,21 @@ export const MarkdownView = memo(function MarkdownView({
   sources?: readonly SourceBindingView[]
   onOpenSource?: (label: string) => void
 }) {
+  const hasCitationMarkers = text.includes('[') && CITATION_TOKEN_TEST_RE.test(text)
+  const needsCitationComponents =
+    hasCitationMarkers && (Boolean(onOpenSource) || (sources !== undefined && sources.length > 0))
+
   const sourceMap = useMemo(() => {
+    if (!needsCitationComponents) return null
     const map = new Map<string, SourceBindingView>()
     for (const s of sources ?? []) {
       map.set(s.localLabel, s)
     }
     return map
-  }, [sources])
+  }, [needsCitationComponents, sources])
 
   const components = useMemo<Components>(() => {
-    const hasCitationUi = Boolean(onOpenSource) || (sources !== undefined && sources.length > 0)
-    if (!hasCitationUi) return staticComponents
+    if (!needsCitationComponents || !sourceMap) return staticComponents
     return {
       ...staticComponents,
       p: ({ children }) => <p className="my-2">{renderInlineCitations(children, sourceMap, onOpenSource)}</p>,
@@ -197,11 +203,11 @@ export const MarkdownView = memo(function MarkdownView({
         </td>
       ),
     }
-  }, [onOpenSource, sourceMap, sources])
+  }, [needsCitationComponents, onOpenSource, sourceMap])
 
   return (
     <div className={cn('min-w-0 text-base [&>:first-child]:mt-0 [&>:last-child]:mb-0', className)}>
-      <Markdown remarkPlugins={[remarkGfm]} skipHtml components={components}>
+      <Markdown remarkPlugins={REMARK_PLUGINS} skipHtml components={components}>
         {text}
       </Markdown>
     </div>

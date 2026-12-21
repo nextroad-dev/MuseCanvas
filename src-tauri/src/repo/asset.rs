@@ -17,8 +17,12 @@ use crate::contract::{
 };
 use crate::repo::{new_id, now_ms};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+
+/// Safe parameter chunk size for dynamic SQLite `IN (?, ...)` clauses.
+/// Well below even SQLite's historical 999 variable limit (with headroom for extra bound parameters).
+pub const SQL_IN_CHUNK_SIZE: usize = 500;
 
 pub struct UpsertAssetInput<'a> {
     pub sha256: &'a str,
@@ -284,52 +288,74 @@ pub fn list_for_message(
 }
 
 /// Batch-loads attachment summaries keyed by `message_id`.
+/// Deduplicates input message IDs and chunks `IN` clauses by `SQL_IN_CHUNK_SIZE` so large
+/// conversations never hit SQLite's variable limit; propagates any DB error via `AppResult`.
 pub fn list_for_messages(
     conn: &Connection,
     message_ids: &[String],
+) -> AppResult<HashMap<String, Vec<MessageAssetSummary>>> {
+    list_for_messages_with_chunk_size(conn, message_ids, SQL_IN_CHUNK_SIZE)
+}
+
+pub(crate) fn list_for_messages_with_chunk_size(
+    conn: &Connection,
+    message_ids: &[String],
+    chunk_size: usize,
 ) -> AppResult<HashMap<String, Vec<MessageAssetSummary>>> {
     let mut map: HashMap<String, Vec<MessageAssetSummary>> = HashMap::new();
     if message_ids.is_empty() {
         return Ok(map);
     }
-    let placeholders = std::iter::repeat_n("?", message_ids.len())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let sql = format!(
-        "SELECT ma.message_id, ma.asset_id, a.original_name, a.kind, a.mime, a.size_bytes,
-                ma.local_label, ma.slice_json, ma.selected_for_send
-         FROM message_assets ma
-         INNER JOIN assets a ON a.id = ma.asset_id
-         WHERE ma.message_id IN ({placeholders})
-         ORDER BY ma.created_at ASC, ma.id ASC"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let params = rusqlite::params_from_iter(message_ids.iter().map(String::as_str));
-    let rows = stmt
-        .query_map(params, |r| {
-            let message_id: String = r.get(0)?;
-            let kind_raw: String = r.get(3)?;
-            let kind = kind_raw.parse::<AssetKind>().unwrap_or(AssetKind::Other);
-            let slice_raw: Option<String> = r.get(7)?;
-            let slice =
-                slice_raw.and_then(|s| serde_json::from_str::<AssetSliceSelector>(&s).ok());
-            Ok((
-                message_id,
-                MessageAssetSummary {
-                    asset_id: r.get(1)?,
-                    original_name: r.get(2)?,
-                    kind,
-                    mime: r.get(4)?,
-                    size_bytes: r.get::<_, i64>(5)?.max(0) as u64,
-                    local_label: r.get(6)?,
-                    slice,
-                    selected_for_send: r.get::<_, i64>(8)? != 0,
-                },
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (msg_id, summary) in rows {
-        map.entry(msg_id).or_default().push(summary);
+    let effective_chunk = chunk_size.max(1);
+    let mut seen = HashSet::with_capacity(message_ids.len());
+    let unique_ids: Vec<&str> = message_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !id.is_empty() && seen.insert(*id))
+        .collect();
+    if unique_ids.is_empty() {
+        return Ok(map);
+    }
+    for chunk in unique_ids.chunks(effective_chunk) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT ma.message_id, ma.asset_id, a.original_name, a.kind, a.mime, a.size_bytes,
+                    ma.local_label, ma.slice_json, ma.selected_for_send
+             FROM message_assets ma
+             INNER JOIN assets a ON a.id = ma.asset_id
+             WHERE ma.message_id IN ({placeholders})
+             ORDER BY ma.created_at ASC, ma.id ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let params = rusqlite::params_from_iter(chunk.iter().copied());
+        let rows = stmt
+            .query_map(params, |r| {
+                let message_id: String = r.get(0)?;
+                let kind_raw: String = r.get(3)?;
+                let kind = kind_raw.parse::<AssetKind>().unwrap_or(AssetKind::Other);
+                let slice_raw: Option<String> = r.get(7)?;
+                let slice =
+                    slice_raw.and_then(|s| serde_json::from_str::<AssetSliceSelector>(&s).ok());
+                Ok((
+                    message_id,
+                    MessageAssetSummary {
+                        asset_id: r.get(1)?,
+                        original_name: r.get(2)?,
+                        kind,
+                        mime: r.get(4)?,
+                        size_bytes: r.get::<_, i64>(5)?.max(0) as u64,
+                        local_label: r.get(6)?,
+                        slice,
+                        selected_for_send: r.get::<_, i64>(8)? != 0,
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (msg_id, summary) in rows {
+            map.entry(msg_id).or_default().push(summary);
+        }
     }
     Ok(map)
 }
@@ -776,18 +802,34 @@ pub fn asset_ids_for_messages(conn: &Connection, message_ids: &[String]) -> AppR
     if message_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let placeholders = std::iter::repeat_n("?", message_ids.len())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let sql = format!(
-        "SELECT DISTINCT asset_id FROM message_assets WHERE message_id IN ({placeholders})"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(
-        rusqlite::params_from_iter(message_ids.iter().map(String::as_str)),
-        |r| r.get::<_, String>(0),
-    )?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let mut seen_msgs = HashSet::with_capacity(message_ids.len());
+    let unique_msgs: Vec<&str> = message_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !id.is_empty() && seen_msgs.insert(*id))
+        .collect();
+    let mut seen_assets = HashSet::new();
+    let mut out = Vec::new();
+    for chunk in unique_msgs.chunks(SQL_IN_CHUNK_SIZE) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT DISTINCT asset_id FROM message_assets WHERE message_id IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(chunk.iter().copied()), |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for aid in rows {
+            if seen_assets.insert(aid.clone()) {
+                out.push(aid);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Recomputes reference counts for the given assets and purges any that are no
@@ -1265,5 +1307,126 @@ mod tests {
         // Revoking a project-context asset returns an explicit error instead of silently mutating project.
         assert!(revoke_for_conversation(&conn, &conv1.id, &a_proj1.id).is_err());
         assert!(validate_conversation_asset_access(&conn, &conv1.id, &a_proj1.id).is_ok());
+    }
+
+    #[test]
+    fn list_for_messages_chunking_boundaries_dedup_order_and_errors() {
+        use crate::contract::{MessageRole, MessageStatus};
+        use crate::repo::{conversation, message};
+        use rusqlite::ffi;
+
+        let conn = crate::repo::test_conn();
+        let conv = conversation::create(&conn, "chunk-conv").unwrap();
+        let make_asset = |n: usize| {
+            let sha = format!("{:064x}", 50_000 + n);
+            upsert_by_sha256(
+                &conn,
+                UpsertAssetInput {
+                    sha256: &sha,
+                    original_name: &format!("doc-{n}.txt"),
+                    kind: AssetKind::Text,
+                    mime: "text/plain",
+                    size_bytes: 64,
+                    relative_path: &format!("assets/{sha}.txt"),
+                    parse_status: AssetParseStatus::Parsed,
+                    parse_error: None,
+                    meta: None,
+                    confirmed: true,
+                },
+            )
+            .unwrap()
+        };
+
+        let a1 = make_asset(1);
+        let a2 = make_asset(2);
+        let a3 = make_asset(3);
+
+        // 1. Empty slice
+        assert!(list_for_messages(&conn, &[]).unwrap().is_empty());
+
+        // 2. Single message with multiple attachments (verify ordering preserved & duplicate message IDs deduped)
+        let m_multi = message::insert(&conn, &conv.id, MessageRole::User, "multi", MessageStatus::Done, None).unwrap();
+        conn.execute(
+            "INSERT INTO message_assets (id, message_id, asset_id, local_label, slice_json, selected_for_send, created_at)
+             VALUES ('ma-2', ?1, ?2, 'F2', NULL, 1, 2000)",
+            params![m_multi.id, a2.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message_assets (id, message_id, asset_id, local_label, slice_json, selected_for_send, created_at)
+             VALUES ('ma-1', ?1, ?2, 'F1', NULL, 1, 1000)",
+            params![m_multi.id, a1.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message_assets (id, message_id, asset_id, local_label, slice_json, selected_for_send, created_at)
+             VALUES ('ma-3', ?1, ?2, 'F3', NULL, 1, 2000)",
+            params![m_multi.id, a3.id],
+        )
+        .unwrap();
+
+        let single_res = list_for_messages(&conn, &[m_multi.id.clone(), m_multi.id.clone()]).unwrap();
+        let multi_atts = single_res.get(&m_multi.id).unwrap();
+        assert_eq!(multi_atts.len(), 3);
+        assert_eq!(
+            multi_atts.iter().map(|x| x.local_label.as_deref()).collect::<Vec<_>>(),
+            vec![Some("F1"), Some("F2"), Some("F3")]
+        );
+
+        // 3, 4, 5. Exact chunk boundary (chunk=4 -> 4 ids), over boundary (5 ids), and multi-batch (1,200 ids under limit=999!)
+        let mut msg_ids = Vec::with_capacity(1200);
+        {
+            let tx = conn.unchecked_transaction().unwrap();
+            for i in 0..1200usize {
+                let mid = format!("msg-chunk-{i:04}");
+                tx.execute(
+                    "INSERT INTO messages (id, conversation_id, role, content, status, created_at)
+                     VALUES (?1, ?2, 'user', 'hi', 'done', ?3)",
+                    params![mid, conv.id, 10_000 + i as i64],
+                )
+                .unwrap();
+                if i % 10 == 0 {
+                    let aid = if i % 20 == 0 { &a1.id } else { &a2.id };
+                    tx.execute(
+                        "INSERT INTO message_assets (id, message_id, asset_id, local_label, slice_json, selected_for_send, created_at)
+                         VALUES (?1, ?2, ?3, 'F1', NULL, 1, ?4)",
+                        params![format!("att-{i:04}"), mid, aid, 10_000 + i as i64],
+                    )
+                    .unwrap();
+                }
+                msg_ids.push(mid);
+            }
+            tx.commit().unwrap();
+        }
+
+        // Exact boundary & +1 boundary with small chunk size
+        let exact = list_for_messages_with_chunk_size(&conn, &msg_ids[..40], 40).unwrap();
+        assert_eq!(exact.len(), 4);
+        let over = list_for_messages_with_chunk_size(&conn, &msg_ids[..41], 40).unwrap();
+        assert_eq!(over.len(), 5);
+
+        // Real multi-batch over classic SQLite 999 variable limit (1,200 IDs -> 3 chunks of 500)
+        let prev_limit = unsafe { ffi::sqlite3_limit(conn.handle(), ffi::SQLITE_LIMIT_VARIABLE_NUMBER, 999) };
+        let multi_batch = list_for_messages(&conn, &msg_ids).unwrap();
+        assert_eq!(multi_batch.len(), 120);
+        let distinct_assets = asset_ids_for_messages(&conn, &msg_ids).unwrap();
+        assert_eq!(distinct_assets.len(), 2);
+        unsafe {
+            ffi::sqlite3_limit(conn.handle(), ffi::SQLITE_LIMIT_VARIABLE_NUMBER, prev_limit);
+        }
+
+        // 7 & 8. Second-batch query failure must propagate Err (not silently return partial batch 1!)
+        // Inject an invalid BLOB into local_label on a message that lands strictly in chunk #2 (index 40 with chunk_size=40).
+        conn.execute(
+            "UPDATE message_assets SET local_label = X'deadbeef' WHERE message_id = ?1",
+            [&msg_ids[40]],
+        )
+        .unwrap();
+
+        // Chunk 1 alone succeeds:
+        assert!(list_for_messages_with_chunk_size(&conn, &msg_ids[..40], 40).is_ok());
+        // Spanning chunk 1 + chunk 2 fails on batch 2 and propagates Err:
+        let err = list_for_messages_with_chunk_size(&conn, &msg_ids[..80], 40).unwrap_err();
+        assert_eq!(err.kind, crate::contract::ErrorKind::Internal);
     }
 }

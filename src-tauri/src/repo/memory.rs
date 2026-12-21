@@ -499,21 +499,25 @@ pub fn delete_pending_proposals_for_messages(
     if message_ids.is_empty() {
         return Ok(0);
     }
-    let placeholders = std::iter::repeat_n("?", message_ids.len())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let sql = format!(
-        "DELETE FROM memory_proposals
-         WHERE conversation_id = ?1
-           AND status = 'pending'
-           AND message_id IN ({placeholders})"
-    );
-    let mut values: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(message_ids.len() + 1);
-    values.push(&conversation_id);
-    for id in message_ids {
-        values.push(id);
+    let mut total = 0usize;
+    for chunk in message_ids.chunks(super::asset::SQL_IN_CHUNK_SIZE) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "DELETE FROM memory_proposals
+             WHERE conversation_id = ?
+               AND status = 'pending'
+               AND message_id IN ({placeholders})"
+        );
+        let mut values: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+        values.push(&conversation_id);
+        for id in chunk {
+            values.push(id);
+        }
+        total += conn.execute(&sql, values.as_slice())?;
     }
-    Ok(conn.execute(&sql, values.as_slice())?)
+    Ok(total)
 }
 
 fn push_unique_candidate(

@@ -47,7 +47,6 @@ import type {
   AttachedSearchSource,
   ErrorKind,
   Message,
-  Model,
   ModelCapabilities,
   ReasoningSummaryMode,
   SearchProviderInfo,
@@ -75,16 +74,22 @@ import {
   configureConversation,
   confirmMemoryProposal,
   dismissConversationTask,
+  dismissMessageLoadError,
+  dismissSourceLoadError,
   editAndResendUserMessage,
   effectiveModelId,
   EMPTY_DRAFT,
   getStableMessageKey,
+  loadLatestMessages,
   loadMessages,
+  loadNewerMessages,
+  loadOlderMessages,
   NEW_DRAFT_KEY,
   openSettings,
   rejectMemoryProposal,
   resumeConversationTask,
   retry,
+  retryLoadMessageSources,
   rollbackUserMessage,
   selectActiveLiveId,
   selectActiveLiveTps,
@@ -221,6 +226,8 @@ export function ChatPane({
   const scopedTarget = scopedPendingTarget(pendingArtifactTarget, activeId)
   const messageSources = useStore((s) => s.messageSources)
   const researchProgress = useStore((s) => (s.activeId ? s.researchProgress[s.activeId] ?? null : null))
+  const messageLoadError = useStore((s) => (s.activeId ? s.messageLoadErrors[s.activeId] ?? null : null))
+  const sourceLoadError = useStore((s) => (s.activeId ? s.sourceLoadErrors[s.activeId] ?? null : null))
   const pendingProposals = useStore((s) =>
     s.activeId ? s.pendingMemoryProposals[s.activeId] ?? EMPTY_PROPOSALS : EMPTY_PROPOSALS,
   )
@@ -244,6 +251,11 @@ export function ChatPane({
   const [loadingPreview, setLoadingPreview] = useState(false)
   const [attachmentNotice, setAttachmentNotice] = useState<string | null>(null)
   const messages = useStore((s) => (s.activeId ? s.messages[s.activeId] : undefined)) ?? EMPTY
+  const pagination = useStore((s) => (s.activeId ? s.messagePagination[s.activeId] ?? null : null))
+  const hasOlder = Boolean(pagination?.hasOlder)
+  const hasNewer = Boolean(pagination?.hasNewer)
+  const loadingOlder = Boolean(pagination?.loadingOlder)
+  const loadingNewer = Boolean(pagination?.loadingNewer)
   const liveId = useStore(selectActiveLiveId)
   const liveTps = useStore(selectActiveLiveTps)
   const pendingToolApprovals = useStore((s) => s.pendingToolApprovals)
@@ -283,6 +295,11 @@ export function ChatPane({
 
   const groups = useMemo(() => availableModels({ providers, models }), [providers, models])
   const allModels = useMemo(() => Object.values(models).flat(), [models])
+  const modelNameById = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const m of allModels) map.set(m.id, m.name)
+    return map
+  }, [allModels])
   const modelId = useStore(effectiveModelId)
   const streaming = Boolean(liveId)
   const liveInflight = useMemo(
@@ -397,7 +414,11 @@ export function ChatPane({
       setThinkingOptionId(null)
       return
     }
-    setThinkingOptionId(localStorage.getItem(`muse-thinking:${activeId}:${modelId}`))
+    try {
+      setThinkingOptionId(localStorage.getItem(`muse-thinking:${activeId}:${modelId}`))
+    } catch {
+      setThinkingOptionId(null)
+    }
   }, [activeId, modelId])
 
   // If a previously saved thinking level is no longer valid after capability refresh, fall back to default and notify.
@@ -405,7 +426,13 @@ export function ChatPane({
     if (!capabilities || !thinkingOptionId) return
     if (!capabilities.thinkingOptions.some((o) => o.id === thinkingOptionId)) {
       setThinkingOptionId(null)
-      if (activeId && modelId) localStorage.removeItem(`muse-thinking:${activeId}:${modelId}`)
+      if (activeId && modelId) {
+        try {
+          localStorage.removeItem(`muse-thinking:${activeId}:${modelId}`)
+        } catch {
+          // Non-fatal preference cleanup failure.
+        }
+      }
       setThinkingFallbackNotice(true)
     }
   }, [capabilities, thinkingOptionId, activeId, modelId])
@@ -466,8 +493,12 @@ export function ChatPane({
     setThinkingOptionId(id)
     if (!activeId || !modelId) return
     const key = `muse-thinking:${activeId}:${modelId}`
-    if (id) localStorage.setItem(key, id)
-    else localStorage.removeItem(key)
+    try {
+      if (id) localStorage.setItem(key, id)
+      else localStorage.removeItem(key)
+    } catch {
+      // Non-fatal preference storage failure.
+    }
   }
 
   // ---- auto-scroll: follow the stream unless the user has scrolled up
@@ -483,6 +514,14 @@ export function ChatPane({
   const outerLastScrollTopRef = useRef(0)
   const outerLastScrollHeightRef = useRef(0)
   const outerProgrammaticScrollTopRef = useRef<number | null>(null)
+  const prependAnchorRef = useRef<{
+    conversationId: string
+    messageId: string | null
+    offsetTop: number
+    prevScrollHeight: number
+    prevScrollTop: number
+    prevFirstMessageId: string | null
+  } | null>(null)
   const [showScrollToBottom, setShowScrollToBottom] = useState(false)
 
   const cancelOuterScrollAnim = useCallback(() => {
@@ -491,6 +530,42 @@ export function ChatPane({
       outerScrollFrameRef.current = null
     }
   }, [])
+
+  const handleLoadOlder = useCallback(() => {
+    if (!activeId || !hasOlder || loadingOlder) return
+    const el = scrollRef.current
+    if (el && el.clientHeight > 0) {
+      const viewportTop = el.getBoundingClientRect().top
+      const nodes = el.querySelectorAll<HTMLElement>('[data-message-id]')
+      let anchorId: string | null = null
+      let offsetTop = 0
+      for (const node of nodes) {
+        const rect = node.getBoundingClientRect()
+        if (rect.bottom > viewportTop + 1) {
+          anchorId = node.getAttribute('data-message-id')
+          offsetTop = rect.top - viewportTop
+          break
+        }
+      }
+      prependAnchorRef.current = {
+        conversationId: activeId,
+        messageId: anchorId,
+        offsetTop,
+        prevScrollHeight: el.scrollHeight,
+        prevScrollTop: el.scrollTop,
+        prevFirstMessageId: messagesRef.current[0]?.id ?? null,
+      }
+      stickRef.current = false
+      cancelOuterScrollAnim()
+      outerProgrammaticScrollTopRef.current = null
+    }
+    void loadOlderMessages(activeId)
+  }, [activeId, hasOlder, loadingOlder, cancelOuterScrollAnim])
+
+  const handleLoadNewer = useCallback(() => {
+    if (!activeId || !hasNewer || loadingNewer) return
+    void loadNewerMessages(activeId)
+  }, [activeId, hasNewer, loadingNewer])
 
   const pinOuterToBottom = useCallback((el: HTMLDivElement) => {
     if (el.clientHeight === 0) return
@@ -597,11 +672,30 @@ export function ChatPane({
     }
     const dist = distanceFromBottom(metrics)
     setShowScrollToBottom(
-      !resolution.stick &&
-        dist >= OUTER_BOTTOM_THRESHOLD &&
-        metrics.scrollHeight > metrics.clientHeight + OUTER_BOTTOM_THRESHOLD,
+      hasNewer ||
+        (!resolution.stick &&
+          dist >= OUTER_BOTTOM_THRESHOLD &&
+          metrics.scrollHeight > metrics.clientHeight + OUTER_BOTTOM_THRESHOLD),
     )
-  }, [cancelOuterScrollAnim])
+    if (
+      activeId &&
+      hasOlder &&
+      !loadingOlder &&
+      !highlightMessageIdRef.current &&
+      metrics.scrollTop <= 120 &&
+      metrics.scrollHeight > metrics.clientHeight + OUTER_BOTTOM_THRESHOLD
+    ) {
+      handleLoadOlder()
+    } else if (
+      activeId &&
+      hasNewer &&
+      !loadingNewer &&
+      !highlightMessageIdRef.current &&
+      dist <= 120
+    ) {
+      handleLoadNewer()
+    }
+  }, [activeId, hasOlder, loadingOlder, hasNewer, loadingNewer, cancelOuterScrollAnim, handleLoadOlder, handleLoadNewer])
 
   const onWheel = useCallback(
     (e: React.WheelEvent<HTMLDivElement>) => {
@@ -634,6 +728,12 @@ export function ChatPane({
   )
 
   const scrollToBottom = useCallback(() => {
+    if (activeId && hasNewer) {
+      stickRef.current = true
+      setShowScrollToBottom(false)
+      void loadLatestMessages(activeId)
+      return
+    }
     const el = scrollRef.current
     if (!el || el.clientHeight === 0) return
     stickRef.current = true
@@ -641,14 +741,15 @@ export function ChatPane({
     outerLastScrollTopRef.current = el.scrollTop
     outerLastScrollHeightRef.current = el.scrollHeight
     armOuterSmoothToBottom()
-  }, [armOuterSmoothToBottom])
+  }, [activeId, hasNewer, armOuterSmoothToBottom])
 
   useLayoutEffect(() => {
     cancelOuterScrollAnim()
     outerProgrammaticScrollTopRef.current = null
     outerWasHiddenRef.current = false
-    stickRef.current = !highlightMessageId
-    if (!highlightMessageId) setShowScrollToBottom(false)
+    prependAnchorRef.current = null
+    stickRef.current = !highlightMessageId && !hasNewer
+    if (!highlightMessageId && !hasNewer) setShowScrollToBottom(false)
     const el = scrollRef.current
     if (el && el.clientHeight > 0) {
       outerLastScrollTopRef.current = el.scrollTop
@@ -657,12 +758,46 @@ export function ChatPane({
       outerLastScrollTopRef.current = 0
       outerLastScrollHeightRef.current = 0
     }
-  }, [activeId, highlightMessageId, cancelOuterScrollAnim])
+  }, [activeId, highlightMessageId, hasNewer, cancelOuterScrollAnim])
 
   useLayoutEffect(() => {
-    if (highlightMessageId) return
     const el = scrollRef.current
     if (!el) return
+    const anchor = prependAnchorRef.current
+    if (
+      anchor &&
+      anchor.conversationId === activeId &&
+      messages.length > 0 &&
+      messages[0]?.id !== anchor.prevFirstMessageId
+    ) {
+      prependAnchorRef.current = null
+      if (el.clientHeight > 0) {
+        let adjusted = false
+        if (anchor.messageId) {
+          const node = el.querySelector<HTMLElement>(`[data-message-id="${anchor.messageId}"]`)
+          if (node) {
+            const delta =
+              node.getBoundingClientRect().top - el.getBoundingClientRect().top - anchor.offsetTop
+            el.scrollTop = Math.max(0, el.scrollTop + delta)
+            adjusted = true
+          }
+        }
+        if (!adjusted) {
+          el.scrollTop = Math.max(0, anchor.prevScrollTop + (el.scrollHeight - anchor.prevScrollHeight))
+        }
+        const applied = el.scrollTop
+        outerLastScrollTopRef.current = applied
+        outerLastScrollHeightRef.current = el.scrollHeight
+        outerProgrammaticScrollTopRef.current = applied
+        stickRef.current = false
+      }
+      return
+    }
+    if (highlightMessageId) return
+    if (hasNewer) {
+      setShowScrollToBottom(true)
+      return
+    }
     if (el.clientHeight === 0) {
       outerWasHiddenRef.current = true
       return
@@ -682,7 +817,7 @@ export function ChatPane({
     ) {
       setShowScrollToBottom(true)
     }
-  }, [messages, activeId, highlightMessageId, pinOuterToBottom])
+  }, [messages, activeId, highlightMessageId, hasNewer, pinOuterToBottom])
 
   const hasMessages = messages.length > 0
   useEffect(() => {
@@ -1169,7 +1304,7 @@ export function ChatPane({
         currentDraft.text.trim().length > 0 ||
         currentDraft.sources.length > 0 ||
         stagedAssetsRef.current.length > 0
-      if (needsRollbackConfirm(impact, willReplaceDraft)) {
+      if (needsRollbackConfirm(impact, willReplaceDraft) || hasNewer) {
         setPendingConfirm({
           kind: 'rollback',
           conversationId: activeId,
@@ -1181,7 +1316,7 @@ export function ChatPane({
         void performRollback(activeId, message.id)
       }
     },
-    [activeId, timelineBusy, performRollback],
+    [activeId, timelineBusy, hasNewer, performRollback],
   )
 
   const handleStartEditMessage = useCallback(
@@ -1254,7 +1389,7 @@ export function ChatPane({
         return
       }
       const impact = computeUserMessageTruncationImpact(messagesRef.current, message.id)
-      if (impact.needsEditConfirm) {
+      if (impact.needsEditConfirm || hasNewer) {
         setPendingConfirm({
           kind: 'editResend',
           conversationId: activeId,
@@ -1273,6 +1408,7 @@ export function ChatPane({
       editingSubmitting,
       rollingBackId,
       modelId,
+      hasNewer,
       performEditResend,
     ],
   )
@@ -1289,8 +1425,8 @@ export function ChatPane({
   }, [pendingConfirm, performRollback, performEditResend])
 
   const editingImpact = useMemo(
-    () => (editingMessageId ? computeUserMessageTruncationImpact(messages, editingMessageId) : null),
-    [editingMessageId, messages],
+    () => (editingMessageId ? computeUserMessageTruncationImpact(messages, editingMessageId, hasNewer) : null),
+    [editingMessageId, messages, hasNewer],
   )
 
   return (
@@ -1346,21 +1482,34 @@ export function ChatPane({
             </motion.div>
           ) : (
             <ol ref={messageListRef} className="mx-auto flex max-w-reading flex-col gap-(--space-message-gap) px-6 py-5 select-text">
+              {hasOlder && (
+                <li className="flex justify-center py-1">
+                  <button
+                    type="button"
+                    disabled={loadingOlder}
+                    onClick={handleLoadOlder}
+                    className={buttonClass('ghost', 'sm')}
+                  >
+                    {loadingOlder ? '正在加载更早消息…' : '加载更早消息'}
+                  </button>
+                </li>
+              )}
               <AnimatePresence initial={false}>
                 {messages.map((m, i) => {
                   const isRowEditing = m.role === 'user' && editingMessageId === m.id
+                  const rowModelName = m.modelId ? (modelNameById.get(m.modelId) ?? m.modelId) : null
                   return (
                     <MessageItem
                       key={getStableMessageKey(m.id)}
                       message={m}
-                      models={allModels}
+                      modelName={rowModelName}
                       live={m.id === liveId}
                       reasoningSummaryMode={preferences.reasoningSummaryMode}
                       thinkingIntensity={thinkingIntensity}
                       approvals={approvalsByMessageId.get(m.id) ?? EMPTY_APPROVALS}
                       boundSources={messageSources[m.id] ?? EMPTY_SOURCES}
                       highlighted={highlightMessageId === m.id}
-                      canRetry={!streaming && !!modelId && i === messages.length - 1}
+                      canRetry={!streaming && !!modelId && !hasNewer && i === messages.length - 1}
                       userActionsDisabled={timelineBusy}
                       userActionsDisabledHint={
                         streaming
@@ -1393,11 +1542,30 @@ export function ChatPane({
                   )
                 })}
               </AnimatePresence>
+              {hasNewer && (
+                <li className="flex items-center justify-center gap-2 py-1">
+                  <button
+                    type="button"
+                    disabled={loadingNewer}
+                    onClick={handleLoadNewer}
+                    className={buttonClass('ghost', 'sm')}
+                  >
+                    {loadingNewer ? '正在加载更新消息…' : '加载更新消息'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={scrollToBottom}
+                    className={buttonClass('tonal', 'sm')}
+                  >
+                    回到最新消息
+                  </button>
+                </li>
+              )}
             </ol>
           )}
         </div>
         <AnimatePresence>
-          {showScrollToBottom && messages.length > 0 && (
+          {(showScrollToBottom || hasNewer) && messages.length > 0 && (
             <motion.button
               type="button"
               key="scroll-to-bottom"
@@ -1406,12 +1574,12 @@ export function ChatPane({
               exit={{ opacity: 0, y: 6 }}
               transition={TRANSITION_FAST}
               onClick={scrollToBottom}
-              aria-label="滚动到底部"
-              title="回到底部"
+              aria-label={hasNewer ? '回到最新消息' : '滚动到底部'}
+              title={hasNewer ? '回到最新消息' : '回到底部'}
               className="absolute bottom-3 left-1/2 z-sticky inline-flex -translate-x-1/2 items-center gap-1 rounded-pill border border-border bg-surface px-3 py-1 text-xs text-foreground shadow-soft transition-colors motion-press hover:bg-tonal-hover"
             >
               <ArrowDownIcon className={iconSize.xs} aria-hidden="true" />
-              回到底部
+              {hasNewer ? '回到最新消息' : '回到底部'}
             </motion.button>
           )}
         </AnimatePresence>
@@ -1591,6 +1759,50 @@ export function ChatPane({
               打开模型设置
             </button>
           </span>
+        </div>
+      )}
+
+      {messageLoadError && activeId && (
+        <div role="alert" className="mx-auto flex w-full max-w-reading items-center justify-between gap-2 px-6 pb-1 text-xs text-danger">
+          <span className="min-w-0 flex-1 truncate">加载历史消息或附件失败：{messageLoadError.message}</span>
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void loadMessages(activeId)}
+              className="underline hover:text-foreground"
+            >
+              重试
+            </button>
+            <button
+              type="button"
+              onClick={() => dismissMessageLoadError(activeId)}
+              className="underline"
+            >
+              关闭
+            </button>
+          </div>
+        </div>
+      )}
+
+      {sourceLoadError && activeId && (
+        <div role="alert" className="mx-auto flex w-full max-w-reading items-center justify-between gap-2 px-6 pb-1 text-xs text-warning">
+          <span className="min-w-0 flex-1 truncate">部分引用来源加载失败：{sourceLoadError.error.message}</span>
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void retryLoadMessageSources(activeId)}
+              className="underline hover:text-foreground"
+            >
+              重试加载来源
+            </button>
+            <button
+              type="button"
+              onClick={() => dismissSourceLoadError(activeId)}
+              className="underline"
+            >
+              关闭
+            </button>
+          </div>
         </div>
       )}
 
@@ -2027,7 +2239,7 @@ function NoModelState() {
 
 interface MessageItemProps {
   message: Message
-  models: Model[]
+  modelName: string | null
   live: boolean
   reasoningSummaryMode: ReasoningSummaryMode
   thinkingIntensity: ThinkingIntensity
@@ -2308,7 +2520,7 @@ function UserMessageItem({
 
 function AssistantMessageItem({
   message: m,
-  models,
+  modelName,
   live,
   reasoningSummaryMode,
   thinkingIntensity,
@@ -2367,7 +2579,6 @@ function AssistantMessageItem({
     }
   }
   const trailingApprovals = approvals.filter((a) => !renderedApprovalCallIds.has(a.event.callId))
-  const modelName = m.modelId ? (models.find((item) => item.id === m.modelId)?.name ?? m.modelId) : null
   const hasDetails = !live && (Boolean(m.usage) || Boolean(modelName))
   const errorMessage = safeString(m.error?.message)
   const copyText = safeString(m.content)

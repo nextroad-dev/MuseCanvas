@@ -511,6 +511,19 @@ export interface Message {
   createdAt: number
 }
 
+export interface MessageCursor {
+  createdAt: number
+  id: string
+}
+
+export interface MessagePage {
+  messages: Message[]
+  hasOlder: boolean
+  hasNewer: boolean
+  oldestCursor: MessageCursor | null
+  newestCursor: MessageCursor | null
+}
+
 export type Protocol = 'openai-chat' | 'openai-responses' | 'anthropic' | 'gemini'
 
 export type AuthMode = 'api-key' | 'codex-oauth'

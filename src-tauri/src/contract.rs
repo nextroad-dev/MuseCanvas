@@ -1071,6 +1071,25 @@ pub struct Message {
     pub created_at: i64,
 }
 
+/// Stable composite cursor for keyset message pagination (`created_at`, `id`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageCursor {
+    pub created_at: i64,
+    pub id: String,
+}
+
+/// Paginated slice of messages returned in chronological ascending order (`created_at ASC, id ASC`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessagePage {
+    pub messages: Vec<Message>,
+    pub has_older: bool,
+    pub has_newer: bool,
+    pub oldest_cursor: Option<MessageCursor>,
+    pub newest_cursor: Option<MessageCursor>,
+}
+
 // ---------------------------------------------------------------- providers & models
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

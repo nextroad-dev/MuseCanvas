@@ -101,6 +101,7 @@ export interface UserMessageTruncationImpact {
 export function computeUserMessageTruncationImpact(
   messages: readonly Message[],
   userMessageId: string,
+  hasUnloadedNewer = false,
 ): UserMessageTruncationImpact {
   const pos = messages.findIndex((m) => m.id === userMessageId)
   if (pos === -1) {
@@ -147,7 +148,7 @@ export function computeUserMessageTruncationImpact(
     subsequentUserCount,
     committedArtifactTitles,
     committedArtifactWriteCount,
-    needsEditConfirm: subsequentUserCount > 0 || tail.length > 1,
+    needsEditConfirm: hasUnloadedNewer || subsequentUserCount > 0 || tail.length > 1,
   }
 }
 

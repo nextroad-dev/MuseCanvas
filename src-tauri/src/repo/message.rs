@@ -2,10 +2,13 @@
 
 use super::{expect_affected, json_col, map_constraint, new_id, now_ms, text_enum_col};
 use crate::contract::{
-    AppError, AppResult, AttachedSearchSource, Message, MessageBlock, MessageRole, MessageStatus,
-    ToolCallSummary, Usage,
+    AppError, AppResult, AttachedSearchSource, Message, MessageBlock, MessageCursor, MessagePage,
+    MessageRole, MessageStatus, ToolCallSummary, Usage,
 };
-use rusqlite::{params, Connection, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row};
+
+pub const DEFAULT_MESSAGE_PAGE_LIMIT: usize = 100;
+pub const MAX_MESSAGE_PAGE_LIMIT: usize = 500;
 
 const COLS: &str =
     "id, conversation_id, role, content, reasoning_content, status, model_id, usage, error, tool_calls, blocks, sources, project_instruction_revision_id, project_instruction_revision, created_at";
@@ -32,6 +35,20 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<Message> {
     })
 }
 
+fn hydrate_attachments(conn: &Connection, messages: &mut [Message]) -> AppResult<()> {
+    if messages.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
+    let mut by_msg = super::asset::list_for_messages(conn, &ids)?;
+    for msg in messages {
+        if let Some(atts) = by_msg.remove(&msg.id) {
+            msg.attachments = atts;
+        }
+    }
+    Ok(())
+}
+
 /// Messages of a conversation in chronological order (`created_at`, then `id`).
 pub fn list(conn: &Connection, conversation_id: &str) -> AppResult<Vec<Message>> {
     let mut stmt = conn.prepare(&format!(
@@ -39,17 +56,207 @@ pub fn list(conn: &Connection, conversation_id: &str) -> AppResult<Vec<Message>>
     ))?;
     let rows = stmt.query_map([conversation_id], from_row)?;
     let mut messages: Vec<Message> = rows.collect::<rusqlite::Result<_>>()?;
-    if !messages.is_empty() {
-        let ids: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
-        if let Ok(mut by_msg) = super::asset::list_for_messages(conn, &ids) {
-            for msg in &mut messages {
-                if let Some(atts) = by_msg.remove(&msg.id) {
-                    msg.attachments = atts;
-                }
-            }
-        }
-    }
+    hydrate_attachments(conn, &mut messages)?;
     Ok(messages)
+}
+
+fn clamp_page_limit(limit: usize) -> usize {
+    if limit == 0 {
+        DEFAULT_MESSAGE_PAGE_LIMIT
+    } else {
+        limit.min(MAX_MESSAGE_PAGE_LIMIT)
+    }
+}
+
+fn cursor_of(m: &Message) -> MessageCursor {
+    MessageCursor {
+        created_at: m.created_at,
+        id: m.id.clone(),
+    }
+}
+
+/// Keyset-paginated read of the latest `limit` messages (when `before` is `None`) or up to
+/// `limit` older messages strictly before `(before.created_at, before.id)`.
+/// Results are returned in chronological ascending order (`created_at ASC, id ASC`), with
+/// attachments hydrated ONLY for the messages in this page.
+pub fn list_page_before(
+    conn: &Connection,
+    conversation_id: &str,
+    before: Option<&MessageCursor>,
+    limit: usize,
+) -> AppResult<MessagePage> {
+    let effective = clamp_page_limit(limit);
+    let fetch_limit = (effective + 1) as i64;
+    let mut rows: Vec<Message> = match before {
+        None => {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {COLS} FROM messages
+                 WHERE conversation_id = ?1
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT ?2"
+            ))?;
+            let collected = stmt
+                .query_map(params![conversation_id, fetch_limit], from_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            collected
+        }
+        Some(cursor) => {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {COLS} FROM messages
+                 WHERE conversation_id = ?1
+                   AND (created_at < ?2 OR (created_at = ?2 AND id < ?3))
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT ?4"
+            ))?;
+            let collected = stmt
+                .query_map(
+                    params![conversation_id, cursor.created_at, cursor.id, fetch_limit],
+                    from_row,
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            collected
+        }
+    };
+    let has_older = rows.len() > effective;
+    if has_older {
+        rows.truncate(effective);
+    }
+    rows.reverse();
+    hydrate_attachments(conn, &mut rows)?;
+    let oldest_cursor = rows.first().map(cursor_of);
+    let newest_cursor = rows.last().map(cursor_of);
+    Ok(MessagePage {
+        messages: rows,
+        has_older,
+        has_newer: before.is_some(),
+        oldest_cursor,
+        newest_cursor,
+    })
+}
+
+/// Keyset-paginated read of up to `limit` newer messages strictly after `(after.created_at, after.id)`.
+/// Results are returned in chronological ascending order, with attachments hydrated ONLY for this page.
+pub fn list_page_after(
+    conn: &Connection,
+    conversation_id: &str,
+    after: &MessageCursor,
+    limit: usize,
+) -> AppResult<MessagePage> {
+    let effective = clamp_page_limit(limit);
+    let fetch_limit = (effective + 1) as i64;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {COLS} FROM messages
+         WHERE conversation_id = ?1
+           AND (created_at > ?2 OR (created_at = ?2 AND id > ?3))
+         ORDER BY created_at ASC, id ASC
+         LIMIT ?4"
+    ))?;
+    let mut rows: Vec<Message> = stmt
+        .query_map(
+            params![conversation_id, after.created_at, after.id, fetch_limit],
+            from_row,
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    let has_newer = rows.len() > effective;
+    if has_newer {
+        rows.truncate(effective);
+    }
+    hydrate_attachments(conn, &mut rows)?;
+    let oldest_cursor = rows.first().map(cursor_of);
+    let newest_cursor = rows.last().map(cursor_of);
+    Ok(MessagePage {
+        messages: rows,
+        has_older: true,
+        has_newer,
+        oldest_cursor,
+        newest_cursor,
+    })
+}
+
+/// Loads a focused chronological window around `target_message_id` inside `conversation_id`
+/// (`before_limit` older messages + target + `after_limit` newer messages), hydrating
+/// attachments ONLY for messages in the returned window.
+pub fn list_page_around(
+    conn: &Connection,
+    conversation_id: &str,
+    target_message_id: &str,
+    before_limit: usize,
+    after_limit: usize,
+) -> AppResult<MessagePage> {
+    let target: Message = conn
+        .query_row(
+            &format!("SELECT {COLS} FROM messages WHERE id = ?1 AND conversation_id = ?2"),
+            params![target_message_id, conversation_id],
+            from_row,
+        )
+        .optional()?
+        .ok_or_else(|| AppError::not_found("目标消息不存在或已被删除"))?;
+
+    let eff_before = before_limit.min(MAX_MESSAGE_PAGE_LIMIT);
+    let eff_after = after_limit.min(MAX_MESSAGE_PAGE_LIMIT);
+
+    let mut older_stmt = conn.prepare(&format!(
+        "SELECT {COLS} FROM messages
+         WHERE conversation_id = ?1
+           AND (created_at < ?2 OR (created_at = ?2 AND id < ?3))
+         ORDER BY created_at DESC, id DESC
+         LIMIT ?4"
+    ))?;
+    let mut older: Vec<Message> = older_stmt
+        .query_map(
+            params![
+                conversation_id,
+                target.created_at,
+                target.id,
+                (eff_before + 1) as i64
+            ],
+            from_row,
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    let has_older = older.len() > eff_before;
+    if has_older {
+        older.truncate(eff_before);
+    }
+    older.reverse();
+
+    let mut newer_stmt = conn.prepare(&format!(
+        "SELECT {COLS} FROM messages
+         WHERE conversation_id = ?1
+           AND (created_at > ?2 OR (created_at = ?2 AND id > ?3))
+         ORDER BY created_at ASC, id ASC
+         LIMIT ?4"
+    ))?;
+    let mut newer: Vec<Message> = newer_stmt
+        .query_map(
+            params![
+                conversation_id,
+                target.created_at,
+                target.id,
+                (eff_after + 1) as i64
+            ],
+            from_row,
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    let has_newer = newer.len() > eff_after;
+    if has_newer {
+        newer.truncate(eff_after);
+    }
+
+    let mut combined = Vec::with_capacity(older.len() + 1 + newer.len());
+    combined.extend(older);
+    combined.push(target);
+    combined.extend(newer);
+    hydrate_attachments(conn, &mut combined)?;
+
+    let oldest_cursor = combined.first().map(cursor_of);
+    let newest_cursor = combined.last().map(cursor_of);
+    Ok(MessagePage {
+        messages: combined,
+        has_older,
+        has_newer,
+        oldest_cursor,
+        newest_cursor,
+    })
 }
 
 pub fn get(conn: &Connection, id: &str) -> AppResult<Message> {
@@ -58,9 +265,7 @@ pub fn get(conn: &Connection, id: &str) -> AppResult<Message> {
         [id],
         from_row,
     )?;
-    if let Ok(atts) = super::asset::list_for_message(conn, &msg.id) {
-        msg.attachments = atts;
-    }
+    msg.attachments = super::asset::list_for_message(conn, &msg.id)?;
     Ok(msg)
 }
 
@@ -287,12 +492,16 @@ pub fn delete_many(conn: &Connection, ids: &[String]) -> AppResult<usize> {
     if ids.is_empty() {
         return Ok(0);
     }
-    let placeholders = std::iter::repeat_n("?", ids.len())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let sql = format!("DELETE FROM messages WHERE id IN ({placeholders})");
-    let affected = conn.execute(&sql, rusqlite::params_from_iter(ids.iter().map(String::as_str)))?;
-    Ok(affected)
+    let mut total_affected = 0usize;
+    for chunk in ids.chunks(super::asset::SQL_IN_CHUNK_SIZE) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!("DELETE FROM messages WHERE id IN ({placeholders})");
+        total_affected +=
+            conn.execute(&sql, rusqlite::params_from_iter(chunk.iter().map(String::as_str)))?;
+    }
+    Ok(total_affected)
 }
 
 #[cfg(test)]
@@ -504,6 +713,154 @@ mod tests {
             set_edit_target_json(&conn, "missing", Some(raw))
                 .unwrap_err()
                 .kind,
+            ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn list_propagates_attachment_query_error_and_delete_many_chunks() {
+        use crate::contract::{AssetKind, AssetParseStatus};
+        use crate::repo::asset::{upsert_by_sha256, UpsertAssetInput};
+        use rusqlite::ffi;
+
+        let conn = test_conn();
+        let c = conversation::create(&conn, "att-err").unwrap();
+        let m1 = insert(&conn, &c.id, MessageRole::User, "m1", MessageStatus::Done, None).unwrap();
+        let sha = format!("{:064x}", 777);
+        let asset = upsert_by_sha256(
+            &conn,
+            UpsertAssetInput {
+                sha256: &sha,
+                original_name: "a.txt",
+                kind: AssetKind::Text,
+                mime: "text/plain",
+                size_bytes: 10,
+                relative_path: "assets/a.txt",
+                parse_status: AssetParseStatus::Parsed,
+                parse_error: None,
+                meta: None,
+                confirmed: true,
+            },
+        )
+        .unwrap();
+        // Insert corrupt BLOB into local_label so attachment hydration fails with InvalidColumnType.
+        conn.execute(
+            "INSERT INTO message_assets (id, message_id, asset_id, local_label, slice_json, selected_for_send, created_at)
+             VALUES ('bad-ma', ?1, ?2, X'ff', NULL, 1, 100)",
+            params![m1.id, asset.id],
+        )
+        .unwrap();
+        assert!(list(&conn, &c.id).is_err());
+        assert!(get(&conn, &m1.id).is_err());
+
+        // Verify delete_many chunks cleanly over classic 999 SQLite variable limit
+        let c2 = conversation::create(&conn, "del-many").unwrap();
+        let mut ids = Vec::with_capacity(1050);
+        {
+            let tx = conn.unchecked_transaction().unwrap();
+            for i in 0..1050usize {
+                let id = format!("dm-{i:04}");
+                tx.execute(
+                    "INSERT INTO messages (id, conversation_id, role, content, status, created_at)
+                     VALUES (?1, ?2, 'user', 'x', 'done', ?3)",
+                    params![id, c2.id, i as i64],
+                )
+                .unwrap();
+                ids.push(id);
+            }
+            tx.commit().unwrap();
+        }
+        let prev_limit = unsafe { ffi::sqlite3_limit(conn.handle(), ffi::SQLITE_LIMIT_VARIABLE_NUMBER, 999) };
+        let deleted = delete_many(&conn, &ids).unwrap();
+        unsafe {
+            ffi::sqlite3_limit(conn.handle(), ffi::SQLITE_LIMIT_VARIABLE_NUMBER, prev_limit);
+        }
+        assert_eq!(deleted, 1050);
+        assert!(list(&conn, &c2.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn cursor_pagination_handles_same_timestamps_concurrent_inserts_and_around_jump() {
+        let conn = test_conn();
+        let c = conversation::create(&conn, "paged").unwrap();
+        let other = conversation::create(&conn, "other").unwrap();
+
+        // Insert 25 messages with heavy timestamp ties (5 groups of 5 identical created_at).
+        let mut expected_ids = Vec::new();
+        for i in 0..25usize {
+            let id = format!("m-{i:03}");
+            let ts = 1_000 + ((i / 5) as i64) * 100;
+            conn.execute(
+                "INSERT INTO messages (id, conversation_id, role, content, status, created_at)
+                 VALUES (?1, ?2, 'user', ?3, 'done', ?4)",
+                params![id, c.id, format!("msg {i}"), ts],
+            )
+            .unwrap();
+            expected_ids.push(id);
+        }
+        let other_msg = insert(&conn, &other.id, MessageRole::User, "other", MessageStatus::Done, None).unwrap();
+
+        // Walk backward page by page (limit=7 crosses identical timestamp boundaries!)
+        let mut walked_rev_pages: Vec<Vec<String>> = Vec::new();
+        let mut cursor: Option<MessageCursor> = None;
+        loop {
+            let page = list_page_before(&conn, &c.id, cursor.as_ref(), 7).unwrap();
+            if walked_rev_pages.is_empty() {
+                assert!(!page.has_newer);
+            }
+            // Insert a brand-new message concurrently AFTER fetching page 1; must NOT cause duplicates or skips while walking older pages!
+            if walked_rev_pages.len() == 1 {
+                conn.execute(
+                    "INSERT INTO messages (id, conversation_id, role, content, status, created_at)
+                     VALUES ('m-999', ?1, 'user', 'concurrent new', 'done', 9999)",
+                    params![c.id],
+                )
+                .unwrap();
+            }
+            walked_rev_pages.push(page.messages.iter().map(|m| m.id.clone()).collect());
+            if !page.has_older {
+                break;
+            }
+            cursor = page.oldest_cursor;
+            assert!(cursor.is_some());
+        }
+
+        // Reassemble oldest-to-newest and assert exact 1:1 match with original 25 IDs (no duplicates, no missing)
+        walked_rev_pages.reverse();
+        let reassembled: Vec<String> = walked_rev_pages.into_iter().flatten().collect();
+        assert_eq!(reassembled, expected_ids);
+
+        // Jump around message m-012 (middle) with before=3, after=3 -> 7 messages [m-009..=m-015]
+        let around = list_page_around(&conn, &c.id, "m-012", 3, 3).unwrap();
+        assert_eq!(
+            around.messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["m-009", "m-010", "m-011", "m-012", "m-013", "m-014", "m-015"]
+        );
+        assert!(around.has_older);
+        assert!(around.has_newer);
+
+        // Page forward from around.newest_cursor until reaching the live tail (including concurrent m-999!)
+        let mut forward_ids: Vec<String> = around.messages.iter().map(|m| m.id.clone()).collect();
+        let mut next_cursor = around.newest_cursor.clone();
+        loop {
+            let next_page = list_page_after(&conn, &c.id, next_cursor.as_ref().unwrap(), 5).unwrap();
+            forward_ids.extend(next_page.messages.iter().map(|m| m.id.clone()));
+            if !next_page.has_newer {
+                break;
+            }
+            next_cursor = next_page.newest_cursor;
+        }
+        let mut expected_from_9: Vec<String> = expected_ids[9..].to_vec();
+        expected_from_9.push("m-999".to_owned());
+        assert_eq!(forward_ids, expected_from_9);
+
+        // Deleted or cross-conversation target returns NotFound cleanly
+        assert_eq!(
+            list_page_around(&conn, &c.id, "deleted-msg-id", 5, 5).unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            list_page_around(&conn, &c.id, &other_msg.id, 5, 5).unwrap_err().kind,
             ErrorKind::NotFound
         );
     }

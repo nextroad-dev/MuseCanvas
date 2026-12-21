@@ -26,21 +26,36 @@ pub fn conversation_list(state: State<'_, AppState>) -> AppResult<Vec<Conversati
 }
 
 /// `title` defaults to "New chat" when omitted or blank.
+/// Reuses an existing unassigned/same-project blank default conversation when present.
 #[tauri::command]
 pub fn conversation_create(
     state: State<'_, AppState>,
     title: Option<String>,
+    project_id: Option<String>,
 ) -> AppResult<Conversation> {
-    create(&state, title)
+    create(&state, title, project_id)
 }
 
-fn create(state: &AppState, title: Option<String>) -> AppResult<Conversation> {
+fn create(
+    state: &AppState,
+    title: Option<String>,
+    project_id: Option<String>,
+) -> AppResult<Conversation> {
     let title = title
         .as_deref()
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .unwrap_or(DEFAULT_TITLE);
-    repo::conversation::create(&*lock_db(state)?, title)
+    repo::conversation::create_or_reuse_empty(&*lock_db(state)?, title, project_id.as_deref())
+}
+
+#[tauri::command]
+pub fn conversation_set_archived(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    archived: bool,
+) -> AppResult<Conversation> {
+    repo::conversation::set_archived(&*lock_db(&state)?, &conversation_id, archived)
 }
 
 #[tauri::command]
@@ -262,23 +277,22 @@ mod tests {
     }
 
     #[test]
-    fn create_defaults_blank_title() {
+    fn create_defaults_blank_title_and_reuses_empty_default() {
         let state = AppState::new(repo::test_conn(), Arc::new(InMemoryCredentialStore::new()));
-        assert_eq!(create(&state, None).unwrap().title, DEFAULT_TITLE);
-        assert_eq!(
-            create(&state, Some("   ".into())).unwrap().title,
-            DEFAULT_TITLE
-        );
-        assert_eq!(
-            create(&state, Some(" Ideas ".into())).unwrap().title,
-            "Ideas"
-        );
+        let first = create(&state, None, None).unwrap();
+        assert_eq!(first.title, DEFAULT_TITLE);
+        let second = create(&state, Some("   ".into()), None).unwrap();
+        assert_eq!(second.title, DEFAULT_TITLE);
+        assert_eq!(second.id, first.id);
+        let named = create(&state, Some(" Ideas ".into()), None).unwrap();
+        assert_eq!(named.title, "Ideas");
+        assert_ne!(named.id, first.id);
     }
 
     #[test]
     fn message_list_page_and_around_validate_inputs_and_serialize_camel_case() {
         let state = AppState::new(repo::test_conn(), Arc::new(InMemoryCredentialStore::new()));
-        let conv = create(&state, Some("Paged".into())).unwrap();
+        let conv = create(&state, Some("Paged".into()), None).unwrap();
         let m1 = repo::message::insert(
             &*state.db.lock().unwrap(),
             &conv.id,

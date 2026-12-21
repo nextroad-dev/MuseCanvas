@@ -115,8 +115,14 @@ import type {
 
 export const conversationList = () => invoke<Conversation[]>('conversation_list')
 
-export const conversationCreate = (title?: string) =>
-  invoke<Conversation>('conversation_create', { title: title ?? null })
+export const conversationCreate = (title?: string, projectId?: string | null) =>
+  invoke<Conversation>('conversation_create', {
+    title: title ?? null,
+    projectId: projectId ?? null,
+  })
+
+export const conversationSetArchived = (conversationId: string, archived: boolean) =>
+  invoke<Conversation>('conversation_set_archived', { conversationId, archived })
 
 export const conversationRename = (id: string, title: string) =>
   invoke<Conversation>('conversation_rename', { id, title })

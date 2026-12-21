@@ -183,6 +183,7 @@ pub fn run() {
             commands::conversation::conversation_configure,
             commands::conversation::conversation_set_tool_approval_policy,
             commands::conversation::conversation_set_web_search_enabled,
+            commands::conversation::conversation_set_archived,
             commands::conversation::conversation_rename,
             commands::conversation::conversation_delete,
             commands::conversation::message_list,

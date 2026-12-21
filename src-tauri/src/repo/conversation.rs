@@ -2,14 +2,15 @@
 
 use super::{expect_affected, new_id, non_empty, now_ms, text_enum_col};
 use crate::contract::{AppError, AppResult, Conversation, SystemPromptMode, ToolApprovalPolicy};
-use rusqlite::{params, Connection, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row};
 
 const COLS: &str =
-    "id, title, project_id, system_prompt_mode, system_prompt_override, context_budget_tokens, preferred_model_id, tool_approval_policy, web_search_enabled, created_at, updated_at";
+    "id, title, project_id, system_prompt_mode, system_prompt_override, context_budget_tokens, preferred_model_id, tool_approval_policy, web_search_enabled, archived, archived_at, created_at, updated_at";
 
 fn from_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
     let budget: Option<i64> = row.get(5)?;
     let web_search_raw: i64 = row.get(8)?;
+    let archived_raw: i64 = row.get(9)?;
     Ok(Conversation {
         id: row.get(0)?,
         title: row.get(1)?,
@@ -20,9 +21,15 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
         preferred_model_id: row.get(6)?,
         tool_approval_policy: text_enum_col(row, 7)?,
         web_search_enabled: web_search_raw != 0,
-        created_at: row.get(9)?,
-        updated_at: row.get(10)?,
+        archived: archived_raw != 0,
+        archived_at: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
     })
+}
+
+pub fn is_default_title(title: &str) -> bool {
+    matches!(title.trim(), "新会话" | "New chat")
 }
 
 /// All conversations, most recently updated first.
@@ -55,12 +62,14 @@ pub fn create(conn: &Connection, title: &str) -> AppResult<Conversation> {
         preferred_model_id: None,
         tool_approval_policy: ToolApprovalPolicy::Ask,
         web_search_enabled: true,
+        archived: false,
+        archived_at: None,
         created_at: now,
         updated_at: now,
     };
     conn.execute(
-        "INSERT INTO conversations (id, title, agent_id, system_prompt_mode, system_prompt_override, context_budget_tokens, preferred_model_id, tool_approval_policy, web_search_enabled, created_at, updated_at)
-         VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        "INSERT INTO conversations (id, title, agent_id, system_prompt_mode, system_prompt_override, context_budget_tokens, preferred_model_id, tool_approval_policy, web_search_enabled, archived, archived_at, created_at, updated_at)
+         VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, 0, NULL, ?9, ?10)",
         params![
             conv.id,
             conv.title,
@@ -75,6 +84,138 @@ pub fn create(conn: &Connection, title: &str) -> AppResult<Conversation> {
         ],
     )?;
     Ok(conv)
+}
+
+fn find_reusable_empty_id(conn: &Connection, project_id: Option<&str>) -> AppResult<Option<String>> {
+    let base = "SELECT c.id FROM conversations c
+         WHERE c.archived = 0
+           AND c.title IN ('新会话', 'New chat')
+           AND c.system_prompt_mode = 'inherit'
+           AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id)
+           AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.conversation_id = c.id)
+           AND NOT EXISTS (SELECT 1 FROM conversation_tasks t WHERE t.conversation_id = c.id)
+           AND NOT EXISTS (SELECT 1 FROM research_runs r WHERE r.conversation_id = c.id)
+           AND NOT EXISTS (SELECT 1 FROM private_sessions ps WHERE ps.id = c.id)";
+    let id = match project_id {
+        Some(pid) => conn
+            .query_row(
+                &format!("{base} AND c.project_id = ?1 ORDER BY c.updated_at DESC, c.id DESC LIMIT 1"),
+                [pid],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?,
+        None => conn
+            .query_row(
+                &format!("{base} AND c.project_id IS NULL ORDER BY c.updated_at DESC, c.id DESC LIMIT 1"),
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?,
+    };
+    Ok(id)
+}
+
+/// Creates a conversation or reuses an existing blank default-titled conversation to prevent
+/// unbounded accumulation of empty chats.
+pub fn create_or_reuse_empty(
+    conn: &Connection,
+    title: &str,
+    project_id: Option<&str>,
+) -> AppResult<Conversation> {
+    let title = non_empty(title, "title")?;
+    let target_project = project_id.map(str::trim).filter(|s| !s.is_empty());
+    let tx = conn.unchecked_transaction()?;
+
+    if let Some(pid) = target_project {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
+            [pid],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Err(AppError::not_found(format!("project {pid} not found")));
+        }
+    }
+
+    if is_default_title(&title) {
+        let reusable_id = match target_project {
+            Some(pid) => match find_reusable_empty_id(&tx, Some(pid))? {
+                Some(id) => Some((id, false)),
+                None => find_reusable_empty_id(&tx, None)?.map(|id| (id, true)),
+            },
+            None => find_reusable_empty_id(&tx, None)?.map(|id| (id, false)),
+        };
+
+        if let Some((existing_id, assign_project)) = reusable_id {
+            let now = now_ms();
+            if assign_project {
+                tx.execute(
+                    "UPDATE conversations SET project_id = ?1, title = ?2, updated_at = ?3 WHERE id = ?4",
+                    params![target_project, title, now, existing_id],
+                )?;
+                let _ = crate::local_search::index::sync_conversation_project(
+                    &tx,
+                    &existing_id,
+                    target_project,
+                );
+            } else {
+                tx.execute(
+                    "UPDATE conversations SET title = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![title, now, existing_id],
+                )?;
+            }
+            let reused = get(&tx, &existing_id)?;
+            tx.commit()?;
+            return Ok(reused);
+        }
+    }
+
+    let now = now_ms();
+    let conv = Conversation {
+        id: new_id(),
+        title,
+        project_id: target_project.map(str::to_owned),
+        system_prompt_mode: SystemPromptMode::Inherit,
+        system_prompt_override: None,
+        context_budget_tokens: None,
+        preferred_model_id: None,
+        tool_approval_policy: ToolApprovalPolicy::Ask,
+        web_search_enabled: true,
+        archived: false,
+        archived_at: None,
+        created_at: now,
+        updated_at: now,
+    };
+    tx.execute(
+        "INSERT INTO conversations (id, title, agent_id, project_id, system_prompt_mode, system_prompt_override, context_budget_tokens, preferred_model_id, tool_approval_policy, web_search_enabled, archived, archived_at, created_at, updated_at)
+         VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, NULL, ?10, ?11)",
+        params![
+            conv.id,
+            conv.title,
+            conv.project_id,
+            conv.system_prompt_mode.as_str(),
+            conv.system_prompt_override,
+            conv.context_budget_tokens.map(i64::from),
+            conv.preferred_model_id,
+            conv.tool_approval_policy.as_str(),
+            if conv.web_search_enabled { 1i64 } else { 0i64 },
+            conv.created_at,
+            conv.updated_at
+        ],
+    )?;
+    tx.commit()?;
+    Ok(conv)
+}
+
+/// Marks a conversation as archived or unarchived without reordering `updated_at`.
+pub fn set_archived(conn: &Connection, id: &str, archived: bool) -> AppResult<Conversation> {
+    let archived_at = archived.then(now_ms);
+    let n = conn.execute(
+        "UPDATE conversations SET archived = ?1, archived_at = ?2 WHERE id = ?3",
+        params![if archived { 1i64 } else { 0i64 }, archived_at, id],
+    )?;
+    expect_affected(n, "conversation", id)?;
+    get(conn, id)
 }
 
 /// Updates session-level instruction mode/text (and optional budget/model override).
@@ -153,10 +294,10 @@ pub fn delete(conn: &Connection, id: &str) -> AppResult<()> {
     expect_affected(n, "conversation", id)
 }
 
-/// Sets `updated_at` to now.
+/// Sets `updated_at` to now and automatically restores archived conversations when resumed.
 pub fn touch(conn: &Connection, id: &str) -> AppResult<()> {
     let n = conn.execute(
-        "UPDATE conversations SET updated_at = ?1 WHERE id = ?2",
+        "UPDATE conversations SET updated_at = ?1, archived = 0, archived_at = NULL WHERE id = ?2",
         params![now_ms(), id],
     )?;
     expect_affected(n, "conversation", id)
@@ -323,5 +464,76 @@ mod tests {
         let reloaded = get(&conn, &c.id).unwrap();
         assert_eq!(reloaded.tool_approval_policy, ToolApprovalPolicy::Allow);
         assert!(!reloaded.web_search_enabled);
+    }
+
+    #[test]
+    fn create_or_reuse_empty_prevents_unbounded_blank_chats_and_respects_state() {
+        let conn = test_conn();
+        let first = create_or_reuse_empty(&conn, "新会话", None).unwrap();
+        let second = create_or_reuse_empty(&conn, "New chat", None).unwrap();
+        assert_eq!(first.id, second.id);
+        assert_eq!(list(&conn).unwrap().len(), 1);
+
+        // Once a message is inserted, a new blank chat is created instead of reusing it.
+        message::insert(
+            &conn,
+            &first.id,
+            MessageRole::User,
+            "hello",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        let third = create_or_reuse_empty(&conn, "新会话", None).unwrap();
+        assert_ne!(third.id, first.id);
+        assert_eq!(list(&conn).unwrap().len(), 2);
+
+        // Archiving the blank chat allows creating a fresh blank chat.
+        set_archived(&conn, &third.id, true).unwrap();
+        let fourth = create_or_reuse_empty(&conn, "新会话", None).unwrap();
+        assert_ne!(fourth.id, third.id);
+
+        // Marking a blank chat private prevents silent reuse.
+        conn.execute("INSERT INTO private_sessions(id) VALUES (?1)", [&fourth.id])
+            .unwrap();
+        let fifth = create_or_reuse_empty(&conn, "新会话", None).unwrap();
+        assert_ne!(fifth.id, fourth.id);
+
+        // Project creation reuses the global unassigned blank chat and assigns it to the project.
+        let project = crate::projects::repo::create(&conn, "P1", None, None).unwrap();
+        let in_project = create_or_reuse_empty(&conn, "新会话", Some(&project.id)).unwrap();
+        assert_eq!(in_project.id, fifth.id);
+        assert_eq!(in_project.project_id.as_deref(), Some(project.id.as_str()));
+
+        // Re-requesting in the same project reuses it again without creating duplicates.
+        let in_project_again = create_or_reuse_empty(&conn, "新会话", Some(&project.id)).unwrap();
+        assert_eq!(in_project_again.id, in_project.id);
+    }
+
+    #[test]
+    fn archive_toggle_and_touch_auto_unarchive() {
+        let conn = test_conn();
+        let c = create(&conn, "To Archive").unwrap();
+        assert!(!c.archived);
+        assert_eq!(c.archived_at, None);
+
+        let archived = set_archived(&conn, &c.id, true).unwrap();
+        assert!(archived.archived);
+        assert!(archived.archived_at.is_some());
+        assert_eq!(archived.updated_at, c.updated_at);
+
+        // Touching (e.g. sending a new message) restores the conversation to active state.
+        touch(&conn, &c.id).unwrap();
+        let restored = get(&conn, &c.id).unwrap();
+        assert!(!restored.archived);
+        assert_eq!(restored.archived_at, None);
+        assert!(restored.updated_at >= c.updated_at);
+
+        // Manual unarchive also clears archived_at cleanly.
+        let archived2 = set_archived(&conn, &c.id, true).unwrap();
+        assert!(archived2.archived);
+        let unarchived = set_archived(&conn, &c.id, false).unwrap();
+        assert!(!unarchived.archived);
+        assert_eq!(unarchived.archived_at, None);
     }
 }

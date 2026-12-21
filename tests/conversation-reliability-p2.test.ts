@@ -30,6 +30,8 @@ function makeConversation(id: string): Conversation {
     preferredModelId: null,
     toolApprovalPolicy: 'allow',
     webSearchEnabled: true,
+    archived: false,
+    archivedAt: null,
     createdAt: 1000,
     updatedAt: 1000,
   }

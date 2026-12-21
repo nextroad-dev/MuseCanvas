@@ -59,6 +59,8 @@ function makeConversation(id: string, title = `会话 ${id}`): Conversation {
     preferredModelId: 'p1-model-1',
     toolApprovalPolicy: 'allow',
     webSearchEnabled: true,
+    archived: false,
+    archivedAt: null,
     createdAt: 1000,
     updatedAt: 1000,
   }

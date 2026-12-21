@@ -680,6 +680,10 @@ pub struct Conversation {
     pub tool_approval_policy: ToolApprovalPolicy,
     #[serde(default = "default_true")]
     pub web_search_enabled: bool,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub archived_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
 }

@@ -232,6 +232,8 @@ export function createMockApi(): Api {
     { name: 'artifact.create', description: '在当前会话创建新作品', permission: '写入新本地作品', target: '当前会话本地作品' },
     { name: 'artifact.patch', description: '编排组件', permission: '写入本地作品新版本', target: '当前会话本地作品' },
     { name: 'artifact.update', description: '更新当前会话已有作品的新版本', permission: '写入本地作品新版本', target: '当前会话本地作品' },
+    { name: 'conversation.search', description: '检索本机非无痕历史会话标题与消息摘要', permission: '检索本机非无痕历史会话摘要', target: '本地历史会话' },
+    { name: 'conversation.read', description: '读取指定非无痕历史会话的局部消息上下文', permission: '读取本机非无痕历史会话消息片段', target: '本地历史会话' },
     { name: 'web.search', description: '通过用户配置的搜索服务检索网页摘要', permission: '发送检索词到已配置的搜索服务', target: '当前选定搜索服务' },
   ]
   const artifacts = new Map<string, ArtifactDocument>()
@@ -458,22 +460,61 @@ export function createMockApi(): Api {
     memoryChanges: async () => [],
     memoryUndo: async () => {},
     conversationList: () => later([...conversations].sort((a, b) => b.updatedAt - a.updatedAt)),
-    conversationCreate: (title) => {
+    conversationCreate: (title, projectId = null) => {
       const now = Date.now()
+      const normalized = title?.trim() || '新会话'
+      const targetProject = projectId?.trim() || null
+      const isDefault = normalized === '新会话' || normalized === 'New chat'
+      const isReusableBlank = (conv: Conversation) =>
+        !conv.archived &&
+        (conv.title === '新会话' || conv.title === 'New chat') &&
+        conv.systemPromptMode === 'inherit' &&
+        !privateSessions.has(conv.id) &&
+        !messages.some((m) => m.conversationId === conv.id) &&
+        ![...artifacts.values()].some((a) => a.conversationId === conv.id)
+
+      if (isDefault) {
+        const sorted = [...conversations].sort((a, b) => b.updatedAt - a.updatedAt)
+        const exact = sorted.find(
+          (conv) => isReusableBlank(conv) && (conv.projectId ?? null) === targetProject,
+        )
+        const fallbackGlobal =
+          !exact && targetProject
+            ? sorted.find((conv) => isReusableBlank(conv) && (conv.projectId ?? null) === null)
+            : undefined
+        const reused = exact ?? fallbackGlobal
+        if (reused) {
+          reused.title = normalized
+          if (targetProject) reused.projectId = targetProject
+          reused.updatedAt = now
+          return later({ ...reused })
+        }
+      }
+
       const c: Conversation = {
         id: id(),
-        title: title?.trim() || '新会话',
+        title: normalized,
+        projectId: targetProject,
         systemPromptMode: 'inherit',
         systemPromptOverride: null,
         contextBudgetTokens: null,
         preferredModelId: null,
         toolApprovalPolicy: 'ask',
         webSearchEnabled: true,
+        archived: false,
+        archivedAt: null,
         createdAt: now,
         updatedAt: now,
       }
       conversations.push(c)
       return later(c)
+    },
+    conversationSetArchived: (conversationId, archived) => {
+      const c = findConv(conversationId)
+      if (!c) return fail(err('notFound', '会话不存在'))
+      c.archived = archived
+      c.archivedAt = archived ? Date.now() : null
+      return later({ ...c })
     },
     conversationRename: (cid, title) => {
       const c = findConv(cid)
@@ -988,6 +1029,8 @@ export function createMockApi(): Api {
       }
       messages.push(user, assistant)
       c.updatedAt = now
+      c.archived = false
+      c.archivedAt = null
       const requestId = id()
       const result: ChatSendResult = { requestId, userMessageId: user.id, assistantMessageId: assistant.id }
       const provider = findProvider(model.providerId)
@@ -1008,6 +1051,12 @@ export function createMockApi(): Api {
       if ('kind' in model) return fail(model)
       const idx = messages.indexOf(msg)
       const prevUser = messages.slice(0, idx).reverse().find((m) => m.role === 'user')
+      const conv = findConv(msg.conversationId)
+      if (conv) {
+        conv.updatedAt = Date.now()
+        conv.archived = false
+        conv.archivedAt = null
+      }
       Object.assign(msg, { content: '', status: 'pending', error: null, usage: null, modelId })
       const requestId = id()
       stream(msg, prevUser?.content ?? '', onEvent, requestId, false)
@@ -1062,6 +1111,8 @@ export function createMockApi(): Api {
       }
       messages.push(assistant)
       c.updatedAt = now
+      c.archived = false
+      c.archivedAt = null
       const requestId = id()
       const result: ChatSendResult = { requestId, userMessageId: target.id, assistantMessageId: assistant.id }
       const provider = findProvider(model.providerId)
@@ -1566,6 +1617,8 @@ export function createMockApi(): Api {
         preferredModelId: null,
         toolApprovalPolicy: 'ask',
         webSearchEnabled: true,
+        archived: false,
+        archivedAt: null,
         createdAt: now - (i + 1) * 3.6e6,
         updatedAt: now - (i + 1) * 3.6e6,
       }

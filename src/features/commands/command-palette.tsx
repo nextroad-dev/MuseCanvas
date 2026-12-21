@@ -109,7 +109,13 @@ export function CommandPalette({
         setConflictMsg(
           existingConflict ? `快捷键 ${nextChord} 与「${existingConflict.commandId}」冲突，可撤销。` : null,
         )
-        void api.shortcutBindingsSet(updated).catch(() => {})
+        void api
+          .shortcutBindingsSet(updated)
+          .then((saved) => {
+            setBindings(saved)
+            window.dispatchEvent(new CustomEvent('muse:shortcuts-updated', { detail: saved }))
+          })
+          .catch(() => {})
         return
       }
       if (e.key === 'Escape') {
@@ -128,7 +134,12 @@ export function CommandPalette({
     setBindings(restored)
     setPreviousBindings(null)
     setConflictMsg(null)
-    void api.shortcutBindingsSet(restored).catch(() => {})
+    void api
+      .shortcutBindingsSet(restored)
+      .then((saved) => {
+        window.dispatchEvent(new CustomEvent('muse:shortcuts-updated', { detail: saved }))
+      })
+      .catch(() => {})
   }
 
   return (

@@ -507,6 +507,24 @@ pub fn batch_action(conn: &Connection, input: &ConversationBatchInput) -> AppRes
                 if conv.deleted_at.is_some() {
                     Err(AppError::invalid("已移入回收站的会话无法导出"))
                 } else {
+                    let msgs = crate::repo::message::list(conn, cid)?;
+                    let export_dir = match input.target.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s != "json") {
+                        Some(dir) => std::path::PathBuf::from(dir),
+                        None => std::env::temp_dir().join("musecanvas-batch-export"),
+                    };
+                    std::fs::create_dir_all(&export_dir)
+                        .map_err(|e| AppError::internal(format!("创建批量导出目录失败：{e}")))?;
+                    let safe_id: String = cid.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+                    let file_path = export_dir.join(format!("conversation-{safe_id}.json"));
+                    let payload = serde_json::to_vec_pretty(&serde_json::json!({
+                        "conversation": conv,
+                        "messages": msgs,
+                    }))?;
+                    let tmp_path = export_dir.join(format!(".conversation-{safe_id}.tmp"));
+                    std::fs::write(&tmp_path, &payload)
+                        .map_err(|e| AppError::internal(format!("写入导出临时文件失败：{e}")))?;
+                    std::fs::rename(&tmp_path, &file_path)
+                        .map_err(|e| AppError::internal(format!("提交导出文件失败：{e}")))?;
                     Ok(())
                 }
             }

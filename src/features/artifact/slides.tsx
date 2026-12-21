@@ -84,7 +84,31 @@ export function SlidesArtifactView({
         <span className="font-medium text-foreground">
           {artifact.title} · 共 {pages.length} 页 · 主题 {deck?.theme ?? 'default'}
         </span>
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {current && (
+            <select
+              aria-label="演示文稿主题"
+              value={deck?.theme ?? 'editorial'}
+              onChange={(e) => {
+                const nextTheme = e.target.value
+                void api
+                  .slidesUpdatePage(
+                    artifact.conversationId,
+                    artifact.id,
+                    artifact.versionId,
+                    current,
+                    nextTheme,
+                  )
+                  .then((next) => onUpdated?.(next))
+              }}
+              className="rounded-control border border-border bg-surface px-2 py-1 text-2xs text-foreground"
+            >
+              <option value="editorial">杂志主题 (editorial)</option>
+              <option value="minimal">极简主题 (minimal)</option>
+              <option value="contrast">高对比主题 (contrast)</option>
+              <option value="warm">暖纸主题 (warm)</option>
+            </select>
+          )}
           {current && (
             <button type="button" onClick={() => void redoActive()} className={buttonClass('tonal', 'sm')}>
               <ArrowClockwiseIcon className={iconSize.xs} aria-hidden="true" />

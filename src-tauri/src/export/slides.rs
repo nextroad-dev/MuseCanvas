@@ -37,6 +37,23 @@ pub fn export_slides_pptx(
     let mut pres_rels = String::new();
     let mut entries: BTreeMap<String, ArchiveSource> = BTreeMap::new();
 
+    // Standards-compliant slideMaster1 + slideLayout1 parts required by PowerPoint/Keynote/LibreOffice (E06)
+    content_overrides.push_str(
+        "<Override PartName=\"/ppt/slideMasters/slideMaster1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml\"/>\
+         <Override PartName=\"/ppt/slideLayouts/slideLayout1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml\"/>",
+    );
+    pres_rels.push_str(
+        "<Relationship Id=\"rIdMaster1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster\" Target=\"slideMasters/slideMaster1.xml\"/>",
+    );
+    let slide_master_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><p:sldMaster xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld><p:sldLayoutIdLst><p:sldLayoutId id=\"2147483649\" r:id=\"rId1\"/></p:sldLayoutIdLst></p:sldMaster>";
+    let slide_master_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/></Relationships>";
+    let slide_layout_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><p:sldLayout xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" type=\"blank\"><p:cSld name=\"Blank\"><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld></p:sldLayout>";
+    let slide_layout_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster\" Target=\"../slideMasters/slideMaster1.xml\"/></Relationships>";
+    entries.insert("ppt/slideMasters/slideMaster1.xml".into(), ArchiveSource::Bytes(slide_master_xml.as_bytes().to_vec()));
+    entries.insert("ppt/slideMasters/_rels/slideMaster1.xml.rels".into(), ArchiveSource::Bytes(slide_master_rels.as_bytes().to_vec()));
+    entries.insert("ppt/slideLayouts/slideLayout1.xml".into(), ArchiveSource::Bytes(slide_layout_xml.as_bytes().to_vec()));
+    entries.insert("ppt/slideLayouts/_rels/slideLayout1.xml.rels".into(), ArchiveSource::Bytes(slide_layout_rels.as_bytes().to_vec()));
+
     for (idx, page) in deck.pages.iter().enumerate() {
         let n = idx + 1;
         content_overrides.push_str(&format!(
@@ -81,9 +98,16 @@ pub fn export_slides_pptx(
             ArchiveSource::Bytes(slide_xml.into_bytes()),
         );
 
+        let mut slide_rels_body = String::from(
+            "<Relationship Id=\"rIdLayout\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/>",
+        );
+
         if include_notes && !page.notes.trim().is_empty() {
             content_overrides.push_str(&format!(
                 "<Override PartName=\"/ppt/notesSlides/notesSlide{n}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml\"/>"
+            ));
+            slide_rels_body.push_str(&format!(
+                "<Relationship Id=\"rIdNotes\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide\" Target=\"../notesSlides/notesSlide{n}.xml\"/>"
             ));
             let notes_xml = format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?><p:notes xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"><p:cSld><p:spTree><p:sp><p:txBody><a:bodyPr/><a:p><a:r><a:t>{}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>",
@@ -94,6 +118,14 @@ pub fn export_slides_pptx(
                 ArchiveSource::Bytes(notes_xml.into_bytes()),
             );
         }
+
+        let slide_rels_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{slide_rels_body}</Relationships>"
+        );
+        entries.insert(
+            format!("ppt/slides/_rels/slide{n}.xml.rels"),
+            ArchiveSource::Bytes(slide_rels_xml.into_bytes()),
+        );
     }
 
     let content_types = format!(
@@ -106,7 +138,7 @@ pub fn export_slides_pptx(
         (12192000, 6858000)
     };
     let presentation_xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><p:presentation xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:sldIdLst>{pres_sld_ids}</p:sldIdLst><p:sldSz cx=\"{cx}\" cy=\"{cy}\"/></p:presentation>"
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><p:presentation xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:sldMasterIdLst><p:sldMasterId id=\"2147483648\" r:id=\"rIdMaster1\"/></p:sldMasterIdLst><p:sldIdLst>{pres_sld_ids}</p:sldIdLst><p:sldSz cx=\"{cx}\" cy=\"{cy}\"/></p:presentation>"
     );
     let presentation_rels = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{pres_rels}</Relationships>"

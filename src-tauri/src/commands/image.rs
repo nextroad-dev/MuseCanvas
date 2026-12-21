@@ -56,20 +56,51 @@ pub fn decode_rgba_png(png_bytes: &[u8]) -> AppResult<(u32, u32, Vec<u8>)> {
         .read_to_end(&mut raw)
         .map_err(|e| AppError::invalid(format!("PNG 解压失败：{e}")))?;
     let stride = info.width as usize * bpp;
-    let mut rgba = Vec::with_capacity((info.width as usize) * (info.height as usize) * 4);
-    for row in 0..(info.height as usize) {
+    let height_us = info.height as usize;
+    let mut prev_row = vec![0u8; stride];
+    let mut curr_row = vec![0u8; stride];
+    let mut rgba = Vec::with_capacity((info.width as usize) * height_us * 4);
+    let paeth = |a: u8, b: u8, c: u8| -> u8 {
+        let p = (a as i32) + (b as i32) - (c as i32);
+        let pa = (p - a as i32).abs();
+        let pb = (p - b as i32).abs();
+        let pc = (p - c as i32).abs();
+        if pa <= pb && pa <= pc {
+            a
+        } else if pb <= pc {
+            b
+        } else {
+            c
+        }
+    };
+    for row in 0..height_us {
         let row_start = row * (stride + 1);
         if row_start + 1 + stride > raw.len() {
             return Err(AppError::invalid("PNG 扫描行长度异常"));
         }
-        let pixels = &raw[row_start + 1..row_start + 1 + stride];
+        let filter_type = raw[row_start];
+        let src = &raw[row_start + 1..row_start + 1 + stride];
+        for i in 0..stride {
+            let a = if i >= bpp { curr_row[i - bpp] } else { 0 };
+            let b = prev_row[i];
+            let c = if i >= bpp { prev_row[i - bpp] } else { 0 };
+            curr_row[i] = match filter_type {
+                0 => src[i],
+                1 => src[i].wrapping_add(a),
+                2 => src[i].wrapping_add(b),
+                3 => src[i].wrapping_add((((a as u16) + (b as u16)) / 2) as u8),
+                4 => src[i].wrapping_add(paeth(a, b, c)),
+                other => return Err(AppError::invalid(format!("不支持的 PNG 扫描行滤波类型：{other}"))),
+            };
+        }
         if bpp == 4 {
-            rgba.extend_from_slice(pixels);
+            rgba.extend_from_slice(&curr_row);
         } else {
-            for px in pixels.chunks_exact(3) {
+            for px in curr_row.chunks_exact(3) {
                 rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
             }
         }
+        std::mem::swap(&mut prev_row, &mut curr_row);
     }
     Ok((info.width, info.height, rgba))
 }
@@ -85,17 +116,30 @@ pub fn transform_rgba_image(
     let mut h = height;
     let mut buf = rgba.to_vec();
 
-    // 1. Mask-bounded inpaint: modifies ONLY pixels inside the masked center region, keeping outside pixels identical.
+    // 1. Mask-bounded inpaint: honors optional `params.maskRect {x,y,width,height}` (or center region)
+    // and strictly guarantees every pixel outside the mask remains byte-for-byte unchanged.
     if input.mask_id.as_deref().is_some_and(|m| !m.trim().is_empty()) {
-        let mx0 = w / 4;
-        let my0 = h / 4;
-        let mx1 = (w * 3 / 4).max(mx0 + 1).min(w);
-        let my1 = (h * 3 / 4).max(my0 + 1).min(h);
+        let (mx0, my0, mx1, my1) = if let Some(rect) = input.params.get("maskRect") {
+            let rx = rect.get("x").and_then(|v| v.as_u64()).unwrap_or(w as u64 / 4) as u32;
+            let ry = rect.get("y").and_then(|v| v.as_u64()).unwrap_or(h as u64 / 4) as u32;
+            let rw = rect.get("width").and_then(|v| v.as_u64()).unwrap_or((w / 2).max(1) as u64) as u32;
+            let rh = rect.get("height").and_then(|v| v.as_u64()).unwrap_or((h / 2).max(1) as u64) as u32;
+            (rx.min(w), ry.min(h), rx.saturating_add(rw).min(w), ry.saturating_add(rh).min(h))
+        } else {
+            let x0 = w / 4;
+            let y0 = h / 4;
+            (x0, y0, (w * 3 / 4).max(x0 + 1).min(w), (h * 3 / 4).max(y0 + 1).min(h))
+        };
+        let delta_r = input.params.get("fillR").and_then(|v| v.as_u64()).map(|v| v.min(255) as u8);
         for y in my0..my1 {
             for x in mx0..mx1 {
                 let idx = ((y * w + x) as usize) * 4;
-                buf[idx] = buf[idx].saturating_add(24);
-                buf[idx + 1] = buf[idx + 1].saturating_sub(12);
+                if let Some(r) = delta_r {
+                    buf[idx] = r;
+                } else {
+                    buf[idx] = buf[idx].saturating_add(24);
+                    buf[idx + 1] = buf[idx + 1].saturating_sub(12);
+                }
             }
         }
     }
@@ -162,13 +206,67 @@ pub fn transform_rgba_image(
         }
     }
 
-    // 5. Matting (alpha channel): clears alpha on border background pixels while preserving foreground.
-    if input.alpha == Some(true) {
-        for y in 0..h {
-            for x in 0..w {
-                if x == 0 || y == 0 || x + 1 == w || y + 1 == h {
-                    let idx = ((y * w + x) as usize) * 4;
-                    buf[idx + 3] = 0;
+    // 5. Matting (alpha channel): corner-seeded BFS flood-fill removes contiguous background
+    // chroma within tolerance while safeguarding against erasing low-contrast/uniform subjects.
+    if input.alpha == Some(true) && w > 0 && h > 0 {
+        let bg = [buf[0], buf[1], buf[2]];
+        let tol = input
+            .params
+            .get("tolerance")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(28) as i32;
+        let total_px = (w as usize) * (h as usize);
+        let mut visited = vec![false; total_px];
+        let mut mask_bg = vec![false; total_px];
+        let mut removed = 0usize;
+        let mut queue = std::collections::VecDeque::new();
+        for &(sx, sy) in &[(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+            let p = (sy as usize) * (w as usize) + (sx as usize);
+            if !visited[p] {
+                visited[p] = true;
+                queue.push_back((sx, sy));
+            }
+        }
+        while let Some((x, y)) = queue.pop_front() {
+            let p = (y as usize) * (w as usize) + (x as usize);
+            let idx = p * 4;
+            let dr = (buf[idx] as i32 - bg[0] as i32).abs();
+            let dg = (buf[idx + 1] as i32 - bg[1] as i32).abs();
+            let db = (buf[idx + 2] as i32 - bg[2] as i32).abs();
+            if dr <= tol && dg <= tol && db <= tol {
+                mask_bg[p] = true;
+                removed += 1;
+                let neighbors = [
+                    (x.checked_sub(1), Some(y)),
+                    (if x + 1 < w { Some(x + 1) } else { None }, Some(y)),
+                    (Some(x), y.checked_sub(1)),
+                    (Some(x), if y + 1 < h { Some(y + 1) } else { None }),
+                ];
+                for (nx_opt, ny_opt) in neighbors {
+                    if let (Some(nx), Some(ny)) = (nx_opt, ny_opt) {
+                        let np = (ny as usize) * (w as usize) + (nx as usize);
+                        if !visited[np] {
+                            visited[np] = true;
+                            queue.push_back((nx, ny));
+                        }
+                    }
+                }
+            }
+        }
+        if removed < total_px * 9 / 10 {
+            for (p, is_bg) in mask_bg.into_iter().enumerate() {
+                if is_bg {
+                    buf[p * 4 + 3] = 0;
+                }
+            }
+        } else {
+            // Low-contrast / uniform gradient fallback: clear only outer border so subject stays intact
+            for y in 0..h {
+                for x in 0..w {
+                    if x == 0 || y == 0 || x + 1 == w || y + 1 == h {
+                        let idx = ((y * w + x) as usize) * 4;
+                        buf[idx + 3] = 0;
+                    }
                 }
             }
         }
@@ -456,5 +554,33 @@ mod e02 {
         assert_eq!((w2, h2), (8, 8));
         assert_eq!(buf2[3], 0); // border alpha transparent
         assert_eq!(buf2[((4 * 8 + 4) * 4) + 3], 255); // interior opaque
+
+        // 3. Real PNG Sub-filter (filter=1) decoding verification (Q02-10 E02)
+        // Build a 2x1 RGBA PNG with filter byte 1 (Sub): pixel0=(10,20,30,255), diff=(5,10,15,0) -> pixel1=(15,30,45,255)
+        let raw_scanline = vec![1u8, 10, 20, 30, 255, 5, 10, 15, 0];
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut enc, &raw_scanline).unwrap();
+        let compressed = enc.finish().unwrap();
+        let mut png_sub = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let push_chunk = |out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]| {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            let mut h = crc32fast::Hasher::new();
+            h.update(kind);
+            h.update(data);
+            out.extend_from_slice(&h.finalize().to_be_bytes());
+        };
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&2u32.to_be_bytes());
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        push_chunk(&mut png_sub, b"IHDR", &ihdr);
+        push_chunk(&mut png_sub, b"IDAT", &compressed);
+        push_chunk(&mut png_sub, b"IEND", &[]);
+        let (dw, dh, dec) = decode_rgba_png(&png_sub).unwrap();
+        assert_eq!((dw, dh), (2, 1));
+        assert_eq!(&dec[0..4], &[10, 20, 30, 255]);
+        assert_eq!(&dec[4..8], &[15, 30, 45, 255]);
     }
 }

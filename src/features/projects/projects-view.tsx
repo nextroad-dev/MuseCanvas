@@ -1421,9 +1421,21 @@ export function ProjectsView({
                         <ProjectBoardView
                           projectId={detail.project.id}
                           onSendSelectionToAi={(payload) => {
-                            setStatusNote(
-                              `已准备将画布选中的 ${payload.selection.length} 个元素交给 AI（需发送前授权确认）`,
-                            )
+                            const selectedSummary = payload.previewItems
+                              .map((it) => `- [${it.kind}] ${it.label}`)
+                              .join('\n')
+                            void api
+                              .conversationCreate(`画布框选交 AI (${payload.previewItems.length} 项)`)
+                              .then(async (conv) => {
+                                await api.projectMoveConversation(conv.id, detail.project.id)
+                                setStatusNote(
+                                  `已将获准框选的 ${payload.previewItems.length} 项画布元素绑定至项目会话「${conv.title}」：\n${selectedSummary}`,
+                                )
+                                onOpenConversation(conv.id)
+                              })
+                              .catch((e) =>
+                                setStatusNote(e instanceof Error ? e.message : '交 AI 创建会话失败'),
+                              )
                           }}
                         />
                       )}

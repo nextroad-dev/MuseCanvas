@@ -1533,6 +1533,34 @@ export function ArtifactPanel({
         </div>
       )}
 
+      {splitTabs && effectiveTabIds.length >= 2 && (
+        <div
+          aria-label="并排画布次栏"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-tonal/40 px-3 py-1.5 text-2xs text-foreground"
+        >
+          {(() => {
+            const secondaryId = effectiveTabIds.find((id) => id !== activeId) ?? effectiveTabIds[0]
+            const secondary = artifacts.find((a) => a.id === secondaryId)
+            return secondary ? (
+              <>
+                <span className="truncate font-medium">
+                  并排作品：{secondary.title} ({artifactTypeLabel(secondary.type)})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onSelect(secondary.id)}
+                  className={buttonClass('ghost', 'sm')}
+                >
+                  切换至主视图
+                </button>
+              </>
+            ) : (
+              <span className="text-muted-foreground">次栏作品已删除，可点击标签关闭</span>
+            )
+          })()}
+        </div>
+      )}
+
       {branchNotice && (
         <div role="status" className="flex items-center justify-between gap-2 border-b border-border bg-tonal px-3 py-1 text-xs text-foreground">
           <span>{branchNotice}</span>

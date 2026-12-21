@@ -91,26 +91,34 @@ export function ImageArtifactView({
     void api.imageCapabilitiesGet(data.modelId ?? null).then(setCaps)
   }, [data.modelId])
 
+  const [prevPngBase64, setPrevPngBase64] = useState<string | null>(null)
+  const [cropRect, setCropRect] = useState({ x: 0, y: 0, width: 64, height: 64 })
+
   const runEdit = async (patch: {
     maskId?: string
+    crop?: { x: number; y: number; width: number; height: number }
     padding?: { top: number; right: number; bottom: number; left: number }
     scale?: number
     alpha?: boolean
   }) => {
     setBusy(true)
+    setError(null)
     try {
+      if (data.pngBase64) setPrevPngBase64(data.pngBase64)
       const next = await api.imageEditApply({
         conversationId: artifact.conversationId,
         artifactId: artifact.id,
         versionId: artifact.versionId,
         maskId: patch.maskId ?? null,
-        crop: null,
+        crop: patch.crop ?? null,
         padding: patch.padding ?? null,
         scale: patch.scale ?? null,
         alpha: patch.alpha ?? null,
         params: { reusedSeed: data.seed ?? null, ...patch },
       })
       onUpdated?.(next)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '图像编辑失败')
     } finally {
       setBusy(false)
     }
@@ -145,6 +153,23 @@ export function ImageArtifactView({
           </button>
           <button
             type="button"
+            disabled={busy || !caps.crop}
+            onClick={() =>
+              void runEdit({
+                crop: {
+                  x: cropRect.x,
+                  y: cropRect.y,
+                  width: Math.min(cropRect.width, data.width ?? cropRect.width),
+                  height: Math.min(cropRect.height, data.height ?? cropRect.height),
+                },
+              })
+            }
+            className={buttonClass('tonal', 'sm')}
+          >
+            裁剪
+          </button>
+          <button
+            type="button"
             disabled={busy || !caps.upscale}
             onClick={() => void runEdit({ scale: 2 })}
             className={buttonClass('tonal', 'sm')}
@@ -162,16 +187,61 @@ export function ImageArtifactView({
           <button
             type="button"
             onClick={() => setCompareBefore((v) => !v)}
-            className={buttonClass('ghost', 'sm')}
+            className={buttonClass(compareBefore ? 'primary' : 'ghost', 'sm')}
           >
             <SlidersHorizontalIcon className={iconSize.xs} aria-hidden="true" />
-            {compareBefore ? '查看当前' : '前后对比'}
+            {compareBefore ? '退出对比' : '前后对比'}
           </button>
         </div>
       </div>
 
-      <div className="flex min-h-48 flex-1 items-center justify-center rounded-control border border-border bg-tonal/40 p-4">
-        {data.pngBase64 ? (
+      <div className="flex flex-wrap items-center gap-2 text-2xs text-muted-foreground">
+        <span>裁剪区域：</span>
+        <label className="inline-flex items-center gap-1">
+          W
+          <input
+            type="number"
+            min={1}
+            value={cropRect.width}
+            onChange={(e) => setCropRect((r) => ({ ...r, width: Math.max(1, Number(e.target.value) || 1) }))}
+            className="w-14 rounded-control border border-border bg-surface px-1 py-0.5 text-foreground"
+          />
+        </label>
+        <label className="inline-flex items-center gap-1">
+          H
+          <input
+            type="number"
+            min={1}
+            value={cropRect.height}
+            onChange={(e) => setCropRect((r) => ({ ...r, height: Math.max(1, Number(e.target.value) || 1) }))}
+            className="w-14 rounded-control border border-border bg-surface px-1 py-0.5 text-foreground"
+          />
+        </label>
+      </div>
+
+      <div className="flex min-h-48 flex-1 items-center justify-center gap-4 rounded-control border border-border bg-tonal/40 p-4">
+        {compareBefore && prevPngBase64 ? (
+          <div className="grid w-full grid-cols-2 gap-3">
+            <figure className="m-0 flex flex-col items-center gap-1">
+              <figcaption className="text-2xs text-muted-foreground">编辑前</figcaption>
+              <img
+                src={`data:image/png;base64,${prevPngBase64}`}
+                alt="编辑前"
+                className="max-h-64 max-w-full rounded-sm object-contain"
+              />
+            </figure>
+            <figure className="m-0 flex flex-col items-center gap-1">
+              <figcaption className="text-2xs text-foreground">编辑后</figcaption>
+              {data.pngBase64 && (
+                <img
+                  src={`data:image/png;base64,${data.pngBase64}`}
+                  alt="编辑后"
+                  className="max-h-64 max-w-full rounded-sm object-contain"
+                />
+              )}
+            </figure>
+          </div>
+        ) : data.pngBase64 ? (
           <img
             src={`data:image/png;base64,${data.pngBase64}`}
             alt={data.prompt ?? artifact.title}

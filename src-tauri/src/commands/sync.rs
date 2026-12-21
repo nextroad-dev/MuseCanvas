@@ -211,40 +211,93 @@ pub fn sync_enable(
     load_sync_config(&conn)
 }
 
-/// Builds encrypted envelopes ONLY for opted-in project artifact versions & board state.
+/// Builds encrypted envelopes ONLY for opted-in project artifact versions (including disk-backed
+/// large files), dependent project assets, & board state with deterministic object IDs for dedup.
 /// Chat messages, raw sources, private brand materials, memories, logs, credentials, approvals,
 /// and local settings are NEVER included.
 fn collect_encrypted_sync_envelopes(
     conn: &Connection,
+    data_dir: &std::path::Path,
     project_ids: &[String],
     master_key: &[u8; 32],
 ) -> AppResult<Vec<serde_json::Value>> {
+    use sha2::{Digest, Sha256};
+    let stable_object_id = |seed: &str| -> String {
+        let hex = format!("{:x}", Sha256::digest(seed.as_bytes()));
+        format!("obj-{}", &hex[..24])
+    };
     let mut envelopes = Vec::new();
     let now = repo::now_ms();
     for pid in project_ids {
         let mut stmt = conn.prepare(
-            "SELECT a.id, av.id, a.type, a.title, av.content
+            "SELECT a.id, av.id, a.type, a.title, av.content, av.file_path
              FROM artifacts a
              JOIN conversations c ON c.id = a.conversation_id
              JOIN artifact_versions av ON av.id = a.current_version_id
              WHERE c.project_id = ?1 AND c.deleted_at IS NULL",
         )?;
-        let rows: Vec<(String, String, String, String, Option<String>)> = stmt
-            .query_map([pid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+        let rows: Vec<(String, String, String, String, Option<String>, Option<String>)> = stmt
+            .query_map([pid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        for (artifact_id, version_id, kind, title, content) in rows {
+        for (artifact_id, version_id, kind, title, content, file_path) in rows {
+            let resolved_content = if let Some(c) = content {
+                c
+            } else if let Some(rel) = file_path.as_deref() {
+                if !data_dir.as_os_str().is_empty() {
+                    std::fs::read_to_string(data_dir.join(rel)).unwrap_or_default()
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
             let plain = serde_json::to_vec(&json!({
                 "projectId": pid,
                 "artifactId": artifact_id,
                 "versionId": version_id,
                 "type": kind,
                 "title": title,
-                "content": content.unwrap_or_default(),
+                "content": resolved_content,
             }))?;
             let cipher = encrypt_sync_envelope(master_key, &plain)?;
-            let object_id = repo::new_id();
+            let object_id = stable_object_id(&format!("art:{pid}:{artifact_id}:{version_id}"));
             envelopes.push(json!({
                 "objectId": object_id,
+                "ciphertextBase64": base64::engine::general_purpose::STANDARD.encode(&cipher),
+                "byteLength": cipher.len(),
+                "timestamp": now,
+            }));
+        }
+        // Dependent project assets (confirmed only, excluded private brand assets)
+        let mut asset_stmt = conn.prepare(
+            "SELECT a.id, a.sha256, a.original_name, a.mime, a.relative_path
+             FROM project_assets pa
+             JOIN assets a ON a.id = pa.asset_id
+             WHERE pa.project_id = ?1 AND a.confirmed = 1",
+        )?;
+        let asset_rows: Vec<(String, String, String, String, String)> = asset_stmt
+            .query_map([pid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (aid, sha, orig_name, mime, rel) in asset_rows {
+            let data_b64 = if !data_dir.as_os_str().is_empty() {
+                crate::attachments::store::read_object_bytes(data_dir, &rel, &sha)
+                    .ok()
+                    .map(|b| base64::engine::general_purpose::STANDARD.encode(&b))
+            } else {
+                None
+            };
+            let plain = serde_json::to_vec(&json!({
+                "projectId": pid,
+                "kind": "asset",
+                "assetId": aid,
+                "sha256": sha,
+                "originalName": orig_name,
+                "mime": mime,
+                "dataBase64": data_b64,
+            }))?;
+            let cipher = encrypt_sync_envelope(master_key, &plain)?;
+            envelopes.push(json!({
+                "objectId": stable_object_id(&format!("asset:{pid}:{sha}")),
                 "ciphertextBase64": base64::engine::general_purpose::STANDARD.encode(&cipher),
                 "byteLength": cipher.len(),
                 "timestamp": now,
@@ -267,7 +320,7 @@ fn collect_encrypted_sync_envelopes(
             }))?;
             let cipher = encrypt_sync_envelope(master_key, &plain)?;
             envelopes.push(json!({
-                "objectId": repo::new_id(),
+                "objectId": stable_object_id(&format!("board:{pid}")),
                 "ciphertextBase64": base64::engine::general_purpose::STANDARD.encode(&cipher),
                 "byteLength": cipher.len(),
                 "timestamp": now,
@@ -277,13 +330,14 @@ fn collect_encrypted_sync_envelopes(
     Ok(envelopes)
 }
 
-/// Performs real client-side E2E encrypted HTTP push against the configured sync endpoint.
+/// Performs real client-side E2E encrypted HTTP push against the configured sync endpoint (no redirects).
 pub async fn sync_run_once_http(
     endpoint: &str,
     prev_cursor: &str,
     envelopes: Vec<serde_json::Value>,
 ) -> AppResult<(String, Vec<SyncConflictEntry>, u64)> {
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| AppError::internal(format!("创建同步 HTTP 客户端失败：{e}")))?;
@@ -389,14 +443,26 @@ pub async fn sync_run_once(state: State<'_, AppState>) -> AppResult<SyncState> {
             )
             .optional()?
             .unwrap_or_default();
-        let envelopes = collect_encrypted_sync_envelopes(&conn, &cfg.project_ids, &master_key)?;
+        let envelopes = collect_encrypted_sync_envelopes(&conn, &state.data_dir, &cfg.project_ids, &master_key)?;
         (endpoint, prev_cursor, envelopes, tombstones)
     };
 
     let (next_cursor, conflicts, synced_objects) =
         sync_run_once_http(&endpoint, &prev_cursor, envelopes).await?;
 
+    // Pull & decrypt any remote encrypted objects from endpoint, preserving local conflict copies
+    // whenever a pulled object targets an artifact modified locally (F08 bidirectional sync).
+    let pulled_objects = sync_pull_remote_objects_http(&endpoint, &prev_cursor).await.unwrap_or_default();
     let conn = lock_db(&state)?;
+    if !pulled_objects.is_empty() {
+        if let Ok(Some(key_b64)) = state.creds.get(CRED_SYNC_KEY) {
+            if let Ok(key_bytes) = base64::engine::general_purpose::STANDARD.decode(key_b64.trim()) {
+                if let Ok(master_key) = <[u8; 32]>::try_from(key_bytes.as_slice()) {
+                    let _ = apply_pulled_sync_objects(&conn, &state.data_dir, &master_key, &pulled_objects);
+                }
+            }
+        }
+    }
     let now = repo::now_ms();
     conn.execute(
         "INSERT INTO sync_cursors (endpoint, cursor, updated_at)
@@ -414,6 +480,95 @@ pub async fn sync_run_once(state: State<'_, AppState>) -> AppResult<SyncState> {
     })
 }
 
+/// Pulls encrypted remote envelopes since `cursor` (`GET /v1/sync/pull?cursor=...`), no redirects.
+pub async fn sync_pull_remote_objects_http(
+    endpoint: &str,
+    cursor: &str,
+) -> AppResult<Vec<serde_json::Value>> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| AppError::internal(format!("创建拉取 HTTP 客户端失败：{e}")))?;
+    let url = format!(
+        "{}/v1/sync/pull?cursor={}",
+        endpoint.trim_end_matches('/'),
+        url::form_urlencoded::byte_serialize(cursor.as_bytes()).collect::<String>()
+    );
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| AppError::internal(format!("拉取同步数据失败：{e}")))?;
+    if !resp.status().is_success() {
+        return Ok(Vec::new());
+    }
+    let body: serde_json::Value = resp.json().await.unwrap_or_else(|_| json!({}));
+    Ok(body
+        .get("objects")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default())
+}
+
+/// Decrypts pulled encrypted sync objects and preserves both local and remote versions
+/// as a conflict branch copy whenever an artifact already exists locally with different content.
+pub fn apply_pulled_sync_objects(
+    conn: &Connection,
+    data_dir: &std::path::Path,
+    master_key: &[u8; 32],
+    objects: &[serde_json::Value],
+) -> AppResult<u64> {
+    let mut applied = 0u64;
+    for obj in objects {
+        let Some(cipher_b64) = obj.get("ciphertextBase64").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let cipher = base64::engine::general_purpose::STANDARD
+            .decode(cipher_b64)
+            .map_err(|_| AppError::invalid("远端同步密文 Base64 无效"))?;
+        let plain = decrypt_sync_envelope(master_key, &cipher)?;
+        let val: serde_json::Value = serde_json::from_slice(&plain)
+            .map_err(|_| AppError::invalid("远端同步明文 JSON 无效"))?;
+        if let (Some(art_id), Some(remote_content)) = (
+            val.get("artifactId").and_then(|v| v.as_str()),
+            val.get("content").and_then(|v| v.as_str()),
+        ) {
+            if let Ok(local_cur) = conn.query_row(
+                "SELECT conversation_id, current_version_id FROM artifacts WHERE id = ?1",
+                [art_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            ) {
+                if let Some(base_vid) = local_cur.1 {
+                    let existing = repo::artifact::read_scoped(
+                        conn,
+                        data_dir,
+                        &local_cur.0,
+                        art_id,
+                        Some(&base_vid),
+                    )?;
+                    if existing.content != remote_content {
+                        // Preserve BOTH versions by creating a conflict branch copy
+                        let _ = repo::artifact::create_branch(
+                            conn,
+                            data_dir,
+                            &local_cur.0,
+                            art_id,
+                            &base_vid,
+                            Some("同步冲突副本（保留双版）"),
+                            remote_content,
+                            None,
+                            "user",
+                        )?;
+                        applied += 1;
+                    }
+                }
+            }
+        }
+    }
+    Ok(applied)
+}
+
 #[tauri::command]
 pub fn sync_disable_and_revoke(state: State<'_, AppState>) -> AppResult<SyncConfig> {
     let conn = lock_db(&state)?;
@@ -424,9 +579,10 @@ pub fn sync_disable_and_revoke(state: State<'_, AppState>) -> AppResult<SyncConf
     load_sync_config(&conn)
 }
 
-/// Calls remote endpoint `DELETE /v1/sync/objects/{object_id}` to verify a deletion receipt.
+/// Calls remote endpoint `DELETE /v1/sync/objects/{object_id}` to verify a deletion receipt (no redirects).
 pub async fn request_remote_delete_receipt(endpoint: &str, object_id: &str) -> Option<String> {
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .build()
         .ok()?;
@@ -656,7 +812,7 @@ mod f08 {
         // 2. Online E2E push -> server receives ONLY AES-256-GCM ciphertext (zero plaintext leakage!)
         crate::repo::settings::set_strict_offline(&conn, false).unwrap();
         let master_key = [77u8; 32];
-        let envelopes = collect_encrypted_sync_envelopes(&conn, &[proj.id.clone()], &master_key).unwrap();
+        let envelopes = collect_encrypted_sync_envelopes(&conn, std::path::Path::new(""), &[proj.id.clone()], &master_key).unwrap();
         assert_eq!(envelopes.len(), 1);
         let (cursor, conflicts, accepted) = sync_run_once_http(&ep, "", envelopes).await.unwrap();
         assert_eq!(cursor, "cur-1");

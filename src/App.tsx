@@ -16,7 +16,7 @@ import {
 import { sanitizeArtifact } from '@/features/artifact/sanitize'
 import { ArchivedView } from '@/features/archive/archived-view'
 import { ChatPane } from '@/features/chat/chat-pane'
-import { CommandPalette, type CommandPaletteAction } from '@/features/commands/command-palette'
+import { CommandPalette, formatKeyEventChord, type CommandPaletteAction } from '@/features/commands/command-palette'
 import { LibraryView } from '@/features/library/library-view'
 import { SearchView } from '@/features/library/search-view'
 import { ProjectsView } from '@/features/projects/projects-view'
@@ -35,6 +35,7 @@ import type {
   ArtifactExportInput,
   ArtifactSummary,
   ArtifactVersion,
+  ShortcutBinding,
   SourceBindingView,
 } from '@/lib/contract'
 import {
@@ -237,13 +238,52 @@ export function App() {
     return () => window.removeEventListener('storage', onStorage)
   }, [])
 
+  const [shortcutBindings, setShortcutBindings] = useState<ShortcutBinding[]>([])
+
+  useEffect(() => {
+    void api.shortcutBindingsGet().then(setShortcutBindings).catch(() => {})
+    const onUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<ShortcutBinding[]>).detail
+      if (Array.isArray(detail)) setShortcutBindings(detail)
+    }
+    window.addEventListener('muse:shortcuts-updated', onUpdated)
+    return () => window.removeEventListener('muse:shortcuts-updated', onUpdated)
+  }, [])
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return
-      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k') {
+      const chord = formatKeyEventChord(e)
+      const paletteBinding = shortcutBindings.find((b) => b.commandId === 'command.palette')
+      const paletteChord = (paletteBinding?.chord || 'Mod+K').toLowerCase()
+      if (chord && chord.toLowerCase() === paletteChord) {
         e.preventDefault()
         setCommandPaletteOpen((v) => !v)
         return
+      }
+      if (chord) {
+        const matched = shortcutBindings.find(
+          (b) => b.commandId !== 'command.palette' && b.chord.toLowerCase() === chord.toLowerCase(),
+        )
+        if (matched) {
+          e.preventDefault()
+          if (matched.commandId === 'view.focus') {
+            setFocusMode((v) => {
+              const next = !v
+              setViewMode(next ? 'focus' : 'normal')
+              return next
+            })
+            return
+          }
+          if (matched.commandId === 'view.fullscreen') {
+            setViewMode((v) => (v === 'fullscreen' ? (focusMode ? 'focus' : 'normal') : 'fullscreen'))
+            return
+          }
+          if (matched.commandId === 'chat.new') {
+            void newConversation()
+            return
+          }
+        }
       }
       if (e.key === 'Escape' && !commandPaletteOpen) {
         if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return
@@ -259,7 +299,7 @@ export function App() {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [commandPaletteOpen, focusMode, viewMode])
+  }, [commandPaletteOpen, focusMode, shortcutBindings, viewMode])
   const [isResizing, setIsResizing] = useState(false)
   const [artifactUi, setArtifactUi] = useState<ArtifactUiState>(loadArtifactUi)
   const [unreadUpdates, setUnreadUpdates] = useState<Record<string, boolean>>({})

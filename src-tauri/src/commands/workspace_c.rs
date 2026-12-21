@@ -10,7 +10,7 @@ use crate::contract::{
 };
 use crate::repo;
 use crate::AppState;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use tauri::State;
 
 #[tauri::command]
@@ -188,15 +188,15 @@ pub fn artifact_region_annotations_batch(
     Ok(created)
 }
 
-#[tauri::command]
-pub fn artifact_proposal_resolve_batch(
-    state: State<'_, AppState>,
-    input: ArtifactProposalBatchDecisionInput,
+pub(crate) fn artifact_proposal_resolve_batch_inner(
+    conn: &rusqlite::Connection,
+    data_dir: &std::path::Path,
+    input: &ArtifactProposalBatchDecisionInput,
 ) -> AppResult<ArtifactProposalBatchDecisionResult> {
-    let conn = lock_db(&state)?;
+    let tx = conn.unchecked_transaction()?;
     let current = repo::artifact::read_scoped(
-        &conn,
-        &state.data_dir,
+        &tx,
+        data_dir,
         &input.conversation_id,
         &input.artifact_id,
         None,
@@ -209,6 +209,8 @@ pub fn artifact_proposal_resolve_batch(
     let mut accepted_ids = Vec::new();
     let mut rejected_ids = Vec::new();
     let mut kept_ids = Vec::new();
+    let mut working_content = current.content.clone();
+    let mut working_version_id = current.version_id.clone();
     let mut applied_version_id = None;
 
     for entry in &input.decisions {
@@ -220,22 +222,59 @@ pub fn artifact_proposal_resolve_batch(
         }
         match entry.decision.trim().to_ascii_lowercase().as_str() {
             "accept" => {
-                let (doc, _, _) = repo::artifact::proposal_apply_with_hook(
-                    &conn,
-                    &state.data_dir,
-                    &input.conversation_id,
-                    &entry.proposal_id,
-                    |_tx, _a, _f, _t, _c| Ok(()),
+                // Apply proposal atomically inside the shared transaction, chaining onto the latest
+                // content/version when multiple proposals are accepted in one batch (C03 / Q02-10).
+                let row: Option<(String, String, Option<String>)> = tx
+                    .query_row(
+                        "SELECT status, proposed_content, summary FROM artifact_edit_proposals
+                         WHERE id = ?1 AND artifact_id = ?2 AND conversation_id = ?3",
+                        params![entry.proposal_id, input.artifact_id, input.conversation_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+                let (status, proposed_content, summary) =
+                    row.ok_or_else(|| AppError::not_found(format!("提案 {} 不存在", entry.proposal_id)))?;
+                if status != "pending" {
+                    return Err(AppError::invalid(format!("提案 {} 非待处理状态，无法接受", entry.proposal_id)));
+                }
+                let next_content = if proposed_content.trim().is_empty() {
+                    working_content.clone()
+                } else {
+                    proposed_content
+                };
+                let doc = repo::artifact::update_with_options(
+                    &tx,
+                    data_dir,
+                    &input.artifact_id,
+                    &working_version_id,
+                    &next_content,
+                    None,
+                    "user",
+                    summary.as_deref().or(Some("批量接受修改提案")),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
                 )?;
+                tx.execute(
+                    "UPDATE artifact_edit_proposals SET status = 'applied', applied_version_id = ?1, resolved_at = ?2 WHERE id = ?3",
+                    params![doc.version_id, repo::now_ms(), entry.proposal_id],
+                )?;
+                working_content = doc.content;
+                working_version_id = doc.version_id.clone();
                 applied_version_id = Some(doc.version_id);
                 accepted_ids.push(entry.proposal_id.clone());
             }
             "reject" => {
-                let _ = repo::artifact::proposal_reject(
-                    &conn,
-                    &input.conversation_id,
-                    &entry.proposal_id,
+                let affected = tx.execute(
+                    "UPDATE artifact_edit_proposals SET status = 'rejected', resolved_at = ?1
+                     WHERE id = ?2 AND conversation_id = ?3 AND status = 'pending'",
+                    params![repo::now_ms(), entry.proposal_id, input.conversation_id],
                 )?;
+                if affected == 0 {
+                    return Err(AppError::invalid(format!("提案 {} 不存在或已被处理", entry.proposal_id)));
+                }
                 rejected_ids.push(entry.proposal_id.clone());
             }
             "keep" => {
@@ -247,12 +286,22 @@ pub fn artifact_proposal_resolve_batch(
         }
     }
 
+    tx.commit()?;
     Ok(ArtifactProposalBatchDecisionResult {
         applied_version_id,
         accepted_ids,
         rejected_ids,
         kept_ids,
     })
+}
+
+#[tauri::command]
+pub fn artifact_proposal_resolve_batch(
+    state: State<'_, AppState>,
+    input: ArtifactProposalBatchDecisionInput,
+) -> AppResult<ArtifactProposalBatchDecisionResult> {
+    let conn = lock_db(&state)?;
+    artifact_proposal_resolve_batch_inner(&conn, &state.data_dir, &input)
 }
 
 #[tauri::command]

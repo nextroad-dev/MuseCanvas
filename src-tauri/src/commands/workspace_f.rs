@@ -263,8 +263,8 @@ pub fn update_selected_dependencies_inner(
     for target_id in &impact.affected_ids {
         if !selected.contains(target_id.as_str()) {
             conn.execute(
-                "UPDATE artifact_dependencies SET stale = 1 WHERE target_artifact_id = ?1",
-                [target_id],
+                "UPDATE artifact_dependencies SET stale = 1 WHERE source_artifact_id = ?1 AND target_artifact_id = ?2",
+                params![&input.artifact_id, target_id],
             )?;
             stale_ids.push(target_id.clone());
             continue;
@@ -284,8 +284,8 @@ pub fn update_selected_dependencies_inner(
         if !target_ok {
             // Target artifact missing or unwriteable: preserve old pinned_version_id and mark stale.
             conn.execute(
-                "UPDATE artifact_dependencies SET stale = 1 WHERE target_artifact_id = ?1",
-                [target_id],
+                "UPDATE artifact_dependencies SET stale = 1 WHERE source_artifact_id = ?1 AND target_artifact_id = ?2",
+                params![&input.artifact_id, target_id],
             )?;
             preserved_old_pointers.push(target_id.clone());
             continue;
@@ -293,9 +293,13 @@ pub fn update_selected_dependencies_inner(
         conn.execute(
             "UPDATE artifact_dependencies
              SET pinned_version_id = ?1, stale = 0
-             WHERE target_artifact_id = ?2",
-            params![input.to_version, target_id],
+             WHERE source_artifact_id = ?2 AND target_artifact_id = ?3",
+            params![input.to_version, &input.artifact_id, target_id],
         )?;
+        let _ = conn.execute(
+            "UPDATE artifacts SET updated_at = ?1 WHERE id = ?2",
+            params![repo::now_ms(), target_id],
+        );
         updated_ids.push(target_id.clone());
     }
 
@@ -756,6 +760,52 @@ pub fn validate_declarative_custom_type(def: &CustomArtifactTypeDefinition) -> A
         return Err(AppError::invalid(
             "自定义作品类型键仅允许小写字母、数字、下划线或短横线",
         ));
+    }
+    // Strict whitelist declarative schema validation (F07 / Q02-10)
+    let obj = def
+        .renderer
+        .as_object()
+        .ok_or_else(|| AppError::invalid("自定义作品渲染声明必须为 JSON 对象"))?;
+    const ALLOWED_KEYS: &[&str] = &[
+        "layout",
+        "fields",
+        "theme",
+        "cardStyle",
+        "columns",
+        "sections",
+        "titleField",
+        "subtitleField",
+    ];
+    for (k, v) in obj {
+        if !ALLOWED_KEYS.contains(&k.as_str()) {
+            return Err(AppError::invalid(format!(
+                "自定义作品类型仅允许声明式白名单字段，已拒绝未知或可执行字段 ({k})"
+            )));
+        }
+        if k == "layout" {
+            let layout = v
+                .as_str()
+                .ok_or_else(|| AppError::invalid("layout 必须为字符串"))?;
+            if !matches!(layout, "card" | "list" | "table" | "grid" | "stack" | "kanban") {
+                return Err(AppError::invalid(format!("不支持的声明式布局类型：{layout}")));
+            }
+        }
+        if k == "fields" {
+            let arr = v
+                .as_array()
+                .ok_or_else(|| AppError::invalid("fields 必须为字段名称数组"))?;
+            for f in arr {
+                let name = f
+                    .as_str()
+                    .ok_or_else(|| AppError::invalid("fields 元素必须为字符串"))?;
+                if name.is_empty()
+                    || name.len() > 48
+                    || name.chars().any(|c| matches!(c, '<' | '>' | '(' | ')' | '{' | '}' | '"' | '\'' | ';' | '=' | '`'))
+                {
+                    return Err(AppError::invalid(format!("字段名「{name}」包含非法字符")));
+                }
+            }
+        }
     }
     let raw = serde_json::to_string(&def.renderer)?.to_ascii_lowercase();
     for forbidden in ["<script", "javascript:", "eval(", "function(", "onclick", "onerror", "new function"] {

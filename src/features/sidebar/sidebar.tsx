@@ -109,10 +109,19 @@ export function Sidebar({
     if (trashOpen) refreshTrashList()
   }, [trashOpen, refreshTrashList])
 
+  const [newFilterProjectId, setNewFilterProjectId] = useState('')
+  const [newFilterTag, setNewFilterTag] = useState('')
+
   const filteredConversations = activeSmartFilter
     ? activeConversations.filter((c) => {
-        const ast = activeSmartFilter.filterAst as { projectId?: string; query?: string }
+        const ast = activeSmartFilter.filterAst as {
+          projectId?: string
+          tag?: string
+          query?: string
+          favoriteOnly?: boolean
+        }
         if (ast.projectId && c.projectId !== ast.projectId) return false
+        if (ast.tag && !(c.tags ?? []).includes(ast.tag)) return false
         if (ast.query && !c.title.toLowerCase().includes(ast.query.toLowerCase())) return false
         return true
       })
@@ -121,11 +130,18 @@ export function Sidebar({
   const handleSaveSmartFilter = useCallback(async () => {
     const name = newFilterName.trim()
     if (!name) return
-    const saved = await api.smartFilterSave(name, { favoriteOnly: true })
+    const ast: Record<string, unknown> = {
+      favoriteOnly: true,
+      ...(newFilterProjectId ? { projectId: newFilterProjectId } : {}),
+      ...(newFilterTag.trim() ? { tag: newFilterTag.trim() } : {}),
+    }
+    const saved = await api.smartFilterSave(name, ast, newFilterProjectId || null)
     setSmartFilters((prev) => [saved, ...prev.filter((f) => f.id !== saved.id)])
     setActiveSmartFilterId(saved.id)
     setNewFilterName('')
-  }, [newFilterName])
+    setNewFilterTag('')
+    setNewFilterProjectId('')
+  }, [newFilterName, newFilterProjectId, newFilterTag])
 
   const runBatchAction = useCallback(
     async (action: 'archive' | 'unarchive' | 'move' | 'tag' | 'export', target: string | null = null) => {
@@ -296,22 +312,47 @@ export function Sidebar({
                 回收站 ({trashedConversations.length})
               </button>
             </div>
-            <div className="flex items-center gap-1">
-              <input
-                type="text"
-                value={newFilterName}
-                onChange={(e) => setNewFilterName(e.target.value)}
-                placeholder="保存智能筛选…"
-                aria-label="智能筛选名称"
-                className="min-w-0 flex-1 rounded-control border border-border bg-surface px-2 py-1 text-xs text-foreground"
-              />
-              <button
-                type="button"
-                onClick={() => void handleSaveSmartFilter()}
-                className={buttonClass('tonal', 'sm')}
-              >
-                存筛选
-              </button>
+            <div className="flex flex-col gap-1">
+              <div className="flex items-center gap-1">
+                <input
+                  type="text"
+                  value={newFilterName}
+                  onChange={(e) => setNewFilterName(e.target.value)}
+                  placeholder="保存智能筛选…"
+                  aria-label="智能筛选名称"
+                  className="min-w-0 flex-1 rounded-control border border-border bg-surface px-2 py-1 text-xs text-foreground"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleSaveSmartFilter()}
+                  className={buttonClass('tonal', 'sm')}
+                >
+                  存筛选
+                </button>
+              </div>
+              <div className="flex items-center gap-1">
+                <select
+                  aria-label="筛选所属项目"
+                  value={newFilterProjectId}
+                  onChange={(e) => setNewFilterProjectId(e.target.value)}
+                  className="min-w-0 flex-1 rounded-control border border-border bg-surface px-1.5 py-0.5 text-2xs text-foreground"
+                >
+                  <option value="">全部项目</option>
+                  {projects.map((p) => (
+                    <option key={p.project.id} value={p.project.id}>
+                      {p.project.name}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  value={newFilterTag}
+                  onChange={(e) => setNewFilterTag(e.target.value)}
+                  placeholder="标签交集"
+                  aria-label="智能筛选标签"
+                  className="w-20 rounded-control border border-border bg-surface px-1.5 py-0.5 text-2xs text-foreground"
+                />
+              </div>
             </div>
             {smartFilters.length > 0 && (
               <div className="flex flex-wrap gap-1">

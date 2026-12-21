@@ -48,22 +48,52 @@ pub fn report_storage_usage(conn: &Connection) -> AppResult<Vec<StorageBlobEntry
     Ok(by_hash.into_values().collect())
 }
 
+/// Collects all asset IDs currently referenced by project brand profiles (`project_brands.asset_ids_json`).
+fn collect_brand_referenced_assets(conn: &Connection) -> std::collections::HashSet<String> {
+    let mut set = std::collections::HashSet::new();
+    if let Ok(mut stmt) = conn.prepare("SELECT asset_ids_json FROM project_brands") {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+            for raw in rows.flatten() {
+                if let Ok(ids) = serde_json::from_str::<Vec<String>>(&raw) {
+                    for id in ids {
+                        set.insert(id);
+                    }
+                }
+            }
+        }
+    }
+    set
+}
+
 /// Scans zero-reference assets (quarantine stage) and computes exact reclaimable bytes without deleting yet.
+/// Protects assets referenced by `project_assets`, `message_assets` (including trashed/history conversations),
+/// `source_snapshots`, `project_brands`, and `message_mentions` (B04 & F04).
 pub fn preview_storage_cleanup(conn: &Connection) -> AppResult<StorageCleanupPreview> {
+    let brand_refs = collect_brand_referenced_assets(conn);
     let mut stmt = conn.prepare(
-        "SELECT sha256, size_bytes FROM assets
+        "SELECT id, sha256, size_bytes FROM assets
          WHERE ref_count = 0
            AND NOT EXISTS (SELECT 1 FROM project_assets pa WHERE pa.asset_id = assets.id)
            AND NOT EXISTS (SELECT 1 FROM message_assets ma WHERE ma.asset_id = assets.id)
-           AND NOT EXISTS (SELECT 1 FROM source_snapshots ss WHERE ss.asset_id = assets.id)",
+           AND NOT EXISTS (SELECT 1 FROM source_snapshots ss WHERE ss.asset_id = assets.id)
+           AND NOT EXISTS (SELECT 1 FROM message_mentions mm WHERE mm.kind = 'file' AND mm.target_id = assets.id)",
     )?;
-    let unreferenced: Vec<(String, u64)> = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64)))?
+    let unreferenced: Vec<(String, String, u64)> = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?.max(0) as u64,
+            ))
+        })?
         .collect::<rusqlite::Result<_>>()?;
 
     let mut hashes = Vec::new();
     let mut bytes = 0u64;
-    for (h, sz) in unreferenced {
+    for (aid, h, sz) in unreferenced {
+        if brand_refs.contains(&aid) {
+            continue;
+        }
         if !hashes.contains(&h) {
             hashes.push(h);
             bytes = bytes.saturating_add(sz);

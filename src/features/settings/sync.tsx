@@ -1,17 +1,18 @@
 /**
  * Opt-in client-side E2E encrypted cross-device sync panel (F08).
  * Disabled by default (zero uploads); requires explicit HTTPS endpoint, device pairing,
- * per-project scope preview, strict offline pause, dual-version conflict preservation,
- * and confirmed remote deletion with receipt verification.
+ * explicit per-project checkboxes (default none selected), per-project scope preview,
+ * strict offline pause, dual-version conflict preservation, and confirmed remote deletion.
  */
 import { useEffect, useState } from 'react'
 import { CheckIcon, ShieldCheckIcon, WarningCircleIcon, XIcon } from '@/components/icons/muse'
 import { buttonClass } from '@/components/ui/button'
 import { iconSize } from '@/components/ui/size'
 import { api } from '@/lib/backend'
-import type { SyncConfig, SyncScopePreview, SyncState } from '@/lib/contract'
+import type { ProjectSummary, SyncConfig, SyncScopePreview, SyncState } from '@/lib/contract'
 
 export function CrossDeviceSyncPanel() {
+  const [projects, setProjects] = useState<ProjectSummary[]>([])
   const [config, setConfig] = useState<SyncConfig>({
     enabled: false,
     endpoint: null,
@@ -33,12 +34,29 @@ export function CrossDeviceSyncPanel() {
       setEndpoint(cfg.endpoint ?? '')
       setDeviceId(cfg.pairedDeviceId ?? '')
     })
+    void api
+      .projectList()
+      .then(setProjects)
+      .catch(() => {})
   }, [])
+
+  const toggleProject = (projectId: string, checked: boolean) => {
+    setConfig((prev) => ({
+      ...prev,
+      projectIds: checked
+        ? Array.from(new Set([...prev.projectIds, projectId]))
+        : prev.projectIds.filter((id) => id !== projectId),
+    }))
+  }
 
   const handlePreviewScope = async () => {
     setError(null)
+    const targetProjectId = config.projectIds[0]
+    if (!targetProjectId) {
+      setError('请先勾选至少一个要同步的项目后再预览同步清单')
+      return
+    }
     try {
-      const targetProjectId = config.projectIds[0] ?? 'default'
       const preview = await api.syncPreviewScope(targetProjectId, [], true)
       setScopePreview(preview)
     } catch (e) {
@@ -48,10 +66,14 @@ export function CrossDeviceSyncPanel() {
 
   const handleConfirmRemoteDelete = async () => {
     if (!deleteObjectId.trim()) return
+    const targetProjectId = config.projectIds[0]
+    if (!targetProjectId) {
+      setError('请先勾选对应同步项目再执行远端删除确认')
+      return
+    }
     setError(null)
     setDeleteNotice(null)
     try {
-      const targetProjectId = config.projectIds[0] ?? 'default'
       const res = await api.syncConfirmRemoteDelete(
         targetProjectId,
         deleteObjectId.trim(),
@@ -70,6 +92,10 @@ export function CrossDeviceSyncPanel() {
 
   const handleEnable = async () => {
     setError(null)
+    if (config.projectIds.length === 0) {
+      setError('默认不选任何项目，请先勾选至少一个项目后再启用同步')
+      return
+    }
     try {
       const next = await api.syncEnable(endpoint, config.projectIds, deviceId)
       setConfig(next)
@@ -121,6 +147,31 @@ export function CrossDeviceSyncPanel() {
         </div>
       )}
 
+      <div className="flex flex-col gap-1.5 rounded-control border border-border/70 bg-tonal/30 p-2.5">
+        <span className="font-medium text-foreground">
+          选择要同步的项目（默认不选，已选 {config.projectIds.length} 个）
+        </span>
+        {projects.length === 0 ? (
+          <span className="text-muted-foreground">当前工作区暂无可同步项目，请先在「项目」中创建项目。</span>
+        ) : (
+          <div className="flex flex-wrap gap-2">
+            {projects.map((p) => {
+              const checked = config.projectIds.includes(p.project.id)
+              return (
+                <label key={p.project.id} className="inline-flex items-center gap-1.5 rounded-sm bg-surface px-2 py-1 text-foreground">
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={(e) => toggleProject(p.project.id, e.target.checked)}
+                  />
+                  {p.project.name}
+                </label>
+              )
+            })}
+          </div>
+        )}
+      </div>
+
       <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
         <input
           type="url"
@@ -139,10 +190,20 @@ export function CrossDeviceSyncPanel() {
       </div>
 
       <div className="flex flex-wrap items-center gap-2">
-        <button type="button" onClick={() => void handlePreviewScope()} className={buttonClass('tonal', 'sm')}>
+        <button
+          type="button"
+          disabled={config.projectIds.length === 0}
+          onClick={() => void handlePreviewScope()}
+          className={buttonClass('tonal', 'sm')}
+        >
           预览同步清单
         </button>
-        <button type="button" onClick={() => void handleEnable()} className={buttonClass('primary', 'sm')}>
+        <button
+          type="button"
+          disabled={config.projectIds.length === 0}
+          onClick={() => void handleEnable()}
+          className={buttonClass('primary', 'sm')}
+        >
           <CheckIcon className={iconSize.xs} aria-hidden="true" />
           {config.enabled ? '更新同步配置' : '启用加密同步'}
         </button>
@@ -181,15 +242,18 @@ export function CrossDeviceSyncPanel() {
           确认远端删除
         </button>
       </div>
+
       {deleteNotice && (
-        <div role="status" className="rounded-control bg-tonal/60 px-2.5 py-1.5 text-muted-foreground">
+        <div role="status" className="rounded-control bg-tonal/50 px-2.5 py-1.5 text-muted-foreground">
           {deleteNotice}
         </div>
       )}
 
       {state && (
-        <div className="rounded-control bg-tonal/60 p-2 text-muted-foreground">
-          游标：{state.cursor} · 离线暂停：{state.pausedOffline ? '是' : '否'} · 冲突双版保留：{state.conflicts.length} · 远端删除墓碑：{state.tombstones.length}
+        <div role="status" className="rounded-control bg-tonal/50 px-2.5 py-1.5 text-muted-foreground">
+          {state.pausedOffline
+            ? '严格离线模式已开启：同步已自动暂停（零外连）'
+            : `同步游标：${state.cursor} · 冲突保留双版：${state.conflicts.length} · 已同步对象：${state.syncedObjects}`}
         </div>
       )}
     </section>

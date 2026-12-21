@@ -205,6 +205,9 @@ function ManagedHtmlArtifactPreview({
   onRetryPreview?: () => void
   onViewSource?: () => void
 }) {
+  const [pane, setPane] = useState<PreviewPaneState>(() =>
+    createPreviewPaneState('main-pane', 'desktop', 'system'),
+  )
   const isContentPhase = managedPreview.phase === 'list' || managedPreview.phase === 'content'
   // Read retained preview URL and identity from the controller snapshot so source-mode
   // round-trips never lose the already-displayed version or pass the pending version's identity.
@@ -216,9 +219,55 @@ function ManagedHtmlArtifactPreview({
   const showStatus = !isContentPhase && (managedPreview.stage === 'loading' || managedPreview.stage === 'slow')
   const isSlow = managedPreview.stage === 'slow'
   const showRetry = isSlow || !managedPreview.retryDisabled
+  const isConstrained = pane.width !== 1280 || pane.height !== 800
 
   return (
-    <div className="flex h-full flex-col bg-surface">
+    <div
+      className="flex h-full flex-col bg-surface"
+      data-preview-pane={pane.paneId}
+      data-preview-theme={pane.theme}
+    >
+      <div
+        role="toolbar"
+        aria-label="HTML 预览视口与独立主题控制"
+        className="flex flex-wrap items-center justify-between gap-1.5 border-b border-border bg-tonal/40 px-2.5 py-1 text-2xs"
+      >
+        <div className="flex flex-wrap items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setPane((p) => createPreviewPaneState(p.paneId, 'desktop', p.theme))}
+            className={buttonClass(!isConstrained ? 'primary' : 'ghost', 'sm')}
+          >
+            桌面
+          </button>
+          <button
+            type="button"
+            onClick={() => setPane((p) => createPreviewPaneState(p.paneId, 'mobile', p.theme))}
+            className={buttonClass(isConstrained ? 'primary' : 'ghost', 'sm')}
+          >
+            手机 390×844
+          </button>
+          <button
+            type="button"
+            onClick={() => setPane((p) => ({ ...p, ...rotateViewport(p) }))}
+            className={buttonClass('ghost', 'sm')}
+          >
+            旋转 ({pane.width}×{pane.height})
+          </button>
+        </div>
+        <div className="flex items-center gap-1">
+          {(['system', 'light', 'dark'] as const).map((t) => (
+            <button
+              key={t}
+              type="button"
+              onClick={() => setPane((p) => ({ ...p, theme: t }))}
+              className={buttonClass(pane.theme === t ? 'primary' : 'ghost', 'sm')}
+            >
+              {t === 'system' ? '默认主题' : t === 'light' ? '独立浅色' : '独立深色'}
+            </button>
+          ))}
+        </div>
+      </div>
       {showStatus && (
         <PreviewStatusBanner
           slow={isSlow}
@@ -255,20 +304,31 @@ function ManagedHtmlArtifactPreview({
           </div>
         </div>
       ) : effectiveSrc || effectiveSrcDoc ? (
-        <iframe
-          key={attemptKey}
-          title={title}
-          sandbox={HTML_PREVIEW_SANDBOX}
-          referrerPolicy="no-referrer"
-          src={effectiveSrc ?? undefined}
-          srcDoc={effectiveSrc ? undefined : (effectiveSrcDoc ?? undefined)}
-          onLoad={() => {
-            if (effectiveIdentity) {
-              managedPreview.onIframeLoad(effectiveIdentity)
+        <div className="flex min-h-0 flex-1 items-start justify-center overflow-auto bg-canvas/40 p-2">
+          <iframe
+            key={attemptKey}
+            title={title}
+            sandbox={HTML_PREVIEW_SANDBOX}
+            referrerPolicy="no-referrer"
+            src={effectiveSrc ?? undefined}
+            srcDoc={effectiveSrc ? undefined : (effectiveSrcDoc ?? undefined)}
+            style={
+              isConstrained
+                ? { width: `${pane.width}px`, height: `${pane.height}px` }
+                : undefined
             }
-          }}
-          className="min-h-0 w-full flex-1 border-0 bg-surface"
-        />
+            onLoad={() => {
+              if (effectiveIdentity) {
+                managedPreview.onIframeLoad(effectiveIdentity)
+              }
+            }}
+            className={
+              isConstrained
+                ? 'shrink-0 rounded-control border border-border bg-surface shadow-soft'
+                : 'h-full min-h-0 w-full flex-1 border-0 bg-surface'
+            }
+          />
+        </div>
       ) : (
         <div className="min-h-0 flex-1" aria-busy="true" />
       )}

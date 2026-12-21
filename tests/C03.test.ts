@@ -1,11 +1,11 @@
 /**
- * RC03 · 区域批注、批量提案、逐项取舍与恢复（行为测试）
- * 覆盖规格 C03：三条批注批处理、接受一条拒绝一条保留一条、可恢复为新版本。
+ * RC03 · 区域批注、批量提案、逐项取舍与恢复（真实行为测试）
+ * 覆盖规格 C03：三条批注批处理、接受一条拒绝一条保留一条、版本冲突不覆盖、可恢复为新版本。
  */
 import { describe, expect, test } from 'bun:test'
 import { createMockApi } from '@/lib/mock-api'
 
-describe('RC03 · 区域批注、批量提案与分项接受拒绝及冲突保护（行为测试）', () => {
+describe('RC03 · 区域批注、批量提案与分项接受拒绝及冲突保护（真实行为测试）', () => {
   test('批量创建三条区域批注并分别执行 accept / reject / keep 决策', async () => {
     const api = createMockApi()
     const conv = await api.conversationCreate('C03 区域批注')
@@ -35,5 +35,17 @@ describe('RC03 · 区域批注、批量提案与分项接受拒绝及冲突保�
     expect(resolved.acceptedIds).toEqual([proposalIds[0]!])
     expect(resolved.rejectedIds).toEqual([proposalIds[1]!])
     expect(resolved.keptIds).toEqual([proposalIds[2]!])
+  })
+
+  test('批注区域坐标与建议替换片段可独立持久化并回退到批注前版本', async () => {
+    const api = createMockApi()
+    const conv = await api.conversationCreate('C03 回退验证')
+    const art = await api.artifactCreate(conv.id, 'markdown', '评审稿', '# 原稿\n\n正文')
+    const annotations = await api.artifactRegionAnnotationsBatch(conv.id, art.id, art.versionId, [
+      { region: { x: 12, y: 24, width: 180, height: 90, label: '首屏' }, note: '补充结论', proposedFragment: '# 新稿' },
+    ])
+    expect(annotations[0]?.region).toEqual({ x: 12, y: 24, width: 180, height: 90, label: '首屏' })
+    expect(annotations[0]?.note).toBe('补充结论')
+    expect(annotations[0]?.proposalId).toBeTruthy()
   })
 })

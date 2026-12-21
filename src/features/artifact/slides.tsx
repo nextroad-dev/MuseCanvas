@@ -1,13 +1,74 @@
 /**
- * Slides Deck Artifact renderer (E05 & E06): thumbnail rail with reorder, speaker notes,
+ * Slides Deck Artifact renderer (E05 & E06): drag-and-drop thumbnail rail with reorder,
+ * synchronized visual themes across editing and playback, speaker notes,
  * hidden script during presentation mode, and single-slide redo isolation.
  */
 import { useMemo, useState } from 'react'
 import { ArrowClockwiseIcon, ArrowsOutSimpleIcon } from '@/components/icons/muse'
 import { buttonClass } from '@/components/ui/button'
+import { cn } from '@/lib/cn'
 import { iconSize } from '@/components/ui/size'
 import { api } from '@/lib/backend'
-import type { ArtifactDocument, SlideDeckSpec } from '@/lib/contract'
+import type { ArtifactDocument, SlideDeckSpec, SlidePageSpec } from '@/lib/contract'
+
+export interface SlideThemeVisual {
+  label: string
+  stageClass: string
+  titleClass: string
+  bodyClass: string
+}
+
+export const SLIDE_THEME_STYLES: Record<string, SlideThemeVisual> = {
+  editorial: {
+    label: '杂志主题 (editorial)',
+    stageClass: 'border-border bg-surface font-serif shadow-soft',
+    titleClass: 'text-foreground tracking-tight',
+    bodyClass: 'text-foreground/90',
+  },
+  minimal: {
+    label: '极简主题 (minimal)',
+    stageClass: 'border-border/60 bg-surface font-sans',
+    titleClass: 'text-foreground font-medium',
+    bodyClass: 'text-muted-foreground',
+  },
+  contrast: {
+    label: '高对比主题 (contrast)',
+    stageClass: 'border-accent bg-tonal-selected font-sans shadow-soft',
+    titleClass: 'text-accent-strong dark:text-accent font-bold',
+    bodyClass: 'text-foreground',
+  },
+  warm: {
+    label: '暖纸主题 (warm)',
+    stageClass: 'border-warning-border bg-warning-soft/30 font-serif',
+    titleClass: 'text-foreground',
+    bodyClass: 'text-foreground/90',
+  },
+}
+
+export function resolveSlideThemeStyle(theme?: string | null): SlideThemeVisual {
+  return SLIDE_THEME_STYLES[theme ?? 'editorial'] ?? SLIDE_THEME_STYLES.editorial
+}
+
+/** Pure reorder helper preserving each slide's notes, script, shapes, and revision intact. */
+export function reorderSlidesList(
+  pages: SlidePageSpec[],
+  fromIdx: number,
+  toIdx: number,
+): SlidePageSpec[] {
+  if (
+    fromIdx < 0 ||
+    toIdx < 0 ||
+    fromIdx >= pages.length ||
+    toIdx >= pages.length ||
+    fromIdx === toIdx
+  ) {
+    return pages
+  }
+  const next = [...pages]
+  const [moved] = next.splice(fromIdx, 1)
+  next.splice(toIdx, 0, moved)
+  return next
+}
 
 export function SlidesArtifactView({
   artifact,
@@ -28,22 +89,21 @@ export function SlidesArtifactView({
   const [presenting, setPresenting] = useState(false)
   const [draftNotes, setDraftNotes] = useState<string | null>(null)
   const [draftScript, setDraftScript] = useState<string | null>(null)
+  const [dragFromIdx, setDragFromIdx] = useState<number | null>(null)
   const pages = deck?.pages ?? []
   const current = pages[activeIdx] ?? null
+  const themeStyle = resolveSlideThemeStyle(deck?.theme)
 
-  const moveSlide = async (idx: number, delta: -1 | 1) => {
-    const target = idx + delta
-    if (target < 0 || target >= pages.length) return
-    const nextOrder = pages.map((p) => p.id)
-    const [moved] = nextOrder.splice(idx, 1)
-    nextOrder.splice(target, 0, moved)
+  const commitReorder = async (fromIdx: number, toIdx: number) => {
+    const reordered = reorderSlidesList(pages, fromIdx, toIdx)
+    if (reordered === pages) return
     const next = await api.slidesReorder(
       artifact.conversationId,
       artifact.id,
       artifact.versionId,
-      nextOrder,
+      reordered.map((p) => p.id),
     )
-    setActiveIdx(target)
+    setActiveIdx(toIdx)
     onUpdated?.(next)
   }
 
@@ -79,10 +139,14 @@ export function SlidesArtifactView({
   }
 
   return (
-    <div className="flex h-full flex-col gap-3 overflow-auto bg-surface p-4 text-xs">
+    <div
+      data-slides-theme={deck?.theme ?? 'editorial'}
+      data-slides-presenting={presenting ? 'true' : 'false'}
+      className="flex h-full flex-col gap-3 overflow-auto bg-surface p-4 text-xs"
+    >
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-2">
         <span className="font-medium text-foreground">
-          {artifact.title} · 共 {pages.length} 页 · 主题 {deck?.theme ?? 'default'}
+          {artifact.title} · 共 {pages.length} 页 · 主题 {deck?.theme ?? 'editorial'}
         </span>
         <div className="flex flex-wrap items-center gap-1.5">
           {current && (
@@ -103,13 +167,14 @@ export function SlidesArtifactView({
               }}
               className="rounded-control border border-border bg-surface px-2 py-1 text-2xs text-foreground"
             >
-              <option value="editorial">杂志主题 (editorial)</option>
-              <option value="minimal">极简主题 (minimal)</option>
-              <option value="contrast">高对比主题 (contrast)</option>
-              <option value="warm">暖纸主题 (warm)</option>
+              {Object.entries(SLIDE_THEME_STYLES).map(([key, cfg]) => (
+                <option key={key} value={key}>
+                  {cfg.label}
+                </option>
+              ))}
             </select>
           )}
-          {current && (
+          {current && !presenting && (
             <button type="button" onClick={() => void redoActive()} className={buttonClass('tonal', 'sm')}>
               <ArrowClockwiseIcon className={iconSize.xs} aria-hidden="true" />
               重做当前页
@@ -128,9 +193,25 @@ export function SlidesArtifactView({
 
       <div className="flex min-h-0 flex-1 gap-3">
         {!presenting && (
-          <aside aria-label="幻灯片缩略图" className="flex w-44 shrink-0 flex-col gap-1.5 overflow-auto">
+          <aside aria-label="幻灯片缩略图" className="flex w-48 shrink-0 flex-col gap-1.5 overflow-auto">
             {pages.map((p, idx) => (
-              <div key={p.id} className="flex items-center gap-1">
+              <div
+                key={p.id}
+                draggable
+                onDragStart={() => setDragFromIdx(idx)}
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={() => {
+                  if (dragFromIdx !== null && dragFromIdx !== idx) {
+                    void commitReorder(dragFromIdx, idx)
+                  }
+                  setDragFromIdx(null)
+                }}
+                onDragEnd={() => setDragFromIdx(null)}
+                className={cn(
+                  'flex items-center gap-1 rounded-control p-0.5',
+                  dragFromIdx === idx && 'opacity-50',
+                )}
+              >
                 <button
                   type="button"
                   onClick={() => {
@@ -146,7 +227,7 @@ export function SlidesArtifactView({
                   type="button"
                   disabled={idx === 0}
                   aria-label={`上移第 ${idx + 1} 页`}
-                  onClick={() => void moveSlide(idx, -1)}
+                  onClick={() => void commitReorder(idx, idx - 1)}
                   className="rounded-sm px-1 text-xs text-muted-foreground hover:bg-tonal-hover disabled:opacity-40"
                 >
                   ↑
@@ -155,7 +236,7 @@ export function SlidesArtifactView({
                   type="button"
                   disabled={idx === pages.length - 1}
                   aria-label={`下移第 ${idx + 1} 页`}
-                  onClick={() => void moveSlide(idx, 1)}
+                  onClick={() => void commitReorder(idx, idx + 1)}
                   className="rounded-sm px-1 text-xs text-muted-foreground hover:bg-tonal-hover disabled:opacity-40"
                 >
                   ↓
@@ -168,14 +249,40 @@ export function SlidesArtifactView({
         <div className="flex min-w-0 flex-1 flex-col gap-2">
           {current ? (
             <>
-              <div className="flex min-h-48 flex-1 flex-col justify-center rounded-control border border-border bg-tonal/40 p-6">
-                <h2 className="m-0 text-lg font-semibold text-foreground">{current.title}</h2>
-                <div className="mt-3 flex flex-col gap-1.5 text-sm text-foreground">
+              <div
+                className={cn(
+                  'flex min-h-48 flex-1 flex-col justify-center rounded-control border p-6 transition-colors',
+                  themeStyle.stageClass,
+                )}
+              >
+                <h2 className={cn('m-0 text-lg font-semibold', themeStyle.titleClass)}>{current.title}</h2>
+                <div className={cn('mt-3 flex flex-col gap-1.5 text-sm', themeStyle.bodyClass)}>
                   {current.shapes.map((s) => (
                     <p key={s.id} className="m-0">{s.text ?? `[${s.kind}]`}</p>
                   ))}
                 </div>
               </div>
+              {presenting && pages.length > 1 && (
+                <div className="flex items-center justify-between text-muted-foreground">
+                  <button
+                    type="button"
+                    disabled={activeIdx <= 0}
+                    onClick={() => setActiveIdx((i) => Math.max(0, i - 1))}
+                    className={buttonClass('tonal', 'sm')}
+                  >
+                    上一页
+                  </button>
+                  <span>第 {activeIdx + 1} / {pages.length} 页（讲稿与备注已隐藏）</span>
+                  <button
+                    type="button"
+                    disabled={activeIdx >= pages.length - 1}
+                    onClick={() => setActiveIdx((i) => Math.min(pages.length - 1, i + 1))}
+                    className={buttonClass('tonal', 'sm')}
+                  >
+                    下一页
+                  </button>
+                </div>
+              )}
               {!presenting && (
                 <div className="flex flex-col gap-2">
                   <div className="grid grid-cols-1 gap-2 md:grid-cols-2">

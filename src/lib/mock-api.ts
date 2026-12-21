@@ -464,6 +464,12 @@ export function createMockApi(): Api {
     newId: id,
     later,
     fail,
+    readArtifactDoc: (artifactId) => artifacts.get(artifactId),
+    commitArtifactVersion: (artifactId, content, title, summary) => {
+      const existing = artifacts.get(artifactId)
+      if (!existing) return null
+      return updateArtifactSync(artifactId, content, title ?? existing.title, 'user', summary ?? '更新作品', null, null)
+    },
     isStrictOffline: () => Boolean(runtimePrefs.strictOffline),
     recordOutboundAudit: (entry) => {
       outboundAudit.unshift({

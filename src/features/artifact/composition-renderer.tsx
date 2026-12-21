@@ -4,7 +4,7 @@
  * Uses restrained editorial hierarchy (whitespace, hairline rules, tonal surfaces) rather than
  * heavy card-on-card nesting, and adapts grids to pane width via CSS container queries.
  */
-import { createContext, lazy, Suspense, useContext, useState } from 'react'
+import { createContext, lazy, Suspense, useContext, useRef, useState } from 'react'
 import { CheckIcon, CopyIcon } from '@/components/icons/muse'
 import { cn } from '@/lib/cn'
 import { iconSize } from '@/components/ui/size'
@@ -12,7 +12,7 @@ import { MarkdownView } from '@/features/chat/markdown'
 import { TOKEN_CLASS_MAP, tokenizeCodeLine } from './code-highlight'
 import { resolveArtifactIcon } from './icon-map'
 import type { CompositionNode, CompositionSpec } from './spec'
-import type { CompositionVisualPatch } from '@/lib/contract'
+import type { CompositionVisualPatch, VisualNodeOperation } from '@/lib/contract'
 import { ChatScope, ComponentChat } from './component-chat'
 import { HTML_PREVIEW_SANDBOX, injectPreviewStyle, useHtmlPreview } from './html-preview'
 import { SvgPreview } from './svg-preview'
@@ -627,44 +627,246 @@ function RenderNode({ node }: { node: CompositionNode }) {
   }
 }
 
+export interface MarqueeNodeBox {
+  id: string
+  left: number
+  top: number
+  right: number
+  bottom: number
+}
+
+export interface MarqueeRect {
+  x1: number
+  y1: number
+  x2: number
+  y2: number
+}
+
+/**
+ * Pure zoomed marquee hit-test (C01): returns IDs of all Composition nodes whose boxes intersect
+ * the user's marquee selection rectangle under arbitrary canvas zoom (`scale > 0`).
+ */
+export function selectNodesInMarquee(
+  boxes: MarqueeNodeBox[],
+  marquee: MarqueeRect,
+  zoom = 1,
+): string[] {
+  const safeZoom = zoom > 0 ? zoom : 1
+  const minX = Math.min(marquee.x1, marquee.x2) / safeZoom
+  const maxX = Math.max(marquee.x1, marquee.x2) / safeZoom
+  const minY = Math.min(marquee.y1, marquee.y2) / safeZoom
+  const maxY = Math.max(marquee.y1, marquee.y2) / safeZoom
+  const hits: string[] = []
+  for (const b of boxes) {
+    const bl = b.left / safeZoom
+    const br = b.right / safeZoom
+    const bt = b.top / safeZoom
+    const bb = b.bottom / safeZoom
+    if (br >= minX && bl <= maxX && bb >= minY && bt <= maxY) {
+      hits.push(b.id)
+    }
+  }
+  return hits
+}
+
 export interface CompositionRendererProps {
   spec: CompositionSpec
   selectedNodeIds?: string[]
+  lockedNodeIds?: string[]
   stylePatch?: Record<string, unknown> | null
   onSelectionChange?: (nodeIds: string[]) => void
   onApplyVisualPatch?: (patch: CompositionVisualPatch) => void
+  onNodeOp?: (op: VisualNodeOperation) => void
 }
 
 export function CompositionRenderer({
   spec,
   selectedNodeIds = [],
+  lockedNodeIds = [],
   stylePatch = null,
   onSelectionChange,
+  onNodeOp,
 }: CompositionRendererProps) {
   const [variant, setVariant] = useState('')
+  const [zoom, setZoom] = useState(1)
+  const [marquee, setMarquee] = useState<MarqueeRect | null>(null)
+  const [dragNodeId, setDragNodeId] = useState<string | null>(null)
+  const canvasRef = useRef<HTMLDivElement>(null)
   const preview = spec.variants?.get(variant)
   const active = preview ?? spec
   const selectionAttr = selectedNodeIds.length > 0 ? selectedNodeIds.join(',') : undefined
   const patchTone =
     stylePatch && typeof stylePatch.tone === 'string' ? stylePatch.tone : undefined
+  const primarySelectedId = selectedNodeIds[0] ?? null
+  const primaryLocked = primarySelectedId ? lockedNodeIds.includes(primarySelectedId) : false
+
+  const handleCanvasMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!onSelectionChange || e.button !== 0) return
+    const target = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-node-id]')
+    if (target) return
+    const bounds = canvasRef.current?.getBoundingClientRect()
+    if (!bounds) return
+    const x = e.clientX - bounds.left
+    const y = e.clientY - bounds.top
+    setMarquee({ x1: x, y1: y, x2: x, y2: y })
+  }
+
+  const handleCanvasMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!marquee) return
+    const bounds = canvasRef.current?.getBoundingClientRect()
+    if (!bounds) return
+    setMarquee((prev) => (prev ? { ...prev, x2: e.clientX - bounds.left, y2: e.clientY - bounds.top } : null))
+  }
+
+  const handleCanvasMouseUp = () => {
+    if (!marquee || !onSelectionChange) {
+      setMarquee(null)
+      return
+    }
+    const container = canvasRef.current
+    if (container && Math.abs(marquee.x2 - marquee.x1) >= 6 && Math.abs(marquee.y2 - marquee.y1) >= 6) {
+      const cBounds = container.getBoundingClientRect()
+      const els = Array.from(container.querySelectorAll<HTMLElement>('[data-node-id]'))
+      const boxes: MarqueeNodeBox[] = els
+        .map((el) => {
+          const r = el.getBoundingClientRect()
+          return {
+            id: el.dataset.nodeId ?? '',
+            left: r.left - cBounds.left,
+            top: r.top - cBounds.top,
+            right: r.right - cBounds.left,
+            bottom: r.bottom - cBounds.top,
+          }
+        })
+        .filter((b) => Boolean(b.id) && b.id !== active.root.id)
+      const hits = selectNodesInMarquee(boxes, marquee, zoom)
+      onSelectionChange(hits)
+    }
+    setMarquee(null)
+  }
+
   const tree = (
-    <div
-      data-selected-nodes={selectionAttr}
-      data-style-patch-tone={patchTone}
-      onClick={(e) => {
-        if (!onSelectionChange) return
-        const target = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-node-id]')
-        const id = target?.dataset.nodeId
-        if (!id) return
-        const next = e.shiftKey
-          ? selectedNodeIds.includes(id)
-            ? selectedNodeIds.filter((n) => n !== id)
-            : [...selectedNodeIds, id]
-          : [id]
-        onSelectionChange(next)
-      }}
-    >
-      <RenderNode node={active.root} />
+    <div className="flex flex-col">
+      {onSelectionChange && (
+        <div
+          role="toolbar"
+          aria-label="画布缩放与节点操控"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 bg-tonal/40 px-3 py-1.5 text-xs"
+        >
+          <div className="flex items-center gap-1.5">
+            <span className="text-muted-foreground">画布缩放</span>
+            <select
+              aria-label="Composition 缩放比例"
+              value={String(zoom)}
+              onChange={(e) => setZoom(Number(e.target.value) || 1)}
+              className="rounded-sm border border-border bg-surface px-1.5 py-0.5 text-xs text-foreground"
+            >
+              <option value="0.5">50%</option>
+              <option value="0.75">75%</option>
+              <option value="1">100%</option>
+              <option value="1.25">125%</option>
+              <option value="1.5">150%</option>
+            </select>
+            <span className="text-muted-foreground">
+              {selectedNodeIds.length > 0
+                ? `已选 ${selectedNodeIds.length} 个节点（Shift 多选 / 空白拖拽框选）`
+                : '点选节点、Shift 多选或在空白处拖拽框选'}
+            </span>
+          </div>
+          {primarySelectedId && onNodeOp && (
+            <div className="flex items-center gap-1.5">
+              {primaryLocked && (
+                <span className="rounded-sm bg-warning-soft px-1.5 py-0.5 text-warning">已锁定</span>
+              )}
+              <button
+                type="button"
+                disabled={primaryLocked}
+                aria-label="缩放所选节点尺寸"
+                onClick={() =>
+                  onNodeOp({
+                    op: 'resize',
+                    nodeId: primarySelectedId,
+                    parentId: null,
+                    index: null,
+                    rect: { x: 0, y: 0, width: 420, height: 120 },
+                    locked: null,
+                  })
+                }
+                className="rounded-sm border border-border bg-surface px-1.5 py-0.5 text-foreground hover:bg-tonal-hover disabled:opacity-40"
+              >
+                缩放手柄 +
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+      <div
+        ref={canvasRef}
+        data-selected-nodes={selectionAttr}
+        data-style-patch-tone={patchTone}
+        data-canvas-zoom={String(zoom)}
+        onMouseDown={handleCanvasMouseDown}
+        onMouseMove={handleCanvasMouseMove}
+        onMouseUp={handleCanvasMouseUp}
+        onDragStart={(e) => {
+          if (!onNodeOp) return
+          const target = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-node-id]')
+          const id = target?.dataset.nodeId
+          if (!id || lockedNodeIds.includes(id)) {
+            e.preventDefault()
+            return
+          }
+          setDragNodeId(id)
+        }}
+        onDragOver={(e) => {
+          if (dragNodeId && onNodeOp) e.preventDefault()
+        }}
+        onDrop={(e) => {
+          if (!dragNodeId || !onNodeOp) return
+          const target = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-node-id]')
+          const dropId = target?.dataset.nodeId
+          setDragNodeId(null)
+          if (dropId && dropId !== dragNodeId && !lockedNodeIds.includes(dragNodeId)) {
+            onNodeOp({
+              op: 'move',
+              nodeId: dragNodeId,
+              parentId: active.root.id,
+              index: 0,
+              rect: null,
+              locked: null,
+            })
+          }
+        }}
+        onClick={(e) => {
+          if (!onSelectionChange) return
+          const target = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-node-id]')
+          const id = target?.dataset.nodeId
+          if (!id) return
+          const next = e.shiftKey
+            ? selectedNodeIds.includes(id)
+              ? selectedNodeIds.filter((n) => n !== id)
+              : [...selectedNodeIds, id]
+            : [id]
+          onSelectionChange(next)
+        }}
+        className="relative"
+      >
+        <div style={{ transform: `scale(${zoom})`, transformOrigin: '0 0' }}>
+          <RenderNode node={active.root} />
+        </div>
+        {marquee && (
+          <div
+            aria-hidden="true"
+            style={{
+              left: `${Math.min(marquee.x1, marquee.x2)}px`,
+              top: `${Math.min(marquee.y1, marquee.y2)}px`,
+              width: `${Math.abs(marquee.x2 - marquee.x1)}px`,
+              height: `${Math.abs(marquee.y2 - marquee.y1)}px`,
+            }}
+            className="pointer-events-none absolute border border-accent bg-accent-soft/30"
+          />
+        )}
+      </div>
     </div>
   )
   const t = active.theme

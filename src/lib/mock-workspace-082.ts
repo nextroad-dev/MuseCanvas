@@ -86,6 +86,8 @@ export interface Mock082Context {
   newId: () => string
   later: <T>(value: T, ms?: number) => Promise<T>
   fail: (e: AppError, ms?: number) => Promise<never>
+  readArtifactDoc?: (artifactId: string) => ArtifactDocument | undefined
+  commitArtifactVersion?: (artifactId: string, content: string, title?: string, summary?: string) => ArtifactDocument | null
   isStrictOffline?: () => boolean
   recordOutboundAudit?: (entry: {
     destination: string
@@ -720,17 +722,41 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
         }
       }
       const now = Date.now()
+      const current = ctx.readArtifactDoc?.(artifactId)
+      let nextContent = current?.content ?? JSON.stringify({ schemaVersion: 1, root: { id: 'page-1', type: 'Page', children: [] } })
+      try {
+        const parsed = JSON.parse(nextContent) as { root?: Record<string, unknown> }
+        const targetSet = new Set(patch.nodeIds)
+        const visit = (node: Record<string, unknown>) => {
+          if (typeof node.id === 'string' && targetSet.has(node.id)) {
+            if (patch.text !== null && patch.text !== undefined) node.text = patch.text
+            if (patch.stylePatch) Object.assign(node, patch.stylePatch)
+            if (patch.assetId) node.assetId = patch.assetId
+          }
+          if (Array.isArray(node.children)) {
+            for (const c of node.children) {
+              if (c && typeof c === 'object') visit(c as Record<string, unknown>)
+            }
+          }
+        }
+        if (parsed.root) visit(parsed.root)
+        nextContent = JSON.stringify(parsed, null, 2)
+      } catch {
+        /* keep fallback content */
+      }
+      const committed = ctx.commitArtifactVersion?.(artifactId, nextContent, current?.title, '可视化选区编辑')
+      if (committed) return ctx.later(committed, 10)
       return ctx.later({
         id: artifactId,
         conversationId,
         messageId: null,
         type: 'composition',
-        title: '视觉编辑作品',
+        title: current?.title ?? '视觉编辑作品',
         language: null,
-        content: JSON.stringify({ schemaVersion: 1, root: { id: 'page-1', type: 'Page', children: [] } }),
+        content: nextContent,
         versionId: ctx.newId(),
-        versionNumber: 2,
-        versionCount: 2,
+        versionNumber: (current?.versionNumber ?? 1) + 1,
+        versionCount: (current?.versionNumber ?? 1) + 1,
         source: 'user',
         sha256: 'mock-sha256-visual-patch',
         changeSummary: '可视化选区编辑',
@@ -753,17 +779,60 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
         }
       }
       const now = Date.now()
+      const current = ctx.readArtifactDoc?.(artifactId)
+      let nextContent = current?.content ?? JSON.stringify({ schemaVersion: 1, root: { id: 'page-1', type: 'Page', children: [] } })
+      try {
+        const parsed = JSON.parse(nextContent) as { root?: Record<string, unknown> }
+        const applyOp = (node: Record<string, unknown>, op: VisualNodeOperation): boolean => {
+          if (node.id === op.nodeId) {
+            if (op.op === 'lock') {
+              node.locked = Boolean(op.locked)
+            } else if (op.op === 'resize' && op.rect) {
+              node.rect = op.rect
+            }
+            return true
+          }
+          if (Array.isArray(node.children)) {
+            const children = node.children as Array<Record<string, unknown>>
+            const idx = children.findIndex((c) => c.id === op.nodeId)
+            if (idx >= 0) {
+              if (op.op === 'duplicate') {
+                const cloned = JSON.parse(JSON.stringify(children[idx])) as Record<string, unknown>
+                cloned.id = `${op.nodeId}-copy-${ctx.newId().slice(-4)}`
+                children.splice(idx + 1, 0, cloned)
+                return true
+              }
+              if (op.op === 'delete') {
+                children.splice(idx, 1)
+                return true
+              }
+            }
+            for (const c of children) {
+              if (applyOp(c, op)) return true
+            }
+          }
+          return false
+        }
+        if (parsed.root) {
+          for (const op of operations) applyOp(parsed.root, op)
+        }
+        nextContent = JSON.stringify(parsed, null, 2)
+      } catch {
+        /* keep fallback content */
+      }
+      const committed = ctx.commitArtifactVersion?.(artifactId, nextContent, current?.title, '画布节点布局调整')
+      if (committed) return ctx.later(committed, 10)
       return ctx.later({
         id: artifactId,
         conversationId,
         messageId: null,
         type: 'composition',
-        title: '视觉编辑作品',
+        title: current?.title ?? '视觉编辑作品',
         language: null,
-        content: JSON.stringify({ schemaVersion: 1, root: { id: 'page-1', type: 'Page', children: [] } }),
+        content: nextContent,
         versionId: ctx.newId(),
-        versionNumber: 2,
-        versionCount: 2,
+        versionNumber: (current?.versionNumber ?? 1) + 1,
+        versionCount: (current?.versionNumber ?? 1) + 1,
         source: 'user',
         sha256: 'mock-sha256-node-ops',
         changeSummary: '画布节点布局调整',
@@ -1395,14 +1464,29 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       slideIds: string[],
     ): Promise<ArtifactDocument> => {
       const now = Date.now()
+      const current = ctx.readArtifactDoc?.(artifactId)
+      let pages: SlidePageSpec[] = []
+      let theme = 'editorial'
+      if (current) {
+        try {
+          const parsed = JSON.parse(current.content) as { pages?: SlidePageSpec[]; theme?: string }
+          pages = parsed.pages ?? []
+          theme = parsed.theme ?? 'editorial'
+        } catch {
+          /* ignore */
+        }
+      }
+      const nextContent = JSON.stringify({ slideIds, theme, pages })
+      const committed = ctx.commitArtifactVersion?.(artifactId, nextContent, current?.title, '重排幻灯片')
+      if (committed) return ctx.later(committed, 10)
       return ctx.later({
         id: artifactId,
         conversationId,
         messageId: null,
         type: 'slides',
-        title: '演示文稿',
+        title: current?.title ?? '演示文稿',
         language: null,
-        content: JSON.stringify({ slideIds, theme: 'editorial', pages: [] }),
+        content: nextContent,
         versionId: ctx.newId(),
         versionNumber: 2,
         versionCount: 2,
@@ -1423,14 +1507,36 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       theme: string | null = null,
     ): Promise<ArtifactDocument> => {
       const now = Date.now()
+      const current = ctx.readArtifactDoc?.(artifactId)
+      let slideIds: string[] = [page.id]
+      let pages: SlidePageSpec[] = [page]
+      let prevTheme = 'editorial'
+      if (current) {
+        try {
+          const parsed = JSON.parse(current.content) as { slideIds?: string[]; pages?: SlidePageSpec[]; theme?: string }
+          prevTheme = parsed.theme ?? 'editorial'
+          slideIds = parsed.slideIds?.length ? parsed.slideIds : [page.id]
+          if (!slideIds.includes(page.id)) slideIds = [...slideIds, page.id]
+          const existingPages = parsed.pages ?? []
+          const idx = existingPages.findIndex((p) => p.id === page.id)
+          pages = idx >= 0
+            ? existingPages.map((p, i) => (i === idx ? page : p))
+            : [...existingPages, page]
+        } catch {
+          /* ignore */
+        }
+      }
+      const nextContent = JSON.stringify({ slideIds, theme: theme ?? prevTheme, pages })
+      const committed = ctx.commitArtifactVersion?.(artifactId, nextContent, current?.title, '更新幻灯片')
+      if (committed) return ctx.later(committed, 10)
       return ctx.later({
         id: artifactId,
         conversationId,
         messageId: null,
         type: 'slides',
-        title: '演示文稿',
+        title: current?.title ?? '演示文稿',
         language: null,
-        content: JSON.stringify({ slideIds: [page.id], theme: theme ?? 'editorial', pages: [page] }),
+        content: nextContent,
         versionId: ctx.newId(),
         versionNumber: 2,
         versionCount: 2,
@@ -1452,18 +1558,43 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       newNotes: string | null = null,
     ): Promise<ArtifactDocument> => {
       const now = Date.now()
+      const current = ctx.readArtifactDoc?.(artifactId)
+      let slideIds: string[] = [slideId]
+      let pages: SlidePageSpec[] = [{ id: slideId, title: newTitle, shapes: [], notes: newNotes ?? '', script: '', slideRevision: 2 }]
+      let theme = 'editorial'
+      if (current) {
+        try {
+          const parsed = JSON.parse(current.content) as { slideIds?: string[]; pages?: SlidePageSpec[]; theme?: string }
+          theme = parsed.theme ?? 'editorial'
+          slideIds = parsed.slideIds?.length ? parsed.slideIds : [slideId]
+          const existingPages = parsed.pages ?? []
+          if (existingPages.some((p) => p.id === slideId)) {
+            pages = existingPages.map((p) =>
+              p.id === slideId
+                ? {
+                    ...p,
+                    title: newTitle,
+                    notes: newNotes ?? p.notes,
+                    slideRevision: (p.slideRevision ?? 1) + 1,
+                  }
+                : p,
+            )
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+      const nextContent = JSON.stringify({ slideIds, theme, pages })
+      const committed = ctx.commitArtifactVersion?.(artifactId, nextContent, current?.title, '单页重做')
+      if (committed) return ctx.later(committed, 10)
       return ctx.later({
         id: artifactId,
         conversationId,
         messageId: null,
         type: 'slides',
-        title: '演示文稿',
+        title: current?.title ?? '演示文稿',
         language: null,
-        content: JSON.stringify({
-          slideIds: [slideId],
-          theme: 'editorial',
-          pages: [{ id: slideId, title: newTitle, shapes: [], notes: newNotes ?? '', script: '', slideRevision: 2 }],
-        }),
+        content: nextContent,
         versionId: ctx.newId(),
         versionNumber: 2,
         versionCount: 2,

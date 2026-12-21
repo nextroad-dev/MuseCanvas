@@ -48,6 +48,7 @@ import type {
   ArtifactSummary,
   ArtifactVersion,
   SourceBindingView,
+  VisualNodeOperation,
 } from '@/lib/contract'
 import { ArtifactRenderer, type ManagedPreviewState } from './artifact-renderer'
 import {
@@ -289,10 +290,105 @@ export function ArtifactPanel({
   const [proposalBusyId, setProposalBusyId] = useState<string | null>(null)
   const [visualEditOpen, setVisualEditOpen] = useState(false)
   const [visualNodeId, setVisualNodeId] = useState('')
+  const [selectedNodeIds, setSelectedNodeIds] = useState<string[]>([])
   const [visualTextPatch, setVisualTextPatch] = useState('')
+  const [visualTone, setVisualTone] = useState('')
+  const [visualSize, setVisualSize] = useState('')
+  const [visualAssetId, setVisualAssetId] = useState('')
   const [regionNote, setRegionNote] = useState('')
+  const [regionProposedFragment, setRegionProposedFragment] = useState('')
+  const [regionRect, setRegionRect] = useState({ x: 0, y: 0, width: 320, height: 120 })
+  const [undoVersionStack, setUndoVersionStack] = useState<string[]>([])
+  const [redoVersionStack, setRedoVersionStack] = useState<string[]>([])
   const [isolatedNodes, setIsolatedNodes] = useState<Awaited<ReturnType<typeof api.artifactIsolatedInspectTree>>>([])
   const [visualStatus, setVisualStatus] = useState<string | null>(null)
+
+  const lockedNodeIds = useMemo(() => {
+    if (!current || current.type !== 'composition') return [] as string[]
+    try {
+      const parsed = JSON.parse(current.content) as { nodes?: unknown[]; root?: unknown }
+      const out: string[] = []
+      const walk = (node: unknown) => {
+        if (!node || typeof node !== 'object') return
+        const rec = node as Record<string, unknown>
+        if (rec.locked === true && typeof rec.id === 'string') {
+          out.push(rec.id)
+        }
+        if (Array.isArray(rec.children)) {
+          for (const child of rec.children) walk(child)
+        }
+        if (Array.isArray(rec.nodes)) {
+          for (const child of rec.nodes) walk(child)
+        }
+      }
+      if (Array.isArray(parsed.nodes)) {
+        for (const n of parsed.nodes) walk(n)
+      }
+      if (parsed.root) walk(parsed.root)
+      return out
+    } catch {
+      return [] as string[]
+    }
+  }, [current])
+
+  const effectiveVisualNodeIds = useMemo(() => {
+    if (selectedNodeIds.length > 0) return selectedNodeIds
+    return visualNodeId.trim() ? [visualNodeId.trim()] : []
+  }, [selectedNodeIds, visualNodeId])
+
+  const handleCompositionSelectionChange = useCallback((ids: string[]) => {
+    setSelectedNodeIds(ids)
+    if (ids.length > 0) {
+      setVisualNodeId(ids[0])
+    }
+  }, [])
+
+  const handleCompositionNodeOp = useCallback(
+    async (op: VisualNodeOperation) => {
+      if (!current || !conversationId) return
+      const prevVersionId = current.versionId
+      try {
+        const updated = await api.artifactApplyNodeOps(conversationId, current.id, current.versionId, [op])
+        setUndoVersionStack((prev) => [...prev.slice(-19), prevVersionId])
+        setRedoVersionStack([])
+        onRetryLoad()
+        setVisualStatus(`已执行节点操作 ${op.op}（${op.nodeId}）-> v${updated.versionNumber}`)
+      } catch (e) {
+        setVisualStatus(e instanceof Error ? e.message : '节点操作失败')
+      }
+    },
+    [conversationId, current, onRetryLoad],
+  )
+
+  const handleVisualUndo = useCallback(async () => {
+    if (!current || undoVersionStack.length === 0) return
+    const targetVersionId = undoVersionStack[undoVersionStack.length - 1]
+    const currentVersionId = current.versionId
+    try {
+      const reverted = await api.artifactRevert(current.id, current.versionId, targetVersionId)
+      setUndoVersionStack((prev) => prev.slice(0, -1))
+      setRedoVersionStack((prev) => [...prev.slice(-19), currentVersionId])
+      onRetryLoad()
+      setVisualStatus(`已撤销至版本 v${reverted.versionNumber}`)
+    } catch (e) {
+      setVisualStatus(e instanceof Error ? e.message : '撤销失败')
+    }
+  }, [current, onRetryLoad, undoVersionStack])
+
+  const handleVisualRedo = useCallback(async () => {
+    if (!current || redoVersionStack.length === 0) return
+    const targetVersionId = redoVersionStack[redoVersionStack.length - 1]
+    const currentVersionId = current.versionId
+    try {
+      const reverted = await api.artifactRevert(current.id, current.versionId, targetVersionId)
+      setRedoVersionStack((prev) => prev.slice(0, -1))
+      setUndoVersionStack((prev) => [...prev.slice(-19), currentVersionId])
+      onRetryLoad()
+      setVisualStatus(`已重做至版本 v${reverted.versionNumber}`)
+    } catch (e) {
+      setVisualStatus(e instanceof Error ? e.message : '重做失败')
+    }
+  }, [current, onRetryLoad, redoVersionStack])
 
   const titleWrapRef = useRef<HTMLDivElement>(null)
   const titleBtnRef = useRef<HTMLButtonElement>(null)
@@ -1785,71 +1881,192 @@ export function ArtifactPanel({
               {visualEditOpen && (
                 <div className="mt-2 flex flex-col gap-2">
                   {current.type === 'composition' && (
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <input
-                        type="text"
-                        value={visualNodeId}
-                        onChange={(e) => setVisualNodeId(e.target.value)}
-                        placeholder="节点 ID"
-                        className="w-28 rounded-control border border-border bg-surface px-2 py-1 text-foreground"
-                      />
-                      <input
-                        type="text"
-                        value={visualTextPatch}
-                        onChange={(e) => setVisualTextPatch(e.target.value)}
-                        placeholder="修改文案"
-                        className="min-w-0 flex-1 rounded-control border border-border bg-surface px-2 py-1 text-foreground"
-                      />
-                      <button
-                        type="button"
-                        disabled={!visualNodeId.trim()}
-                        onClick={() => {
-                          void api
-                            .artifactApplyVisualPatch(
-                              conversationId,
-                              current.id,
-                              current.versionId,
-                              {
-                                nodeIds: [visualNodeId.trim()],
-                                text: visualTextPatch || null,
-                                stylePatch: {},
-                                assetId: null,
-                              },
-                            )
-                            .then(() => setVisualStatus(`已应用节点 ${visualNodeId.trim()} 样式与文本补丁`))
-                            .catch((e) => setVisualStatus(e instanceof Error ? e.message : '补丁失败'))
-                        }}
-                        className={buttonClass('tonal', 'sm')}
-                      >
-                        应用属性补丁
-                      </button>
-                      <button
-                        type="button"
-                        disabled={!visualNodeId.trim()}
-                        onClick={() => {
-                          void api
-                            .artifactApplyNodeOps(
-                              conversationId,
-                              current.id,
-                              current.versionId,
-                              [
+                    <div className="flex flex-col gap-1.5">
+                      {effectiveVisualNodeIds.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1 text-xs">
+                          <span className="text-muted-foreground">已选节点：</span>
+                          {effectiveVisualNodeIds.map((nid) => (
+                            <span
+                              key={nid}
+                              className="rounded-chip bg-accent-soft px-1.5 py-0.5 font-mono text-accent-strong"
+                            >
+                              {nid}{lockedNodeIds.includes(nid) ? ' · 已锁定' : ''}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={visualNodeId}
+                          onChange={(e) => setVisualNodeId(e.target.value)}
+                          placeholder="节点 ID（可点选/框选画布）"
+                          className="w-36 rounded-control border border-border bg-surface px-2 py-1 text-foreground"
+                        />
+                        <input
+                          type="text"
+                          value={visualTextPatch}
+                          onChange={(e) => setVisualTextPatch(e.target.value)}
+                          placeholder="修改文案"
+                          className="min-w-0 flex-1 rounded-control border border-border bg-surface px-2 py-1 text-foreground"
+                        />
+                        <select
+                          aria-label="节点色调"
+                          value={visualTone}
+                          onChange={(e) => setVisualTone(e.target.value)}
+                          className="rounded-control border border-border bg-surface px-2 py-1 text-foreground"
+                        >
+                          <option value="">默认色调</option>
+                          <option value="accent">强调 (accent)</option>
+                          <option value="muted">次要 (muted)</option>
+                          <option value="success">成功 (success)</option>
+                          <option value="warning">警告 (warning)</option>
+                          <option value="danger">警示 (danger)</option>
+                        </select>
+                        <select
+                          aria-label="节点尺寸"
+                          value={visualSize}
+                          onChange={(e) => setVisualSize(e.target.value)}
+                          className="rounded-control border border-border bg-surface px-2 py-1 text-foreground"
+                        >
+                          <option value="">默认尺寸</option>
+                          <option value="sm">紧凑 (sm)</option>
+                          <option value="md">标准 (md)</option>
+                          <option value="lg">放大 (lg)</option>
+                        </select>
+                        <input
+                          type="text"
+                          value={visualAssetId}
+                          onChange={(e) => setVisualAssetId(e.target.value)}
+                          placeholder="替换图片 assetId（可选）"
+                          className="w-36 rounded-control border border-border bg-surface px-2 py-1 text-foreground"
+                        />
+                        <button
+                          type="button"
+                          disabled={effectiveVisualNodeIds.length === 0}
+                          onClick={() => {
+                            const stylePatch: Record<string, unknown> = {}
+                            if (visualTone) stylePatch.tone = visualTone
+                            if (visualSize) stylePatch.size = visualSize
+                            const prevVersionId = current.versionId
+                            void api
+                              .artifactApplyVisualPatch(
+                                conversationId,
+                                current.id,
+                                current.versionId,
                                 {
-                                  op: 'duplicate',
-                                  nodeId: visualNodeId.trim(),
-                                  parentId: null,
-                                  index: null,
-                                  rect: null,
-                                  locked: null,
+                                  nodeIds: effectiveVisualNodeIds,
+                                  text: visualTextPatch.trim() ? visualTextPatch : null,
+                                  stylePatch,
+                                  assetId: visualAssetId.trim() ? visualAssetId.trim() : null,
                                 },
-                              ],
-                            )
-                            .then(() => setVisualStatus(`已复制节点 ${visualNodeId.trim()} 并生成新 ID`))
-                            .catch((e) => setVisualStatus(e instanceof Error ? e.message : '节点操作失败'))
-                        }}
-                        className={buttonClass('ghost', 'sm')}
-                      >
-                        复制节点
-                      </button>
+                              )
+                              .then((updated) => {
+                                setUndoVersionStack((prev) => [...prev.slice(-19), prevVersionId])
+                                setRedoVersionStack([])
+                                onRetryLoad()
+                                setVisualStatus(
+                                  `已应用 ${effectiveVisualNodeIds.join(', ')} 样式/文案/图片补丁 -> v${updated.versionNumber}`,
+                                )
+                              })
+                              .catch((e) => setVisualStatus(e instanceof Error ? e.message : '补丁失败'))
+                          }}
+                          className={buttonClass('tonal', 'sm')}
+                        >
+                          应用属性补丁
+                        </button>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={effectiveVisualNodeIds.length === 0}
+                          onClick={() => {
+                            const targetId = effectiveVisualNodeIds[0]
+                            void handleCompositionNodeOp({
+                              op: 'duplicate',
+                              nodeId: targetId,
+                              parentId: null,
+                              index: null,
+                              rect: null,
+                              locked: null,
+                            })
+                          }}
+                          className={buttonClass('ghost', 'sm')}
+                        >
+                          复制节点
+                        </button>
+                        <button
+                          type="button"
+                          disabled={effectiveVisualNodeIds.length === 0}
+                          onClick={() => {
+                            const targetId = effectiveVisualNodeIds[0]
+                            const isLocked = lockedNodeIds.includes(targetId)
+                            void handleCompositionNodeOp({
+                              op: 'lock',
+                              nodeId: targetId,
+                              parentId: null,
+                              index: null,
+                              rect: null,
+                              locked: !isLocked,
+                            })
+                          }}
+                          className={buttonClass('ghost', 'sm')}
+                        >
+                          {effectiveVisualNodeIds[0] && lockedNodeIds.includes(effectiveVisualNodeIds[0]) ? '解锁节点' : '锁定节点'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={effectiveVisualNodeIds.length === 0 || lockedNodeIds.includes(effectiveVisualNodeIds[0])}
+                          onClick={() => {
+                            const targetId = effectiveVisualNodeIds[0]
+                            void handleCompositionNodeOp({
+                              op: 'resize',
+                              nodeId: targetId,
+                              parentId: null,
+                              index: null,
+                              rect: { x: 0, y: 0, width: 520, height: 180 },
+                              locked: null,
+                            })
+                          }}
+                          className={buttonClass('ghost', 'sm')}
+                        >
+                          调整尺寸
+                        </button>
+                        <button
+                          type="button"
+                          disabled={effectiveVisualNodeIds.length === 0 || lockedNodeIds.includes(effectiveVisualNodeIds[0])}
+                          onClick={() => {
+                            const targetId = effectiveVisualNodeIds[0]
+                            void handleCompositionNodeOp({
+                              op: 'delete',
+                              nodeId: targetId,
+                              parentId: null,
+                              index: null,
+                              rect: null,
+                              locked: null,
+                            })
+                          }}
+                          className={buttonClass('ghost', 'sm')}
+                        >
+                          删除节点
+                        </button>
+                        <button
+                          type="button"
+                          disabled={undoVersionStack.length === 0}
+                          onClick={() => void handleVisualUndo()}
+                          className={buttonClass('ghost', 'sm')}
+                        >
+                          撤销 ({undoVersionStack.length})
+                        </button>
+                        <button
+                          type="button"
+                          disabled={redoVersionStack.length === 0}
+                          onClick={() => void handleVisualRedo()}
+                          className={buttonClass('ghost', 'sm')}
+                        >
+                          重做 ({redoVersionStack.length})
+                        </button>
+                      </div>
                     </div>
                   )}
                   {(current.type === 'html' || current.type === 'svg') && (
@@ -1938,11 +2155,46 @@ export function ArtifactPanel({
                   )}
                   <div className="flex flex-wrap items-center gap-1.5">
                     <input
+                      type="number"
+                      aria-label="批注区域 X"
+                      value={regionRect.x}
+                      onChange={(e) => setRegionRect((r) => ({ ...r, x: Number(e.target.value) || 0 }))}
+                      className="w-16 rounded-control border border-border bg-surface px-1.5 py-1 text-foreground"
+                    />
+                    <input
+                      type="number"
+                      aria-label="批注区域 Y"
+                      value={regionRect.y}
+                      onChange={(e) => setRegionRect((r) => ({ ...r, y: Number(e.target.value) || 0 }))}
+                      className="w-16 rounded-control border border-border bg-surface px-1.5 py-1 text-foreground"
+                    />
+                    <input
+                      type="number"
+                      aria-label="批注区域宽"
+                      value={regionRect.width}
+                      onChange={(e) => setRegionRect((r) => ({ ...r, width: Math.max(16, Number(e.target.value) || 16) }))}
+                      className="w-16 rounded-control border border-border bg-surface px-1.5 py-1 text-foreground"
+                    />
+                    <input
+                      type="number"
+                      aria-label="批注区域高"
+                      value={regionRect.height}
+                      onChange={(e) => setRegionRect((r) => ({ ...r, height: Math.max(16, Number(e.target.value) || 16) }))}
+                      className="w-16 rounded-control border border-border bg-surface px-1.5 py-1 text-foreground"
+                    />
+                    <input
                       type="text"
                       value={regionNote}
                       onChange={(e) => setRegionNote(e.target.value)}
                       placeholder="输入区域批注生成批量修改提案…"
                       className="min-w-0 flex-1 rounded-control border border-border bg-surface px-2 py-1 text-foreground"
+                    />
+                    <input
+                      type="text"
+                      value={regionProposedFragment}
+                      onChange={(e) => setRegionProposedFragment(e.target.value)}
+                      placeholder="建议替换片段（可选）"
+                      className="w-40 rounded-control border border-border bg-surface px-2 py-1 text-foreground"
                     />
                     <button
                       type="button"
@@ -1951,13 +2203,15 @@ export function ArtifactPanel({
                         void api
                           .artifactRegionAnnotationsBatch(conversationId, current.id, current.versionId, [
                             {
-                              region: { x: 0, y: 0, width: 320, height: 120 },
+                              region: regionRect,
                               note: regionNote.trim(),
-                              proposedFragment: null,
+                              proposedFragment: regionProposedFragment.trim() || null,
                             },
                           ])
                           .then((created) => {
                             setRegionNote('')
+                            setRegionProposedFragment('')
+                            onRetryLoad()
                             setVisualStatus(`已生成 ${created.length} 条批注提案`)
                           })
                           .catch((e) => setVisualStatus(e instanceof Error ? e.message : '创建批注提案失败'))
@@ -2086,6 +2340,11 @@ export function ArtifactPanel({
                       onRetryPreview={canManualRetryPreview && recovery && !previewRetryDisabled ? handleRequestPreviewRetry : undefined}
                       onViewSource={() => setSourceMode(true)}
                       managedPreview={managedPreview}
+                      selectedNodeIds={selectedNodeIds}
+                      lockedNodeIds={lockedNodeIds}
+                      onSelectionChange={editingCurrent ? handleCompositionSelectionChange : undefined}
+                      onNodeOp={editingCurrent ? (op) => void handleCompositionNodeOp(op) : undefined}
+                      onDocumentUpdated={() => onRetryLoad()}
                     />
                   </ErrorBoundary>
                 </motion.div>

@@ -17,6 +17,7 @@ import type {
   CustomArtifactTypeDefinition,
   IsolatedNodeSelection,
   SourceBindingView,
+  VisualNodeOperation,
 } from '@/lib/contract'
 import { MarkdownView } from '@/features/chat/markdown'
 import { CodeSnippet, CompositionRenderer } from './composition-renderer'
@@ -91,6 +92,11 @@ export interface ArtifactRendererProps {
   onViewSource?: () => void
   onPreviewSettled?: (attemptKey: string | number) => void
   managedPreview?: ManagedPreviewState
+  selectedNodeIds?: string[]
+  lockedNodeIds?: string[]
+  onSelectionChange?: (nodeIds: string[]) => void
+  onNodeOp?: (op: VisualNodeOperation) => void
+  onDocumentUpdated?: (doc: ArtifactDocument) => void
 }
 
 function PreviewStatusBanner({
@@ -520,6 +526,11 @@ function SvgArtifactPreview({
   onViewSource?: () => void
   onPreviewSettled?: (attemptKey: string | number) => void
   managedPreview?: ManagedPreviewState
+  selectedNodeIds?: string[]
+  lockedNodeIds?: string[]
+  onSelectionChange?: (nodeIds: string[]) => void
+  onNodeOp?: (op: VisualNodeOperation) => void
+  onDocumentUpdated?: (doc: ArtifactDocument) => void
 }) {
   const [iframeLoaded, setIframeLoaded] = useState(false)
   const [sanitizeFailed, setSanitizeFailed] = useState(false)
@@ -647,6 +658,11 @@ export function ArtifactRenderer({
   onViewSource,
   onPreviewSettled,
   managedPreview,
+  selectedNodeIds,
+  lockedNodeIds,
+  onSelectionChange,
+  onNodeOp,
+  onDocumentUpdated,
 }: ArtifactRendererProps) {
   const effectiveAttemptKey = previewAttemptKey ?? `${artifact.id}:${artifact.versionId}`
   const isolatedFingerprint = selectedIsolatedNode?.nodeFingerprint ?? undefined
@@ -784,17 +800,23 @@ export function ArtifactRenderer({
       return withSourcesFooter(
         <div className="h-full overflow-auto bg-surface">
           <ChatScope.Provider key={artifact.id+artifact.versionId} value={compParsed.value.schemaVersion===2 ? {doc:artifact,root:compParsed.value.root,live:!!live}:null}>
-            <CompositionRenderer spec={compParsed.value} />
+            <CompositionRenderer
+              spec={compParsed.value}
+              selectedNodeIds={selectedNodeIds}
+              lockedNodeIds={lockedNodeIds}
+              onSelectionChange={onSelectionChange}
+              onNodeOp={onNodeOp}
+            />
           </ChatScope.Provider>
         </div>,
       )
     }
     case 'image':
-      return withSourcesFooter(<ImageArtifactView artifact={artifact} />)
+      return withSourcesFooter(<ImageArtifactView artifact={artifact} onUpdated={onDocumentUpdated} />)
     case 'sheet':
-      return withSourcesFooter(<SheetArtifactView artifact={artifact} />)
+      return withSourcesFooter(<SheetArtifactView artifact={artifact} onUpdated={onDocumentUpdated} />)
     case 'slides':
-      return withSourcesFooter(<SlidesArtifactView artifact={artifact} />)
+      return withSourcesFooter(<SlidesArtifactView artifact={artifact} onUpdated={onDocumentUpdated} />)
     default: {
       if (customArtifactType && customArtifactType.active !== false) {
         return withSourcesFooter(

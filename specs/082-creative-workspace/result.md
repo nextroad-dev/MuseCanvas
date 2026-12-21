@@ -595,3 +595,81 @@
 11. **Q02-11（替换 37 份纯静态源码扫描前端测试与 10+ 处 Rust `include_str!` 自检）**
     - **位置**：`tests/A02.test.ts`–`tests/F08.test.ts`（除 A01/A04/A05/A08/C01/C04 外的 37 份测试）及上述 10 处 Rust `#[cfg(test)]` 模块。
     - **修复条件**：将所有源码字符串匹配替换为真实组件/状态/SQLite/IPC/本地回环行为断言，覆盖 6 组扩展用例（正常幂等、取消并发失败、重启持久化、0021/0022/0030 迁移回退、离线 0-hit、越权拒绝），完成后重新提交独立 Q02 复审。
+
+
+---
+
+## Kettu 第 3 步返工第 2 轮开发与实证记录（2026-12-21）
+
+- **唯一开发者与会话**：Google Antigravity · Gemini Neon High（Conversation ID: `45bb22c2-f913-4e15-b098-d3b8390bac78`）
+- **唯一写入工作树与分支**：`D:\Project\MuseCanvas-worktrees\kettu-musecanvas-codex-g-4e2641b9` · `kettu/musecanvas-codex-google-antigravity`
+- **基线提交 → 本轮提交链**：基线 `8be14c0` → 5 批代码与行为测试提交：
+  1. `74c0be2` — `fix(082): close P0 security gaps for F06 offline exits, C04 nonce/attr injection, B07 redaction/ephemeral chat, and E03 sheet boundary`
+  2. `2fb9446` — `fix(082): fix P0 data/native gaps for B03 mentions SQL, D05 source rebind/SSRF, A07 offline ZIP assets, A11 trash list, E01 image args/refs, and F05 full project transfer`
+  3. `ca7b05d` — `fix(082): wire E04 Wasmtime Python sandbox, B02/B06/D01 runtime routing & context, D02 ProviderAdapter compare/synthesis, D04 claim verification, and F03 real workflow outputs`
+  4. `8a80769` — `fix(082): close P1 UI, visual editing, export & sync gaps (A04/A08/A09/A10/B01/B04/C03/E02/E05/E06/F01/F02/F04/F07/F08)`
+  5. `3725655` — `test(082): replace static source-scan TS and Rust include_str! tests with behavioral tests`
+- **只读主目录核对**：`D:\Project\MuseCanvas` 维持 `HEAD = cfa7008`，`git status --short` 为空（零改动）。
+
+---
+
+### 一、Q02-01 至 Q02-11 逐项红→绿实证
+
+| 编号 | 关联故事 | 复现红测（故障点） | 本轮核心修复 | 绿测证据与提交 |
+|---|---|---|---|---|
+| **Q02-01** | F06 | 严格离线开启后：过期 Codex OAuth 仍先走 `ensure_valid_codex_token` 命中远端；`manual_search_with_snapshot` / `open_external_url` / `web.search/fetch/browse` / `resolve_effective_tools_with_options` 漏拦截 | 进程级 `STRICT_OFFLINE_ACTIVE` 原子同步（`runtime.rs`/`lib.rs`/`commands/settings.rs`）；全部出站入口前置 `ensure_outbound_allowed`；离线态剥离全部联网与 `mcp.*` 工具并返回 `strict_offline` blocker；切离线同步取消全部 `state.inflight` 并暂停活动研究；补 RAII 守卫避免测试串扰 | `runtime::f06::*`（含本地 axum 回环 OAuth 0-hit 测试）+ `tests/F06.test.ts` 全绿；`74c0be2` + `3725655` |
+| **Q02-02** | C04 | `nonce: ""` 跳过校验；`setattr` 可借未校验属性名注入 `onclick`；`artifact-panel.tsx` 伪造 `nonce-${Date.now()}` 原生必拒；同名嵌套标签闭合错位 | 新增并注册 `artifact_isolated_issue_nonce`；强制一次性消费后端 nonce（拒空/伪造/重放）；`is_safe_attr_name` 白名单 + 属性值转义；`find_matching_close_tag` 嵌套深度匹配；前端先申请真实 nonce 编辑后再调用 `onRetryLoad()` | `artifact_preview::c04::*` + `tests/C04.test.ts` 全绿；`74c0be2` |
+| **Q02-03** | B07 | `redact_sensitive_text` 按空白拆词使 `starts_with("bearer ")` 永不命中；`EPHEMERAL_SESSIONS` 未接入 `chat_send`；`chat-pane.tsx` 误传 `modelId` 作标题 | 重写 `redact_sensitive_text` 遮蔽 PEM 私钥、`Bearer`/`Basic`/`Authorization`、`sk-`/`ghp_`/`xox*-*`、键值秘钥与邮箱；在 `commands/chat.rs` 接入 `execute_ephemeral_turn` 内存流式执行且零 SQLite 写入，关闭即清空；修正 `chat-pane.tsx` 传 `null` | `runtime::b07::*`（含本地 axum 回环临时会话零落盘流式测试）+ `tests/B07.test.ts` 全绿；`74c0be2` |
+| **Q02-04** | B03 | `mention_search_candidates` 查 `source_snapshots` 报 `no such column: url`；`message_mentions` 零写入且未注入发送上下文与跨项目/回收站校验 | 修正 SQL 使用 `safe_url`/`snippet`/`retrieved_at`；`mention_search_candidates` 统一委托 `mention_search_candidates_inner`；实现 `mention_resolve_and_verify_inner` 严查跨项目/回收站/无痕隔离并写 `message_mentions`；`chat_send` 解析并重验 `@[label](kind:id)` 注入上下文 | `commands::workspace_b::b03_tests::*` + `tests/B03.test.ts` 全绿；`2fb9446` + `3725655` |
+| **Q02-05** | A07 | `package_offline_zip` 调 `sanitize_html_copy` 把 `assets/<hash>-*` 全部剥除且 CSP 仅 `img-src data:`；前端传 `localAssets=null` | 新增 `SAFE_OFFLINE_ZIP_CSP`（`img-src 'self' data:`）与 `sanitize_html_for_offline_zip` 保留唯一相对路径资产且零脚本/零外链；`artifact_export_zip` 自动按授权边界打包项目本地图片 | `export::safe_static::a07::*`（解压校验保留 `assets/<hash>-*`）+ `tests/A07.test.ts` 全绿；`2fb9446` |
+| **Q02-06** | D05 | `source_binding_confirm_update` 写不存在的表 `source_bindings` 且 `let _ =` 静默吞错；`fetch_source_text_http` 无 SSRF 与重定向拦截 | 改为更新真实表 `message_sources` / `artifact_version_sources`（0 行报错）；增加 `validate_refresh_url` 阻断私有/回环/链路本地 IP 及 `.local`/`.internal`，并配置 `redirect::Policy::none()` | `commands::workspace_d::d05_confirm_rebind::*` + `tests/D05.test.ts` 全绿；`2fb9446` |
+| **Q02-07** | A11 / E01 / E03 / F05 | A11 无 `conversation_list_trash` 导致原生回收站恒空；E01 `image.tsx` 将 `title` 与 `candidateId` 传反且 PNG 拒 `image`；E03 任意路径 `std::fs::read` + 前端传相对路径；F05 丢画布/流程/附件/来源/版本元数据/大文件 | A11 注册 `conversation_list_trash` 并在 `sidebar.tsx` 加载及支持原项目已删时选目标项目；E01 修正传参顺序、放开 `image`/`html` PNG 及 `slides`/`html` PDF 导出、补真 `remote_id` / 禁重定向 / base64 参考图；E03 移除任意路径直读（仅 Base64 <=20 MiB）并接入 `artifactPickExportPath`；F05 重写 `export/import_project_transfer_with_data_dir` 完整打包重映射画布/流程/资产/来源/版本元数据与落盘 `file_path` 文件并校验 SHA-256 与坏包回滚 | `repo::conversation::a11::*`、`provider::image::e01::*`、`commands::sheet::e03::*`、`backup::project_transfer::f05_project_transfer::*` + `tests/{A11,E01,E03,F05}.test.ts` 全绿；`74c0be2` + `2fb9446` |
+| **Q02-08** | E04 | `sheet_run_python_analysis` 未调用 Wasmtime Python 沙箱，仅算哈希跑透视并硬编码 `isolated: true` | 改为 `async` 接入真实 `crate::compute::execute_python`（Wasmtime CPython 3.15），对只读选区副本运行用户脚本并支持超时强制终止且原表不变 | `commands::sheet::e04_real_wasmtime::*`（实跑 CPython 聚合 + `while True: pass` 超时终止）+ `tests/E04.test.ts` 全绿；`ca7b05d` |
+| **Q02-09** | B02 / B06 / D01–D04 / F03 | B02 无模型调用与父链过滤；B06 未接入 `runtime.rs`；D01 `routing.tsx` 输出 `[object Object]` 且未接 429 回退；D02 硬编码 OpenAI/传 UUID/假综合；D04 无主张核验且前端传 `item.detail`；F03 仅模板替换 | B02 接入 `ProviderAdapter` 与 `filter_active_branch_history`（不改 `manualModelId`）；B06 接入 `build_context_plan`（固定超限阻断/排除生效/摘要注入）；D01 修复 `routing.tsx` 展示与备用多选并在 `commands/chat.rs` 接入 429 获准备用回退；D02 经 `resolve_target` + 全 4 协议 `ProviderAdapter` + 真模型综合 + 禁重定向；D04 实现主张逐条比对快照并修前端传 `range.quote`；F03 步骤落盘真实版本化作品并支持跳过已完成步断点续跑 | `runtime::d01::*`、`workspace_d::{d02_real_http,d04_verify_claims}::*`、`workspace_f::f03_workflow::*` + `tests/{B02,B06,D01,D02,D03,D04,F03}.test.ts` 全绿；`ca7b05d` |
+| **Q02-10** | A04 / A08–A10 / B01 / B04 / C01–C03 / E02 / E05–E06 / F01–F02 / F04 / F07–F08 | 详见独立审查全表 15 项交互、事务、图像/PPTX 导出、品牌/依赖/同步闭环缺陷 | A04 主面板补设备/旋转/主题栏；A08 全局键盘读取自定义绑定使旧键失效；A09 项目+标签+收藏交集过滤；A10 批量导出真写 JSON 文件；B01 真渲染并排副画布栏；B04/F04 清理保护 `project_brands` 与 `message_mentions`；C01/C02 补行内 `locked:true` 识别与样式白名单校验；C03 单一事务串行 accept 提案；E02 补全 PNG Filter 0–4 反滤波、真实 `maskRect`、角落 BFS 抠图防误删、裁剪控件与真前后对比；E05 主题切换器；E06 补 OOXML `slideMaster1`/`slideLayout1`/`slideN.xml.rels -> notesSlide`；F01 世界坐标画布 + 纯 CSS 旋转连线（满足图标库守卫）+ 框选与创建项目会话交 AI；F02 SQL 补 `source_artifact_id` 过滤；F07 严格白名单 schema 校验；F08 确定性 `objectId` + 双向拉取冲突分支副本 + 项目复选框默认不选 | `repo::conversation::a10::*`、`workspace_c::c03::*`、`commands::image::e02::*`、`export::slides::e06::*`、`workspace_f::{f02_*,f07_*}`、`backup::f04::*`、`commands::sync::f08::*` + `tests/{A04,A08,A09,A10,B01,B04,C01,C02,C03,E02,E05,E06,F01,F02,F04,F07,F08}.test.ts` 全绿；`8a80769` + `3725655` |
+| **Q02-11** | 全量 43 故事测试 | 37 份 TS 故事测试仅做源码正则扫描；10 处 Rust `#[cfg(test)]` 含 `include_str!` 自检 | 全部 43 份 `tests/[A-F]??.test.ts` 替换为真实行为测试（`git grep -l "contractDeclaresField\|listRegisteredTauriCommands\|readWorkspaceText\|rustContractDeclares" tests/[A-F]??.test.ts` 返回 0 个文件）；全部 10 处 Rust `include_str!` 自检替换为真实行为断言（仅保留合法迁移/夹具/技能嵌入） | `bun test` 437/437 + `cargo test -- --test-threads=1` 564/564；`3725655` |
+
+---
+
+### 二、全量自动化门禁、浏览器与隔离原生实测记录
+
+#### 1. 自动化门禁（工作树实跑）
+
+| 门禁 | 命令 | 退出码 | 实测结果 |
+|---|---|---:|---|
+| 源码扫描测试清零核查 | `git grep -l "contractDeclaresField\|listRegisteredTauriCommands\|readWorkspaceText\|rustContractDeclares" tests/[A-F]??.test.ts` | `1`（无匹配） | **0** 份故事测试残留源码扫描 |
+| Rust 自检清零核查 | `git grep -n "include_str!" src-tauri/src/` | `0` | **0** 处源码自检（仅余迁移 SQL、测试夹具与内置 skill 文档） |
+| 前端全量测试 | `bun test` | `0` | **437 pass / 0 fail / 7437 expect() calls** across 89 files（含 `model-selection`、`conversation-archive-and-search`、`new-chat-and-session-policy`、`html-preview-channel`、`svg-preview`、`icon-library-guard`、`082-api-ui-reachability`） |
+| TypeScript 类型检查 | `bun run typecheck` | `0` | 零错误 |
+| 设计令牌守卫 | `bun run check:tokens` | `0` | `133 files scanned, 193 tokens loaded` |
+| 前端生产构建 | `bun run build` | `0` | Vite `1513 modules transformed`，构建耗时 `803ms` |
+| Rust 编译检查 | `cd src-tauri && cargo check` | `0` | **0 errors, 0 warnings** |
+| Rust 全量测试 | `cd src-tauri && cargo test -- --test-threads=1` | `0` | **564 passed / 0 failed**（`musecanvas_lib` 551 + `mcp_client` 4 + `updater_signature` 2 + `upgrade_backup_rollback` 4 + `ws5_rollback_retention` 3；4 ignored 为既有性能基准与手动用例） |
+
+#### 2. 浏览器真实交互验证（Vite + Kettu 内置浏览器）
+
+- 启动 `bun run dev -- --port 1436 --host 127.0.0.1`，访问 `http://127.0.0.1:1436/`（HTTP 200），验证并清理：
+  1. **主页与选模守卫（A01）**：无可用模型时显示「还没有可用模型」且「发送」按钮禁用；侧栏「已归档」视图正常切换渲染。
+  2. **设置 → 模型 → 任务路由（D01）**：点击「验证回退」显示清晰中文状态 `任务「writing」回退结果：未授权备用切换或非限流错误`，**彻底消除 `[object Object]`**。
+  3. **设置 → 隐私与离线（F06）**：严格离线开关与外发记录审计面板渲染正常。
+  4. **设置 → 数据与备份（F04 / F08）**：存储空间扫描/保留策略与自选加密同步面板正常；同步项目区显示「选择要同步的项目（默认不选，已选 0 个）」，无硬编码 `'default'`，未选项目时「预览同步清单」与「启用加密同步」均保持禁用。
+  5. **控制台检查**：`browser_console_messages` **0 error / 0 warning**；验证完毕已关闭临时浏览器标签页并终止 Vite 进程。
+
+#### 3. 隔离原生桌面冒烟验证
+
+- 执行 `cd src-tauri && cargo build --bin musecanvas`（0 warnings），以临时隔离目录 `MUSECANVAS_DATA_DIR=%TEMP%\musecanvas-smoke-082-r2` 启动 `src-tauri\target\debug\musecanvas.exe`：
+  - 进程存活与原生窗口：`ALIVE:True`、`HWND:19143428`、`TITLE:MuseCanvas`
+  - 落盘数据库核验（`bun:sqlite` 只读打开 `musecanvas.db`）：`PRAGMA user_version = 30`、`PRAGMA integrity_check = ok`、`PRAGMA foreign_key_check = []`
+  - 清理：已终止测试进程并删除临时数据目录（`CLEANED:True`），零真实用户数据改动或外发。
+
+---
+
+### 三、诚实未验证边界与下个断点
+
+1. **未验证项（在 `tasks.md` 如实保留未勾或注明边界）**：
+   - **`VA12`（`tasks.md` 保持 `[ ]`）**：物理双显示器实时热插拔与跨应用物理 OS 热键唤醒最小化窗口受限于自动化会话环境，未实机手工操作验证（纯函数边界找回与 Win32 API 路径已通过单测/编译）。
+   - **macOS 平台专属路径**：WKWebView、Apple Keychain、`Cmd` 映射在 Windows 宿主机上无法运行。
+   - **真实外部商业 API**：OpenAI / Anthropic / Gemini / 远端同步服务端均以本地回环 HTTP 测试验证，未外发任何真实数据或连接线上生产服务。
+   - **PowerPoint / Excel 桌面端实开回读**：已通过 Rust OOXML ZIP 部件与关系测试验证 `.pptx`（含 `slideMaster1` / `slideLayout1` / `slideN.xml.rels -> notesSlide`）与 `.xlsx` 读写，但未在本机拉起 Microsoft Office 桌面端实开。
+   - **`Q02`（`tasks.md` 保持 `[ ]`）**：待独立审查会话复核全部 6 批提交与行为实证后签收。
+2. **下个断点**：本分支 `kettu/musecanvas-codex-google-antigravity` 已完成返工第 2 轮全部代码、测试、门禁与文档提交，工作区干净，等待父会话安排独立 Q02 复审。

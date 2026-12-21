@@ -193,6 +193,7 @@ pub async fn execute_compare_branches_http(
     targets: Vec<(String, String, String, Option<String>)>, // (run_id, model_id, endpoint_url, api_key)
 ) -> Vec<ParallelCompareBranch> {
     let client = match reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(20))
         .build()
     {
@@ -278,6 +279,120 @@ pub async fn execute_compare_branches_http(
     futures_util::future::join_all(futs).await
 }
 
+/// Executes parallel compare branches through the canonical `ProviderAdapter` layer
+/// (all 4 protocols: OpenAI Chat, OpenAI Responses, Anthropic Messages, Gemini) using
+/// remote model IDs and a no-redirect HTTP client.
+async fn execute_compare_branches_via_adapters(
+    prompt: &str,
+    targets: Vec<(String, String, crate::runtime::ChatTarget)>,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Vec<ParallelCompareBranch> {
+    let no_redirect_http = match reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(25))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return targets
+                .into_iter()
+                .map(|(run_id, model_id, _)| ParallelCompareBranch {
+                    run_id,
+                    model_id,
+                    status: "failed".into(),
+                    content: None,
+                    usage_tokens: 0,
+                    error: Some(format!("初始化 HTTP 客户端失败：{e}")),
+                })
+                .collect();
+        }
+    };
+
+    let futs = targets.into_iter().map(|(run_id, model_id, target)| {
+        let http = no_redirect_http.clone();
+        let prompt = prompt.to_owned();
+        let cancel = cancel.clone();
+        async move {
+            let adapter = match crate::provider::adapter_for(target.config, http) {
+                Ok(a) => a,
+                Err(e) => {
+                    return ParallelCompareBranch {
+                        run_id,
+                        model_id,
+                        status: "failed".into(),
+                        content: None,
+                        usage_tokens: 0,
+                        error: Some(e.message),
+                    };
+                }
+            };
+            let req = crate::provider::ChatRequest {
+                model: target.model.remote_id,
+                system: None,
+                messages: vec![crate::provider::ChatMessage {
+                    role: crate::contract::MessageRole::User,
+                    content: prompt,
+                    tool_call_id: None,
+                    tool_call_name: None,
+                    tool_calls: Vec::new(),
+                    images: Vec::new(),
+                }],
+                tools: Vec::new(),
+                max_tokens: None,
+                temperature: None,
+                thinking: None,
+                reasoning_summary: crate::contract::ReasoningSummaryMode::default(),
+            };
+            match adapter.stream(req, cancel).await {
+                Ok(mut stream) => {
+                    use futures_util::StreamExt;
+                    let mut text = String::new();
+                    let mut tokens = 0u64;
+                    while let Some(item) = stream.next().await {
+                        match item {
+                            Ok(crate::provider::StreamChunk::Delta(d)) => text.push_str(&d),
+                            Ok(crate::provider::StreamChunk::Usage(u)) => {
+                                tokens = u.input_tokens.saturating_add(u.output_tokens);
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                return ParallelCompareBranch {
+                                    run_id,
+                                    model_id,
+                                    status: "failed".into(),
+                                    content: None,
+                                    usage_tokens: 0,
+                                    error: Some(e.message),
+                                };
+                            }
+                        }
+                    }
+                    if tokens == 0 && !text.is_empty() {
+                        tokens = (text.len() as u64 / 4).max(1);
+                    }
+                    ParallelCompareBranch {
+                        run_id,
+                        model_id,
+                        status: "done".into(),
+                        content: Some(text),
+                        usage_tokens: tokens,
+                        error: None,
+                    }
+                }
+                Err(e) => ParallelCompareBranch {
+                    run_id,
+                    model_id,
+                    status: "failed".into(),
+                    content: None,
+                    usage_tokens: 0,
+                    error: Some(e.message),
+                },
+            }
+        }
+    });
+    futures_util::future::join_all(futs).await
+}
+
 #[tauri::command]
 pub async fn compare_run_start(
     state: State<'_, AppState>,
@@ -291,7 +406,7 @@ pub async fn compare_run_start(
         return Err(AppError::invalid("并行比较至少需要选择 2 个模型"));
     }
 
-    let (id, prompt_text, http_targets) = {
+    let (id, prompt_text, adapter_targets, initial_branches) = {
         let conn = lock_db(&state)?;
         let per_run = per_run_estimate.unwrap_or(2_000);
         let synth = synthesis_reserve.unwrap_or(1_500);
@@ -303,17 +418,10 @@ pub async fn compare_run_start(
                 "并行比较与综合预留用量 ({required} tokens) 超出预算上限 ({budget_tokens} tokens)，已阻止发起"
             )));
         }
-        crate::runtime::ensure_outbound_allowed(
-            &conn,
-            "https://compare.local",
-            "model",
-            Some(&conversation_id),
-            None,
-        )?;
 
         let prompt_text: String = conn
             .query_row(
-                "SELECT content FROM messages WHERE conversation_id = ?1 AND role = 'user' ORDER BY seq DESC LIMIT 1",
+                "SELECT content FROM messages WHERE conversation_id = ?1 AND role = 'user' ORDER BY created_at DESC LIMIT 1",
                 [&conversation_id],
                 |r| r.get(0),
             )
@@ -329,31 +437,31 @@ pub async fn compare_run_start(
         for model_id in &model_ids {
             let rid = repo::new_id();
             run_ids.push(rid.clone());
-            branches.push(ParallelCompareBranch {
-                run_id: rid.clone(),
-                model_id: model_id.clone(),
-                status: "running".into(),
-                content: None,
-                usage_tokens: 0,
-                error: None,
-            });
-            let prov: Option<(String, Option<String>)> = conn
-                .query_row(
-                    "SELECT p.id, p.base_url FROM models m JOIN providers p ON p.id = m.provider_id WHERE m.id = ?1",
-                    [model_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            if let Some((pid, Some(base_url))) = prov {
-                let clean = base_url.trim();
-                if !clean.is_empty() {
-                    let url = if clean.ends_with("/chat/completions") {
-                        clean.to_owned()
-                    } else {
-                        format!("{}/chat/completions", clean.trim_end_matches('/'))
-                    };
-                    let key = state.creds.get(&pid).ok().flatten();
-                    targets.push((rid, model_id.clone(), url, key));
+            // Resolves provider enabled, real provider.base_url strict offline guard, credentials, and remote_id
+            match crate::runtime::resolve_target(&conn, &*state.creds, model_id) {
+                Ok(target) => {
+                    branches.push(ParallelCompareBranch {
+                        run_id: rid.clone(),
+                        model_id: model_id.clone(),
+                        status: "running".into(),
+                        content: None,
+                        usage_tokens: 0,
+                        error: None,
+                    });
+                    targets.push((rid, model_id.clone(), target));
+                }
+                Err(e) => {
+                    if e.kind == ErrorKind::Network && e.message.contains("严格离线") {
+                        return Err(e);
+                    }
+                    branches.push(ParallelCompareBranch {
+                        run_id: rid,
+                        model_id: model_id.clone(),
+                        status: "failed".into(),
+                        content: None,
+                        usage_tokens: 0,
+                        error: Some(e.message),
+                    });
                 }
             }
         }
@@ -372,18 +480,32 @@ pub async fn compare_run_start(
                 now,
             ],
         )?;
-        (id, prompt_text, targets)
+        (id, prompt_text, targets, branches)
     };
 
-    if !http_targets.is_empty() {
-        let completed_branches = execute_compare_branches_http(&prompt_text, http_targets).await;
-        let used: u64 = completed_branches.iter().map(|b| b.usage_tokens).sum();
+    if !adapter_targets.is_empty() {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let inflight_key = format!("compare:{id}");
+        if let Ok(mut map) = state.inflight.lock() {
+            map.insert(inflight_key.clone(), cancel.clone());
+        }
+        let ran = execute_compare_branches_via_adapters(&prompt_text, adapter_targets, cancel).await;
+        if let Ok(mut map) = state.inflight.lock() {
+            map.remove(&inflight_key);
+        }
+        let mut by_run: std::collections::HashMap<String, ParallelCompareBranch> =
+            ran.into_iter().map(|b| (b.run_id.clone(), b)).collect();
+        let merged: Vec<ParallelCompareBranch> = initial_branches
+            .into_iter()
+            .map(|orig| by_run.remove(&orig.run_id).unwrap_or(orig))
+            .collect();
+        let used: u64 = merged.iter().map(|b| b.usage_tokens).sum();
         let conn = lock_db(&state)?;
         let now = repo::now_ms();
         conn.execute(
             "UPDATE parallel_compare_runs SET branches_json = ?1, used_tokens = ?2, updated_at = ?3 WHERE id = ?4",
             params![
-                serde_json::to_string(&completed_branches)?,
+                serde_json::to_string(&merged)?,
                 used as i64,
                 now,
                 id,
@@ -396,28 +518,111 @@ pub async fn compare_run_start(
 }
 
 #[tauri::command]
-pub fn compare_run_synthesize(
+pub async fn compare_run_synthesize(
     state: State<'_, AppState>,
     compare_id: String,
     branch_results: Vec<ParallelCompareBranch>,
     synthesis_tokens: Option<u64>,
 ) -> AppResult<ParallelCompareRun> {
-    let conn = lock_db(&state)?;
-    let run = read_compare_run(&conn, &compare_id)?;
-    let surviving: Vec<&ParallelCompareBranch> = branch_results
-        .iter()
-        .filter(|b| b.status == "done" && b.content.as_deref().is_some_and(|c| !c.trim().is_empty()))
-        .collect();
-    if surviving.is_empty() {
-        return Err(AppError::invalid("没有可用的成功候选结果，无法执行综合"));
-    }
+    let (run, surviving_inputs, first_model_id) = {
+        let conn = lock_db(&state)?;
+        let run = read_compare_run(&conn, &compare_id)?;
+        let surviving: Vec<(String, String)> = branch_results
+            .iter()
+            .filter(|b| b.status == "done" && b.content.as_deref().is_some_and(|c| !c.trim().is_empty()))
+            .map(|b| (b.model_id.clone(), b.content.clone().unwrap_or_default()))
+            .collect();
+        if surviving.is_empty() {
+            return Err(AppError::invalid("没有可用的成功候选结果，无法执行综合"));
+        }
+        let first_mid = surviving[0].0.clone();
+        (run, surviving, first_mid)
+    };
+
     let branch_usage: u64 = branch_results.iter().map(|b| b.usage_tokens).sum();
-    let synth_usage = synthesis_tokens.unwrap_or(500);
+    let mut synth_usage = synthesis_tokens.unwrap_or(500);
+    if branch_usage.saturating_add(synth_usage) > run.budget {
+        return Err(AppError::invalid("包含综合阶段的总用量已超出预算上限"));
+    }
+
+    let attribution_header = surviving_inputs
+        .iter()
+        .enumerate()
+        .map(|(i, (mid, body))| format!("### 候选 {}（来源模型：{}）\n{}", i + 1, mid, body))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+
+    // Attempt real model synthesis via ProviderAdapter when model target is resolvable & online
+    let adapter_opt = {
+        let conn = lock_db(&state)?;
+        crate::runtime::resolve_target(&conn, &*state.creds, &first_model_id).ok()
+    };
+    let mut synthesized_text = format!(
+        "## 多模型综合结论\n\n以下综合基于 {} 个成功候选输入：\n\n{}",
+        surviving_inputs.len(),
+        attribution_header
+    );
+    if let Some(target) = adapter_opt {
+        if let Ok(http) = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(20))
+            .build()
+        {
+            if let Ok(adapter) = crate::provider::adapter_for(target.config, http) {
+                let req = crate::provider::ChatRequest {
+                    model: target.model.remote_id,
+                    system: Some("请综合以下多个候选模型输出，并在结论中显式标明每条观点的来源模型。".into()),
+                    messages: vec![crate::provider::ChatMessage {
+                        role: crate::contract::MessageRole::User,
+                        content: attribution_header.clone(),
+                        tool_call_id: None,
+                        tool_call_name: None,
+                        tool_calls: Vec::new(),
+                        images: Vec::new(),
+                    }],
+                    tools: Vec::new(),
+                    max_tokens: None,
+                    temperature: None,
+                    thinking: None,
+                    reasoning_summary: crate::contract::ReasoningSummaryMode::default(),
+                };
+                if let Ok(mut stream) = adapter.stream(req, tokio_util::sync::CancellationToken::new()).await {
+                    use futures_util::StreamExt;
+                    let mut out = String::new();
+                    while let Some(item) = stream.next().await {
+                        match item {
+                            Ok(crate::provider::StreamChunk::Delta(d)) => out.push_str(&d),
+                            Ok(crate::provider::StreamChunk::Usage(u)) => {
+                                let t = u.input_tokens.saturating_add(u.output_tokens);
+                                if t > 0 {
+                                    synth_usage = t;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !out.trim().is_empty() {
+                        synthesized_text = out;
+                    }
+                }
+            }
+        }
+    }
+
     let total_usage = branch_usage.saturating_add(synth_usage);
     if total_usage > run.budget {
         return Err(AppError::invalid("包含综合阶段的总用量已超出预算上限"));
     }
-    let synthesis_id = format!("synth-{}", repo::new_id());
+
+    let conn = lock_db(&state)?;
+    let synth_msg = repo::message::insert(
+        &conn,
+        &run.conversation_id,
+        crate::contract::MessageRole::Assistant,
+        &synthesized_text,
+        crate::contract::MessageStatus::Done,
+        Some(&first_model_id),
+    )?;
     let now = repo::now_ms();
     conn.execute(
         "UPDATE parallel_compare_runs
@@ -426,7 +631,7 @@ pub fn compare_run_synthesize(
         params![
             serde_json::to_string(&branch_results)?,
             total_usage as i64,
-            synthesis_id,
+            synth_msg.id,
             now,
             compare_id,
         ],
@@ -569,13 +774,38 @@ pub fn evidence_locate_quote(
     })
 }
 
-#[tauri::command]
-pub fn evidence_verify_claims(
-    state: State<'_, AppState>,
-    conversation_id: String,
+fn claim_match_range(snippet: &str, claim_text: &str) -> Option<EvidenceRange> {
+    let needle = claim_text.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    if let Some(pos) = snippet.find(needle) {
+        return Some(EvidenceRange {
+            start: pos,
+            end: pos + needle.len(),
+            quote: needle.to_owned(),
+        });
+    }
+    // Check case-insensitive substring match for Latin text
+    let lower_snip = snippet.to_ascii_lowercase();
+    let lower_needle = needle.to_ascii_lowercase();
+    if let Some(pos) = lower_snip.find(&lower_needle) {
+        if snippet.is_char_boundary(pos) && snippet.is_char_boundary(pos + needle.len()) {
+            return Some(EvidenceRange {
+                start: pos,
+                end: pos + needle.len(),
+                quote: snippet[pos..pos + needle.len()].to_owned(),
+            });
+        }
+    }
+    None
+}
+
+pub(crate) fn evidence_verify_claims_inner(
+    conn: &Connection,
+    conversation_id: &str,
     claims: Vec<ClaimVerifyInput>,
 ) -> AppResult<Vec<EvidenceClaimCheck>> {
-    let conn = lock_db(&state)?;
     let now = repo::now_ms();
     let mut results = Vec::with_capacity(claims.len());
 
@@ -628,38 +858,47 @@ pub fn evidence_verify_claims(
             continue;
         }
 
+        // Check actual claim support across snapshots (Q02-09 D04)
+        let matched: Vec<(&(String, String, i64, Option<String>), EvidenceRange)> = snapshots
+            .iter()
+            .filter_map(|s| claim_match_range(&s.1, &claim.claim_text).map(|r| (s, r)))
+            .collect();
+
         let distinct_dates: std::collections::HashSet<&str> = snapshots
             .iter()
-            .filter_map(|(_, _, _, p)| p.as_deref())
+            .filter_map(|(_, _, _, p)| p.as_deref().map(str::trim).filter(|d| !d.is_empty()))
             .collect();
-        let distinct_snippets: std::collections::HashSet<&str> =
-            snapshots.iter().map(|(_, s, _, _)| s.as_str()).collect();
-        let primary = &snapshots[0];
+        let primary = matched.first().map(|(s, _)| *s).unwrap_or(&snapshots[0]);
+        let primary_range = matched.first().map(|(_, r)| r.clone());
         let max_age_ms = (claim.max_age_days.unwrap_or(180) as i64) * 86_400_000;
         let is_stale = now.saturating_sub(primary.2) > max_age_ms;
-        let is_conflicting = snapshots.len() >= 2 && (distinct_dates.len() >= 2 || distinct_snippets.len() >= 2);
 
-        let (verdict, detail) = if is_conflicting {
+        // Conflicting only when multiple snapshots disagree (different publication dates or only some support the claim while others diverge)
+        let has_date_conflict = snapshots.len() >= 2 && distinct_dates.len() >= 2;
+        let has_partial_support_conflict =
+            snapshots.len() >= 2 && !matched.is_empty() && matched.len() < snapshots.len();
+        let is_conflicting = has_date_conflict || has_partial_support_conflict;
+
+        let (verdict, detail) = if matched.is_empty() && !has_date_conflict {
+            (
+                "unverified".to_owned(),
+                "所选来源快照原文中未找到该主张的直接依据，标记为未核实".to_owned(),
+            )
+        } else if is_conflicting {
             (
                 "conflicting".to_owned(),
-                format!("检测到 {} 份不同日期或内容的冲突证据，请跳转原文核对", snapshots.len()),
+                format!("检测到 {} 份不同日期或存在矛盾的证据，请跳转原文核对", snapshots.len()),
             )
         } else if is_stale {
             ("stale".to_owned(), "来源抓取时间已超过时效阈值，建议重新抓取".to_owned())
         } else {
-            ("verified".to_owned(), "已在原文快照中定位依据".to_owned())
+            ("verified".to_owned(), "已在原文快照中精准定位依据".to_owned())
         };
-
-        let range = primary.1.find(claim.claim_text.trim()).map(|pos| EvidenceRange {
-            start: pos,
-            end: pos + claim.claim_text.trim().len(),
-            quote: claim.claim_text.trim().to_owned(),
-        });
 
         let check = EvidenceClaimCheck {
             claim_id: claim.claim_id.clone(),
             snapshot_id: Some(primary.0.clone()),
-            range: range.clone(),
+            range: primary_range.clone(),
             fetched_at: Some(primary.2),
             published_at: primary.3.clone(),
             verdict,
@@ -673,7 +912,7 @@ pub fn evidence_verify_claims(
                 check.claim_id,
                 conversation_id,
                 check.snapshot_id,
-                serde_json::to_string(&range)?,
+                serde_json::to_string(&primary_range)?,
                 check.fetched_at,
                 check.published_at,
                 check.verdict,
@@ -685,6 +924,16 @@ pub fn evidence_verify_claims(
     }
 
     Ok(results)
+}
+
+#[tauri::command]
+pub fn evidence_verify_claims(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    claims: Vec<ClaimVerifyInput>,
+) -> AppResult<Vec<EvidenceClaimCheck>> {
+    let conn = lock_db(&state)?;
+    evidence_verify_claims_inner(&conn, &conversation_id, claims)
 }
 
 // ---------------------------------------------------------------- D05: Source Refresh, Dedup, Diff & Confirmed Rebind
@@ -1022,6 +1271,69 @@ mod tests {
         assert!(validate_refresh_url("http://169.254.169.254/latest/meta-data").is_err());
         assert!(validate_refresh_url("http://10.0.0.1/internal").is_err());
         assert!(validate_refresh_url("https://example.com/public").is_ok());
+    }
+
+    #[test]
+    fn d04_verify_claims_distinguishes_verified_unverified_conflicting_and_stale() {
+        let conn = test_conn();
+        let conv = repo::conversation::create(&conn, "d04-conv").unwrap();
+        let now = repo::now_ms();
+        let s1 = repo::new_id();
+        let s2 = repo::new_id();
+        let s_old = repo::new_id();
+        conn.execute(
+            "INSERT INTO source_snapshots (id, kind, title, safe_url, retrieved_at, published_at, snippet, snippet_basis, supports_facts, created_at)
+             VALUES (?1, 'web', '报告A', 'https://example.com/a', ?2, '2026-01-01', '营收达到 50 亿元，同比增长 20%', 'searchSnippet', 1, ?2)",
+            params![&s1, now],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO source_snapshots (id, kind, title, safe_url, retrieved_at, published_at, snippet, snippet_basis, supports_facts, created_at)
+             VALUES (?1, 'web', '报告B', 'https://example.com/b', ?2, '2026-06-01', '修订后营收为 42 亿元', 'searchSnippet', 1, ?2)",
+            params![&s2, now],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO source_snapshots (id, kind, title, safe_url, retrieved_at, published_at, snippet, snippet_basis, supports_facts, created_at)
+             VALUES (?1, 'web', '过期报告', 'https://example.com/old', 1000, '2020-01-01', '历史基线数据 10 亿元', 'searchSnippet', 1, 1000)",
+            [&s_old],
+        ).unwrap();
+
+        let checks = evidence_verify_claims_inner(
+            &conn,
+            &conv.id,
+            vec![
+                ClaimVerifyInput {
+                    claim_id: "c-supported".into(),
+                    claim_text: "营收达到 50 亿元".into(),
+                    snapshot_ids: vec![s1.clone()],
+                    max_age_days: Some(180),
+                },
+                ClaimVerifyInput {
+                    claim_id: "c-unsupported".into(),
+                    claim_text: "净利润突破 999 亿元".into(),
+                    snapshot_ids: vec![s1.clone()],
+                    max_age_days: Some(180),
+                },
+                ClaimVerifyInput {
+                    claim_id: "c-conflict".into(),
+                    claim_text: "营收达到 50 亿元".into(),
+                    snapshot_ids: vec![s1.clone(), s2.clone()],
+                    max_age_days: Some(180),
+                },
+                ClaimVerifyInput {
+                    claim_id: "c-stale".into(),
+                    claim_text: "历史基线数据 10 亿元".into(),
+                    snapshot_ids: vec![s_old.clone()],
+                    max_age_days: Some(30),
+                },
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(checks[0].verdict, "verified");
+        assert_eq!(checks[0].range.as_ref().unwrap().quote, "营收达到 50 亿元");
+        assert_eq!(checks[1].verdict, "unverified", "Q02-09 D04: 原文无依据的主张必须标为 unverified");
+        assert_eq!(checks[2].verdict, "conflicting", "Q02-09 D04: 日期与内容冲突的两份证据须标为 conflicting");
+        assert_eq!(checks[3].verdict, "stale", "Q02-09 D04: 超时效快照须标为 stale");
     }
 
     #[test]

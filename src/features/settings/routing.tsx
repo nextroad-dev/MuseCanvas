@@ -59,19 +59,34 @@ export function TaskRoutingPanel({ models }: { models: Model[] }) {
   const handleTestFallback = async (taskKind: string) => {
     setFallbackTestMsg(null)
     try {
-      const resolved = await api.routingResolveFallback(
+      const decision = await api.routingResolveFallback(
         taskKind,
         'rateLimit',
         models.map((m) => m.id),
       )
-      setFallbackTestMsg(
-        resolved
-          ? `任务「${taskKind}」限流时将切换至已授权备用模型：${resolved}`
-          : `任务「${taskKind}」未授权或无可用备用模型，将停止且不改全局手选`,
-      )
+      if (decision.switched && decision.selectedModelId) {
+        const chosen = models.find((m) => m.id === decision.selectedModelId)
+        setFallbackTestMsg(
+          `任务「${taskKind}」限流时将切换至已授权备用模型：${chosen?.name ?? decision.selectedModelId}（不改全局手选）`,
+        )
+      } else {
+        setFallbackTestMsg(`任务「${taskKind}」回退结果：${decision.reason}`)
+      }
     } catch (e) {
       setFallbackTestMsg(e instanceof Error ? e.message : '回退检查失败')
     }
+  }
+
+  const toggleAllowedFallback = (taskKind: string, modelId: string, checked: boolean) => {
+    setRules((prev) =>
+      prev.map((r) => {
+        if (r.taskKind !== taskKind) return r
+        const next = checked
+          ? Array.from(new Set([...r.allowedFallbacks, modelId]))
+          : r.allowedFallbacks.filter((id) => id !== modelId)
+        return { ...r, allowedFallbacks: next }
+      }),
+    )
   }
 
   return (
@@ -141,6 +156,26 @@ export function TaskRoutingPanel({ models }: { models: Model[] }) {
                   验证回退
                 </button>
               </div>
+              {models.length > 0 && (
+                <div className="flex w-full flex-wrap items-center gap-2 border-t border-border/50 pt-1.5 text-2xs text-muted-foreground">
+                  <span>已授权备用列表：</span>
+                  {models
+                    .filter((m) => m.id !== rule.primaryId)
+                    .map((m) => {
+                      const checked = rule.allowedFallbacks.includes(m.id)
+                      return (
+                        <label key={m.id} className="inline-flex items-center gap-1 text-foreground">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => toggleAllowedFallback(rule.taskKind, m.id, e.target.checked)}
+                          />
+                          {m.name}
+                        </label>
+                      )
+                    })}
+                </div>
+              )}
             </div>
           )
         })}

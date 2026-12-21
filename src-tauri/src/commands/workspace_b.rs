@@ -92,24 +92,135 @@ pub fn artifact_tabs_save(
 
 // ---------------------------------------------------------------- B02: Message Branching
 
+fn branch_selection_key(conversation_id: &str, parent_message_id: &str) -> String {
+    format!("branch.active.{conversation_id}.{parent_message_id}")
+}
+
+/// Filters conversation history to include only the currently active variant along
+/// each branched `parent_message_id` path (B02).
+pub(crate) fn filter_active_branch_history(
+    conn: &Connection,
+    conversation_id: &str,
+    messages: Vec<Message>,
+) -> Vec<Message> {
+    use std::collections::HashMap;
+    // Collect all sibling variant ids grouped by parent_message_id
+    let mut latest_variant_by_parent: HashMap<String, String> = HashMap::new();
+    for m in &messages {
+        if let (Some(ref parent), Some(ref vid)) = (&m.parent_message_id, &m.variant_id) {
+            latest_variant_by_parent.insert(parent.clone(), vid.clone());
+        }
+    }
+    if latest_variant_by_parent.is_empty() {
+        return messages;
+    }
+    // Override with explicitly selected variant persisted via message_select_variant
+    let mut active_variant_by_parent: HashMap<String, String> = HashMap::new();
+    for (parent, latest) in latest_variant_by_parent {
+        let key = branch_selection_key(conversation_id, &parent);
+        let chosen = repo::settings::get(conn, &key)
+            .ok()
+            .flatten()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or(latest);
+        active_variant_by_parent.insert(parent, chosen);
+    }
+
+    messages
+        .into_iter()
+        .filter(|m| match (&m.parent_message_id, &m.variant_id) {
+            (Some(parent), Some(vid)) => active_variant_by_parent
+                .get(parent)
+                .map(|active| active == vid)
+                .unwrap_or(true),
+            _ => true,
+        })
+        .collect()
+}
+
+/// Generates a real sibling assistant reply under `parent_message_id` using the
+/// resolved `ProviderAdapter` for `model_id` (when `content` is None), without ever
+/// mutating global `model.manual_id`.
 #[tauri::command]
-pub fn chat_branch_retry(
+pub async fn chat_branch_retry(
     state: State<'_, AppState>,
     conversation_id: String,
     parent_message_id: String,
     model_id: String,
     content: Option<String>,
 ) -> AppResult<Message> {
+    let reply_text = if let Some(explicit) = content.filter(|c| !c.trim().is_empty()) {
+        // Explicit content path (used by deterministic replay/tests); still validate parent ownership
+        let conn = lock_db(&state)?;
+        let parent = repo::message::get(&conn, &parent_message_id)?;
+        if parent.conversation_id != conversation_id {
+            return Err(AppError::invalid("父消息不属于当前会话"));
+        }
+        explicit
+    } else {
+        // Real ProviderAdapter invocation along the branch history up to parent_message_id
+        let (adapter, req) = {
+            let conn = lock_db(&state)?;
+            let parent = repo::message::get(&conn, &parent_message_id)?;
+            if parent.conversation_id != conversation_id {
+                return Err(AppError::invalid("父消息不属于当前会话"));
+            }
+            let target = crate::runtime::resolve_target(&conn, &*state.creds, &model_id)?;
+            let all_msgs = repo::message::list(&conn, &conversation_id)?;
+            let filtered = filter_active_branch_history(&conn, &conversation_id, all_msgs);
+            let mut prefix = Vec::new();
+            for m in filtered {
+                let is_parent = m.id == parent_message_id;
+                prefix.push(m);
+                if is_parent {
+                    break;
+                }
+            }
+            let req = crate::runtime::build_request(&target.model.remote_id, &prefix);
+            let adapter = crate::provider::adapter_for(target.config, state.http.clone())?;
+            (adapter, req)
+        };
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let req_key = format!("branch:{parent_message_id}:{}", repo::new_id());
+        if let Ok(mut map) = state.inflight.lock() {
+            map.insert(req_key.clone(), cancel.clone());
+        }
+        let stream_res = adapter.stream(req, cancel.clone()).await;
+        let mut collected = String::new();
+        match stream_res {
+            Ok(mut stream) => {
+                use futures_util::StreamExt;
+                while let Some(item) = stream.next().await {
+                    match item {
+                        Ok(crate::provider::StreamChunk::Delta(d)) => collected.push_str(&d),
+                        Ok(_) => {}
+                        Err(e) => {
+                            if let Ok(mut map) = state.inflight.lock() {
+                                map.remove(&req_key);
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                if let Ok(mut map) = state.inflight.lock() {
+                    map.remove(&req_key);
+                }
+                return Err(e);
+            }
+        }
+        if let Ok(mut map) = state.inflight.lock() {
+            map.remove(&req_key);
+        }
+        collected
+    };
+
     let conn = lock_db(&state)?;
-    let parent = repo::message::get(&conn, &parent_message_id)?;
-    if parent.conversation_id != conversation_id {
-        return Err(AppError::invalid("父消息不属于当前会话"));
-    }
     // Never modifies global manual_model_id!
     let variant_id = repo::new_id();
     let msg_id = repo::new_id();
     let now = repo::now_ms();
-    let reply_text = content.unwrap_or_default();
     conn.execute(
         "INSERT INTO messages
          (id, conversation_id, role, content, status, model_id, parent_message_id, variant_id, created_at)
@@ -119,7 +230,7 @@ pub fn chat_branch_retry(
             conversation_id,
             reply_text,
             if reply_text.is_empty() {
-                MessageStatus::Pending.as_str()
+                MessageStatus::Error.as_str()
             } else {
                 MessageStatus::Done.as_str()
             },
@@ -129,6 +240,11 @@ pub fn chat_branch_retry(
             now,
         ],
     )?;
+    let _ = repo::settings::set(
+        &conn,
+        &branch_selection_key(&conversation_id, &parent_message_id),
+        &variant_id,
+    );
     repo::message::get(&conn, &msg_id)
 }
 
@@ -150,6 +266,11 @@ pub fn message_select_variant(
         )
         .optional()?
         .ok_or_else(|| AppError::not_found("未找到指定的分支回复变体"))?;
+    repo::settings::set(
+        &conn,
+        &branch_selection_key(&conversation_id, &parent_message_id),
+        &variant_id,
+    )?;
     repo::message::get(&conn, &id)
 }
 
@@ -767,7 +888,7 @@ pub fn template_import(state: State<'_, AppState>, raw_json: String) -> AppResul
 
 // ---------------------------------------------------------------- B06: Context Plan Control
 
-fn build_context_plan(conn: &Connection, conversation_id: &str) -> AppResult<ContextPlan> {
+pub(crate) fn build_context_plan(conn: &Connection, conversation_id: &str) -> AppResult<ContextPlan> {
     let conv = repo::conversation::get(conn, conversation_id)?;
     let prefs = repo::settings::get_runtime_preferences(conn)?;
     let budget_tokens = conv

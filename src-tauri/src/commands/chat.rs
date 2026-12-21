@@ -1171,6 +1171,7 @@ async fn stream_task(
     };
 
     let model = request.model.clone();
+    let request_for_fallback = request.clone();
     let outcome = if let Some((provider_id, mut cfg)) = oauth_ctx {
         let app_for_refresh = app.clone();
         runtime::run_stream_with_tools_images_and_target(
@@ -1178,8 +1179,8 @@ async fn stream_task(
             adapter.as_ref(),
             &assistant_message_id,
             request,
-            message_images,
-            cancel,
+            message_images.clone(),
+            cancel.clone(),
             Some(|| async move {
                 let state = app_for_refresh.state::<AppState>();
                 let (token, account_id) = codex::ensure_valid_codex_token(
@@ -1193,8 +1194,8 @@ async fn stream_task(
                 cfg.account_id = account_id;
                 adapter_for(cfg, state.http.clone())
             }),
-            tool_runtime,
-            edit_target,
+            tool_runtime.clone(),
+            edit_target.clone(),
             emit,
         )
         .await
@@ -1204,14 +1205,61 @@ async fn stream_task(
             adapter.as_ref(),
             &assistant_message_id,
             request,
-            message_images,
-            cancel,
+            message_images.clone(),
+            cancel.clone(),
             None::<fn() -> std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,
-            tool_runtime,
-            edit_target,
+            tool_runtime.clone(),
+            edit_target.clone(),
             emit,
         )
         .await
+    };
+    // D01: On HTTP 429 RateLimit with zero committed content, try consented compatible fallback without mutating manualModelId
+    let outcome = if outcome
+        .error
+        .as_ref()
+        .is_some_and(|e| e.kind == crate::contract::ErrorKind::RateLimit)
+        && outcome.content.is_empty()
+        && !cancel.is_cancelled()
+    {
+        let fallback_opt = state.db.lock().ok().and_then(|conn| {
+            let primary_local_id = repo::message::get(&conn, &assistant_message_id)
+                .ok()
+                .and_then(|m| m.model_id)
+                .unwrap_or_default();
+            runtime::resolve_rate_limit_fallback_target(&conn, &*state.creds, &primary_local_id)
+                .ok()
+                .flatten()
+        });
+        if let Some(fb_target) = fallback_opt {
+            if let Ok(fb_adapter) = adapter_for(fb_target.config, state.http.clone()) {
+                let mut fb_req = request_for_fallback;
+                fb_req.model = fb_target.model.remote_id;
+                let emit_fb = |event: ChatEvent| {
+                    done = matches!(event, ChatEvent::Done);
+                    let _ = on_event.send(event);
+                };
+                runtime::run_stream_with_tools_images_and_target(
+                    state.db.as_ref(),
+                    fb_adapter.as_ref(),
+                    &assistant_message_id,
+                    fb_req,
+                    message_images,
+                    cancel,
+                    None::<fn() -> std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,
+                    tool_runtime,
+                    edit_target,
+                    emit_fb,
+                )
+                .await
+            } else {
+                outcome
+            }
+        } else {
+            outcome
+        }
+    } else {
+        outcome
     };
     drop(_active_stream);
     drop(_inflight_cleanup);

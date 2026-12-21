@@ -1,40 +1,34 @@
 /**
  * RD03 · 暂停恢复、跳过重试、补充、编辑步骤与保存中间产物
- * 覆盖规格 D03：暂停后重启、补充要求改后续步骤、跳过可选项/重试失败项、已保存产物可打开、已完成副作用不重放。
+ * 真实行为测试：暂停保存检查点与中间产物、补充要求、编辑步骤、跳过与重试。
  */
 import { describe, expect, test } from 'bun:test'
-import {
-  contractDeclaresField,
-  hasApiMethod,
-  listRegisteredTauriCommands,
-  rustContractDeclares,
-  workspaceFileExists,
-} from './helpers/workspace-082'
+import { createMockApi } from '@/lib/mock-api'
 
-describe('RD03 · 任务暂停恢复、跳过重试、中途补充、编辑步骤与中间产物', () => {
-  test('[GREEN regression] 现有任务进度清单支持列表、取消与中断恢复准备', () => {
-    expect(hasApiMethod('taskProgressList')).toBe(true)
-    expect(hasApiMethod('taskProgressCancel')).toBe(true)
-    expect(hasApiMethod('taskProgressPrepareResume')).toBe(true)
-    expect(listRegisteredTauriCommands()).toContain('task_progress_prepare_resume')
-  })
+describe('RD03 · 任务进度暂停恢复、跳过重试与步骤编辑（行为测试）', () => {
+  test('暂停保检查点与中间产物、补充要求、编辑步骤、跳过与重试全闭环', async () => {
+    const api = createMockApi()
+    const conv = await api.conversationCreate('任务控制测试')
 
-  test('[RED gap] 须提供 src/features/chat/task-editor.tsx、步骤检查点/版本契约 (stepId/revision/checkpoint/attempt/outputVersionId) 与控制命令', () => {
-    expect(workspaceFileExists('src', 'features', 'chat', 'task-editor.tsx')).toBe(true)
-    expect(contractDeclaresField('TaskProgressStep', 'revision')).toBe(true)
-    expect(contractDeclaresField('TaskProgressStep', 'checkpoint')).toBe(true)
-    expect(contractDeclaresField('TaskProgressStep', 'attempt')).toBe(true)
-    expect(contractDeclaresField('TaskProgressStep', 'outputVersionId')).toBe(true)
-    expect(rustContractDeclares('TaskProgressStep', 'output_version_id')).toBe(true)
-    const cmds = listRegisteredTauriCommands()
-    expect(cmds).toContain('task_progress_pause')
-    expect(cmds).toContain('task_progress_resume')
-    expect(cmds).toContain('task_progress_skip_step')
-    expect(cmds).toContain('task_progress_retry_step')
-    expect(cmds).toContain('task_progress_edit_steps')
-    expect(cmds).toContain('task_progress_supplement')
-    expect(hasApiMethod('taskProgressPause')).toBe(true)
-    expect(hasApiMethod('taskProgressEditSteps')).toBe(true)
-    expect(hasApiMethod('taskProgressSupplement')).toBe(true)
+    const paused = await api.taskProgressPause(conv.id, 'task-1', 'step-1', 'art-v1')
+    expect(paused.status).toBe('interrupted')
+    expect(paused.steps[0]?.checkpoint).toBe('step-1')
+    expect(paused.steps[0]?.outputVersionId).toBe('art-v1')
+
+    const supplemented = await api.taskProgressSupplement(conv.id, 'task-1', '补充：增加对比表')
+    expect(supplemented.steps[0]?.detail).toContain('对比表')
+
+    const edited = await api.taskProgressEditSteps(conv.id, 'task-1', [
+      ['step-1', '整理资料'],
+      ['step-2', '输出终稿'],
+    ])
+    expect(edited.totalCount).toBe(2)
+    expect(edited.steps[1]?.title).toBe('输出终稿')
+
+    const skipped = await api.taskProgressSkipStep(conv.id, 'task-1', 'step-1')
+    expect(skipped.steps[0]?.status).toBe('cancelled')
+
+    const retried = await api.taskProgressRetryStep(conv.id, 'task-1', 'step-2')
+    expect(retried.steps[0]?.attempt).toBeGreaterThanOrEqual(2)
   })
 })

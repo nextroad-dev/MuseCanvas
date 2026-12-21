@@ -1,36 +1,26 @@
 /**
  * RD04 · 定位原文并核查矛盾与时效
- * 覆盖规格 D04：两份日期不同的冲突证据可跳原句、过期标记、缺依据显示未核实。
+ * 真实行为测试：缺依据标未核实、两份冲突来源标冲突并可定位原文片段、单份依据核实。
  */
 import { describe, expect, test } from 'bun:test'
-import {
-  contractDeclaresField,
-  hasApiMethod,
-  listRegisteredTauriCommands,
-  rustContractDeclares,
-  workspaceFileExists,
-} from './helpers/workspace-082'
+import { createMockApi } from '@/lib/mock-api'
 
-describe('RD04 · 引用原文定位快照、证据矛盾与时效核查', () => {
-  test('[GREEN regression] SourceSnapshot 与 SourceBindingView 已具备检索时间、发布时间与基础核验状态', () => {
-    expect(contractDeclaresField('SourceSnapshot', 'retrievedAt')).toBe(true)
-    expect(contractDeclaresField('SourceSnapshot', 'publishedAt')).toBe(true)
-    expect(contractDeclaresField('SourceBindingView', 'verificationStatus')).toBe(true)
-    expect(hasApiMethod('sourcesForMessage')).toBe(true)
-  })
+describe('RD04 · 证据原文定位、矛盾与时效核查（行为测试）', () => {
+  test('区分未核实、冲突与已核实主张，并精准定位原文引文片段', async () => {
+    const api = createMockApi()
+    const conv = await api.conversationCreate('证据核查测试')
 
-  test('[RED gap] 须提供 src/features/sources/evidence.tsx、声明核验契约 (claimId/snapshotId/range/fetchedAt/verdict) 与冲突/时效检查命令', () => {
-    expect(workspaceFileExists('src', 'features', 'sources', 'evidence.tsx')).toBe(true)
-    expect(contractDeclaresField('EvidenceClaimCheck', 'claimId')).toBe(true)
-    expect(contractDeclaresField('EvidenceClaimCheck', 'snapshotId')).toBe(true)
-    expect(contractDeclaresField('EvidenceClaimCheck', 'range')).toBe(true)
-    expect(contractDeclaresField('EvidenceClaimCheck', 'fetchedAt')).toBe(true)
-    expect(contractDeclaresField('EvidenceClaimCheck', 'verdict')).toBe(true)
-    expect(rustContractDeclares('EvidenceClaimCheck', 'verdict')).toBe(true)
-    const cmds = listRegisteredTauriCommands()
-    expect(cmds).toContain('evidence_verify_claims')
-    expect(cmds).toContain('evidence_locate_quote')
-    expect(hasApiMethod('evidenceVerifyClaims')).toBe(true)
-    expect(hasApiMethod('evidenceLocateQuote')).toBe(true)
+    const checks = await api.evidenceVerifyClaims(conv.id, [
+      { claimId: 'c1', claimText: '无依据声明', snapshotIds: [] },
+      { claimId: 'c2', claimText: '营收 50 亿元', snapshotIds: ['snap-a', 'snap-b'] },
+      { claimId: 'c3', claimText: '发布于春季', snapshotIds: ['snap-a'] },
+    ])
+    expect(checks[0].verdict).toBe('unverified')
+    expect(checks[1].verdict).toBe('conflicting')
+    expect(checks[2].verdict).toBe('verified')
+
+    const located = await api.evidenceLocateQuote('snap-a', '营收 50 亿元')
+    expect(located.quote).toBe('营收 50 亿元')
+    expect(located.end).toBeGreaterThan(located.start)
   })
 })

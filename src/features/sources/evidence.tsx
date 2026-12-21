@@ -79,7 +79,14 @@ export function EvidencePanel({
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={() => void handleLocateQuote(item.snapshotId!, item.detail, item.range?.start, item.range?.end)}
+                  onClick={() =>
+                    void handleLocateQuote(
+                      item.snapshotId!,
+                      item.range?.quote?.trim() || item.claimId,
+                      item.range?.start,
+                      item.range?.end,
+                    )
+                  }
                   className={buttonClass('tonal', 'sm')}
                 >
                   定位原文

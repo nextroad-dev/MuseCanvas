@@ -460,15 +460,45 @@ pub fn workflow_run_start_inner(
     let limit = max_steps_before_checkpoint.unwrap_or(steps.len());
     let mut completed = Vec::new();
     let mut step_outputs = Vec::new();
+    let target_conv_id = input
+        .param_values
+        .get("conversationId")
+        .or_else(|| input.input_refs.first())
+        .filter(|cid| repo::conversation::get(conn, cid).is_ok())
+        .cloned();
 
     for step in steps.iter().take(limit) {
         let resolved_prompt = render_workflow_step_prompt(&step.title, &input.param_values, &params_def);
+        let mut produced_artifact_id: Option<String> = None;
+        let mut produced_version_id: Option<String> = None;
+        if let (Some(tool), Some(ref cid)) = (step.tool_name.as_deref(), &target_conv_id) {
+            if tool == "artifact.write" || tool == "artifact.create" {
+                let doc = repo::artifact::create(
+                    conn,
+                    std::path::Path::new(""),
+                    cid,
+                    crate::contract::ArtifactType::Markdown,
+                    &resolved_prompt,
+                    &format!("# {resolved_prompt}\n\n（由参数化流程步骤 {} 生成）", step.id),
+                    None,
+                    "agent",
+                    Some("参数化流程步骤产物"),
+                    None,
+                    None,
+                    None,
+                )?;
+                produced_artifact_id = Some(doc.id);
+                produced_version_id = Some(doc.version_id);
+            }
+        }
         completed.push(step.id.clone());
         step_outputs.push(json!({
             "stepId": step.id,
             "title": step.title,
             "toolName": step.tool_name,
             "resolvedPrompt": resolved_prompt,
+            "outputArtifactId": produced_artifact_id,
+            "outputVersionId": produced_version_id,
             "executedAt": now,
         }));
     }
@@ -557,16 +587,53 @@ pub fn workflow_run_resume_inner(
         .cloned()
         .unwrap_or_default();
 
+    let target_conv_id = param_values
+        .get("conversationId")
+        .map(String::as_str)
+        .or_else(|| {
+            outputs
+                .get("inputRefs")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+        })
+        .filter(|cid| repo::conversation::get(conn, cid).is_ok())
+        .map(ToOwned::to_owned);
+
     // Execute ONLY remaining incomplete steps (zero duplicate writes for completed steps)
     for s in &steps {
         if !completed.contains(&s.id) {
             let resolved_prompt = render_workflow_step_prompt(&s.title, &param_values, &params_def);
+            let mut produced_artifact_id: Option<String> = None;
+            let mut produced_version_id: Option<String> = None;
+            if let (Some(tool), Some(ref cid)) = (s.tool_name.as_deref(), &target_conv_id) {
+                if tool == "artifact.write" || tool == "artifact.create" {
+                    let doc = repo::artifact::create(
+                        conn,
+                        std::path::Path::new(""),
+                        cid,
+                        crate::contract::ArtifactType::Markdown,
+                        &resolved_prompt,
+                        &format!("# {resolved_prompt}\n\n（由参数化流程断点续跑步骤 {} 生成）", s.id),
+                        None,
+                        "agent",
+                        Some("参数化流程续跑产物"),
+                        None,
+                        None,
+                        None,
+                    )?;
+                    produced_artifact_id = Some(doc.id);
+                    produced_version_id = Some(doc.version_id);
+                }
+            }
             completed.push(s.id.clone());
             existing_step_outputs.push(json!({
                 "stepId": s.id,
                 "title": s.title,
                 "toolName": s.tool_name,
                 "resolvedPrompt": resolved_prompt,
+                "outputArtifactId": produced_artifact_id,
+                "outputVersionId": produced_version_id,
                 "resumedAt": now,
             }));
         }

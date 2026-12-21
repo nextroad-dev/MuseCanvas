@@ -461,29 +461,65 @@ pub fn sheet_export_file(
 
 // ---------------------------------------------------------------- E04: Python Analysis & Chart Binding
 
-#[tauri::command]
-pub fn sheet_run_python_analysis(
-    state: State<'_, AppState>,
-    conversation_id: String,
-    dataset_artifact_id: String,
-    range: String,
-    script: String,
-    query: SheetQueryInput,
+/// Runs a user-supplied Python analysis script against a read-only authorized slice of
+/// the workbook inside the isolated Wasmtime CPython sandbox (`crate::compute::execute_python`).
+/// Enforces timeout termination and never mutates the source sheet artifact.
+pub async fn run_python_sheet_analysis_inner(
+    doc: &ArtifactDocument,
+    range: &str,
+    script: &str,
+    query: &SheetQueryInput,
+    timeout_ms: Option<u64>,
 ) -> AppResult<Value> {
     if script.trim().is_empty() {
         return Err(AppError::invalid("Python 分析脚本不能为空"));
     }
-    let conn = lock_db(&state)?;
-    let doc = repo::artifact::read_scoped(
-        &conn,
-        &state.data_dir,
-        &conversation_id,
-        &dataset_artifact_id,
-        None,
-    )?;
     let spec: SheetWorkbookSpec = serde_json::from_str(&doc.content)
         .map_err(|e| AppError::invalid(format!("源表格式无效：{e}")))?;
-    let pivot = query_sheet_workbook(&spec, &query)?;
+    let pivot = query_sheet_workbook(&spec, query)?;
+    let slice_payload = json!({
+        "artifactId": doc.id,
+        "datasetVersion": doc.version_id,
+        "range": range,
+        "sheetName": query.sheet_name,
+        "rows": pivot.filtered_rows,
+        "pivotRows": pivot.pivot_rows,
+        "total": pivot.total,
+    });
+    let input_json = serde_json::to_string(&slice_payload)?;
+    let req = crate::compute::ComputeExecRequest {
+        code: script.to_owned(),
+        input_data: Some(input_json),
+        input_label: Some(format!("{}:{}", doc.title, range)),
+        timeout_ms: Some(timeout_ms.unwrap_or(5_000)),
+    };
+    let detail = crate::compute::execute_python(req, tokio_util::sync::CancellationToken::new()).await;
+    match detail.status {
+        crate::contract::ComputeRunStatus::Ok => {}
+        crate::contract::ComputeRunStatus::Timeout => {
+            return Err(AppError::invalid(
+                "Python 分析超时，隔离沙箱进程已强制终止，源表格未被修改",
+            ));
+        }
+        crate::contract::ComputeRunStatus::Cancelled => {
+            return Err(AppError::invalid("Python 分析已取消，源表格未被修改"));
+        }
+        crate::contract::ComputeRunStatus::RuntimeError => {
+            return Err(AppError::invalid(format!(
+                "Python 沙箱执行失败：{}",
+                if detail.stderr.trim().is_empty() {
+                    "未知运行时错误"
+                } else {
+                    detail.stderr.trim()
+                }
+            )));
+        }
+        _ => {
+            return Err(AppError::invalid(
+                "当前环境无法启用隔离 Python 沙箱，已拒绝在宿主机直接执行脚本",
+            ));
+        }
+    }
     let script_hash = format!("{:x}", Sha256::digest(script.as_bytes()));
     Ok(json!({
         "datasetVersion": doc.version_id,
@@ -491,8 +527,35 @@ pub fn sheet_run_python_analysis(
         "scriptHash": script_hash,
         "pivotRows": pivot.pivot_rows,
         "total": pivot.total,
+        "stdout": detail.stdout,
+        "stderr": detail.stderr,
+        "structuredResult": detail.structured_result,
+        "durationMs": detail.duration_ms,
+        "verified": detail.verified,
         "isolated": true,
     }))
+}
+
+#[tauri::command]
+pub async fn sheet_run_python_analysis(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    dataset_artifact_id: String,
+    range: String,
+    script: String,
+    query: SheetQueryInput,
+) -> AppResult<Value> {
+    let doc = {
+        let conn = lock_db(&state)?;
+        repo::artifact::read_scoped(
+            &conn,
+            &state.data_dir,
+            &conversation_id,
+            &dataset_artifact_id,
+            None,
+        )?
+    };
+    run_python_sheet_analysis_inner(&doc, &range, &script, &query, Some(5_000)).await
 }
 
 #[tauri::command]
@@ -733,5 +796,91 @@ mod e03 {
         .unwrap();
         assert_eq!(query.total, 400.0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn e04_real_wasmtime_python_sandbox_executes_aggregation_and_terminates_timeout() {
+        // Ensure AOT cache is configured just like compute::tests::require_runtime
+        let cache_dir = std::env::temp_dir().join("musecanvas-test-cwasm-cache");
+        let _ = std::fs::create_dir_all(&cache_dir);
+        crate::compute::set_cache_dir(cache_dir);
+
+        if crate::compute::locate_runtime_paths().is_none() {
+            return;
+        }
+
+        let wb = SheetWorkbookSpec {
+            sheets: vec![SheetTabSpec {
+                name: "Sheet1".into(),
+                column_types: vec!["text".into(), "number".into()],
+                cells: vec![
+                    vec!["区域".into(), "销售额".into()],
+                    vec!["华东".into(), "120".into()],
+                    vec!["华南".into(), "280".into()],
+                ],
+            }],
+            column_types: vec!["text".into(), "number".into()],
+            cells: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let orig_content = serde_json::to_string(&wb).unwrap();
+        let doc = ArtifactDocument {
+            id: "sheet-e04".into(),
+            conversation_id: "conv-e04".into(),
+            r#type: ArtifactType::Sheet,
+            title: "销售数据".into(),
+            version_id: "v1".into(),
+            version_number: 1,
+            parent_version_id: None,
+            source: "user".into(),
+            message_id: None,
+            language: None,
+            content: orig_content.clone(),
+            sha256: "0".repeat(64),
+            change_summary: None,
+            reverted_from_version_id: None,
+            created_at: 1,
+        };
+        let query = SheetQueryInput {
+            sheet_name: Some("Sheet1".into()),
+            filters: Vec::new(),
+            pivot: Some(SheetPivotSpec {
+                group_by: 0,
+                value_column: 1,
+                agg: "sum".into(),
+            }),
+        };
+
+        // 1. Real Python script executes inside Wasmtime sandbox on authorized slice copy
+        let script = r#"
+import json
+payload = INPUT_DATA if isinstance(INPUT_DATA, dict) else json.loads(INPUT_DATA)
+s = sum(float(r[1]) for r in payload["rows"])
+emit_result({"pythonSum": s, "rowCount": len(payload["rows"])})
+print("SUM=" + str(int(s)))
+"#;
+        let out = run_python_sheet_analysis_inner(&doc, "A1:B3", script, &query, Some(10_000))
+            .await
+            .unwrap();
+        assert_eq!(out["isolated"], true);
+        assert_eq!(out["total"], 400.0);
+        assert_eq!(out["structuredResult"]["pythonSum"], 400.0);
+        assert!(out["stdout"].as_str().unwrap_or("").contains("SUM=400"));
+        assert_eq!(doc.content, orig_content, "源表内容绝不可被 Python 沙箱修改");
+
+        // 2. Infinite loop terminates on timeout and leaves source untouched
+        let timeout_res = run_python_sheet_analysis_inner(
+            &doc,
+            "A1:B3",
+            "while True:\n    pass\n",
+            &query,
+            Some(1_000),
+        )
+        .await;
+        assert!(
+            timeout_res.is_err(),
+            "Q02-08: 超时 Python 脚本必须被强制终止并返回错误"
+        );
+        assert_eq!(doc.content, orig_content);
     }
 }

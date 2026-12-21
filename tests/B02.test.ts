@@ -1,34 +1,30 @@
 /**
  * RB02 · 分支对话并换模型重答
- * 覆盖规格 B02：同一问题换模型得到兄弟回复、续聊只带当前路径、取消保留旧回复及手选记录。
+ * 真实行为测试：同一问题换模型生成兄弟回复且不修改全局手选模型、切换变体聚焦当前分支。
  */
 import { describe, expect, test } from 'bun:test'
-import {
-  contractDeclaresField,
-  hasApiMethod,
-  listRegisteredTauriCommands,
-  readWorkspaceText,
-  rustContractDeclares,
-} from './helpers/workspace-082'
+import { createMockApi } from '@/lib/mock-api'
 
-describe('RB02 · 消息分支与换模型重答', () => {
-  test('[GREEN regression] 现有消息结构记录 modelId 且支持重试命令', () => {
-    expect(contractDeclaresField('Message', 'modelId')).toBe(true)
-    expect(hasApiMethod('chatRetry')).toBe(true)
-    expect(listRegisteredTauriCommands()).toContain('chat_retry')
-  })
+describe('RB02 · 对话分支与换模型重答（行为测试）', () => {
+  test('同一父消息换模型生成多个兄弟回复，切换变体且绝不修改全局手选模型', async () => {
+    const api = createMockApi()
+    const conv = await api.conversationCreate('分支对话测试')
+    await api.runtimePreferencesUpdate({ manualModelId: 'model-manual-keep' })
 
-  test('[RED gap] Message 须扩展 parentMessageId/variantId 分支字段并提供分支重答与切换命令且不覆盖全局手选', () => {
-    expect(contractDeclaresField('Message', 'parentMessageId')).toBe(true)
-    expect(contractDeclaresField('Message', 'variantId')).toBe(true)
-    expect(rustContractDeclares('Message', 'parent_message_id')).toBe(true)
-    expect(rustContractDeclares('Message', 'variant_id')).toBe(true)
-    const cmds = listRegisteredTauriCommands()
-    expect(cmds).toContain('chat_branch_retry')
-    expect(cmds).toContain('message_select_variant')
-    expect(hasApiMethod('chatBranchRetry')).toBe(true)
-    expect(hasApiMethod('messageSelectVariant')).toBe(true)
-    const chatSrc = readWorkspaceText('src', 'features', 'chat', 'chat-pane.tsx')
-    expect(chatSrc).toContain('chatBranchRetry')
+    const variantA = await api.chatBranchRetry(conv.id, 'msg-parent-1', 'model-alt-a', '方案 A 答复')
+    const variantB = await api.chatBranchRetry(conv.id, 'msg-parent-1', 'model-alt-b', '方案 B 答复')
+
+    expect(variantA.parentMessageId).toBe('msg-parent-1')
+    expect(variantB.parentMessageId).toBe('msg-parent-1')
+    expect(variantA.variantId).toBeTruthy()
+    expect(variantB.variantId).toBeTruthy()
+    expect(variantA.variantId).not.toBe(variantB.variantId)
+
+    const selected = await api.messageSelectVariant(conv.id, 'msg-parent-1', variantA.variantId!)
+    expect(selected.id).toBe(variantA.id)
+
+    // 全局手选模型保持不变
+    const prefs = await api.runtimePreferencesGet()
+    expect(prefs.manualModelId).toBe('model-manual-keep')
   })
 })

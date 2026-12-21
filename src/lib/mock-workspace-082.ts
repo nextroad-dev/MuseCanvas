@@ -1536,13 +1536,24 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
         10,
       ),
     workflowRunStart: (input: WorkflowRunInput): Promise<WorkflowRunState> => {
+      const wf = workflows.find((w) => w.id === input.workflowId)
+      if (wf) {
+        for (const p of wf.params) {
+          if (p.required) {
+            const val = input.paramValues[p.key] ?? p.defaultValue ?? ''
+            if (!val.trim()) {
+              return ctx.fail(err('invalid', `缺少必填参数「${p.key}」，运行已提前停止`))
+            }
+          }
+        }
+      }
       if (!input.toolAuthorized) return ctx.fail(err('invalid', '运行流程前必须重新确认工具授权'))
       return ctx.later({
         runId: ctx.newId(),
         workflowId: input.workflowId,
         status: 'completed',
-        completedStepIds: ['step-1'],
-        checkpoint: 'step-1',
+        completedStepIds: wf ? wf.steps.map((s) => s.id) : ['step-1'],
+        checkpoint: wf?.steps.at(-1)?.id ?? 'step-1',
         outputs: { params: input.paramValues },
       }, 10)
     },

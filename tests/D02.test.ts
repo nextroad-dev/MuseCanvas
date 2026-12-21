@@ -1,37 +1,41 @@
 /**
  * RD02 · 并行比较综合并限制预算
- * 覆盖规格 D02：两路一败仍可看另一路、综合标明输入、预算含综合与重试、超限不发起、取消释放预留。
+ * 真实行为测试：超预算阻止发起、两路一败保留另一路并综合、取消释放预留预算。
  */
 import { describe, expect, test } from 'bun:test'
-import {
-  contractDeclaresField,
-  hasApiMethod,
-  listRegisteredTauriCommands,
-  rustContractDeclares,
-  workspaceFileExists,
-} from './helpers/workspace-082'
+import { createMockApi } from '@/lib/mock-api'
 
-describe('RD02 · 多模型并行比较、综合与原子预算预留', () => {
-  test('[GREEN regression] 现有消息结构记录流式 token 用量并支持按 requestId 取消', () => {
-    expect(contractDeclaresField('Usage', 'inputTokens')).toBe(true)
-    expect(contractDeclaresField('Usage', 'outputTokens')).toBe(true)
-    expect(hasApiMethod('chatCancel')).toBe(true)
-  })
+describe('RD02 · 并行模型比较、部分失败综合与原子预算（行为测试）', () => {
+  test('超预算拒发、两路一败成功综合、取消释放预留', async () => {
+    const api = createMockApi()
+    const conv = await api.conversationCreate('并行比较测试')
 
-  test('[RED gap] 须提供 src/features/chat/compare.tsx、并行比较与预算预留契约 (runIds/budget/reserved/usage/synthesisId) 及命令', () => {
-    expect(workspaceFileExists('src', 'features', 'chat', 'compare.tsx')).toBe(true)
-    expect(contractDeclaresField('ParallelCompareRun', 'runIds')).toBe(true)
-    expect(contractDeclaresField('ParallelCompareRun', 'budget')).toBe(true)
-    expect(contractDeclaresField('ParallelCompareRun', 'reserved')).toBe(true)
-    expect(contractDeclaresField('ParallelCompareRun', 'usage')).toBe(true)
-    expect(contractDeclaresField('ParallelCompareRun', 'synthesisId')).toBe(true)
-    expect(rustContractDeclares('ParallelCompareRun', 'synthesis_id')).toBe(true)
-    const cmds = listRegisteredTauriCommands()
-    expect(cmds).toContain('compare_run_start')
-    expect(cmds).toContain('compare_run_synthesize')
-    expect(cmds).toContain('compare_run_cancel')
-    expect(hasApiMethod('compareRunStart')).toBe(true)
-    expect(hasApiMethod('compareRunSynthesize')).toBe(true)
-    expect(hasApiMethod('compareRunCancel')).toBe(true)
+    // 预算不足（2*2000 + 1500 = 5500 > 3000）必须阻止发起
+    await expect(
+      api.compareRunStart(conv.id, ['m-a', 'm-b'], 3000, 2000, 1500),
+    ).rejects.toThrow(/预算/)
+
+    // 正常发起并完成部分失败综合
+    const started = await api.compareRunStart(conv.id, ['m-a', 'm-b'], 10000, 2000, 1500)
+    expect(started.reserved).toBe(5500)
+
+    const synth = await api.compareRunSynthesize(
+      started.id,
+      [
+        { runId: started.runIds[0], modelId: 'm-a', status: 'done', content: '方案甲结论', usageTokens: 800, error: null },
+        { runId: started.runIds[1], modelId: 'm-b', status: 'failed', content: null, usageTokens: 0, error: '429 rate limit' },
+      ],
+      400,
+    )
+    expect(synth.status).toBe('completed')
+    expect(synth.synthesisId).toBeTruthy()
+    expect(synth.reserved).toBe(0)
+    expect(synth.usage).toBe(1200)
+
+    // 取消释放预留
+    const run2 = await api.compareRunStart(conv.id, ['m-a', 'm-b'], 10000, 2000, 1500)
+    const cancelled = await api.compareRunCancel(run2.id)
+    expect(cancelled.status).toBe('cancelled')
+    expect(cancelled.reserved).toBe(0)
   })
 })

@@ -327,6 +327,47 @@ pub fn ensure_outbound_allowed(
     Ok(())
 }
 
+/// Resolves a consented, enabled fallback target when a primary model hits HTTP 429
+/// RateLimit (D01). NEVER mutates global `manualModelId` or `preferred_model_id`.
+pub fn resolve_rate_limit_fallback_target(
+    conn: &Connection,
+    creds: &dyn CredentialStore,
+    primary_model_id: &str,
+) -> AppResult<Option<ChatTarget>> {
+    let rules = crate::commands::workspace_d::load_routing_rules(conn)?;
+    let matching_rule = rules
+        .into_iter()
+        .find(|r| r.consent && (r.primary_id.as_deref() == Some(primary_model_id) || r.primary_id.is_none()) && !r.allowed_fallbacks.is_empty());
+    let Some(rule) = matching_rule else {
+        return Ok(None);
+    };
+    let mut available_ids = Vec::new();
+    for prov in repo::provider::list(conn)? {
+        if !prov.enabled {
+            continue;
+        }
+        for m in repo::model::list_for_provider(conn, &prov.id)? {
+            if m.id != primary_model_id {
+                available_ids.push(m.id);
+            }
+        }
+    }
+    let decision = crate::commands::workspace_d::resolve_fallback_inner(
+        conn,
+        &rule.task_kind,
+        ErrorKind::RateLimit,
+        &available_ids,
+    )?;
+    if decision.switched {
+        if let Some(fallback_id) = decision.selected_model_id {
+            if let Ok(target) = resolve_target(conn, creds, &fallback_id) {
+                return Ok(Some(target));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Validates `model_id` → its provider (must be enabled) → the provider's API key.
 pub fn resolve_target(
     conn: &Connection,
@@ -1122,7 +1163,20 @@ pub fn begin_send_with_notes_and_clock(
     let tx = conn.unchecked_transaction()?;
     let conversation = repo::conversation::get(&tx, conversation_id)
         .map_err(|e| not_found_as(e, "conversation not found"))?;
-    let mut history = repo::message::list(&tx, conversation_id)?;
+    // B06: Enforce context control plan (pinned over-budget blocks send; excluded items omitted)
+    let ctx_plan = crate::commands::workspace_b::build_context_plan(&tx, conversation_id)?;
+    if let Some(reason) = ctx_plan.blocked_reason {
+        return Err(AppError::invalid(reason));
+    }
+    let excluded_set: HashSet<String> = ctx_plan.excluded.into_iter().collect();
+    let raw_history = repo::message::list(&tx, conversation_id)?;
+    // B02: Follow only the currently selected branch variant path along parent_message_id
+    let branched_history =
+        crate::commands::workspace_b::filter_active_branch_history(&tx, conversation_id, raw_history);
+    let mut history: Vec<Message> = branched_history
+        .into_iter()
+        .filter(|m| !excluded_set.contains(&m.id))
+        .collect();
     let (system_prompt, context_budget, enabled_tools, proj_rev_id, proj_rev, supports_system_instruction) =
         conversation_context_with_caches(
             &tx,
@@ -1172,6 +1226,16 @@ pub fn begin_send_with_notes_and_clock(
     history.push(user);
     let mut request = build_request(&target.model.remote_id, &history);
     request.system = system_prompt;
+    if !ctx_plan.summary_text.trim().is_empty() {
+        append_system_note(
+            &mut request,
+            &format!(
+                "[已确认上下文摘要 rev={}]:\n{}",
+                ctx_plan.summary_revision,
+                ctx_plan.summary_text.trim()
+            ),
+        );
+    }
     if supports_system_instruction {
         let now_snapshot = clock.now();
         append_system_note(&mut request, &crate::clock::format_time_context_note(&now_snapshot));
@@ -1327,6 +1391,19 @@ pub fn begin_retry_with_caches_and_clock(
         return Err(AppError::invalid("only the latest reply can be retried"));
     }
     history.truncate(pos);
+    let ctx_plan = crate::commands::workspace_b::build_context_plan(&tx, &failed.conversation_id)?;
+    if let Some(reason) = ctx_plan.blocked_reason {
+        return Err(AppError::invalid(reason));
+    }
+    let excluded_set: HashSet<String> = ctx_plan.excluded.into_iter().collect();
+    let history = crate::commands::workspace_b::filter_active_branch_history(
+        &tx,
+        &failed.conversation_id,
+        history,
+    )
+    .into_iter()
+    .filter(|m| !excluded_set.contains(&m.id))
+    .collect::<Vec<_>>();
     let conversation = repo::conversation::get(&tx, &failed.conversation_id)?;
     let user = history
         .iter()
@@ -1346,6 +1423,16 @@ pub fn begin_retry_with_caches_and_clock(
     let reasoning_summary = repo::settings::get_runtime_preferences(&tx)?.reasoning_summary_mode;
     let mut request = build_request(&target.model.remote_id, &history);
     request.system = system_prompt;
+    if !ctx_plan.summary_text.trim().is_empty() {
+        append_system_note(
+            &mut request,
+            &format!(
+                "[已确认上下文摘要 rev={}]:\n{}",
+                ctx_plan.summary_revision,
+                ctx_plan.summary_text.trim()
+            ),
+        );
+    }
     if supports_system_instruction {
         let now_snapshot = clock.now();
         append_system_note(&mut request, &crate::clock::format_time_context_note(&now_snapshot));
@@ -1598,7 +1685,20 @@ pub fn begin_edit_resend_with_notes_and_clock(
     let tx = conn.unchecked_transaction()?;
     let conversation = repo::conversation::get(&tx, conversation_id)
         .map_err(|e| not_found_as(e, "conversation not found"))?;
-    let mut history = repo::message::list(&tx, conversation_id)?;
+    // B06: Enforce context control plan (pinned over-budget blocks send; excluded items omitted)
+    let ctx_plan = crate::commands::workspace_b::build_context_plan(&tx, conversation_id)?;
+    if let Some(reason) = ctx_plan.blocked_reason {
+        return Err(AppError::invalid(reason));
+    }
+    let excluded_set: HashSet<String> = ctx_plan.excluded.into_iter().collect();
+    let raw_history = repo::message::list(&tx, conversation_id)?;
+    // B02: Follow only the currently selected branch variant path along parent_message_id
+    let branched_history =
+        crate::commands::workspace_b::filter_active_branch_history(&tx, conversation_id, raw_history);
+    let mut history: Vec<Message> = branched_history
+        .into_iter()
+        .filter(|m| !excluded_set.contains(&m.id))
+        .collect();
     ensure_conversation_idle(&tx, conversation_id, &history)?;
     let pos = history
         .iter()
@@ -1635,6 +1735,16 @@ pub fn begin_edit_resend_with_notes_and_clock(
     let reasoning_summary = repo::settings::get_runtime_preferences(&tx)?.reasoning_summary_mode;
     let mut request = build_request(&target.model.remote_id, &history);
     request.system = system_prompt;
+    if !ctx_plan.summary_text.trim().is_empty() {
+        append_system_note(
+            &mut request,
+            &format!(
+                "[已确认上下文摘要 rev={}]:\n{}",
+                ctx_plan.summary_revision,
+                ctx_plan.summary_text.trim()
+            ),
+        );
+    }
     if supports_system_instruction {
         let now_snapshot = clock.now();
         append_system_note(
@@ -11800,22 +11910,165 @@ mod b07 {
 
 #[cfg(test)]
 mod d01 {
+    use super::*;
+    use crate::contract::{NewProvider, Protocol, TaskRoutingRule};
     use crate::repo::test_conn;
 
     #[test]
-    fn gap_task_routing_rules_and_consented_fallback_table() {
+    fn d01_rate_limit_fallback_resolves_only_consented_enabled_model_and_preserves_manual() {
         let conn = test_conn();
-        let exists: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_routing_rules')",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let creds = crate::runtime::f06::MemCreds::default();
+        let prov = repo::provider::create(
+            &conn,
+            &NewProvider {
+                name: "RouteProv".into(),
+                protocol: Protocol::OpenAiChat,
+                base_url: "https://api.example.invalid/v1".into(),
+                preset_id: None,
+                api_key: None,
+                auth_mode: None,
+            },
+        )
+        .unwrap();
+        creds.set(&prov.id, "sk-route-test").unwrap();
+        let m_primary = repo::model::add(&conn, &prov.id, "gpt-primary", "Primary").unwrap();
+        let m_backup = repo::model::add(&conn, &prov.id, "gpt-backup", "Backup").unwrap();
+        repo::settings::set(&conn, "model.manual_id", &m_primary.id).unwrap();
+
+        // Without consent, fallback MUST NOT switch
+        let rule_no_consent = TaskRoutingRule {
+            task_kind: "writing".into(),
+            primary_id: Some(m_primary.id.clone()),
+            allowed_fallbacks: vec![m_backup.id.clone()],
+            consent: false,
+            updated_at: 1,
+        };
+        conn.execute(
+            "INSERT INTO task_routing_rules (task_kind, primary_id, allowed_fallbacks_json, consent, updated_at)
+             VALUES (?1, ?2, ?3, 0, 1)",
+            rusqlite::params![
+                rule_no_consent.task_kind,
+                rule_no_consent.primary_id,
+                serde_json::to_string(&rule_no_consent.allowed_fallbacks).unwrap(),
+            ],
+        )
+        .unwrap();
         assert!(
-            exists,
-            "RD01 gap: 缺少 task_routing_rules 表以支持按任务选模、429 限流仅切获准备用且不改全局手选"
+            resolve_rate_limit_fallback_target(&conn, &creds, &m_primary.id)
+                .unwrap()
+                .is_none()
         );
+
+        // With consent, 429 switches to m_backup without modifying model.manual_id
+        conn.execute(
+            "UPDATE task_routing_rules SET consent = 1 WHERE task_kind = 'writing'",
+            [],
+        )
+        .unwrap();
+        let fallback = resolve_rate_limit_fallback_target(&conn, &creds, &m_primary.id)
+            .unwrap()
+            .expect("consented fallback target");
+        assert_eq!(fallback.model.id, m_backup.id);
+        assert_eq!(
+            repo::settings::get(&conn, "model.manual_id").unwrap().as_deref(),
+            Some(m_primary.id.as_str())
+        );
+    }
+
+    #[test]
+    fn b02_and_b06_runtime_begin_send_filters_branches_excludes_items_injects_summary_and_blocks_overbudget_pins() {
+        let conn = test_conn();
+        let creds = crate::runtime::f06::MemCreds::default();
+        let prov = repo::provider::create(
+            &conn,
+            &NewProvider {
+                name: "CtxProv".into(),
+                protocol: Protocol::OpenAiChat,
+                base_url: "https://api.example.invalid/v1".into(),
+                preset_id: None,
+                api_key: None,
+                auth_mode: None,
+            },
+        )
+        .unwrap();
+        creds.set(&prov.id, "sk-ctx-test").unwrap();
+        let model = repo::model::add(&conn, &prov.id, "gpt-ctx", "Ctx").unwrap();
+        let conv = repo::conversation::create(&conn, "ctx-branch-conv").unwrap();
+        let u1 = repo::message::insert(&conn, &conv.id, MessageRole::User, "问题1", MessageStatus::Done, None).unwrap();
+        let a_excluded = repo::message::insert(&conn, &conv.id, MessageRole::Assistant, "被排除的敏感旧答复", MessageStatus::Done, Some(&model.id)).unwrap();
+        // Add two sibling variants under u1
+        conn.execute(
+            "INSERT INTO messages (id, conversation_id, role, content, status, model_id, parent_message_id, variant_id, created_at)
+             VALUES ('m-v1', ?1, 'assistant', '分支回复A', 'done', ?2, ?3, 'var-a', 100)",
+            rusqlite::params![&conv.id, &model.id, &u1.id],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO messages (id, conversation_id, role, content, status, model_id, parent_message_id, variant_id, created_at)
+             VALUES ('m-v2', ?1, 'assistant', '分支回复B', 'done', ?2, ?3, 'var-b', 200)",
+            rusqlite::params![&conv.id, &model.id, &u1.id],
+        ).unwrap();
+        repo::settings::set(&conn, &format!("branch.active.{}.{}", conv.id, u1.id), "var-a").unwrap();
+
+        // Exclude a_excluded & add editable context summary
+        conn.execute(
+            "INSERT INTO conversation_context_items (id, conversation_id, item_id, item_kind, pinned, excluded, token_estimate, updated_at)
+             VALUES ('ci-1', ?1, ?2, 'message', 1, 1, 50, 1)",
+            rusqlite::params![&conv.id, &a_excluded.id],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO context_summaries (conversation_id, revision, summary_text, previous_summary_text, updated_at)
+             VALUES (?1, 2, '用户偏好极简排版', NULL, 1)",
+            [&conv.id],
+        ).unwrap();
+
+        let target = resolve_target(&conn, &creds, &model.id).unwrap();
+        let prepared = begin_send_with_notes_and_clock(
+            &conn,
+            &conv.id,
+            &target,
+            "继续提问",
+            None,
+            None,
+            &[],
+            None,
+            None,
+            &crate::clock::SystemClock,
+        )
+        .unwrap();
+        let joined_msgs: String = prepared
+            .request
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined_msgs.contains("分支回复A"), "B02: 续聊须沿选中分支 var-a 装配");
+        assert!(!joined_msgs.contains("分支回复B"), "B02: 未选中兄弟分支 var-b 不得进入上下文");
+        assert!(!joined_msgs.contains("被排除的敏感旧答复"), "B06: 排除项不得进入请求");
+        assert!(
+            prepared.request.system.as_deref().unwrap_or("").contains("用户偏好极简排版"),
+            "B06: 已确认上下文摘要须注入请求系统说明"
+        );
+
+        // Now add a pinned item exceeding context budget -> begin_send MUST block!
+        conn.execute(
+            "INSERT INTO conversation_context_items (id, conversation_id, item_id, item_kind, pinned, excluded, token_estimate, updated_at)
+             VALUES ('ci-huge', ?1, 'huge-pin', 'message', 1, 0, 9999999, 2)",
+            [&conv.id],
+        ).unwrap();
+        let blocked = begin_send_with_notes_and_clock(
+            &conn,
+            &conv.id,
+            &target,
+            "超限应被阻断",
+            None,
+            None,
+            &[],
+            None,
+            None,
+            &crate::clock::SystemClock,
+        );
+        assert!(blocked.is_err(), "B06: 固定项单独超预算时必须阻止发送");
     }
 }
 

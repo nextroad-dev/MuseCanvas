@@ -12,9 +12,11 @@ import type { ConversationTask } from '@/lib/contract'
 export interface TaskEditorProps {
   task: ConversationTask
   onUpdated: (task: ConversationTask) => void
+  onResumeExecute?: (taskId: string) => Promise<void> | void
+  onOpenArtifactVersion?: (versionId: string) => void
 }
 
-export function TaskEditor({ task, onUpdated }: TaskEditorProps) {
+export function TaskEditor({ task, onUpdated, onResumeExecute, onOpenArtifactVersion }: TaskEditorProps) {
   const [supplement, setSupplement] = useState('')
   const [editingStepId, setEditingStepId] = useState<string | null>(null)
   const [editingTitle, setEditingTitle] = useState('')
@@ -52,7 +54,13 @@ export function TaskEditor({ task, onUpdated }: TaskEditorProps) {
             <button
               type="button"
               disabled={busy}
-              onClick={() => void runAction(() => api.taskProgressResume(task.conversationId, task.id))}
+              onClick={() =>
+                void runAction(async () => {
+                  const resumed = await api.taskProgressResume(task.conversationId, task.id)
+                  await onResumeExecute?.(task.id)
+                  return resumed
+                })
+              }
               className={buttonClass('primary', 'sm')}
             >
               <CheckIcon className={iconSize.xs} aria-hidden="true" />
@@ -101,14 +109,19 @@ export function TaskEditor({ task, onUpdated }: TaskEditorProps) {
                     {step.seq}. {step.title}
                   </span>
                   <span className="ml-2 text-muted-foreground">
-                    [{step.status} · r{step.revision ?? 1}]
+                    [{step.status} · r{step.revision ?? 1} · 第{step.attempt ?? 0}次]
+                    {step.sideEffectCommitted ? ' · 已提交副作用（防重放）' : ''}
                   </span>
                 </>
               )}
               {step.outputVersionId && (
-                <span className="ml-2 font-mono text-accent-strong dark:text-accent">
-                  中间产物 {step.outputVersionId}
-                </span>
+                <button
+                  type="button"
+                  onClick={() => onOpenArtifactVersion?.(step.outputVersionId!)}
+                  className="ml-2 font-mono text-accent-strong underline dark:text-accent"
+                >
+                  打开中间产物 {step.outputVersionId.slice(0, 8)}
+                </button>
               )}
             </div>
             <div className="flex items-center gap-1">

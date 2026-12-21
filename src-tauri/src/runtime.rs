@@ -1236,6 +1236,12 @@ pub fn begin_send_with_notes_and_clock(
             ),
         );
     }
+    // D03: Inject active task checkpoint, edited/supplemented steps, skipped steps, and anti-replay constraints
+    if let Some(task_directive) =
+        repo::task_progress::build_active_task_runtime_directive(&tx, conversation_id)?
+    {
+        append_system_note(&mut request, &task_directive);
+    }
     if supports_system_instruction {
         let now_snapshot = clock.now();
         append_system_note(&mut request, &crate::clock::format_time_context_note(&now_snapshot));
@@ -1432,6 +1438,12 @@ pub fn begin_retry_with_caches_and_clock(
                 ctx_plan.summary_text.trim()
             ),
         );
+    }
+    // D03: Inject active task checkpoint, edited/supplemented steps, skipped steps, and anti-replay constraints
+    if let Some(task_directive) =
+        repo::task_progress::build_active_task_runtime_directive(&tx, &failed.conversation_id)?
+    {
+        append_system_note(&mut request, &task_directive);
     }
     if supports_system_instruction {
         let now_snapshot = clock.now();
@@ -1744,6 +1756,12 @@ pub fn begin_edit_resend_with_notes_and_clock(
                 ctx_plan.summary_text.trim()
             ),
         );
+    }
+    // D03: Inject active task checkpoint, edited/supplemented steps, skipped steps, and anti-replay constraints
+    if let Some(task_directive) =
+        repo::task_progress::build_active_task_runtime_directive(&tx, conversation_id)?
+    {
+        append_system_note(&mut request, &task_directive);
     }
     if supports_system_instruction {
         let now_snapshot = clock.now();

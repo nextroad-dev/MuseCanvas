@@ -421,6 +421,16 @@ pub fn update_steps(
                 update.seq
             )));
         };
+        if step.side_effect_committed
+            && (matches!(update.status, TaskStepStatus::Running | TaskStepStatus::Pending)
+                || (update.side_effect_committed == Some(true)
+                    && step.status == TaskStepStatus::Completed))
+        {
+            return Err(AppError::invalid(format!(
+                "步骤 {}「{}」已提交不可逆副作用，严禁重放",
+                step.seq, step.title
+            )));
+        }
         let next_detail = match update.detail.as_deref() {
             None => step.detail.clone(),
             Some(raw) => {
@@ -666,7 +676,35 @@ pub fn prepare_resume(
     if !remaining.is_empty() {
         lines.push("待继续步骤：".to_owned());
         for step in &remaining {
-            lines.push(format!("- [ ] {}. {}", step.seq, step.title));
+            let mut extras = Vec::new();
+            if let Some(d) = step.detail.as_deref().filter(|s| !s.trim().is_empty()) {
+                extras.push(format!("补充要求: {d}"));
+            }
+            if let Some(cp) = step.checkpoint.as_deref().filter(|s| !s.trim().is_empty()) {
+                extras.push(format!("检查点: {cp}"));
+            }
+            if let Some(ov) = step.output_version_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                extras.push(format!("已存中间产物版本: {ov}"));
+            }
+            let suffix = if extras.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", extras.join("；"))
+            };
+            lines.push(format!("- [ ] {}. {}{}", step.seq, step.title, suffix));
+        }
+        lines.push(String::new());
+    }
+
+    let skipped: Vec<&TaskProgressStep> = task
+        .steps
+        .iter()
+        .filter(|s| s.status == TaskStepStatus::Cancelled)
+        .collect();
+    if !skipped.is_empty() {
+        lines.push("已跳过步骤（请勿执行）：".to_owned());
+        for step in &skipped {
+            lines.push(format!("- [-] {}. {}", step.seq, step.title));
         }
         lines.push(String::new());
     }
@@ -744,6 +782,111 @@ pub fn delete_for_assistant_messages(
         total += conn.execute(&sql, values.as_slice())?;
     }
     Ok(total)
+}
+
+/// D03: Pauses a running task, optionally persists a real openable intermediate Markdown artifact
+/// when a checkpoint note is provided without an explicit `output_version_id`, and saves checkpoint state.
+pub fn pause_task_with_intermediate_artifact(
+    conn: &Connection,
+    data_dir: &std::path::Path,
+    conversation_id: &str,
+    task_id: &str,
+    checkpoint: Option<&str>,
+    output_version_id: Option<&str>,
+) -> AppResult<ConversationTask> {
+    let resolved_output_version = if output_version_id.is_some() {
+        output_version_id.map(str::to_owned)
+    } else if let Some(cp) = checkpoint.map(str::trim).filter(|s| !s.is_empty()) {
+        let task = hydrate_task(conn, task_id)?;
+        let mut md = format!("# 任务中间产物 · {}\n\n检查点：{}\n\n", task.title, cp);
+        for s in &task.steps {
+            md.push_str(&format!("- [{}] {}. {}\n", s.status.as_str(), s.seq, s.title));
+        }
+        let doc = super::artifact::create(
+            conn,
+            data_dir,
+            conversation_id,
+            crate::contract::ArtifactType::Markdown,
+            &format!("{} · 中间产物", task.title),
+            &md,
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )?;
+        Some(doc.version_id)
+    } else {
+        None
+    };
+    pause_task(
+        conn,
+        conversation_id,
+        task_id,
+        checkpoint,
+        resolved_output_version.as_deref(),
+    )
+}
+
+/// D03: Builds a structured runtime directive injected into `runtime.rs` so the real agent loop
+/// honors paused checkpoints, edited/supplemented steps, skipped steps, and anti-replay constraints.
+pub fn build_active_task_runtime_directive(
+    conn: &Connection,
+    conversation_id: &str,
+) -> AppResult<Option<String>> {
+    let tasks = list_for_conversation(conn, conversation_id)?;
+    let Some(task) = tasks.into_iter().find(|t| {
+        !matches!(t.status, TaskStepStatus::Completed | TaskStepStatus::Cancelled)
+    }) else {
+        return Ok(None);
+    };
+    let mut lines = vec![format!(
+        "[活动任务控制指令 taskId={} title=\"{}\" status={}]",
+        task.id,
+        task.title,
+        task.status.as_str()
+    )];
+    for step in &task.steps {
+        let guard = if step.side_effect_committed {
+            " [已提交副作用-严禁重放]"
+        } else if step.status == TaskStepStatus::Cancelled {
+            " [已跳过-禁止执行]"
+        } else {
+            ""
+        };
+        let detail = step
+            .detail
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|d| format!(" | 补充: {d}"))
+            .unwrap_or_default();
+        let cp = step
+            .checkpoint
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|c| format!(" | 检查点: {c}"))
+            .unwrap_or_default();
+        let out = step
+            .output_version_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|v| format!(" | 中间产物版本: {v}"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "- {}. [{} r{} attempt={}] {}{}{}{}{}",
+            step.seq,
+            step.status.as_str(),
+            step.revision,
+            step.attempt,
+            step.title,
+            guard,
+            detail,
+            cp,
+            out
+        ));
+    }
+    Ok(Some(lines.join("\n")))
 }
 
 /// D03: Pauses a running task and saves an optional checkpoint / intermediate output version.
@@ -1486,6 +1629,127 @@ mod d03 {
                 && cols.iter().any(|c| c == "output_version_id"),
             "RD03 gap: conversation_task_steps 缺少 revision/checkpoint/attempt/output_version_id 列以支持暂停恢复、跳过重试、补充改步骤与中间产物保存，实际列为 {cols:?}"
         );
+    }
+
+    #[test]
+    fn d03_real_execution_loop_pause_restart_supplement_edit_skip_retry_and_anti_replay() {
+        let conn = test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-d03-{}", crate::repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conv = crate::repo::conversation::create(&conn, "D03 真实执行环").unwrap();
+
+        let task = super::create_or_replace_plan(
+            &conn,
+            &conv.id,
+            Some("req-d03-1"),
+            None,
+            "季度报告生成",
+            &[
+                "步骤1：写入外部归档（不可逆副作用）".into(),
+                "步骤2：生成初稿".into(),
+                "步骤3：可选校对".into(),
+                "步骤4：最终汇总".into(),
+            ],
+            Some(1),
+        )
+        .unwrap();
+
+        // Step 1 completes with side_effect_committed=true; Step 2 starts running
+        super::update_steps(
+            &conn,
+            &conv.id,
+            Some("req-d03-1"),
+            Some(&task.id),
+            &[
+                super::StepStatusUpdate {
+                    seq: 1,
+                    status: crate::contract::TaskStepStatus::Completed,
+                    detail: Some("已完成写入".into()),
+                    side_effect_committed: Some(true),
+                },
+                super::StepStatusUpdate {
+                    seq: 2,
+                    status: crate::contract::TaskStepStatus::Running,
+                    detail: None,
+                    side_effect_committed: None,
+                },
+            ],
+        )
+        .unwrap();
+
+        // Pause saves a real openable intermediate Markdown artifact and records checkpoint
+        let paused = super::pause_task_with_intermediate_artifact(
+            &conn,
+            &dir,
+            &conv.id,
+            &task.id,
+            Some("paused-at-step-2"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(paused.status, crate::contract::TaskStepStatus::Interrupted);
+        let step2 = paused.steps.iter().find(|s| s.seq == 2).unwrap();
+        assert_eq!(step2.checkpoint.as_deref(), Some("paused-at-step-2"));
+        let mid_ver = step2.output_version_id.as_deref().expect("应自动生成可打开的中间产物版本");
+        let artifacts = crate::repo::artifact::list(&conn, &conv.id).unwrap();
+        assert!(artifacts.iter().any(|a| a.current_version_id == mid_ver));
+
+        // Supplement & edit upcoming steps bump revision and propagate to runtime directive
+        let supplemented = super::supplement_task(&conn, &conv.id, &task.id, "补充：必须附中文表格").unwrap();
+        let step4_id = supplemented.steps.iter().find(|s| s.seq == 4).unwrap().id.clone();
+        let edited = super::edit_steps_titles(
+            &conn,
+            &conv.id,
+            &task.id,
+            &[(step4_id.clone(), "步骤4：输出最终中文汇总".into())],
+        )
+        .unwrap();
+        assert!(edited.steps.iter().find(|s| s.id == step4_id).unwrap().revision >= 2);
+
+        // Skip optional step 3
+        let step3_id = edited.steps.iter().find(|s| s.seq == 3).unwrap().id.clone();
+        let skipped = super::skip_step(&conn, &conv.id, &task.id, &step3_id).unwrap();
+        assert_eq!(
+            skipped.steps.iter().find(|s| s.id == step3_id).unwrap().status,
+            crate::contract::TaskStepStatus::Cancelled
+        );
+
+        // Hard anti-replay: trying to retry or edit or update_steps on committed step 1 MUST fail
+        let step1_id = skipped.steps.iter().find(|s| s.seq == 1).unwrap().id.clone();
+        assert!(super::retry_step(&conn, &conv.id, &task.id, &step1_id).is_err());
+        assert!(super::edit_steps_titles(&conn, &conv.id, &task.id, &[(step1_id, "篡改".into())]).is_err());
+        assert!(super::update_steps(
+            &conn,
+            &conv.id,
+            Some("req-d03-2"),
+            Some(&task.id),
+            &[super::StepStatusUpdate {
+                seq: 1,
+                status: crate::contract::TaskStepStatus::Running,
+                detail: None,
+                side_effect_committed: Some(true),
+            }],
+        )
+        .is_err());
+
+        // Retry interrupted step 2 increments attempt; simulate restart recovery marks running->interrupted
+        let retried = super::retry_step(&conn, &conv.id, &task.id, &step2.id).unwrap();
+        assert!(retried.steps.iter().find(|s| s.id == step2.id).unwrap().attempt >= 1);
+        let recovered_count = super::mark_running_interrupted_on_restart(&conn).unwrap();
+        assert_eq!(recovered_count, 1);
+
+        // Active runtime directive carries anti-replay, skipped, edited, supplement, and checkpoint into runtime.rs
+        let directive = super::build_active_task_runtime_directive(&conn, &conv.id)
+            .unwrap()
+            .expect("活动任务应注入运行指令");
+        assert!(directive.contains("已提交副作用-严禁重放"));
+        assert!(directive.contains("已跳过-禁止执行"));
+        assert!(directive.contains("输出最终中文汇总"));
+        assert!(directive.contains("必须附中文表格"));
+        assert!(directive.contains("paused-at-step-2"));
+        assert!(directive.contains(mid_ver));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

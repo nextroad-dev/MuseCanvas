@@ -121,6 +121,28 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
   const exportedTransfers = new Map<string, ProjectTransferManifest>()
   let routingRules: TaskRoutingRule[] = []
   const compareRuns = new Map<string, ParallelCompareRun>()
+  const d03Tasks = new Map<string, ConversationTask>()
+  const ensureTask = (conversationId: string, taskId: string): ConversationTask => {
+    const existing = d03Tasks.get(taskId)
+    if (existing) return existing
+    const now = Date.now()
+    const created: ConversationTask = {
+      id: taskId,
+      conversationId,
+      title: '任务',
+      status: 'running',
+      completedCount: 0,
+      totalCount: 2,
+      steps: [
+        { id: 'step-1', seq: 1, title: '步骤 1', status: 'running', revision: 1, attempt: 1, updatedAt: now },
+        { id: 'step-2', seq: 2, title: '步骤 2（可选）', status: 'pending', revision: 1, attempt: 0, updatedAt: now },
+      ],
+      createdAt: now,
+      updatedAt: now,
+    }
+    d03Tasks.set(taskId, created)
+    return created
+  }
   const refreshRecords = new Map<string, SourceRefreshPreview>()
   const boards = new Map<string, ProjectBoardState>()
   const depEdges: Array<{ source: string; target: string; pinnedVersionId: string | null }> = []
@@ -941,122 +963,100 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       taskId: string,
       checkpoint: string | null = null,
       outputVersionId: string | null = null,
-    ): Promise<ConversationTask> =>
-      ctx.later({
-        id: taskId,
-        conversationId,
-        title: '任务',
-        status: 'interrupted',
-        completedCount: 0,
-        totalCount: 1,
-        steps: [
-          {
-            id: 'step-1',
-            seq: 1,
-            title: '步骤 1',
-            status: 'interrupted',
-            revision: 1,
-            checkpoint,
-            attempt: 1,
-            outputVersionId,
-            updatedAt: Date.now(),
-          },
-        ],
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      }, 10),
-    taskProgressResume: (conversationId: string, taskId: string): Promise<ConversationTask> =>
-      ctx.later({
-        id: taskId,
-        conversationId,
-        title: '任务',
-        status: 'running',
-        completedCount: 0,
-        totalCount: 1,
-        steps: [
-          { id: 'step-1', seq: 1, title: '步骤 1', status: 'running', revision: 1, attempt: 2, updatedAt: Date.now() },
-        ],
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      }, 10),
+    ): Promise<ConversationTask> => {
+      const task = ensureTask(conversationId, taskId)
+      const now = Date.now()
+      task.status = 'interrupted'
+      task.updatedAt = now
+      for (const s of task.steps) {
+        if (s.status === 'running') {
+          s.status = 'interrupted'
+          s.checkpoint = checkpoint ?? s.checkpoint ?? null
+          s.outputVersionId = outputVersionId ?? s.outputVersionId ?? null
+          s.updatedAt = now
+        }
+      }
+      return ctx.later(structuredClone(task), 10)
+    },
+    taskProgressResume: (conversationId: string, taskId: string): Promise<ConversationTask> => {
+      const task = ensureTask(conversationId, taskId)
+      const now = Date.now()
+      const next = task.steps.find((s) => (s.status === 'interrupted' || s.status === 'pending') && !s.sideEffectCommitted)
+      if (next) {
+        next.status = 'running'
+        next.attempt = (next.attempt ?? 0) + 1
+        next.updatedAt = now
+        task.status = 'running'
+      }
+      task.updatedAt = now
+      return ctx.later(structuredClone(task), 10)
+    },
     taskProgressSkipStep: (
       conversationId: string,
       taskId: string,
       stepId: string,
-    ): Promise<ConversationTask> =>
-      ctx.later({
-        id: taskId,
-        conversationId,
-        title: '任务',
-        status: 'completed',
-        completedCount: 0,
-        totalCount: 1,
-        steps: [
-          { id: stepId, seq: 1, title: '已跳过步骤', status: 'cancelled', revision: 1, attempt: 0, updatedAt: Date.now() },
-        ],
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      }, 10),
+    ): Promise<ConversationTask> => {
+      const task = ensureTask(conversationId, taskId)
+      const step = task.steps.find((s) => s.id === stepId)
+      if (!step) return ctx.fail(err('notFound', '步骤不存在'))
+      if (step.status === 'completed') return ctx.fail(err('invalid', '已完成的步骤不能跳过'))
+      step.status = 'cancelled'
+      step.updatedAt = Date.now()
+      task.updatedAt = Date.now()
+      return ctx.later(structuredClone(task), 10)
+    },
     taskProgressRetryStep: (
       conversationId: string,
       taskId: string,
       stepId: string,
-    ): Promise<ConversationTask> =>
-      ctx.later({
-        id: taskId,
-        conversationId,
-        title: '任务',
-        status: 'running',
-        completedCount: 0,
-        totalCount: 1,
-        steps: [
-          { id: stepId, seq: 1, title: '重试步骤', status: 'running', revision: 1, attempt: 2, updatedAt: Date.now() },
-        ],
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      }, 10),
+    ): Promise<ConversationTask> => {
+      const task = ensureTask(conversationId, taskId)
+      const step = task.steps.find((s) => s.id === stepId)
+      if (!step) return ctx.fail(err('notFound', '步骤不存在'))
+      if (step.sideEffectCommitted) return ctx.fail(err('invalid', '该步骤已产生不可逆副作用，严禁重复执行'))
+      step.status = 'running'
+      step.attempt = (step.attempt ?? 0) + 1
+      step.updatedAt = Date.now()
+      task.status = 'running'
+      task.updatedAt = Date.now()
+      return ctx.later(structuredClone(task), 10)
+    },
     taskProgressEditSteps: (
       conversationId: string,
       taskId: string,
       edits: Array<[string, string]>,
-    ): Promise<ConversationTask> =>
-      ctx.later({
-        id: taskId,
-        conversationId,
-        title: '任务',
-        status: 'pending',
-        completedCount: 0,
-        totalCount: edits.length,
-        steps: edits.map(([id, title], idx) => ({
-          id,
-          seq: idx + 1,
-          title,
-          status: 'pending',
-          revision: 2,
-          attempt: 0,
-          updatedAt: Date.now(),
-        })),
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      }, 10),
+    ): Promise<ConversationTask> => {
+      const task = ensureTask(conversationId, taskId)
+      const now = Date.now()
+      for (const [id, title] of edits) {
+        const step = task.steps.find((s) => s.id === id)
+        if (!step) return ctx.fail(err('notFound', `步骤 ${id} 不存在`))
+        if (step.sideEffectCommitted) return ctx.fail(err('invalid', '已提交副作用的步骤不可编辑重放'))
+        step.title = title
+        step.revision = (step.revision ?? 1) + 1
+        step.status = 'pending'
+        step.updatedAt = now
+      }
+      task.updatedAt = now
+      return ctx.later(structuredClone(task), 10)
+    },
     taskProgressSupplement: (
       conversationId: string,
       taskId: string,
       note: string,
-    ): Promise<ConversationTask> =>
-      ctx.later({
-        id: taskId,
-        conversationId,
-        title: '任务',
-        status: 'pending',
-        completedCount: 0,
-        totalCount: 1,
-        steps: [
-          { id: 'step-1', seq: 1, title: '步骤 1', detail: note, status: 'pending', revision: 2, attempt: 0, updatedAt: Date.now() },
-        ],
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      }, 10),
+    ): Promise<ConversationTask> => {
+      const task = ensureTask(conversationId, taskId)
+      const now = Date.now()
+      for (const s of task.steps) {
+        if ((s.status === 'pending' || s.status === 'interrupted') && !s.sideEffectCommitted) {
+          s.detail = s.detail ? `${s.detail} | ${note}` : note
+          s.revision = (s.revision ?? 1) + 1
+          s.updatedAt = now
+        }
+      }
+      task.updatedAt = now
+      return ctx.later(structuredClone(task), 10)
+    },
     evidenceVerifyClaims: (
       _conversationId: string,
       claims: ClaimVerifyInput[],

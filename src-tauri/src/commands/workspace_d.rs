@@ -667,8 +667,23 @@ pub fn task_progress_pause(
     output_version_id: Option<String>,
 ) -> AppResult<ConversationTask> {
     let conn = lock_db(&state)?;
-    repo::task_progress::pause_task(
+    // Cancel any live in-flight execution linked to this task so pause halts the real runtime loop.
+    if let Ok(existing) = repo::task_progress::list_for_conversation(&conn, &conversation_id) {
+        if let Some(req_id) = existing
+            .into_iter()
+            .find(|t| t.id == task_id)
+            .and_then(|t| t.request_id)
+        {
+            if let Ok(mut inflight) = state.inflight.lock() {
+                if let Some(tok) = inflight.remove(&req_id) {
+                    tok.cancel();
+                }
+            }
+        }
+    }
+    repo::task_progress::pause_task_with_intermediate_artifact(
         &conn,
+        &state.data_dir,
         &conversation_id,
         &task_id,
         checkpoint.as_deref(),

@@ -113,6 +113,7 @@ import {
   effectiveModelId,
   EMPTY_DRAFT,
   getStableMessageKey,
+  loadConversationTasks,
   loadLatestMessages,
   loadMessages,
   loadNewerMessages,
@@ -1679,7 +1680,17 @@ export function ChatPane({
             <TaskEditor
               task={activeTask}
               onUpdated={() => {
-                setWorkspaceToolNotice('已更新任务步骤状态')
+                void loadConversationTasks(activeId)
+                setWorkspaceToolNotice('已更新任务步骤状态并同步运行上下文')
+              }}
+              onResumeExecute={async (taskId) => {
+                await resumeConversationTask(activeId, taskId).catch((err) =>
+                  setSendError(toAppError(err).message),
+                )
+              }}
+              onOpenArtifactVersion={(versionId) => {
+                setWorkspaceToolNotice(`已定位保存的中间产物版本 ${versionId.slice(0, 8)}`)
+                onOpenWorkspace?.()
               }}
             />
           ) : (

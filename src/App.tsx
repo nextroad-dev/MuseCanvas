@@ -4,7 +4,15 @@ import { Titlebar } from '@/components/layout/titlebar'
 import { ErrorBoundary } from '@/components/ui/error-boundary'
 import { ResizeHandle } from '@/components/ui/resize-handle'
 import { DraftPreview } from '@/features/artifact/draft-preview'
-import { ArtifactPanel } from '@/features/artifact/artifact-panel'
+import { ArtifactPanel, type PreviewRecoveryBinding } from '@/features/artifact/artifact-panel'
+import {
+  createBrowserPreviewClock,
+  createPreviewRecoveryController,
+  type PreviewRecoveryController,
+  type PreviewRecoverySnapshot,
+  type PreviewTargetIdentity,
+} from '@/features/artifact/preview-recovery'
+import { sanitizeArtifact } from '@/features/artifact/sanitize'
 import { ChatPane } from '@/features/chat/chat-pane'
 import { LibraryView } from '@/features/library/library-view'
 import { SearchView } from '@/features/library/search-view'
@@ -13,7 +21,7 @@ import { SettingsModal } from '@/features/settings/settings-modal'
 import { Sidebar, type SidebarView } from '@/features/sidebar/sidebar'
 import { SourcePanel } from '@/features/sources/source-panel'
 import { initAppearance } from '@/lib/appearance'
-import { installDesktopGuards } from '@/lib/desktop'
+import { installDesktopGuards, isTauriDesktop } from '@/lib/desktop'
 import { api } from '@/lib/backend'
 import { SPRING_PANEL, TRANSITION_EXIT, viewFadeVariants } from '@/lib/motion'
 import type {
@@ -130,7 +138,6 @@ export function App() {
   const [splits, setSplits] = useState<Record<string, number>>(loadSplits)
   const [artifacts, setArtifacts] = useState<ArtifactSummary[]>([])
   const [loadedFor, setLoadedFor] = useState<string | null>(null)
-  const [loadingArtifacts, setLoadingArtifacts] = useState(false)
   const [currentArtifact, setCurrentArtifact] = useState<ArtifactDocument | null>(null)
   const [displayedArtifact, setDisplayedArtifact] = useState<ArtifactDocument | null>(null)
   const [versions, setVersions] = useState<ArtifactVersion[]>([])
@@ -142,9 +149,18 @@ export function App() {
     selectedLabel: string | null
   }>({ open: false, sources: [], selectedLabel: null })
   const [highlightMessageId, setHighlightMessageId] = useState<string | null>(null)
-  const [artifactError, setArtifactError] = useState<string | null>(null)
+  const [actionError, setActionError] = useState<string | null>(null)
+  const [recoverySnap, setRecoverySnap] = useState<PreviewRecoverySnapshot | null>(null)
   const mainRef = useRef<HTMLDivElement>(null)
-  const loadToken = useRef(0)
+  const controllerRef = useRef<PreviewRecoveryController | null>(null)
+  const listsByResultRef = useRef<WeakMap<object, ArtifactSummary[]>>(new WeakMap())
+  const docsByResultRef = useRef<WeakMap<object, ArtifactDocument>>(new WeakMap())
+  const pendingJumpRef = useRef<{ conversationId: string; preferredId: string; preferredVersionId: string | null } | null>(null)
+  const metaTokenRef = useRef(0)
+  const versionsRef = useRef<ArtifactVersion[]>([])
+  const pendingAutoOpenRef = useRef(false)
+  const currentArtifactRef = useRef<ArtifactDocument | null>(null)
+  const displayedArtifactRef = useRef<ArtifactDocument | null>(null)
   const activeIdRef = useRef(activeId)
   const artifactUiRef = useRef(artifactUi)
   const handledSeqRef = useRef(0)
@@ -152,6 +168,113 @@ export function App() {
 
   useEffect(() => { activeIdRef.current = activeId }, [activeId])
   useEffect(() => { artifactUiRef.current = artifactUi }, [artifactUi])
+  useEffect(() => { versionsRef.current = versions }, [versions])
+  useEffect(() => { currentArtifactRef.current = currentArtifact }, [currentArtifact])
+  useEffect(() => { displayedArtifactRef.current = displayedArtifact }, [displayedArtifact])
+
+  const getController = useCallback((): PreviewRecoveryController => {
+    if (controllerRef.current) return controllerRef.current
+    const controller = createPreviewRecoveryController({
+      clock: createBrowserPreviewClock(),
+      isDesktop: isTauriDesktop(),
+      listArtifacts: async (conversationId) => {
+        const list = await api.artifactList(conversationId)
+        listsByResultRef.current.set(list, list)
+        return list
+      },
+      readArtifact: async (artifactId, versionId) => {
+        const doc = await api.artifactRead(artifactId, versionId ?? null)
+        docsByResultRef.current.set(doc, doc)
+        return doc
+      },
+      registerHtml: (html) => api.artifactPreviewRegister(html),
+      releaseHtml: (id) => {
+        void api.artifactPreviewRelease(id).catch(() => {})
+      },
+      sanitizeSvg: (content) => {
+        const res = sanitizeArtifact(content, 'svg')
+        return res.safe
+          ? { safe: true, srcDoc: res.srcDoc }
+          : { safe: false, srcDoc: '', reason: '无法预览此 SVG，已切换为源码显示。' }
+      },
+      formatVersionLabel: (versionId) => {
+        const found = versionsRef.current.find((v) => v.id === versionId)
+        return found ? `v${found.versionNumber}` : versionId
+      },
+      onChange: (snap) => {
+        setRecoverySnap(snap)
+      },
+      onListAccepted: (conversationId, list, selectedId) => {
+        if (activeIdRef.current !== conversationId) return
+        const fullList = listsByResultRef.current.get(list) ?? []
+        setArtifacts(fullList)
+        setLoadedFor(conversationId)
+        if (list.length === 0 || !selectedId) {
+          setCurrentArtifact(null)
+          setDisplayedArtifact(null)
+          setVersions([])
+          setProposals([])
+          setArtifactSources([])
+          return
+        }
+        const autoOpen = pendingAutoOpenRef.current
+        pendingAutoOpenRef.current = false
+        setArtifactUi((previous) => {
+          const wasUnset = previous.panelOpen[conversationId] === undefined
+          const nextOpen = autoOpen && wasUnset ? true : previous.panelOpen[conversationId]
+          return {
+            panelOpen: nextOpen === undefined
+              ? previous.panelOpen
+              : { ...previous.panelOpen, [conversationId]: nextOpen },
+            activeArtifact: { ...previous.activeArtifact, [conversationId]: selectedId },
+          }
+        })
+      },
+      onLatestAccepted: (doc) => {
+        if (activeIdRef.current !== doc.conversationId) return
+        const fullDoc = docsByResultRef.current.get(doc)
+        if (!fullDoc) return
+        setCurrentArtifact(fullDoc)
+      },
+      onDocAccepted: (doc, isLatest) => {
+        if (activeIdRef.current !== doc.conversationId) return
+        const fullDoc = docsByResultRef.current.get(doc)
+        if (!fullDoc) return
+        if (isLatest) {
+          setCurrentArtifact(fullDoc)
+        }
+        setDisplayedArtifact(fullDoc)
+        const token = ++metaTokenRef.current
+        const targetConv = doc.conversationId
+        const targetArtId = doc.id
+        const targetVersionId = doc.versionId
+        void Promise.all([
+          api.artifactHistory(targetArtId).catch(() => null),
+          api.artifactProposalList(targetConv, targetArtId).catch(() => null),
+          api.sourcesForArtifactVersion(targetArtId, targetVersionId).catch(() => [] as SourceBindingView[]),
+        ]).then(([nextHistory, nextProposals, nextSources]) => {
+          if (token !== metaTokenRef.current || activeIdRef.current !== targetConv) return
+          if (nextHistory) setVersions(nextHistory)
+          if (nextProposals) setProposals(nextProposals)
+          setArtifactSources(nextSources)
+        })
+      },
+    })
+    controllerRef.current = controller
+    return controller
+  }, [])
+
+  useEffect(() => {
+    const controller = getController()
+    setRecoverySnap(controller.getSnapshot())
+    return () => {
+      metaTokenRef.current += 1
+      controller.dispose()
+      if (controllerRef.current === controller) {
+        controllerRef.current = null
+      }
+    }
+  }, [getController])
 
   useEffect(() => {
     void initAppearance()
@@ -191,73 +314,21 @@ export function App() {
       preserveDisplayedVersion?: boolean
     },
   ) => {
-    const token = ++loadToken.current
-    setLoadingArtifacts(true)
-    setArtifactError(null)
-    try {
-      const list = await api.artifactList(conversationId)
-      if (token !== loadToken.current || activeIdRef.current !== conversationId) return
-      setArtifacts(list)
-      setLoadedFor(conversationId)
-      if (list.length === 0) {
-        setCurrentArtifact(null)
-        setDisplayedArtifact(null)
-        setVersions([])
-        setProposals([])
-        setArtifactSources([])
-        setLoadingArtifacts(false)
-        return
-      }
-      const rememberedId = options?.preferredId ?? artifactUiRef.current.activeArtifact[conversationId]
-      const selected = list.find((artifact) => artifact.id === rememberedId) ?? list[0]
-      setArtifactUi((previous) => {
-        const wasUnset = previous.panelOpen[conversationId] === undefined
-        const nextOpen = options?.autoOpenOnFirst && wasUnset
-          ? true
-          : previous.panelOpen[conversationId]
-        return {
-          panelOpen: nextOpen === undefined
-            ? previous.panelOpen
-            : { ...previous.panelOpen, [conversationId]: nextOpen },
-          activeArtifact: { ...previous.activeArtifact, [conversationId]: selected.id },
-        }
-      })
-      const [latestDoc, history, nextProposals] = await Promise.all([
-        api.artifactRead(selected.id),
-        api.artifactHistory(selected.id),
-        api.artifactProposalList(conversationId, selected.id).catch(() => [] as ArtifactEditProposal[]),
-      ])
-      if (token !== loadToken.current || activeIdRef.current !== conversationId) return
-      setCurrentArtifact(latestDoc)
-      setVersions(history)
-      setProposals(nextProposals)
-
-      let effectiveDisplayed = latestDoc
-      if (options?.preferredVersionId && options.preferredVersionId !== latestDoc.versionId) {
-        const versionDoc = await api.artifactRead(selected.id, options.preferredVersionId)
-        if (token !== loadToken.current || activeIdRef.current !== conversationId) return
-        setDisplayedArtifact(versionDoc)
-        effectiveDisplayed = versionDoc
-      } else if (!options?.preserveDisplayedVersion) {
-        setDisplayedArtifact(latestDoc)
-      }
-      const versionSources = await api
-        .sourcesForArtifactVersion(selected.id, effectiveDisplayed.versionId)
-        .catch(() => [] as SourceBindingView[])
-      if (token !== loadToken.current || activeIdRef.current !== conversationId) return
-      setArtifactSources(versionSources)
-      setLoadingArtifacts(false)
-    } catch (error) {
-      if (token !== loadToken.current || activeIdRef.current !== conversationId) return
-      setArtifactError(toAppError(error).message)
-      setArtifacts([])
-      setLoadedFor(conversationId)
-      setCurrentArtifact(null)
-      setDisplayedArtifact(null)
-      setVersions([])
-      setLoadingArtifacts(false)
-    }
-  }, [])
+    const controller = getController()
+    metaTokenRef.current += 1
+    setActionError(null)
+    pendingAutoOpenRef.current = Boolean(options?.autoOpenOnFirst)
+    const rememberedId = options?.preferredId ?? artifactUiRef.current.activeArtifact[conversationId]
+    const panelOpenState = artifactUiRef.current.panelOpen[conversationId]
+    const shouldOpenPreview =
+      panelOpenState === true || (Boolean(options?.autoOpenOnFirst) && panelOpenState === undefined)
+    await controller.openConversation(conversationId, {
+      preferredId: rememberedId,
+      preferredVersionId: options?.preferredVersionId ?? null,
+      skipPreview: !shouldOpenPreview,
+      preserveDisplayedVersion: options?.preserveDisplayedVersion,
+    })
+  }, [getController])
 
   // Clear previous conversation's artifact immediately on switch to avoid stale flash.
   useEffect(() => {
@@ -269,16 +340,25 @@ export function App() {
     setProposals([])
     setArtifactSources([])
     setSourcePanelState({ open: false, sources: [], selectedLabel: null })
-    setArtifactError(null)
+    setActionError(null)
+    metaTokenRef.current += 1
     if (!activeId) {
-      loadToken.current += 1
+      getController().closePanel()
       setLoadedFor(null)
-      setLoadingArtifacts(false)
       return
     }
     setLoadedFor(null)
+    const pendingJump = pendingJumpRef.current
+    if (pendingJump && pendingJump.conversationId === activeId) {
+      pendingJumpRef.current = null
+      void loadArtifacts(activeId, {
+        preferredId: pendingJump.preferredId,
+        preferredVersionId: pendingJump.preferredVersionId,
+      })
+      return
+    }
     void loadArtifacts(activeId)
-  }, [activeId, loadArtifacts])
+  }, [activeId, loadArtifacts, getController])
 
   // Scoped mutation events:
   // - Never hijack foreground when triggered by a background conversation.
@@ -348,56 +428,62 @@ export function App() {
   const ratio = splits[key] ?? DEFAULT_RATIO
 
   const openWorkspace = useCallback(() => {
+    const alreadyOpen = artifactUiRef.current.panelOpen[key] === true
+    if (alreadyOpen) {
+      if (activeId) {
+        setUnreadUpdates((prev) => ({ ...prev, [activeId]: false }))
+      }
+      return
+    }
     setArtifactUi((previous) => ({
       ...previous,
       panelOpen: { ...previous.panelOpen, [key]: true },
     }))
     if (activeId) {
       setUnreadUpdates((prev) => ({ ...prev, [activeId]: false }))
-      if (loadedFor !== activeId) {
+      const controller = getController()
+      const snap = controller.getSnapshot()
+      if (snap.conversationId === activeId && controller.reopenPanel()) {
+        return
+      }
+      if (loadedFor !== activeId || !currentArtifactRef.current || !displayedArtifactRef.current) {
         void loadArtifacts(activeId)
       }
     }
-  }, [activeId, key, loadedFor, loadArtifacts])
+  }, [activeId, key, loadedFor, loadArtifacts, getController])
 
   const closePanel = useCallback(() => {
+    metaTokenRef.current += 1
+    setActionError(null)
     setExpanded(false)
+    getController().closePanel()
     setArtifactUi((previous) => ({
       ...previous,
       panelOpen: { ...previous.panelOpen, [key]: false },
     }))
-  }, [key])
+  }, [key, getController])
 
   const selectArtifact = (id: string) => {
     if (!activeId) return
+    metaTokenRef.current += 1
+    setActionError(null)
+    setCurrentArtifact(null)
+    setDisplayedArtifact(null)
+    setVersions([])
+    setProposals([])
+    setArtifactSources([])
     setArtifactUi((previous) => ({
       ...previous,
       activeArtifact: { ...previous.activeArtifact, [activeId]: id },
     }))
-    void loadArtifacts(activeId, { preferredId: id })
+    void getController().selectArtifact(id)
   }
 
   const selectVersion = async (versionId: string) => {
     if (!currentArtifact || !activeId) return
-    const targetConversation = activeId
-    const token = ++loadToken.current
-    try {
-      setArtifactError(null)
-      const document = await api.artifactRead(currentArtifact.id, versionId)
-      if (token === loadToken.current && activeIdRef.current === targetConversation) {
-        setDisplayedArtifact(document)
-        const versionSources = await api
-          .sourcesForArtifactVersion(currentArtifact.id, document.versionId)
-          .catch(() => [] as SourceBindingView[])
-        if (token === loadToken.current && activeIdRef.current === targetConversation) {
-          setArtifactSources(versionSources)
-        }
-      }
-    } catch (error) {
-      if (token === loadToken.current && activeIdRef.current === targetConversation) {
-        setArtifactError(toAppError(error).message)
-      }
-    }
+    metaTokenRef.current += 1
+    setActionError(null)
+    await getController().selectVersion(versionId)
   }
 
   const saveArtifact = async (
@@ -408,8 +494,9 @@ export function App() {
     if (!activeId || !currentArtifact) {
       throw new Error('当前没有可保存的作品')
     }
-    setArtifactError(null)
+    setActionError(null)
     const updated = await api.artifactUpdate(currentArtifact.id, baseVersionId, content, title, null)
+    docsByResultRef.current.set(updated, updated)
     const [list, history] = await Promise.all([
       api.artifactList(activeId),
       api.artifactHistory(updated.id),
@@ -419,6 +506,7 @@ export function App() {
       setCurrentArtifact(updated)
       setDisplayedArtifact(updated)
       setVersions(history)
+      getController().syncDocument(updated, { isLatest: true, startPreview: false })
     }
     return updated
   }
@@ -426,11 +514,11 @@ export function App() {
   const revertArtifact = async (targetVersionId: string) => {
     if (!activeId || !currentArtifact || targetVersionId === currentArtifact.versionId) return
     try {
-      setArtifactError(null)
+      setActionError(null)
       const reverted = await api.artifactRevert(currentArtifact.id, currentArtifact.versionId, targetVersionId)
       await loadArtifacts(activeId, { preferredId: reverted.id })
     } catch (error) {
-      setArtifactError(toAppError(error).message)
+      setActionError(toAppError(error).message)
     }
   }
 
@@ -442,8 +530,14 @@ export function App() {
         activeArtifact: { ...prev.activeArtifact, [conversationId]: artifactId },
       }))
       if (activeIdRef.current !== conversationId) {
+        pendingJumpRef.current = {
+          conversationId,
+          preferredId: artifactId,
+          preferredVersionId: versionId,
+        }
         activeIdRef.current = conversationId
-        selectConversation(conversationId)
+        await selectConversation(conversationId)
+        return
       }
       await loadArtifacts(conversationId, {
         preferredId: artifactId,
@@ -568,11 +662,38 @@ export function App() {
   const titlebarText =
     sidebarView === 'chat'
       ? (activeConversation?.title ?? '新会话')
-      : sidebarView === 'search'
-        ? '搜索'
-        : sidebarView === 'library'
-          ? '作品库'
-          : '项目'
+      : ''
+
+  const loadingArtifacts = Boolean(
+    recoverySnap &&
+    (recoverySnap.stage === 'loading' || recoverySnap.stage === 'slow') &&
+    (recoverySnap.phase === 'list' || recoverySnap.phase === 'content'),
+  )
+  const artifactError = actionError ?? (
+    recoverySnap &&
+    recoverySnap.stage === 'error' &&
+    (recoverySnap.phase === 'list' || recoverySnap.phase === 'content')
+      ? recoverySnap.errorMessage
+      : null
+  )
+
+  const recoveryBinding = useMemo<PreviewRecoveryBinding | undefined>(() => {
+    if (!recoverySnap) return undefined
+    return {
+      snapshot: recoverySnap,
+      onRequestRetry: () => getController().requestRetry(),
+      onConfirmHtmlReload: () => getController().confirmHtmlReload(),
+      onCancelHtmlReload: () => getController().cancelHtmlReload(),
+      onContinueWaiting: () => getController().continueWaiting(),
+      onEnsurePreview: () => {
+        if (displayedArtifactRef.current) {
+          getController().reopenPanel()
+        }
+      },
+      onIframeLoad: (identity: PreviewTargetIdentity) => getController().notifyIframeLoad(identity),
+      onRenderError: (message: string) => getController().notifyRenderError(message),
+    }
+  }, [recoverySnap, getController])
 
   return (
     <MotionConfig reducedMotion="user">
@@ -606,7 +727,7 @@ export function App() {
                 initial="initial"
                 animate="animate"
                 exit="exit"
-                className="flex min-h-0 min-w-0 flex-1 overflow-hidden rounded-workspace-panel"
+                className="flex min-h-0 min-w-0 flex-1 overflow-hidden rounded-workspace-panel bg-workspace-panel"
               >
                 <ProjectsView
                   allConversations={conversations}
@@ -632,7 +753,7 @@ export function App() {
                 initial="initial"
                 animate="animate"
                 exit="exit"
-                className="flex min-h-0 min-w-0 flex-1 overflow-hidden rounded-workspace-panel"
+                className="flex min-h-0 min-w-0 flex-1 overflow-hidden rounded-workspace-panel bg-workspace-panel"
               >
                 <SearchView
                   conversations={conversations}
@@ -651,7 +772,7 @@ export function App() {
                 initial="initial"
                 animate="animate"
                 exit="exit"
-                className="flex min-h-0 min-w-0 flex-1 overflow-hidden rounded-workspace-panel"
+                className="flex min-h-0 min-w-0 flex-1 overflow-hidden rounded-workspace-panel bg-workspace-panel"
               >
                 <LibraryView
                   conversations={conversations}
@@ -755,7 +876,10 @@ export function App() {
                             versions={versions}
                             expanded={expanded}
                             onToggleExpand={() => setExpanded((v) => !v)}
-                            onRetryLoad={() => { if (activeId) void loadArtifacts(activeId) }}
+                            onRetryLoad={() => {
+                              setActionError(null)
+                              void getController().retryDataLoad()
+                            }}
                             onSelect={selectArtifact}
                             onSelectVersion={(versionId) => void selectVersion(versionId)}
                             onSave={saveArtifact}
@@ -780,6 +904,7 @@ export function App() {
                             }}
                             onOpenSource={handleOpenArtifactSource}
                             agentStreaming={activeStreaming}
+                            recovery={recoveryBinding}
                           />
                         </ErrorBoundary>
                       </div>

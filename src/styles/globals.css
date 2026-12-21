@@ -1771,3 +1771,5 @@ textarea,
     padding-inline: 6px;
   }
 }
+
+:root { --status-dot: 8px; }

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
 import {
+  ArrowClockwiseIcon,
   ArrowCounterClockwiseIcon,
   ArrowsInSimpleIcon,
   ArrowsLeftRightIcon,
@@ -47,7 +48,7 @@ import type {
   ArtifactVersion,
   SourceBindingView,
 } from '@/lib/contract'
-import { ArtifactRenderer } from './artifact-renderer'
+import { ArtifactRenderer, type ManagedPreviewState } from './artifact-renderer'
 import {
   collectChatNodeIds,
   renderCompositionToPrintHtml,
@@ -62,6 +63,7 @@ import {
 import { renderChartToPngBase64, renderSvgToPngBase64 } from './export-client'
 import { artifactTypeLabel } from './extract-blocks'
 import { ArtifactTypeGlyph } from './icon-map'
+import type { PreviewRecoverySnapshot, PreviewTargetIdentity } from './preview-recovery'
 import { ProposalPreviewCard } from './proposal-preview-card'
 import { parseChartSpec, parseCompositionSpec } from './spec'
 import { VersionCompareModal } from './version-compare-modal'
@@ -81,6 +83,17 @@ function formatTime(ts: number): string {
   if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`
   if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`
   return new Date(ts).toLocaleDateString()
+}
+
+export interface PreviewRecoveryBinding {
+  snapshot: PreviewRecoverySnapshot
+  onRequestRetry: () => void
+  onConfirmHtmlReload: () => void
+  onCancelHtmlReload: () => void
+  onContinueWaiting: () => void
+  onEnsurePreview: () => void
+  onIframeLoad: (identity: PreviewTargetIdentity) => void
+  onRenderError: (message: string) => void
 }
 
 export interface ArtifactPanelProps {
@@ -116,6 +129,7 @@ export interface ArtifactPanelProps {
   onPickSavePath?: (defaultName: string, extension: string) => Promise<ArtifactExportPathSelection | null>
   onOpenSource?: (localLabel: string) => void
   agentStreaming?: boolean
+  recovery?: PreviewRecoveryBinding
 }
 
 export function ArtifactPanel({
@@ -147,6 +161,7 @@ export function ArtifactPanel({
   onPickSavePath,
   onOpenSource,
   agentStreaming = false,
+  recovery,
 }: ArtifactPanelProps) {
   const [sourceMode, setSourceMode] = useState(false)
   const [titleMenuOpen, setTitleMenuOpen] = useState(false)
@@ -724,7 +739,57 @@ export function ArtifactPanel({
     [proposals, active?.id],
   )
 
-  const previewDoc = displayed ?? lastValidPreviewDoc
+  const previewDoc = displayed
+    ?? (lastValidPreviewDoc && (lastValidPreviewDoc.type === 'chart' || lastValidPreviewDoc.type === 'composition')
+      ? lastValidPreviewDoc
+      : null)
+  const canManualRetryPreview = !!previewDoc && (previewDoc.type === 'html' || previewDoc.type === 'svg')
+  const snap = recovery?.snapshot ?? null
+  const isDataPhase = snap ? (snap.phase === 'list' || snap.phase === 'content') : false
+  const dataLoadSlow = Boolean(isDataPhase && snap?.stage === 'slow')
+  const showDataRetry = Boolean(dataLoadSlow || (isDataPhase && snap?.stage === 'loading' && !snap.retryDisabled))
+  const retryDisabled = Boolean(snap?.retryDisabled)
+  const previewRetryDisabled = Boolean(retryDisabled || isDataPhase)
+  const previewAttemptKey = previewDoc
+    ? `${conversationId ?? 'none'}:${previewDoc.id}:${previewDoc.versionId}:${snap?.iframeGeneration ?? 0}`
+    : null
+  const errorBoundaryResetKey = snap?.errorBoundaryResetKey ?? previewAttemptKey
+
+  // Start preview cleanly if the user toggles back from code mode after an idle save.
+  useEffect(() => {
+    if (!recovery || sourceMode || !displayed) return
+    if (displayed.type !== 'html' && displayed.type !== 'svg') return
+    if (recovery.snapshot.stage === 'idle' && recovery.snapshot.phase === 'none') {
+      recovery.onEnsurePreview()
+    }
+  }, [recovery, sourceMode, displayed])
+
+  const handleRequestPreviewRetry = useCallback(() => {
+    if (!previewDoc || !canManualRetryPreview || !recovery) return
+    if (previewDoc.type === 'svg') {
+      setSourceMode(false)
+    }
+    recovery.onRequestRetry()
+  }, [previewDoc, canManualRetryPreview, recovery])
+
+  const managedPreview: ManagedPreviewState | undefined = recovery
+    ? {
+        stage: recovery.snapshot.stage,
+        phase: recovery.snapshot.phase,
+        statusText: recovery.snapshot.statusText,
+        errorMessage: recovery.snapshot.errorMessage,
+        previewSrc: recovery.snapshot.previewSrc,
+        previewSrcDoc: recovery.snapshot.previewSrcDoc,
+        canContinueWaiting: recovery.snapshot.canContinueWaiting,
+        retryDisabled: recovery.snapshot.retryDisabled,
+        currentAttempt: recovery.snapshot.currentAttempt,
+        displayedAttempt: recovery.snapshot.displayedAttempt,
+        onContinueWaiting: recovery.onContinueWaiting,
+        onIframeLoad: recovery.onIframeLoad,
+        onSanitizeError: recovery.onRenderError,
+      }
+    : undefined
+
   const iconBtnClass = cn(
     'inline-flex items-center justify-center rounded-control text-muted-foreground motion-press',
     'hover:bg-tonal-hover hover:text-foreground active:bg-tonal-active',
@@ -921,6 +986,25 @@ export function ArtifactPanel({
                 onChange={(next) => setSourceMode(next === 'code')}
                 options={VIEW_MODE_OPTIONS}
               />
+
+              {canManualRetryPreview && recovery && (
+                <button
+                  type="button"
+                  disabled={previewRetryDisabled}
+                  onClick={handleRequestPreviewRetry}
+                  aria-label="重新预览"
+                  title={
+                    isDataPhase
+                      ? (snap?.stage === 'error' ? '请先重试读取目标版本' : '正在加载')
+                      : retryDisabled
+                        ? '正在加载'
+                        : '重新预览当前版本'
+                  }
+                  className={cn(iconBtnClass, previewRetryDisabled && 'cursor-not-allowed opacity-(--opacity-disabled)')}
+                >
+                  <ArrowClockwiseIcon className={cn(iconSize.sm, retryDisabled && !isDataPhase && 'motion-safe:animate-spin')} aria-hidden="true" />
+                </button>
+              )}
 
               {versions.length >= 2 && onCompareVersions && (
                 <button
@@ -1198,11 +1282,41 @@ export function ArtifactPanel({
       {isEmptyCanvas ? (
         <div className="min-h-0 flex-1 bg-workspace-panel" />
       ) : loading && !displayed ? (
-        <div className="min-h-0 flex-1 bg-workspace-panel" aria-busy="true" />
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 bg-workspace-panel p-6 text-center" aria-busy="true">
+          <p role="status" className="text-sm text-muted-foreground">
+            {dataLoadSlow ? '仍在等待' : '正在加载'}
+          </p>
+          {showDataRetry && (
+            <>
+              <p className="text-xs text-muted-foreground">源码暂不可用</p>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                {dataLoadSlow && recovery && (
+                  <button type="button" onClick={recovery.onContinueWaiting} className={buttonClass('ghost', 'sm')}>
+                    继续等待
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={retryDisabled}
+                  onClick={onRetryLoad}
+                  className={buttonClass('tonal', 'sm')}
+                >
+                  重试加载
+                </button>
+              </div>
+            </>
+          )}
+        </div>
       ) : error && !displayed ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-3 bg-workspace-panel p-6 text-center">
           <p role="alert" className="text-sm text-danger">{error}</p>
-          <button type="button" onClick={onRetryLoad} className={buttonClass('tonal', 'sm')}>
+          <p className="text-xs text-muted-foreground">源码暂不可用</p>
+          <button
+            type="button"
+            disabled={retryDisabled}
+            onClick={onRetryLoad}
+            className={buttonClass('tonal', 'sm')}
+          >
             重试加载
           </button>
         </div>
@@ -1294,9 +1408,43 @@ export function ArtifactPanel({
             )}
           </AnimatePresence>
 
+          {loading && displayed && (
+            <div role="status" className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-tonal/80 px-4 py-1.5 text-xs text-muted-foreground">
+              <span className="inline-flex items-center gap-2">
+                <span className="size-(--status-dot) rounded-pill bg-accent motion-safe:animate-pulse" aria-hidden="true" />
+                <span>{dataLoadSlow ? '仍在等待' : '正在加载'}</span>
+              </span>
+              {showDataRetry && (
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {dataLoadSlow && recovery && (
+                    <button type="button" onClick={recovery.onContinueWaiting} className={buttonClass('ghost', 'sm', 'h-6 px-2 text-xs')}>
+                      继续等待
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={retryDisabled}
+                    onClick={onRetryLoad}
+                    className={buttonClass('tonal', 'sm', 'h-6 shrink-0 px-2 text-xs')}
+                  >
+                    重试加载
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
           {error && displayed && (
-            <div role="alert" className="border-b border-border bg-danger-soft px-4 py-1.5 text-xs text-danger">
-              {error}
+            <div role="alert" className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-danger-soft px-4 py-1.5 text-xs text-danger">
+              <span className="min-w-0 flex-1 break-words">{error}</span>
+              <button
+                type="button"
+                disabled={retryDisabled}
+                onClick={onRetryLoad}
+                className={buttonClass('tonal', 'sm', 'h-6 shrink-0 px-2 text-xs')}
+              >
+                重试加载
+              </button>
             </div>
           )}
 
@@ -1376,7 +1524,11 @@ export function ArtifactPanel({
                   <ErrorBoundary
                     variant="panel"
                     title="该作品渲染失败"
-                    resetKey={`${previewDoc.id}:${previewDoc.versionId}`}
+                    resetKey={errorBoundaryResetKey}
+                    onRetry={canManualRetryPreview && recovery ? handleRequestPreviewRetry : undefined}
+                    retryDisabled={canManualRetryPreview && recovery ? previewRetryDisabled : false}
+                    retryLabel={canManualRetryPreview && recovery ? '重新预览' : undefined}
+                    onError={recovery ? (err) => recovery.onRenderError(err.message) : undefined}
                     fallbackActions={
                       <>
                         <button
@@ -1402,11 +1554,16 @@ export function ArtifactPanel({
                     }
                   >
                     <ArtifactRenderer
+                      key={previewAttemptKey ?? undefined}
                       artifact={previewDoc}
+                      previewAttemptKey={previewAttemptKey ?? undefined}
                       live={editingCurrent && !draftDirty && !staleConflict && saveState !== 'saving'}
                       onSelectTarget={editingCurrent ? onSelectTarget : undefined}
                       sources={sources}
                       onOpenSource={onOpenSource}
+                      onRetryPreview={canManualRetryPreview && recovery && !previewRetryDisabled ? handleRequestPreviewRetry : undefined}
+                      onViewSource={() => setSourceMode(true)}
+                      managedPreview={managedPreview}
                     />
                   </ErrorBoundary>
                 </motion.div>
@@ -1477,6 +1634,19 @@ export function ArtifactPanel({
           </div>
         </>
       )}
+
+      <ConfirmDialog
+        open={Boolean(recovery?.snapshot.confirmReload.open)}
+        title="重新预览当前版本？"
+        description={recovery?.snapshot.confirmReload.message ?? '页面内的输入和交互可能重置'}
+        confirmLabel="重新预览"
+        confirmVariant="primary"
+        onConfirm={() => {
+          setSourceMode(false)
+          recovery?.onConfirmHtmlReload()
+        }}
+        onCancel={() => recovery?.onCancelHtmlReload()}
+      />
 
       <ConfirmDialog
         open={pendingLeaveAction !== null}

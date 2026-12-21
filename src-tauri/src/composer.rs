@@ -355,6 +355,46 @@ fn upgrade(
     }
     Ok(())
 }
+fn insert_into_layout(root: &mut Value, item: Value, op: &Value, label: &str) -> AppResult<()> {
+    let parent = op
+        .get("parentId")
+        .unwrap_or(&root["id"])
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let a = rows(root, &parent).ok_or_else(|| {
+        err(
+            label,
+            &format!("parentId \"{parent}\" is not a container in the layout"),
+        )
+    })?;
+    let i = if let Some(anchor) = op.get("beforeId").or(op.get("afterId")) {
+        let anchor = anchor.as_str().unwrap_or("");
+        a.iter().position(|x| key(x) == anchor).ok_or_else(|| {
+            err(
+                label,
+                &format!(
+                    "{} \"{anchor}\" is not a child of container \"{parent}\"",
+                    if op.get("afterId").is_some() {
+                        "afterId"
+                    } else {
+                        "beforeId"
+                    }
+                ),
+            )
+        })? + usize::from(op.get("afterId").is_some())
+    } else if op["position"]
+        .as_str()
+        .is_some_and(|p| p.eq_ignore_ascii_case("first"))
+    {
+        0
+    } else {
+        a.len()
+    };
+    a.insert(i, item);
+    Ok(())
+}
+
 /// Rewrites UUIDs the model never wrote back to the aliases it did write in this batch.
 fn restore_aliases(message: &str, ids: &Map<String, Value>) -> String {
     let mut out = message.to_owned();
@@ -450,7 +490,8 @@ pub fn patch(content: &str, ops: &[Value]) -> AppResult<String> {
                 if uuid::Uuid::parse_str(&id).is_err() {
                     return Err(err(&label, &format!("id \"{id}\" is not a valid component id")));
                 }
-                if v["components"].get(&id).is_none() {
+                let is_new = v["components"].get(&id).is_none();
+                if is_new {
                     v["tray"]
                         .as_array_mut()
                         .ok_or_else(|| err("tray", "expected JSON array"))?
@@ -464,8 +505,31 @@ pub fn patch(content: &str, ops: &[Value]) -> AppResult<String> {
                         }
                     }
                 }
-                v["components"][id] =
+                v["components"][&id] =
                     json!({"type":op["type"],"name":op["name"],"props":op["props"]});
+                let has_placement = ["parentId", "beforeId", "afterId", "position"]
+                    .iter()
+                    .any(|k| op.get(*k).is_some_and(|val| !val.is_null()));
+                if has_placement {
+                    let tray_idx = v["tray"]
+                        .as_array()
+                        .and_then(|arr| arr.iter().position(|x| *x == id));
+                    let item = if let Some(idx) = tray_idx {
+                        v["tray"]
+                            .as_array_mut()
+                            .ok_or_else(|| err("tray", "expected JSON array"))?
+                            .remove(idx);
+                        json!({"ref": id})
+                    } else {
+                        take(&mut v[root], &id, None).ok_or_else(|| {
+                            err(
+                                &label,
+                                &format!("component \"{id}\" was found in neither tray nor layout"),
+                            )
+                        })?
+                    };
+                    insert_into_layout(&mut v[root], item, &op, &label)?;
+                }
             }
             "saveVariant" if v2 => {
                 let name = op["name"]
@@ -580,42 +644,7 @@ pub fn patch(content: &str, ops: &[Value]) -> AppResult<String> {
                         "place is only available for v2 compositions",
                     ));
                 };
-                let parent = op
-                    .get("parentId")
-                    .unwrap_or(&v[root]["id"])
-                    .as_str()
-                    .unwrap_or("")
-                    .to_owned();
-                let a = rows(&mut v[root], &parent).ok_or_else(|| {
-                    err(
-                        &label,
-                        &format!("parentId \"{parent}\" is not a container in the layout"),
-                    )
-                })?;
-                let i = if let Some(anchor) = op.get("beforeId").or(op.get("afterId")) {
-                    let anchor = anchor.as_str().unwrap_or("");
-                    a.iter().position(|x| key(x) == anchor).ok_or_else(|| {
-                        err(
-                            &label,
-                            &format!(
-                                "{} \"{anchor}\" is not a child of container \"{parent}\"",
-                                if op.get("afterId").is_some() {
-                                    "afterId"
-                                } else {
-                                    "beforeId"
-                                }
-                            ),
-                        )
-                    })? + usize::from(op.get("afterId").is_some())
-                } else if op["position"]
-                    .as_str()
-                    .is_some_and(|p| p.eq_ignore_ascii_case("first"))
-                {
-                    0
-                } else {
-                    a.len()
-                };
-                a.insert(i, item);
+                insert_into_layout(&mut v[root], item, &op, &label)?;
             }
             _ => return Err(err(&label, "this operation is only available for v2 compositions")),
         }
@@ -730,4 +759,34 @@ fn composer_errors_name_the_field_and_the_next_step() {
     .unwrap_err()
     .message;
     assert!(message.contains("components.new.props"), "{message}");
+}
+
+#[test]
+fn composer_put_supports_inline_placement_and_preserves_two_step_compatibility() {
+    let base = normalize(r#"{"schemaVersion":2,"components":{"intro":{"name":"Intro","type":"Markdown","props":{"content":"First"}}},"layout":{"id":"page","type":"Page","children":[{"ref":"intro"}]},"tray":[]}"#).unwrap();
+    let intro_id = parse_json(&base).unwrap()["layout"]["children"][0]["ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Single-step put with inline `beforeId` places the component directly into layout.
+    let out = patch(
+        &base,
+        &[json!({
+            "op": "put",
+            "id": "lead",
+            "type": "Heading",
+            "name": "Lead",
+            "props": {"text": "Headline", "level": 1},
+            "beforeId": intro_id
+        })],
+    )
+    .unwrap();
+    let tree = rendered(&parse_json(&out).unwrap()).unwrap();
+    assert_eq!(tree["children"].as_array().unwrap().len(), 2);
+    assert_eq!(tree["children"][0]["text"], "Headline");
+    assert_eq!(tree["children"][1]["content"], "First");
+    assert!(parse_json(&out).unwrap()["tray"]
+        .as_array()
+        .unwrap()
+        .is_empty());
 }

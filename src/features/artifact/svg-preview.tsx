@@ -1,11 +1,18 @@
-import { useMemo, useState } from 'react'
-import { CornersOutIcon, MinusIcon, PlusIcon } from '@/components/icons/muse'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { ArrowClockwiseIcon, CodeIcon, CornersOutIcon, MinusIcon, PlusIcon } from '@/components/icons/muse'
+import { buttonClass } from '@/components/ui/button'
 import { iconSize } from '@/components/ui/size'
 import { cn } from '@/lib/cn'
 import { sanitizeArtifact } from './sanitize'
-
-const ZOOM_STEPS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3]
-const VIEWPORT_PADDING = 32
+import {
+  SVG_FIT_LABEL,
+  SVG_MISSING_DIMENSIONS_MESSAGE,
+  SVG_ZOOM_STEPS,
+  resolveSvgViewportState,
+  stepSvgZoom,
+  type SvgViewportMetrics,
+  type SvgZoomMode,
+} from './svg-preview-state'
 
 type CanvasBackdrop = 'plain' | 'dots' | 'checker' | 'dark'
 
@@ -65,6 +72,11 @@ export interface SvgPreviewProps {
   content: string
   compact?: boolean
   height?: number
+  previewKey?: string | number
+  onViewSource?: () => void
+  onRetry?: () => void
+  onLoad?: () => void
+  onSanitizeError?: (reason: string) => void
 }
 
 /**
@@ -72,18 +84,63 @@ export interface SvgPreviewProps {
  * pure-frontend backdrop switching and zoom/fit controls.
  * Preserves internal `#id` gradients, clip paths, and masks inside `sandbox=""` iframe.
  */
-export function SvgPreview({ title, content, compact = false, height }: SvgPreviewProps) {
-  const [zoom, setZoom] = useState<number | 'fit'>('fit')
+export function SvgPreview({
+  title,
+  content,
+  compact = false,
+  height,
+  previewKey,
+  onViewSource,
+  onRetry,
+  onLoad,
+  onSanitizeError,
+}: SvgPreviewProps) {
+  const [zoom, setZoom] = useState<SvgZoomMode>('fit')
   const [backdrop, setBackdrop] = useState<CanvasBackdrop>('plain')
+  const [containerSize, setContainerSize] = useState<SvgViewportMetrics>({ width: 0, height: 0 })
+  const viewportRef = useRef<HTMLDivElement>(null)
   const sanitized = useMemo(() => sanitizeArtifact(content, 'svg'), [content])
-  const dims = useMemo(() => parseSvgDimensions(content), [content])
+  const viewport = useMemo(
+    () => resolveSvgViewportState(content, zoom, containerSize),
+    [content, zoom, containerSize],
+  )
+
+  useEffect(() => {
+    if (!sanitized.safe) {
+      onSanitizeError?.('无法预览此 SVG，已切换为源码显示。')
+    }
+  }, [sanitized.safe, content, previewKey, onSanitizeError])
+
+  useLayoutEffect(() => {
+    const el = viewportRef.current
+    if (!el) return
+    const update = () => {
+      const rect = el.getBoundingClientRect()
+      setContainerSize((prev) =>
+        Math.abs(prev.width - rect.width) < 0.5 && Math.abs(prev.height - rect.height) < 0.5
+          ? prev
+          : { width: rect.width, height: rect.height },
+      )
+    }
+    update()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(update)
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [sanitized.safe])
 
   if (!sanitized.safe) {
     return (
       <div className="flex h-full flex-col gap-3 p-4">
-        <p role="alert" className="rounded-control bg-warning-soft px-3 py-2 text-xs text-warning">
-          无法预览此 SVG，已切换为源码显示。
-        </p>
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-control bg-warning-soft px-3 py-2 text-xs text-warning">
+          <span>无法预览此 SVG，已切换为源码显示。</span>
+          {onRetry && (
+            <button type="button" onClick={onRetry} className={buttonClass('tonal', 'sm', 'h-6 px-2 text-xs')}>
+              <ArrowClockwiseIcon className={iconSize.xs} aria-hidden="true" />
+              重新预览
+            </button>
+          )}
+        </div>
         <pre className="m-0 flex-1 overflow-auto rounded-control border border-border bg-surface p-3 font-mono text-sm whitespace-pre-wrap">
           {content}
         </pre>
@@ -91,26 +148,22 @@ export function SvgPreview({ title, content, compact = false, height }: SvgPrevi
     )
   }
 
-  const numericZoom = zoom === 'fit' ? 1 : zoom
-
-  const stepZoom = (dir: -1 | 1) => {
-    if (zoom === 'fit') {
-      setZoom(dir < 0 ? 0.75 : 1.25)
-      return
-    }
-    const idx = ZOOM_STEPS.findIndex((s) => s >= zoom)
-    const base = idx === -1 ? ZOOM_STEPS.length - 1 : idx
-    const next = Math.min(Math.max(base + dir, 0), ZOOM_STEPS.length - 1)
-    setZoom(ZOOM_STEPS[next])
+  const handleStepZoom = (dir: -1 | 1) => {
+    setZoom((current) => stepSvgZoom(current, dir))
   }
 
-  const iframeStyle: React.CSSProperties = zoom === 'fit'
-    ? { width: '100%', height: height ? `${height}px` : '100%' }
-    : {
-        width: `${Math.round(dims.width * numericZoom) + VIEWPORT_PADDING}px`,
-        height: `${Math.round(dims.height * numericZoom) + VIEWPORT_PADDING}px`,
-        flexShrink: 0,
-      }
+  const minZoom = SVG_ZOOM_STEPS[0]
+  const maxZoom = SVG_ZOOM_STEPS[SVG_ZOOM_STEPS.length - 1]
+  const isFit = zoom === 'fit'
+
+  const iframeStyle: React.CSSProperties =
+    isFit || viewport.iframeWidthPx === null || viewport.iframeHeightPx === null
+      ? { width: '100%', height: height ? `${height}px` : '100%' }
+      : {
+          width: `${viewport.iframeWidthPx}px`,
+          height: `${viewport.iframeHeightPx}px`,
+          flexShrink: 0,
+        }
 
   const backdropClass = BACKDROP_OPTIONS.find((item) => item.id === backdrop)?.swatchClass ?? 'canvas-bg-plain'
 
@@ -119,14 +172,54 @@ export function SvgPreview({ title, content, compact = false, height }: SvgPrevi
       className="relative flex flex-col"
       style={compact ? { height: height ? `${height + 36}px` : '280px' } : { height: '100%' }}
     >
-      <div className={cn('flex min-h-0 flex-1 overflow-auto transition-colors', backdropClass)}>
+      {viewport.showDimensionError && (
+        <div
+          role="alert"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-warning-border bg-warning-soft px-3 py-2 text-xs text-warning"
+        >
+          <span>{viewport.dimensionMessage ?? SVG_MISSING_DIMENSIONS_MESSAGE}</span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {onViewSource && (
+              <button
+                type="button"
+                onClick={onViewSource}
+                className={buttonClass('tonal', 'sm', 'h-6 px-2 text-xs')}
+              >
+                <CodeIcon className={iconSize.xs} aria-hidden="true" />
+                查看源码
+              </button>
+            )}
+            {onRetry && (
+              <button
+                type="button"
+                onClick={onRetry}
+                className={buttonClass('tonal', 'sm', 'h-6 px-2 text-xs')}
+              >
+                <ArrowClockwiseIcon className={iconSize.xs} aria-hidden="true" />
+                重新预览
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      <div
+        ref={viewportRef}
+        className={cn(
+          'flex min-h-0 flex-1 transition-colors',
+          viewport.scrollable ? 'overflow-auto' : 'overflow-hidden',
+          backdropClass,
+        )}
+      >
         <iframe
+          key={previewKey}
           title={title}
           sandbox=""
           referrerPolicy="no-referrer"
           srcDoc={sanitized.srcDoc}
+          onLoad={onLoad}
           style={iframeStyle}
-          className="m-auto block border-0 bg-transparent"
+          className="m-auto block min-h-0 min-w-0 border-0 bg-transparent"
         />
       </div>
 
@@ -165,11 +258,12 @@ export function SvgPreview({ title, content, compact = false, height }: SvgPrevi
         <div className="flex items-center gap-0.5 pl-0.5">
           <button
             type="button"
-            onClick={() => stepZoom(-1)}
+            disabled={typeof zoom === 'number' && zoom <= minZoom}
+            onClick={() => handleStepZoom(-1)}
             aria-label="缩小画布"
             title="缩小"
             className={cn(
-              'inline-flex items-center justify-center rounded-pill text-muted-foreground motion-press hover:bg-tonal-hover hover:text-foreground',
+              'inline-flex items-center justify-center rounded-pill text-muted-foreground motion-press hover:bg-tonal-hover hover:text-foreground disabled:cursor-not-allowed disabled:opacity-(--opacity-disabled)',
               iconSize.lg,
             )}
           >
@@ -178,22 +272,23 @@ export function SvgPreview({ title, content, compact = false, height }: SvgPrevi
           <button
             type="button"
             onClick={() => setZoom(1)}
-            aria-label="重置为 100%"
-            title="点击重置 100%"
+            aria-label={isFit ? `当前${SVG_FIT_LABEL}，点击重置为 100%` : '重置为 100%'}
+            title={isFit ? `当前${SVG_FIT_LABEL}，点击重置为 100%` : '点击重置 100%'}
             className={cn(
               'inline-flex h-6 min-w-11 items-center justify-center rounded-pill px-1.5 font-mono text-xs tabular-nums motion-press hover:bg-tonal-hover hover:text-foreground',
               zoom === 1 && 'bg-tonal-selected font-medium text-foreground',
             )}
           >
-            {zoom === 'fit' ? '100%' : `${Math.round(numericZoom * 100)}%`}
+            {viewport.label}
           </button>
           <button
             type="button"
-            onClick={() => stepZoom(1)}
+            disabled={typeof zoom === 'number' && zoom >= maxZoom}
+            onClick={() => handleStepZoom(1)}
             aria-label="放大画布"
             title="放大"
             className={cn(
-              'inline-flex items-center justify-center rounded-pill text-muted-foreground motion-press hover:bg-tonal-hover hover:text-foreground',
+              'inline-flex items-center justify-center rounded-pill text-muted-foreground motion-press hover:bg-tonal-hover hover:text-foreground disabled:cursor-not-allowed disabled:opacity-(--opacity-disabled)',
               iconSize.lg,
             )}
           >
@@ -204,11 +299,11 @@ export function SvgPreview({ title, content, compact = false, height }: SvgPrevi
             onClick={() => setZoom('fit')}
             aria-label="适应画布"
             title="适应画布"
-            aria-pressed={zoom === 'fit'}
+            aria-pressed={viewport.fitPressed}
             className={cn(
               'inline-flex items-center justify-center rounded-pill text-muted-foreground motion-press hover:bg-tonal-hover hover:text-foreground',
               iconSize.lg,
-              zoom === 'fit' && 'bg-tonal-selected text-foreground',
+              viewport.fitPressed && 'bg-tonal-selected text-foreground',
             )}
           >
             <CornersOutIcon className={iconSize.xs} aria-hidden="true" />

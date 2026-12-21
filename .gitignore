@@ -63,8 +63,10 @@ Desktop.ini
 *.key
 *.crt
 
-# Project documentation is intentionally kept out of version control.
+# Project task specs and historical archives are intentionally kept out of version control.
+# Long-lived design baselines live in .specify/memory/ and remain tracked.
 docs/
+specs/
 
 # Local AI agent instructions and development notes
 agents.md

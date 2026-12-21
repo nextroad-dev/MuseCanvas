@@ -60,7 +60,7 @@ export interface InstructionScopeInput {
  *
  * Used by the chat pre-flight banner shown when the selected model's system-instruction
  * capability is not `supported` (the backend gate stays in force; instructions are never
- * silently merged into the user message — see docs/model-agent-compatibility).
+ * silently merged into the user message — see specs/archive/009-model-agent-compatibility).
  */
 export function activeInstructionScopes(input: InstructionScopeInput): string[] {
   const { mode, override, globalInstructions, projectName, projectHasInstructions } = input

@@ -6,8 +6,9 @@
  * and no same-origin access; SVG previews (including SVG inside composition) stay fully static
  * inside `sandbox=""`.
  */
-import { lazy, Suspense, useMemo } from 'react'
-import { PencilSimpleIcon } from '@/components/icons/muse'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react'
+import { ArrowClockwiseIcon, CodeIcon, PencilSimpleIcon } from '@/components/icons/muse'
+import { buttonClass } from '@/components/ui/button'
 import { iconSize } from '@/components/ui/size'
 import type {
   ArtifactDocument,
@@ -18,6 +19,12 @@ import { MarkdownView } from '@/features/chat/markdown'
 import { CodeSnippet, CompositionRenderer } from './composition-renderer'
 import { ChatScope } from './component-chat'
 import { HTML_PREVIEW_SANDBOX, useHtmlPreview } from './html-preview'
+import {
+  PREVIEW_SLOW_THRESHOLD_MS,
+  type PreviewPhase,
+  type PreviewStage,
+  type PreviewTargetIdentity,
+} from './preview-recovery'
 import { parseChartSpec, parseCompositionSpec } from './spec'
 import { SvgPreview } from './svg-preview'
 import { sha256Hex } from './target-locator'
@@ -26,12 +33,93 @@ const LazyEChartsRenderer = lazy(() =>
   import('./echarts-renderer').then((m) => ({ default: m.EChartsRenderer })),
 )
 
+export interface ManagedPreviewState {
+  stage: PreviewStage
+  phase: PreviewPhase
+  statusText: string | null
+  errorMessage: string | null
+  previewSrc: string | null
+  previewSrcDoc: string | null
+  canContinueWaiting: boolean
+  retryDisabled: boolean
+  currentAttempt: PreviewTargetIdentity | null
+  displayedAttempt: PreviewTargetIdentity | null
+  onContinueWaiting: () => void
+  onIframeLoad: (identity: PreviewTargetIdentity) => void
+  onSanitizeError?: (reason: string) => void
+}
+
 export interface ArtifactRendererProps {
   live?: boolean
   artifact: ArtifactDocument
   onSelectTarget?: (targetRef: ArtifactEditTargetRef) => void
   sources?: SourceBindingView[]
   onOpenSource?: (localLabel: string) => void
+  previewAttemptKey?: string | number
+  slowThresholdMs?: number
+  onRetryPreview?: () => void
+  onViewSource?: () => void
+  onPreviewSettled?: (attemptKey: string | number) => void
+  managedPreview?: ManagedPreviewState
+}
+
+function PreviewStatusBanner({
+  slow,
+  showRetry = slow,
+  onContinueWaiting,
+  onRetryPreview,
+  onViewSource,
+}: {
+  slow: boolean
+  showRetry?: boolean
+  onContinueWaiting: () => void
+  onRetryPreview?: () => void
+  onViewSource?: () => void
+}) {
+  return (
+    <div
+      role="status"
+      className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-tonal/80 px-4 py-2 text-xs text-foreground"
+    >
+      <span className="inline-flex items-center gap-2">
+        <span className="size-(--status-dot) rounded-pill bg-accent motion-safe:animate-pulse" aria-hidden="true" />
+        {slow ? '仍在等待' : '正在加载'}
+      </span>
+      {(slow || showRetry) && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          {slow && (
+            <button
+              type="button"
+              onClick={onContinueWaiting}
+              className={buttonClass('ghost', 'sm', 'h-6 px-2 text-xs')}
+            >
+              继续等待
+            </button>
+          )}
+          {showRetry && onRetryPreview && (
+            <button
+              type="button"
+              onClick={onRetryPreview}
+              className={buttonClass('tonal', 'sm', 'h-6 px-2 text-xs')}
+            >
+              <ArrowClockwiseIcon className={iconSize.xs} aria-hidden="true" />
+              重新预览
+            </button>
+          )}
+          {onViewSource && (
+            <button
+              type="button"
+              onClick={onViewSource}
+              className={buttonClass('tonal', 'sm', 'h-6 px-2 text-xs')}
+            >
+              <CodeIcon className={iconSize.xs} aria-hidden="true" />
+              查看源码
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  )
 }
 
 function InvalidSpecFallback({
@@ -69,32 +157,282 @@ function InvalidSpecFallback({
   )
 }
 
-function HtmlArtifactPreview({
+/**
+ * Controller-managed HTML preview driven by `preview-recovery.ts`.
+ * Captures each mounted frame's `PreviewTargetIdentity` so a late `load` event from an
+ * older version can never settle a newer pending read or retry attempt.
+ */
+function ManagedHtmlArtifactPreview({
   title,
-  html,
+  attemptKey,
+  managedPreview,
+  onRetryPreview,
+  onViewSource,
 }: {
   title: string
-  html: string
+  attemptKey: string | number
+  managedPreview: ManagedPreviewState
+  onRetryPreview?: () => void
+  onViewSource?: () => void
 }) {
-  const preview = useHtmlPreview(html)
+  const isContentPhase = managedPreview.phase === 'list' || managedPreview.phase === 'content'
+  // Read retained preview URL and identity from the controller snapshot so source-mode
+  // round-trips never lose the already-displayed version or pass the pending version's identity.
+  const effectiveSrc = managedPreview.previewSrc
+  const effectiveSrcDoc = managedPreview.previewSrcDoc
+  const effectiveIdentity = managedPreview.displayedAttempt
+
+  const hasError = !isContentPhase && managedPreview.stage === 'error' && managedPreview.errorMessage
+  const showStatus = !isContentPhase && (managedPreview.stage === 'loading' || managedPreview.stage === 'slow')
+  const isSlow = managedPreview.stage === 'slow'
+  const showRetry = isSlow || !managedPreview.retryDisabled
+
   return (
     <div className="flex h-full flex-col bg-surface">
-      {preview.error ? (
-        <div role="alert" className="p-5 text-xs text-warning">
-          <span className="rounded-control bg-warning-soft px-3 py-2">HTML 预览不可用：{preview.error}</span>
+      {showStatus && (
+        <PreviewStatusBanner
+          slow={isSlow}
+          showRetry={showRetry}
+          onContinueWaiting={managedPreview.onContinueWaiting}
+          onRetryPreview={onRetryPreview}
+          onViewSource={onViewSource}
+        />
+      )}
+      {hasError ? (
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-3 p-5 text-xs text-warning">
+          <span className="rounded-control bg-warning-soft px-3 py-2">HTML 预览不可用：{managedPreview.errorMessage}</span>
+          <div className="flex shrink-0 items-center gap-2">
+            {onRetryPreview && (
+              <button
+                type="button"
+                onClick={onRetryPreview}
+                className={buttonClass('tonal', 'sm')}
+              >
+                <ArrowClockwiseIcon className={iconSize.xs} aria-hidden="true" />
+                重新预览
+              </button>
+            )}
+            {onViewSource && (
+              <button
+                type="button"
+                onClick={onViewSource}
+                className={buttonClass('tonal', 'sm')}
+              >
+                <CodeIcon className={iconSize.xs} aria-hidden="true" />
+                查看源码
+              </button>
+            )}
+          </div>
         </div>
-      ) : preview.ready && (preview.src || preview.srcDoc) ? (
+      ) : effectiveSrc || effectiveSrcDoc ? (
         <iframe
+          key={attemptKey}
           title={title}
           sandbox={HTML_PREVIEW_SANDBOX}
           referrerPolicy="no-referrer"
-          src={preview.src ?? undefined}
-          srcDoc={preview.src ? undefined : (preview.srcDoc ?? undefined)}
+          src={effectiveSrc ?? undefined}
+          srcDoc={effectiveSrc ? undefined : (effectiveSrcDoc ?? undefined)}
+          onLoad={() => {
+            if (effectiveIdentity) {
+              managedPreview.onIframeLoad(effectiveIdentity)
+            }
+          }}
           className="min-h-0 w-full flex-1 border-0 bg-surface"
         />
       ) : (
         <div className="min-h-0 flex-1" aria-busy="true" />
       )}
+    </div>
+  )
+}
+
+/** Standalone HTML preview for callers without a panel recovery controller (e.g. compare/proposal modals). */
+function HtmlArtifactPreview({
+  title,
+  html,
+  attemptKey,
+  slowThresholdMs = PREVIEW_SLOW_THRESHOLD_MS,
+  onRetryPreview,
+  onViewSource,
+  onPreviewSettled,
+}: {
+  title: string
+  html: string
+  attemptKey: string | number
+  slowThresholdMs?: number
+  onRetryPreview?: () => void
+  onViewSource?: () => void
+  onPreviewSettled?: (attemptKey: string | number) => void
+}) {
+  const preview = useHtmlPreview(html)
+  const [iframeLoaded, setIframeLoaded] = useState(false)
+  const [slow, setSlow] = useState(false)
+  const [waitingDismissed, setWaitingDismissed] = useState(false)
+
+  useEffect(() => {
+    if (preview.error || iframeLoaded) return
+    const timer = window.setTimeout(() => {
+      setSlow(true)
+    }, slowThresholdMs)
+    return () => window.clearTimeout(timer)
+  }, [preview.error, iframeLoaded, slowThresholdMs])
+
+  useEffect(() => {
+    if (preview.error) {
+      onPreviewSettled?.(attemptKey)
+    }
+  }, [preview.error, attemptKey, onPreviewSettled])
+
+  const showStatus = !preview.error && !iframeLoaded
+
+  return (
+    <div className="flex h-full flex-col bg-surface">
+      {showStatus && (
+        <PreviewStatusBanner
+          slow={slow && !waitingDismissed}
+          onContinueWaiting={() => setWaitingDismissed(true)}
+          onRetryPreview={onRetryPreview}
+          onViewSource={onViewSource}
+        />
+      )}
+      {preview.error ? (
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-3 p-5 text-xs text-warning">
+          <span className="rounded-control bg-warning-soft px-3 py-2">HTML 预览不可用：{preview.error}</span>
+          <div className="flex shrink-0 items-center gap-2">
+            {onRetryPreview && (
+              <button
+                type="button"
+                onClick={onRetryPreview}
+                className={buttonClass('tonal', 'sm')}
+              >
+                <ArrowClockwiseIcon className={iconSize.xs} aria-hidden="true" />
+                重新预览
+              </button>
+            )}
+            {onViewSource && (
+              <button
+                type="button"
+                onClick={onViewSource}
+                className={buttonClass('tonal', 'sm')}
+              >
+                <CodeIcon className={iconSize.xs} aria-hidden="true" />
+                查看源码
+              </button>
+            )}
+          </div>
+        </div>
+      ) : preview.ready && (preview.src || preview.srcDoc) ? (
+        <iframe
+          key={attemptKey}
+          title={title}
+          sandbox={HTML_PREVIEW_SANDBOX}
+          referrerPolicy="no-referrer"
+          src={preview.src ?? undefined}
+          srcDoc={preview.src ? undefined : (preview.srcDoc ?? undefined)}
+          onLoad={() => {
+            setIframeLoaded(true)
+            setSlow(false)
+            onPreviewSettled?.(attemptKey)
+          }}
+          className="min-h-0 w-full flex-1 border-0 bg-surface"
+        />
+      ) : (
+        <div className="min-h-0 flex-1" aria-busy="true" />
+      )}
+    </div>
+  )
+}
+
+function SvgArtifactPreview({
+  title,
+  content,
+  attemptKey,
+  slowThresholdMs = PREVIEW_SLOW_THRESHOLD_MS,
+  onRetryPreview,
+  onViewSource,
+  onPreviewSettled,
+  managedPreview,
+}: {
+  title: string
+  content: string
+  attemptKey: string | number
+  slowThresholdMs?: number
+  onRetryPreview?: () => void
+  onViewSource?: () => void
+  onPreviewSettled?: (attemptKey: string | number) => void
+  managedPreview?: ManagedPreviewState
+}) {
+  const [iframeLoaded, setIframeLoaded] = useState(false)
+  const [sanitizeFailed, setSanitizeFailed] = useState(false)
+  const [slow, setSlow] = useState(false)
+  const [waitingDismissed, setWaitingDismissed] = useState(false)
+
+  const isContentPhase = managedPreview ? (managedPreview.phase === 'list' || managedPreview.phase === 'content') : false
+
+  useEffect(() => {
+    if (managedPreview) return
+    if (iframeLoaded || sanitizeFailed) return
+    const timer = window.setTimeout(() => {
+      setSlow(true)
+    }, slowThresholdMs)
+    return () => window.clearTimeout(timer)
+  }, [managedPreview, iframeLoaded, sanitizeFailed, slowThresholdMs])
+
+  const handleLoad = useCallback(() => {
+    if (managedPreview) {
+      const id = managedPreview.displayedAttempt
+      if (id) managedPreview.onIframeLoad(id)
+      return
+    }
+    setIframeLoaded(true)
+    setSlow(false)
+    onPreviewSettled?.(attemptKey)
+  }, [managedPreview, attemptKey, onPreviewSettled])
+
+  const handleSanitizeError = useCallback((reason: string) => {
+    if (managedPreview) {
+      if (managedPreview.phase !== 'sanitize') {
+        managedPreview.onSanitizeError?.(reason)
+      }
+      return
+    }
+    setSanitizeFailed(true)
+    setSlow(false)
+    onPreviewSettled?.(attemptKey)
+  }, [managedPreview, attemptKey, onPreviewSettled])
+
+  const showStatus = managedPreview
+    ? !isContentPhase && (managedPreview.stage === 'loading' || managedPreview.stage === 'slow') && managedPreview.phase !== 'sanitize'
+    : !iframeLoaded && !sanitizeFailed && Boolean(onRetryPreview || onViewSource)
+
+  const isSlow = managedPreview ? managedPreview.stage === 'slow' : slow && !waitingDismissed
+  const showRetry = managedPreview ? (isSlow || !managedPreview.retryDisabled) : isSlow
+
+  return (
+    <div className="flex h-full min-h-0 flex-col bg-surface">
+      {showStatus && (
+        <PreviewStatusBanner
+          slow={isSlow}
+          showRetry={showRetry}
+          onContinueWaiting={() => {
+            if (managedPreview) managedPreview.onContinueWaiting()
+            else setWaitingDismissed(true)
+          }}
+          onRetryPreview={onRetryPreview}
+          onViewSource={onViewSource}
+        />
+      )}
+      <div className="min-h-0 flex-1">
+        <SvgPreview
+          title={title}
+          content={content}
+          previewKey={attemptKey}
+          onRetry={onRetryPreview}
+          onViewSource={onViewSource}
+          onLoad={handleLoad}
+          onSanitizeError={handleSanitizeError}
+        />
+      </div>
     </div>
   )
 }
@@ -141,7 +479,14 @@ export function ArtifactRenderer({
   onSelectTarget,
   sources,
   onOpenSource,
+  previewAttemptKey,
+  slowThresholdMs,
+  onRetryPreview,
+  onViewSource,
+  onPreviewSettled,
+  managedPreview,
 }: ArtifactRendererProps) {
+  const effectiveAttemptKey = previewAttemptKey ?? `${artifact.id}:${artifact.versionId}`
   const chartParsed = useMemo(
     () => (artifact.type === 'chart' ? parseChartSpec(artifact.content) : null),
     [artifact.type, artifact.content],
@@ -197,16 +542,44 @@ export function ArtifactRenderer({
         />,
       )
     case 'html': {
+      if (managedPreview) {
+        return withSourcesFooter(
+          <ManagedHtmlArtifactPreview
+            key={effectiveAttemptKey}
+            title={artifact.title}
+            attemptKey={effectiveAttemptKey}
+            managedPreview={managedPreview}
+            onRetryPreview={onRetryPreview}
+            onViewSource={onViewSource}
+          />,
+        )
+      }
       return withSourcesFooter(
         <HtmlArtifactPreview
+          key={effectiveAttemptKey}
           title={artifact.title}
           html={artifact.content}
+          attemptKey={effectiveAttemptKey}
+          slowThresholdMs={slowThresholdMs}
+          onRetryPreview={onRetryPreview}
+          onViewSource={onViewSource}
+          onPreviewSettled={onPreviewSettled}
         />,
       )
     }
     case 'svg':
       return withSourcesFooter(
-        <SvgPreview title={artifact.title} content={artifact.content} />,
+        <SvgArtifactPreview
+          key={effectiveAttemptKey}
+          title={artifact.title}
+          content={artifact.content}
+          attemptKey={effectiveAttemptKey}
+          slowThresholdMs={slowThresholdMs}
+          onRetryPreview={onRetryPreview}
+          onViewSource={onViewSource}
+          onPreviewSettled={onPreviewSettled}
+          managedPreview={managedPreview}
+        />,
       )
     case 'chart': {
       if (!chartParsed || !chartParsed.ok) {

@@ -27,7 +27,7 @@ Operations (ids are real component IDs unless a component was `put` earlier in t
 
 | op | fields | effect |
 |---|---|---|
-| `put` | `id`, `type`, `name`, `props` | creates a leaf (goes to tray) or replaces an existing leaf with the same id |
+| `put` | `id`, `type`, `name`, `props` (plus optional `parentId` / `beforeId` / `afterId` / `position` to place immediately) | creates a leaf (goes to tray unless placement fields are given) or replaces an existing leaf with the same id |
 | `place` | `id`, then `position` `first`/`last` or `parentId` + `beforeId`/`afterId` | moves a tray component into the layout |
 | `move` | `id`, same position fields as `place` | reorders a component or container already in the layout |
 | `shelve` | `id` | moves a leaf from the layout to tray |

@@ -60,7 +60,7 @@ export function useHtmlPreview(html: string): HtmlPreviewState {
       .then((registration) => {
         registeredId = registration.id
         if (cancelled) {
-          void api.artifactPreviewRelease(registration.id)
+          void api.artifactPreviewRelease(registration.id).catch(() => {})
           return
         }
         setState({ src: registration.url, srcDoc: null, error: null, ready: true })
@@ -71,7 +71,7 @@ export function useHtmlPreview(html: string): HtmlPreviewState {
       })
     return () => {
       cancelled = true
-      if (registeredId) void api.artifactPreviewRelease(registeredId)
+      if (registeredId) void api.artifactPreviewRelease(registeredId).catch(() => {})
     }
   }, [desktop, html])
 

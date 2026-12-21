@@ -17,6 +17,14 @@ export interface ErrorBoundaryProps {
   className?: string
   /** Optional extra actions rendered next to the retry button (panel variant only). */
   fallbackActions?: ReactNode
+  /** Optional retry override; when supplied, caller handles confirmation/dedup and resets via `resetKey`. */
+  onRetry?: () => void
+  /** Optional callback fired when a render error is caught. */
+  onError?: (error: Error, info: ErrorInfo) => void
+  /** Optional disabled state for the retry button when `onRetry` is supplied. */
+  retryDisabled?: boolean
+  /** Optional label override for the retry button. */
+  retryLabel?: string
 }
 
 interface ErrorBoundaryState {
@@ -32,6 +40,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
 
   componentDidCatch(error: Error, info: ErrorInfo) {
     console.error('[ErrorBoundary]', error, info.componentStack)
+    this.props.onError?.(error, info)
   }
 
   componentDidUpdate(prevProps: ErrorBoundaryProps) {
@@ -41,6 +50,10 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   }
 
   private handleReset = () => {
+    if (this.props.onRetry) {
+      this.props.onRetry()
+      return
+    }
     this.setState({ hasError: false })
   }
 
@@ -48,7 +61,15 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     if (!this.state.hasError) {
       return this.props.children
     }
-    const { variant = 'inline', title = '该区域渲染出现异常', as = 'div', className, fallbackActions } = this.props
+    const {
+      variant = 'inline',
+      title = '该区域渲染出现异常',
+      as = 'div',
+      className,
+      fallbackActions,
+      retryDisabled = false,
+      retryLabel = '重新显示',
+    } = this.props
     const FallbackTag = as
     if (variant === 'panel') {
       return (
@@ -66,9 +87,14 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
             <p className="text-xs text-muted-foreground">其他区域不受影响，可以尝试重新显示。</p>
           </div>
           <div className="flex flex-wrap items-center justify-center gap-2">
-            <button type="button" onClick={this.handleReset} className={buttonClass('tonal', 'sm')}>
+            <button
+              type="button"
+              disabled={retryDisabled}
+              onClick={this.handleReset}
+              className={buttonClass('tonal', 'sm')}
+            >
               <ArrowClockwiseIcon className={iconSize.sm} aria-hidden="true" />
-              重新显示
+              {retryLabel}
             </button>
             {fallbackActions}
           </div>
@@ -90,11 +116,12 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
         </div>
         <button
           type="button"
+          disabled={retryDisabled}
           onClick={this.handleReset}
           className={buttonClass('tonal', 'sm', 'shrink-0 bg-surface')}
         >
           <ArrowClockwiseIcon className={iconSize.xs} aria-hidden="true" />
-          重新显示
+          {retryLabel}
         </button>
       </FallbackTag>
     )

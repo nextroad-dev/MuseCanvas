@@ -9,6 +9,10 @@ import {
   splitMarkdownBlocks,
 } from '../src/features/artifact/target-locator'
 import { parseSvgDimensions } from '../src/features/artifact/svg-preview'
+import {
+  SVG_MISSING_DIMENSIONS_MESSAGE,
+  inspectSvgDimensions,
+} from '../src/features/artifact/svg-preview-state'
 import type { CompositionSpec } from '../src/features/artifact/spec'
 
 describe('target-locator (multi-byte UTF-8, CRLF/LF, duplicates, composition nodes)', () => {
@@ -115,5 +119,42 @@ describe('parseSvgDimensions', () => {
     expect(parsed.width).toBeCloseTo(192, 6)
     expect(parsed.height).toBeCloseTo((100 * 96) / 72, 6)
     expect(parseSvgDimensions('<svg></svg>')).toEqual({ width: 640, height: 360 })
+  })
+})
+
+describe('inspectSvgDimensions (B11–B12 root dimension validity)', () => {
+  test('B11: accepts root viewBox-only and absolute CSS units (2in, 100pt)', () => {
+    expect(inspectSvgDimensions('<svg viewBox="-10 -20 1200 900"></svg>')).toEqual({
+      valid: true,
+      width: 1200,
+      height: 900,
+      source: 'viewBox',
+    })
+    const units = inspectSvgDimensions('<svg width="2in" height="100pt"></svg>')
+    expect(units.valid).toBe(true)
+    if (!units.valid) return
+    expect(units.source).toBe('attributes')
+    expect(units.width).toBeCloseTo(192, 6)
+    expect(units.height).toBeCloseTo((100 * 96) / 72, 6)
+  })
+
+  test('B12: rejects root elements missing valid dimensions instead of falling back to 640×360', () => {
+    const cases = [
+      '<svg></svg>',
+      '<svg width="320"></svg>',
+      '<svg height="180"></svg>',
+      '<svg width="0" height="180"></svg>',
+      '<svg width="-10" height="180"></svg>',
+      '<svg width="NaN" height="Infinity"></svg>',
+      '<svg width="100%" height="100%"></svg>',
+      '<svg><g><svg viewBox="0 0 100 100"></svg></g></svg>',
+    ]
+    for (const svg of cases) {
+      const result = inspectSvgDimensions(svg)
+      expect(result.valid).toBe(false)
+      if (!result.valid) {
+        expect(result.message).toBe(SVG_MISSING_DIMENSIONS_MESSAGE)
+      }
+    }
   })
 })

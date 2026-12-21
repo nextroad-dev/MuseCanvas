@@ -579,7 +579,7 @@ impl ArtifactTool {
                     "properties":{
                         "type":{"type":"string","enum":["markdown","code","html","svg","chart","composition"]},
                         "title":{"type":"string","minLength":1,"maxLength":256},
-                        "content":{"type":"string","description":"For composition send serialized JSON as described in the composition guide (artifact.guide). Keep content under 24000 characters (the whole call must stay under 64 KiB). For long reports create the main sections first, then add more with artifact.patch.","maxLength":24000},
+                        "content":{"type":"string","description":"For composition or chart, send a JSON object or serialized JSON string as described in the type guide (artifact.guide). Keep content under 24000 characters (the whole call must stay under 64 KiB). For long reports create the main sections first, then add more with artifact.patch.","maxLength":24000},
                         "language":{"type":"string","maxLength":64},
                         "changeSummary":{"type":"string","maxLength":200}
                     },
@@ -590,7 +590,7 @@ impl ArtifactTool {
             ),
             Kind::Patch => (
                 "artifact.patch",
-                "Atomically edit a composition. Preserve unrelated components and theme. Batch all edits for this turn. move/place(id,parentId?,beforeId?|afterId?|position:first/last), shelve(id), swap(id,with), put(id,name,type,props), setLayout(layout,tray), setTheme(theme), saveVariant(name), useVariant(name). v1 upgrades automatically for new operations.",
+                "Atomically edit a composition. Preserve unrelated components and theme. Batch all edits for this turn. put(id,name,type,props, optional parentId/beforeId/afterId/position to place directly), move/place(id,parentId?,beforeId?|afterId?|position:first/last), shelve(id), swap(id,with), setLayout(layout,tray), setTheme(theme), saveVariant(name), useVariant(name). v1 upgrades automatically for new operations.",
                 "Write a local composition version",
                 json!({"type":"object","properties":{
                     "artifactId":{"type":"string"},"baseVersionId":{"type":"string"},

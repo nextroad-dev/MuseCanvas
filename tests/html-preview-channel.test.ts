@@ -73,11 +73,12 @@ describe('HTML artifact preview channel', () => {
 })
 
 describe('HTML preview notices and source entries', () => {
-  it('drops the filtering notice and the small source entries', () => {
+  it('drops the permanent filtering notices while keeping recovery/diagnostic source entries scoped', () => {
     expect(renderer).not.toContain('部分脚本或外部资源已隐藏')
-    expect(renderer).not.toContain('查看源码')
-    expect(svgPreview).not.toContain('查看源码')
     expect(svgPreview).not.toContain('部分不支持元素或外部引用已隐藏')
+    // FR-02 / FR-05 allow "查看源码" only inside recovery / missing-dimension alerts, never as a permanent filtering notice.
+    expect(renderer).toContain('onViewSource')
+    expect(svgPreview).toContain('viewport.showDimensionError')
   })
 
   it('stops sanitizing HTML previews but keeps SVG sanitizing', () => {
@@ -115,5 +116,89 @@ describe('element-level AI edit removal and unified export dropdown', () => {
     expect(panel).toContain('exportMenuOpen')
     expect(panel).toContain('导出为 PDF (.pdf)')
     expect(panel).toContain('更多导出选项…')
+  })
+})
+
+/*
+ * Manual desktop verification script (T09, Windows & macOS via `bun run app:dev`):
+ * - A21 (HTML isolation before & after retry):
+ *   Load `A21_ISOLATION_PROBE_HTML` from `tests/fixtures/preview-recovery-samples.ts`.
+ *   Confirm origin uses platform custom protocol (not main window origin), `sandbox="allow-scripts"`
+ *   without `allow-same-origin`/`allow-top-navigation`/`allow-popups`/`allow-forms`/`allow-downloads`,
+ *   and probe reports `parentDom: "blocked"`, `localStorage: "blocked"`, `tauriIpc: "blocked"`,
+ *   `parentTauriIpc: "blocked"` both before and after clicking "重新预览" -> confirm.
+ * - A22 (SVG static sanitization before & after retry):
+ *   Load `A22_DANGEROUS_SVG_SAMPLE` from `tests/fixtures/preview-recovery-samples.ts`.
+ *   Confirm `sandbox=""`, static CSP, no script execution (`window.__svgPwned` never set),
+ *   no request sent to `https://blocked.invalid/pixel.png` before or after retry.
+ * - A23 (Rapid v2/v3 version switch × 10 per OS):
+ *   Use `A23_RAPID_SWITCH_SCRIPT` (`v2Html` / `v3Html`), delay v2 registration/read response,
+ *   switch v2 → v3 ten consecutive times on Windows and macOS separately.
+ *   Record platform, panel dimensions, event order, stale overwrites (must be 0),
+ *   newly created versions (must be 0), and unsent chat draft preservation.
+ */
+describe('preview isolation regressions (A21–A23 static guards & fixture readiness)', () => {
+  const sanitizeSource = src('src', 'features', 'artifact', 'sanitize.ts')
+  const samples = src('tests', 'fixtures', 'preview-recovery-samples.ts')
+
+  it('forbids unsafe sandbox tokens in HTML_PREVIEW_SANDBOX', () => {
+    const match = /export const HTML_PREVIEW_SANDBOX = '([^']+)'/.exec(htmlPreview)
+    expect(match).not.toBeNull()
+    const tokens = new Set((match?.[1] ?? '').split(/\s+/).filter(Boolean))
+    expect(tokens.has('allow-scripts')).toBe(true)
+    for (const forbidden of [
+      'allow-same-origin',
+      'allow-top-navigation',
+      'allow-top-navigation-by-user-activation',
+      'allow-popups',
+      'allow-forms',
+      'allow-downloads',
+    ]) {
+      expect(tokens.has(forbidden)).toBe(false)
+    }
+  })
+
+  it('keeps main-window CSP strict and preview protocol responses hardened (A21)', () => {
+    const conf = JSON.parse(tauriConf) as { app?: { security?: { csp?: string } } }
+    const csp = conf.app?.security?.csp ?? ''
+    expect(csp).toContain("default-src 'self'")
+    expect(csp).toContain("frame-src 'self' data: blob: musecanvas-artifact: http://musecanvas-artifact.localhost")
+    expect(csp).not.toContain('script-src')
+    expect(csp).not.toContain("'unsafe-eval'")
+    expect(rustPreview).toContain('StatusCode::NOT_FOUND')
+    expect(rustPreview).toContain('StatusCode::METHOD_NOT_ALLOWED')
+    expect(rustPreview).toContain('StatusCode::INTERNAL_SERVER_ERROR')
+    expect(rustPreview).toContain("script-src 'none'")
+    expect(rustPreview).toContain('no-referrer')
+    expect(rustPreview).toContain('no-store')
+    expect(rustPreview).toContain('nosniff')
+  })
+
+  it('never reads cross-origin iframe DOM from renderer or html-preview helpers (A21)', () => {
+    expect(codeOnly(renderer)).not.toContain('contentDocument')
+    expect(codeOnly(renderer)).not.toContain('contentWindow.document')
+    expect(codeOnly(htmlPreview)).not.toContain('contentDocument')
+    expect(codeOnly(htmlPreview)).not.toContain('contentWindow')
+    expect(renderer).toContain('referrerPolicy="no-referrer"')
+  })
+
+  it('keeps SVG static CSP and sandbox="" intact (A22)', () => {
+    expect(sanitizeSource).toContain("default-src 'none'")
+    expect(sanitizeSource).toContain("script-src 'none'")
+    expect(sanitizeSource).toContain("connect-src 'none'")
+    expect(sanitizeSource).toContain("frame-src 'none'")
+    expect(sanitizeSource).toContain("base-uri 'none'")
+    expect(sanitizeSource).toContain("form-action 'none'")
+    expect(sanitizeSource).toContain("navigate-to 'none'")
+    expect(svgPreview).toContain('sandbox=""')
+    expect(svgPreview).toContain('referrerPolicy="no-referrer"')
+  })
+
+  it('provides local synthetic fixtures for A21, A22, and A23 without real external hosts or credentials', () => {
+    expect(samples).toContain('A21_ISOLATION_PROBE_HTML')
+    expect(samples).toContain('A22_DANGEROUS_SVG_SAMPLE')
+    expect(samples).toContain('A23_RAPID_SWITCH_SCRIPT')
+    expect(samples).toContain('iterations: 10')
+    expect(samples).toContain('blocked.invalid')
   })
 })

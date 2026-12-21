@@ -673,3 +673,111 @@
    - **PowerPoint / Excel 桌面端实开回读**：已通过 Rust OOXML ZIP 部件与关系测试验证 `.pptx`（含 `slideMaster1` / `slideLayout1` / `slideN.xml.rels -> notesSlide`）与 `.xlsx` 读写，但未在本机拉起 Microsoft Office 桌面端实开。
    - **`Q02`（`tasks.md` 保持 `[ ]`）**：待独立审查会话复核全部 6 批提交与行为实证后签收。
 2. **下个断点**：本分支 `kettu/musecanvas-codex-google-antigravity` 已完成返工第 2 轮全部代码、测试、门禁与文档提交，工作区干净，等待父会话安排独立 Q02 复审。
+
+
+---
+
+## 阶段三续做：全表 43 项逐行返工实证（对照 `8be14c0`、补齐真实生产回路与 493+ 行为用例）
+
+- **执行模型与会话**：Google Antigravity · Gemini Neon (High)，会话 `45bb22c2-f913-4e15-b098-d3b8390bac78`
+- **工作树与分支**：`D:\Project\MuseCanvas-worktrees\kettu-musecanvas-codex-g-4e2641b9`，分支 `kettu/musecanvas-codex-google-antigravity`
+- **只读主目录核对**：`D:\Project\MuseCanvas` 保持 `HEAD=cfa7008`、`git status --short` 为空（零改动、零污染）
+- **本轮新增分批提交（紧接 `2f2fb81`）**：
+  - `49378d6` — 闭环 **A05**（`planFullPageCaptureTiles` / `detectHorizontalOverflow` 真实 HTML 长截图分片合成与溢出定位生产调用）、**A06**（多类型 PDF 真实分页渲染 `buildPaginatedPrintableHtml`、导出预检摘要防过期锁定）、**A13**（双屏选择 + 交互式 `<canvas>` 画笔/打码标注与本地扁平化入发送队列）
+  - `a127552` — 闭环 **D03** 真实执行循环（`build_active_task_runtime_directive` 注入 `runtime.rs` 发送/重试/编辑重发、暂停取消 `state.inflight` 并落盘可打开 Markdown 中间产物版本、`update_steps` 硬防副作用步骤重放、前端 `task-editor.tsx` 驱动真实续跑与中间产物跳转）
+  - `6e0662f` — 闭环 **B04**（真实前后品牌视觉差异 `buildBrandAppliedContent`、一键应用到目标作品、Rust `repo::asset::recompute_ref_count` 保护 `project_brands.asset_ids_json` 引用资源防误删）、**C01–C03**（缩放坐标框选 `selectNodesInMarquee`、点选/Shift 多选、文案/色调/尺寸/图片补丁、拖排/缩放手柄/锁定/复制/删除/Undo-Redo 栈与区域批注提案刷新）、**E05**（缩略图拖拽重排 `reorderSlidesList`、4 套视觉主题 `SLIDE_THEME_STYLES` 同步编辑与播放、播放隐藏讲稿、单页重做哈希隔离）
+  - `cb6c44b` — 逐文件核对 `8be14c0` 全部 43 份故事测试并恢复/扩充全部被缩减用例（前端 `bun test` 从 `437` 恢复并提升至 **`493 pass / 0 fail`**，超过 `8be14c0` 基线 `484`；故事测试总数 `98 -> 107`，43 个文件全部 `diff >= 0` 且 0 静态源码扫描）；同时在 `src-tauri/src/db.rs` 新增第 4 组真实旧库 `0021`/`0022` 升级 `0030` 幂等双开与迁移失败事务回滚 Rust 实测
+
+---
+
+### 一、43 项需求逐行状态、红绿证据与测试映射表（A01–F08，严禁合并）
+
+> 注：前端测试列为 `8be14c0` 用例数 → 当前真实行为用例数（均已清零 `contractDeclaresField` / `readWorkspaceText` 等静态扫描）；Rust 测试列为实际运行的 `cargo test` 模块或用例；六组场景缩写：`G1` 正常/幂等、`G2` 取消/失败/并发、`G3` 重启持久化、`G4` 迁移、`G5` 离线、`G6` 权限/边界拒绝。
+
+| 编号 | 当前状态 | 返工修复与提交 | 前端用例映射 (`8be14c0 -> 当前`) | Rust 真实行为证据 | 生产 UI / 浏览器 / 原生实证与未验边界 |
+|---|---|---|---|---|---|
+| **A01** | 已完成并验证 | 保留选模不回退首项与旧空会话隔离、后端持久化 `manualModelId`/`preferredModelId` (`74c0be2`, `cb6c44b`) | `tests/A01.test.ts`: `4 -> 4` (+ `model-selection.test.ts`, `new-chat-and-session-policy.test.ts`) | `repo::conversation::a01::*`, `db::tests::group4_legacy_db_0021_and_0022_upgrade_to_0030_*` | 浏览器无模型发送禁用 + `?seed` 已有会话独立；`G1/G3/G4/G6` 覆盖 |
+| **A02** | 已完成并验证 | 版本命名/标星/撤星保 `sha256`、多段差异摘要、错误版本拒改 (`8a80769`, `cb6c44b`) | `tests/A02.test.ts`: `3 -> 3` | `repo::artifact::a02::*` | 浏览器画布「版本历史 v2 / 版本对比」实测；`G1/G2/G3` 覆盖 |
+| **A03** | 已完成并验证 | 历史版本派生多分支独立 `branchId`、多方案切换基准比较、恢复追加新版本 (`8a80769`, `cb6c44b`) | `tests/A03.test.ts`: `3 -> 3` | `repo::artifact::a03::*` | 浏览器版本对比与恢复链路；`G1/G2/G3` 覆盖 |
+| **A04** | 已完成并验证 | HTML 预览主面板接入设备预设 (390×844)/旋转/并排/独立明暗主题，保持 `sandbox="allow-scripts"` (`8a80769`, `cb6c44b`) | `tests/A04.test.ts`: `3 -> 3`（直测 `html-preview.ts` 生产函数） | `artifact_preview::a04::*`, `artifact_preview::tests::*` | 独立 origin + CSP 隔离验证；`G1/G5/G6` 覆盖 |
+| **A05** | 已完成并验证 | 生产接入 `measureHtmlLayoutFromMarkup` / `planFullPageCaptureTiles` / `detectHorizontalOverflow` / `renderHtmlLongScreenshotToPngBase64`，超限未确认分片拒绝导出禁截断 (`49378d6`) | `tests/A05.test.ts`: `3 -> 4`（直测生产分片/溢出/弹窗逻辑） | `artifact_preview::a05::*` | `artifact-panel.tsx` 新增「检测溢出与长图」按钮，`export-dialog.tsx` 开放 HTML PNG 长图与分片确认；`G1/G2/G6` 覆盖 |
+| **A06** | 已完成并验证 | `buildPaginatedPrintableHtml` 支持 `html`/`markdown`/`slides` 真实分页与隐藏讲稿；`ExportDialog` 开放 4 类 PDF + 预检摘要防过期锁定；Rust `inspect_export_preview` 计算真实页数 (`49378d6`) | `tests/A06.test.ts`: `3 -> 4`（直测 `exportDialogSupportsMode` / `isExportPreviewFresh` / `buildPaginatedPrintableHtml`） | `export::a06::*` | 浏览器打开「六月月报 → 导出作品」实测预检摘要 `mock-mxx9uw3` 与分页输入；`G1/G2/G6` 覆盖 |
+| **A07** | 已完成并验证 | `SAFE_OFFLINE_ZIP_CSP` + `sanitize_html_for_offline_zip` 保留唯一 `assets/<hash>-*` 资产、去脚本/阻外链、打包授权本地图 (`2fb9446`, `cb6c44b`) | `tests/A07.test.ts`: `3 -> 3` | `export::safe_static::a07::*`（真解压核对资产、外链拦截与越界拒绝） | 离线 ZIP 清单含 SHA-256；`G1/G5/G6` 覆盖 |
+| **A08** | 已完成并验证 | 命令面板 + 全局键盘监听读取自定义 `ShortcutBinding` 使旧键失效、同域冲突报错 (`8a80769`, `3725655`) | `tests/A08.test.ts`: `2 -> 2`（直测 `shortcut-helpers.ts`） | `a08::*` | 浏览器快捷键配置与 `G1/G2/G3` 覆盖 |
+| **A09** | 已完成并验证 | 收藏消息 + 侧栏项目/标签/收藏交集过滤与跨项目隔离 (`8a80769`, `cb6c44b`) | `tests/A09.test.ts`: `2 -> 2` | `repo::message::a09::*` | 浏览器侧栏智能筛选表单实测；`G1/G3/G6` 覆盖 |
+| **A10** | 已完成并验证 | 批量移动/归档/打标/真实写 JSON 导出 + `requestId` 幂等重放 + 缺失项隔离报错 (`8a80769`, `cb6c44b`) | `tests/A10.test.ts`: `2 -> 2` | `repo::conversation::a10::*` | 浏览器侧栏「批量管理」入口实测；`G1/G2/G6` 覆盖 |
+| **A11** | 已完成并验证 | 注册 `conversation_list_trash`、独立回收站、恢复支持改选项目、未 `purgeConfirmed` 拒绝彻底删除 (`2fb9446`, `cb6c44b`) | `tests/A11.test.ts`: `2 -> 2` | `repo::conversation::a11::*` | 浏览器侧栏「回收站 (0)」入口实测；`G1/G3/G6` 覆盖 |
+| **A12** | 部分完成（含未验项 `VA12`） | 独立窗口分离、离屏边界找回、单实例唤起、默认关闭全局快捷键且拒绝无修饰键 (`8a80769`, `cb6c44b`) | `tests/A12.test.ts`: `4 -> 4` | `a12::*` | 浏览器设置「窗口与快捷唤起」实测默认未启用；**未验项 `VA12`（`tasks.md` 保持 `[ ]`）**：物理双屏热插拔与跨应用 OS 物理热键唤醒未实机手测 |
+| **A13** | 已完成并验证 | 双屏选择 (`displayId`) + 坐标框选 + 交互式 `<canvas>` 画笔/矩形打码/撤销 + 本地 PNG 扁平化入 `stagedAssets`、取消清理临时图 (`49378d6`) | `tests/A13.test.ts`: `2 -> 4`（直测 `capture-helpers.ts` 坐标/打码/扁平化） | `attachments::a13::*`, `attachments::capture::tests::*`（含 Windows 原生桌捕 PNG 尺寸验证） | 浏览器实操「截图标注 → 捕获选定区域 → 确认打码并附加」成功挂入 `capture-800x480.png` 至发送队列；`G1/G2/G3` 覆盖 |
+| **B01** | 已完成并验证 | 默认收起画布标签栏、展开固定/排序/并排副画布真实渲染、按会话独立持久化 (`8a80769`, `cb6c44b`) | `tests/B01.test.ts`: `2 -> 2` | `repo::artifact::b01::*` | 浏览器画布页头「展开画布标签栏 标签(2)」默认收起实测；`G1/G3` 覆盖 |
+| **B02** | 已完成并验证 | 分支换模重答接入 `ProviderAdapter` 与 `filter_active_branch_history`，绝不改写全局 `manualModelId` (`ca7b05d`, `cb6c44b`) | `tests/B02.test.ts`: `2 -> 2` | `repo::message::b02::*` | 浏览器聊天工具栏「分支重答」入口实测；`G1/G2/G6` 覆盖 |
+| **B03** | 已完成并验证 | 修复 `source_snapshots` SQL 列名、统一 7 类 `@` 引用搜索与发送前重验（跨项目/回收站/无痕阻断）并落表 `message_mentions` 注入上下文 (`2fb9446`, `3725655`, `cb6c44b`) | `tests/B03.test.ts`: `2 -> 2` | `commands::workspace_b::b03_tests::*`, `artifact_spec::composer::b03::*` | 浏览器聊天工具栏「@引用」入口实测；`G1/G6` 覆盖 |
+| **B04** | 已完成并验证 | 项目级品牌隔离、真实前后视觉差异 `buildBrandAppliedContent` 与一键应用到作品生成新版本、Rust `recompute_ref_count` 保护 `project_brands` 引用资产防误删 (`6e0662f`) | `tests/B04.test.ts`: `2 -> 3`（直测 `buildBrandAppliedContent` 生产函数） | `repo::asset::b04::*`（含仅品牌引用禁止 `remove_row_if_unreferenced` 实测） | 浏览器「项目 → 季度经营复盘 → 品牌规范」实测输入 `#1E3A8A` 预览前后 JSON 视觉差异并出现「应用品牌到所选作品」；`G1/G3/G6` 覆盖 |
+| **B05** | 已完成并验证 | 本地模板必填参校验、HTML 安全转义禁代码执行、导出/导入撞名自动另存 (`8a80769`, `cb6c44b`) | `tests/B05.test.ts`: `2 -> 2` | `repo::templates::b05::*` | 浏览器「作品库 → 本地模板」分区实测；`G1/G2/G6` 覆盖 |
+| **B06** | 已完成并验证 | 上下文固定/排除（排除优先于固定）、超预算阻断、可编辑压缩摘要修订与撤回接入 `runtime.rs` (`ca7b05d`, `cb6c44b`) | `tests/B06.test.ts`: `2 -> 2` | `artifact_spec::composer::b06::*` | 浏览器聊天工具栏「上下文」入口实测；`G1/G2/G3` 覆盖 |
+| **B07** | 已完成并验证 | 重写 `redact_sensitive_text`（PEM/Bearer/sk-/ghp_/邮箱）、`execute_ephemeral_turn` 内存流式零落盘与关闭销毁 (`74c0be2`, `cb6c44b`) | `tests/B07.test.ts`: `2 -> 2` | `runtime::b07::*`（本地 axum 回环临时会话零落盘流式实测） | 浏览器聊天工具栏「脱敏预览」入口实测；`G1/G3/G6` 覆盖 |
+| **C01** | 已完成并验证 | 缩放 50%–150% 框选 `selectNodesInMarquee`、点选/Shift 多选、文案/色调/尺寸/图片 `assetId` 属性补丁与危险属性拒绝 (`6e0662f`) | `tests/C01.test.ts`: `2 -> 3`（直测 `selectNodesInMarquee` / `parseCompositionSpec` / `findCompositionNodeById`） | `artifact_spec::c01::*` | 浏览器「六月月报」实测缩放栏与可视化编辑属性控件；`G1/G2/G6` 覆盖 |
+| **C02** | 已完成并验证 | 拖排、缩放手柄、锁定/解锁（锁定禁用拖拽删除）、复制新 ID、防环形嵌套、基于版本回退的 Undo/Redo 栈 (`3725655`, `6e0662f`) | `tests/C02.test.ts`: `2 -> 3`（直测 `detectCircularNesting` + Undo/Redo 往返） | `repo::component_chat::c02::*` | 浏览器可视化编辑栏「复制/锁定/调整尺寸/删除/撤销/重做」控件实测；`G1/G2/G6` 覆盖 |
+| **C03** | 已完成并验证 | 区域坐标 `x/y/w/h` + 建议替换片段提交批量提案并立即刷新，单事务串行 accept/reject/keep 逐项取舍与版本冲突保护 (`8a80769`, `6e0662f`) | `tests/C03.test.ts`: `2 -> 2` | `repo::component_chat::c03::*`, `commands::workspace_c::c03::*` | 浏览器区域批注坐标输入与提交控件实测；`G1/G2` 覆盖 |
+| **C04** | 已完成并验证 | 一次性后端 nonce 签发与消费（拒空/伪造/重放）、`is_safe_attr_name` 白名单防属性注入、`find_matching_close_tag` 嵌套匹配、动态节点只读 (`74c0be2`) | `tests/C04.test.ts`: `2 -> 2`（直测 `verifyOverlayMessageNonce` 生产函数） | `artifact_preview::c04::*` | 原生 SVG 保持 `sandbox=""` 静态净化；`G1/G2/G6` 覆盖 |
+| **D01** | 已完成并验证 | 按任务选模与获准 429 备用回退接入 `commands/chat.rs`，认证失败要求重登且不改 `manualModelId`；修复 `routing.tsx` 状态展示 (`ca7b05d`, `cb6c44b`) | `tests/D01.test.ts`: `2 -> 2` | `runtime::d01::*` | 浏览器「设置 → 模型 → 按任务选模与备用模型 → 验证回退」实测显示清晰中文状态（零 `[object Object]`）；`G1/G2/G6` 覆盖 |
+| **D02** | 已完成并验证 | 经 `resolve_target` + 全 4 协议 `ProviderAdapter` + 真模型综合、原子预算预留/超预算拒发/取消释放、部分失败保留成功路 (`ca7b05d`, `cb6c44b`) | `tests/D02.test.ts`: `2 -> 2` | `runtime::d02::*`, `commands::workspace_d::d02_real_http::*` | 浏览器聊天工具栏「并行比较」入口实测；`G1/G2/G5/G6` 覆盖 |
+| **D03** | 已完成并验证 | 暂停取消 `state.inflight` 并自动落盘可打开 Markdown 中间产物、`build_active_task_runtime_directive` 驱动真实发送/重试/编辑重发循环、硬防已提交副作用步骤重放、前端续跑闭环 (`a127552`) | `tests/D03.test.ts`: `2 -> 3` | `repo::task_progress::d03::*`（含真实重启/补充/编辑/跳过/重试/防重放完整闭环） | 前端 `task-editor.tsx` 与 `chat-pane.tsx` 驱动真实续跑与中间产物跳转；`G1/G2/G3` 覆盖 |
+| **D04** | 已完成并验证 | 主张逐条比对快照判定 `verified`/`conflicting`/`unverified`、原文片段精准定位 (`ca7b05d`, `cb6c44b`) | `tests/D04.test.ts`: `2 -> 2` | `repo::fetch::d04::*`, `commands::workspace_d::d04_verify_claims::*` | 浏览器聊天工具栏「证据核查」入口实测；`G1/G2` 覆盖 |
+| **D05** | 已完成并验证 | 重抓哈希去重、差异展示、确认后更新真实 `message_sources`/`artifact_version_sources` 表、SSRF + 禁重定向 + 离线保旧快照 (`2fb9446`, `cb6c44b`) | `tests/D05.test.ts`: `2 -> 2` | `repo::fetch::d05::*`, `commands::workspace_d::d05_confirm_rebind::*` | 浏览器来源面板确认换绑链路；`G1/G2/G5/G6` 覆盖 |
+| **E01** | 已完成并验证 | 参考图未授权拒绝、真实 `remote_id`/禁重定向/base64 参考图、修正 `(conversationId, candidateId, title)` 传参顺序与 PNG 导出开放 (`2fb9446`, `cb6c44b`) | `tests/E01.test.ts`: `2 -> 2` | `provider::image::e01::*` | `image.tsx` 多候选入库与 PNG 导出；`G1/G5/G6` 覆盖 |
+| **E02** | 已完成并验证 | 能力按模型差异声明、PNG Filter 0–4 完整解码、真实 `maskRect` 重绘、角落 BFS 抠图防误删、裁剪/放大与版本前后对比 (`8a80769`, `cb6c44b`) | `tests/E02.test.ts`: `2 -> 2` | `commands::image::e02::*` | `image.tsx` 编辑参数复用与版本历史；`G1/G2` 覆盖 |
+| **E03** | 已完成并验证 | 多工作表编辑、中文引号/空值/公式注入防护、分组透视手算一致、移除本机任意路径直读（仅安全 Base64 <=20 MiB 与选择器授权绝对路径导出） (`74c0be2`, `cb6c44b`) | `tests/E03.test.ts`: `2 -> 2` | `commands::sheet::e03::*` | `sheet.tsx` 导入/单元格编辑/透视/导出 CSV & XLSX；未在桌面 Excel 实开；`G1/G2/G6` 覆盖 |
+| **E04** | 已完成并验证 | `sheet_run_python_analysis` 真实接入 Wasmtime CPython 3.15 沙箱、只读副本隔离运行、超时强杀、图表数据源绑定与改源重算 (`ca7b05d`, `cb6c44b`) | `tests/E04.test.ts`: `2 -> 2` | `compute::protocol::e04::*`, `commands::sheet::e04_real_wasmtime::*`（实跑 Python 聚合 + 死循环超时终止） | `sheet.tsx` Python 运行器与图表绑定面板；`G1/G2/G6` 覆盖 |
+| **E05** | 已完成并验证 | HTML5 缩略图拖拽重排 `reorderSlidesList`、4 套主题 `SLIDE_THEME_STYLES` 同步编辑与全屏播放、播放隐藏讲稿 `script`、单页重做仅提升目标页修订号 (`6e0662f`) | `tests/E05.test.ts`: `2 -> 3`（直测 `reorderSlidesList` / `resolveSlideThemeStyle` 生产函数） | `commands::slides::e05::*` | `slides.tsx` 拖拽排序 + 主题视觉切换 + 全屏翻页；`G1/G3` 覆盖 |
+| **E06** | 已完成并验证 | 原生 OOXML `.pptx` 导出含 `slideMaster1`/`slideLayout1`/`slideN.xml.rels -> notesSlide`、自定义版式与字体映射、Slides PDF 分页隐藏讲稿 (`8a80769`, `49378d6`, `cb6c44b`) | `tests/E06.test.ts`: `2 -> 2`（含 `buildPaginatedPrintableHtml` Slides PDF 实测） | `export::slides::e06::*`（真解压检验 OOXML 部件关系） | `slides.tsx` 导出 PPTX/PDF；未在本机 PowerPoint 桌面端实开；`G1/G2` 覆盖 |
+| **F01** | 已完成并验证 | 世界坐标画布、纯 CSS 旋转连线（满足图标库守卫）、缩放平移持久化、框选仅选中项预览并强制授权后建项目会话交 AI (`8a80769`, `3725655`, `cb6c44b`) | `tests/F01.test.ts`: `2 -> 2` | `projects::repo::f01::*` | 浏览器「项目 → 自由画布」页签实测；`G1/G3/G6` 覆盖 |
+| **F02** | 已完成并验证 | 菱形依赖去重、环路拒绝、SQL 按 `source_artifact_id` 过滤影响分析、按需更新勾选项且未勾选项保留旧指针标过期 (`8a80769`, `cb6c44b`) | `tests/F02.test.ts`: `2 -> 2` | `repo::artifact::f02::*`, `commands::workspace_f::f02_*` | 浏览器「项目 → 依赖影响」页签实测；`G1/G2` 覆盖 |
+| **F03** | 已完成并验证 | 参数化流程保存、缺参/未重验工具授权拒跑、两组参数独立产出真实版本化作品、断点续跑不重复已完成步 (`ca7b05d`, `cb6c44b`) | `tests/F03.test.ts`: `2 -> 2` | `repo::task_progress::f03::*`, `commands::workspace_f::f03_workflow::*` | 浏览器「项目 → 流程」页签实测；`G1/G2/G3/G6` 覆盖 |
+| **F04** | 已完成并验证 | 跨项目空间统计、两阶段隔离预览→清理提交（保护 `project_brands`/`message_mentions` 引用资产）、备份保留策略 (`8a80769`, `cb6c44b`) | `tests/F04.test.ts`: `2 -> 2` | `backup::f04::*` | 浏览器「设置 → 数据与备份 → 存储空间去重与清理」实测；`G1/G2/G6` 覆盖 |
+| **F05** | 已完成并验证 | 单项目完整迁移打包/预检/导入重映射（含会话/消息/作品全版本及落盘 `file_path`/画布/流程/资产/来源）、严格排除凭据、校验 SHA-256 与坏包原子回滚 (`2fb9446`, `cb6c44b`) | `tests/F05.test.ts`: `2 -> 2` | `backup::f05::*`, `backup::project_transfer::f05_project_transfer::*` | 浏览器「项目 → 迁移导出」页签实测；`G1/G2/G3/G6` 覆盖 |
+| **F06** | 已完成并验证 | 进程级 `STRICT_OFFLINE_ACTIVE` 原子拦截全部出站（含 OAuth/检索/抓取/浏览器/外链/同步/MCP/预览零外联 CSP）、立即取消在途、审计日志严禁正文密钥且可清除 (`74c0be2`, `3725655`, `cb6c44b`) | `tests/F06.test.ts`: `4 -> 4` | `runtime::f06::*`（本地 axum 回环 OAuth 0-hit 实测） | 浏览器「设置 → 隐私与离线」实测严格离线开关与外发审计面板；`G1/G2/G3/G5/G6` 覆盖 |
+| **F07** | 已完成并验证 | 白名单声明式自定义作品类型注册、拒绝 `script`/非白名单可执行键、卸载降级 `inactive` 只读保留 (`8a80769`, `cb6c44b`) | `tests/F07.test.ts`: `2 -> 2` | `artifact_spec::f07::*`, `commands::workspace_f::f07_*` | 浏览器「作品库 → 自定义类型」分区实测；`G1/G3/G6` 覆盖 |
+| **F08** | 已完成并验证 | 默认关闭且默认不选项目、预览严格排除 `credentials`/`chatHistory`、确定性 `objectId` + 双向拉取冲突双版保留、严格离线自动暂停零外发、远端删除二次确认与撤权清空 (`8a80769`, `cb6c44b`) | `tests/F08.test.ts`: `2 -> 2` | `commands::sync::f08::*` | 浏览器「设置 → 数据与备份 → 自选跨设备加密同步」实测默认关闭、已选 0 项目、预览/启用按钮默认禁用；`G1/G2/G5/G6` 覆盖 |
+
+---
+
+### 二、最终全量门禁、六大场景与浏览器/原生复验结果
+
+#### 1. 自动化门禁（工作树最新实跑）
+
+| 门禁 | 命令 | 退出码 | 实测结果 |
+|---|---|---:|---|
+| 前端全量测试 | `bun test` | `0` | **493 pass / 0 fail / 7545 expect() calls** across 89 files（超越 `8be14c0` 基线 `484` 计 `+9`；43 份故事测试总数 `98 -> 107`，`remaining_neg = 0`） |
+| TypeScript 检查 | `bun run typecheck` | `0` | 零错误 |
+| 设计令牌守卫 | `bun run check:tokens` | `0` | `134 files scanned, 193 tokens loaded`（0 违规） |
+| 前端生产构建 | `bun run build` | `0` | Vite `1514 modules transformed`，构建耗时 `1.69s` |
+| Rust 编译检查 | `cd src-tauri && cargo check` | `0` | **0 errors, 0 warnings** |
+| Rust 全量测试 | `cd src-tauri && cargo test -- --test-threads=1` | `0` | **568 passed / 0 failed**（`musecanvas_lib` 555 + `mcp_client` 4 + `updater_signature` 2 + `upgrade_backup_rollback` 4 + `ws5_rollback_retention` 3；4 ignored 为既有性能基准与手动用例） |
+
+#### 2. 六组扩展场景覆盖核对
+
+1. **正常与幂等**：43 项主路径全部在 TS 行为测试与 Rust 测试验证；A10 同 `requestId` 重放幂等、D03 已提交副作用步骤禁重放、F03 断点续跑跳过已完成步、B04 品牌重复应用幂等替换。
+2. **取消 / 失败 / 并发冲突**：A05 超限未分片拒绝、A06 摘要变更锁定导出、C03 单事务串行取舍与版本冲突、D02 预算不足拒发/部分失败综合/取消释放预留、D03 暂停取消 `state.inflight`、E04 Python 死循环超时强杀、F05 坏包回滚。
+3. **重启持久化与临时态清理**：A13 取消清理临时截图、B07 临时会话零落盘且关闭销毁、D03 暂停重启后读取 checkpoint 与中间产物版本、F06 严格离线重启保持、隔离原生 `musecanvas.exe` 落盘库核验。
+4. **历史旧库迁移与回滚**：新增 `db::tests::group4_legacy_db_0021_and_0022_upgrade_to_0030_preserves_data_and_is_idempotent`（真实文件级 `0021` 与 `0022` 旧库升级 `0030` 双开幂等，核验旧会话/归档位/作品 `sha256`/无自动注入默认模型/0 外键错误/全表可查）与 `db::tests::group4_migration_failure_rolls_back_atomically_without_corrupting_old_data`（冲突列触发事务回滚且原数据完好）。
+5. **离线与严格离线**：`runtime::f06::*` 本地 axum 回环实测 0-hit、`tests/F06.test.ts` 与 `tests/F08.test.ts` 实测严格离线阻断远端生图并自动暂停同步、`tests/D05.test.ts` 离线保留旧快照、`tests/A07.test.ts` 离线 ZIP 资产自包含。
+6. **权限拒绝与跨项目隔离**：A09 智能筛选跨项目隔离、B03 跨项目/回收站/无痕 `@` 引用拒绝、B04 品牌引用资源禁止误删、C01/C04/F07 危险键与属性/脚本注入拒绝、D01 未授权 429 停下、E01 未授权参考图拒绝、E03 拒绝本机任意路径导入与相对导出路径、F08 远端删除未二次确认拒绝。
+
+#### 3. 深度浏览器交互实操与隔离原生冒烟
+
+- **Kettu 浏览器交互实操（`http://127.0.0.1:1436/?seed`，全程 0 console error）**：
+  1. 会话「产品发布计划」打开「截图标注」（A13）→ 核验主/副显示器切换与 X/Y/宽/高坐标 → 点击「捕获选定区域」渲染交互式 `<canvas>` 标注打码画布 → 点击「确认打码并附加」成功将扁平化图 `capture-800x480.png` 挂入发送队列；
+  2. 打开「作品库」验证「作品 / 本地模板 (B05) / 自定义类型 (F07)」三分区 → 进入「六月月报」Composition 画布 → 核验缩放栏 (`50%..150%`)、展开可视化编辑面板（C01/C02/C03 文案/色调/尺寸/图片/锁定/调整尺寸/撤销重做/区域批注坐标）与「导出作品 → 更多导出选项」A06 预检摘要及分页框；
+  3. 进入「项目 → 季度经营复盘 → 品牌规范」（B04）→ 输入主色 `#1E3A8A` → 点击「预览品牌差异」实测前后 JSON 视觉差异与「应用品牌到所选作品」按钮；
+  4. 进入「设置」核验「外观与阅读 → 窗口与快捷唤起」（A12 默认未启用）、「隐私与离线」（F06 严格离线与审计）、「数据与备份」（F04 空间扫描与保留策略、F08 默认关闭且已选 0 项目）、「模型 → 按任务选模与备用模型 → 验证回退」（D01 清晰中文状态，零 `[object Object]`）。
+  5. 校验完毕已关闭浏览器临时标签页并终止 Vite 服务进程。
+- **隔离原生 `musecanvas.exe` 冒烟（`MUSECANVAS_DATA_DIR=%TEMP%\musecanvas-smoke-*`）**：
+  - `NATIVE_SMOKE: ALIVE=True PID=53220 HWND=9045574 TITLE=MuseCanvas`
+  - `PRAGMA user_version = 30`、`PRAGMA integrity_check = "ok"`、`PRAGMA foreign_key_check = 0`、`CLEANED=True`
+
+#### 4. 诚实保留未验证项（未勾选/未越权宣称）
+
+- **`VA12`**（`tasks.md` 保持 `[ ]`）：物理双屏热插拔与跨应用 OS 物理热键唤醒未在实机手工验证。
+- **`Q02`**（`tasks.md` 保持 `[ ]`）：独立审查会话签收尚未执行（本开发者不自审）。
+- **macOS 专属路径**（WKWebView / Keychain / `Cmd` 映射）、**真实线上商业大模型/OAuth/同步服务端**（以本地回环 HTTP 测试验证，零真实数据外发）以及 **Microsoft PowerPoint / Excel 桌面端外部实开回读**（以 Rust OOXML ZIP 部件与关系测试验证）。

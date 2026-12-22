@@ -1450,3 +1450,148 @@
 1. 43 份故事测试 `tests/[A-F][0-9][0-9].test.ts` 仍有多份以 `createMockApi()` 驱动（本轮已修正 E02/E04/F08 等 mock 与 Rust 契约并新增真实 helper/契约测试，但未逐份重写全部 42 份故事文件）。
 2. 无状态工具层（web.search/web.fetch/pipeline/providers）依赖启动或 settings 命令注册的共享 DB；若在无 AppState 且未经过任何注册入口的孤立工具调用前开启严格离线，仅进程原子标志能阻断，DB 审计不可写（生产启动已在 `AppState::build` 注册）。
 3. 真实外部模型/OAuth/远端同步服务端、macOS 专属路径、VA12 物理双屏/OS 热键、Office 桌面实开、WebView2 A05/A06 原生像素/打印未实测；Kettu 浏览器仅重跑 `?seed` 加载快照。
+
+---
+
+## 阶段六（第 6 轮）：Q02 独立复审结果（Neon · 结论：返工）
+
+- **审查角色**：独立审查者（Neon，独立复审会话；与开发会话隔离）
+- **审查环境与仓库**：Windows PowerShell 7；工作树 `D:\Project\MuseCanvas-worktrees\kettu-musecanvas-codex-g-4e2641b9`，分支 `kettu/musecanvas-codex-google-antigravity`
+- **审查提交范围**：`4beab5f..a6f20d3`（单笔修复提交 `a6f20d3`，62 文件 `14099+/1647-`，含新增 `tests/q02r5-artifact-ui.test.ts`、`tests/q02r5-flow-ui.test.ts` 与 Rust 回归用例）
+- **最终判定**：**返工（Rework Required）** — 门禁全绿，上轮 12 项中多数已有实质修复并经代码复核成立（C01–C04、A06 核心、E01/E03 接线、E04 契约、D02 状态机/轮询、D03、D05、F01–F04/F07 等）；但独立逐行核查与 3 个并行子审查仍确认多处 **P0/P1 可复现缺陷与测试假绿**：D04 常见作用域组合下“定位原文”必然失败、F05 冲突导入残留旧 ID/校验缺口/漏导资产、F08 拉取绕过同步 scope 且非事务、D02 空 scope 可绕过归属校验、D01 前端仍未传 taskKind、42/43 故事测试仍由 mock 驱动。本轮 43 故事：**通过 30 / 有条件通过 8 / 返工 5**。
+
+---
+
+### 一、独立验证门禁（第 6 轮重跑）
+
+| 类别 | 命令 | 退出码 | 实测结果 |
+|---|---|---:|---|
+| 前端类型检查 | `bun run typecheck` | `0` | `tsc` 零错误 |
+| 设计令牌 | `bun run check:tokens` | `0` | `141 files scanned, 193 tokens loaded` |
+| 前端构建 | `bun run build` | `0` | 构建成功，`1521 modules transformed`（`built in 1.61s`） |
+| 前端测试 | `bun test` | `0` | `545 pass / 0 fail / 7967 expect()`，94 个测试文件（上轮 516 pass） |
+| Rust 检查 | `cd src-tauri && cargo check --tests` | `0` | 0 errors / 0 warnings |
+| Rust 全量测试 | `cd src-tauri && cargo test -- --test-threads=1` | `0` | lib `635 passed / 0 failed / 1 ignored`；集成 `4 + 2 + 4 + 3 passed`；无失败 |
+| SQL 预编译 | `bun:sqlite` 执行 `0001–0030` 迁移 + 预编译源码 SQL 字符串 | `0` | 30 个迁移、`foreign_key_check=[]`；1016 条字符串中 67 条为运行时动态表/FTS 片段跳过，其余 0 错误、无缺列错 |
+| 原生构建/冒烟 | `cd src-tauri && cargo build`；隔离临时 `MUSECANVAS_DATA_DIR` 启动最新 `musecanvas.exe` | `0` | 构建成功；`ALIVE=True DB_EXISTS=True`，已停止进程并清理临时目录 |
+| 只读主目录 | `git -C D:\Project\MuseCanvas status` / `rev-parse --short HEAD` | `0` | `HEAD=cfa7008`，工作区干净、零改动 |
+| 故事测试 mock 占比 | `rg -l "createMockApi" tests/[A-F][0-9][0-9].test.ts` | - | **42/43 份仍含 `createMockApi`**（仅 `A04.test.ts` 不含） |
+| 本轮未重做 | Kettu 浏览器交互点击、Office 桌面端实开、物理双屏/OS 热键 | - | 保留为未验证项，不以开发者自述替代 |
+
+---
+
+### 二、全量 43 故事第 6 轮逐项结论
+
+> 统计：**通过 30 项**、**有条件通过 8 项**、**返工 5 项**。
+
+| 编号 | 结论 | 核心核对定位与阻塞摘要 |
+|---|---|---|
+| **A01** | **通过** | 选模/搜索隔离回归保持。 |
+| **A02** | **通过** | 版本命名/标星/清除链路保持。 |
+| **A03** | **通过** | 分支内容保留与多方案 scope 失效保持。 |
+| **A04** | **通过** | 独立 iframe 主题注入回归保持（唯一不依赖 `createMockApi` 的故事文件）。 |
+| **A05** | **有条件通过** | 原生 WebView2 `<foreignObject>` 真实像素与分片拼接仍未实测。 |
+| **A06** | **通过** | 摘要已绑定 `pdfHtml` 哈希，快导 PDF 与对话框复用同一打印 HTML/breaks/previewDigest（Q02R5-09 核心已修）；`isExportPreviewFresh` 对非字符串 digest 的防御校验残留（Q02R6-09）。 |
+| **A07** | **有条件通过** | 维持上轮：自动寻图忽略会话附件/子目录/CSS `url()`。 |
+| **A08** | **通过** | 统一命令 ID/IME 守卫/冲突撤销保持。 |
+| **A09** | **通过** | 收藏事件/跨窗/侧栏刷新保持。 |
+| **A10** | **通过** | 批量操作 `catch` 展示错误并在 `finally` 清空 `batchRequestIdRef`（`sidebar.tsx:189-241`），Q02R5-11 的 A10 已闭。 |
+| **A11** | **通过** | 回收站过滤/恢复/彻底删除刷新保持。 |
+| **A12** | **有条件通过** | Esc 分层 helper 与接线保持；VA12 物理双屏/OS 热键仍未真机实测。 |
+| **A13** | **有条件通过** | 维持上轮：画布 `560×320` 限制与屏幕覆盖层缺口未改。 |
+| **B01** | **通过** | 标签拖拽/固定/排序/窄屏单窗保持。 |
+| **B02** | **通过** | 父链、排除尾节点与取消分支回归保持。 |
+| **B03** | **通过** | `chat_edit_resend` 已复用提及校验/摘录注入/持久化并替换旧 mention；来源候选改在 SQL 阶段按会话/项目/私密/回收站/研究绑定过滤后再 `LIMIT`（`chat.rs:81-166,1298-1363`；`workspace_b.rs:654-713`）。 |
+| **B04** | **通过** | 加载与目标选择解耦、字体无条件回填、预览 token 守卫、应用后清绑定（`brand.tsx` 复核成立）。 |
+| **B05** | **通过** | 模板列表/编辑/转义/撞名副本保持。 |
+| **B06** | **通过** | `context_plan_inspect`/`context_item_set_policy` 与发送统一走 `context_budget_for_model`/`build_context_plan_with_budget`；B02/B06 回归保持。 |
+| **B07** | **有条件通过** | 临时模式禁写会话 DB/附件落盘、哨兵 home、关闭取消、预览统一构建并去重 notes、执行 blocked/trim 已修；但预览元数据契约缺失与关闭后晚到事件竞态仍在（Q02R6-06）。 |
+| **C01** | **通过** | v2 Markdown 补丁写合法 `props.content`，Grid/Stack/Page 容器样式按 layout/components 池解析（`artifact_spec.rs`/`component_chat.rs` 复核成立）。 |
+| **C02** | **通过** | v2 `delete`/`duplicate` 裁剪 unreachable components 并同步 tray/variants，重校验通过。 |
+| **C03** | **通过** | 不支持类型先拒绝；Composition 按渲染树+区域坐标映射真实叶节点；批量事务回滚（`workspace_c.rs:366-607`）。 |
+| **C04** | **通过** | HTML/XML 注释跳过扫描；overlay nonce 单次校验且前端有真实外层发送方与 canonical node 校验（`artifact_preview.rs`、`artifact-renderer.tsx`）。 |
+| **D01** | **返工** | 后端 429 回退已按精确 task_kind+能力校验+OAuth 刷新+单独审计实现；但前端 send/retry/edit 全程未传 taskKind，实际依赖有损启发式（带当前作品一律判 `writing`），规则仍可失配（Q02R6-05）。 |
+| **D02** | **返工** | `compare_run_get/list` 注册、前端轮询、终态收敛/释放预留、取消不覆写完成态、synthesis 预算估算已修；但 get/cancel/synthesize 的 `conversationId`/`projectId` 仍为可选，传 null 可绕过全部归属校验（Q02R6-04）。 |
+| **D03** | **通过** | 暂停先校验任务归属再创建中间产物，pause 失败补偿删除；跳过/恢复/重试回归保持（`repo/task_progress.rs:793-862`）。 |
+| **D04** | **返工** | “定位原文”在典型作用域组合下仍失败：UI 同时传 messageId + artifactId/versionId，后端两绑定分支互斥且 binding 实体比对只接受单一实体（Q02R6-01）。 |
+| **D05** | **通过** | 刷新校验 binding 归属/旧快照并复制溯源生成新 `origin_key`；confirm 事务内守 `confirmed=0` 与 `source_id=old_snapshot`（`workspace_d.rs:2204-2554`）。 |
+| **E01** | **通过** | `onSelectArtifact` 经 `ArtifactRenderer`→`ArtifactPanel`→image/sheet 接通，新作品刷新列表并选中（含次栏独立刷新）。 |
+| **E02** | **通过** | 能力按作品模型查询、未知/受限模型不获高级编辑、成功后才更新前后对比（`image.tsx:227-266`）；mock 编辑缺 `pngBase64` 列 Q02R6-07 残留。 |
+| **E03** | **有条件通过** | sheet 筛选/导入事件接线已修；`handleRunPython` 仍无 `try/catch/finally`，失败为未处理 rejection 且无提示（Q02R6-07）。 |
+| **E04** | **通过** | 前端 `parseChartSpec` 与 Rust 均允许校验 `datasetBindingId`；`echarts-renderer` 监听数据/版本事件刷新；mock 写入字段并同步 stale（Q02R5-03 核心已闭）。 |
+| **E05** | **通过** | 主题切换/排序/播放/单页重做哈希隔离保持。 |
+| **E06** | **有条件通过** | OOXML 必填件与导出参数保持；PowerPoint 桌面实开回读未执行。 |
+| **F01** | **通过** | `ProjectBoardView` 按 projectId key/重置并取消异步；框选交 AI 经 store 创建/刷新保持。 |
+| **F02** | **通过** | UI 使用真实版本对 from/to、impact 选中随 preview 重置并捕错；后端 provenance 采用完整 `source@version` 幂等键与一致括号（`workspace_f.rs:354-359,2437+`）。 |
+| **F03** | **通过** | 真实步骤/参数序列化与唯一非空校验、`SUPPORTED_WORKFLOW_TOOLS` 限制、保存/运行均校验项目与会话归属（`workspace_f.rs:601-733,810-895`；`workflow.tsx:150-248`）。 |
+| **F04** | **通过** | 存储清理保护与可恢复备份保留校验保持。 |
+| **F05** | **返工** | 上轮缺表/字段与两阶段补偿已补，但冲突导入未重映射含 ID 的 JSON 列、blob 校验漏 `blob_key=None`、仅品牌引用资产未导出（Q02R6-02）。 |
+| **F06** | **有条件通过** | 列出的出站路径已统一离线/取消/主机/字节/结果审计（codex、research、mcp、web_*、memory、settings_set、sync 审计结果），Q02R5-02 核心已闭；残留：无 AppState 孤立工具层仅原子离线且无 DB 审计、provider probe 取消依赖适配器、部分 allowed 字节为合成值、删除回执未绑定对象（P2/P3）。 |
+| **F07** | **通过** | 次栏传 customArtifactType、typeKey/卸载 trim 规范化，声明式渲染保持。 |
+| **F08** | **返工** | `SyncConfig.projectScopes` 回填、`sync_enable` 事务校验、DELETE 服务端确认/审计/取消、缺失 blob 报错、拉取身份复用已修；但拉取应用无同步 scope/include/版本过滤且逐对象非事务、游标独立推进，远端可向未启用项目注入资产/画布/作品（Q02R6-03）。 |
+
+---
+
+### 三、第 6 轮阻塞缺陷清单（Q02R6-01 至 Q02R6-09）
+
+1. **Q02R6-01（Q02R5-06 / D04，P0：常见作用域组合下定位原文 100% 失败）**
+   - **位置**：`src/features/chat/chat-pane.tsx:2739-2747`、`src/features/sources/evidence.tsx:45-52`、`src-tauri/src/citations/binding.rs:237-300,311-329`、`src-tauri/src/commands/workspace_d.rs:1439-1456,1597-1618`。
+   - **核查**：`EvidencePanel` 同时传入最新 assistant 的 `messageId` 与当前作品的 `artifactId`/`versionId`（有作品打开时）。`resolve_scoped_binding_id` 在 `artifact_id`/`version_id` 存在时跳过 message 绑定分支，在 `message_id` 存在时跳过 artifact 绑定分支，两者同时存在时恒返回 `None`；`has_entity_filter=true` 使 `snapshot_accessible_in_scope` 恒 false，返回“来源快照不存在或不属于当前会话”。`validate_evidence_entities` 的 binding 分支同样单选：message binding 在 `artifactId` 存在时被拒，artifact binding 在任意 `messageId`（且仅为最新 assistant）存在时被拒；即使没有活动作品，历史消息绑定的来源也会因 `messageId` 固定为最新回答而失败。上一轮“前端缺参”变成了“前端混参”，真实点击仍不可用。
+   - **修复条件**：`EvidencePanel` 只传 `conversationId/projectId/bindingId`（以 binding 为主导校验其唯一归属），或后端将 `bindingId` 作为权威并把 message 与 artifact/version 作用域设计为互斥并分别校验；补“最新 assistant + 当前作品 + message/artifact 绑定”的真实命令定位测试与旧消息绑定位测试。
+
+2. **Q02R6-02（Q02R5-01 / F05，P1：迁移冲突导入与完整性缺口）**
+   - **位置**：`src-tauri/src/backup/project_transfer.rs:1504-1551,2050-2075,2113-2177,2251-2284,1133-1199,2502-2517,2564-2587`。
+   - **核查**：① `messages.tool_calls_json`、`messages.sources_json`、`messages.edit_target_json`、`artifact_versions.edit_target_json`、`artifact_edit_proposals.target_json` 中的 `artifactId/versionId/conversationId/source id` 均原样写入，碰撞导入时其余实体已换新 ID，这些引用仍指向不存在的旧 ID（现有冲突测试只断言 `contains("target")` 未覆盖）；② `validate_bundle_blobs` 仅对 `disk_blob_key/blob_key` 为 `Some` 的资产与版本查 blob：`blob_key=None` 的资产、`content=None` 且无 blob 的版本会被跳过并写入悬空 DB 行；③ 导出资产循环（1133-1183）只取 message_assets/project_assets/mentions/source_snapshots 引用，`project_brands` 在 1185 之后才查询，仅被品牌引用的资产未进 bundle，导入时品牌 `asset_ids_json` 以 `unwrap_or(aid)` 保留旧 ID。
+   - **修复条件**：对所有含 ID 的 JSON 列在插入前做 ID 映射（含嵌套字符串/前缀）；导出前先解析品牌 asset_ids 并加入引用集；`validate_bundle_blobs` 拒绝无 blob 的资产与既无内容又无 blob 的版本并校验大小/哈希；补字段级往返/碰撞导入与篡改包拒绝测试。
+
+3. **Q02R6-03（Q02R5-02/F08，P1：同步拉取绕过 scope 且应用非事务）**
+   - **位置**：`src-tauri/src/commands/sync.rs:462-474,855-874,1022-1364`。
+   - **核查**：上传侧按 `sync_projects.enabled=1` + `selected_versions_json/include_assets/include_board` 过滤；但 `apply_pulled_sync_objects` 解密后只看 `projectId` 对应的项目是否存在（1113-1127、1131-1157、1307-1336），不校验项目是否在 `sync_projects` 启用/配置范围，也不校验 `include_assets`、`include_board` 或 `selected_versions_json`，任意已配对/远端对象可向本机未启用项目注入资产、覆盖画布、创建作品或冲突分支；且每个对象独立写盘/写 DB，`sync_run_once_inner:855-874` 在应用成功后另行更新游标，中途失败会留下部分文件/行/分支且重试无整体回滚/补偿。
+   - **修复条件**：逐个对象校验 project 在 enabled scope 且按 kind 遵守 include_assets/include_board/selected_versions（未知/未启用项目拒绝或跳过并记录）；将 `apply_pulled_sync_objects` 与游标更新纳入同一事务并对文件写入做两阶段补偿；补越界 project/版本拒绝、部分失败回滚与重试幂等测试。
+
+4. **Q02R6-04（Q02R5-04 / D02，P1：run 归属校验可被空 scope 绕过）**
+   - **位置**：`src-tauri/src/commands/workspace_d.rs:189-201,733-781,1131-1149,1160-1215`。
+   - **核查**：`validate_compare_run_scope` 仅在 `conversation_id` 为 `Some` 且非空时比较归属，`project_id` 也可为空；`compare_run_get/cancel/synthesize` 的 `conversation_id`/`project_id` 都是可选参数，直接传 `null` 即可读取、取消、综合任意会话的 run（现有测试只验证 `Some` 正反例，`compare_run_cancel_inner` 也以 `None, None` 调用）。状态机与预留释放修复本身成立，但“所有 run 操作校验归属”未成立。
+   - **修复条件**：将 `conversationId` 设为必填并校验归属（或服务端按 run 反查会话/项目后仍要求调用方提供匹配 scope），空/缺失一律拒绝；补 `null/空串` 负例与跨项目负例。
+
+5. **Q02R6-05（Q02R5-05 / D01，P1：前端从未传真实 taskKind，回退规则可失配）**
+   - **位置**：`src/features/chat/chat-pane.tsx:1709-1769`、`src/state/store.ts:2523-2536,2595-2604,2801-2812`、`src/lib/api.ts:632-717`、`src-tauri/src/commands/chat.rs:169-190`、`src-tauri/src/runtime.rs:491-555`。
+   - **核查**：`api.chatSend/chatRetry/chatEditResend` 仅新增可选 `taskKind` 参数，所有真实调用点（chat-pane、store 的 send/retry/edit）仍不传；后端默认用 `resolve_chat_task_kind` 启发式推导，且 `has_artifact_or_edit` 为真时无条件判 `"writing"`，没有当前作品但内容非关键词的 coding/analysis 也会错分，而 `resolve_rate_limit_fallback_target` 要求规则 `task_kind` 与推导值精确相等，导致对应 429 回退不触发或错用规则。开发记录“chat send/retry/edit 传递真实 taskKind”与代码不符。
+   - **修复条件**：前端任务类型/请求层显式传递真实 taskKind（send/retry/edit 与 mock/API 类型同步），或提供与配置规则一致的确定性分类器并确保带当前作品不强制写作；补 429 回退按 coding/analysis/writing 精确匹配及手选模型不变的真实测试。
+
+6. **Q02R6-06（Q02R5-10 / B07，P2：预览元数据契约缺失 + 临时会话晚到事件竞态）**
+   - **位置**：`src/lib/contract.ts:790-804`、`src/features/chat/chat-pane.tsx:715-737,547-588,1709-1782,3057-3065`、`src-tauri/src/contract.rs:1536-1546`、`src-tauri/src/runtime.rs:168-226`、`src-tauri/src/commands/workspace_b.rs:1852-1853,1970-1993`。
+   - **核查**：TS 契约新增 `blockedReason/budgetTokens/trimmed`，`chat-pane` 渲染阻断/裁剪提示；但 Rust `RedactedRequestPreview` 与 `build_redacted_request_preview_full` 从未包含这三个字段（阻断走 `Err`、裁剪静默丢弃历史），实际 IPC 永远返回 undefined，相关提示分支恒失效，开发记录“预览返回 blockedReason/预算”未落地。另 `teardownEphemeralSession` 仅清状态并取消当前 `ephemeralRequestIdRef`，没有会话/请求代次守卫；关闭后仍在途的事件回调（1714-1760）仍可 `setEphemeralMessages`，`await api.chatSend` 返回后 1770 仍会 `setEphemeralRequestId(res.requestId)`。
+   - **修复条件**：在 Rust 预览结构/构建中真实回传 blocked/预算/trim 元数据（或移除前端死分支并统一以错误提示呈现），mock 对齐；临时会话发送/回调绑定 session/request generation，teardown 自增代次并忽略旧代次的回调/返回；补真实预览字段与关闭竞态测试。
+
+7. **Q02R6-07（Q02R5-08 / E03 + mock 契约残留，P2）**
+   - **位置**：`src/features/artifact/sheet.tsx:292-302,519`、`src/lib/mock-workspace-082.ts:1612-1624,1946-1956,790-815`。
+   - **核查**：`handleRunPython` 直接 `await api.sheetRunPythonAnalysis` 无 try/catch/finally，按钮 `void handleRunPython()` 失败成未处理 rejection，无错误提示且 busy/结果状态不可控（上轮 E03 残余未闭）；mock `imageEditApply` 返回内容不含 `pngBase64`，真实 `image.tsx` 解析下一张 PNG 失败导致 mock UI 丢图/无法前后对比；mock 图表重算只处理 Cartesian/pie/donut，scatter/radar/heatmap 返回 `stale:false` 却未更新数据；mock 临时预览省略内存会话历史与 trim/来源格式化语义，与 Rust 不一致。
+   - **修复条件**：`handleRunPython` 加 try/catch/finally + 错误提示；补齐 mock 编辑 `pngBase64`、全图表重算与临时预览/trim 契约，并补真实交互/组件测试而非仅 mock 断言。
+
+8. **Q02R6-08（Q02R5-12 / 测试，P1：故事测试仍以 mock/源码字符串断言为主）**
+   - **位置**：`tests/[A-F][0-9][0-9].test.ts`（42/43 仍含 `createMockApi()`）、`tests/q02r5-flow-ui.test.ts:50-59,155-170,431-443,548-567`、`tests/q02r5-artifact-ui.test.ts`。
+   - **核查**：新增两个测试文件与 Rust 回归用例确有增量，但 `q02r5-flow-ui.test.ts` 大量用 `readRel(...).toContain(...)` 检查源码字符串（D04 参数、F08 UI、F02/F03/B04/A10 接线等），mock 用例只证明 mock 自身；`q02r5-artifact-ui.test.ts` 仅覆盖 helper/少量组件，未覆盖本轮 P0/P1 真实断点（D04 混合 scope、F05 碰撞 ID/缺 blob/品牌资产、F08 拉取 scope/事务、D02 空 scope、D01 taskKind 传递均无红→绿行为测试）。开发会话阶段六记录也自认未逐份重写 42 份故事文件。故 Q02R5-12 未闭环。
+   - **修复条件**：按上一轮条件继续将 mock-only 故事替换为真实组件/Store/Helper 或运行中 Tauri+真实 SQLite 行为测试（至少优先覆盖 A–F 关键链路），删除读取源码字符串的伪断言；为 Q02R6-01..06 先写可复现红测再修复；复跑全量门禁与真实交互验证后再次提交复审。
+
+9. **Q02R6-09（A06 防御性残留，P3）**
+   - **位置**：`src/features/artifact/export-preview.ts:53-71`。
+   - **核查**：`isExportPreviewFresh` 仅在 `typeof preview.digest === 'string' && !preview.digest.trim()` 时拒绝空 digest，若响应缺字段/非字符串（`undefined`/`null`）会误判新鲜；`requestFreshExportPreview` 另有非空校验，因此当前主流程不受直接影响，但 helper 注释承诺“never accepts a blank digest”未完全成立。
+   - **修复条件**：改为 `typeof preview.digest !== 'string' || !preview.digest.trim()` 返回 false，并补缺字段用例。
+
+---
+
+### 四、其他已核实修复与保留风险（非单独阻塞）
+
+- **已核实成立**：C01–C04 全部核心修复（`artifact_spec.rs`/`component_chat.rs`/`workspace_c.rs`/`artifact_preview.rs` 与前端 overlay 发送校验）；D02 后台分支状态机/预留释放/取消终态保护/前端轮询；D03 归属校验与补偿；D05 换绑守卫与 `origin_key`；E01/E03 `onSelectArtifact` 接线与列表刷新；E02 能力与失败后前后图更新；E04 `datasetBindingId` 前后端契约与事件刷新；F01/F02/F03/B04/A10/F07 修复；F06 列出的出站路径统一包装与 `settings_set` 严格离线旁路修复；F08 配置 scope 回填/`sync_enable` 事务/服务端删除确认/缺失 blob 报错/身份复用；A06 `pdfHtml` 摘要绑定与快导预览（除 Q02R6-09）。
+- **保留风险（不虚报）**：无 `AppState` 且未经过注册入口的孤立工具调用仅依赖进程原子离线标志（无 DB 审计）；provider probe 取消依赖适配器是否响应取消、部分 allowed 审计字节为合成值；删除回执未绑定请求 object/project；mock 与 Rust 在 B07 临时预览、E04 非笛卡尔重算、E02 编辑 PNG 上仍有差异；本轮未重新点击 Kettu 浏览器交互。
+- 本次独立审查未修改任何产品/测试代码，仅追加本复审记录；主目录 `D:\Project\MuseCanvas` 保持 `HEAD=cfa7008` 干净。
+
+---
+
+### 五、明确保留未验证项（不虚报）
+
+1. `VA12` 物理外接双屏热插拔与跨应用 OS 物理热键未真机实测。
+2. macOS 专属路径（WKWebView 分片捕获、Keychain、Cmd 映射、全局热键）未验证。
+3. 真实外部模型/OAuth/远端同步服务端未连接；本轮同步/出站验证仅本地 SQLite/回环 HTTP/mock；Kettu 浏览器由开发会话仅验证 `?seed`，本次独立审查未重做交互点击回归。
+4. PowerPoint/Excel 桌面端实开回读、WebView2 下 A05 `<foreignObject>` 像素与 A06 原生 PDF 打印分页未实测。

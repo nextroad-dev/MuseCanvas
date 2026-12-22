@@ -106,6 +106,8 @@ impl AppState {
             }
         }
         let db = Arc::new(Mutex::new(conn));
+        // Register live DB for state-less outbound tool layers as early as possible (boot).
+        crate::commands::settings::register_outbound_db(&db);
         let tools = Arc::new(tools::ToolRegistry::new());
         let mcp = Arc::new(tools::mcp::McpManager::new(tools.clone(), creds.clone()));
         if register_builtins {
@@ -394,6 +396,8 @@ pub fn run() {
             commands::workspace_d::routing_rules_save,
             commands::workspace_d::routing_resolve_fallback,
             commands::workspace_d::compare_run_start,
+            commands::workspace_d::compare_run_get,
+            commands::workspace_d::compare_run_list,
             commands::workspace_d::compare_run_synthesize,
             commands::workspace_d::compare_run_cancel,
             commands::workspace_d::task_progress_pause,

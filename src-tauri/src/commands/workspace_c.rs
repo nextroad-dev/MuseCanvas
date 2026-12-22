@@ -164,6 +164,272 @@ pub struct RegionAnnotationDraft {
     pub proposed_fragment: Option<String>,
 }
 
+struct RegionNodeBox {
+    id: String,
+    depth: usize,
+    is_leaf: bool,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+fn region_node_rect(node: &Value) -> Option<(f64, f64, f64, f64)> {
+    let rect = node.get("rect")?.as_object()?;
+    let x = rect.get("x")?.as_f64()?;
+    let y = rect.get("y")?.as_f64()?;
+    let width = rect.get("width")?.as_f64()?;
+    let height = rect.get("height")?.as_f64()?;
+    if [x, y, width, height].iter().all(|v| v.is_finite()) && width > 0.0 && height > 0.0 {
+        Some((x, y, width, height))
+    } else {
+        None
+    }
+}
+
+fn region_gap_px(node: &Value) -> f64 {
+    match node.get("gap").and_then(Value::as_str) {
+        Some("sm") => 10.0,
+        Some("lg") => 24.0,
+        _ => 16.0,
+    }
+}
+
+fn estimate_composition_header_height(node: &Value) -> f64 {
+    let node_type = node.get("type").and_then(Value::as_str).unwrap_or("");
+    match node_type {
+        "Page" => {
+            let has_header = node.get("title").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+                || node.get("subtitle").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
+            if has_header { 72.0 } else { 0.0 }
+        }
+        "Section" => {
+            let has_header = node.get("title").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+                || node.get("description").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
+            if has_header { 48.0 } else { 0.0 }
+        }
+        _ => 0.0,
+    }
+}
+
+fn estimate_composition_leaf_height(node: &Value) -> f64 {
+    let node_type = node.get("type").and_then(Value::as_str).unwrap_or("");
+    match node_type {
+        "Heading" => 44.0,
+        "Text" => {
+            let len = node.get("text").and_then(Value::as_str).map(|s| s.chars().count()).unwrap_or(0) as f64;
+            (40.0 + (len / 60.0).floor() * 20.0).clamp(40.0, 400.0)
+        }
+        "Markdown" => {
+            let len = node.get("content").and_then(Value::as_str).map(|s| s.chars().count()).unwrap_or(0) as f64;
+            (80.0 + (len / 80.0).floor() * 22.0).clamp(80.0, 900.0)
+        }
+        "Callout" => 84.0,
+        "Quote" => 72.0,
+        "Code" => {
+            let lines = node.get("code").and_then(Value::as_str).map(|s| s.lines().count().max(1)).unwrap_or(1) as f64;
+            (56.0 + lines * 18.0).clamp(72.0, 700.0)
+        }
+        "Badge" => 28.0,
+        "Divider" => 24.0,
+        "Icon" => 48.0,
+        "List" => {
+            let n = node.get("items").and_then(Value::as_array).map(Vec::len).unwrap_or(1) as f64;
+            (36.0 + n * 28.0).clamp(52.0, 700.0)
+        }
+        "Timeline" => {
+            let n = node.get("items").and_then(Value::as_array).map(Vec::len).unwrap_or(1) as f64;
+            (36.0 + n * 48.0).clamp(64.0, 900.0)
+        }
+        "Steps" => {
+            let n = node.get("items").and_then(Value::as_array).map(Vec::len).unwrap_or(1) as f64;
+            (36.0 + n * 44.0).clamp(64.0, 900.0)
+        }
+        "Metric" => 92.0,
+        "Progress" => 64.0,
+        "Table" => {
+            let rows = node.get("rows").and_then(Value::as_array).map(Vec::len).unwrap_or(0) as f64;
+            (56.0 + rows * 28.0).clamp(84.0, 1200.0)
+        }
+        "Chart" => 280.0,
+        "Svg" => node.get("height").and_then(Value::as_f64).unwrap_or(240.0).clamp(40.0, 1600.0),
+        "Html" => 220.0,
+        "Chat" | "ChatSnapshot" => 160.0,
+        "Image" => 220.0,
+        _ => 72.0,
+    }
+}
+
+/// Deterministically estimates/flattens the rendered Composition tree into rectangles so region
+/// annotations can select a real editable node by coordinates. Explicit `rect` metadata always
+/// wins; otherwise a simple block/grid/stack layout estimate is used.
+fn layout_composition_region_node(
+    node: &Value,
+    x: f64,
+    y: f64,
+    width: f64,
+    depth: usize,
+    boxes: &mut Vec<RegionNodeBox>,
+) -> f64 {
+    let node_type = node.get("type").and_then(Value::as_str).unwrap_or("");
+    let explicit = region_node_rect(node);
+    let children = node.get("children").and_then(Value::as_array);
+    let is_container = matches!(node_type, "Page" | "Section" | "Grid" | "Stack") && children.is_some();
+    let id = node.get("id").and_then(Value::as_str).unwrap_or("");
+    if !is_container {
+        let (bx, by, bw, bh) = explicit.unwrap_or((x, y, width, estimate_composition_leaf_height(node)));
+        let bh = bh.max(1.0);
+        if !id.is_empty() && node_type != "Page" {
+            boxes.push(RegionNodeBox {
+                id: id.to_owned(),
+                depth,
+                is_leaf: true,
+                x: bx,
+                y: by,
+                width: bw.max(1.0),
+                height: bh,
+            });
+        }
+        return bh;
+    }
+    let pad = if node_type == "Page" { 28.0 } else { 0.0 };
+    let (cx, cy, cw) = explicit
+        .map(|(rx, ry, rw, _)| (rx, ry, rw))
+        .unwrap_or((x, y, width));
+    let header = estimate_composition_header_height(node);
+    let inner_x = cx + pad;
+    let inner_y = cy + pad + header;
+    let inner_w = (cw - pad * 2.0).max(40.0);
+    let children = children.expect("checked above");
+    let gap = region_gap_px(node);
+    let mut content_bottom = inner_y;
+    if !children.is_empty() {
+        match node_type {
+            "Grid" => {
+                let cols = node
+                    .get("columns")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1)
+                    .clamp(1, 4) as usize;
+                let cell_w = ((inner_w - gap * cols.saturating_sub(1) as f64) / cols as f64).max(20.0);
+                let mut row_y = inner_y;
+                for chunk in children.chunks(cols) {
+                    let mut row_h = 0.0f64;
+                    for (col, child) in chunk.iter().enumerate() {
+                        let child_x = inner_x + col as f64 * (cell_w + gap);
+                        let h = layout_composition_region_node(child, child_x, row_y, cell_w, depth + 1, boxes);
+                        row_h = row_h.max(h);
+                    }
+                    row_y += row_h + gap;
+                }
+                content_bottom = (row_y - gap).max(inner_y);
+            }
+            "Stack" if node.get("direction").and_then(Value::as_str) == Some("horizontal") => {
+                let n = children.len() as f64;
+                let child_w = ((inner_w - gap * (n - 1.0)) / n).max(20.0);
+                let mut child_x = inner_x;
+                let mut max_h = 0.0f64;
+                for child in children {
+                    let h = layout_composition_region_node(child, child_x, inner_y, child_w, depth + 1, boxes);
+                    max_h = max_h.max(h);
+                    child_x += child_w + gap;
+                }
+                content_bottom = inner_y + max_h;
+            }
+            _ => {
+                let mut child_y = inner_y;
+                for child in children {
+                    let h = layout_composition_region_node(child, inner_x, child_y, inner_w, depth + 1, boxes);
+                    child_y += h + gap;
+                }
+                content_bottom = (child_y - gap).max(inner_y);
+            }
+        }
+    }
+    let estimated_height = (content_bottom - cy + pad).max(1.0);
+    let (bx, by, bw, bh) = explicit.unwrap_or((cx, cy, cw, estimated_height));
+    let bh = bh.max(1.0);
+    if !id.is_empty() && node_type != "Page" {
+        boxes.push(RegionNodeBox {
+            id: id.to_owned(),
+            depth,
+            is_leaf: false,
+            x: bx,
+            y: by,
+            width: bw.max(1.0),
+            height: bh,
+        });
+    }
+    bh
+}
+
+fn resolve_composition_region_node(
+    rendered: &Value,
+    region: &AnnotationRegion,
+    allowed_component_ids: Option<&std::collections::HashSet<String>>,
+) -> AppResult<String> {
+    let page_rect = region_node_rect(rendered);
+    let (page_x, page_y, page_w) = page_rect
+        .map(|(x, y, w, _)| (x, y, w.max(40.0)))
+        .unwrap_or((0.0, 0.0, 800.0));
+    let mut boxes = Vec::new();
+    layout_composition_region_node(rendered, page_x, page_y, page_w, 0, &mut boxes);
+    let candidates: Vec<&RegionNodeBox> = boxes
+        .iter()
+        .filter(|b| {
+            b.is_leaf
+                && allowed_component_ids.is_none_or(|ids| ids.contains(&b.id))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Err(AppError::invalid("Composition 中未找到可批注的可编辑节点"));
+    }
+    let (rx, ry, rw, rh) = (region.x, region.y, region.width, region.height);
+    let mut best_overlap: Option<(&RegionNodeBox, f64)> = None;
+    for b in &candidates {
+        let overlap_w = ((b.x + b.width).min(rx + rw) - b.x.max(rx)).max(0.0);
+        let overlap_h = ((b.y + b.height).min(ry + rh) - b.y.max(ry)).max(0.0);
+        let area = overlap_w * overlap_h;
+        if area > 0.0 {
+            let better = match best_overlap {
+                None => true,
+                Some((cur, cur_area)) => {
+                    area > cur_area + 1e-6
+                        || ((area - cur_area).abs() <= 1e-6 && b.depth > cur.depth)
+                }
+            };
+            if better {
+                best_overlap = Some((b, area));
+            }
+        }
+    }
+    if let Some((b, _)) = best_overlap {
+        return Ok(b.id.clone());
+    }
+    // Coordinate fallback: nearest editable node by center distance (never label/first-leaf guess).
+    let rcx = rx + rw / 2.0;
+    let rcy = ry + rh / 2.0;
+    let mut nearest: Option<(&RegionNodeBox, f64)> = None;
+    for b in &candidates {
+        let dx = (b.x + b.width / 2.0) - rcx;
+        let dy = (b.y + b.height / 2.0) - rcy;
+        let dist2 = dx * dx + dy * dy;
+        let better = match nearest {
+            None => true,
+            Some((cur, cur_dist)) => {
+                dist2 < cur_dist - 1e-6
+                    || ((dist2 - cur_dist).abs() <= 1e-6 && b.depth > cur.depth)
+            }
+        };
+        if better {
+            nearest = Some((b, dist2));
+        }
+    }
+    nearest
+        .map(|(b, _)| b.id.clone())
+        .ok_or_else(|| AppError::invalid("Composition 中未找到可批注的可编辑节点"))
+}
+
 pub fn artifact_region_annotations_batch_inner(
     conn: &rusqlite::Connection,
     data_dir: &std::path::Path,
@@ -205,94 +471,68 @@ pub fn artifact_region_annotations_batch_inner(
             return Err(AppError::invalid("区域批注坐标或宽高不合法"));
         }
         let ann_id = repo::new_id();
-        // Bind every region annotation to a real local target (never a whole-document replacement).
-        // Markdown/HTML uses the annotated paragraph line; Composition binds to the first matching node.
-        let target: ArtifactEditTarget = if doc.r#type == ArtifactType::Composition {
-            let parsed: Value = serde_json::from_str(&doc.content)
-                .map_err(|e| AppError::invalid(format!("Composition JSON 无效：{e}")))?;
-            let rendered = if parsed["schemaVersion"] == 2 {
-                crate::artifact_spec::composer::rendered(&parsed)?
-            } else {
-                parsed.get("root").cloned().unwrap_or(Value::Null)
-            };
-            fn first_leaf_id(node: &Value, want: Option<&str>) -> Option<String> {
-                if let Some(id) = node.get("id").and_then(Value::as_str) {
-                    if node.get("type").and_then(Value::as_str) != Some("Page") {
-                        let id_matches = want == Some(id);
-                        let text_matches = want.is_some_and(|label| {
-                            node.get("props")
-                                .map(|p| p.to_string().contains(label))
-                                .unwrap_or(false)
-                                || node
-                                    .get("text")
-                                    .and_then(Value::as_str)
-                                    .is_some_and(|t| t.contains(label))
-                        });
-                        if id_matches || text_matches {
-                            return Some(id.to_owned());
-                        }
-                    }
+        // Bind every region annotation to a real, type-appropriate local target. Unsupported
+        // artifact types are rejected instead of being treated as replaceable Markdown lines.
+        let target: ArtifactEditTarget = match doc.r#type {
+            ArtifactType::Composition => {
+                let parsed: Value = serde_json::from_str(&doc.content)
+                    .map_err(|e| AppError::invalid(format!("Composition JSON 无效：{e}")))?;
+                let is_v2 = parsed.get("schemaVersion").and_then(Value::as_u64) == Some(2);
+                let rendered = if is_v2 {
+                    crate::artifact_spec::composer::rendered(&parsed)?
+                } else {
+                    parsed
+                        .get("root")
+                        .cloned()
+                        .ok_or_else(|| AppError::invalid("Composition 缺少 root 节点"))?
+                };
+                let allowed_components: Option<std::collections::HashSet<String>> = if is_v2 {
+                    Some(
+                        parsed
+                            .get("components")
+                            .and_then(Value::as_object)
+                            .map(|pool| pool.keys().cloned().collect())
+                            .unwrap_or_default(),
+                    )
+                } else {
+                    None
+                };
+                let node_id = resolve_composition_region_node(
+                    &rendered,
+                    &item.region,
+                    allowed_components.as_ref(),
+                )?;
+                ArtifactEditTarget {
+                    kind: ArtifactTargetKind::CompositionNode,
+                    node_id: Some(node_id),
+                    start_line: None,
+                    end_line: None,
+                    paragraph_index: None,
+                    occurrence: None,
+                    heading_path: Vec::new(),
+                    preview_text: item.region.label.clone(),
                 }
-                if let Some(children) = node.get("children").and_then(Value::as_array) {
-                    for child in children {
-                        if let Some(id) = first_leaf_id(child, want) {
-                            return Some(id);
-                        }
-                    }
-                }
-                None
             }
-            fn first_leaf_any(node: &Value) -> Option<String> {
-                if let Some(id) = node.get("id").and_then(Value::as_str) {
-                    if node.get("type").and_then(Value::as_str) != Some("Page")
-                        && node
-                            .get("children")
-                            .and_then(Value::as_array)
-                            .is_none_or(|arr| arr.is_empty())
-                    {
-                        return Some(id.to_owned());
-                    }
+            ArtifactType::Markdown | ArtifactType::Html => {
+                let line_count = doc.content.lines().count().max(1) as u32;
+                let line = (((item.region.y.max(0.0) / 24.0).floor() as u32).saturating_add(1))
+                    .clamp(1, line_count);
+                ArtifactEditTarget {
+                    kind: ArtifactTargetKind::MarkdownParagraph,
+                    node_id: None,
+                    start_line: Some(line),
+                    end_line: Some(line),
+                    paragraph_index: None,
+                    occurrence: None,
+                    heading_path: Vec::new(),
+                    preview_text: item.region.label.clone(),
                 }
-                if let Some(children) = node.get("children").and_then(Value::as_array) {
-                    for child in children {
-                        if let Some(id) = first_leaf_any(child) {
-                            return Some(id);
-                        }
-                    }
-                }
-                None
             }
-            let node_id = first_leaf_id(&rendered, item.region.label.as_deref())
-                .or_else(|| first_leaf_any(&rendered))
-                .or_else(|| {
-                    rendered
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned)
-                })
-                .ok_or_else(|| AppError::invalid("Composition 中未找到可批注的节点"))?;
-            ArtifactEditTarget {
-                kind: ArtifactTargetKind::CompositionNode,
-                node_id: Some(node_id),
-                start_line: None,
-                end_line: None,
-                paragraph_index: None,
-                occurrence: None,
-                heading_path: Vec::new(),
-                preview_text: item.region.label.clone(),
-            }
-        } else {
-            let line_count = doc.content.lines().count().max(1) as u32;
-            let line = ((item.region.y.max(0.0) as u32 / 24) + 1).clamp(1, line_count);
-            ArtifactEditTarget {
-                kind: ArtifactTargetKind::MarkdownParagraph,
-                node_id: None,
-                start_line: Some(line),
-                end_line: Some(line),
-                paragraph_index: None,
-                occurrence: None,
-                heading_path: Vec::new(),
-                preview_text: item.region.label.clone(),
+            other => {
+                return Err(AppError::invalid(format!(
+                    "{} 作品不支持区域批注（仅支持 Markdown、HTML 与 Composition 的可定位区域）",
+                    other
+                )));
             }
         };
         let spec = repo::artifact::target_to_patch_spec(&target)?;
@@ -1177,6 +1417,163 @@ mod tests {
         assert_eq!(v3.version_number, 3);
         assert!(v3.content.contains("\"size\": \"base\""));
         assert!(resolve_visual_patch_assets(&conn, &dir, &conv.id, "missing-asset").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn q02r5_07_region_annotations_map_by_artifact_type_and_reject_unsupported() {
+        let conn = repo::test_conn();
+        let dir = temp_dir("c03-region-types");
+        let conv = repo::conversation::create(&conn, "C03 types").unwrap();
+        let make_doc = |ty: ArtifactType, content: &str| {
+            repo::artifact::create(
+                &conn,
+                &dir,
+                &conv.id,
+                ty,
+                "Doc",
+                content,
+                None,
+                "user",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let draft = |x: f64, y: f64, w: f64, h: f64, label: Option<&str>, fragment: Option<&str>| {
+            RegionAnnotationDraft {
+                region: AnnotationRegion {
+                    x,
+                    y,
+                    width: w,
+                    height: h,
+                    label: label.map(str::to_owned),
+                },
+                note: "按区域修订".into(),
+                proposed_fragment: fragment.map(str::to_owned),
+            }
+        };
+
+        // Markdown/HTML keep paragraph-line mapping (y=24 -> line 2).
+        let md = make_doc(ArtifactType::Markdown, "first line\nsecond line\nthird line\n");
+        let md_created = artifact_region_annotations_batch_inner(
+            &conn,
+            &dir,
+            &conv.id,
+            &md.id,
+            &md.version_id,
+            vec![draft(0.0, 24.0, 200.0, 40.0, None, Some("SECOND"))],
+        )
+        .unwrap();
+        let md_prop = repo::artifact::proposal_get(&conn, &conv.id, md_created[0].proposal_id.as_deref().unwrap()).unwrap();
+        assert_eq!(md_prop.target.kind, ArtifactTargetKind::MarkdownParagraph);
+        assert_eq!(md_prop.target.start_line, Some(2));
+        assert_eq!(md_prop.target.end_line, Some(2));
+
+        let html = make_doc(ArtifactType::Html, "<h1>Title</h1>\n<p>Body</p>\n");
+        let html_created = artifact_region_annotations_batch_inner(
+            &conn,
+            &dir,
+            &conv.id,
+            &html.id,
+            &html.version_id,
+            vec![draft(0.0, 24.0, 200.0, 40.0, None, Some("<p>Changed</p>"))],
+        )
+        .unwrap();
+        let html_prop = repo::artifact::proposal_get(&conn, &conv.id, html_created[0].proposal_id.as_deref().unwrap()).unwrap();
+        assert_eq!(html_prop.target.kind, ArtifactTargetKind::MarkdownParagraph);
+        assert_eq!(html_prop.target.start_line, Some(2));
+
+        // Composition v2 maps region coordinates to the real rendered leaf node (explicit rect),
+        // ignoring a misleading label and never falling back to the first leaf.
+        let comp_content = r#"{
+          "schemaVersion": 2,
+          "components": {
+            "01950000-0000-7000-8000-000000000001": {"name": "First", "type": "Text", "props": {"text": "First block", "rect": {"x": 0, "y": 0, "width": 200, "height": 100}}},
+            "01950000-0000-7000-8000-000000000002": {"name": "Second", "type": "Text", "props": {"text": "Second block", "rect": {"x": 400, "y": 300, "width": 200, "height": 100}}}
+          },
+          "layout": {"id": "page", "type": "Page", "children": [
+            {"ref": "01950000-0000-7000-8000-000000000001"},
+            {"ref": "01950000-0000-7000-8000-000000000002"}
+          ]},
+          "tray": []
+        }"#;
+        let comp = make_doc(ArtifactType::Composition, comp_content);
+        let comp_created = artifact_region_annotations_batch_inner(
+            &conn,
+            &dir,
+            &conv.id,
+            &comp.id,
+            &comp.version_id,
+            vec![draft(420.0, 320.0, 30.0, 30.0, Some("First"), None)],
+        )
+        .unwrap();
+        let comp_prop = repo::artifact::proposal_get(&conn, &conv.id, comp_created[0].proposal_id.as_deref().unwrap()).unwrap();
+        assert_eq!(comp_prop.target.kind, ArtifactTargetKind::CompositionNode);
+        assert_eq!(
+            comp_prop.target.node_id.as_deref(),
+            Some("01950000-0000-7000-8000-000000000002")
+        );
+
+        // Nearest-node coordinate fallback (region far from both boxes resolves to closest node).
+        let comp_near = artifact_region_annotations_batch_inner(
+            &conn,
+            &dir,
+            &conv.id,
+            &comp.id,
+            &comp.version_id,
+            vec![draft(-500.0, -500.0, 20.0, 20.0, Some("Second"), None)],
+        )
+        .unwrap();
+        let near_prop = repo::artifact::proposal_get(&conn, &conv.id, comp_near[0].proposal_id.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            near_prop.target.node_id.as_deref(),
+            Some("01950000-0000-7000-8000-000000000001")
+        );
+
+        // Unsupported artifact types must be rejected without creating proposals/annotations.
+        let custom_type: ArtifactType = "custom:note".parse().unwrap();
+        let unsupported: Vec<(ArtifactType, &str)> = vec![
+            (ArtifactType::Code, "fn main() {}"),
+            (ArtifactType::Svg, r##"<svg xmlns="http://www.w3.org/2000/svg"><rect width="4" height="4"/></svg>"##),
+            (
+                ArtifactType::Chart,
+                r#"{"schemaVersion":1,"kind":"bar","categories":["A"],"series":[{"name":"S","values":[1]}]}"#,
+            ),
+            (ArtifactType::Sheet, r#"{"rows":[]}"#),
+            (ArtifactType::Slides, r#"{"pages":[]}"#),
+            (ArtifactType::Image, r#"{"assetId":"a1"}"#),
+            (custom_type, r#"{"title":"x"}"#),
+        ];
+        let before_props: i64 = conn
+            .query_row("SELECT COUNT(*) FROM artifact_edit_proposals", [], |r| r.get(0))
+            .unwrap();
+        let before_anns: i64 = conn
+            .query_row("SELECT COUNT(*) FROM artifact_region_annotations", [], |r| r.get(0))
+            .unwrap();
+        for (ty, content) in unsupported {
+            let doc = make_doc(ty, content);
+            let res = artifact_region_annotations_batch_inner(
+                &conn,
+                &dir,
+                &conv.id,
+                &doc.id,
+                &doc.version_id,
+                vec![draft(10.0, 10.0, 50.0, 20.0, None, Some("corrupting text"))],
+            );
+            let err = res.expect_err("unsupported artifact type must reject region annotation");
+            assert!(err.message.contains("不支持区域批注"), "unexpected error: {}", err.message);
+        }
+        let after_props: i64 = conn
+            .query_row("SELECT COUNT(*) FROM artifact_edit_proposals", [], |r| r.get(0))
+            .unwrap();
+        let after_anns: i64 = conn
+            .query_row("SELECT COUNT(*) FROM artifact_region_annotations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(before_props, after_props);
+        assert_eq!(before_anns, after_anns);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

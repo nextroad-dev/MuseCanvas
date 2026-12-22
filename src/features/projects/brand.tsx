@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { PaletteIcon, SparkleIcon, WarningCircleIcon } from '@/components/icons/muse'
 import { buttonClass, inputClass } from '@/components/ui/button'
 import { iconSize } from '@/components/ui/size'
@@ -141,7 +141,7 @@ export function buildBrandAppliedContent(
 export function ProjectBrandPanel({ projectId, projectName }: ProjectBrandPanelProps) {
   const [profile, setProfile] = useState<ProjectBrandProfile | null>(null)
   const [primaryHex, setPrimaryHex] = useState('')
-  const [fontInput, setFontInput] = useState('Google Sans, Noto Sans SC')
+  const [fontInput, setFontInput] = useState('')
   const [boundAssetIds, setBoundAssetIds] = useState<string[]>([])
   const [projectAssets, setProjectAssets] = useState<ProjectAssetBinding[]>([])
   const [projectArtifacts, setProjectArtifacts] = useState<LibraryArtifactItem[]>([])
@@ -153,33 +153,84 @@ export function ProjectBrandPanel({ projectId, projectName }: ProjectBrandPanelP
   const [saving, setSaving] = useState(false)
   const [applying, setApplying] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const projectIdRef = useRef(projectId)
+  projectIdRef.current = projectId
+  const selectedArtifactIdRef = useRef(selectedArtifactId)
+  selectedArtifactIdRef.current = selectedArtifactId
+  const loadSeqRef = useRef(0)
+  const artifactsSeqRef = useRef(0)
+  const previewSeqRef = useRef(0)
 
+  const refreshProjectArtifacts = useCallback(async (targetProjectId: string) => {
+    const seq = ++artifactsSeqRef.current
+    try {
+      const artifactsRes = await api.libraryListArtifacts({ scope: 'project', projectId: targetProjectId })
+      if (seq !== artifactsSeqRef.current || projectIdRef.current !== targetProjectId) return
+      const artifacts = Array.isArray(artifactsRes) ? artifactsRes : artifactsRes.items
+      setProjectArtifacts(artifacts)
+      setSelectedArtifactId((prev) =>
+        artifacts.some((art) => art.artifactId === prev) ? prev : (artifacts[0]?.artifactId ?? ''),
+      )
+    } catch {
+      // Best-effort artifact list refresh; never clobber unsaved brand inputs on failure.
+    }
+  }, [])
+
+  // Load brand profile/assets/artifacts only when the project changes. Selecting a target
+  // artifact must NOT re-run load() and overwrite unsaved brand inputs.
   const load = useCallback(async () => {
+    const seq = ++loadSeqRef.current
+    const targetProjectId = projectId
     setError(null)
     try {
       const [data, assets, artifactsRes] = await Promise.all([
-        api.projectBrandGet(projectId),
-        api.projectListAssets(projectId).catch(() => [] as ProjectAssetBinding[]),
-        api.libraryListArtifacts({ scope: 'project', projectId }).catch(() => ({ items: [] as LibraryArtifactItem[], total: 0, hasMore: false })),
+        api.projectBrandGet(targetProjectId),
+        api.projectListAssets(targetProjectId).catch(() => [] as ProjectAssetBinding[]),
+        api.libraryListArtifacts({ scope: 'project', projectId: targetProjectId }).catch(() => ({ items: [] as LibraryArtifactItem[], total: 0, hasMore: false })),
       ])
+      if (seq !== loadSeqRef.current || projectIdRef.current !== targetProjectId) return
       const artifacts = Array.isArray(artifactsRes) ? artifactsRes : artifactsRes.items
       setProfile(data)
       setBoundAssetIds(data.assetIds ?? [])
       setProjectAssets(assets)
       setProjectArtifacts(artifacts)
-      if (artifacts.length > 0 && !selectedArtifactId) {
-        setSelectedArtifactId(artifacts[0].artifactId)
-      }
+      setSelectedArtifactId((prev) =>
+        artifacts.some((art) => art.artifactId === prev) ? prev : (artifacts[0]?.artifactId ?? ''),
+      )
       const p = typeof data.palette.primary === 'string' ? data.palette.primary : ''
       setPrimaryHex(p)
-      if (data.fontRefs.length > 0) setFontInput(data.fontRefs.join(', '))
+      // Unconditionally backfill the persisted font stack (empty when unset) so the previous
+      // project's or the default font value is never silently saved.
+      setFontInput(data.fontRefs.join(', '))
     } catch (e) {
-      setError(e instanceof Error ? e.message : '加载项目品牌规范失败')
+      if (seq === loadSeqRef.current && projectIdRef.current === targetProjectId) {
+        setError(e instanceof Error ? e.message : '加载项目品牌规范失败')
+      }
     }
-  }, [projectId, selectedArtifactId])
+  }, [projectId])
 
   useEffect(() => {
+    loadSeqRef.current += 1
+    previewSeqRef.current += 1
+    artifactsSeqRef.current += 1
+    setProfile(null)
+    setPrimaryHex('')
+    setFontInput('')
+    setBoundAssetIds([])
+    setProjectAssets([])
+    setProjectArtifacts([])
+    setSelectedArtifactId('')
+    setDiffPreview(null)
+    setVisualDiff(null)
+    setVisualDiffBinding(null)
+    setApplyNotice(null)
+    setError(null)
     void load()
+    return () => {
+      loadSeqRef.current += 1
+      previewSeqRef.current += 1
+      artifactsSeqRef.current += 1
+    }
   }, [load])
 
   const parsedFonts = useMemo(
@@ -192,43 +243,68 @@ export function ProjectBrandPanel({ projectId, projectName }: ProjectBrandPanelP
   )
 
   const handlePreviewDiff = async () => {
+    const seq = ++previewSeqRef.current
+    const targetProjectId = projectId
+    const targetArtifactId = selectedArtifactId
     setError(null)
     setApplyNotice(null)
     try {
       const nextPalette = { ...(profile?.palette ?? {}), primary: primaryHex }
       const preview = await api.projectBrandPreviewDiff(
-        projectId,
+        targetProjectId,
         nextPalette,
         parsedFonts,
         boundAssetIds,
       )
+      if (
+        seq !== previewSeqRef.current ||
+        projectIdRef.current !== targetProjectId ||
+        selectedArtifactIdRef.current !== targetArtifactId
+      ) {
+        return
+      }
       setDiffPreview(preview)
-      if (selectedArtifactId) {
-        const doc = await api.artifactRead(selectedArtifactId)
+      if (targetArtifactId) {
+        const doc = await api.artifactRead(targetArtifactId)
+        if (
+          seq !== previewSeqRef.current ||
+          projectIdRef.current !== targetProjectId ||
+          selectedArtifactIdRef.current !== targetArtifactId
+        ) {
+          return
+        }
         setVisualDiff(
           buildBrandAppliedContent(doc.content, doc.type, nextPalette, parsedFonts, boundAssetIds),
         )
-        setVisualDiffBinding({ projectId, artifactId: doc.id, versionId: doc.versionId })
+        setVisualDiffBinding({ projectId: targetProjectId, artifactId: doc.id, versionId: doc.versionId })
       } else {
         setVisualDiff(null)
         setVisualDiffBinding(null)
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : '生成品牌差异预览失败')
+      if (seq === previewSeqRef.current && projectIdRef.current === targetProjectId) {
+        setError(e instanceof Error ? e.message : '生成品牌差异预览失败')
+      }
     }
   }
 
   const handleApplyToArtifact = async () => {
-    if (!selectedArtifactId || !visualDiff || !visualDiffBinding) return
+    if (!selectedArtifactId || !visualDiff || !visualDiffBinding || applying) return
+    const targetProjectId = projectId
+    const targetArtifactId = selectedArtifactId
+    const binding = visualDiffBinding
+    const preview = visualDiff
     setApplying(true)
     setError(null)
     try {
-      const doc = await api.artifactRead(selectedArtifactId)
+      const doc = await api.artifactRead(targetArtifactId)
       if (
-        visualDiffBinding.projectId !== projectId ||
-        doc.id !== selectedArtifactId ||
-        doc.id !== visualDiffBinding.artifactId ||
-        doc.versionId !== visualDiffBinding.versionId
+        projectIdRef.current !== targetProjectId ||
+        selectedArtifactIdRef.current !== targetArtifactId ||
+        binding.projectId !== targetProjectId ||
+        doc.id !== targetArtifactId ||
+        doc.id !== binding.artifactId ||
+        doc.versionId !== binding.versionId
       ) {
         setVisualDiff(null)
         setVisualDiffBinding(null)
@@ -237,33 +313,51 @@ export function ProjectBrandPanel({ projectId, projectName }: ProjectBrandPanelP
       const updated = await api.artifactUpdate(
         doc.id,
         doc.versionId,
-        visualDiff.appliedContent,
+        preview.appliedContent,
         doc.title,
         `应用项目「${projectName}」品牌规范`,
       )
+      if (projectIdRef.current !== targetProjectId) return
+      // Applied content is now a real new version: clear the stale preview binding so the same
+      // old version cannot be applied twice and the preview does not linger.
+      previewSeqRef.current += 1
+      setVisualDiff(null)
+      setVisualDiffBinding(null)
+      setDiffPreview(null)
       setApplyNotice(`已将品牌规范应用到「${updated.title}」并生成新版本 v${updated.versionNumber}`)
+      void refreshProjectArtifacts(targetProjectId)
     } catch (e) {
-      setError(e instanceof Error ? e.message : '应用品牌规范到作品失败')
+      if (projectIdRef.current === targetProjectId) {
+        setError(e instanceof Error ? e.message : '应用品牌规范到作品失败')
+      }
     } finally {
       setApplying(false)
     }
   }
 
   const handleSave = async () => {
+    if (saving) return
+    const targetProjectId = projectId
     setSaving(true)
     setError(null)
     try {
       const saved = await api.projectBrandSave(
-        projectId,
+        targetProjectId,
         { ...(profile?.palette ?? {}), primary: primaryHex },
         parsedFonts,
         boundAssetIds,
       )
+      if (projectIdRef.current !== targetProjectId) return
+      previewSeqRef.current += 1
       setProfile(saved)
       setDiffPreview(null)
+      setVisualDiff(null)
+      setVisualDiffBinding(null)
       setApplyNotice('项目品牌规范已保存，引用中的品牌资源已受防误删保护')
     } catch (e) {
-      setError(e instanceof Error ? e.message : '保存项目品牌规范失败')
+      if (projectIdRef.current === targetProjectId) {
+        setError(e instanceof Error ? e.message : '保存项目品牌规范失败')
+      }
     } finally {
       setSaving(false)
     }
@@ -347,9 +441,11 @@ export function ProjectBrandPanel({ projectId, projectName }: ProjectBrandPanelP
             aria-label="品牌应用目标作品"
             value={selectedArtifactId}
             onChange={(e) => {
+              previewSeqRef.current += 1
               setSelectedArtifactId(e.target.value)
               setVisualDiff(null)
               setVisualDiffBinding(null)
+              setDiffPreview(null)
               setApplyNotice(null)
             }}
             className={inputClass}

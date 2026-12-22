@@ -1071,8 +1071,25 @@ pub fn apply_visual_patch_with_assets(
     if let Some(root) = root_val.get("root") {
         collect_locked_inline(root, &mut locked_ids);
     }
-    // Composition schemaVersion 2 stores editable leaves in the flat `components` pool.
+    // Composition schemaVersion 2 stores editable leaves in the flat `components` pool and
+    // containers (Page/Section/Grid/Stack) in the `layout` tree. A visual patch may target either
+    // an editable leaf component or a layout container, and must write schema-valid fields.
     if root_val.get("schemaVersion").and_then(Value::as_u64) == Some(2) {
+        fn find_layout_container_mut<'a>(node: &'a mut Value, target_id: &str) -> Option<&'a mut Value> {
+            if node.get("ref").is_none()
+                && node.get("id").and_then(Value::as_str) == Some(target_id)
+            {
+                return Some(node);
+            }
+            if let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) {
+                for child in children {
+                    if let Some(found) = find_layout_container_mut(child, target_id) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
         let rendered = crate::artifact_spec::composer::rendered(&root_val)?;
         collect_locked_inline(&rendered, &mut locked_ids);
         let mut matched_v2 = 0usize;
@@ -1082,75 +1099,149 @@ pub fn apply_visual_patch_with_assets(
                     "节点「{node_id}」已锁定，禁止应用可视化样式或图片补丁"
                 )));
             }
-            let Some(component) = root_val
+            let component_opt = root_val
                 .get_mut("components")
                 .and_then(Value::as_object_mut)
-                .and_then(|pool| pool.get_mut(node_id))
+                .and_then(|pool| pool.get_mut(node_id));
+            if let Some(component) = component_opt {
+                let node_type = component
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let Some(props) = component.get_mut("props").and_then(Value::as_object_mut) else {
+                    return Err(AppError::invalid(format!("v2 组件 {node_id} 缺少 props")));
+                };
+                if let Some(new_text) = patch.text.as_deref() {
+                    match node_type.as_str() {
+                        "Heading" | "Text" | "Callout" | "Quote" | "Badge" => {
+                            props.insert("text".into(), Value::String(new_text.to_owned()));
+                        }
+                        // Markdown schema only allows `content`; writing `text` fails validation.
+                        "Markdown" => {
+                            props.insert("content".into(), Value::String(new_text.to_owned()));
+                        }
+                        _ => {
+                            return Err(AppError::invalid(format!(
+                                "v2 节点 {node_id}（{node_type}）不支持文本替换补丁"
+                            )));
+                        }
+                    }
+                }
+                if let Some(smap) = style_map {
+                    let mut applied_style = 0usize;
+                    for (k, v) in smap {
+                        let allowed_for_node = matches!(
+                            (node_type.as_str(), k.as_str()),
+                            ("Text", "tone" | "size")
+                                | ("Heading", "level")
+                                | ("Callout" | "Badge" | "Progress", "tone")
+                                | ("Icon", "size" | "tone")
+                        );
+                        if allowed_for_node {
+                            if node_type == "Text" && k == "size" && v.as_str() == Some("md") {
+                                props.insert("size".into(), Value::String("base".into()));
+                            } else {
+                                props.insert(k.clone(), v.clone());
+                            }
+                            applied_style += 1;
+                        }
+                    }
+                    if !smap.is_empty() && applied_style == 0 {
+                        return Err(AppError::invalid(format!(
+                            "v2 节点 {node_id}（{node_type}）不支持所选样式属性"
+                        )));
+                    }
+                }
+                if let Some(aid) = patch.asset_id.as_deref() {
+                    match node_type.as_str() {
+                        "Svg" => {
+                            if let Some(svg) = asset_svg {
+                                props.insert("content".into(), Value::String(svg.to_owned()));
+                            }
+                            props.insert("title".into(), Value::String(format!("图片 {aid}")));
+                        }
+                        "Markdown" => {
+                            let existing = props
+                                .get("content")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned();
+                            let url = asset_data_url
+                                .map(ToOwned::to_owned)
+                                .unwrap_or_else(|| format!("asset://{aid}"));
+                            props.insert(
+                                "content".into(),
+                                Value::String(format!("{existing}\n![asset]({url})")),
+                            );
+                        }
+                        _ => {
+                            return Err(AppError::invalid(format!(
+                                "v2 节点 {node_id}（{node_type}）不支持图片资源补丁"
+                            )));
+                        }
+                    }
+                }
+                matched_v2 += 1;
+                continue;
+            }
+            // Containers (Page/Section/Grid/Stack) live in the layout tree, not in `components`.
+            let Some(container) = root_val
+                .get_mut("layout")
+                .and_then(|layout| find_layout_container_mut(layout, node_id))
             else {
                 return Err(AppError::not_found(format!(
-                    "未找到可编辑的 v2 组件节点 {node_id}"
+                    "未找到可编辑的 v2 组件或容器节点 {node_id}"
                 )));
             };
-            let node_type = component
+            let node_type = container
                 .get("type")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            let Some(props) = component.get_mut("props").and_then(Value::as_object_mut) else {
-                return Err(AppError::invalid(format!("v2 组件 {node_id} 缺少 props")));
-            };
-            if let Some(new_text) = patch.text.as_deref() {
-                match node_type.as_str() {
-                    "Heading" | "Text" | "Callout" | "Quote" | "Badge" | "Markdown" => {
-                        props.insert("text".into(), Value::String(new_text.to_owned()));
-                    }
-                    _ => {}
-                }
+            if !matches!(node_type.as_str(), "Page" | "Section" | "Grid" | "Stack") {
+                return Err(AppError::not_found(format!(
+                    "未找到可编辑的 v2 组件或容器节点 {node_id}"
+                )));
             }
             if let Some(smap) = style_map {
+                let mut applied_style = 0usize;
                 for (k, v) in smap {
-                    let allowed_for_node = matches!(
+                    let allowed_for_container = matches!(
                         (node_type.as_str(), k.as_str()),
-                        ("Text", "tone" | "size")
-                            | ("Heading", "level")
-                            | ("Callout" | "Badge" | "Progress", "tone")
-                            | ("Icon", "size" | "tone")
-                            | ("Grid", "columns" | "gap")
-                            | ("Stack", "direction" | "gap" | "align")
+                        ("Grid", "columns" | "gap") | ("Stack", "direction" | "gap" | "align")
                     );
-                    if allowed_for_node {
-                        if node_type == "Text" && k == "size" && v.as_str() == Some("md") {
-                            props.insert("size".into(), Value::String("base".into()));
-                        } else {
-                            props.insert(k.clone(), v.clone());
+                    if allowed_for_container {
+                        if let Some(obj) = container.as_object_mut() {
+                            obj.insert(k.clone(), v.clone());
                         }
+                        applied_style += 1;
+                    }
+                }
+                if !smap.is_empty() && applied_style == 0 {
+                    return Err(AppError::invalid(format!(
+                        "v2 容器 {node_id}（{node_type}）不支持所选样式属性"
+                    )));
+                }
+            }
+            if let Some(new_text) = patch.text.as_deref() {
+                match node_type.as_str() {
+                    "Page" | "Section" => {
+                        if let Some(obj) = container.as_object_mut() {
+                            obj.insert("title".into(), Value::String(new_text.to_owned()));
+                        }
+                    }
+                    _ => {
+                        return Err(AppError::invalid(format!(
+                            "v2 容器 {node_id}（{node_type}）不支持文本替换补丁"
+                        )));
                     }
                 }
             }
-            if let Some(aid) = patch.asset_id.as_deref() {
-                match node_type.as_str() {
-                    "Svg" => {
-                        if let Some(svg) = asset_svg {
-                            props.insert("content".into(), Value::String(svg.to_owned()));
-                        }
-                        props.insert("title".into(), Value::String(format!("图片 {aid}")));
-                    }
-                    "Markdown" => {
-                        let existing = props
-                            .get("content")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned();
-                        let url = asset_data_url
-                            .map(ToOwned::to_owned)
-                            .unwrap_or_else(|| format!("asset://{aid}"));
-                        props.insert(
-                            "content".into(),
-                            Value::String(format!("{existing}\n![asset]({url})")),
-                        );
-                    }
-                    _ => {}
-                }
+            if patch.asset_id.is_some() {
+                return Err(AppError::invalid(format!(
+                    "v2 容器 {node_id}（{node_type}）不支持图片资源补丁"
+                )));
             }
             matched_v2 += 1;
         }
@@ -1424,6 +1515,86 @@ mod c01 {
             asset_id: None,
         };
         assert!(apply_visual_patch(doc, &bad_patch).is_err());
+    }
+
+    #[test]
+    fn q02r5_07_v2_visual_patch_writes_markdown_content_and_resolves_layout_grid_stack_targets() {
+        let doc = r#"{
+          "schemaVersion": 2,
+          "components": {
+            "01950000-0000-7000-8000-000000000001": {"name": "Intro", "type": "Markdown", "props": {"content": "Old"}},
+            "01950000-0000-7000-8000-000000000002": {"name": "CellA", "type": "Text", "props": {"text": "A"}},
+            "01950000-0000-7000-8000-000000000003": {"name": "CellB", "type": "Text", "props": {"text": "B"}}
+          },
+          "layout": {
+            "id": "page", "type": "Page", "children": [
+              {"id": "main-grid", "type": "Grid", "columns": 2, "gap": "md", "children": [{"ref": "01950000-0000-7000-8000-000000000002"}]},
+              {"id": "main-stack", "type": "Stack", "direction": "vertical", "gap": "md", "children": [{"ref": "01950000-0000-7000-8000-000000000003"}, {"ref": "01950000-0000-7000-8000-000000000001"}]}
+            ]
+          },
+          "tray": []
+        }"#;
+        validate_composition_json(doc).unwrap();
+
+        // Markdown must be patched via `props.content` (the schema rejects `props.text`).
+        let md_patch = crate::contract::CompositionVisualPatch {
+            node_ids: vec!["01950000-0000-7000-8000-000000000001".into()],
+            text: Some("New Markdown".into()),
+            style_patch: None,
+            asset_id: None,
+        };
+        let after_md = apply_visual_patch(doc, &md_patch).unwrap();
+        let parsed: Value = serde_json::from_str(&after_md).unwrap();
+        assert_eq!(
+            parsed["components"]["01950000-0000-7000-8000-000000000001"]["props"]["content"],
+            "New Markdown"
+        );
+        assert!(parsed["components"]["01950000-0000-7000-8000-000000000001"]["props"]
+            .get("text")
+            .is_none());
+        validate_composition_json(&after_md).unwrap();
+
+        // Grid/Stack are layout containers (not in `components`), yet style targets must resolve.
+        let grid_patch = crate::contract::CompositionVisualPatch {
+            node_ids: vec!["main-grid".into()],
+            text: None,
+            style_patch: Some(serde_json::json!({"columns": 3, "gap": "lg"})),
+            asset_id: None,
+        };
+        let after_grid = apply_visual_patch(&after_md, &grid_patch).unwrap();
+        let parsed: Value = serde_json::from_str(&after_grid).unwrap();
+        assert_eq!(parsed["layout"]["children"][0]["columns"], 3);
+        assert_eq!(parsed["layout"]["children"][0]["gap"], "lg");
+        validate_composition_json(&after_grid).unwrap();
+
+        let stack_patch = crate::contract::CompositionVisualPatch {
+            node_ids: vec!["main-stack".into()],
+            text: None,
+            style_patch: Some(serde_json::json!({"direction": "horizontal", "gap": "sm", "align": "center"})),
+            asset_id: None,
+        };
+        let after_stack = apply_visual_patch(&after_grid, &stack_patch).unwrap();
+        let parsed: Value = serde_json::from_str(&after_stack).unwrap();
+        assert_eq!(parsed["layout"]["children"][1]["direction"], "horizontal");
+        assert_eq!(parsed["layout"]["children"][1]["gap"], "sm");
+        assert_eq!(parsed["layout"]["children"][1]["align"], "center");
+        validate_composition_json(&after_stack).unwrap();
+
+        // Invalid/unapplicable targets are rejected clearly instead of silently no-oping.
+        let unknown_patch = crate::contract::CompositionVisualPatch {
+            node_ids: vec!["missing-node".into()],
+            text: Some("x".into()),
+            style_patch: None,
+            asset_id: None,
+        };
+        assert!(apply_visual_patch(doc, &unknown_patch).is_err());
+        let unsupported_asset = crate::contract::CompositionVisualPatch {
+            node_ids: vec!["01950000-0000-7000-8000-000000000002".into()],
+            text: None,
+            style_patch: None,
+            asset_id: Some("asset-1".into()),
+        };
+        assert!(apply_visual_patch(doc, &unsupported_asset).is_err());
     }
 
     #[test]

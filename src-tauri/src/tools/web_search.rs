@@ -539,6 +539,13 @@ impl SearchProvider for HttpSearchProvider {
         if cancel.is_cancelled() {
             return Err(AppError::invalid("web search cancelled"));
         }
+        crate::commands::settings::ensure_outbound_allowed_shared(
+            None,
+            self.endpoint.as_str(),
+            "search",
+            None,
+            None,
+        )?;
         let key = self.read_key()?;
         let label = kind_display_name(self.kind);
         let (builder, depth, unsupported_filters) = self.build_request(&key, query);
@@ -662,34 +669,143 @@ pub async fn execute_with_provider(
     arguments: Value,
     cancel: CancellationToken,
 ) -> AppResult<ToolOutput> {
-    if crate::runtime::is_strict_offline_active() {
-        return Err(AppError::new(
-            ErrorKind::Network,
-            "严格离线模式已开启，已阻止外部网络检索",
-        ));
+    execute_with_provider_inner(provider, arguments, cancel, None, None, None).await
+}
+
+pub(crate) async fn execute_with_provider_inner(
+    provider: &dyn SearchProvider,
+    arguments: Value,
+    cancel: CancellationToken,
+    db: Option<&Arc<std::sync::Mutex<rusqlite::Connection>>>,
+    conversation_id: Option<&str>,
+    request_id: Option<&str>,
+) -> AppResult<ToolOutput> {
+    let destination = {
+        let endpoint = provider.endpoint_url();
+        if endpoint.trim().is_empty() {
+            provider.display_name().to_owned()
+        } else {
+            endpoint.to_owned()
+        }
+    };
+    if cancel.is_cancelled() {
+        crate::commands::settings::record_outbound_audit_shared(
+            db,
+            &destination,
+            "search",
+            0,
+            "cancelled",
+            conversation_id,
+            request_id,
+        );
+        return Err(AppError::invalid("web search cancelled"));
     }
-    let args: SearchArgs = serde_json::from_value(arguments)
-        .map_err(|_| AppError::invalid("web search arguments are invalid"))?;
-    let query = SearchQuery::with_options(
+    // Check both the SQLite strict-offline setting and process atomic before any provider call.
+    crate::commands::settings::ensure_outbound_allowed_shared(
+        db,
+        &destination,
+        "search",
+        conversation_id,
+        request_id,
+    )?;
+    let args: SearchArgs = match serde_json::from_value(arguments) {
+        Ok(args) => args,
+        Err(_) => {
+            crate::commands::settings::record_outbound_audit_shared(
+                db,
+                &destination,
+                "search",
+                0,
+                "error",
+                conversation_id,
+                request_id,
+            );
+            return Err(AppError::invalid("web search arguments are invalid"));
+        }
+    };
+    let query = match SearchQuery::with_options(
         &args.query,
         args.language.as_deref(),
         args.time_range.as_deref(),
         args.max_results.map(usize::from),
         args.strict_language_filter.unwrap_or(false),
-    )?;
-    let result = provider.search(&query, cancel).await?;
+    ) {
+        Ok(query) => query,
+        Err(err) => {
+            crate::commands::settings::record_outbound_audit_shared(
+                db,
+                &destination,
+                "search",
+                0,
+                "error",
+                conversation_id,
+                request_id,
+            );
+            return Err(err);
+        }
+    };
+    let result = match provider.search(&query, cancel.clone()).await {
+        Ok(result) => result,
+        Err(err) => {
+            if !err.message.contains("严格离线") {
+                let outcome = if cancel.is_cancelled() { "cancelled" } else { "error" };
+                crate::commands::settings::record_outbound_audit_shared(
+                    db,
+                    &destination,
+                    "search",
+                    0,
+                    outcome,
+                    conversation_id,
+                    request_id,
+                );
+            }
+            return Err(err);
+        }
+    };
     let source_count = result.sources.len();
     let label = result
         .provider_name
         .as_deref()
         .unwrap_or_else(|| provider.display_name());
-    let content = serde_json::to_string(&result)?;
+    let content = match serde_json::to_string(&result) {
+        Ok(content) => content,
+        Err(err) => {
+            crate::commands::settings::record_outbound_audit_shared(
+                db,
+                &destination,
+                "search",
+                0,
+                "error",
+                conversation_id,
+                request_id,
+            );
+            return Err(err.into());
+        }
+    };
     if content.len() > MAX_RESULT_BYTES {
+        crate::commands::settings::record_outbound_audit_shared(
+            db,
+            &destination,
+            "search",
+            content.len() as u64,
+            "error",
+            conversation_id,
+            request_id,
+        );
         return Err(AppError::new(
             ErrorKind::Provider,
             format!("{label} results exceeded the output limit"),
         ));
     }
+    crate::commands::settings::record_outbound_audit_shared(
+        db,
+        &destination,
+        "search",
+        content.len() as u64,
+        "allowed",
+        conversation_id,
+        request_id,
+    );
     Ok(ToolOutput {
         content,
         summary: format!("已通过 {label} 检索到 {source_count} 条来源"),
@@ -760,11 +876,19 @@ impl AgentTool for ExplicitTestWebSearchTool {
 
     async fn execute(
         &self,
-        _context: ToolContext,
+        context: ToolContext,
         arguments: Value,
         cancel: CancellationToken,
     ) -> AppResult<ToolOutput> {
-        execute_with_provider(self.provider.as_ref(), arguments, cancel).await
+        execute_with_provider_inner(
+            self.provider.as_ref(),
+            arguments,
+            cancel,
+            None,
+            Some(&context.conversation_id),
+            Some(&context.request_id),
+        )
+        .await
     }
 }
 
@@ -1391,5 +1515,176 @@ mod tests {
                 .query,
             "question"
         );
+    }
+
+    struct CountingSearchProvider {
+        endpoint: &'static str,
+        result: Result<WebSearchResult, AppError>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl SearchProvider for CountingSearchProvider {
+        fn id(&self) -> &'static str {
+            "counting"
+        }
+        fn display_name(&self) -> &str {
+            "Counting Search"
+        }
+        fn endpoint_url(&self) -> &str {
+            self.endpoint
+        }
+        async fn search(
+            &self,
+            _query: &SearchQuery,
+            _cancel: CancellationToken,
+        ) -> AppResult<WebSearchResult> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match &self.result {
+                Ok(res) => Ok(res.clone()),
+                Err(err) => Err(err.clone()),
+            }
+        }
+    }
+
+    fn sample_search_result() -> WebSearchResult {
+        WebSearchResult {
+            provider: "tavily".into(),
+            search_depth: "basic".into(),
+            retrieved_at: 1_700_000_000_000,
+            sources: vec![WebSearchSource {
+                id: "S1".into(),
+                title: "Result".into(),
+                url: "https://example.com/a".into(),
+                snippet: "snippet".into(),
+                published_at: None,
+                retrieved_at: 1_700_000_000_000,
+                provider_id: None,
+                provider_name: None,
+                snippet_basis: None,
+                supports_facts: None,
+                domain: None,
+                canonical_url: None,
+                warnings: Vec::new(),
+                source_id: None,
+                local_label: None,
+                duplicate_of: None,
+                republication_of: None,
+            }],
+            provider_id: None,
+            provider_name: None,
+            provider_revision: None,
+            query: None,
+            unsupported_filters: Vec::new(),
+        }
+    }
+
+    struct ResetOffline;
+    impl Drop for ResetOffline {
+        fn drop(&mut self) {
+            crate::runtime::set_strict_offline_active(false);
+        }
+    }
+
+    #[tokio::test]
+    async fn web_search_checks_db_offline_and_audits_blocked_allowed_error_cancelled() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _guard = ResetOffline;
+        crate::runtime::set_strict_offline_active(false);
+        let conn = crate::repo::test_conn();
+        let db = Arc::new(std::sync::Mutex::new(conn));
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        // DB says offline while the process atomic is stale-false: must block and audit.
+        {
+            let conn = db.lock().unwrap();
+            crate::repo::settings::set_strict_offline(&conn, true).unwrap();
+        }
+        let provider = CountingSearchProvider {
+            endpoint: "https://api.search.example.test:8443/v1/search",
+            result: Ok(sample_search_result()),
+            calls: calls.clone(),
+        };
+        let err = execute_with_provider_inner(
+            &provider,
+            json!({"query": "offline"}),
+            CancellationToken::new(),
+            Some(&db),
+            Some("conv-1"),
+            Some("req-1"),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("离线"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        {
+            let conn = db.lock().unwrap();
+            let logs = crate::repo::settings::list_outbound_audit(&conn, Some(10)).unwrap();
+            assert_eq!(logs.len(), 1);
+            assert_eq!(logs[0].destination, "api.search.example.test:8443");
+            assert_eq!(logs[0].category, "search");
+            assert_eq!(logs[0].outcome, "blocked_offline");
+            assert_eq!(logs[0].request_id.as_deref(), Some("req-1"));
+            assert_eq!(logs[0].conversation_id.as_deref(), Some("conv-1"));
+            crate::repo::settings::set_strict_offline(&conn, false).unwrap();
+        }
+
+        let out = execute_with_provider_inner(
+            &provider,
+            json!({"query": "online"}),
+            CancellationToken::new(),
+            Some(&db),
+            Some("conv-1"),
+            Some("req-2"),
+        )
+        .await
+        .unwrap();
+        assert!(out.content.len() > 10);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let failing = CountingSearchProvider {
+            endpoint: "https://api.search.example.test:8443/v1/search",
+            result: Err(AppError::new(ErrorKind::Network, "boom")),
+            calls: calls.clone(),
+        };
+        let err = execute_with_provider_inner(
+            &failing,
+            json!({"query": "err"}),
+            CancellationToken::new(),
+            Some(&db),
+            None,
+            Some("req-3"),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("boom"));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let err = execute_with_provider_inner(
+            &provider,
+            json!({"query": "cancel"}),
+            cancelled,
+            Some(&db),
+            None,
+            Some("req-4"),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("cancel"));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let conn = db.lock().unwrap();
+        let logs = crate::repo::settings::list_outbound_audit(&conn, Some(10)).unwrap();
+        let outcomes: Vec<(String, u64, Option<String>)> = logs
+            .into_iter()
+            .map(|l| (l.outcome, l.bytes, l.request_id))
+            .collect();
+        assert!(outcomes.iter().any(|(o, _, r)| o == "blocked_offline" && r.as_deref() == Some("req-1")));
+        assert!(outcomes.iter().any(|(o, b, r)| o == "allowed" && *b > 0 && r.as_deref() == Some("req-2")));
+        assert!(outcomes.iter().any(|(o, b, r)| o == "error" && *b == 0 && r.as_deref() == Some("req-3")));
+        assert!(outcomes.iter().any(|(o, b, r)| o == "cancelled" && *b == 0 && r.as_deref() == Some("req-4")));
     }
 }

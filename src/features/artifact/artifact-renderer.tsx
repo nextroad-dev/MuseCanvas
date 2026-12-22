@@ -10,6 +10,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react
 import { ArrowClockwiseIcon, CodeIcon, PencilSimpleIcon } from '@/components/icons/muse'
 import { buttonClass } from '@/components/ui/button'
 import { iconSize } from '@/components/ui/size'
+import { cn } from '@/lib/cn'
 import { api } from '@/lib/backend'
 import { isTauriDesktop } from '@/lib/desktop'
 import type {
@@ -101,6 +102,119 @@ export interface ArtifactRendererProps {
   onSelectionChange?: (nodeIds: string[]) => void
   onNodeOp?: (op: VisualNodeOperation) => void
   onDocumentUpdated?: (doc: ArtifactDocument) => void
+  /** Trusted outer-layer isolated node list (from backend inspect); enables real overlay sender. */
+  isolatedNodes?: IsolatedNodeSelection[]
+  /** Selects the newly created artifact (import/commit/candidate) and refreshes the list. */
+  onSelectArtifact?: (doc: ArtifactDocument) => void
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/** Structural guard mirroring backend `IsolatedNodeSelection`. */
+export function isIsolatedNodeSelection(value: unknown): value is IsolatedNodeSelection {
+  if (!isRecord(value)) return false
+  if (typeof value.tag !== 'string' || value.tag.trim().length === 0) return false
+  if (typeof value.nodeFingerprint !== 'string' || value.nodeFingerprint.trim().length === 0) return false
+  if (typeof value.dynamicReadonly !== 'boolean') return false
+  if (typeof value.textPreview !== 'string') return false
+  if (value.idAttr !== undefined && value.idAttr !== null && typeof value.idAttr !== 'string') return false
+  const range = value.sourceRange
+  if (!isRecord(range)) return false
+  if (typeof range.start !== 'number' || typeof range.end !== 'number') return false
+  if (!Number.isInteger(range.start) || !Number.isInteger(range.end)) return false
+  if (range.start < 0 || range.end < range.start) return false
+  return true
+}
+
+/**
+ * Validates an outer-layer `muse:isolated-selection` message against the expected
+ * single-use nonce and (when available) the canonical backend-inspected node list.
+ */
+export function parseIsolatedSelectionMessage(
+  data: unknown,
+  expectedNonce: string | null | undefined,
+  canonicalNodes?: readonly IsolatedNodeSelection[],
+): IsolatedNodeSelection | null {
+  if (!expectedNonce || !isRecord(data)) return null
+  if (data.type !== 'muse:isolated-selection') return null
+  if (typeof data.nonce !== 'string' || !verifyOverlayMessageNonce(data.nonce, expectedNonce)) return null
+  if (!isIsolatedNodeSelection(data.selection)) return null
+  if (canonicalNodes) {
+    const incoming = data.selection
+    const canonical = canonicalNodes.find(
+      (node) =>
+        node.nodeFingerprint === incoming.nodeFingerprint &&
+        node.tag === incoming.tag &&
+        node.sourceRange.start === incoming.sourceRange.start &&
+        node.sourceRange.end === incoming.sourceRange.end,
+    )
+    return canonical ?? null
+  }
+  return data.selection
+}
+
+/** Sends a real `muse:isolated-selection` message from the trusted outer overlay layer. */
+export function postIsolatedSelectionMessage(
+  selection: IsolatedNodeSelection,
+  nonce: string,
+  target?: { postMessage: (message: unknown, targetOrigin: string) => void } | null,
+  targetOrigin?: string,
+): void {
+  if (!nonce || !isIsolatedNodeSelection(selection)) return
+  const win = target ?? (typeof window !== 'undefined' ? window : null)
+  if (!win) return
+  const origin =
+    targetOrigin ?? (typeof window !== 'undefined' && window.location ? window.location.origin : '*')
+  win.postMessage({ type: 'muse:isolated-selection', nonce, selection }, origin)
+}
+
+function IsolatedSelectionOverlay({
+  nodes,
+  nonce,
+  selected,
+}: {
+  nodes?: readonly IsolatedNodeSelection[]
+  nonce?: string | null
+  selected?: IsolatedNodeSelection | null
+}) {
+  if (!nonce || !nodes || nodes.length === 0) return null
+  return (
+    <div
+      role="group"
+      aria-label="隔离节点选择覆盖层"
+      data-isolated-overlay="true"
+      className="flex shrink-0 flex-col gap-1 border-b border-border bg-tonal/50 px-3 py-1.5 text-2xs"
+    >
+      <span className="text-muted-foreground">隔离节点覆盖层（点击节点通过一次性 nonce 消息选择）：</span>
+      <div className="flex flex-wrap items-center gap-1">
+        {nodes.map((node) => {
+          const active = selected?.nodeFingerprint === node.nodeFingerprint
+          return (
+            <button
+              key={node.nodeFingerprint}
+              type="button"
+              disabled={node.dynamicReadonly}
+              aria-pressed={active}
+              title={node.textPreview}
+              onClick={() => postIsolatedSelectionMessage(node, nonce)}
+              className={cn(
+                'inline-flex items-center gap-1 rounded-pill border px-2 py-0.5 font-mono text-2xs motion-press',
+                active
+                  ? 'border-accent bg-accent-soft text-accent-strong'
+                  : 'border-border bg-surface text-foreground hover:bg-tonal-hover',
+                node.dynamicReadonly && 'cursor-not-allowed opacity-50',
+              )}
+            >
+              &lt;{node.tag}&gt;{node.idAttr ? `#${node.idAttr}` : ''}
+              {node.dynamicReadonly ? ' (只读)' : ''}
+            </button>
+          )
+        })}
+      </div>
+    </div>
+  )
 }
 
 function PreviewStatusBanner({
@@ -723,6 +837,8 @@ export function ArtifactRenderer({
   onSelectionChange,
   onNodeOp,
   onDocumentUpdated,
+  isolatedNodes,
+  onSelectArtifact,
 }: ArtifactRendererProps) {
   const effectiveAttemptKey = previewAttemptKey ?? `${artifact.id}:${artifact.versionId}`
   const isolatedFingerprint = selectedIsolatedNode?.nodeFingerprint ?? undefined
@@ -731,22 +847,18 @@ export function ArtifactRenderer({
     setOverlayNonceValid(false)
     if (!overlayNonce) return
     const handleMessage = (event: MessageEvent) => {
+      // The real sender is the trusted outer overlay in this same window. Untrusted
+      // preview iframes have an opaque sandboxed origin and must not spoof selections.
       if (event.origin !== window.location.origin) return
-      const data = event.data as
-        | { type?: unknown; nonce?: unknown; selection?: IsolatedNodeSelection }
-        | null
-      if (!data || data.type !== 'muse:isolated-selection' || typeof data.nonce !== 'string') {
-        return
-      }
-      if (!verifyOverlayMessageNonce(data.nonce, overlayNonce)) return
+      if (event.source !== window) return
+      const selection = parseIsolatedSelectionMessage(event.data, overlayNonce, isolatedNodes)
+      if (!selection) return
       setOverlayNonceValid(true)
-      if (data.selection && onSelectIsolatedNode) {
-        onSelectIsolatedNode(data.selection)
-      }
+      onSelectIsolatedNode?.(selection)
     }
     window.addEventListener('message', handleMessage)
     return () => window.removeEventListener('message', handleMessage)
-  }, [overlayNonce, onSelectIsolatedNode])
+  }, [overlayNonce, onSelectIsolatedNode, isolatedNodes])
   const chartParsed = useMemo(
     () => (artifact.type === 'chart' ? parseChartSpec(artifact.content) : null),
     [artifact.type, artifact.content],
@@ -775,6 +887,19 @@ export function ArtifactRenderer({
       originalFragment: artifact.content,
     })
   }
+
+  const withIsolatedOverlay = (body: React.ReactNode) => (
+    <div className="flex h-full min-h-0 flex-col">
+      {onSelectIsolatedNode && (
+        <IsolatedSelectionOverlay
+          nodes={isolatedNodes}
+          nonce={overlayNonce}
+          selected={selectedIsolatedNode}
+        />
+      )}
+      <div className="min-h-0 flex-1 overflow-hidden">{body}</div>
+    </div>
+  )
 
   const withSourcesFooter = (body: React.ReactNode) => (
     <div
@@ -808,42 +933,48 @@ export function ArtifactRenderer({
     case 'html': {
       if (managedPreview) {
         return withSourcesFooter(
-          <ManagedHtmlArtifactPreview
-            key={effectiveAttemptKey}
-            title={artifact.title}
-            attemptKey={effectiveAttemptKey}
-            managedPreview={managedPreview}
-            onRetryPreview={onRetryPreview}
-            onViewSource={onViewSource}
-          />,
+          withIsolatedOverlay(
+            <ManagedHtmlArtifactPreview
+              key={effectiveAttemptKey}
+              title={artifact.title}
+              attemptKey={effectiveAttemptKey}
+              managedPreview={managedPreview}
+              onRetryPreview={onRetryPreview}
+              onViewSource={onViewSource}
+            />,
+          ),
         )
       }
       return withSourcesFooter(
-        <HtmlArtifactPreview
-          key={effectiveAttemptKey}
-          title={artifact.title}
-          html={artifact.content}
-          attemptKey={effectiveAttemptKey}
-          slowThresholdMs={slowThresholdMs}
-          onRetryPreview={onRetryPreview}
-          onViewSource={onViewSource}
-          onPreviewSettled={onPreviewSettled}
-        />,
+        withIsolatedOverlay(
+          <HtmlArtifactPreview
+            key={effectiveAttemptKey}
+            title={artifact.title}
+            html={artifact.content}
+            attemptKey={effectiveAttemptKey}
+            slowThresholdMs={slowThresholdMs}
+            onRetryPreview={onRetryPreview}
+            onViewSource={onViewSource}
+            onPreviewSettled={onPreviewSettled}
+          />,
+        ),
       )
     }
     case 'svg':
       return withSourcesFooter(
-        <SvgArtifactPreview
-          key={effectiveAttemptKey}
-          title={artifact.title}
-          content={artifact.content}
-          attemptKey={effectiveAttemptKey}
-          slowThresholdMs={slowThresholdMs}
-          onRetryPreview={onRetryPreview}
-          onViewSource={onViewSource}
-          onPreviewSettled={onPreviewSettled}
-          managedPreview={managedPreview}
-        />,
+        withIsolatedOverlay(
+          <SvgArtifactPreview
+            key={effectiveAttemptKey}
+            title={artifact.title}
+            content={artifact.content}
+            attemptKey={effectiveAttemptKey}
+            slowThresholdMs={slowThresholdMs}
+            onRetryPreview={onRetryPreview}
+            onViewSource={onViewSource}
+            onPreviewSettled={onPreviewSettled}
+            managedPreview={managedPreview}
+          />,
+        ),
       )
     case 'chart': {
       if (!chartParsed || !chartParsed.ok) {
@@ -863,6 +994,9 @@ export function ArtifactRenderer({
               <LazyEChartsRenderer
                 spec={chartParsed.value}
                 height={360}
+                conversationId={artifact.conversationId}
+                artifactId={artifact.id}
+                refreshKey={artifact.versionId}
                 onReload={() => onDocumentUpdated?.(artifact)}
               />
             </Suspense>
@@ -896,9 +1030,21 @@ export function ArtifactRenderer({
       )
     }
     case 'image':
-      return withSourcesFooter(<ImageArtifactView artifact={artifact} onUpdated={onDocumentUpdated} />)
+      return withSourcesFooter(
+        <ImageArtifactView
+          artifact={artifact}
+          onUpdated={onDocumentUpdated}
+          onSelectArtifact={onSelectArtifact}
+        />,
+      )
     case 'sheet':
-      return withSourcesFooter(<SheetArtifactView artifact={artifact} onUpdated={onDocumentUpdated} />)
+      return withSourcesFooter(
+        <SheetArtifactView
+          artifact={artifact}
+          onUpdated={onDocumentUpdated}
+          onSelectArtifact={onSelectArtifact}
+        />,
+      )
     case 'slides':
       return withSourcesFooter(<SlidesArtifactView artifact={artifact} onUpdated={onDocumentUpdated} />)
     default: {

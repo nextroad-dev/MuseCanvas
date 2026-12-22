@@ -8,7 +8,15 @@ import { createMockApi } from '@/lib/mock-api'
 describe('RE02 · 图片蒙版重绘、扩图、裁剪、放大、抠图与参数复用（行为测试）', () => {
   test('imageCapabilitiesGet 按模型差异准确声明 inpaint/outpaint/crop/upscale/matting 支持情况', async () => {
     const api = createMockApi()
-    const fullCaps = await api.imageCapabilitiesGet(null)
+    // Unknown/missing model ids stay safely restricted to crop/upscale (mirrors Rust).
+    const unknownCaps = await api.imageCapabilitiesGet(null)
+    expect(unknownCaps.inpaint).toBe(false)
+    expect(unknownCaps.outpaint).toBe(false)
+    expect(unknownCaps.matting).toBe(false)
+    expect(unknownCaps.crop).toBe(true)
+    expect(unknownCaps.upscale).toBe(true)
+
+    const fullCaps = await api.imageCapabilitiesGet('gpt-image-1')
     expect(fullCaps.inpaint).toBe(true)
     expect(fullCaps.crop).toBe(true)
     expect(fullCaps.outpaint).toBe(true)
@@ -18,6 +26,7 @@ describe('RE02 · 图片蒙版重绘、扩图、裁剪、放大、抠图与参�
     const basicCaps = await api.imageCapabilitiesGet('basic-image-model')
     expect(basicCaps.inpaint).toBe(false)
     expect(basicCaps.matting).toBe(false)
+    expect(basicCaps.crop).toBe(true)
   })
 
   test('依次执行蒙版重绘、裁剪、放大与透明抠图均追加新版本且保留历史版本可对比', async () => {

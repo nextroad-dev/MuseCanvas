@@ -3976,6 +3976,22 @@ pub struct SyncConfig {
     pub project_ids: Vec<String>,
     #[serde(default)]
     pub paired_device_id: Option<String>,
+    /// Persisted per-project sync scopes (version/assets/board selection) so reopening settings
+    /// can restore the exact selection instead of overwriting it with empty defaults.
+    #[serde(default)]
+    pub project_scopes: Vec<SyncProjectScope>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncProjectScope {
+    pub project_id: String,
+    #[serde(default)]
+    pub selected_version_ids: Vec<String>,
+    #[serde(default)]
+    pub include_assets: bool,
+    #[serde(default)]
+    pub include_board: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

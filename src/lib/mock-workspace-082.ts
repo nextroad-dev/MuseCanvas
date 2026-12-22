@@ -124,6 +124,7 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
   const ephemeralSessions = new Map<string, Conversation>()
   const issuedOverlayNonces = new Set<string>()
   const sheetWorkbooks = new Map<string, SheetWorkbookSpec>()
+  const sheetVersions = new Map<string, string>()
   const chartBindings = new Map<string, ChartDataBinding>()
   const exportedTransfers = new Map<string, ProjectTransferManifest>()
   let routingRules: TaskRoutingRule[] = []
@@ -150,17 +151,50 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
     d03Tasks.set(taskId, created)
     return created
   }
-  const refreshRecords = new Map<string, SourceRefreshPreview>()
+  interface MockRefreshRecord {
+    preview: SourceRefreshPreview
+    oldSnapshotId: string
+    bindingId: string
+    newSnapshotId: string | null
+    confirmed: boolean
+  }
+  const refreshRecords = new Map<string, MockRefreshRecord>()
+  const bindingSnapshots = new Map<string, string>()
   const boards = new Map<string, ProjectBoardState>()
   const depEdges: Array<{ source: string; target: string; pinnedVersionId: string | null }> = []
   const workflows: ProjectWorkflow[] = []
+  const workflowRuns = new Map<string, { state: WorkflowRunState; projectId: string | null }>()
   const customTypes = new Map<string, CustomArtifactTypeDefinition>()
-  let syncConfig: SyncConfig = { enabled: false, endpoint: null, projectIds: [], pairedDeviceId: null }
+  let syncConfig: SyncConfig = {
+    enabled: false,
+    endpoint: null,
+    projectIds: [],
+    pairedDeviceId: null,
+    projectScopes: [],
+  }
   const syncScopeConfigs = new Map<
     string,
     { selectedVersionIds: string[]; includeAssets: boolean; includeBoard: boolean }
   >()
   const syncTombstones: SyncTombstone[] = []
+  const buildSyncConfig = (): SyncConfig => {
+    const projectIds = [...syncConfig.projectIds].sort((a, b) => a.localeCompare(b))
+    return {
+      enabled: syncConfig.enabled,
+      endpoint: syncConfig.endpoint ?? null,
+      projectIds,
+      pairedDeviceId: syncConfig.pairedDeviceId ?? null,
+      projectScopes: projectIds.map((projectId) => {
+        const scope = syncScopeConfigs.get(projectId)
+        return {
+          projectId,
+          selectedVersionIds: [...(scope?.selectedVersionIds ?? [])],
+          includeAssets: Boolean(scope?.includeAssets),
+          includeBoard: Boolean(scope?.includeBoard),
+        }
+      }),
+    }
+  }
 
   return {
     // ---- A08 shortcuts
@@ -710,9 +744,24 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       attachments: SendPreviewSliceInput[] = [],
       sources: AttachedSearchSource[] = [],
       editTarget: ArtifactEditTargetRef | null = null,
+      activeArtifact: { artifactId: string; displayedVersionId?: string | null } | null = null,
+      _searchProviderId: string | null = null,
+      _webSearchEnabled: boolean | null = null,
+      _toolApprovalPolicy: string | null = null,
     ): Promise<RedactedRequestPreview> => {
-      if (ephemeral && (attachments.length > 0 || sources.length > 0 || editTarget !== null)) {
-        return ctx.fail(err('invalid', 'Ephemeral sessions do not support attachments, sources or edit targets'))
+      if (
+        ephemeral &&
+        (attachments.length > 0 ||
+          sources.length > 0 ||
+          editTarget !== null ||
+          activeArtifact !== null)
+      ) {
+        return ctx.fail(
+          err(
+            'invalid',
+            'Ephemeral sessions do not support attachments, sources, artifacts or edit targets',
+          ),
+        )
       }
       let redactedSegments = 0
       const mask = (text: string, re: RegExp, repl: string) =>
@@ -728,7 +777,10 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
         clean = mask(clean, /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[redacted-email]')
         return clean
       }
-      const clean = redact(draftContent)
+      const plan = contextPlans.get(conversationId)
+      if (plan?.blockedReason) {
+        return ctx.fail(err('invalid', plan.blockedReason))
+      }
       const contextNotes: string[] = []
       for (const item of attachments) {
         contextNotes.push(redact(`[attachment: ${item.assetId}]`))
@@ -739,19 +791,90 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       if (editTarget) {
         contextNotes.push(redact(`[edit-target: ${editTarget.artifactTitle ?? editTarget.artifactId ?? 'artifact'}]`))
       }
+      const excluded = new Set(plan?.excluded ?? [])
+      const historyMessages = ephemeral
+        ? []
+        : ctx.messages
+            .filter((m) => m.conversationId === conversationId && !excluded.has(m.id))
+            .sort((a, b) => (a.createdAt !== b.createdAt ? a.createdAt - b.createdAt : a.id.localeCompare(b.id)))
+      const messages: Array<Record<string, unknown>> = historyMessages.map((m) => ({
+        role: m.role,
+        content: redact(m.content),
+        attachmentCount: m.attachments?.length ?? 0,
+        sourceCount: m.sources?.length ?? 0,
+      }))
+      // Mirror real send: context notes are appended to the current user message content, and
+      // contextNotes stays empty so the preview UI never displays duplicates.
+      if (draftContent.trim().length > 0 || contextNotes.length > 0 || sources.length > 0) {
+        let content = redact(draftContent)
+        if (contextNotes.length > 0) {
+          if (content) content += '\n\n'
+          content += contextNotes.join('\n\n')
+        }
+        messages.push({
+          role: 'user',
+          content,
+          attachmentCount: attachments.length,
+          sourceCount: sources.length,
+        })
+      }
+      const systemParts: string[] = []
+      if (plan?.summaryText?.trim()) {
+        systemParts.push(`[confirmed context summary rev=${plan.summaryRevision}]:\n${plan.summaryText.trim()}`)
+      }
+      if (activeArtifact) {
+        systemParts.push(
+          `[active artifact id=${activeArtifact.artifactId} version=${activeArtifact.displayedVersionId ?? 'current'}]`,
+        )
+      }
+      const cleanSystem = systemParts.length > 0 ? redact(systemParts.join('\n\n')) : null
+      const budgetTokens = plan?.budgetTokens ?? 24000
+      const inputBudget = Math.max(1, budgetTokens - 4000)
+      const tokenCost = (raw: string) => Math.ceil(raw.length / 4)
+      const systemCost = cleanSystem ? tokenCost(cleanSystem) : 0
+      if (systemCost >= inputBudget) {
+        return ctx.fail(
+          err(
+            'invalid',
+            'system instructions exceed the conservative context budget; shorten them or raise the assistant budget',
+          ),
+        )
+      }
+      let totalCost =
+        systemCost +
+        messages.reduce(
+          (sum, msg) => sum + tokenCost(String(msg.content ?? '')) + 4,
+          0,
+        )
+      // Conservative trimming: drop oldest non-final turns until within budget; reject when
+      // even the current message cannot fit (same error class as real send/preview).
+      const userTurnStarts = messages
+        .map((msg, idx) => (msg.role === 'user' ? idx : -1))
+        .filter((idx) => idx >= 0)
+      while (totalCost > inputBudget && userTurnStarts.length > 1) {
+        const start = userTurnStarts.shift()!
+        const end = userTurnStarts[0] ?? messages.length
+        const removed = messages.splice(start, end - start)
+        totalCost -= removed.reduce(
+          (sum, msg) => sum + tokenCost(String(msg.content ?? '')) + 4,
+          0,
+        )
+      }
+      if (totalCost > inputBudget) {
+        return ctx.fail(
+          err(
+            'invalid',
+            'the current message exceeds the conservative context budget; shorten it or raise the assistant budget',
+          ),
+        )
+      }
+      // Context notes are merged into the user message; keep contextNotes empty (no duplicates).
       const payload = {
         modelId,
         ephemeral,
-        system: null,
-        messages: [
-          {
-            role: 'user',
-            content: clean,
-            attachmentCount: attachments.length,
-            sourceCount: sources.length,
-          },
-        ],
-        contextNotes,
+        system: cleanSystem,
+        messages,
+        contextNotes: [],
       }
       return ctx.later({
         requestId: ctx.newId(),
@@ -1030,9 +1153,20 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       budgetTokens: number,
       perRunEstimate: number | null = null,
       synthesisReserve: number | null = null,
+      projectId: string | null = null,
     ): Promise<ParallelCompareRun> => {
+      if (modelIds.length < 2) return ctx.fail(err('invalid', '并行比较至少需要选择 2 个模型'))
+      const scopeConversation = ctx.conversations.find((c) => c.id === conversationId)
+      if (!scopeConversation) {
+        return ctx.fail(err('notFound', '会话不存在'))
+      }
+      if (projectId && (scopeConversation.projectId ?? null) !== projectId) {
+        return ctx.fail(err('notFound', '并行比较不属于当前会话或项目'))
+      }
       const req = (perRunEstimate ?? 2000) * modelIds.length + (synthesisReserve ?? 1500)
-      if (req > budgetTokens) return ctx.fail(err('invalid', '并行比较预留用量超出预算'))
+      if (req > budgetTokens) {
+        return ctx.fail(err('invalid', '并行比较与综合预留用量超出预算上限，已阻止发起'))
+      }
       const now = Date.now()
       const branches: ParallelCompareBranch[] = modelIds.map((modelId) => ({
         runId: ctx.newId(),
@@ -1056,20 +1190,116 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
         updatedAt: now,
       }
       compareRuns.set(run.id, run)
+      // Simulate the real background branch task: branches settle asynchronously while the run
+      // row stays queryable (status running with reserved budget held for synthesis/cancel).
+      const runId = run.id
+      setTimeout(() => {
+        const current = compareRuns.get(runId)
+        if (!current || current.status !== 'running') return
+        if (!current.branches.some((b) => b.status === 'running')) return
+        const settled: ParallelCompareBranch[] = current.branches.map((branch) =>
+          branch.status === 'running'
+            ? {
+                ...branch,
+                status: 'done',
+                content: `模型 ${branch.modelId} 的并行比较结果`,
+                usageTokens: 240,
+                error: null,
+              }
+            : branch,
+        )
+        const hasSuccess = settled.some((b) => b.status === 'done' && (b.content ?? '').trim().length > 0)
+        const usage = settled.reduce((sum, b) => sum + b.usageTokens, 0)
+        compareRuns.set(runId, {
+          ...current,
+          branches: settled,
+          usage,
+          status: hasSuccess ? 'awaiting_synthesis' : 'failed',
+          reserved: hasSuccess ? current.reserved : 0,
+          updatedAt: Date.now(),
+        })
+      }, 25)
       return ctx.later(structuredClone(run), 10)
     },
-    compareRunSynthesize: (
+    compareRunGet: (
       compareId: string,
-      branchResults: ParallelCompareBranch[],
-      synthesisTokens: number | null = null,
+      conversationId: string | null = null,
+      projectId: string | null = null,
     ): Promise<ParallelCompareRun> => {
       const run = compareRuns.get(compareId)
       if (!run) return ctx.fail(err('notFound', '比较任务不存在'))
-      const usage = branchResults.reduce((s, b) => s + b.usageTokens, 0) + (synthesisTokens ?? 500)
-      if (usage > run.budget) return ctx.fail(err('invalid', '总用量超出预算'))
+      if (conversationId && run.conversationId !== conversationId) {
+        return ctx.fail(err('notFound', '并行比较不属于当前会话或项目'))
+      }
+      if (projectId) {
+        const conv = ctx.conversations.find((c) => c.id === run.conversationId)
+        if (!conv || (conv.projectId ?? null) !== projectId) {
+          return ctx.fail(err('notFound', '并行比较不属于当前会话或项目'))
+        }
+      }
+      return ctx.later(structuredClone(run), 10)
+    },
+    compareRunList: (
+      conversationId: string,
+      projectId: string | null = null,
+    ): Promise<ParallelCompareRun[]> => {
+      const conv = ctx.conversations.find((c) => c.id === conversationId)
+      if (!conv) return ctx.fail(err('notFound', '会话不存在'))
+      if (projectId && (conv.projectId ?? null) !== projectId) {
+        return ctx.fail(err('notFound', '会话不属于当前项目'))
+      }
+      const runs = [...compareRuns.values()]
+        .filter((run) => run.conversationId === conversationId)
+        .sort((a, b) => (b.createdAt - a.createdAt) || b.id.localeCompare(a.id))
+        .map((run) => structuredClone(run))
+      return ctx.later(runs, 10)
+    },
+    compareRunSynthesize: (
+      compareId: string,
+      _branchResults: ParallelCompareBranch[],
+      synthesisTokens: number | null = null,
+      conversationId: string | null = null,
+      projectId: string | null = null,
+    ): Promise<ParallelCompareRun> => {
+      const run = compareRuns.get(compareId)
+      if (!run) return ctx.fail(err('notFound', '比较任务不存在'))
+      if (conversationId && run.conversationId !== conversationId) {
+        return ctx.fail(err('notFound', '并行比较不属于当前会话或项目'))
+      }
+      if (projectId) {
+        const conv = ctx.conversations.find((c) => c.id === run.conversationId)
+        if (!conv || (conv.projectId ?? null) !== projectId) {
+          return ctx.fail(err('notFound', '并行比较不属于当前会话或项目'))
+        }
+      }
+      if (run.status === 'cancelled') {
+        return ctx.fail(err('invalid', '并行比较已取消，无法继续综合'))
+      }
+      if (run.status === 'completed' && run.synthesisId) {
+        return ctx.later(structuredClone(run), 10)
+      }
+      // Authoritative inputs come ONLY from the persisted run, never from the caller payload.
+      const surviving = run.branches.filter(
+        (branch) => branch.status === 'done' && (branch.content ?? '').trim().length > 0,
+      )
+      if (surviving.length === 0) {
+        return ctx.fail(err('invalid', '没有可用的成功候选结果，无法执行综合'))
+      }
+      const branchUsage = run.branches.reduce((sum, branch) => sum + branch.usageTokens, 0)
+      const outputChars = surviving.reduce((sum, branch) => sum + (branch.content?.length ?? 0), 0)
+      const reservedSynth =
+        synthesisTokens == null ? 500 : synthesisTokens === 0 ? 500 : synthesisTokens
+      if (branchUsage + reservedSynth > run.budget) {
+        return ctx.fail(err('invalid', '包含综合阶段的总用量已超出预算上限'))
+      }
+      // Missing/non-positive usage estimate falls back to output-byte estimate (never zero).
+      const synthUsage = Math.max(reservedSynth, Math.ceil(outputChars / 4), 1)
+      const usage = branchUsage + synthUsage
+      if (usage > run.budget) {
+        return ctx.fail(err('invalid', '包含综合阶段的总用量已超出预算上限'))
+      }
       const updated: ParallelCompareRun = {
         ...run,
-        branches: branchResults,
         reserved: 0,
         usage,
         synthesisId: `synth-${ctx.newId()}`,
@@ -1079,10 +1309,37 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       compareRuns.set(compareId, updated)
       return ctx.later(structuredClone(updated), 10)
     },
-    compareRunCancel: (compareId: string): Promise<ParallelCompareRun> => {
+    compareRunCancel: (
+      compareId: string,
+      conversationId: string | null = null,
+      projectId: string | null = null,
+    ): Promise<ParallelCompareRun> => {
       const run = compareRuns.get(compareId)
       if (!run) return ctx.fail(err('notFound', '比较任务不存在'))
-      const updated: ParallelCompareRun = { ...run, reserved: 0, status: 'cancelled', updatedAt: Date.now() }
+      if (conversationId && run.conversationId !== conversationId) {
+        return ctx.fail(err('notFound', '并行比较不属于当前会话或项目'))
+      }
+      if (projectId) {
+        const conv = ctx.conversations.find((c) => c.id === run.conversationId)
+        if (!conv || (conv.projectId ?? null) !== projectId) {
+          return ctx.fail(err('notFound', '并行比较不属于当前会话或项目'))
+        }
+      }
+      // Terminal completed/failed runs must never be overwritten as cancelled.
+      if (run.status === 'completed' || run.status === 'failed' || run.status === 'cancelled') {
+        return ctx.later(structuredClone(run), 10)
+      }
+      const updated: ParallelCompareRun = {
+        ...run,
+        reserved: 0,
+        status: 'cancelled',
+        branches: run.branches.map((branch) =>
+          branch.status === 'running'
+            ? { ...branch, status: 'cancelled', error: '并行比较已取消' }
+            : branch,
+        ),
+        updatedAt: Date.now(),
+      }
       compareRuns.set(compareId, updated)
       return ctx.later(structuredClone(updated), 10)
     },
@@ -1201,32 +1458,101 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
         })),
         10,
       ),
-    evidenceLocateQuote: (_snapshotId: string, quote: string): Promise<EvidenceRange> =>
-      ctx.later({ start: 0, end: quote.length, quote }, 10),
+    evidenceLocateQuote: (
+      snapshotId: string,
+      quote: string,
+      scope: {
+        conversationId?: string | null
+        projectId?: string | null
+        bindingId?: string | null
+        messageId?: string | null
+        artifactId?: string | null
+        versionId?: string | null
+      } = {},
+    ): Promise<EvidenceRange> => {
+      if (!snapshotId.trim()) return ctx.fail(err('notFound', '来源快照不存在或不属于当前会话'))
+      const hasScope = [
+        scope.conversationId,
+        scope.projectId,
+        scope.bindingId,
+        scope.messageId,
+        scope.artifactId,
+      ].some((value) => typeof value === 'string' && value.trim().length > 0)
+      if (!hasScope) {
+        return ctx.fail(err('invalid', '证据定位必须限定当前会话或绑定作用域'))
+      }
+      const needle = quote.trim()
+      if (!needle) return ctx.fail(err('invalid', '引文片段不能为空'))
+      return ctx.later({ start: 0, end: needle.length, quote: needle }, 10)
+    },
     sourceSnapshotRefresh: (
       bindingId: string,
       oldSnapshotId: string,
       fetchedContent: string | null = null,
+      conversationId: string | null = null,
     ): Promise<SourceRefreshPreview> => {
+      if (!bindingId.trim()) return ctx.fail(err('invalid', '缺少来源绑定 ID'))
+      if (!oldSnapshotId.trim()) return ctx.fail(err('invalid', '缺少旧来源快照 ID'))
+      if (conversationId && !ctx.conversations.some((c) => c.id === conversationId)) {
+        return ctx.fail(err('notFound', '来源绑定不属于当前会话'))
+      }
+      const currentBound = bindingSnapshots.get(bindingId)
+      if (currentBound && currentBound !== oldSnapshotId) {
+        return ctx.fail(err('invalid', '来源绑定已指向新快照，请重新加载后再刷新'))
+      }
+      const offline = fetchedContent === null || Boolean(ctx.isStrictOffline?.())
+      const nextText = offline ? null : (fetchedContent ?? '')
+      const changed = nextText !== null && nextText.length > 0
+      const newSnapshotId = changed ? `snap-${ctx.newId()}` : null
       const preview: SourceRefreshPreview = {
         id: ctx.newId(),
         oldSnapshotId,
-        newHash: fetchedContent ? `hash-${fetchedContent.length}` : 'hash-unchanged',
-        diff: fetchedContent ? [{ kind: 'added', text: fetchedContent }] : [],
+        newHash: nextText !== null ? `hash-${nextText.length}` : 'hash-unchanged',
+        diff: changed && nextText ? [{ kind: 'added', text: nextText }] : [],
         bindingId,
-        changed: Boolean(fetchedContent),
-        offlineFallback: fetchedContent === null,
+        changed,
+        offlineFallback: !changed,
         confirmed: false,
       }
-      refreshRecords.set(preview.id, preview)
+      refreshRecords.set(preview.id, {
+        preview,
+        oldSnapshotId,
+        bindingId,
+        newSnapshotId,
+        confirmed: false,
+      })
       return ctx.later(structuredClone(preview), 10)
     },
-    sourceBindingConfirmUpdate: (refreshId: string, confirm: boolean): Promise<SourceRefreshPreview> => {
+    sourceBindingConfirmUpdate: (
+      refreshId: string,
+      confirm: boolean,
+      scope?: { bindingId?: string | null; oldSnapshotId?: string | null },
+    ): Promise<SourceRefreshPreview> => {
       const rec = refreshRecords.get(refreshId)
       if (!rec) return ctx.fail(err('notFound', '刷新记录不存在'))
-      const updated = { ...rec, confirmed: confirm }
-      refreshRecords.set(refreshId, updated)
-      return ctx.later(structuredClone(updated), 10)
+      if (scope?.bindingId && scope.bindingId !== rec.bindingId) {
+        return ctx.fail(err('invalid', '刷新记录与来源绑定不匹配'))
+      }
+      if (scope?.oldSnapshotId && scope.oldSnapshotId !== rec.oldSnapshotId) {
+        return ctx.fail(err('invalid', '刷新记录与旧快照不匹配'))
+      }
+      if (!confirm) {
+        return ctx.later(structuredClone(rec.preview), 10)
+      }
+      if (rec.confirmed) {
+        return ctx.fail(err('invalid', '该刷新记录已确认，不能重复换绑'))
+      }
+      if (!rec.preview.changed || !rec.newSnapshotId) {
+        return ctx.fail(err('invalid', '该刷新记录无新版本快照可供换绑'))
+      }
+      const currentBound = bindingSnapshots.get(rec.bindingId)
+      if (currentBound && currentBound !== rec.oldSnapshotId) {
+        return ctx.fail(err('invalid', '来源绑定已变更，请重新抓取后再确认'))
+      }
+      bindingSnapshots.set(rec.bindingId, rec.newSnapshotId)
+      rec.confirmed = true
+      rec.preview = { ...rec.preview, confirmed: true }
+      return ctx.later(structuredClone(rec.preview), 10)
     },
 
     // ---- E01-E06 Image, Sheet, Chart Binding, Slides & PPTX
@@ -1306,7 +1632,28 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       }, 10)
     },
     imageCapabilitiesGet: (modelId: string | null = null): Promise<ImageCapabilities> => {
-      const limited = (modelId ?? '').toLowerCase().includes('basic')
+      const key = (modelId ?? '').trim().toLowerCase()
+      // Mirrors src-tauri/src/commands/image.rs: only recognized image editing model families
+      // declare advanced capabilities; unknown/limited models stay restricted to crop/upscale.
+      const knownEditor = [
+        'gpt-image',
+        'gemini-2.5-flash-image',
+        'gemini-2.0-flash-preview-image-generation',
+        'gemini-2.0-flash-exp-image-generation',
+        'flux',
+        'imagen',
+        'stable-diffusion',
+        'seedream',
+        'qwen-image',
+      ].some((family) => key.includes(family))
+      const limited =
+        !knownEditor ||
+        key.includes('basic') ||
+        key.includes('readonly') ||
+        key.includes('dall-e-2') ||
+        key.includes('embedding') ||
+        key.includes('whisper') ||
+        key.includes('tts')
       return ctx.later({
         inpaint: !limited,
         outpaint: !limited,
@@ -1365,7 +1712,9 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
         cells,
       }
       const artId = ctx.newId()
+      const versionId = ctx.newId()
       sheetWorkbooks.set(artId, structuredClone(spec))
+      sheetVersions.set(artId, versionId)
       return ctx.later({
         id: artId,
         conversationId,
@@ -1374,7 +1723,7 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
         title,
         language: null,
         content: JSON.stringify(spec),
-        versionId: ctx.newId(),
+        versionId,
         versionNumber: 1,
         versionCount: 1,
         source: 'user',
@@ -1393,7 +1742,15 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       workbook: SheetWorkbookSpec,
     ): Promise<ArtifactDocument> => {
       const now = Date.now()
+      const versionId = ctx.newId()
       sheetWorkbooks.set(artifactId, structuredClone(workbook))
+      sheetVersions.set(artifactId, versionId)
+      // E04: writing a new dataset version marks every chart bound to this sheet stale.
+      for (const [bindingId, binding] of chartBindings.entries()) {
+        if (binding.datasetArtifactId === artifactId) {
+          chartBindings.set(bindingId, { ...binding, stale: true, updatedAt: now })
+        }
+      }
       return ctx.later({
         id: artifactId,
         conversationId,
@@ -1402,7 +1759,7 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
         title: '表格',
         language: null,
         content: JSON.stringify(workbook),
-        versionId: ctx.newId(),
+        versionId,
         versionNumber: 2,
         versionCount: 2,
         source: 'user',
@@ -1493,19 +1850,59 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       if (artifactId === datasetArtifactId) {
         return ctx.fail(err('invalid', '图表不能绑定自身作为数据源'))
       }
+      const chart = ctx.readArtifactDoc?.(artifactId)
+      if (!chart) return ctx.fail(err('notFound', '图表作品不存在'))
+      if (chart.type !== 'chart') return ctx.fail(err('invalid', '仅图表作品可绑定数据源'))
+      const workbook = sheetWorkbooks.get(datasetArtifactId)
+      if (!workbook) return ctx.fail(err('notFound', '数据源表格作品不存在'))
+      const currentDatasetVersion = sheetVersions.get(datasetArtifactId)
+      if (currentDatasetVersion && currentDatasetVersion !== datasetVersion) {
+        return ctx.fail(err('invalid', '数据源表格版本不存在'))
+      }
+      const rangeTrimmed = range.trim()
+      if (!/^(?:[A-Za-z0-9_\u4e00-\u9fff]+!)?[A-Z]+\d+(?::[A-Z]+\d+)?$/.test(rangeTrimmed)) {
+        return ctx.fail(err('invalid', '无效的数据范围，应为 A1:C4 或 Sheet1!A1:C4'))
+      }
+      if (!seriesMap || typeof seriesMap !== 'object' || Array.isArray(seriesMap)) {
+        return ctx.fail(err('invalid', 'seriesMap 必须是 JSON 对象'))
+      }
+      let chartSpec: Record<string, unknown>
+      try {
+        const parsed = JSON.parse(chart.content) as unknown
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return ctx.fail(err('invalid', '图表配置无效'))
+        }
+        chartSpec = parsed as Record<string, unknown>
+      } catch (e) {
+        return ctx.fail(err('invalid', `图表配置无效：${e instanceof Error ? e.message : 'JSON 解析失败'}`))
+      }
+      const now = Date.now()
       const binding: ChartDataBinding = {
         id: ctx.newId(),
         artifactId,
         datasetArtifactId,
         datasetVersion,
-        range,
+        range: rangeTrimmed,
         scriptHash,
-        seriesMap,
+        seriesMap: structuredClone(seriesMap),
         stale: false,
-        updatedAt: Date.now(),
+        updatedAt: now,
+      }
+      // Record datasetBindingId in chart content (mirrors Rust chart_bind_dataset_inner) and
+      // supersede older bindings on the same chart as stale.
+      chartSpec.datasetBindingId = binding.id
+      const serialized = JSON.stringify(chartSpec, null, 2)
+      if (ctx.commitArtifactVersion) {
+        const committed = ctx.commitArtifactVersion(artifactId, serialized, chart.title, '绑定图表数据源')
+        if (!committed) return ctx.fail(err('notFound', '图表作品不存在'))
+      }
+      for (const [otherId, other] of chartBindings.entries()) {
+        if (other.artifactId === artifactId && otherId !== binding.id) {
+          chartBindings.set(otherId, { ...other, stale: true, updatedAt: now })
+        }
       }
       chartBindings.set(binding.id, binding)
-      return ctx.later(binding, 10)
+      return ctx.later(structuredClone(binding), 10)
     },
     chartDataBindingGet: (bindingId: string): Promise<ChartDataBinding> => {
       const binding = chartBindings.get(bindingId)
@@ -1514,35 +1911,53 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
     },
     chartRecomputeBinding: (
       bindingId: string,
-      newDatasetVersion: string | null = null,
-      newSeriesMap: Record<string, unknown> | null = null,
+      _newDatasetVersion: string | null = null,
+      _newSeriesMap: Record<string, unknown> | null = null,
     ): Promise<ChartDataBinding> => {
-      const existing = chartBindings.get(bindingId)
-      const base: ChartDataBinding = existing ?? {
-        id: bindingId,
-        artifactId: 'art-chart',
-        datasetArtifactId: 'art-sheet',
-        datasetVersion: newDatasetVersion ?? 'v-latest',
-        range: 'A1:D10',
-        scriptHash: 'mock-hash',
-        seriesMap: {},
-        stale: false,
-        updatedAt: Date.now(),
-      }
-      const workbook = base.datasetArtifactId ? sheetWorkbooks.get(base.datasetArtifactId) : null
-      let nextSeriesMap: Record<string, unknown> = { ...base.seriesMap, ...(newSeriesMap ?? {}) }
-      if (workbook) {
-        const rows = workbook.sheets[0]?.cells ?? workbook.cells ?? []
-        const dataRows = rows.slice(1)
-        nextSeriesMap = {
-          ...nextSeriesMap,
-          categories: dataRows.map((r) => r[0] ?? ''),
-          series: [{ name: rows[0]?.[1] ?? '数值', values: dataRows.map((r) => Number(r[1] ?? 0) || 0) }],
+      const base = chartBindings.get(bindingId)
+      if (!base) return ctx.fail(err('notFound', '图表数据绑定不存在'))
+      const chart = ctx.readArtifactDoc?.(base.artifactId)
+      if (!chart) return ctx.fail(err('notFound', '图表作品不存在'))
+      let chartSpec: Record<string, unknown>
+      try {
+        const parsed = JSON.parse(chart.content) as unknown
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return ctx.fail(err('invalid', '图表配置无效'))
         }
+        chartSpec = parsed as Record<string, unknown>
+      } catch (e) {
+        return ctx.fail(err('invalid', `图表配置无效：${e instanceof Error ? e.message : 'JSON 解析失败'}`))
+      }
+      if (chartSpec.datasetBindingId !== bindingId) {
+        return ctx.fail(err('invalid', '图表内容已不再引用该数据绑定，无法重算'))
+      }
+      const datasetId = base.datasetArtifactId
+      const workbook = datasetId ? sheetWorkbooks.get(datasetId) : null
+      if (!workbook) return ctx.fail(err('notFound', '数据源表格作品不存在'))
+      const rows = workbook.sheets[0]?.cells ?? workbook.cells ?? []
+      const dataRows = rows.slice(1)
+      const categories = dataRows.map((r) => r[0] ?? '')
+      const firstValues = dataRows.map((r) => Number(r[1] ?? 0) || 0)
+      const nextSeriesMap: Record<string, unknown> = {
+        ...base.seriesMap,
+        categories,
+        series: [{ name: rows[0]?.[1] ?? '数值', values: firstValues }],
+      }
+      const kind = typeof chartSpec.kind === 'string' ? chartSpec.kind : ''
+      if (kind === 'line' || kind === 'area' || kind === 'bar' || kind === 'stackedBar') {
+        chartSpec.categories = categories
+        chartSpec.series = [{ name: rows[0]?.[1] ?? '数值', values: firstValues }]
+      } else if (kind === 'pie' || kind === 'donut') {
+        chartSpec.data = categories.map((name, idx) => ({ name, value: firstValues[idx] ?? 0 }))
+      }
+      const serialized = JSON.stringify(chartSpec, null, 2)
+      if (ctx.commitArtifactVersion) {
+        ctx.commitArtifactVersion(base.artifactId, serialized, chart.title, '数据源更新后重算图表')
       }
       const updated: ChartDataBinding = {
         ...base,
-        datasetVersion: newDatasetVersion ?? base.datasetVersion,
+        // Recompute always uses the sheet's real current version, never caller-provided data.
+        datasetVersion: (datasetId ? sheetVersions.get(datasetId) : undefined) ?? base.datasetVersion,
         seriesMap: nextSeriesMap,
         stale: false,
         updatedAt: Date.now(),
@@ -1817,13 +2232,55 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       steps: WorkflowStepDef[],
       paramsDef: WorkflowParamDef[],
     ): Promise<ProjectWorkflow> => {
+      const trimmedName = name.trim()
+      if (!trimmedName) return ctx.fail(err('invalid', '流程名称不能为空'))
+      if (trimmedName.length > 160) return ctx.fail(err('invalid', '流程名称超过 160 个字符'))
+      const normalizedProjectId = projectId == null ? null : projectId.trim()
+      if (projectId != null && !normalizedProjectId) {
+        return ctx.fail(err('invalid', '流程所属项目 ID 不能为空'))
+      }
+      if (steps.length === 0) return ctx.fail(err('invalid', '流程至少需要一个步骤'))
+      const seenStepIds = new Set<string>()
+      const normalizedSteps: WorkflowStepDef[] = []
+      for (const step of steps) {
+        const id = step.id.trim()
+        const title = step.title.trim()
+        if (!id) return ctx.fail(err('invalid', '步骤 ID 不能为空'))
+        if (id.length > 64) return ctx.fail(err('invalid', `步骤 ID 超过 64 个字符：${id}`))
+        if (seenStepIds.has(id)) return ctx.fail(err('invalid', `流程步骤 ID 重复：${id}`))
+        seenStepIds.add(id)
+        if (!title) return ctx.fail(err('invalid', `步骤「${id}」标题不能为空`))
+        const toolName = step.toolName?.trim() || null
+        if (toolName && !['artifact.create', 'artifact.write'].includes(toolName)) {
+          return ctx.fail(err('invalid', `步骤「${id}」引用了未受支持或未授权的工具：${toolName}`))
+        }
+        normalizedSteps.push({ id, title, toolName })
+      }
+      const seenKeys = new Set<string>()
+      const normalizedParams: WorkflowParamDef[] = []
+      for (const param of paramsDef) {
+        const key = param.key.trim()
+        if (!key) return ctx.fail(err('invalid', '参数 key 不能为空'))
+        if (key.length > 64) return ctx.fail(err('invalid', `参数键名超过 64 个字符：${key}`))
+        if (/[\s\p{C}{}]/u.test(key)) {
+          return ctx.fail(err('invalid', `参数键名「${key}」不能包含空白、控制字符或花括号`))
+        }
+        if (seenKeys.has(key)) return ctx.fail(err('invalid', `流程参数键名重复：${key}`))
+        seenKeys.add(key)
+        normalizedParams.push({
+          key,
+          label: param.label,
+          required: param.required,
+          defaultValue: param.defaultValue ?? null,
+        })
+      }
       const now = Date.now()
       const wf: ProjectWorkflow = {
         id: ctx.newId(),
-        projectId,
-        name,
-        steps,
-        params: paramsDef,
+        projectId: normalizedProjectId,
+        name: trimmedName,
+        steps: normalizedSteps,
+        params: normalizedParams,
         createdAt: now,
         updatedAt: now,
       }
@@ -1832,41 +2289,88 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
     },
     workflowList: (projectId: string | null = null) =>
       ctx.later(
-        projectId ? workflows.filter((w) => w.projectId === projectId) : structuredClone(workflows),
+        projectId
+          ? workflows.filter((w) => w.projectId === projectId.trim())
+          : structuredClone(workflows),
         10,
       ),
     workflowRunStart: (input: WorkflowRunInput): Promise<WorkflowRunState> => {
       const wf = workflows.find((w) => w.id === input.workflowId)
-      if (wf) {
-        for (const p of wf.params) {
-          if (p.required) {
-            const val = input.paramValues[p.key] ?? p.defaultValue ?? ''
-            if (!val.trim()) {
-              return ctx.fail(err('invalid', `缺少必填参数「${p.key}」，运行已提前停止`))
-            }
+      if (!wf) return ctx.fail(err('notFound', '工作流定义不存在'))
+      const conversationId =
+        input.paramValues.conversationId?.trim() ||
+        input.inputRefs
+          .map((ref) => ref.trim().replace(/^conversation:/, ''))
+          .find((cid) => ctx.conversations.some((c) => c.id === cid)) ||
+        null
+      if (conversationId) {
+        const conv = ctx.conversations.find((c) => c.id === conversationId)
+        if (wf.projectId && conv && (conv.projectId ?? null) !== wf.projectId) {
+          return ctx.fail(err('invalid', '目标会话不属于该工作流所属项目，已拒绝执行工作流'))
+        }
+      }
+      for (const p of wf.params) {
+        if (p.required) {
+          const val = input.paramValues[p.key] ?? p.defaultValue ?? ''
+          if (!val.trim()) {
+            return ctx.fail(err('invalid', `缺少必填参数「${p.key}」，运行已提前停止`))
           }
         }
       }
-      if (!input.toolAuthorized) return ctx.fail(err('invalid', '运行流程前必须重新确认工具授权'))
-      return ctx.later({
+      const requiredTools = wf.steps
+        .map((step) => step.toolName?.trim())
+        .filter((tool): tool is string => Boolean(tool))
+      if (requiredTools.length > 0) {
+        if (!input.toolAuthorized) {
+          return ctx.fail(err('invalid', '每次运行流程都需要重新确认工具授权'))
+        }
+        if (!conversationId) {
+          return ctx.fail(err('invalid', '工作流步骤需要可写的目标会话（请传入 conversationId 或 inputRefs）'))
+        }
+        for (const tool of requiredTools) {
+          if (!['artifact.create', 'artifact.write'].includes(tool)) {
+            return ctx.fail(err('invalid', `工作流步骤引用了未受支持或未授权的工具：${tool}`))
+          }
+        }
+      }
+      const batchLimit = Math.min(
+        wf.steps.length,
+        Math.max(1, input.maxStepsBeforeCheckpoint ?? 1),
+      )
+      const completedStepIds = wf.steps.slice(0, batchLimit).map((s) => s.id)
+      const state: WorkflowRunState = {
         runId: ctx.newId(),
         workflowId: input.workflowId,
-        status: 'completed',
-        completedStepIds: wf ? wf.steps.map((s) => s.id) : ['step-1'],
-        checkpoint: wf?.steps.at(-1)?.id ?? 'step-1',
-        outputs: { params: input.paramValues },
-      }, 10)
+        status: completedStepIds.length < wf.steps.length ? 'paused' : 'completed',
+        completedStepIds,
+        checkpoint: completedStepIds.at(-1) ?? null,
+        outputs: {
+          params: input.paramValues,
+          inputRefs: input.inputRefs,
+          steps: completedStepIds.map((id) => ({ stepId: id })),
+        },
+      }
+      workflowRuns.set(state.runId, { state, projectId: wf.projectId ?? null })
+      return ctx.later(structuredClone(state), 10)
     },
     workflowRunResume: (runId: string, toolAuthorized: boolean): Promise<WorkflowRunState> => {
-      if (!toolAuthorized) return ctx.fail(err('invalid', '续跑前须重新确认工具授权'))
-      return ctx.later({
-        runId,
-        workflowId: 'wf-1',
-        status: 'completed',
-        completedStepIds: ['step-1'],
-        checkpoint: 'step-1',
-        outputs: {},
-      }, 10)
+      if (!toolAuthorized) return ctx.fail(err('invalid', '续跑流程需要再次确认工具授权'))
+      const rec = workflowRuns.get(runId)
+      if (!rec) return ctx.fail(err('notFound', '未找到该工作流运行记录'))
+      const wf = workflows.find((w) => w.id === rec.state.workflowId)
+      if (!wf) return ctx.fail(err('notFound', '工作流定义不存在或已被删除'))
+      const remaining = wf.steps.filter((s) => !rec.state.completedStepIds.includes(s.id))
+      const nextId = remaining[0]?.id
+      const completed = nextId
+        ? [...rec.state.completedStepIds, nextId]
+        : [...rec.state.completedStepIds]
+      rec.state = {
+        ...rec.state,
+        status: completed.length >= wf.steps.length ? 'completed' : 'paused',
+        completedStepIds: completed,
+        checkpoint: completed.at(-1) ?? null,
+      }
+      return ctx.later(structuredClone(rec.state), 10)
     },
     storageUsageReport: (): Promise<StorageBlobEntry[]> => ctx.later([], 10),
     storageCleanupPreview: (): Promise<StorageCleanupPreview> =>
@@ -2053,11 +2557,12 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
     },
     customArtifactTypeList: () => ctx.later([...customTypes.values()], 10),
     customArtifactTypeUnregister: (typeKey: string) => {
-      const existing = customTypes.get(typeKey)
-      if (existing) customTypes.set(typeKey, { ...existing, active: false })
+      const normalizedKey = typeKey.trim()
+      const existing = customTypes.get(normalizedKey)
+      if (existing) customTypes.set(normalizedKey, { ...existing, active: false })
       return ctx.later(Boolean(existing), 10)
     },
-    syncConfigGet: () => ctx.later(structuredClone(syncConfig), 10),
+    syncConfigGet: () => ctx.later(structuredClone(buildSyncConfig()), 10),
     syncPreviewScope: (
       projectId: string,
       selectedVersionIds: string[],
@@ -2104,16 +2609,34 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       if (!pairedDeviceId.trim()) {
         return ctx.fail(err('invalid', '启用跨设备同步前必须完成新设备配对'))
       }
-      const scopes = projectScopes ?? projectIds.map((pid) => ({
+      const rawScopes = projectScopes ?? projectIds.map((pid) => ({
         projectId: pid,
         selectedVersionIds: [...(selectedVersionIds ?? [])],
         includeAssets,
         includeBoard,
       }))
-      const effectiveProjectIds = projectIds.filter((pid) => scopes.some((s) => s.projectId === pid))
-      for (const scope of scopes) {
-        if (effectiveProjectIds.length > 0 && !effectiveProjectIds.includes(scope.projectId)) continue
-        syncScopeConfigs.set(scope.projectId, {
+      const allowedProjectIds = new Set(projectIds)
+      const normalizedScopes = new Map<string, SyncProjectScopeInput>()
+      for (const scope of rawScopes) {
+        const projectId = scope.projectId.trim()
+        if (!projectId) return ctx.fail(err('invalid', '待同步项目不存在'))
+        if (allowedProjectIds.size > 0 && !allowedProjectIds.has(projectId)) {
+          return ctx.fail(err('invalid', `同步配置包含未在项目清单中的项目：${projectId}`))
+        }
+        const nextVersions = Array.from(
+          new Set(scope.selectedVersionIds.map((id) => id.trim()).filter(Boolean)),
+        )
+        normalizedScopes.set(projectId, {
+          projectId,
+          selectedVersionIds: nextVersions,
+          includeAssets: Boolean(scope.includeAssets),
+          includeBoard: Boolean(scope.includeBoard),
+        })
+      }
+      // Transactional: all validation above completes before any config/map mutation below.
+      syncScopeConfigs.clear()
+      for (const [projectId, scope] of normalizedScopes.entries()) {
+        syncScopeConfigs.set(projectId, {
           selectedVersionIds: [...scope.selectedVersionIds],
           includeAssets: scope.includeAssets,
           includeBoard: scope.includeBoard,
@@ -2122,10 +2645,10 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       syncConfig = {
         enabled: true,
         endpoint: cleanEndpoint.replace(/\/+$/, ''),
-        projectIds: effectiveProjectIds.length > 0 ? [...effectiveProjectIds] : [...projectIds],
+        projectIds: [...normalizedScopes.keys()].sort((a, b) => a.localeCompare(b)),
         pairedDeviceId: pairedDeviceId.trim().replace(/\/+$/, ''),
       }
-      return ctx.later(structuredClone(syncConfig), 10)
+      return ctx.later(structuredClone(buildSyncConfig()), 10)
     },
     syncRunOnce: (): Promise<SyncState> => {
       if (ctx.isStrictOffline?.()) {
@@ -2146,27 +2669,61 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       }, 10)
     },
     syncDisableAndRevoke: (): Promise<SyncConfig> => {
-      syncConfig = { enabled: false, endpoint: null, projectIds: [], pairedDeviceId: null }
+      syncConfig = {
+        enabled: false,
+        endpoint: null,
+        projectIds: [],
+        pairedDeviceId: null,
+        projectScopes: [],
+      }
       syncScopeConfigs.clear()
-      return ctx.later(structuredClone(syncConfig), 10)
+      return ctx.later(structuredClone(buildSyncConfig()), 10)
     },
     syncConfirmRemoteDelete: (
       projectId: string,
       objectId: string,
       confirmed: boolean,
-      remoteReceiptId: string | null = null,
+      _remoteReceiptId: string | null = null,
     ): Promise<SyncTombstone> => {
       if (!confirmed) return ctx.fail(err('invalid', '远端删除需二次确认'))
+      if (!syncConfig.enabled) {
+        return ctx.fail(err('invalid', '跨设备同步未启用，无法确认远端删除'))
+      }
+      if (!syncConfig.endpoint) {
+        return ctx.fail(err('invalid', '未配置同步端点，无法确认远端删除'))
+      }
+      if (ctx.isStrictOffline?.()) {
+        ctx.recordOutboundAudit?.({
+          destination: syncConfig.endpoint,
+          category: 'sync',
+          bytes: 0,
+          outcome: 'blocked_offline',
+          requestId: `sync-delete:${objectId}`,
+        })
+        return ctx.fail(err('network', '严格离线模式已开启，已阻止远端删除确认'))
+      }
+      const cleanObjectId = objectId.trim()
+      if (!cleanObjectId) return ctx.fail(err('invalid', '缺少远端对象 ID'))
+      // Client-provided receipts are ignored; only a successful server DELETE yields a server
+      // receipt and `remoteConfirmed: true` (matches sync_confirm_remote_delete_inner).
+      const serverReceipt = `server-delete-${ctx.newId()}`
+      ctx.recordOutboundAudit?.({
+        destination: syncConfig.endpoint,
+        category: 'sync',
+        bytes: cleanObjectId.length,
+        outcome: 'allowed',
+        requestId: `sync-delete:${cleanObjectId}`,
+      })
       const t: SyncTombstone = {
         id: ctx.newId(),
         projectId,
-        objectId,
+        objectId: cleanObjectId,
         deletedAt: Date.now(),
-        remoteConfirmed: Boolean(remoteReceiptId),
-        receiptId: remoteReceiptId,
+        remoteConfirmed: true,
+        receiptId: serverReceipt,
       }
       syncTombstones.unshift(t)
-      return ctx.later(t, 10)
+      return ctx.later(structuredClone(t), 10)
     },
   }
 }

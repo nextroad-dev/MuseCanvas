@@ -67,6 +67,7 @@ import type {
   DependencyUpdateResult,
   ErrorKind,
   EvidenceClaimCheck,
+  EvidenceLocateScope,
   EvidenceRange,
   ExportedSourceManifest,
   FetchOverview,
@@ -641,6 +642,7 @@ export const chatSend = (
   toolApprovalPolicy: ToolApprovalPolicy | null = null,
   webSearchEnabled: boolean | null = null,
   editTarget: ArtifactEditTargetRef | null = null,
+  taskKind: string | null = null,
 ) =>
   invoke<ChatSendResult>('chat_send', {
     conversationId,
@@ -654,6 +656,7 @@ export const chatSend = (
     toolApprovalPolicy,
     webSearchEnabled,
     editTarget,
+    taskKind,
     onEvent: channel(onEvent),
   })
 
@@ -667,6 +670,7 @@ export const chatRetry = (
   searchProviderId: string | null = null,
   toolApprovalPolicy: ToolApprovalPolicy | null = null,
   webSearchEnabled: boolean | null = null,
+  taskKind: string | null = null,
 ) =>
   invoke<ChatSendResult>('chat_retry', {
     assistantMessageId,
@@ -676,6 +680,7 @@ export const chatRetry = (
     searchProviderId,
     toolApprovalPolicy,
     webSearchEnabled,
+    taskKind,
     onEvent: channel(onEvent),
   })
 
@@ -695,6 +700,7 @@ export const chatEditResend = (
   searchProviderId: string | null = null,
   toolApprovalPolicy: ToolApprovalPolicy | null = null,
   webSearchEnabled: boolean | null = null,
+  taskKind: string | null = null,
 ) =>
   invoke<ChatSendResult>('chat_edit_resend', {
     conversationId,
@@ -706,6 +712,7 @@ export const chatEditResend = (
     searchProviderId,
     toolApprovalPolicy,
     webSearchEnabled,
+    taskKind,
     onEvent: channel(onEvent),
   })
 
@@ -1172,6 +1179,7 @@ export const artifactExportPreview = (
   versionId: string | null = null,
   pageBreaks: number[] | null = null,
   knownLocalPaths: string[] | null = null,
+  pdfHtml: string | null = null,
 ) =>
   invoke<ArtifactExportPreview>('artifact_export_preview', {
     conversationId,
@@ -1180,6 +1188,7 @@ export const artifactExportPreview = (
     mode,
     pageBreaks,
     knownLocalPaths,
+    pdfHtml,
   })
 
 export const artifactExportZip = (
@@ -1393,8 +1402,8 @@ export const templateExport = (id: string) =>
 export const templateImport = (rawJson: string) =>
   invoke<LocalTemplate>('template_import', { rawJson })
 
-export const contextPlanInspect = (conversationId: string) =>
-  invoke<ContextPlan>('context_plan_inspect', { conversationId })
+export const contextPlanInspect = (conversationId: string, modelId: string | null = null) =>
+  invoke<ContextPlan>('context_plan_inspect', { conversationId, modelId })
 
 export const contextItemSetPolicy = (
   conversationId: string,
@@ -1403,6 +1412,7 @@ export const contextItemSetPolicy = (
   pinned: boolean,
   excluded: boolean,
   tokenEstimate: number | null = null,
+  modelId: string | null = null,
 ) =>
   invoke<ContextPlan>('context_item_set_policy', {
     conversationId,
@@ -1411,17 +1421,20 @@ export const contextItemSetPolicy = (
     pinned,
     excluded,
     tokenEstimate,
+    modelId,
   })
 
 export const contextSummaryUpdate = (
   conversationId: string,
   summaryText: string,
   undo = false,
+  modelId: string | null = null,
 ) =>
   invoke<ContextPlan>('context_summary_update', {
     conversationId,
     summaryText,
     undo,
+    modelId,
   })
 
 export const ephemeralSessionCreate = (title: string | null = null) =>
@@ -1438,6 +1451,10 @@ export const chatPreviewRedactedRequest = (
   attachments: SendPreviewSliceInput[] = [],
   sources: AttachedSearchSource[] = [],
   editTarget: ArtifactEditTargetRef | null = null,
+  activeArtifact: ActiveArtifactContext | null = null,
+  searchProviderId: string | null = null,
+  webSearchEnabled: boolean | null = null,
+  toolApprovalPolicy: ToolApprovalPolicy | null = null,
 ) =>
   invoke<RedactedRequestPreview>('chat_preview_redacted_request', {
     conversationId,
@@ -1447,6 +1464,10 @@ export const chatPreviewRedactedRequest = (
     attachments,
     sources,
     editTarget,
+    activeArtifact,
+    searchProviderId,
+    webSearchEnabled,
+    toolApprovalPolicy,
   })
 
 // ---- visual editing: Composition, node ops, region annotations/batch proposals & isolated HTML/SVG (C01-C04)
@@ -1534,6 +1555,7 @@ export const compareRunStart = (
   budgetTokens: number,
   perRunEstimate: number | null = null,
   synthesisReserve: number | null = null,
+  projectId: string | null = null,
 ) =>
   invoke<ParallelCompareRun>('compare_run_start', {
     conversationId,
@@ -1541,21 +1563,54 @@ export const compareRunStart = (
     budgetTokens,
     perRunEstimate,
     synthesisReserve,
+    projectId,
+  })
+
+export const compareRunGet = (
+  compareId: string,
+  conversationId: string | null = null,
+  projectId: string | null = null,
+) =>
+  invoke<ParallelCompareRun>('compare_run_get', {
+    compareId,
+    conversationId,
+    projectId,
+  })
+
+export const compareRunList = (
+  conversationId: string,
+  projectId: string | null = null,
+) =>
+  invoke<ParallelCompareRun[]>('compare_run_list', {
+    conversationId,
+    projectId,
   })
 
 export const compareRunSynthesize = (
   compareId: string,
   branchResults: ParallelCompareBranch[],
   synthesisTokens: number | null = null,
+  conversationId: string | null = null,
+  projectId: string | null = null,
 ) =>
   invoke<ParallelCompareRun>('compare_run_synthesize', {
     compareId,
     branchResults,
     synthesisTokens,
+    conversationId,
+    projectId,
   })
 
-export const compareRunCancel = (compareId: string) =>
-  invoke<ParallelCompareRun>('compare_run_cancel', { compareId })
+export const compareRunCancel = (
+  compareId: string,
+  conversationId: string | null = null,
+  projectId: string | null = null,
+) =>
+  invoke<ParallelCompareRun>('compare_run_cancel', {
+    compareId,
+    conversationId,
+    projectId,
+  })
 
 export const taskProgressPause = (
   conversationId: string,
@@ -1626,18 +1681,33 @@ export const evidenceVerifyClaims = (
     claims,
   })
 
-export const evidenceLocateQuote = (snapshotId: string, quote: string) =>
-  invoke<EvidenceRange>('evidence_locate_quote', { snapshotId, quote })
+export const evidenceLocateQuote = (
+  snapshotId: string,
+  quote: string,
+  scope: EvidenceLocateScope = {},
+) =>
+  invoke<EvidenceRange>('evidence_locate_quote', {
+    snapshotId,
+    quote,
+    conversationId: scope.conversationId ?? null,
+    projectId: scope.projectId ?? null,
+    bindingId: scope.bindingId ?? null,
+    messageId: scope.messageId ?? null,
+    artifactId: scope.artifactId ?? null,
+    versionId: scope.versionId ?? null,
+  })
 
 export const sourceSnapshotRefresh = (
   bindingId: string,
   oldSnapshotId: string,
   fetchedContent: string | null = null,
+  conversationId: string | null = null,
 ) =>
   invoke<SourceRefreshPreview>('source_snapshot_refresh', {
     bindingId,
     oldSnapshotId,
     fetchedContent,
+    conversationId,
   })
 
 export const sourceBindingConfirmUpdate = (refreshId: string, confirm: boolean) =>
@@ -1920,13 +1990,15 @@ export const projectTransferImport = (archivePath: string) =>
   invoke<ProjectTransferImportResult>('project_transfer_import', { archivePath })
 
 export const customArtifactTypeRegister = (definition: CustomArtifactTypeDefinition) =>
-  invoke<CustomArtifactTypeDefinition>('custom_artifact_type_register', { definition })
+  invoke<CustomArtifactTypeDefinition>('custom_artifact_type_register', {
+    definition: { ...definition, typeKey: definition.typeKey.trim() },
+  })
 
 export const customArtifactTypeList = () =>
   invoke<CustomArtifactTypeDefinition[]>('custom_artifact_type_list')
 
 export const customArtifactTypeUnregister = (typeKey: string) =>
-  invoke<boolean>('custom_artifact_type_unregister', { typeKey })
+  invoke<boolean>('custom_artifact_type_unregister', { typeKey: typeKey.trim() })
 
 export const syncConfigGet = () => invoke<SyncConfig>('sync_config_get')
 
@@ -1973,11 +2045,12 @@ export const syncConfirmRemoteDelete = (
   projectId: string,
   objectId: string,
   confirmed: boolean,
-  remoteReceiptId: string | null = null,
 ) =>
+  // Never forward a client-provided receipt: remote deletion is only "verified" when the
+  // backend's own DELETE request succeeds and it returns the server receipt id.
   invoke<SyncTombstone>('sync_confirm_remote_delete', {
     projectId,
     objectId,
     confirmed,
-    remoteReceiptId,
+    remoteReceiptId: null,
   })

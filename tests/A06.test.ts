@@ -83,14 +83,19 @@ describe('RA06 · 真实导出预览、分页与脚本资源风险检查（行�
     const api = createMockApi()
     const conv = await api.conversationCreate('A06 版本失效')
     const v1 = await api.artifactCreate(conv.id, 'html', '版本一', MALICIOUS_HTML_FIXTURE)
-    const p1 = await api.artifactExportPreview(conv.id, v1.id, 'pdf', v1.versionId, [1000], [])
+    const p1 = await api.artifactExportPreview(conv.id, v1.id, 'pdf', v1.versionId, [1000], [], '<html><body>v1 print</body></html>')
+    await expect(
+      api.artifactExportPreview(conv.id, v1.id, 'pdf', v1.versionId, [1000], [], null),
+    ).rejects.toThrow()
 
     const v2 = await api.artifactUpdate(v1.id, v1.versionId, '<main><h1>纯净页面</h1></main>', '纯净页面')
     expect(isExportPreviewFresh(p1, v2.versionId)).toBe(false)
 
-    const p2 = await api.artifactExportPreview(conv.id, v1.id, 'pdf', v2.versionId, [1000], [])
+    const p2 = await api.artifactExportPreview(conv.id, v1.id, 'pdf', v2.versionId, [1000], [], '<html><body>v2 print</body></html>')
     expect(isExportPreviewFresh(p2, v2.versionId)).toBe(true)
     expect(p2.digest).not.toBe(p1.digest)
     expect(p2.hasInlineScripts).toBe(false)
+    const p2Tampered = await api.artifactExportPreview(conv.id, v1.id, 'pdf', v2.versionId, [1000], [], '<html><body>tampered</body></html>')
+    expect(p2Tampered.digest).not.toBe(p2.digest)
   })
 })

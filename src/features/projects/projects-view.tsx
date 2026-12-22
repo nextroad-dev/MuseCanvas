@@ -78,7 +78,11 @@ import { ProjectAssetList } from '@/features/attachments'
 import { ProjectBoardView } from './board'
 import { ProjectBrandPanel } from './brand'
 import { ProjectWorkflowPanel } from './workflow'
-import { DependencyImpactPanel } from './impact'
+import {
+  DependencyImpactPanel,
+  resolveImpactVersionPair,
+  type ImpactVersionOption,
+} from './impact'
 import { ProjectTransferPanel } from './transfer'
 import { createBoardSelectionConversation } from './project-conversation'
 import type { DependencyImpactPreview } from '@/lib/contract'
@@ -147,9 +151,108 @@ export function ProjectsView({
   const [importingAsset, setImportingAsset] = useState(false)
   const [impactArtifactId, setImpactArtifactId] = useState<string>('')
   const [impactPreview, setImpactPreview] = useState<DependencyImpactPreview | null>(null)
+  const [impactVersions, setImpactVersions] = useState<ImpactVersionOption[]>([])
+  const [impactFromVersion, setImpactFromVersion] = useState('')
+  const [impactToVersion, setImpactToVersion] = useState('')
+  const [impactLoadingVersions, setImpactLoadingVersions] = useState(false)
+  const [impactBusy, setImpactBusy] = useState(false)
+  const impactSeqRef = useRef(0)
+  const detailProjectIdRef = useRef<string | null>(null)
+  detailProjectIdRef.current = detail?.project.id ?? null
+  const detailArtifactsRef = useRef<ProjectDetail['artifacts']>([])
+  detailArtifactsRef.current = detail?.artifacts ?? []
   const assetInputRef = useRef<HTMLInputElement | null>(null)
   const moreMenuRef = useRef<HTMLDivElement | null>(null)
   const activeCardMenuRef = useRef<HTMLDivElement | null>(null)
+
+  // Project switch invalidates any in-flight impact analysis and clears previous selections.
+  useEffect(() => {
+    impactSeqRef.current += 1
+    setImpactArtifactId('')
+    setImpactPreview(null)
+    setImpactVersions([])
+    setImpactFromVersion('')
+    setImpactToVersion('')
+    setImpactLoadingVersions(false)
+    setImpactBusy(false)
+  }, [detail?.project.id])
+
+  const loadImpactVersions = async (artifactId: string, projectId: string | null) => {
+    const seq = ++impactSeqRef.current
+    setImpactArtifactId(artifactId)
+    setImpactPreview(null)
+    setImpactVersions([])
+    setImpactFromVersion('')
+    setImpactToVersion('')
+    if (!artifactId) {
+      setImpactLoadingVersions(false)
+      return
+    }
+    setImpactLoadingVersions(true)
+    try {
+      const history = await api.artifactHistory(artifactId)
+      if (seq !== impactSeqRef.current || detailProjectIdRef.current !== projectId) return
+      const currentVersionId =
+        detailArtifactsRef.current.find((item) => item.artifactId === artifactId)?.currentVersionId ?? null
+      const pair = resolveImpactVersionPair(
+        history.map((version) => ({ id: version.id, versionNumber: version.versionNumber })),
+        currentVersionId,
+      )
+      setImpactVersions(pair.versions)
+      setImpactFromVersion(pair.fromVersion)
+      setImpactToVersion(pair.toVersion)
+    } catch (err) {
+      if (seq === impactSeqRef.current && detailProjectIdRef.current === projectId) {
+        setError(err instanceof Error ? err.message : '加载作品版本历史失败')
+      }
+    } finally {
+      if (seq === impactSeqRef.current) setImpactLoadingVersions(false)
+    }
+  }
+
+  const handleAnalyzeImpact = async () => {
+    if (impactBusy) return
+    const projectId = detail?.project.id ?? null
+    const artifacts = detailArtifactsRef.current
+    const chosen =
+      artifacts.find((a) => a.artifactId === impactArtifactId) ?? artifacts[0]
+    if (!chosen) return
+    if (!impactFromVersion || !impactToVersion) {
+      setError('请先选择真实的起始版本与目标版本后再分析依赖影响')
+      return
+    }
+    if (impactFromVersion === impactToVersion) {
+      setError('起始版本与目标版本不能相同，请选择两个不同版本')
+      return
+    }
+    const seq = ++impactSeqRef.current
+    setImpactBusy(true)
+    setError(null)
+    try {
+      const preview = await api.artifactDependencyImpact(
+        chosen.artifactId,
+        impactFromVersion,
+        impactToVersion,
+      )
+      if (seq !== impactSeqRef.current || detailProjectIdRef.current !== projectId) return
+      setImpactPreview(preview)
+    } catch (err) {
+      if (seq === impactSeqRef.current && detailProjectIdRef.current === projectId) {
+        setError(err instanceof Error ? err.message : '分析依赖影响失败')
+      }
+    } finally {
+      if (seq === impactSeqRef.current) setImpactBusy(false)
+    }
+  }
+
+  useEffect(() => {
+    if (tab !== 'impact') return
+    const artifacts = detailArtifactsRef.current
+    if (artifacts.length === 0) return
+    if (impactArtifactId && artifacts.some((item) => item.artifactId === impactArtifactId)) return
+    const first = artifacts[0]
+    if (first) void loadImpactVersions(first.artifactId, detail?.project.id ?? null)
+  }, [tab, detail?.project.id, detail?.artifacts.length, impactArtifactId])
 
   useEffect(() => {
     if (!moreMenuOpen) return
@@ -1425,6 +1528,7 @@ export function ProjectsView({
 
                       {tab === 'board' && (
                         <ProjectBoardView
+                          key={detail.project.id}
                           projectId={detail.project.id}
                           onSendSelectionToAi={(payload) => {
                             const projectId = detail.project.id
@@ -1466,6 +1570,7 @@ export function ProjectsView({
 
                       {tab === 'workflow' && (
                         <ProjectWorkflowPanel
+                          key={detail.project.id}
                           projectId={detail.project.id}
                           conversationId={detail.conversations[0]?.id ?? null}
                         />
@@ -1477,7 +1582,9 @@ export function ProjectsView({
                             <select
                               aria-label="选择要分析依赖影响的作品"
                               value={impactArtifactId || detail.artifacts[0]?.artifactId || ''}
-                              onChange={(e) => setImpactArtifactId(e.target.value)}
+                              onChange={(e) =>
+                                void loadImpactVersions(e.target.value, detail.project.id)
+                              }
                               className="rounded-control border border-border bg-surface px-2.5 py-1.5 text-foreground"
                             >
                               {detail.artifacts.length === 0 ? (
@@ -1490,38 +1597,77 @@ export function ProjectsView({
                                 ))
                               )}
                             </select>
+                            <select
+                              aria-label="选择起始版本"
+                              value={impactFromVersion}
+                              disabled={impactLoadingVersions || impactVersions.length === 0}
+                              onChange={(e) => {
+                                setImpactFromVersion(e.target.value)
+                                setImpactPreview(null)
+                              }}
+                              className="rounded-control border border-border bg-surface px-2 py-1.5 text-foreground"
+                            >
+                              {impactVersions.length === 0 ? (
+                                <option value="">{impactLoadingVersions ? '加载版本中…' : '暂无版本'}</option>
+                              ) : (
+                                impactVersions.map((version) => (
+                                  <option key={`from-${version.id}`} value={version.id}>
+                                    v{version.versionNumber} ({version.id.slice(0, 8)})
+                                  </option>
+                                ))
+                              )}
+                            </select>
+                            <span className="text-muted-foreground">→</span>
+                            <select
+                              aria-label="选择目标版本"
+                              value={impactToVersion}
+                              disabled={impactLoadingVersions || impactVersions.length === 0}
+                              onChange={(e) => {
+                                setImpactToVersion(e.target.value)
+                                setImpactPreview(null)
+                              }}
+                              className="rounded-control border border-border bg-surface px-2 py-1.5 text-foreground"
+                            >
+                              {impactVersions.length === 0 ? (
+                                <option value="">{impactLoadingVersions ? '加载版本中…' : '暂无版本'}</option>
+                              ) : (
+                                impactVersions.map((version) => (
+                                  <option key={`to-${version.id}`} value={version.id}>
+                                    v{version.versionNumber} ({version.id.slice(0, 8)})
+                                  </option>
+                                ))
+                              )}
+                            </select>
                             <button
                               type="button"
-                              disabled={detail.artifacts.length === 0}
-                              onClick={() => {
-                                const chosen =
-                                  detail.artifacts.find((a) => a.artifactId === impactArtifactId) ??
-                                  detail.artifacts[0]
-                                if (!chosen) return
-                                void api
-                                  .artifactDependencyImpact(
-                                    chosen.artifactId,
-                                    chosen.currentVersionId,
-                                    chosen.currentVersionId,
-                                  )
-                                  .then(setImpactPreview)
-                                  .catch((err) =>
-                                    setError(err instanceof Error ? err.message : '分析依赖影响失败'),
-                                  )
-                              }}
+                              disabled={
+                                detail.artifacts.length === 0 ||
+                                impactBusy ||
+                                impactLoadingVersions ||
+                                !impactFromVersion ||
+                                !impactToVersion ||
+                                impactFromVersion === impactToVersion
+                              }
+                              onClick={() => void handleAnalyzeImpact()}
                               className={buttonClass('primary', 'sm')}
                             >
-                              分析依赖影响
+                              {impactBusy ? '分析中…' : '分析依赖影响'}
                             </button>
                           </div>
+                          {impactVersions.length < 2 && !impactLoadingVersions && impactArtifactId && (
+                            <p className="m-0 text-xs text-muted-foreground">
+                              该作品仅有一个版本，无法选择不同的起始/目标版本进行影响分析。
+                            </p>
+                          )}
                           {impactPreview ? (
                             <DependencyImpactPanel
+                              key={`${detail.project.id}:${impactArtifactId}:${impactPreview.fromVersion}:${impactPreview.toVersion}`}
                               artifactId={impactArtifactId || detail.artifacts[0]?.artifactId || ''}
                               preview={impactPreview}
                             />
                           ) : (
                             <p className="m-0 text-xs text-muted-foreground">
-                              选择作品后点击「分析依赖影响」，可预览下游受影响范围并按需勾选更新。
+                              选择作品与真实版本范围后点击「分析依赖影响」，可预览下游受影响范围并按需勾选更新。
                             </p>
                           )}
                         </div>

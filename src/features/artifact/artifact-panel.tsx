@@ -50,6 +50,8 @@ import type {
   SourceBindingView,
   VisualNodeOperation,
 } from '@/lib/contract'
+import { subscribeArtifactDataChanged } from './artifact-data-events'
+import { requestFreshExportPreview } from './export-preview'
 import { ArtifactRenderer, type ManagedPreviewState } from './artifact-renderer'
 import {
   collectChatNodeIds,
@@ -139,6 +141,8 @@ export interface ArtifactPanelProps {
   onExportArtifact?: (input: ArtifactExportInput) => Promise<ArtifactExportResult>
   onPickSavePath?: (defaultName: string, extension: string) => Promise<ArtifactExportPathSelection | null>
   onOpenSource?: (localLabel: string) => void
+  /** Optional host override for refreshing the list and selecting a newly created artifact. */
+  onSelectArtifact?: (doc: ArtifactDocument) => void
   agentStreaming?: boolean
   recovery?: PreviewRecoveryBinding
 }
@@ -173,6 +177,7 @@ export function ArtifactPanel({
   onExportArtifact,
   onPickSavePath,
   onOpenSource,
+  onSelectArtifact,
   agentStreaming = false,
   recovery,
 }: ArtifactPanelProps) {
@@ -225,6 +230,7 @@ export function ArtifactPanel({
   const showSecondaryPane = shouldShowNarrowPane(narrowViewport, splitTabs, Boolean(secondaryArtifact), narrowPane, 'secondary')
   const [splitDoc, setSplitDoc] = useState<ArtifactDocument | null>(null)
   const [splitError, setSplitError] = useState<string | null>(null)
+  const [splitReloadSeq, setSplitReloadSeq] = useState(0)
   useEffect(() => {
     if (!splitTabs || !secondaryTabId) {
       setSplitDoc(null)
@@ -246,7 +252,43 @@ export function ArtifactPanel({
     return () => {
       cancelled = true
     }
-  }, [splitTabs, secondaryTabId, artifacts])
+  }, [splitTabs, secondaryTabId, artifacts, splitReloadSeq])
+
+  // Secondary pane refreshes independently when its own artifact content changes.
+  useEffect(() => {
+    if (!splitTabs || !secondaryTabId) return
+    return subscribeArtifactDataChanged((detail) => {
+      if (detail.kind !== 'artifactUpdated') return
+      if (!detail.artifactId || detail.artifactId !== secondaryTabId) return
+      setSplitReloadSeq((seq) => seq + 1)
+    })
+  }, [splitTabs, secondaryTabId])
+
+  // Primary pane picks up cross-pane updates (e.g. sheet binding updates a bound chart artifact).
+  useEffect(() => {
+    const activeArtifactId = current?.id
+    if (!activeArtifactId) return
+    return subscribeArtifactDataChanged((detail) => {
+      if (detail.kind !== 'artifactUpdated' || detail.artifactId !== activeArtifactId) return
+      if (splitTabs && secondaryTabId && detail.artifactId === secondaryTabId) return
+      onRetryLoad()
+    })
+  }, [current?.id, splitTabs, secondaryTabId, onRetryLoad])
+
+  /**
+   * Creation flows (sheet import / image candidate commit) return a brand-new artifact.
+   * Selecting its id refreshes the list and reads the new document; hosts can override.
+   */
+  const handleSelectArtifact = useCallback(
+    (doc: ArtifactDocument) => {
+      if (onSelectArtifact) {
+        onSelectArtifact(doc)
+        return
+      }
+      onSelect(doc.id)
+    },
+    [onSelect, onSelectArtifact],
+  )
 
   const persistTabLayout = useCallback(
     (nextIds: string[], nextPinned: string[], nextSplit: boolean, nextExpanded: boolean) => {
@@ -378,7 +420,13 @@ export function ArtifactPanel({
     return () => {
       cancelled = true
     }
-  }, [current?.id, current?.type])
+  }, [current?.id, current?.type, displayed?.type, secondaryArtifact?.type, splitDoc?.type])
+
+  useEffect(() => {
+    setIsolatedNodes([])
+    setSelectedIsolatedNode(null)
+    setIsolatedOverlayNonce(null)
+  }, [current?.id, current?.versionId, conversationId])
 
   const activeCustomArtifactType = useMemo(() => {
     const typeName = displayed?.type ?? current?.type ?? ''
@@ -386,6 +434,13 @@ export function ArtifactPanel({
     const key = typeName.slice('custom:'.length)
     return customArtifactTypes.find((t) => t.typeKey === key) ?? null
   }, [customArtifactTypes, current?.type, displayed?.type])
+
+  const secondaryCustomArtifactType = useMemo(() => {
+    const typeName = splitDoc?.type ?? secondaryArtifact?.type ?? ''
+    if (!typeName.startsWith('custom:')) return null
+    const key = typeName.slice('custom:'.length)
+    return customArtifactTypes.find((t) => t.typeKey === key) ?? null
+  }, [customArtifactTypes, splitDoc?.type, secondaryArtifact?.type])
 
   const lockedNodeIds = useMemo(() => {
     if (!current || current.type !== 'composition') return [] as string[]
@@ -831,10 +886,60 @@ export function ArtifactPanel({
     void loadComparison(fromDefault, toDefault)
   }
 
+  const buildPdfHtmlForDoc = useCallback(
+    async (
+      doc: Pick<ArtifactDocument, 'type' | 'title' | 'content' | 'versionNumber' | 'id' | 'versionId'>,
+      pageBreaks: number[],
+    ): Promise<string> => {
+      if (doc.type === 'composition') {
+        const parsed = parseCompositionSpec(doc.content)
+        if (!parsed.ok) {
+          throw new Error(`组合页面配置校验失败：${parsed.error}`)
+        }
+        const chatNodeIds = collectChatNodeIds(parsed.value.root)
+        const chatHistories: Record<string, ComponentChatTurn[]> = {}
+        if (chatNodeIds.length > 0) {
+          await Promise.all(
+            chatNodeIds.map(async (nodeId) => {
+              try {
+                const rows = await api.componentHistory(doc.id, nodeId, doc.versionId)
+                chatHistories[nodeId] = rows.map((row) => ({
+                  question: row.question,
+                  answer: row.answer,
+                }))
+              } catch {
+                chatHistories[nodeId] = []
+              }
+            }),
+          )
+        }
+        return renderCompositionToPrintHtml(parsed.value, {
+          title: doc.title,
+          versionNumber: doc.versionNumber,
+          sources,
+          chatHistories,
+        })
+      }
+      if (doc.type === 'slides' || doc.type === 'html' || doc.type === 'markdown') {
+        const built = buildPaginatedPrintableHtml(
+          { type: doc.type, title: doc.title, content: doc.content },
+          pageBreaks,
+        )
+        setVisualStatus(`已按预览分页生成 ${built.pageCount} 页 PDF 内容`)
+        return built.html
+      }
+      throw new Error('PDF 导出仅适用于组合页面、演示文稿、Markdown 或 HTML 作品')
+    },
+    [sources],
+  )
+
   const executeExportPayload = useCallback(
     async (doc: ArtifactDocument, payload: ExportSubmitPayload): Promise<ArtifactExportResult> => {
       if (!onExportArtifact) {
         throw new Error('当前环境尚未接入导出服务')
+      }
+      if (payload.mode === 'pdf' && !payload.previewDigest?.trim()) {
+        throw new Error('PDF 导出缺少有效的预览摘要，请先执行导出预检后再导出')
       }
       let pngBase64: string | null = null
       let pngTilesBase64: string[] = []
@@ -878,44 +983,10 @@ export function ArtifactPanel({
           throw new Error('PNG 导出仅支持 SVG、图表、图片或 HTML 作品')
         }
       } else if (payload.mode === 'pdf') {
-        if (doc.type === 'composition') {
-          const parsed = parseCompositionSpec(doc.content)
-          if (!parsed.ok) {
-            throw new Error(`组合页面配置校验失败：${parsed.error}`)
-          }
-          const chatNodeIds = collectChatNodeIds(parsed.value.root)
-          const chatHistories: Record<string, ComponentChatTurn[]> = {}
-          if (chatNodeIds.length > 0) {
-            await Promise.all(
-              chatNodeIds.map(async (nodeId) => {
-                try {
-                  const rows = await api.componentHistory(doc.id, nodeId, doc.versionId)
-                  chatHistories[nodeId] = rows.map((row) => ({
-                    question: row.question,
-                    answer: row.answer,
-                  }))
-                } catch {
-                  chatHistories[nodeId] = []
-                }
-              }),
-            )
-          }
-          pdfHtml = await renderCompositionToPrintHtml(parsed.value, {
-            title: doc.title,
-            versionNumber: doc.versionNumber,
-            sources,
-            chatHistories,
-          })
-        } else if (doc.type === 'slides' || doc.type === 'html' || doc.type === 'markdown') {
-          const built = buildPaginatedPrintableHtml(
-            { type: doc.type, title: doc.title, content: doc.content },
-            payload.pageBreaks ?? [],
-          )
-          pdfHtml = built.html
-          setVisualStatus(`已按预览分页生成 ${built.pageCount} 页 PDF 内容`)
-        } else {
-          throw new Error('PDF 导出仅适用于组合页面、演示文稿、Markdown 或 HTML 作品')
-        }
+        pdfHtml =
+          payload.pdfHtml && payload.pdfHtml.trim()
+            ? payload.pdfHtml
+            : await buildPdfHtmlForDoc(doc, payload.pageBreaks ?? [])
       }
       return onExportArtifact({
         conversationId: conversationId ?? doc.conversationId,
@@ -934,7 +1005,7 @@ export function ArtifactPanel({
         knownLocalPaths: collectLocalAssetRefs(doc.content),
       })
     },
-    [conversationId, onExportArtifact, sources],
+    [buildPdfHtmlForDoc, conversationId, onExportArtifact],
   )
 
   const openExportDialogWithMode = useCallback((initialMode: ArtifactExportMode | null = null) => {
@@ -960,12 +1031,26 @@ export function ArtifactPanel({
       setQuickExporting(true)
       setQuickExportNotice(null)
       try {
+        let pageBreaks: number[] = []
+        let previewDigest: string | null = null
+        let pdfHtml: string | null = null
+        if (mode === 'pdf') {
+          // Quick PDF export must generate the printable HTML first, obtain a fresh preview
+          // digest bound to that exact HTML/breaks, and submit the same HTML for export.
+          pdfHtml = await buildPdfHtmlForDoc(displayed, [])
+          const preview = await requestFreshExportPreview(api, displayed, 'pdf', [], pdfHtml)
+          pageBreaks = preview.pageBreaks
+          previewDigest = preview.digest
+        }
         const res = await executeExportPayload(displayed, {
           mode,
           targetPath: selection.path,
           allowOverwrite: selection.overwriteConfirmed,
           sourcesFormat: 'none',
           acknowledgeRawUntrusted: false,
+          pageBreaks,
+          previewDigest,
+          pdfHtml,
         })
         setQuickExportNotice({ kind: 'success', message: `已导出至 ${res.path}` })
       } catch (err) {
@@ -977,7 +1062,15 @@ export function ArtifactPanel({
         setQuickExporting(false)
       }
     },
-    [displayed, draftDirty, executeExportPayload, onExportArtifact, onPickSavePath, openExportDialogWithMode],
+    [
+      buildPdfHtmlForDoc,
+      displayed,
+      draftDirty,
+      executeExportPayload,
+      onExportArtifact,
+      onPickSavePath,
+      openExportDialogWithMode,
+    ],
   )
 
   const handleCopyArtifactSource = useCallback(() => {
@@ -2571,6 +2664,7 @@ export function ArtifactPanel({
                       managedPreview={managedPreview}
                       selectedIsolatedNode={selectedIsolatedNode}
                       overlayNonce={isolatedOverlayNonce}
+                      isolatedNodes={isolatedNodes}
                       onSelectIsolatedNode={(selection) => {
                         setSelectedIsolatedNode(selection)
                         setVisualStatus(`已选择隔离节点 ${selection.tag}`)
@@ -2579,7 +2673,10 @@ export function ArtifactPanel({
                       lockedNodeIds={lockedNodeIds}
                       onSelectionChange={editingCurrent ? handleCompositionSelectionChange : undefined}
                       onNodeOp={editingCurrent ? (op) => void handleCompositionNodeOp(op) : undefined}
-                      onDocumentUpdated={() => onRetryLoad()}
+                      onDocumentUpdated={(doc) => {
+                        if (doc.id === current?.id) onRetryLoad()
+                      }}
+                      onSelectArtifact={handleSelectArtifact}
                     />
                   </ErrorBoundary>
                 </motion.div>
@@ -2670,7 +2767,17 @@ export function ArtifactPanel({
                   <ArtifactRenderer
                     key={`split:${splitDoc.id}:${splitDoc.versionId}`}
                     artifact={splitDoc}
-                    onDocumentUpdated={() => onRetryLoad()}
+                    customArtifactType={secondaryCustomArtifactType}
+                    onDocumentUpdated={(doc) => {
+                      if (doc.id !== splitDoc.id) return
+                      if (doc.versionId !== splitDoc.versionId) {
+                        setSplitDoc(doc)
+                      } else {
+                        // Chart recompute signals reload with the current version; refetch secondary independently.
+                        setSplitReloadSeq((seq) => seq + 1)
+                      }
+                    }}
+                    onSelectArtifact={handleSelectArtifact}
                   />
                 ) : (
                   <div className="flex h-full items-center justify-center text-xs text-muted-foreground" aria-busy="true">
@@ -2766,6 +2873,7 @@ export function ArtifactPanel({
         onSaveDraftFirst={() => flushSave(false)}
         onPickSavePath={onPickSavePath}
         onSubmit={handleExportSubmit}
+        buildPdfHtml={buildPdfHtmlForDoc}
         onClose={() => {
           setExportOpen(false)
           setExportInitialMode(null)

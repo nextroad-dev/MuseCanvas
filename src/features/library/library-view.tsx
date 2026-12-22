@@ -48,6 +48,11 @@ const PAGE_SIZE = 40
 const TOOLBAR_SELECT_CLASS =
   'h-(--control-toolbar) rounded-popover border-border/80 bg-surface px-3 text-xs font-medium hover:border-border-control/45 hover:bg-tonal/55 active:bg-tonal-active'
 
+/** Normalizes user-entered custom type keys so whitespace is never registered/stored. */
+export function normalizeCustomTypeKey(raw: string): string {
+  return raw.trim().toLowerCase()
+}
+
 export function LibraryView({
   conversations,
   activeConversationId,
@@ -121,20 +126,28 @@ export function LibraryView({
   }, [librarySection])
 
   const handleRegisterCustomType = async () => {
-    const key = newTypeKey.trim().toLowerCase()
+    const key = normalizeCustomTypeKey(newTypeKey)
     if (!key) return
+    const fields = newTypeFields
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0)
     setError(null)
     try {
       const created = await api.customArtifactTypeRegister({
         typeKey: key,
         schemaVersion: 1,
-        renderer: { layout: newTypeLayout, fields: newTypeFields.split(',').map((s) => s.trim()).filter((s) => s.length > 0) },
+        renderer: { layout: newTypeLayout.trim(), fields },
         exportModes: ['raw'],
         active: true,
       })
-      setCustomTypes((prev) => [...prev.filter((t) => t.typeKey !== created.typeKey), created])
+      const trimmedKey = created.typeKey.trim()
+      setCustomTypes((prev) => [
+        ...prev.filter((t) => t.typeKey.trim() !== trimmedKey),
+        { ...created, typeKey: trimmedKey },
+      ])
       setNewTypeKey('')
-      setStatusNote(`已注册声明式自定义作品类型「${created.typeKey}」`)
+      setStatusNote(`已注册声明式自定义作品类型「${trimmedKey}」`)
     } catch (err) {
       setError(err instanceof Error ? err.message : '注册自定义类型失败')
     }
@@ -325,16 +338,18 @@ export function LibraryView({
                 {customTypes.map((ct) => (
                   <li key={ct.typeKey} className="flex items-center justify-between gap-2 rounded-control border border-border bg-canvas px-3 py-2">
                     <span className="font-mono text-foreground">
-                      custom:{ct.typeKey} (v{ct.schemaVersion}) · {ct.active ? '已启用' : '已卸载（原数据只读保留）'}
+                      custom:{ct.typeKey.trim()} (v{ct.schemaVersion}) · {ct.active ? '已启用' : '已卸载（原数据只读保留）'}
                     </span>
                     {ct.active && (
                       <button
                         type="button"
                         onClick={() =>
-                          void api.customArtifactTypeUnregister(ct.typeKey).then(() =>
+                          void api.customArtifactTypeUnregister(ct.typeKey.trim()).then(() =>
                             setCustomTypes((prev) =>
                               prev.map((item) =>
-                                item.typeKey === ct.typeKey ? { ...item, active: false } : item,
+                                item.typeKey.trim() === ct.typeKey.trim()
+                                  ? { ...item, typeKey: item.typeKey.trim(), active: false }
+                                  : item,
                               ),
                             ),
                           )

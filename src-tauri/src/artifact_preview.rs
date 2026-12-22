@@ -396,6 +396,15 @@ pub fn inspect_isolated_source_tree(source: &str, is_svg: bool) -> Vec<IsolatedN
     while pos < source.len() && nodes.len() < 128 {
         let Some(rel) = source[pos..].find('<') else { break };
         let start = pos + rel;
+        // Skip the entire HTML/XML comment body so tags inside `<!-- ... -->` are never exposed
+        // as editable nodes (C04).
+        if source[start..].starts_with("<!--") {
+            match source[start + 4..].find("-->") {
+                Some(end) => pos = start + 4 + end + 3,
+                None => break,
+            }
+            continue;
+        }
         if source[start..].starts_with("</") || source[start..].starts_with("<!") || source[start..].starts_with("<?") {
             pos = start + 2;
             continue;
@@ -1392,5 +1401,31 @@ mod q02r4_c04_quoted_gt {
         assert!(inserted.contains(r#"title="a>b""#), "quoted > preserved: {inserted}");
         assert!(inserted.contains(r#"class="ok""#));
         inserted.clear();
+    }
+
+    #[test]
+    fn q02r5_07_html_comments_are_skipped_and_tags_inside_are_not_exposed() {
+        let html = r#"<!-- <p id="secret">hidden</p><button id="ghost">x</button> --><p id="visible">ok</p><!-- tail <div id="tail">no</div> -->"#;
+        let nodes = inspect_isolated_source_tree(html, false);
+        assert_eq!(nodes.len(), 1, "only the real paragraph may be exposed: {nodes:?}");
+        assert_eq!(nodes[0].tag, "p");
+        assert_eq!(nodes[0].id_attr.as_deref(), Some("visible"));
+        assert!(!nodes.iter().any(|n| n.id_attr.as_deref() == Some("secret")));
+        assert!(!nodes.iter().any(|n| n.tag == "button" || n.id_attr.as_deref() == Some("ghost")));
+        // The visible node range points at real markup, not inside the comment.
+        assert_eq!(&html[nodes[0].source_range.start..nodes[0].source_range.end], r#"<p id="visible">ok</p>"#);
+        // SVG comments are skipped the same way.
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><!-- <rect id="ghost" width="1" height="1"/> --><rect id="real" width="4" height="4"/></svg>"#;
+        let svg_nodes = inspect_isolated_source_tree(svg, true);
+        assert_eq!(svg_nodes.len(), 1, "comment SVG element must not be exposed: {svg_nodes:?}");
+        assert_eq!(svg_nodes[0].id_attr.as_deref(), Some("real"));
+        // Unterminated comment hides the rest instead of exposing fabricated tags.
+        let broken = r#"<!-- <p id="never">oops</p>"#;
+        assert!(inspect_isolated_source_tree(broken, false).is_empty());
+        // Overlay nonce issued by inspect/issue command remains single-use and validates edits.
+        let nonce = issue_overlay_nonce();
+        assert!(!nonce.trim().is_empty());
+        assert!(verify_overlay_message_nonce(&nonce));
+        assert!(!verify_overlay_message_nonce(&nonce));
     }
 }

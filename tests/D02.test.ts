@@ -17,18 +17,39 @@ describe('RD02 · 并行模型比较、部分失败综合与原子预算（行�
     const started = await api.compareRunStart(conv.id, ['m-a', 'm-b'], 10000, 2000, 1500)
     expect(started.reserved).toBe(5500)
 
-    const synth = await api.compareRunSynthesize(
-      started.id,
-      [
-        { runId: started.runIds[0], modelId: 'm-a', status: 'done', content: '方案甲结论', usageTokens: 800, error: null },
-        { runId: started.runIds[1], modelId: 'm-b', status: 'failed', content: null, usageTokens: 0, error: '429 rate limit' },
-      ],
-      400,
-    )
+    // Background branches settle asynchronously; the persisted run is retrievable via get/list.
+    let settled = started
+    for (let i = 0; i < 40; i++) {
+      settled = await api.compareRunGet(started.id, conv.id)
+      if (settled.status !== 'running') break
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    expect(settled.status).toBe('awaiting_synthesis')
+    expect(settled.branches.every((b) => b.status === 'done')).toBe(true)
+    const listed = await api.compareRunList(conv.id)
+    expect(listed.some((run) => run.id === started.id)).toBe(true)
+    const branchUsage = settled.branches.reduce((sum, b) => sum + b.usageTokens, 0)
+
+    const synth = await api.compareRunSynthesize(started.id, [], 400, conv.id)
     expect(synth.status).toBe('completed')
     expect(synth.synthesisId).toBeTruthy()
     expect(synth.reserved).toBe(0)
-    expect(synth.usage).toBe(1200)
+    expect(synth.usage).toBe(branchUsage + 400)
+    // Synthesis uses persisted branches only (caller payload ignored) and is idempotent.
+    const replay = await api.compareRunSynthesize(
+      started.id,
+      [{ runId: started.runIds[0], modelId: 'm-a', status: 'failed', content: null, usageTokens: 0, error: 'forged' }],
+      9999,
+      conv.id,
+    )
+    expect(replay.synthesisId).toBe(synth.synthesisId)
+    expect(replay.usage).toBe(synth.usage)
+    // Completed runs cannot be overwritten by cancel.
+    const cancelledCompleted = await api.compareRunCancel(started.id, conv.id)
+    expect(cancelledCompleted.status).toBe('completed')
+    // Cross-conversation/run scope queries are rejected.
+    const other = await api.conversationCreate('另一个会话')
+    await expect(api.compareRunGet(started.id, other.id)).rejects.toThrow()
   })
 
   test('取消进行中的并行比较运行后立即释放全部预留预算', async () => {

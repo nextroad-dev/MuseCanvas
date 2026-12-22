@@ -381,6 +381,7 @@ pub fn artifact_export_preview(
     mode: ArtifactExportMode,
     page_breaks: Option<Vec<u32>>,
     known_local_paths: Option<Vec<String>>,
+    pdf_html: Option<String>,
 ) -> AppResult<ArtifactExportPreview> {
     let conn = lock_db(&state)?;
     let doc = repo::artifact::read_scoped(
@@ -390,11 +391,18 @@ pub fn artifact_export_preview(
         &artifact_id,
         version_id.as_deref(),
     )?;
-    Ok(export::inspect_export_preview(
+    let print_payload = pdf_html.as_deref().filter(|html| !html.trim().is_empty());
+    if mode == ArtifactExportMode::Pdf && print_payload.is_none() {
+        return Err(AppError::invalid(
+            "PDF 导出预览缺少待打印的页面内容（pdfHtml），无法生成绑定打印内容的预览摘要",
+        ));
+    }
+    Ok(export::inspect_export_preview_with_print_payload(
         &doc,
         mode,
         page_breaks.as_deref().unwrap_or(&[]),
         known_local_paths.as_deref().unwrap_or(&[]),
+        print_payload,
     ))
 }
 
@@ -694,6 +702,11 @@ pub(crate) fn validate_pdf_export_preview(
     doc: &ArtifactDocument,
     input: &ArtifactExportInput,
 ) -> AppResult<()> {
+    let print_html = input
+        .pdf_html
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| AppError::invalid("PDF 导出缺少待打印的页面内容"))?;
     let expected_digest = input
         .preview_digest
         .as_deref()
@@ -702,15 +715,16 @@ pub(crate) fn validate_pdf_export_preview(
         .ok_or_else(|| {
             AppError::invalid("PDF 导出缺少有效的预览摘要，请重新打开导出预览后再确认")
         })?;
-    let actual_preview = export::inspect_export_preview(
+    let actual_preview = export::inspect_export_preview_with_print_payload(
         doc,
         ArtifactExportMode::Pdf,
         &input.preview_page_breaks,
         &input.known_local_paths,
+        Some(print_html),
     );
     if actual_preview.digest != expected_digest {
         return Err(AppError::invalid(
-            "PDF 导出预览摘要已过期或作品版本已变化，请重新预览后再确认导出",
+            "PDF 导出预览摘要已过期、打印内容被篡改或作品版本已变化，请重新预览后再确认导出",
         ));
     }
     Ok(())
@@ -739,11 +753,15 @@ pub(crate) fn execute_export_with_bindings(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let actual = export::inspect_export_preview(
+        let actual = export::inspect_export_preview_with_print_payload(
             doc,
             input.mode,
             &input.preview_page_breaks,
             &input.known_local_paths,
+            input
+                .pdf_html
+                .as_deref()
+                .filter(|s| !s.trim().is_empty()),
         );
         if actual.digest != expected_digest {
             return Err(AppError::invalid(
@@ -1539,14 +1557,37 @@ mod q02r4_a06_pdf_digest_tests {
             known_local_paths: Vec::new(),
         };
         assert!(validate_pdf_export_preview(&doc, &input).is_err(), "missing digest must be rejected");
-        let preview = export::inspect_export_preview(
+        let preview = export::inspect_export_preview_with_print_payload(
             &doc,
             ArtifactExportMode::Pdf,
             &input.preview_page_breaks,
             &input.known_local_paths,
+            input.pdf_html.as_deref(),
         );
         input.preview_digest = Some(preview.digest.clone());
         assert!(validate_pdf_export_preview(&doc, &input).is_ok());
+        // Tampered pdfHtml with the same version/digest must be rejected.
+        let original_html = input.pdf_html.clone();
+        input.pdf_html = Some("<html><body>tampered<script>evil()</script></body></html>".into());
+        let tampered = validate_pdf_export_preview(&doc, &input).unwrap_err();
+        assert!(tampered.message.contains("篡改") || tampered.message.contains("预览摘要"),
+            "unexpected tampered payload error: {}", tampered.message);
+        input.pdf_html = original_html;
+        // Missing pdfHtml is rejected even when a digest is present.
+        input.pdf_html = Some("   ".into());
+        assert!(validate_pdf_export_preview(&doc, &input).is_err());
+        input.pdf_html = Some("<html><body>x</body></html>".into());
+        // A preview digest issued without print payload cannot validate a real PDF export.
+        let payloadless = export::inspect_export_preview_with_print_payload(
+            &doc,
+            ArtifactExportMode::Pdf,
+            &input.preview_page_breaks,
+            &input.known_local_paths,
+            None,
+        );
+        input.preview_digest = Some(payloadless.digest);
+        assert!(validate_pdf_export_preview(&doc, &input).is_err());
+        input.preview_digest = Some(preview.digest.clone());
         // Changing known local paths or page breaks invalidates the preview digest.
         input.known_local_paths = vec!["attachments/a.png".into()];
         assert!(validate_pdf_export_preview(&doc, &input).is_err());

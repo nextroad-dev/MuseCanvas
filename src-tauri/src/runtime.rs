@@ -454,40 +454,93 @@ pub fn ensure_outbound_allowed(
     Ok(())
 }
 
-/// Resolves a consented, enabled fallback target when a primary model hits HTTP 429
-/// RateLimit (D01). NEVER mutates global `manualModelId` or `preferred_model_id`.
+/// Validates that a model's resolved capabilities can actually serve `task_kind`.
+/// Non-chat/embedding models are never eligible; tool-assisted tasks also require at least
+/// unverified/attemptable tool-calling capability (never an explicitly unsupported model).
+pub fn model_supports_task(
+    conn: &Connection,
+    model_id: &str,
+    task_kind: &str,
+    model_meta_cache: Option<&ModelMetaCache>,
+    requires_tools: bool,
+) -> AppResult<bool> {
+    let caps = match model_meta_cache {
+        Some(cache) => {
+            crate::provider::capabilities::for_model_with_caches(conn, cache, model_id)?
+        }
+        None => crate::provider::capabilities::for_model(conn, model_id)?,
+    };
+    if caps.is_chat_model == CapabilityState::Unsupported {
+        return Ok(false);
+    }
+    if requires_tools && caps.tool_calling == CapabilityState::Unsupported {
+        return Ok(false);
+    }
+    // Task-specific minimum checks: coding/writing/analysis all require a verified or
+    // attemptable chat model; keep task_kind normalization strict to avoid silent misrouting.
+    let normalized = task_kind.trim();
+    if normalized.is_empty() {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Resolves a consented, enabled, credential-backed and capability-compatible fallback target
+/// for the exact `task_kind` + primary model when the primary hits HTTP 429 RateLimit (D01).
+/// NEVER mutates global `manualModelId` or `preferred_model_id`.
 pub fn resolve_rate_limit_fallback_target(
     conn: &Connection,
     creds: &dyn CredentialStore,
     primary_model_id: &str,
+    task_kind: &str,
+    model_meta_cache: Option<&ModelMetaCache>,
+    requires_tools: bool,
 ) -> AppResult<Option<ChatTarget>> {
+    let kind = task_kind.trim();
+    if kind.is_empty() || is_strict_offline_active() || repo::settings::is_strict_offline(conn) {
+        return Ok(None);
+    }
     let rules = crate::commands::workspace_d::load_routing_rules(conn)?;
-    // Only an explicitly configured task primary matching the current model may fall back;
-    // a rule with `primary_id = None` must not hijack every model.
-    let matching_rule = rules
-        .into_iter()
-        .find(|r| {
-            r.consent
-                && r.primary_id.as_deref() == Some(primary_model_id)
-                && !r.allowed_fallbacks.is_empty()
-        });
+    // Select the exact rule for this task kind + primary model; never the first primary_id
+    // match across unrelated task kinds, and a rule with `primary_id = None` never hijacks.
+    let matching_rule = rules.into_iter().find(|r| {
+        r.task_kind.trim() == kind
+            && r.consent
+            && r.primary_id.as_deref() == Some(primary_model_id)
+            && !r.allowed_fallbacks.is_empty()
+    });
     let Some(rule) = matching_rule else {
         return Ok(None);
     };
     let mut available_ids = Vec::new();
-    for prov in repo::provider::list(conn)? {
+    for candidate_id in &rule.allowed_fallbacks {
+        if candidate_id == primary_model_id {
+            continue;
+        }
+        let Some(prov) = repo::model::get(conn, candidate_id)
+            .ok()
+            .and_then(|m| repo::provider::get(conn, &m.provider_id).ok())
+        else {
+            continue;
+        };
         if !prov.enabled {
             continue;
         }
-        for m in repo::model::list_for_provider(conn, &prov.id)? {
-            if m.id != primary_model_id {
-                available_ids.push(m.id);
-            }
+        // Credential/offline validation via resolve_target; skip candidates that cannot auth.
+        if resolve_target(conn, creds, candidate_id).is_err() {
+            continue;
         }
+        if !model_supports_task(conn, candidate_id, kind, model_meta_cache, requires_tools)? {
+            continue;
+        }
+        available_ids.push(candidate_id.clone());
+    }
+    if available_ids.is_empty() {
+        return Ok(None);
     }
     let decision = crate::commands::workspace_d::resolve_fallback_inner(
         conn,
-        &rule.task_kind,
+        kind,
         ErrorKind::RateLimit,
         &available_ids,
     )?;
@@ -2548,6 +2601,85 @@ fn trim_context(
         }
     }
     request.messages = turns
+        .into_iter()
+        .zip(keep)
+        .filter(|(_, keep_it)| *keep_it)
+        .flat_map(|((turn, _), _)| turn)
+        .collect();
+    Ok(())
+}
+
+/// Applies the same conservative turn-trimming rules as `trim_context` to a preview history
+/// (draft included as the mandatory newest turn), so B07 preview matches the real send budget.
+pub(crate) fn trim_preview_messages(
+    messages: &mut Vec<Message>,
+    system: Option<&str>,
+    context_budget: u32,
+    pinned_ids: &HashSet<String>,
+) -> AppResult<()> {
+    let input_budget = context_budget.saturating_sub(OUTPUT_TOKEN_RESERVE);
+    let system_cost = system.map(estimate_tokens).unwrap_or_default();
+    if system_cost >= input_budget {
+        return Err(AppError::invalid(
+            "system instructions exceed the conservative context budget; shorten them or raise the assistant budget",
+        ));
+    }
+    let message_cost = |m: &Message| -> u32 {
+        let content = if m.role == MessageRole::User {
+            format_user_content_with_sources(&m.content, &m.sources)
+        } else {
+            m.content.clone()
+        };
+        estimate_tokens(&content).saturating_add(4)
+    };
+    let mut turns: Vec<(Vec<Message>, bool)> = Vec::new();
+    for message in messages.drain(..) {
+        let is_pinned = pinned_ids.contains(&message.id);
+        if message.role == MessageRole::User || turns.is_empty() {
+            turns.push((vec![message], is_pinned));
+        } else if let Some(turn) = turns.last_mut() {
+            turn.0.push(message);
+            turn.1 = turn.1 || is_pinned;
+        }
+    }
+    if turns.is_empty() {
+        return Ok(());
+    }
+    let costs: Vec<u32> = turns
+        .iter()
+        .map(|(turn, _)| turn.iter().map(message_cost).sum::<u32>())
+        .collect();
+    let last_idx = turns.len() - 1;
+    let mut keep = vec![false; turns.len()];
+    let mut used = system_cost;
+    for i in (0..turns.len()).rev() {
+        let mandatory = turns[i].1 || i == last_idx;
+        if !mandatory {
+            continue;
+        }
+        if used.saturating_add(costs[i]) > input_budget {
+            if i == last_idx {
+                return Err(AppError::invalid(
+                    "the current message exceeds the conservative context budget; shorten it or raise the assistant budget",
+                ));
+            }
+            return Err(AppError::invalid(
+                "已固定的上下文项与当前消息超出保守上下文预算；请取消部分固定项或调高预算后再发送",
+            ));
+        }
+        keep[i] = true;
+        used = used.saturating_add(costs[i]);
+    }
+    for i in (0..turns.len()).rev() {
+        if keep[i] {
+            continue;
+        }
+        if used.saturating_add(costs[i]) <= input_budget {
+            keep[i] = true;
+            used = used.saturating_add(costs[i]);
+        }
+    }
+    *messages = turns
         .into_iter()
         .zip(keep)
         .filter(|(_, keep_it)| *keep_it)
@@ -12364,7 +12496,7 @@ mod d01 {
         )
         .unwrap();
         assert!(
-            resolve_rate_limit_fallback_target(&conn, &creds, &m_primary.id)
+            resolve_rate_limit_fallback_target(&conn, &creds, &m_primary.id, "writing", None, false)
                 .unwrap()
                 .is_none()
         );
@@ -12375,10 +12507,168 @@ mod d01 {
             [],
         )
         .unwrap();
-        let fallback = resolve_rate_limit_fallback_target(&conn, &creds, &m_primary.id)
-            .unwrap()
-            .expect("consented fallback target");
+        let fallback = resolve_rate_limit_fallback_target(
+            &conn,
+            &creds,
+            &m_primary.id,
+            "writing",
+            None,
+            false,
+        )
+        .unwrap()
+        .expect("consented fallback target");
         assert_eq!(fallback.model.id, m_backup.id);
+        assert_eq!(
+            repo::settings::get(&conn, "model.manual_id").unwrap().as_deref(),
+            Some(m_primary.id.as_str())
+        );
+    }
+
+    #[test]
+    fn q02r5_d01_fallback_requires_exact_task_kind_capability_enabled_provider_and_credentials() {
+        let conn = test_conn();
+        let creds = crate::runtime::f06::MemCreds::default();
+        let prov = repo::provider::create(
+            &conn,
+            &NewProvider {
+                name: "Main".into(),
+                protocol: Protocol::OpenAiChat,
+                base_url: "https://api.example.invalid/v1".into(),
+                preset_id: None,
+                api_key: None,
+                auth_mode: None,
+            },
+        )
+        .unwrap();
+        creds.set(&prov.id, "sk-main").unwrap();
+        let m_primary = repo::model::add(&conn, &prov.id, "gpt-primary", "Primary").unwrap();
+        let m_writing = repo::model::add(&conn, &prov.id, "gpt-writing", "Writing").unwrap();
+        let m_coding = repo::model::add(&conn, &prov.id, "gpt-coding", "Coding").unwrap();
+        // OpenAI preset embedding model: resolves to is_chat_model=Unsupported.
+        let openai = repo::provider::create(
+            &conn,
+            &NewProvider {
+                name: "OpenAI".into(),
+                protocol: Protocol::OpenAiResponses,
+                base_url: "https://api.openai.com/v1".into(),
+                preset_id: Some("openai".into()),
+                api_key: None,
+                auth_mode: None,
+            },
+        )
+        .unwrap();
+        creds.set(&openai.id, "sk-openai").unwrap();
+        let m_embed = repo::model::add(&conn, &openai.id, "text-embedding-3-large", "Embedding").unwrap();
+        // Disabled provider candidate
+        let disabled_prov = repo::provider::create(
+            &conn,
+            &NewProvider {
+                name: "Disabled".into(),
+                protocol: Protocol::OpenAiChat,
+                base_url: "https://disabled.example.invalid/v1".into(),
+                preset_id: None,
+                api_key: None,
+                auth_mode: None,
+            },
+        )
+        .unwrap();
+        creds.set(&disabled_prov.id, "sk-disabled").unwrap();
+        conn.execute("UPDATE providers SET enabled = 0 WHERE id = ?1", [&disabled_prov.id]).unwrap();
+        let m_disabled = repo::model::add(&conn, &disabled_prov.id, "gpt-disabled", "Disabled").unwrap();
+        // Enabled provider with missing credentials
+        let nocred_prov = repo::provider::create(
+            &conn,
+            &NewProvider {
+                name: "NoCred".into(),
+                protocol: Protocol::OpenAiChat,
+                base_url: "https://nocred.example.invalid/v1".into(),
+                preset_id: None,
+                api_key: None,
+                auth_mode: None,
+            },
+        )
+        .unwrap();
+        let m_nocred = repo::model::add(&conn, &nocred_prov.id, "gpt-nocred", "NoCred").unwrap();
+        repo::settings::set(&conn, "model.manual_id", &m_primary.id).unwrap();
+
+        // Two task kinds with same primary but different allowed fallbacks; exact kind must win.
+        conn.execute(
+            "INSERT INTO task_routing_rules (task_kind, primary_id, allowed_fallbacks_json, consent, updated_at)
+             VALUES ('writing', ?1, ?2, 1, 1), ('coding', ?1, ?3, 1, 1)",
+            rusqlite::params![
+                m_primary.id,
+                serde_json::to_string(&vec![m_writing.id.clone(), m_embed.id.clone(), m_disabled.id.clone(), m_nocred.id.clone()]).unwrap(),
+                serde_json::to_string(&vec![m_coding.id.clone()]).unwrap(),
+            ],
+        )
+        .unwrap();
+        let writing = resolve_rate_limit_fallback_target(
+            &conn,
+            &creds,
+            &m_primary.id,
+            "writing",
+            None,
+            false,
+        )
+        .unwrap()
+        .expect("writing fallback");
+        assert_eq!(writing.model.id, m_writing.id, "must pick first compatible enabled+credentialed fallback");
+
+        let coding = resolve_rate_limit_fallback_target(
+            &conn,
+            &creds,
+            &m_primary.id,
+            "coding",
+            None,
+            false,
+        )
+        .unwrap()
+        .expect("coding fallback");
+        assert_eq!(coding.model.id, m_coding.id, "must select exact task_kind rule, not first primary_id match");
+
+        // Unknown task kind must not reuse any primary matching rule.
+        assert!(resolve_rate_limit_fallback_target(&conn, &creds, &m_primary.id, "analysis", None, false)
+            .unwrap()
+            .is_none());
+
+        // Only incompatible/disabled/missing-credential candidates -> no fallback.
+        conn.execute(
+            "UPDATE task_routing_rules SET allowed_fallbacks_json = ?1 WHERE task_kind = 'writing'",
+            [serde_json::to_string(&vec![m_embed.id.clone()]).unwrap()],
+        )
+        .unwrap();
+        assert!(resolve_rate_limit_fallback_target(&conn, &creds, &m_primary.id, "writing", None, false)
+            .unwrap()
+            .is_none(), "embedding model must be rejected as incompatible");
+        conn.execute(
+            "UPDATE task_routing_rules SET allowed_fallbacks_json = ?1 WHERE task_kind = 'writing'",
+            [serde_json::to_string(&vec![m_disabled.id.clone()]).unwrap()],
+        )
+        .unwrap();
+        assert!(resolve_rate_limit_fallback_target(&conn, &creds, &m_primary.id, "writing", None, false)
+            .unwrap()
+            .is_none(), "disabled provider must be rejected");
+        conn.execute(
+            "UPDATE task_routing_rules SET allowed_fallbacks_json = ?1 WHERE task_kind = 'writing'",
+            [serde_json::to_string(&vec![m_nocred.id.clone()]).unwrap()],
+        )
+        .unwrap();
+        assert!(resolve_rate_limit_fallback_target(&conn, &creds, &m_primary.id, "writing", None, false)
+            .unwrap()
+            .is_none(), "missing credentials must be rejected");
+
+        // Rule with primary_id NULL consent must never hijack.
+        conn.execute(
+            "INSERT INTO task_routing_rules (task_kind, primary_id, allowed_fallbacks_json, consent, updated_at)
+             VALUES ('analysis', NULL, ?1, 1, 1)",
+            [serde_json::to_string(&vec![m_writing.id.clone()]).unwrap()],
+        )
+        .unwrap();
+        assert!(resolve_rate_limit_fallback_target(&conn, &creds, &m_primary.id, "analysis", None, false)
+            .unwrap()
+            .is_none());
+
+        // Global manual model selection is untouched.
         assert_eq!(
             repo::settings::get(&conn, "model.manual_id").unwrap().as_deref(),
             Some(m_primary.id.as_str())

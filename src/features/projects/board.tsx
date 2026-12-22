@@ -13,6 +13,15 @@ import type {
   ProjectBoardState,
 } from '@/lib/contract'
 
+function emptyBoard(projectId: string): ProjectBoardState {
+  return {
+    projectId,
+    nodes: [],
+    edges: [],
+    transform: { x: 0, y: 0, scale: 1 },
+  }
+}
+
 export function ProjectBoardView({
   projectId,
   onSendSelectionToAi,
@@ -20,34 +29,70 @@ export function ProjectBoardView({
   projectId: string
   onSendSelectionToAi?: (payload: ProjectBoardSelectionPayload) => void
 }) {
-  const [board, setBoard] = useState<ProjectBoardState>({
-    projectId,
-    nodes: [],
-    edges: [],
-    transform: { x: 0, y: 0, scale: 1 },
-  })
+  const [board, setBoard] = useState<ProjectBoardState>(() => emptyBoard(projectId))
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [connectMode, setConnectMode] = useState(false)
   const [connectFrom, setConnectFrom] = useState<string | null>(null)
   const [marquee, setMarquee] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null)
   const [preview, setPreview] = useState<ProjectBoardSelectionPayload | null>(null)
+  const [error, setError] = useState<string | null>(null)
   const canvasRef = useRef<HTMLDivElement>(null)
+  const projectIdRef = useRef(projectId)
+  projectIdRef.current = projectId
+  const loadSeqRef = useRef(0)
+  const previewSeqRef = useRef(0)
 
   useEffect(() => {
-    void api.projectBoardGet(projectId).then(setBoard)
+    const seq = ++loadSeqRef.current
+    previewSeqRef.current += 1
+    // Reset every piece of project-scoped UI state immediately so the previous project's
+    // selection/preview/connection mode can never leak into the new project.
+    setBoard(emptyBoard(projectId))
+    setSelectedIds([])
+    setConnectMode(false)
+    setConnectFrom(null)
+    setMarquee(null)
+    setPreview(null)
+    setError(null)
+    let cancelled = false
+    void api
+      .projectBoardGet(projectId)
+      .then((loaded) => {
+        if (cancelled || seq !== loadSeqRef.current || loaded.projectId !== projectId) return
+        setBoard({ ...loaded, projectId })
+      })
+      .catch((e) => {
+        if (!cancelled && seq === loadSeqRef.current) {
+          setError(e instanceof Error ? e.message : '加载项目画布失败')
+        }
+      })
+    return () => {
+      cancelled = true
+    }
   }, [projectId])
 
   const persistBoard = async (next: ProjectBoardState) => {
+    if (next.projectId !== projectId || projectIdRef.current !== projectId) return
+    setError(null)
     setBoard(next)
-    const saved = await api.projectBoardSave(next)
-    setBoard(saved)
+    try {
+      const saved = await api.projectBoardSave(next)
+      if (projectIdRef.current !== projectId || saved.projectId !== projectId) return
+      setBoard(saved)
+    } catch (e) {
+      if (projectIdRef.current === projectId) {
+        setError(e instanceof Error ? e.message : '保存项目画布失败')
+      }
+    }
   }
 
   const addNode = async (kind: 'note' | 'asset') => {
+    if (board.projectId !== projectId) return
     const id = `${kind}-${Date.now()}`
     const idx = board.nodes.length
     const next: ProjectBoardState = {
       ...board,
+      projectId,
       nodes: [
         ...board.nodes,
         {
@@ -133,12 +178,27 @@ export function ProjectBoardView({
 
   const previewSelection = async () => {
     if (selectedIds.length === 0) return
-    const p = await api.projectBoardBuildAiPreview(projectId, selectedIds)
-    setPreview(p)
+    const seq = ++previewSeqRef.current
+    const targetProjectId = projectId
+    setError(null)
+    try {
+      const p = await api.projectBoardBuildAiPreview(targetProjectId, selectedIds)
+      if (seq !== previewSeqRef.current || projectIdRef.current !== targetProjectId) return
+      setPreview(p)
+    } catch (e) {
+      if (seq === previewSeqRef.current && projectIdRef.current === targetProjectId) {
+        setError(e instanceof Error ? e.message : '生成画布交 AI 预览失败')
+      }
+    }
   }
 
   return (
     <section aria-label="项目自由画布" className="flex flex-col gap-3 rounded-control border border-border bg-surface p-3 text-xs">
+      {error && (
+        <div role="alert" className="rounded-control bg-danger-soft px-2.5 py-1.5 text-danger">
+          {error}
+        </div>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="font-medium text-foreground">
           项目自由画布 · {board.nodes.length} 节点 · {board.edges.length} 连线 · 缩放 {Math.round(board.transform.scale * 100)}%

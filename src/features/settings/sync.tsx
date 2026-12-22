@@ -5,7 +5,7 @@
  * opt-in, per-project scope preview, strict offline pause, dual-version conflict preservation,
  * and confirmed remote deletion.
  */
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { CheckIcon, ShieldCheckIcon, WarningCircleIcon, XIcon } from '@/components/icons/muse'
 import { buttonClass } from '@/components/ui/button'
 import { iconSize } from '@/components/ui/size'
@@ -31,6 +31,7 @@ export function CrossDeviceSyncPanel() {
     endpoint: null,
     projectIds: [],
     pairedDeviceId: null,
+    projectScopes: [],
   })
   const [endpoint, setEndpoint] = useState('')
   const [deviceId, setDeviceId] = useState('')
@@ -42,24 +43,19 @@ export function CrossDeviceSyncPanel() {
   const [scopePreviews, setScopePreviews] = useState<SyncScopePreview[]>([])
   const [deleteProjectId, setDeleteProjectId] = useState('')
   const [deleteObjectId, setDeleteObjectId] = useState('')
-  const [deleteReceiptId, setDeleteReceiptId] = useState('')
   const [deleteNotice, setDeleteNotice] = useState<string | null>(null)
   const [state, setState] = useState<SyncState | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const mountedRef = useRef(true)
 
   useEffect(() => {
-    void api.syncConfigGet().then((cfg) => {
-      setConfig(cfg)
-      setEndpoint(cfg.endpoint ?? '')
-      setDeviceId(cfg.pairedDeviceId ?? '')
-    })
-    void api
-      .projectList()
-      .then(setProjects)
-      .catch(() => {})
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
   }, [])
 
-  const loadProjectVersions = async (projectId: string) => {
+  const loadProjectVersions = useCallback(async (projectId: string) => {
     try {
       const detail = await api.projectGet(projectId)
       const choices: ProjectVersionChoice[] = []
@@ -71,11 +67,71 @@ export function CrossDeviceSyncPanel() {
           versions: history.map((v) => ({ id: v.id, versionNumber: v.versionNumber })),
         })
       }
+      if (!mountedRef.current) return
       setProjectVersions((prev) => ({ ...prev, [projectId]: choices }))
     } catch (e) {
-      setError(e instanceof Error ? e.message : '加载项目作品版本失败')
+      if (mountedRef.current) setError(e instanceof Error ? e.message : '加载项目作品版本失败')
     }
-  }
+  }, [])
+
+  const hydrateConfig = useCallback(
+    (cfg: SyncConfig) => {
+      setConfig(cfg)
+      setEndpoint(cfg.endpoint ?? '')
+      setDeviceId(cfg.pairedDeviceId ?? '')
+      // Restore persisted per-project scopes (versions/assets/board) so reopening settings never
+      // overwrites the server-side scope with empty defaults.
+      const scopes = cfg.projectScopes ?? []
+      const scopeByProject = new Map(scopes.map((scope) => [scope.projectId, scope]))
+      const nextSelected: Record<string, string[]> = {}
+      const nextAssets: Record<string, boolean> = {}
+      const nextBoard: Record<string, boolean> = {}
+      for (const projectId of cfg.projectIds) {
+        const scope = scopeByProject.get(projectId)
+        nextSelected[projectId] = [...(scope?.selectedVersionIds ?? [])]
+        nextAssets[projectId] = Boolean(scope?.includeAssets)
+        nextBoard[projectId] = Boolean(scope?.includeBoard)
+      }
+      for (const scope of scopes) {
+        if (!(scope.projectId in nextSelected)) {
+          nextSelected[scope.projectId] = [...scope.selectedVersionIds]
+          nextAssets[scope.projectId] = Boolean(scope.includeAssets)
+          nextBoard[scope.projectId] = Boolean(scope.includeBoard)
+        }
+      }
+      setSelectedVersions(nextSelected)
+      setIncludeAssetsByProject(nextAssets)
+      setIncludeBoardByProject(nextBoard)
+      setDeleteProjectId((prev) =>
+        prev && cfg.projectIds.includes(prev) ? prev : (cfg.projectIds[0] ?? ''),
+      )
+      for (const projectId of cfg.projectIds) {
+        void loadProjectVersions(projectId)
+      }
+    },
+    [loadProjectVersions],
+  )
+
+  useEffect(() => {
+    let cancelled = false
+    void api
+      .syncConfigGet()
+      .then((cfg) => {
+        if (!cancelled) hydrateConfig(cfg)
+      })
+      .catch((e) => {
+        if (!cancelled) setError(e instanceof Error ? e.message : '加载同步配置失败')
+      })
+    void api
+      .projectList()
+      .then((list) => {
+        if (!cancelled) setProjects(list)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [hydrateConfig])
 
   const toggleProject = (projectId: string, checked: boolean) => {
     setError(null)
@@ -86,9 +142,7 @@ export function CrossDeviceSyncPanel() {
         : prev.projectIds.filter((id) => id !== projectId),
     }))
     if (checked) {
-      if (!projectVersions[projectId]) {
-        void loadProjectVersions(projectId)
-      }
+      void loadProjectVersions(projectId)
       setSelectedVersions((prev) => ({ ...prev, [projectId]: prev[projectId] ?? [] }))
       setIncludeAssetsByProject((prev) => ({ ...prev, [projectId]: prev[projectId] ?? false }))
       setIncludeBoardByProject((prev) => ({ ...prev, [projectId]: prev[projectId] ?? false }))
@@ -146,16 +200,17 @@ export function CrossDeviceSyncPanel() {
     setError(null)
     setDeleteNotice(null)
     try {
+      // The client never supplies a receipt; only the backend's own DELETE response can
+      // mark the tombstone as remotely verified.
       const res = await api.syncConfirmRemoteDelete(
         targetProjectId,
         deleteObjectId.trim(),
         true,
-        deleteReceiptId.trim() || null,
       )
       setDeleteNotice(
-        res.remoteConfirmed
-          ? `远端对象 ${res.objectId} 删除回执已核验 (${res.receiptId ?? 'ok'})`
-          : '警告：无法核验远端删除回执，可能存在残留',
+        res.remoteConfirmed && res.receiptId
+          ? `远端对象 ${res.objectId} 已由服务端删除确认 (${res.receiptId})`
+          : '尚未获得服务端删除确认：已记录本地删除墓碑，远端可能仍有残留，请联网后重试',
       )
     } catch (e) {
       setError(e instanceof Error ? e.message : '远端删除确认失败')
@@ -196,7 +251,8 @@ export function CrossDeviceSyncPanel() {
         pairingSecret.trim() || null,
         projectScopes,
       )
-      setConfig(next)
+      hydrateConfig(next)
+      setScopePreviews([])
       setPairingSecret('')
     } catch (e) {
       setError(e instanceof Error ? e.message : '启用同步失败')
@@ -216,7 +272,7 @@ export function CrossDeviceSyncPanel() {
   const handleRevoke = async () => {
     try {
       const next = await api.syncDisableAndRevoke()
-      setConfig(next)
+      hydrateConfig(next)
       setScopePreviews([])
       setState(null)
     } catch (e) {
@@ -417,13 +473,6 @@ export function CrossDeviceSyncPanel() {
           value={deleteObjectId}
           onChange={(e) => setDeleteObjectId(e.target.value)}
           placeholder="远端对象 ID"
-          className="rounded-control border border-border bg-tonal/50 px-2 py-1 text-foreground"
-        />
-        <input
-          type="text"
-          value={deleteReceiptId}
-          onChange={(e) => setDeleteReceiptId(e.target.value)}
-          placeholder="回执 ID（可选）"
           className="rounded-control border border-border bg-tonal/50 px-2 py-1 text-foreground"
         />
         <button type="button" onClick={() => void handleConfirmRemoteDelete()} className={buttonClass('ghost', 'sm')}>

@@ -22,7 +22,11 @@ describe('RD04 · 证据原文定位、矛盾与时效核查（行为测试）',
 
   test('evidenceLocateQuote 返回准确的起止字符区间以便高亮定位原文引文', async () => {
     const api = createMockApi()
-    const located = await api.evidenceLocateQuote('snap-a', '营收 50 亿元')
+    const conv = await api.conversationCreate('证据定位测试')
+    await expect(api.evidenceLocateQuote('snap-a', '营收 50 亿元')).rejects.toThrow(/作用域/)
+    const located = await api.evidenceLocateQuote('snap-a', '营收 50 亿元', {
+      conversationId: conv.id,
+    })
     expect(located.quote).toBe('营收 50 亿元')
     expect(located.start).toBeGreaterThanOrEqual(0)
     expect(located.end).toBeGreaterThan(located.start)

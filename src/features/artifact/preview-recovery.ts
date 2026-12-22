@@ -708,6 +708,7 @@ export function createPreviewRecoveryController(deps: PreviewRecoveryDeps): Prev
 
   async function selectArtifact(artifactId: string): Promise<void> {
     if (disposed || !snapshot.conversationId) return
+    const conversationId = snapshot.conversationId
     snapshot.panelOpen = true
     snapshot.latestVersionId = null
     snapshot.failedVersionId = null
@@ -717,7 +718,18 @@ export function createPreviewRecoveryController(deps: PreviewRecoveryDeps): Prev
     snapshot.displayedReadOnly = false
     snapshot.sourceMode = false
     snapshot.sourceVisible = false
-    await readAndDisplay(snapshot.conversationId, artifactId, undefined, false, false)
+    // Refresh the artifact list so newly created artifacts (sheet import/image commit)
+    // appear in the host list and get selected together with the content read.
+    const listRefresh = deps
+      .listArtifacts(conversationId)
+      .then((list) => {
+        if (disposed || snapshot.conversationId !== conversationId) return
+        if (snapshot.activeArtifactId !== artifactId) return
+        deps.onListAccepted?.(conversationId, list, artifactId)
+      })
+      .catch(() => {})
+    await readAndDisplay(conversationId, artifactId, undefined, false, false)
+    await listRefresh
   }
 
   async function selectVersion(versionId: string): Promise<void> {

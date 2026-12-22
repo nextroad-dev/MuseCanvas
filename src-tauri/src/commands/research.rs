@@ -22,12 +22,27 @@ use crate::research::{
     update_budget_limit, BatchStatus, CreateRunInput, DispatchBatchInput, DispatchOutcome,
     ResearchMode,
 };
-use crate::tools::web_search::{provider_from_record, PinnedSearchProvider, SearchQuery};
+use crate::tools::web_search::{
+    provider_from_record, PinnedSearchProvider, SearchProvider, SearchQuery,
+};
 use crate::AppState;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 use tauri::State;
 use tokio_util::sync::CancellationToken;
+
+struct ResearchInflightCleanup<'a> {
+    state: &'a AppState,
+    key: String,
+}
+
+impl Drop for ResearchInflightCleanup<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.state.inflight.lock() {
+            map.remove(&self.key);
+        }
+    }
+}
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
@@ -137,8 +152,17 @@ pub fn research_run_resume_confirm(
 
 #[tauri::command]
 pub fn research_run_cancel(state: State<'_, AppState>, run_id: String) -> AppResult<ResearchRun> {
-    let conn = lock_db(&state)?;
-    transition_stage(&conn, &run_id, ResearchStage::Cancelled, None, None)
+    let run = {
+        let conn = lock_db(&state)?;
+        transition_stage(&conn, &run_id, ResearchStage::Cancelled, None, None)?
+    };
+    let inflight_key = format!("research:{run_id}");
+    if let Ok(map) = state.inflight.lock() {
+        if let Some(token) = map.get(&inflight_key) {
+            token.cancel();
+        }
+    }
+    Ok(run)
 }
 
 #[tauri::command]
@@ -161,6 +185,7 @@ pub async fn research_run_execute(
     // Resolve the fixed search service recorded at run creation; never fall back to a
     // default provider. A missing service, a revision drift, or a missing credential is a
     // terminal failure: the run cannot resume against a stale service.
+    crate::commands::settings::register_outbound_db(&state.db);
     let mut emit = |event: ChatEvent| {
         let _ = on_event.send(event);
     };
@@ -268,16 +293,21 @@ pub async fn research_run_execute(
     if let Ok(mut map) = state.inflight.lock() {
         map.insert(inflight_key.clone(), cancel_token.clone());
     }
-    let res = tokio::select! {
-        _ = cancel_token.cancelled() => {
-            fail_with("研究任务已取消（可能因开启严格离线模式）".to_owned(), ErrorKind::Network)
-        }
-        out = execute(&state, &run_id, &model_id, thinking, search_port.as_ref(), generate_port.as_ref(), &mut emit) => out,
+    let _inflight = ResearchInflightCleanup {
+        state: &state,
+        key: inflight_key,
     };
-    if let Ok(mut map) = state.inflight.lock() {
-        map.remove(&inflight_key);
-    }
-    res
+    execute(
+        &state,
+        &run_id,
+        &model_id,
+        thinking,
+        search_port.as_ref(),
+        generate_port.as_ref(),
+        &cancel_token,
+        &mut emit,
+    )
+    .await
 }
 
 pub const SOURCES_BATCH_LIMIT: usize = 100;
@@ -390,6 +420,39 @@ pub async fn manual_search_with_snapshot(
     max_results: Option<u8>,
     strict_language_filter: Option<bool>,
 ) -> AppResult<Vec<SourceBindingView>> {
+    manual_search_with_snapshot_inner(
+        &state,
+        conversation_id,
+        run_id,
+        call_id,
+        provider_id,
+        expected_revision,
+        query,
+        language,
+        time_range,
+        max_results,
+        strict_language_filter,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn manual_search_with_snapshot_inner(
+    state: &AppState,
+    conversation_id: String,
+    run_id: Option<String>,
+    call_id: Option<String>,
+    provider_id: Option<String>,
+    expected_revision: Option<u32>,
+    query: String,
+    language: Option<String>,
+    time_range: Option<String>,
+    max_results: Option<u8>,
+    strict_language_filter: Option<bool>,
+    provider_override: Option<std::sync::Arc<dyn SearchProvider>>,
+) -> AppResult<Vec<SourceBindingView>> {
+    crate::commands::settings::register_outbound_db(&state.db);
     let parsed_query = SearchQuery::with_options(
         &query,
         language.as_deref(),
@@ -397,8 +460,9 @@ pub async fn manual_search_with_snapshot(
         max_results.map(usize::from),
         strict_language_filter.unwrap_or(false),
     )?;
+    let request_id = run_id.clone().or_else(|| call_id.clone());
     let (pinned, resolved_run_id, dispatch_outcome) = {
-        let conn = lock_db(&state)?;
+        let conn = lock_db(state)?;
         repo::conversation::get(&conn, &conversation_id)?;
         let prefs = repo::settings::get_runtime_preferences(&conn)?;
         if prefs.web_search_mode == WebSearchMode::Off {
@@ -412,7 +476,7 @@ pub async fn manual_search_with_snapshot(
             crate::tools::web_search::endpoint_for(pinned.kind),
             "search",
             Some(&conversation_id),
-            None,
+            request_id.as_deref(),
         )?;
         if let Some(expected) = expected_revision {
             if pinned.revision != expected {
@@ -483,7 +547,7 @@ pub async fn manual_search_with_snapshot(
         DispatchOutcome::ReuseExisting {
             source_batch_id, ..
         } => {
-            let conn = lock_db(&state)?;
+            let conn = lock_db(state)?;
             let mut stmt = conn.prepare(
                 "SELECT id FROM source_snapshots WHERE batch_id = ?1 ORDER BY created_at ASC",
             )?;
@@ -512,7 +576,7 @@ pub async fn manual_search_with_snapshot(
             return Ok(views);
         }
         DispatchOutcome::IdempotentExisting(existing) => {
-            let conn = lock_db(&state)?;
+            let conn = lock_db(state)?;
             let mut stmt = conn.prepare(
                 "SELECT id FROM source_snapshots WHERE batch_id = ?1 ORDER BY created_at ASC",
             )?;
@@ -542,14 +606,43 @@ pub async fn manual_search_with_snapshot(
         }
     };
 
-    let adapter = provider_from_record(&pinned, state.creds.clone())?;
+    let destination = crate::tools::web_search::endpoint_for(pinned.kind).to_owned();
+    let adapter = match provider_override {
+        Some(provider) => provider,
+        None => provider_from_record(&pinned, state.creds.clone())?,
+    };
+    let inflight_key = format!("research-manual:{resolved_run_id}:{}", batch.id);
+    let cancel = CancellationToken::new();
+    if let Ok(mut map) = state.inflight.lock() {
+        map.insert(inflight_key.clone(), cancel.clone());
+    }
+    let _inflight = ResearchInflightCleanup {
+        state,
+        key: inflight_key.clone(),
+    };
     let started = Instant::now();
-    let result = adapter.search(&parsed_query, CancellationToken::new()).await;
+    let result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(AppError::new(ErrorKind::Network, "web search cancelled")),
+        res = adapter.search(&parsed_query, cancel.clone()) => res,
+    };
     let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
 
     match result {
         Ok(res) => {
-            let conn = lock_db(&state)?;
+            let bytes = serde_json::to_vec(&res)
+                .map(|value| value.len() as u64)
+                .unwrap_or(0);
+            crate::runtime::record_outbound_audit_db(
+                state.db.as_ref(),
+                &destination,
+                "search",
+                bytes,
+                "allowed",
+                Some(&conversation_id),
+                Some(&inflight_key),
+            );
+            let conn = lock_db(state)?;
             let mut alloc = LabelAllocator::new();
             let bound = persist_search_result_snapshots(
                 &conn,
@@ -571,8 +664,26 @@ pub async fn manual_search_with_snapshot(
             Ok(bound)
         }
         Err(err) => {
-            let conn = lock_db(&state)?;
-            let status = if err.kind == ErrorKind::Network && err.message.contains("timed out") {
+            let cancelled = cancel.is_cancelled()
+                || err.message.contains("取消")
+                || err.message.to_ascii_lowercase().contains("cancel");
+            let offline = err.message.contains("严格离线");
+            if !offline {
+                let outcome = if cancelled { "cancelled" } else { "error" };
+                crate::runtime::record_outbound_audit_db(
+                    state.db.as_ref(),
+                    &destination,
+                    "search",
+                    0,
+                    outcome,
+                    Some(&conversation_id),
+                    Some(&inflight_key),
+                );
+            }
+            let conn = lock_db(state)?;
+            let status = if cancelled {
+                BatchStatus::Cancelled
+            } else if err.kind == ErrorKind::Network && err.message.contains("timed out") {
                 BatchStatus::Timeout
             } else {
                 BatchStatus::Failed
@@ -590,7 +701,7 @@ mod tests {
     use crate::citations::{
         CitationLabelGroup, SnippetBasis, SourceBindingDraft, SourceKind, SourceSnapshotInput,
     };
-    use crate::contract::{InMemoryCredentialStore, MessageRole, MessageStatus};
+    use crate::contract::{CredentialStore, InMemoryCredentialStore, MessageRole, MessageStatus};
     use std::sync::Arc;
 
     #[test]
@@ -674,4 +785,198 @@ mod tests {
         assert!(!json.contains("\"binding_id\""));
         let _ = conv_b;
     }
+
+    struct ResetOffline;
+    impl Drop for ResetOffline {
+        fn drop(&mut self) {
+            crate::runtime::set_strict_offline_active(false);
+        }
+    }
+
+    struct ManualFakeSearch {
+        endpoint: &'static str,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        wait_for_cancel: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl SearchProvider for ManualFakeSearch {
+        fn id(&self) -> &'static str {
+            "tavily"
+        }
+        fn display_name(&self) -> &str {
+            "Tavily"
+        }
+        fn endpoint_url(&self) -> &str {
+            self.endpoint
+        }
+        async fn search(
+            &self,
+            _query: &SearchQuery,
+            cancel: CancellationToken,
+        ) -> AppResult<crate::contract::WebSearchResult> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.wait_for_cancel {
+                cancel.cancelled().await;
+                return Err(AppError::new(ErrorKind::Network, "web search cancelled"));
+            }
+            Ok(crate::contract::WebSearchResult {
+                provider: "tavily".into(),
+                search_depth: "basic".into(),
+                retrieved_at: 1_700_000_000_000,
+                sources: Vec::new(),
+                provider_id: None,
+                provider_name: Some("Tavily".into()),
+                provider_revision: None,
+                query: Some("q".into()),
+                unsupported_filters: Vec::new(),
+            })
+        }
+    }
+
+    fn manual_state() -> (AppState, String, Arc<InMemoryCredentialStore>) {
+        let conn = repo::test_conn();
+        let creds = Arc::new(InMemoryCredentialStore::new());
+        let conv = repo::conversation::create(&conn, "Manual").unwrap();
+        let sp = repo::search::create(&conn, crate::contract::SearchProviderKind::Tavily, "Tavily").unwrap();
+        creds.set(&sp.credential_ref, "tvly-test").unwrap();
+        repo::settings::update_runtime_preferences(
+            &conn,
+            &crate::contract::RuntimePreferencesPatch {
+                web_search_mode: Some(WebSearchMode::Manual),
+                default_search_provider_id: Some(sp.id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let state = AppState::new(conn, creds.clone());
+        (state, conv.id, creds)
+    }
+
+    #[tokio::test]
+    async fn manual_search_blocks_on_db_strict_offline_and_audits_real_endpoint_host() {
+        let _serial = crate::commands::settings::outbound_test_lock().lock().unwrap();
+        let _guard = ResetOffline;
+        crate::runtime::set_strict_offline_active(false);
+        let (state, conv_id, _creds) = manual_state();
+        {
+            let conn = lock_db(&state).unwrap();
+            repo::settings::set_strict_offline(&conn, true).unwrap();
+        }
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider: Arc<dyn SearchProvider> = Arc::new(ManualFakeSearch {
+            endpoint: "https://api.tavily.com/search",
+            calls: calls.clone(),
+            wait_for_cancel: false,
+        });
+        let err = manual_search_with_snapshot_inner(
+            &state,
+            conv_id.clone(),
+            None,
+            Some("call-manual-offline".into()),
+            None,
+            None,
+            "offline query".into(),
+            None,
+            None,
+            None,
+            None,
+            Some(provider),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("离线"));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let conn = lock_db(&state).unwrap();
+        let logs = repo::settings::list_outbound_audit(&conn, Some(10)).unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].destination, "api.tavily.com");
+        assert_eq!(logs[0].category, "search");
+        assert_eq!(logs[0].outcome, "blocked_offline");
+        assert_eq!(logs[0].conversation_id.as_deref(), Some(conv_id.as_str()));
+        assert_eq!(logs[0].request_id.as_deref(), Some("call-manual-offline"));
+    }
+
+    #[tokio::test]
+    async fn manual_search_registers_inflight_cancels_and_audits_cancelled() {
+        let _serial = crate::commands::settings::outbound_test_lock().lock().unwrap();
+        let _guard = ResetOffline;
+        crate::runtime::set_strict_offline_active(false);
+        let (state, conv_id, _creds) = manual_state();
+        let state = Arc::new(state);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider: Arc<dyn SearchProvider> = Arc::new(ManualFakeSearch {
+            endpoint: "https://api.tavily.com/search",
+            calls: calls.clone(),
+            wait_for_cancel: true,
+        });
+        let st = state.clone();
+        let conv = conv_id.clone();
+        let handle = tokio::spawn(async move {
+            manual_search_with_snapshot_inner(
+                &st,
+                conv,
+                None,
+                Some("call-manual-cancel".into()),
+                None,
+                None,
+                "cancel query".into(),
+                None,
+                None,
+                None,
+                None,
+                Some(provider),
+            )
+            .await
+        });
+        let (key, token) = {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                let found = state
+                    .inflight
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(k, _)| k.starts_with("research-manual:"))
+                    .map(|(k, t)| (k.clone(), t.clone()));
+                if let Some(found) = found {
+                    break found;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    panic!("manual search did not register inflight cancellation token");
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        token.cancel();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), handle)
+            .await
+            .expect("cancelled manual search must abort promptly")
+            .unwrap();
+        let err = result.unwrap_err();
+        assert!(err.message.to_ascii_lowercase().contains("cancel"));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!state.inflight.lock().unwrap().contains_key(&key));
+        let conn = lock_db(&state).unwrap();
+        let logs = repo::settings::list_outbound_audit(&conn, Some(10)).unwrap();
+        let cancelled = logs
+            .iter()
+            .find(|l| l.category == "search" && l.outcome == "cancelled")
+            .expect("manual search cancel audit");
+        assert_eq!(cancelled.destination, "api.tavily.com");
+        assert_eq!(cancelled.bytes, 0);
+        assert_eq!(cancelled.request_id.as_deref(), Some(key.as_str()));
+        assert_eq!(cancelled.conversation_id.as_deref(), Some(conv_id.as_str()));
+        let batch_status: String = conn
+            .query_row(
+                "SELECT status FROM search_batches ORDER BY created_at DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(batch_status, "cancelled");
+    }
 }
+
+

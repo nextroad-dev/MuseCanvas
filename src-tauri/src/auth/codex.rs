@@ -203,40 +203,79 @@ fn oauth_http_error(status: u16, body: &str) -> AppError {
     AppError::new(kind, msg)
 }
 
+struct TokenFormResult {
+    tokens: TokenResponse,
+    request_bytes: u64,
+    response_bytes: u64,
+}
+
 async fn post_token_form(
     http: &reqwest::Client,
     token_url: &str,
     params: &[(&str, &str)],
-) -> AppResult<TokenResponse> {
+    cancel: &CancellationToken,
+) -> AppResult<TokenFormResult> {
     let encoded: String = url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs(params)
         .finish();
-    let resp = http
-        .post(token_url)
-        .header(
-            reqwest::header::CONTENT_TYPE,
-            "application/x-www-form-urlencoded",
-        )
-        .body(encoded)
-        .send()
-        .await
-        .map_err(|e| AppError::new(ErrorKind::Network, format!("OAuth request failed: {e}")))?;
+    let request_bytes = encoded.len() as u64;
+    let resp = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            return Err(AppError::new(ErrorKind::Network, "OAuth request cancelled"));
+        }
+        res = http
+            .post(token_url)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body(encoded)
+            .send() => res.map_err(|e| {
+                AppError::new(ErrorKind::Network, format!("OAuth request failed: {e}"))
+            })?,
+    };
     let status = resp.status();
-    let text = resp.text().await.map_err(|e| {
-        AppError::new(
-            ErrorKind::Network,
-            format!("OAuth response read failed: {e}"),
-        )
-    })?;
+    let text = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            return Err(AppError::new(ErrorKind::Network, "OAuth response read cancelled"));
+        }
+        res = resp.text() => res.map_err(|e| {
+            AppError::new(
+                ErrorKind::Network,
+                format!("OAuth response read failed: {e}"),
+            )
+        })?,
+    };
+    let response_bytes = text.len() as u64;
     if !status.is_success() {
         return Err(oauth_http_error(status.as_u16(), &text));
     }
-    serde_json::from_str(&text).map_err(|e| {
+    let tokens = serde_json::from_str(&text).map_err(|e| {
         AppError::new(
             ErrorKind::Provider,
             format!("invalid OAuth token JSON: {e}"),
         )
+    })?;
+    Ok(TokenFormResult {
+        tokens,
+        request_bytes,
+        response_bytes,
     })
+}
+
+struct InflightCleanup<'a> {
+    state: &'a AppState,
+    key: String,
+}
+
+impl Drop for InflightCleanup<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.state.inflight.lock() {
+            map.remove(&self.key);
+        }
+    }
 }
 
 fn lock_db(state: &AppState) -> AppResult<std::sync::MutexGuard<'_, rusqlite::Connection>> {
@@ -427,16 +466,33 @@ async fn finish_login_from_url(
     };
 
     cancel.cancel();
+    crate::commands::settings::register_outbound_db(&state.db);
+
+    let exchange_cancel = CancellationToken::new();
+    let exchange_key = format!("codex-login:{login_id}:{}", repo::new_id());
+    if let Ok(mut map) = state.inflight.lock() {
+        map.insert(exchange_key.clone(), exchange_cancel.clone());
+    }
+    let exchange_guard = InflightCleanup {
+        state,
+        key: exchange_key.clone(),
+    };
 
     {
         let conn = lock_db(state)?;
-        if let Err(e) = crate::runtime::ensure_outbound_allowed(&conn, &cfg.token_url, "oauth", None, None) {
+        if let Err(e) = crate::runtime::ensure_outbound_allowed(
+            &conn,
+            &cfg.token_url,
+            "oauth",
+            None,
+            Some(login_id),
+        ) {
             mark_login_failed(state, login_id, e.clone());
             return Err(e);
         }
     }
 
-    let tokens = match post_token_form(
+    let exchange = post_token_form(
         &state.http,
         &cfg.token_url,
         &[
@@ -446,30 +502,39 @@ async fn finish_login_from_url(
             ("client_id", &cfg.client_id),
             ("code_verifier", &code_verifier),
         ],
+        &exchange_cancel,
     )
-    .await
-    {
-        Ok(t) => {
+    .await;
+    drop(exchange_guard);
+    let tokens = match exchange {
+        Ok(result) => {
             crate::runtime::record_outbound_audit_db(
                 state.db.as_ref(),
                 &cfg.token_url,
                 "oauth",
-                (t.access_token.len() + t.refresh_token.as_deref().map_or(0, str::len)) as u64,
+                result
+                    .request_bytes
+                    .saturating_add(result.response_bytes),
                 "allowed",
                 None,
                 Some(login_id),
             );
-            t
+            result.tokens
         }
         Err(e) => {
+            let outcome = if exchange_cancel.is_cancelled() {
+                "cancelled"
+            } else {
+                "error"
+            };
             crate::runtime::record_outbound_audit_db(
                 state.db.as_ref(),
                 &cfg.token_url,
                 "oauth",
                 0,
-                "error",
+                outcome,
                 None,
-                Some(login_id),
+                Some(&exchange_key),
             );
             mark_login_failed(state, login_id, e.clone());
             return Err(e);
@@ -499,19 +564,26 @@ async fn finish_login_from_url(
 
     let mut synced_remote = false;
     if !had_models_before {
-        let can_list_models = lock_db(state)
-            .ok()
-            .and_then(|conn| {
-                crate::runtime::ensure_outbound_allowed(
-                    &conn,
-                    &provider.base_url,
-                    "model",
-                    None,
-                    Some(login_id),
-                )
-                .ok()
-            })
-            .is_some();
+        let list_cancel = CancellationToken::new();
+        let list_key = format!("codex-models:{login_id}:{}", repo::new_id());
+        if let Ok(mut map) = state.inflight.lock() {
+            map.insert(list_key.clone(), list_cancel.clone());
+        }
+        let _list_guard = InflightCleanup {
+            state,
+            key: list_key.clone(),
+        };
+        let can_list_models = match lock_db(state) {
+            Ok(conn) => crate::runtime::ensure_outbound_allowed(
+                &conn,
+                &provider.base_url,
+                "model",
+                None,
+                Some(login_id),
+            )
+            .is_ok(),
+            Err(_) => false,
+        };
         if can_list_models {
             let adapter_cfg = crate::provider::ProviderConfig {
                 protocol: provider.protocol,
@@ -523,44 +595,90 @@ async fn finish_login_from_url(
                     .as_ref()
                     .and_then(|m| m.account_id.clone()),
             };
-            if let Ok(adapter) = crate::provider::adapter_for(adapter_cfg, state.http.clone()) {
-                if let Ok(Ok(remote_models)) =
-                    tokio::time::timeout(Duration::from_secs(8), adapter.list_models()).await
-                {
+            match crate::provider::adapter_for(adapter_cfg, state.http.clone()) {
+                Err(_) => {
                     crate::runtime::record_outbound_audit_db(
                         state.db.as_ref(),
                         &provider.base_url,
                         "model",
-                        (remote_models.len() * 64) as u64,
-                        "allowed",
+                        0,
+                        "error",
                         None,
                         Some(login_id),
                     );
-                    if !remote_models.is_empty() {
-                        if let Ok(conn) = lock_db(state) {
-                            if let Ok(rec) = repo::provider::get(&conn, &provider.id) {
-                                let _ = crate::provider::capabilities::store_remote_metadata(
-                                    &conn,
-                                    &state.model_meta_cache,
-                                    &rec,
-                                    &remote_models,
-                                    repo::now_ms(),
-                                );
-                            }
-                            if let Ok(existing) = repo::model::list_for_provider(&conn, &provider.id) {
-                                for m in existing {
-                                    let _ = repo::model::delete(&conn, &m.id);
+                }
+                Ok(adapter) => {
+                    let outcome: AppResult<Vec<crate::contract::RemoteModel>> = tokio::select! {
+                        biased;
+                        _ = list_cancel.cancelled() => Err(AppError::new(
+                            ErrorKind::Network,
+                            "模型列表获取已取消",
+                        )),
+                        res = tokio::time::timeout(Duration::from_secs(8), adapter.list_models()) => match res {
+                            Ok(inner) => inner,
+                            Err(_) => Err(AppError::new(ErrorKind::Network, "模型列表获取超时")),
+                        },
+                    };
+                    let was_cancelled = list_cancel.is_cancelled();
+                    match outcome {
+                        Ok(remote_models) => {
+                            let bytes = serde_json::to_vec(&remote_models)
+                                .map(|value| value.len() as u64)
+                                .unwrap_or(0);
+                            crate::runtime::record_outbound_audit_db(
+                                state.db.as_ref(),
+                                &provider.base_url,
+                                "model",
+                                bytes,
+                                "allowed",
+                                None,
+                                Some(login_id),
+                            );
+                            if !remote_models.is_empty() {
+                                if let Ok(conn) = lock_db(state) {
+                                    if let Ok(rec) = repo::provider::get(&conn, &provider.id) {
+                                        let _ = crate::provider::capabilities::store_remote_metadata(
+                                            &conn,
+                                            &state.model_meta_cache,
+                                            &rec,
+                                            &remote_models,
+                                            repo::now_ms(),
+                                        );
+                                    }
+                                    if let Ok(existing) =
+                                        repo::model::list_for_provider(&conn, &provider.id)
+                                    {
+                                        for m in existing {
+                                            let _ = repo::model::delete(&conn, &m.id);
+                                        }
+                                        for rm in remote_models {
+                                            let _ = repo::model::add(
+                                                &conn,
+                                                &provider.id,
+                                                &rm.remote_id,
+                                                &rm.name,
+                                            );
+                                        }
+                                    }
+                                    synced_remote = true;
                                 }
-                                for rm in remote_models {
-                                    let _ = repo::model::add(
-                                        &conn,
-                                        &provider.id,
-                                        &rm.remote_id,
-                                        &rm.name,
-                                    );
-                                }
                             }
-                            synced_remote = true;
+                        }
+                        Err(_) => {
+                            let audit_outcome = if was_cancelled {
+                                "cancelled"
+                            } else {
+                                "error"
+                            };
+                            crate::runtime::record_outbound_audit_db(
+                                state.db.as_ref(),
+                                &provider.base_url,
+                                "model",
+                                0,
+                                audit_outcome,
+                                None,
+                                Some(login_id),
+                            );
                         }
                     }
                 }
@@ -773,18 +891,29 @@ pub async fn complete_login_url(
     finish_login_from_url(state, login_id, callback_url).await
 }
 
-/// Cancels a pending login session and stops its loopback listener.
+/// Cancels a pending login session and stops its loopback listener and token exchange.
 pub fn cancel_login(state: &AppState, login_id: &str) -> AppResult<()> {
-    let mut logins = state
-        .codex_logins
-        .lock()
-        .map_err(|_| AppError::internal("codex_logins lock poisoned"))?;
-    let pending = logins
-        .get_mut(login_id)
-        .ok_or_else(|| AppError::not_found("login session not found"))?;
-    pending.cancel.cancel();
-    if pending.status == CodexAuthState::Pending {
-        pending.status = CodexAuthState::Cancelled;
+    {
+        let mut logins = state
+            .codex_logins
+            .lock()
+            .map_err(|_| AppError::internal("codex_logins lock poisoned"))?;
+        let pending = logins
+            .get_mut(login_id)
+            .ok_or_else(|| AppError::not_found("login session not found"))?;
+        pending.cancel.cancel();
+        if pending.status == CodexAuthState::Pending {
+            pending.status = CodexAuthState::Cancelled;
+        }
+    }
+    let exchange_prefix = format!("codex-login:{login_id}:");
+    let models_prefix = format!("codex-models:{login_id}:");
+    if let Ok(map) = state.inflight.lock() {
+        for (key, token) in map.iter() {
+            if key.starts_with(&exchange_prefix) || key.starts_with(&models_prefix) {
+                token.cancel();
+            }
+        }
     }
     Ok(())
 }
@@ -813,6 +942,7 @@ pub async fn ensure_valid_codex_token(
     provider_id: &str,
     force_refresh: bool,
 ) -> AppResult<(String, Option<String>)> {
+    crate::commands::settings::register_outbound_db(&state.db);
     let lock = {
         let mut map = state
             .refresh_locks
@@ -855,12 +985,27 @@ pub async fn ensure_valid_codex_token(
             )
         })?;
 
+    let refresh_cancel = CancellationToken::new();
+    let inflight_key = format!("codex-refresh:{provider_id}:{}", repo::new_id());
+    if let Ok(mut map) = state.inflight.lock() {
+        map.insert(inflight_key.clone(), refresh_cancel.clone());
+    }
+    let refresh_guard = InflightCleanup {
+        state,
+        key: inflight_key.clone(),
+    };
     {
         let conn = lock_db(state)?;
-        crate::runtime::ensure_outbound_allowed(&conn, &cfg.token_url, "oauth", None, None)?;
+        crate::runtime::ensure_outbound_allowed(
+            &conn,
+            &cfg.token_url,
+            "oauth",
+            None,
+            Some(&inflight_key),
+        )?;
     }
 
-    let tokens = post_token_form(
+    let refresh_result = post_token_form(
         &state.http,
         &cfg.token_url,
         &[
@@ -868,8 +1013,40 @@ pub async fn ensure_valid_codex_token(
             ("refresh_token", &refresh_token),
             ("client_id", &cfg.client_id),
         ],
+        &refresh_cancel,
     )
-    .await?;
+    .await;
+    let was_cancelled = refresh_cancel.is_cancelled();
+    drop(refresh_guard);
+    let tokens = match refresh_result {
+        Ok(result) => {
+            crate::runtime::record_outbound_audit_db(
+                state.db.as_ref(),
+                &cfg.token_url,
+                "oauth",
+                result
+                    .request_bytes
+                    .saturating_add(result.response_bytes),
+                "allowed",
+                None,
+                Some(&inflight_key),
+            );
+            result.tokens
+        }
+        Err(err) => {
+            let outcome = if was_cancelled { "cancelled" } else { "error" };
+            crate::runtime::record_outbound_audit_db(
+                state.db.as_ref(),
+                &cfg.token_url,
+                "oauth",
+                0,
+                outcome,
+                None,
+                Some(&inflight_key),
+            );
+            return Err(err);
+        }
+    };
 
     let parsed_meta = extract_account_meta(
         Some(&tokens.access_token),
@@ -936,7 +1113,7 @@ mod tests {
     use axum::extract::State as AxumState;
     use axum::http::{header, HeaderMap, StatusCode};
     use axum::response::Response;
-    use axum::routing::post;
+    use axum::routing::{get, post};
     use axum::Router;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1471,5 +1648,344 @@ mod tests {
         assert_eq!(err.kind, ErrorKind::Internal);
         let providers = repo::provider::list(&lock_db(&state).unwrap()).unwrap();
         assert!(providers.is_empty());
+    }
+
+    struct ResetOffline;
+    impl Drop for ResetOffline {
+        fn drop(&mut self) {
+            crate::runtime::set_strict_offline_active(false);
+        }
+    }
+
+    fn host_port(base: &str) -> String {
+        let url = Url::parse(base).unwrap();
+        format!(
+            "{}:{}",
+            url.host_str().unwrap(),
+            url.port().unwrap_or_else(|| if url.scheme() == "https" { 443 } else { 80 })
+        )
+    }
+
+    #[tokio::test]
+    async fn refresh_audits_allowed_blocked_and_cancelled_with_real_host_and_bytes() {
+        use std::sync::atomic::Ordering;
+        let _serial = crate::commands::settings::outbound_test_lock().lock().unwrap();
+        let _guard = ResetOffline;
+        runtime::set_strict_offline_active(false);
+        let (base, mock) = spawn_oauth_mock().await;
+        let state = test_state();
+        let cfg = CodexOAuthConfig {
+            token_url: format!("{base}/oauth/token"),
+            codex_base_url: format!("{base}/codex"),
+            ..CodexOAuthConfig::default()
+        };
+        let provider = {
+            let conn = lock_db(&state).unwrap();
+            let p = repo::provider::create(
+                &conn,
+                &NewProvider {
+                    name: "Codex".into(),
+                    protocol: Protocol::OpenAiResponses,
+                    base_url: cfg.codex_base_url.clone(),
+                    preset_id: Some("openai-codex".into()),
+                    api_key: None,
+                    auth_mode: Some(AuthMode::CodexOAuth),
+                },
+            )
+            .unwrap();
+            repo::provider::set_account_meta(
+                &conn,
+                &p.id,
+                Some(&AccountMeta {
+                    email: None,
+                    plan_type: None,
+                    account_id: Some("acct-1".into()),
+                    expires_at: Some(1),
+                }),
+            )
+            .unwrap()
+        };
+        state
+            .creds
+            .set(&codex_refresh_key(&provider.id), "refresh-1")
+            .unwrap();
+        let eventual_dest = host_port(&base);
+
+        let (token, _) = ensure_valid_codex_token(&state, &cfg, &provider.id, true)
+            .await
+            .unwrap();
+        assert_eq!(token, "fresh-access-1");
+        {
+            let conn = lock_db(&state).unwrap();
+            let logs = repo::settings::list_outbound_audit(&conn, Some(10)).unwrap();
+            let allowed = logs
+                .iter()
+                .find(|l| l.category == "oauth" && l.outcome == "allowed")
+                .expect("refresh allowed audit");
+            assert_eq!(allowed.destination, eventual_dest);
+            assert!(allowed.bytes > 0);
+        }
+
+        // DB strict offline with stale atomic=false must block before network and audit host.
+        {
+            let conn = lock_db(&state).unwrap();
+            repo::settings::set_strict_offline(&conn, true).unwrap();
+        }
+        runtime::set_strict_offline_active(false);
+        let err = ensure_valid_codex_token(&state, &cfg, &provider.id, true)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("离线"));
+        assert_eq!(mock.token_calls.load(Ordering::SeqCst), 1);
+        {
+            let conn = lock_db(&state).unwrap();
+            let logs = repo::settings::list_outbound_audit(&conn, Some(10)).unwrap();
+            let blocked = logs
+                .iter()
+                .find(|l| l.category == "oauth" && l.outcome == "blocked_offline")
+                .expect("refresh blocked audit");
+            assert_eq!(blocked.destination, eventual_dest);
+            assert_eq!(blocked.bytes, 0);
+            repo::settings::set_strict_offline(&conn, false).unwrap();
+        }
+
+        // Cancellation mid-refresh removes inflight entry and audits cancelled.
+        let slow_app = Router::new().route(
+            "/oauth/token",
+            post(|| async {
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                axum::Json(json!({"access_token":"late","expires_in":3600}))
+            }),
+        );
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        let slow_server = tokio::spawn(async move {
+            let _ = axum::serve(slow_listener, slow_app).await;
+        });
+        let slow_cfg = CodexOAuthConfig {
+            token_url: format!("http://{slow_addr}/oauth/token"),
+            ..cfg.clone()
+        };
+        {
+            let conn = lock_db(&state).unwrap();
+            repo::provider::set_account_meta(
+                &conn,
+                &provider.id,
+                Some(&AccountMeta {
+                    email: None,
+                    plan_type: None,
+                    account_id: Some("acct-1".into()),
+                    expires_at: Some(1),
+                }),
+            )
+            .unwrap();
+        }
+        let st = state.clone();
+        let pid = provider.id.clone();
+        let slow_cfg_clone = slow_cfg.clone();
+        let handle = tokio::spawn(async move {
+            ensure_valid_codex_token(&st, &slow_cfg_clone, &pid, true).await
+        });
+        let prefix = format!("codex-refresh:{}:", provider.id);
+        let token = {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let found = state
+                    .inflight
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(k, _)| k.starts_with(&prefix))
+                    .map(|(_, t)| t.clone());
+                if let Some(t) = found {
+                    break t;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    panic!("refresh did not register inflight token");
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        token.cancel();
+        let err = tokio::time::timeout(Duration::from_secs(3), handle)
+            .await
+            .expect("cancelled refresh must abort promptly")
+            .unwrap()
+            .unwrap_err();
+        assert!(err.message.to_ascii_lowercase().contains("cancel"));
+        assert!(state
+            .inflight
+            .lock()
+            .unwrap()
+            .keys()
+            .all(|k| !k.starts_with(&prefix)));
+        {
+            let conn = lock_db(&state).unwrap();
+            let logs = repo::settings::list_outbound_audit(&conn, Some(20)).unwrap();
+            let cancelled = logs
+                .iter()
+                .find(|l| l.category == "oauth" && l.outcome == "cancelled")
+                .expect("refresh cancelled audit");
+            assert_eq!(cancelled.destination, slow_addr.to_string());
+            assert_eq!(cancelled.bytes, 0);
+        }
+        slow_server.abort();
+    }
+
+    #[tokio::test]
+    async fn login_exchange_checks_db_offline_and_audits_models_error_and_success() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _serial = crate::commands::settings::outbound_test_lock().lock().unwrap();
+        let _guard = ResetOffline;
+        runtime::set_strict_offline_active(false);
+        let (base, mock) = spawn_oauth_mock().await;
+        let state = test_state();
+        let cfg = CodexOAuthConfig {
+            authorize_url: format!("{base}/oauth/authorize"),
+            token_url: format!("{base}/oauth/token"),
+            client_id: "test-client".into(),
+            redirect_uri: "http://127.0.0.1:0/auth/callback".into(),
+            codex_base_url: format!("{base}/codex"),
+        };
+        let dest = host_port(&base);
+        let (started, _, _cancel) = start_login(&state, cfg.clone(), None).await.unwrap();
+        let state_param = Url::parse(&started.auth_url)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        let callback = format!(
+            "http://localhost:1455/auth/callback?code={}&state={}",
+            "auth-code-1", state_param
+        );
+        {
+            let conn = lock_db(&state).unwrap();
+            repo::settings::set_strict_offline(&conn, true).unwrap();
+        }
+        runtime::set_strict_offline_active(false);
+        let err = complete_login_url(&state, &started.login_id, &callback)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("离线"));
+        assert_eq!(mock.token_calls.load(Ordering::SeqCst), 0);
+        {
+            let conn = lock_db(&state).unwrap();
+            let logs = repo::settings::list_outbound_audit(&conn, Some(10)).unwrap();
+            let blocked = logs
+                .iter()
+                .find(|l| l.category == "oauth" && l.outcome == "blocked_offline")
+                .expect("login blocked audit");
+            assert_eq!(blocked.destination, dest);
+            assert_eq!(blocked.request_id.as_deref(), Some(started.login_id.as_str()));
+            repo::settings::set_strict_offline(&conn, false).unwrap();
+        }
+        let provider = complete_login_url(&state, &started.login_id, &callback)
+            .await
+            .unwrap();
+        {
+            let conn = lock_db(&state).unwrap();
+            let logs = repo::settings::list_outbound_audit(&conn, Some(20)).unwrap();
+            let allowed_oauth = logs
+                .iter()
+                .find(|l| l.category == "oauth" && l.outcome == "allowed")
+                .expect("login allowed audit");
+            assert_eq!(allowed_oauth.destination, dest);
+            assert!(allowed_oauth.bytes > 0);
+            let failed_models = logs
+                .iter()
+                .find(|l| l.category == "model" && l.outcome == "error")
+                .expect("list_models failure audit");
+            assert_eq!(failed_models.destination, dest);
+            assert_eq!(failed_models.bytes, 0);
+        }
+        let _ = provider;
+
+        // Success path of list_models is audited with serialized model bytes.
+        let models_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = models_hits.clone();
+        let id_jwt = fake_jwt(json!({
+            "email": "codex@example.com",
+            "https://api.openai.com/auth": {
+                "chatgpt_plan_type": "plus",
+                "chatgpt_account_id": "acct_success"
+            }
+        }));
+        let app = Router::new()
+            .route(
+                "/oauth/token",
+                post({
+                    let id_jwt = id_jwt.clone();
+                    move || {
+                        let id_jwt = id_jwt.clone();
+                        async move {
+                            axum::Json(json!({
+                                "access_token": "initial-access",
+                                "refresh_token": "initial-refresh",
+                                "id_token": id_jwt,
+                                "expires_in": 3600
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/codex/models",
+                get(move || {
+                    let hits = hits_clone.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(json!({
+                            "models": [{"slug": "gpt-5.4", "display_name": "GPT 5.4"}]
+                        }))
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base2 = format!("http://{addr}");
+        let cfg2 = CodexOAuthConfig {
+            authorize_url: format!("{base2}/oauth/authorize"),
+            token_url: format!("{base2}/oauth/token"),
+            client_id: "test-client".into(),
+            redirect_uri: "http://127.0.0.1:0/auth/callback".into(),
+            codex_base_url: format!("{base2}/codex"),
+        };
+        let state2 = test_state();
+        let (started2, _, _) = start_login(&state2, cfg2.clone(), None).await.unwrap();
+        let state_param2 = Url::parse(&started2.auth_url)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        let provider2 = complete_login_url(
+            &state2,
+            &started2.login_id,
+            &format!(
+                "http://localhost:1455/auth/callback?code=ok&state={state_param2}"
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(models_hits.load(Ordering::SeqCst), 1);
+        {
+            let conn = lock_db(&state2).unwrap();
+            let logs = repo::settings::list_outbound_audit(&conn, Some(20)).unwrap();
+            let ok_models = logs
+                .iter()
+                .find(|l| l.category == "model" && l.outcome == "allowed")
+                .expect("list_models success audit");
+            assert_eq!(ok_models.destination, addr.to_string());
+            assert!(ok_models.bytes > 0);
+            let models = repo::model::list_for_provider(&conn, &provider2.id).unwrap();
+            assert!(models.iter().any(|m| m.remote_id == "gpt-5.4"));
+        }
+        server.abort();
     }
 }

@@ -178,8 +178,74 @@ pub fn apply_visual_node_ops(
             json!({ "ref": id })
         }
         let mut new_components = old_components;
+        let old_ids: std::collections::HashSet<String> = new_components.keys().cloned().collect();
         let new_layout = rebuild_v2(&root, &new_components.clone(), &mut new_components);
+        // Delete operations remove nodes from the rendered layout; trim any component that is no
+        // longer reachable from layout or tray so strict v2 re-validation succeeds. Shelved (tray)
+        // components are kept intentionally.
+        fn collect_v2_refs(node: &Value, out: &mut std::collections::HashSet<String>) {
+            if let Some(r) = node.get("ref").and_then(Value::as_str) {
+                out.insert(r.to_owned());
+                return;
+            }
+            if let Some(children) = node.get("children").and_then(Value::as_array) {
+                for child in children {
+                    collect_v2_refs(child, out);
+                }
+            }
+        }
+        let mut reachable = std::collections::HashSet::new();
+        collect_v2_refs(&new_layout, &mut reachable);
+        if let Some(tray) = doc.get("tray").and_then(Value::as_array) {
+            for item in tray {
+                if let Some(id) = item.as_str() {
+                    reachable.insert(id.to_owned());
+                }
+            }
+        }
+        new_components.retain(|id, _| reachable.contains(id));
+        let kept_ids: std::collections::HashSet<String> = new_components.keys().cloned().collect();
+        let removed_ids: Vec<String> = old_ids.difference(&kept_ids).cloned().collect();
+        let added_ids: Vec<String> = kept_ids.difference(&old_ids).cloned().collect();
+        let removed_set: std::collections::HashSet<String> = removed_ids.iter().cloned().collect();
+        fn prune_v2_layout(node: &mut Value, removed: &std::collections::HashSet<String>) {
+            if let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) {
+                children.retain(|child| {
+                    let removed_node = child
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| removed.contains(id));
+                    let removed_ref = child
+                        .get("ref")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| removed.contains(id));
+                    !(removed_node || removed_ref)
+                });
+                for child in children.iter_mut() {
+                    prune_v2_layout(child, removed);
+                }
+            }
+        }
         let mut final_doc = doc.clone();
+        if !removed_ids.is_empty() || !added_ids.is_empty() {
+            if let Some(variants) = final_doc.get_mut("variants").and_then(Value::as_object_mut) {
+                for variant in variants.values_mut() {
+                    if let Some(layout) = variant.get_mut("layout") {
+                        prune_v2_layout(layout, &removed_set);
+                    }
+                    if let Some(tray) = variant.get_mut("tray").and_then(Value::as_array_mut) {
+                        tray.retain(|item| {
+                            item.as_str().is_none_or(|id| !removed_set.contains(id))
+                        });
+                        for id in &added_ids {
+                            if !tray.iter().any(|item| item.as_str() == Some(id.as_str())) {
+                                tray.push(json!(id));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         final_doc["layout"] = new_layout;
         final_doc["components"] = Value::Object(new_components);
         if let Some(locked) = parsed.get("_lockedNodeIds") {
@@ -454,6 +520,80 @@ mod c02 {
         assert!(!unlocked.contains("\"locked\""));
         assert!(!unlocked.contains("\"_lockedNodeIds\""));
         crate::artifact_spec::validate_composition_json(&unlocked).unwrap();
+    }
+
+    #[test]
+    fn q02r5_07_v2_delete_trims_orphan_components_and_preserves_tray() {
+        let src = r#"{
+          "schemaVersion": 2,
+          "components": {
+            "01950000-0000-7000-8000-000000000001": {"name": "Intro", "type": "Markdown", "props": {"content": "First"}},
+            "01950000-0000-7000-8000-000000000002": {"name": "Body", "type": "Text", "props": {"text": "Second"}},
+            "01950000-0000-7000-8000-000000000003": {"name": "Shelved", "type": "Text", "props": {"text": "Tray"}}
+          },
+          "layout": {
+            "id": "page", "type": "Page", "children": [
+              {"id": "stack-1", "type": "Stack", "children": [
+                {"ref": "01950000-0000-7000-8000-000000000001"},
+                {"ref": "01950000-0000-7000-8000-000000000002"}
+              ]}
+            ]
+          },
+          "tray": ["01950000-0000-7000-8000-000000000003"]
+        }"#;
+        crate::artifact_spec::validate_composition_json(src).unwrap();
+        let op = |action: &str, id: &str| VisualNodeOperation {
+            op: action.into(),
+            node_id: id.into(),
+            parent_id: None,
+            index: None,
+            rect: None,
+            locked: None,
+        };
+
+        // Deleting a placed leaf removes it from both layout and components pool; tray survives.
+        let after_leaf = apply_visual_node_ops(
+            src,
+            &[op("delete", "01950000-0000-7000-8000-000000000001")],
+        )
+        .unwrap();
+        crate::artifact_spec::validate_composition_json(&after_leaf).unwrap();
+        let parsed: Value = serde_json::from_str(&after_leaf).unwrap();
+        assert!(parsed["components"].get("01950000-0000-7000-8000-000000000001").is_none());
+        assert!(parsed["components"].get("01950000-0000-7000-8000-000000000002").is_some());
+        assert_eq!(parsed["tray"].as_array().unwrap().len(), 1);
+
+        // Deleting the container removes all of its descendant leaf components as orphans.
+        let after_container = apply_visual_node_ops(
+            &after_leaf,
+            &[op("delete", "stack-1")],
+        )
+        .unwrap();
+        crate::artifact_spec::validate_composition_json(&after_container).unwrap();
+        let parsed: Value = serde_json::from_str(&after_container).unwrap();
+        let remaining_keys: Vec<&str> = parsed["components"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(remaining_keys, vec!["01950000-0000-7000-8000-000000000003"]);
+        assert!(parsed["layout"]["children"].as_array().unwrap().is_empty());
+
+        // Duplicating a leaf yields a fresh component id and still passes strict validation.
+        let duplicated = apply_visual_node_ops(
+            src,
+            &[VisualNodeOperation {
+                op: "duplicate".into(),
+                node_id: "01950000-0000-7000-8000-000000000002".into(),
+                parent_id: Some("stack-1".into()),
+                index: None,
+                rect: None,
+                locked: None,
+            }],
+        )
+        .unwrap();
+        crate::artifact_spec::validate_composition_json(&duplicated).unwrap();
     }
 }
 

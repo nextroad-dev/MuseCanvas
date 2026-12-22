@@ -27,14 +27,29 @@ describe('RF08 · 自选端到端加密跨设备同步与冲突保护（行为�
     const api = createMockApi()
     const proj = await api.projectCreate('配对同步项目')
 
-    const enabled = await api.syncEnable('https://sync.example.invalid/v1', [proj.id], 'device-alpha')
+    const enabled = await api.syncEnable(
+      'https://sync.example.invalid/v1',
+      [proj.id],
+      'device-alpha',
+      ['ver-passed'],
+      true,
+      true,
+      null,
+      [{ projectId: proj.id, selectedVersionIds: ['ver-1'], includeAssets: true, includeBoard: true }],
+    )
     expect(enabled.enabled).toBe(true)
     expect(enabled.projectIds).toEqual([proj.id])
+    expect(enabled.projectScopes).toEqual([
+      { projectId: proj.id, selectedVersionIds: ['ver-1'], includeAssets: true, includeBoard: true },
+    ])
+    const reloadedConfig = await api.syncConfigGet()
+    expect(reloadedConfig.projectScopes).toEqual(enabled.projectScopes)
 
     await api.strictOfflineSet(true)
     const offlineState = await api.syncRunOnce()
     expect(offlineState.pausedOffline).toBe(true)
     expect(offlineState.syncedObjects).toBe(0)
+    await expect(api.syncConfirmRemoteDelete(proj.id, 'obj-offline', true, 'forged')).rejects.toThrow()
 
     await api.strictOfflineSet(false)
     const onlineState = await api.syncRunOnce()
@@ -42,13 +57,17 @@ describe('RF08 · 自选端到端加密跨设备同步与冲突保护（行为�
     expect(onlineState.syncedObjects).toBe(1)
 
     await expect(api.syncConfirmRemoteDelete(proj.id, 'obj-1', false, null)).rejects.toThrow()
+    // Client-provided receipt must never be accepted as remote verified.
     const tombstone = await api.syncConfirmRemoteDelete(proj.id, 'obj-1', true, 'rcpt-999')
     expect(tombstone.remoteConfirmed).toBe(true)
-    expect(tombstone.receiptId).toBe('rcpt-999')
+    expect(tombstone.receiptId).not.toBe('rcpt-999')
+    expect(tombstone.receiptId).toContain('server-delete')
 
     const revoked = await api.syncDisableAndRevoke()
     expect(revoked.enabled).toBe(false)
     expect(revoked.projectIds).toEqual([])
+    expect(revoked.projectScopes).toEqual([])
     expect(revoked.pairedDeviceId).toBeNull()
+    await expect(api.syncConfirmRemoteDelete(proj.id, 'obj-disabled', true, null)).rejects.toThrow()
   })
 })

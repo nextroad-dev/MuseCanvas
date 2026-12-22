@@ -516,10 +516,75 @@ pub async fn execute_resolved_step(
             })
         }
         ResolvedFetchExecutor::Remote(adapter) => {
+            let endpoint = adapter.endpoint_url().to_owned();
+            let destination = if endpoint.trim().is_empty() {
+                step.endpoint_display.clone()
+            } else {
+                endpoint
+            };
+            if cancel.is_cancelled() {
+                crate::commands::settings::record_outbound_audit_shared(
+                    None,
+                    &destination,
+                    "fetch",
+                    0,
+                    "cancelled",
+                    None,
+                    Some(&step.id),
+                );
+                return Err(AppError::new(ErrorKind::Network, "网页抓取已取消"));
+            }
+            crate::commands::settings::ensure_outbound_allowed_shared(
+                None,
+                &destination,
+                "fetch",
+                None,
+                Some(&step.id),
+            )?;
             let options = RemoteFetchOptions {
                 extract_depth: args.extract_depth.clone(),
             };
-            let page = adapter.fetch_markdown(&args.url, &options, cancel).await?;
+            let page = match adapter
+                .fetch_markdown(&args.url, &options, cancel.clone())
+                .await
+            {
+                Ok(page) => {
+                    crate::commands::settings::record_outbound_audit_shared(
+                        None,
+                        &destination,
+                        "fetch",
+                        page.markdown.len() as u64,
+                        "allowed",
+                        None,
+                        Some(&step.id),
+                    );
+                    page
+                }
+                Err(err) => {
+                    if cancel.is_cancelled() {
+                        crate::commands::settings::record_outbound_audit_shared(
+                            None,
+                            &destination,
+                            "fetch",
+                            0,
+                            "cancelled",
+                            None,
+                            Some(&step.id),
+                        );
+                    } else if !err.message.contains("严格离线") {
+                        crate::commands::settings::record_outbound_audit_shared(
+                            None,
+                            &destination,
+                            "fetch",
+                            0,
+                            "error",
+                            None,
+                            Some(&step.id),
+                        );
+                    }
+                    return Err(err);
+                }
+            };
             let fallback_title = url::Url::parse(&page.final_url)
                 .ok()
                 .and_then(|u| u.host_str().map(str::to_owned))
@@ -819,5 +884,164 @@ mod tests {
             parse_step_cursor(Some("deadbeef01234567:12")),
             (None, Some("deadbeef01234567:12"))
         );
+    }
+
+    struct CountingRemoteAdapter {
+        endpoint: &'static str,
+        markdown: String,
+        fail: bool,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl RemoteFetchAdapter for CountingRemoteAdapter {
+        fn kind(&self) -> FetchProviderKind {
+            FetchProviderKind::Firecrawl
+        }
+        fn display_name(&self) -> &str {
+            "Remote Test"
+        }
+        fn endpoint_url(&self) -> &str {
+            self.endpoint
+        }
+        async fn fetch_markdown(
+            &self,
+            url: &str,
+            _options: &RemoteFetchOptions,
+            _cancel: CancellationToken,
+        ) -> AppResult<super::super::web_fetch_providers::RemoteFetchedPage> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail {
+                return Err(AppError::new(ErrorKind::Network, "upstream failed"));
+            }
+            Ok(super::super::web_fetch_providers::RemoteFetchedPage {
+                final_url: url.to_owned(),
+                title: Some("Remote Title".into()),
+                markdown: self.markdown.clone(),
+                retrieved_at: 1_700_000_000_000,
+                provider_display_name: "Remote Test".into(),
+                retrieval_mode: "thirdPartyApi:firecrawl".into(),
+            })
+        }
+    }
+
+    struct ResetOffline;
+    impl Drop for ResetOffline {
+        fn drop(&mut self) {
+            crate::runtime::set_strict_offline_active(false);
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_pipeline_step_enforces_db_offline_and_audits_allowed_error_cancelled() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _serial = crate::commands::settings::outbound_test_lock().lock().unwrap();
+        let _guard = ResetOffline;
+        crate::runtime::set_strict_offline_active(false);
+        let conn = repo::test_conn();
+        let db = Arc::new(std::sync::Mutex::new(conn));
+        crate::commands::settings::register_outbound_db(&db);
+        {
+            let conn = db.lock().unwrap();
+            repo::settings::set_strict_offline(&conn, true).unwrap();
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let markdown = "# Remote Title\n\nRemote fetched body for audit test.".to_owned();
+        let step = ResolvedFetchStep {
+            id: "remote-step-1".into(),
+            target: FetchStepTarget::FetchProvider {
+                fetch_provider_id: "remote-1".into(),
+            },
+            display_name: "Remote Test".into(),
+            source_label: "remote".into(),
+            cost_tier: FetchCostTier::PaidApi,
+            endpoint_display: "https://api.remote.example.test:9443/scrape".into(),
+            is_local_endpoint: false,
+            cost_note: String::new(),
+            adapter_kind: Some(FetchProviderKind::Firecrawl),
+            executor: ResolvedFetchExecutor::Remote(Arc::new(CountingRemoteAdapter {
+                endpoint: "https://api.remote.example.test:9443/scrape",
+                markdown: markdown.clone(),
+                fail: false,
+                calls: calls.clone(),
+            })),
+        };
+        let args = WebFetchArgs {
+            url: "https://example.com/article".into(),
+            cursor: None,
+            max_chars: Some(12_000),
+            extract_depth: None,
+        };
+
+        let err = execute_resolved_step(&step, &args, None, None, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("离线"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        {
+            let conn = db.lock().unwrap();
+            let logs = repo::settings::list_outbound_audit(&conn, Some(10)).unwrap();
+            assert_eq!(logs.len(), 1);
+            assert_eq!(logs[0].destination, "api.remote.example.test:9443");
+            assert_eq!(logs[0].category, "fetch");
+            assert_eq!(logs[0].outcome, "blocked_offline");
+            assert_eq!(logs[0].request_id.as_deref(), Some("remote-step-1"));
+            repo::settings::set_strict_offline(&conn, false).unwrap();
+        }
+
+        let exec = execute_resolved_step(&step, &args, None, None, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(exec.output.content.contains("Remote fetched body"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let failing_step = ResolvedFetchStep {
+            id: "remote-step-fail".into(),
+            executor: ResolvedFetchExecutor::Remote(Arc::new(CountingRemoteAdapter {
+                endpoint: "https://api.remote.example.test:9443/scrape",
+                markdown: markdown.clone(),
+                fail: true,
+                calls: calls.clone(),
+            })),
+            ..step.clone()
+        };
+        let err = execute_resolved_step(
+            &failing_step,
+            &args,
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("failed"));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let err = execute_resolved_step(&step, &args, None, None, cancelled)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("取消"));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let conn = db.lock().unwrap();
+        let logs = repo::settings::list_outbound_audit(&conn, Some(20)).unwrap();
+        let by_outcome = |outcome: &str| {
+            logs.iter()
+                .find(|l| l.outcome == outcome && l.request_id.as_deref() != Some("remote-step-fail"))
+                .cloned()
+        };
+        let allowed = by_outcome("allowed").unwrap();
+        assert_eq!(allowed.bytes, markdown.len() as u64);
+        assert_eq!(allowed.destination, "api.remote.example.test:9443");
+        let error_row = logs
+            .iter()
+            .find(|l| l.outcome == "error" && l.request_id.as_deref() == Some("remote-step-fail"))
+            .unwrap();
+        assert_eq!(error_row.bytes, 0);
+        let cancelled_row = by_outcome("cancelled").unwrap();
+        assert_eq!(cancelled_row.bytes, 0);
     }
 }

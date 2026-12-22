@@ -798,10 +798,15 @@ pub fn pause_task_with_intermediate_artifact(
     checkpoint: Option<&str>,
     output_version_id: Option<&str>,
 ) -> AppResult<ConversationTask> {
+    // Validate task ownership BEFORE creating any intermediate artifact or mutating state.
+    let task = hydrate_task(conn, task_id)?;
+    if task.conversation_id != conversation_id {
+        return Err(AppError::not_found(format!("task {task_id} not found")));
+    }
+    let mut created_artifact: Option<(String, String)> = None;
     let resolved_output_version = if output_version_id.is_some() {
         output_version_id.map(str::to_owned)
     } else if let Some(cp) = checkpoint.map(str::trim).filter(|s| !s.is_empty()) {
-        let task = hydrate_task(conn, task_id)?;
         let mut md = format!("# 任务中间产物 · {}\n\n检查点：{}\n\n", task.title, cp);
         for s in &task.steps {
             md.push_str(&format!("- [{}] {}. {}\n", s.status.as_str(), s.seq, s.title));
@@ -820,17 +825,40 @@ pub fn pause_task_with_intermediate_artifact(
             None,
             None,
         )?;
+        created_artifact = Some((doc.id.clone(), doc.version_id.clone()));
         Some(doc.version_id)
     } else {
         None
     };
-    pause_task(
+    let pause_result = pause_task(
         conn,
         conversation_id,
         task_id,
         checkpoint,
         resolved_output_version.as_deref(),
-    )
+    );
+    match pause_result {
+        Ok(done) => Ok(done),
+        Err(err) => {
+            // Compensate if the pause transaction fails after the intermediate artifact was
+            // created, so the artifact and task state never diverge.
+            if let Some((artifact_id, version_id)) = created_artifact {
+                let _ = conn.execute(
+                    "DELETE FROM artifact_version_sources WHERE artifact_id = ?1",
+                    [&artifact_id],
+                );
+                let _ = conn.execute(
+                    "DELETE FROM artifact_versions WHERE artifact_id = ?1",
+                    [&artifact_id],
+                );
+                let _ = conn.execute("DELETE FROM artifacts WHERE id = ?1", [&artifact_id]);
+                let _ = std::fs::remove_file(
+                    data_dir.join("artifacts").join(format!("{version_id}.txt")),
+                );
+            }
+            Err(err)
+        }
+    }
 }
 
 /// D03: Builds a structured runtime directive injected into `runtime.rs` so the real agent loop
@@ -905,8 +933,26 @@ pub fn pause_task(
     if task.conversation_id != conversation_id {
         return Err(AppError::not_found(format!("task {task_id} not found")));
     }
-    let now = now_ms();
     let tx = conn.unchecked_transaction()?;
+    pause_task_in_tx(&tx, conversation_id, task_id, checkpoint, output_version_id)?;
+    tx.commit()?;
+    hydrate_task(conn, task_id)
+}
+
+/// Transactional pause body shared by `pause_task` and `pause_task_with_intermediate_artifact`.
+/// Caller must already have validated task ownership and opened a transaction.
+pub(crate) fn pause_task_in_tx(
+    tx: &Connection,
+    conversation_id: &str,
+    task_id: &str,
+    checkpoint: Option<&str>,
+    output_version_id: Option<&str>,
+) -> AppResult<()> {
+    let task = hydrate_task(tx, task_id)?;
+    if task.conversation_id != conversation_id {
+        return Err(AppError::not_found(format!("task {task_id} not found")));
+    }
+    let now = now_ms();
     let updated_running = tx.execute(
         "UPDATE conversation_task_steps
          SET status = 'interrupted',
@@ -942,8 +988,7 @@ pub fn pause_task(
         "UPDATE conversation_tasks SET status = 'interrupted', updated_at = ?1 WHERE id = ?2",
         params![now, task_id],
     )?;
-    tx.commit()?;
-    hydrate_task(conn, task_id)
+    Ok(())
 }
 
 /// D03: Resumes a paused/interrupted task without replaying steps whose side effects were committed.
@@ -1875,6 +1920,63 @@ mod d03 {
         assert!(directive.contains("paused-at-step-2"));
         assert!(directive.contains(mid_ver));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod q02r5_d03 {
+    use crate::repo::test_conn;
+
+    #[test]
+    fn d03_pause_intermediate_artifact_validates_task_ownership_before_creating_artifact() {
+        let conn = test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-d03-q02r5-{}", crate::repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conv_a = crate::repo::conversation::create(&conn, "A").unwrap();
+        let conv_b = crate::repo::conversation::create(&conn, "B").unwrap();
+        let task = crate::repo::task_progress::create_or_replace_plan(
+            &conn,
+            &conv_a.id,
+            Some("req-d03-q"),
+            None,
+            "任务",
+            &["步骤1".into()],
+            None,
+        )
+        .unwrap();
+
+        // Wrong conversation must fail BEFORE creating any intermediate artifact.
+        let err = crate::repo::task_progress::pause_task_with_intermediate_artifact(
+            &conn,
+            &dir,
+            &conv_b.id,
+            &task.id,
+            Some("checkpoint"),
+            None,
+        );
+        assert!(err.is_err());
+        assert!(crate::repo::artifact::list(&conn, &conv_b.id).unwrap().is_empty());
+        assert!(crate::repo::artifact::list(&conn, &conv_a.id).unwrap().is_empty());
+        // Task remains running (not paused by the rejected call).
+        let task_row_status: String = conn
+            .query_row("SELECT status FROM conversation_tasks WHERE id = ?1", [&task.id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(task_row_status, "running");
+
+        // Correct conversation creates artifact and pauses atomically.
+        let paused = crate::repo::task_progress::pause_task_with_intermediate_artifact(
+            &conn,
+            &dir,
+            &conv_a.id,
+            &task.id,
+            Some("checkpoint"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(paused.status, crate::contract::TaskStepStatus::Interrupted);
+        let artifacts = crate::repo::artifact::list(&conn, &conv_a.id).unwrap();
+        assert_eq!(artifacts.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

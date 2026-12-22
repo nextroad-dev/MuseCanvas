@@ -27,6 +27,8 @@ const ICON_RE = /^[a-z0-9-]{1,48}$/
 
 export interface ChartBase {
   schemaVersion: 1
+  /** Optional link to a sheet dataset binding; allowed on every chart kind (mirrors Rust `check_chart_keys`). */
+  datasetBindingId?: string
   title?: string
   subtitle?: string
   unit?: string
@@ -400,6 +402,21 @@ function parseJsonSafe(content: string): unknown {
   return parsed
 }
 
+/**
+ * Mirrors Rust `check_chart_keys`: charts may carry an optional non-empty
+ * `datasetBindingId` (max 128 chars) in addition to the kind whitelist.
+ */
+function checkChartKeys(obj: Record<string, unknown>, allowed: readonly string[], path: string) {
+  if (Object.prototype.hasOwnProperty.call(obj, 'datasetBindingId')) {
+    checkStr(obj.datasetBindingId, `${path}.datasetBindingId`, 128, false)
+  }
+  const rest: Record<string, unknown> = {}
+  for (const [key, entry] of Object.entries(obj)) {
+    if (key !== 'datasetBindingId') rest[key] = entry
+  }
+  checkKeys(rest, allowed, path)
+}
+
 function validateChartValue(value: unknown, path: string, ctx: ValidationContext): ChartSpec {
   ctx.charts += 1
   if (ctx.charts > MAX_CHARTS) throw new SpecError(path, `chart count exceeds limit of ${MAX_CHARTS}`)
@@ -414,7 +431,7 @@ function validateChartValue(value: unknown, path: string, ctx: ValidationContext
   optBool(obj, 'showZoom', path)
 
   if (kind === 'line' || kind === 'area' || kind === 'bar' || kind === 'stackedBar') {
-    checkKeys(obj, ['schemaVersion', 'kind', 'title', 'subtitle', 'unit', 'showLegend', 'showZoom', 'categories', 'series'], path)
+    checkChartKeys(obj, ['schemaVersion', 'kind', 'title', 'subtitle', 'unit', 'showLegend', 'showZoom', 'categories', 'series'], path)
     const categories = expectArray(requireField(obj, 'categories', path), `${path}.categories`)
     if (categories.length < 1 || categories.length > MAX_CATEGORIES) {
       throw new SpecError(`${path}.categories`, `must contain 1 to ${MAX_CATEGORIES} items`)
@@ -427,7 +444,7 @@ function validateChartValue(value: unknown, path: string, ctx: ValidationContext
     series.forEach((item, i) => {
       const sPath = `${path}.series[${i}]`
       const sObj = expectObject(item, sPath)
-      checkKeys(sObj, ['name', 'values'], sPath)
+      checkChartKeys(sObj, ['name', 'values'], sPath)
       requireStr(sObj, 'name', sPath, 80)
       const values = expectArray(requireField(sObj, 'values', sPath), `${sPath}.values`)
       if (values.length !== categories.length) {
@@ -442,7 +459,7 @@ function validateChartValue(value: unknown, path: string, ctx: ValidationContext
   }
 
   if (kind === 'pie' || kind === 'donut') {
-    checkKeys(obj, ['schemaVersion', 'kind', 'title', 'subtitle', 'unit', 'showLegend', 'showZoom', 'data'], path)
+    checkChartKeys(obj, ['schemaVersion', 'kind', 'title', 'subtitle', 'unit', 'showLegend', 'showZoom', 'data'], path)
     const data = expectArray(requireField(obj, 'data', path), `${path}.data`)
     if (data.length < 1 || data.length > MAX_PIE_ITEMS) {
       throw new SpecError(`${path}.data`, `must contain 1 to ${MAX_PIE_ITEMS} slices`)
@@ -450,7 +467,7 @@ function validateChartValue(value: unknown, path: string, ctx: ValidationContext
     data.forEach((item, i) => {
       const dPath = `${path}.data[${i}]`
       const dObj = expectObject(item, dPath)
-      checkKeys(dObj, ['name', 'value'], dPath)
+      checkChartKeys(dObj, ['name', 'value'], dPath)
       requireStr(dObj, 'name', dPath, 80)
       const v = requireFinite(requireField(dObj, 'value', dPath), `${dPath}.value`)
       if (v < 0) throw new SpecError(`${dPath}.value`, 'pie/donut value must be >= 0')
@@ -460,7 +477,7 @@ function validateChartValue(value: unknown, path: string, ctx: ValidationContext
   }
 
   if (kind === 'scatter') {
-    checkKeys(obj, ['schemaVersion', 'kind', 'title', 'subtitle', 'unit', 'showLegend', 'showZoom', 'xAxisLabel', 'yAxisLabel', 'series'], path)
+    checkChartKeys(obj, ['schemaVersion', 'kind', 'title', 'subtitle', 'unit', 'showLegend', 'showZoom', 'xAxisLabel', 'yAxisLabel', 'series'], path)
     optStr(obj, 'xAxisLabel', path, 64)
     optStr(obj, 'yAxisLabel', path, 64)
     const series = expectArray(requireField(obj, 'series', path), `${path}.series`)
@@ -470,7 +487,7 @@ function validateChartValue(value: unknown, path: string, ctx: ValidationContext
     series.forEach((item, i) => {
       const sPath = `${path}.series[${i}]`
       const sObj = expectObject(item, sPath)
-      checkKeys(sObj, ['name', 'points'], sPath)
+      checkChartKeys(sObj, ['name', 'points'], sPath)
       requireStr(sObj, 'name', sPath, 80)
       const points = expectArray(requireField(sObj, 'points', sPath), `${sPath}.points`)
       if (points.length < 1) throw new SpecError(`${sPath}.points`, 'must contain at least 1 point')
@@ -487,7 +504,7 @@ function validateChartValue(value: unknown, path: string, ctx: ValidationContext
   }
 
   if (kind === 'radar') {
-    checkKeys(obj, ['schemaVersion', 'kind', 'title', 'subtitle', 'unit', 'showLegend', 'showZoom', 'indicators', 'series'], path)
+    checkChartKeys(obj, ['schemaVersion', 'kind', 'title', 'subtitle', 'unit', 'showLegend', 'showZoom', 'indicators', 'series'], path)
     const indicators = expectArray(requireField(obj, 'indicators', path), `${path}.indicators`)
     if (indicators.length < 3 || indicators.length > MAX_RADAR_INDICATORS) {
       throw new SpecError(`${path}.indicators`, `must contain 3 to ${MAX_RADAR_INDICATORS} indicators`)
@@ -495,7 +512,7 @@ function validateChartValue(value: unknown, path: string, ctx: ValidationContext
     indicators.forEach((item, i) => {
       const iPath = `${path}.indicators[${i}]`
       const iObj = expectObject(item, iPath)
-      checkKeys(iObj, ['name', 'max'], iPath)
+      checkChartKeys(iObj, ['name', 'max'], iPath)
       requireStr(iObj, 'name', iPath, 80)
       const max = requireFinite(requireField(iObj, 'max', iPath), `${iPath}.max`)
       if (max <= 0) throw new SpecError(`${iPath}.max`, 'indicator max must be > 0')
@@ -507,7 +524,7 @@ function validateChartValue(value: unknown, path: string, ctx: ValidationContext
     series.forEach((item, i) => {
       const sPath = `${path}.series[${i}]`
       const sObj = expectObject(item, sPath)
-      checkKeys(sObj, ['name', 'values'], sPath)
+      checkChartKeys(sObj, ['name', 'values'], sPath)
       requireStr(sObj, 'name', sPath, 80)
       const values = expectArray(requireField(sObj, 'values', sPath), `${sPath}.values`)
       if (values.length !== indicators.length) {
@@ -523,7 +540,7 @@ function validateChartValue(value: unknown, path: string, ctx: ValidationContext
   }
 
   if (kind === 'heatmap') {
-    checkKeys(obj, ['schemaVersion', 'kind', 'title', 'subtitle', 'unit', 'showLegend', 'showZoom', 'xCategories', 'yCategories', 'values'], path)
+    checkChartKeys(obj, ['schemaVersion', 'kind', 'title', 'subtitle', 'unit', 'showLegend', 'showZoom', 'xCategories', 'yCategories', 'values'], path)
     const xs = expectArray(requireField(obj, 'xCategories', path), `${path}.xCategories`)
     const ys = expectArray(requireField(obj, 'yCategories', path), `${path}.yCategories`)
     if (xs.length < 1 || xs.length > MAX_HEATMAP_AXIS) {

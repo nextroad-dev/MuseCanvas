@@ -795,6 +795,12 @@ export interface RedactedRequestPreview {
   redactedPreview: Record<string, unknown>
   redactedSegments: number
   estimatedBytes: number
+  /** Context-plan/budget block reason mirrored from the real send gate, when applicable. */
+  blockedReason?: string | null
+  /** Effective context budget used for trimming, when the backend reports it. */
+  budgetTokens?: number | null
+  /** Whether context trimming was applied to produce this preview. */
+  trimmed?: boolean
 }
 
 export interface MessageCursor {
@@ -2123,10 +2129,19 @@ export interface ParallelCompareRun {
   reserved: number
   usage: number
   synthesisId?: string | null
-  status: 'running' | 'completed' | 'cancelled'
+  status: 'running' | 'awaiting_synthesis' | 'completed' | 'cancelled' | 'failed'
   branches: ParallelCompareBranch[]
   createdAt: number
   updatedAt: number
+}
+
+export interface EvidenceLocateScope {
+  conversationId?: string | null
+  projectId?: string | null
+  bindingId?: string | null
+  messageId?: string | null
+  artifactId?: string | null
+  versionId?: string | null
 }
 
 export interface EvidenceRange {
@@ -2480,13 +2495,8 @@ export interface SyncConfig {
   endpoint?: string | null
   projectIds: string[]
   pairedDeviceId?: string | null
-}
-
-export interface SyncProjectScopeInput {
-  projectId: string
-  selectedVersionIds: string[]
-  includeAssets: boolean
-  includeBoard: boolean
+  /** Persisted per-project sync scopes (versions/assets/board) so reopening settings restores them. */
+  projectScopes?: SyncProjectScopeInput[]
 }
 
 export interface SyncProjectScopeInput {

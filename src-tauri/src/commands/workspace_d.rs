@@ -174,6 +174,49 @@ pub fn routing_resolve_fallback(
 
 // ---------------------------------------------------------------- D02: Parallel Compare & Budget
 
+/// Validates that a conversation exists and, when supplied, belongs to `project_id`.
+fn validate_conversation_scope(
+    conn: &Connection,
+    conversation_id: &str,
+    project_id: Option<&str>,
+) -> AppResult<()> {
+    validate_evidence_scope(conn, conversation_id, project_id)
+}
+
+/// Validates run ownership against an optional conversation/project scope. Run get/list/
+/// cancel/synthesize all funnel through this guard so another conversation or project can
+/// never read, cancel, or synthesize a compare run it does not own.
+fn validate_compare_run_scope(
+    conn: &Connection,
+    run: &ParallelCompareRun,
+    conversation_id: Option<&str>,
+    project_id: Option<&str>,
+) -> AppResult<()> {
+    if let Some(expected_conv) = conversation_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if expected_conv != run.conversation_id {
+            return Err(AppError::not_found("并行比较不属于当前会话或项目"));
+        }
+    }
+    validate_conversation_scope(conn, &run.conversation_id, project_id)
+}
+
+fn release_compare_reservation(state: &AppState, compare_id: &str, terminal_status: Option<&str>) {
+    if let Ok(conn) = state.db.lock() {
+        let now = repo::now_ms();
+        let _ = conn.execute(
+            "UPDATE parallel_compare_runs
+             SET reserved_tokens = 0,
+                 status = CASE
+                     WHEN status IN ('completed', 'cancelled') THEN status
+                     ELSE COALESCE(?1, status)
+                 END,
+                 updated_at = ?2
+             WHERE id = ?3",
+            params![terminal_status, now, compare_id],
+        );
+    }
+}
+
 pub(crate) fn read_compare_run(conn: &Connection, id: &str) -> AppResult<ParallelCompareRun> {
     conn.query_row(
         "SELECT id, conversation_id, run_ids_json, budget_tokens, reserved_tokens, used_tokens,
@@ -513,20 +556,35 @@ async fn finish_compare_branches(
         .map(|orig| by_run.remove(&orig.run_id).unwrap_or(orig))
         .collect();
     let used: u64 = merged.iter().map(|b| b.usage_tokens).sum();
+    let any_success = merged
+        .iter()
+        .any(|b| b.status == "done" && b.content.as_deref().is_some_and(|c| !c.trim().is_empty()));
+    let cancelled = cancel.is_cancelled();
+    // Unified terminal convergence: cancelled -> cancelled; all branches failed -> failed with
+    // reservation released; otherwise awaiting synthesis keeps the synthesis reservation.
+    let (next_status, release_reserved) = if cancelled {
+        ("cancelled", true)
+    } else if any_success {
+        ("awaiting_synthesis", false)
+    } else {
+        ("failed", true)
+    };
     if let Ok(conn) = state.db.lock() {
         let now = repo::now_ms();
-        let cancelled = cancel.is_cancelled();
         let _ = conn.execute(
             "UPDATE parallel_compare_runs
              SET branches_json = ?1, used_tokens = ?2, updated_at = ?3,
-                 status = CASE WHEN ?4 = 1 THEN 'cancelled' ELSE status END,
-                 reserved_tokens = CASE WHEN ?4 = 1 THEN 0 ELSE reserved_tokens END
-             WHERE id = ?5",
+                 status = CASE WHEN status IN ('completed', 'cancelled') THEN status ELSE ?4 END,
+                 reserved_tokens = CASE WHEN status = 'completed' THEN reserved_tokens
+                                        WHEN ?5 = 1 THEN 0
+                                        ELSE reserved_tokens END
+             WHERE id = ?6",
             params![
                 serde_json::to_string(&merged).unwrap_or_else(|_| "[]".into()),
                 used as i64,
                 now,
-                if cancelled { 1i64 } else { 0i64 },
+                next_status,
+                if release_reserved { 1i64 } else { 0i64 },
                 compare_id,
             ],
         );
@@ -543,6 +601,7 @@ pub async fn compare_run_start(
     budget_tokens: u64,
     per_run_estimate: Option<u64>,
     synthesis_reserve: Option<u64>,
+    project_id: Option<String>,
 ) -> AppResult<ParallelCompareRun> {
     if model_ids.len() < 2 {
         return Err(AppError::invalid("并行比较至少需要选择 2 个模型"));
@@ -551,6 +610,7 @@ pub async fn compare_run_start(
 
     let (id, prompt_text, adapter_targets, initial_branches) = {
         let conn = lock_db(&state)?;
+        validate_conversation_scope(&conn, &conversation_id, project_id.as_deref())?;
         let per_run = per_run_estimate.unwrap_or(2_000);
         let synth = synthesis_reserve.unwrap_or(1_500);
         let required = per_run
@@ -609,16 +669,30 @@ pub async fn compare_run_start(
             }
         }
 
+        // If every branch failed target resolution (or there are no runnable targets), the run
+        // must still converge to a terminal state and release its reservation immediately.
+        let any_runnable = !targets.is_empty();
+        let any_success = branches
+            .iter()
+            .any(|b| b.status == "done" && b.content.as_deref().is_some_and(|c| !c.trim().is_empty()));
+        let (initial_status, initial_reserved) = if any_runnable {
+            ("running", required as i64)
+        } else if any_success {
+            ("awaiting_synthesis", required as i64)
+        } else {
+            ("failed", 0i64)
+        };
         conn.execute(
             "INSERT INTO parallel_compare_runs
              (id, conversation_id, run_ids_json, budget_tokens, reserved_tokens, used_tokens, synthesis_id, status, branches_json, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0, NULL, 'running', ?6, ?7, ?7)",
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, NULL, ?6, ?7, ?8, ?8)",
             params![
                 id,
                 conversation_id,
                 serde_json::to_string(&run_ids)?,
                 budget_tokens as i64,
-                required as i64,
+                initial_reserved,
+                initial_status,
                 serde_json::to_string(&branches)?,
                 now,
             ],
@@ -656,14 +730,51 @@ pub async fn compare_run_start(
     read_compare_run(&conn, &id)
 }
 
+pub(crate) fn compare_run_get_scoped(
+    conn: &Connection,
+    compare_id: &str,
+    conversation_id: Option<&str>,
+    project_id: Option<&str>,
+) -> AppResult<ParallelCompareRun> {
+    let run = read_compare_run(conn, compare_id)?;
+    validate_compare_run_scope(conn, &run, conversation_id, project_id)?;
+    Ok(run)
+}
+
+pub(crate) fn compare_run_list_scoped(
+    conn: &Connection,
+    conversation_id: &str,
+    project_id: Option<&str>,
+) -> AppResult<Vec<ParallelCompareRun>> {
+    validate_conversation_scope(conn, conversation_id, project_id)?;
+    let mut stmt = conn.prepare(
+        "SELECT id FROM parallel_compare_runs
+         WHERE conversation_id = ?1
+         ORDER BY created_at DESC, id DESC",
+    )?;
+    let ids: Vec<String> = stmt
+        .query_map([conversation_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    ids.iter()
+        .map(|id| read_compare_run(conn, id))
+        .collect()
+}
+
 /// D02: Query a parallel compare run (including background branches once they settle).
 #[tauri::command]
 pub fn compare_run_get(
     state: State<'_, AppState>,
     compare_id: String,
+    conversation_id: Option<String>,
+    project_id: Option<String>,
 ) -> AppResult<ParallelCompareRun> {
     let conn = lock_db(&state)?;
-    read_compare_run(&conn, &compare_id)
+    compare_run_get_scoped(
+        &conn,
+        &compare_id,
+        conversation_id.as_deref(),
+        project_id.as_deref(),
+    )
 }
 
 /// D02: List compare runs for a conversation so background results remain recoverable.
@@ -671,20 +782,10 @@ pub fn compare_run_get(
 pub fn compare_run_list(
     state: State<'_, AppState>,
     conversation_id: String,
+    project_id: Option<String>,
 ) -> AppResult<Vec<ParallelCompareRun>> {
     let conn = lock_db(&state)?;
-    repo::conversation::get(&conn, &conversation_id)?;
-    let mut stmt = conn.prepare(
-        "SELECT id FROM parallel_compare_runs
-         WHERE conversation_id = ?1
-         ORDER BY created_at DESC, id DESC",
-    )?;
-    let ids: Vec<String> = stmt
-        .query_map([&conversation_id], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    ids.iter()
-        .map(|id| read_compare_run(&conn, id))
-        .collect()
+    compare_run_list_scoped(&conn, &conversation_id, project_id.as_deref())
 }
 
 pub(crate) async fn synthesize_compare_run_inner(
@@ -721,8 +822,14 @@ pub(crate) async fn synthesize_compare_run_inner(
         state,
         key: inflight_key.clone(),
     };
-    synthesize_compare_run_guarded(state, compare_id, synthesis_tokens, &inflight_key, &cancel)
-        .await
+    let result =
+        synthesize_compare_run_guarded(state, compare_id, synthesis_tokens, &inflight_key, &cancel)
+            .await;
+    if result.is_err() {
+        // Synthesis failure must never leak the reservation or leave the run stuck running.
+        release_compare_reservation(state, compare_id, Some("failed"));
+    }
+    result
 }
 
 async fn synthesize_compare_run_guarded(
@@ -756,10 +863,19 @@ async fn synthesize_compare_run_guarded(
 
     let first_model_id = surviving_inputs[0].0.clone();
     let branch_usage: u64 = run.branches.iter().map(|b| b.usage_tokens).sum();
-    let mut synth_usage = synthesis_tokens.unwrap_or(500);
-    if branch_usage.saturating_add(synth_usage) > run.budget {
+    // Pre-flight reserve: a zero/missing synthesis token hint still reserves a conservative
+    // estimate so `synthesis_tokens=Some(0)` cannot bypass the budget before streaming.
+    let requested_synth = synthesis_tokens.unwrap_or(500);
+    let reserved_synth_estimate = if requested_synth == 0 {
+        500
+    } else {
+        requested_synth
+    };
+    if branch_usage.saturating_add(reserved_synth_estimate) > run.budget {
         return Err(AppError::invalid("包含综合阶段的总用量已超出预算上限"));
     }
+    let mut synth_usage = reserved_synth_estimate;
+    let mut synth_usage_observed = false;
 
     let attribution_header = surviving_inputs
         .iter()
@@ -871,6 +987,7 @@ async fn synthesize_compare_run_guarded(
                 let t = u.input_tokens.saturating_add(u.output_tokens);
                 if t > 0 {
                     synth_usage = t;
+                    synth_usage_observed = true;
                 }
             }
             Ok(_) => {}
@@ -913,6 +1030,11 @@ async fn synthesize_compare_run_guarded(
         return Err(AppError::invalid("模型综合返回为空，已停止且未写入综合消息"));
     }
 
+    // Missing Usage falls back to a conservative estimate from output bytes so a zero hint or
+    // silent provider cannot bypass the synthesis budget.
+    if !synth_usage_observed {
+        synth_usage = ((synthesized_text.len() as u64).saturating_add(3) / 4).max(1);
+    }
     let total_usage = branch_usage.saturating_add(synth_usage);
     if total_usage > run.budget {
         crate::runtime::record_outbound_audit_db(
@@ -928,12 +1050,14 @@ async fn synthesize_compare_run_guarded(
     }
 
     let conn = lock_db(state)?;
-    let current_status: String = conn.query_row(
+    let tx = conn.unchecked_transaction()?;
+    let current_status: String = tx.query_row(
         "SELECT status FROM parallel_compare_runs WHERE id = ?1",
         [compare_id],
         |r| r.get(0),
     )?;
     if current_status == "cancelled" {
+        drop(tx);
         let _ = repo::settings::record_outbound_audit(
             &conn,
             &destination,
@@ -946,9 +1070,9 @@ async fn synthesize_compare_run_guarded(
         return Err(AppError::invalid("并行比较已取消"));
     }
     if current_status == "completed" {
-        // Already finalized elsewhere: do not insert a duplicate synthesis message.
-        let existing = read_compare_run(&conn, compare_id)?;
+        let existing = read_compare_run(&tx, compare_id)?;
         if existing.synthesis_id.is_some() {
+            drop(tx);
             let _ = repo::settings::record_outbound_audit(
                 &conn,
                 &destination,
@@ -961,7 +1085,6 @@ async fn synthesize_compare_run_guarded(
             return Ok(existing);
         }
     }
-    let tx = conn.unchecked_transaction()?;
     let synth_msg = repo::message::insert(
         &tx,
         &run.conversation_id,
@@ -971,10 +1094,10 @@ async fn synthesize_compare_run_guarded(
         Some(&first_model_id),
     )?;
     let now = repo::now_ms();
-    tx.execute(
+    let updated = tx.execute(
         "UPDATE parallel_compare_runs
          SET branches_json = ?1, used_tokens = ?2, reserved_tokens = 0, synthesis_id = ?3, status = 'completed', updated_at = ?4
-         WHERE id = ?5",
+         WHERE id = ?5 AND status NOT IN ('completed', 'cancelled')",
         params![
             serde_json::to_string(&run.branches)?,
             total_usage as i64,
@@ -983,6 +1106,14 @@ async fn synthesize_compare_run_guarded(
             compare_id,
         ],
     )?;
+    if updated == 0 {
+        drop(tx);
+        let latest = read_compare_run(&conn, compare_id)?;
+        if latest.status == "completed" && latest.synthesis_id.is_some() {
+            return Ok(latest);
+        }
+        return Err(AppError::invalid("并行比较已取消或已完成，未写入重复综合结果"));
+    }
     tx.commit()?;
     let finalized = read_compare_run(&conn, compare_id)?;
     let _ = repo::settings::record_outbound_audit(
@@ -1003,17 +1134,45 @@ pub async fn compare_run_synthesize(
     compare_id: String,
     branch_results: Vec<ParallelCompareBranch>,
     synthesis_tokens: Option<u64>,
+    conversation_id: Option<String>,
+    project_id: Option<String>,
 ) -> AppResult<ParallelCompareRun> {
+    {
+        let conn = lock_db(&state)?;
+        let _ = compare_run_get_scoped(
+            &conn,
+            &compare_id,
+            conversation_id.as_deref(),
+            project_id.as_deref(),
+        )?;
+    }
     synthesize_compare_run_inner(&state, &compare_id, branch_results, synthesis_tokens).await
 }
 
+#[allow(dead_code)]
 pub(crate) fn compare_run_cancel_inner(
     state: &AppState,
     compare_id: &str,
 ) -> AppResult<ParallelCompareRun> {
+    compare_run_cancel_scoped_inner(state, compare_id, None, None)
+}
+
+pub(crate) fn compare_run_cancel_scoped_inner(
+    state: &AppState,
+    compare_id: &str,
+    conversation_id: Option<&str>,
+    project_id: Option<&str>,
+) -> AppResult<ParallelCompareRun> {
     {
         let conn = lock_db(state)?;
-        let _ = read_compare_run(&conn, compare_id)?;
+        let run = compare_run_get_scoped(&conn, compare_id, conversation_id, project_id)?;
+        // Cancellation must never overwrite an already completed (or already cancelled) run.
+        if run.status == "completed" || run.synthesis_id.is_some() {
+            return Ok(run);
+        }
+        if run.status == "cancelled" {
+            return Ok(run);
+        }
     }
     // Cancel live branch execution and any in-flight synthesis tokens before updating the row.
     let mut tokens = Vec::new();
@@ -1035,7 +1194,7 @@ pub(crate) fn compare_run_cancel_inner(
     conn.execute(
         "UPDATE parallel_compare_runs
          SET reserved_tokens = 0, status = 'cancelled', updated_at = ?1
-         WHERE id = ?2",
+         WHERE id = ?2 AND status NOT IN ('completed', 'cancelled') AND synthesis_id IS NULL",
         params![now, compare_id],
     )?;
     read_compare_run(&conn, compare_id)
@@ -1045,8 +1204,15 @@ pub(crate) fn compare_run_cancel_inner(
 pub fn compare_run_cancel(
     state: State<'_, AppState>,
     compare_id: String,
+    conversation_id: Option<String>,
+    project_id: Option<String>,
 ) -> AppResult<ParallelCompareRun> {
-    compare_run_cancel_inner(&state, &compare_id)
+    compare_run_cancel_scoped_inner(
+        &state,
+        &compare_id,
+        conversation_id.as_deref(),
+        project_id.as_deref(),
+    )
 }
 
 // ---------------------------------------------------------------- D03: Fine-grained Task Progress Control
@@ -1172,6 +1338,130 @@ impl<'a> EvidenceScope<'a> {
             version_id: self.version_id,
         }
     }
+}
+
+/// Validates that every supplied entity scope (message/artifact/binding/version) belongs to
+/// the resolved conversation. Prevents cross-conversation quote location even when the caller
+/// passes a valid conversation_id alongside an entity from a different conversation.
+fn validate_evidence_entities(
+    conn: &Connection,
+    conversation_id: &str,
+    binding_id: Option<&str>,
+    message_id: Option<&str>,
+    artifact_id: Option<&str>,
+    version_id: Option<&str>,
+) -> AppResult<()> {
+    if let Some(mid) = message_id {
+        let conv: Option<String> = conn
+            .query_row(
+                "SELECT conversation_id FROM messages WHERE id = ?1",
+                [mid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match conv {
+            Some(cid) if cid == conversation_id => {}
+            Some(_) => return Err(AppError::not_found("消息不属于当前会话")),
+            None => return Err(AppError::not_found("消息不存在或无权访问")),
+        }
+    }
+    if let Some(aid) = artifact_id {
+        let conv: Option<String> = conn
+            .query_row(
+                "SELECT conversation_id FROM artifacts WHERE id = ?1",
+                [aid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match conv {
+            Some(cid) if cid == conversation_id => {}
+            Some(_) => return Err(AppError::not_found("作品不属于当前会话")),
+            None => return Err(AppError::not_found("作品不存在或无权访问")),
+        }
+        if let Some(vid) = version_id {
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM artifact_versions WHERE id = ?1 AND artifact_id = ?2)",
+                params![vid, aid],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                return Err(AppError::not_found("作品版本不属于当前作品"));
+            }
+        }
+    } else if let Some(vid) = version_id {
+        let artifact: Option<String> = conn
+            .query_row(
+                "SELECT artifact_id FROM artifact_versions WHERE id = ?1",
+                [vid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(aid) = artifact else {
+            return Err(AppError::not_found("作品版本不存在或无权访问"));
+        };
+        validate_evidence_entities(conn, conversation_id, None, None, Some(&aid), None)?;
+    }
+    if let Some(bid) = binding_id {
+        let msg_conv: Option<String> = conn
+            .query_row(
+                "SELECT m.conversation_id
+                 FROM message_sources ms
+                 JOIN messages m ON m.id = ms.message_id
+                 WHERE ms.id = ?1",
+                [bid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let art_row: Option<(String, String, String)> = conn
+            .query_row(
+                "SELECT a.conversation_id, avs.artifact_id, avs.version_id
+                 FROM artifact_version_sources avs
+                 JOIN artifacts a ON a.id = avs.artifact_id
+                 WHERE avs.id = ?1",
+                [bid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let (conv, binding_artifact, binding_version): (
+            String,
+            Option<String>,
+            Option<String>,
+        ) = match (msg_conv, art_row) {
+            (Some(c), _) => (c, None, None),
+            (None, Some((c, aid, vid))) => (c, Some(aid), Some(vid)),
+            (None, None) => {
+                return Err(AppError::not_found("来源绑定不存在或无权访问"));
+            }
+        };
+        if conv != conversation_id {
+            return Err(AppError::not_found("来源绑定不属于当前会话"));
+        }
+        if let Some(mid) = message_id {
+            if let Some(msg) = repo::message::get(conn, mid).ok() {
+                let binding_conv: Option<String> = conn
+                    .query_row(
+                        "SELECT message_id FROM message_sources WHERE id = ?1",
+                        [bid],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?;
+                if binding_conv.as_deref() != Some(msg.id.as_str()) {
+                    return Err(AppError::not_found("来源绑定不属于当前消息"));
+                }
+            }
+        }
+        if let Some(aid) = artifact_id {
+            if binding_artifact.as_deref() != Some(aid) {
+                return Err(AppError::not_found("来源绑定不属于当前作品"));
+            }
+        }
+        if let Some(vid) = version_id {
+            if binding_version.as_deref() != Some(vid) {
+                return Err(AppError::not_found("来源绑定不属于当前作品版本"));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_evidence_scope(
@@ -1304,6 +1594,14 @@ pub(crate) fn evidence_locate_quote_inner(
             .ok_or_else(|| AppError::invalid("证据定位必须限定当前会话或绑定作用域"))?,
     };
     validate_evidence_scope(conn, &conversation, project_id)?;
+    validate_evidence_entities(
+        conn,
+        &conversation,
+        binding_id,
+        message_id,
+        artifact_id,
+        version_id,
+    )?;
     let scope = EvidenceScope {
         conversation_id: &conversation,
         project_id,
@@ -1899,9 +2197,10 @@ pub async fn fetch_source_text_http(url: &str) -> Option<String> {
     }
 }
 
-/// D05: Creates a refreshed snapshot by copying ALL provenance columns from the old snapshot
+/// D05: Creates a refreshed snapshot by copying provenance columns from the old snapshot
 /// (published_at, provider metadata, query_text, batch/run ids, asset fields, locator, warnings,
-/// duplicate/republication links, origin_key) while updating id/retrieved_at/snippet/created_at.
+/// duplicate/republication links) while updating id/retrieved_at/snippet/created_at and assigning
+/// a brand-new origin_key so idempotent snapshot insertion never resolves back to the old row.
 pub(crate) fn create_refreshed_snapshot(
     conn: &Connection,
     old_snapshot_id: &str,
@@ -1909,6 +2208,7 @@ pub(crate) fn create_refreshed_snapshot(
     now: i64,
 ) -> AppResult<String> {
     let new_id = repo::new_id();
+    let new_origin_key = format!("refresh:{old_snapshot_id}:{new_id}");
     let inserted = conn.execute(
         "INSERT INTO source_snapshots
          (id, kind, origin_key, title, safe_url, canonical_url, domain, retrieved_at,
@@ -1916,28 +2216,85 @@ pub(crate) fn create_refreshed_snapshot(
           query_text, snippet, snippet_basis, supports_facts, asset_id, asset_sha256,
           asset_name, locator_json, warnings_json, duplicate_of_source_id,
           republication_of_source_id, created_at)
-         SELECT ?1, kind, origin_key, title, safe_url, canonical_url, domain, ?2,
+         SELECT ?1, kind, ?5, title, safe_url, canonical_url, domain, ?2,
                 published_at, provider_id, provider_display_name, provider_kind, batch_id, run_id,
                 query_text, ?3, snippet_basis, supports_facts, asset_id, asset_sha256,
                 asset_name, locator_json, warnings_json, duplicate_of_source_id,
                 republication_of_source_id, ?2
          FROM source_snapshots WHERE id = ?4",
-        params![new_id, now, next_text, old_snapshot_id],
+        params![new_id, now, next_text, old_snapshot_id, new_origin_key],
     )?;
     if inserted == 0 {
         return Err(AppError::not_found("旧来源快照不存在"));
     }
     Ok(new_id)
 }
+
+/// Validates that a refresh binding actually exists and is currently bound to the supplied
+/// old snapshot (and, when given, belongs to `conversation_id`).
+pub(crate) fn validate_refresh_binding_scope(
+    conn: &Connection,
+    binding_id: &str,
+    old_snapshot_id: &str,
+    conversation_id: Option<&str>,
+) -> AppResult<()> {
+    if let Some(cid) = conversation_id.map(str::trim).filter(|s| !s.is_empty()) {
+        validate_conversation_scope(conn, cid, None)?;
+    }
+    let msg_row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT ms.source_id, m.conversation_id
+             FROM message_sources ms
+             JOIN messages m ON m.id = ms.message_id
+             WHERE ms.id = ?1",
+            [binding_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let art_row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT avs.source_id, a.conversation_id
+             FROM artifact_version_sources avs
+             JOIN artifacts a ON a.id = avs.artifact_id
+             WHERE avs.id = ?1",
+            [binding_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (source_id, owner_conv) = match (msg_row, art_row) {
+        (Some((sid, cid)), _) => (sid, cid),
+        (None, Some((sid, cid))) => (sid, cid),
+        (None, None) => {
+            return Err(AppError::not_found("来源绑定不存在或无权访问"));
+        }
+    };
+    if source_id != old_snapshot_id {
+        return Err(AppError::invalid("来源绑定当前快照与旧快照不一致，无法刷新"));
+    }
+    if let Some(cid) = conversation_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if owner_conv != cid {
+            return Err(AppError::not_found("来源绑定不属于当前会话"));
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn source_snapshot_refresh(
     state: State<'_, AppState>,
     binding_id: String,
     old_snapshot_id: String,
     fetched_content: Option<String>,
+    conversation_id: Option<String>,
 ) -> AppResult<SourceRefreshPreview> {
     let (old_snippet, safe_url, offline_blocked) = {
         let conn = lock_db(&state)?;
+        validate_refresh_binding_scope(
+            &conn,
+            &binding_id,
+            &old_snapshot_id,
+            conversation_id.as_deref(),
+        )?;
         let old_row: Option<(String, Option<String>)> = conn
             .query_row(
                 "SELECT snippet, safe_url FROM source_snapshots WHERE id = ?1",
@@ -2108,9 +2465,10 @@ pub(crate) fn source_binding_confirm_update_inner(
     refresh_id: &str,
     confirm: bool,
 ) -> AppResult<SourceRefreshPreview> {
-    let row: Option<(String, String, Option<String>, String, String, i64, i64)> = conn
+    let tx = conn.unchecked_transaction()?;
+    let row: Option<(String, String, Option<String>, String, String, i64, i64, i64)> = tx
         .query_row(
-            "SELECT binding_id, old_snapshot_id, new_snapshot_id, new_hash, diff_json, changed, offline_fallback
+            "SELECT binding_id, old_snapshot_id, new_snapshot_id, new_hash, diff_json, changed, offline_fallback, confirmed
              FROM source_refresh_records WHERE id = ?1",
             [refresh_id],
             |r| {
@@ -2122,35 +2480,66 @@ pub(crate) fn source_binding_confirm_update_inner(
                     r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
+                    r.get(7)?,
                 ))
             },
         )
         .optional()?;
-    let (binding_id, old_snapshot_id, new_snapshot_id, new_hash, diff_raw, changed_i, offline_i) =
-        row.ok_or_else(|| AppError::not_found("刷新记录不存在"))?;
+    let (
+        binding_id,
+        old_snapshot_id,
+        new_snapshot_id,
+        new_hash,
+        diff_raw,
+        changed_i,
+        offline_i,
+        already_confirmed,
+    ) = row.ok_or_else(|| AppError::not_found("刷新记录不存在"))?;
 
     if confirm {
+        if already_confirmed != 0 {
+            return Err(AppError::invalid("该刷新记录已确认过，禁止重放换绑"));
+        }
         let new_sid = new_snapshot_id
             .as_deref()
             .ok_or_else(|| AppError::invalid("该刷新记录无新版本快照可供换绑"))?;
-        let updated_msg = conn.execute(
-            "UPDATE message_sources SET source_id = ?1 WHERE id = ?2",
-            params![new_sid, binding_id],
+        // Guarded update: the binding must still point at old_snapshot_id. A replayed or stale
+        // confirmation against an already re-bound snapshot must fail atomically.
+        let mut updated = tx.execute(
+            "UPDATE message_sources SET source_id = ?1 WHERE id = ?2 AND source_id = ?3",
+            params![new_sid, binding_id, old_snapshot_id],
         )?;
-        let updated_art = conn.execute(
-            "UPDATE artifact_version_sources SET source_id = ?1 WHERE id = ?2",
-            params![new_sid, binding_id],
-        )?;
-        if updated_msg + updated_art == 0 {
+        if updated == 0 {
+            updated += tx.execute(
+                "UPDATE artifact_version_sources SET source_id = ?1 WHERE id = ?2 AND source_id = ?3",
+                params![new_sid, binding_id, old_snapshot_id],
+            )?;
+        }
+        if updated == 0 {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM message_sources WHERE id = ?1)
+                     OR EXISTS(SELECT 1 FROM artifact_version_sources WHERE id = ?1)",
+                [&binding_id],
+                |r| r.get(0),
+            )?;
+            if exists {
+                return Err(AppError::invalid(
+                    "来源绑定已被换绑或指向其他快照，无法应用旧确认",
+                ));
+            }
             return Err(AppError::not_found(format!(
                 "未找到可更新的来源绑定记录：{binding_id}"
             )));
         }
-        conn.execute(
-            "UPDATE source_refresh_records SET confirmed = 1 WHERE id = ?1",
+        let marked = tx.execute(
+            "UPDATE source_refresh_records SET confirmed = 1 WHERE id = ?1 AND confirmed = 0",
             [refresh_id],
         )?;
+        if marked == 0 {
+            return Err(AppError::invalid("该刷新记录已确认过，禁止重放换绑"));
+        }
     }
+    tx.commit()?;
 
     Ok(SourceRefreshPreview {
         id: refresh_id.to_owned(),
@@ -2600,5 +2989,290 @@ mod q02r2_07_tests {
         assert!(validate_refresh_url("https://example.com/public").is_ok());
         assert!(validate_refresh_url("https://example.com./public").is_ok());
         assert!(fetch_source_text_http("http://[::ffff:127.0.0.1]/x").await.is_none());
+    }
+}
+
+#[cfg(test)]
+mod q02r5_d0x_tests {
+    use super::*;
+    use crate::repo::test_conn;
+    use std::sync::Arc;
+
+    fn make_state() -> crate::AppState {
+        let conn = test_conn();
+        let creds = Arc::new(crate::contract::InMemoryCredentialStore::new());
+        crate::AppState::new(conn, creds)
+    }
+
+    #[test]
+    fn q02r5_04_compare_commands_registered_and_scoped_ownership_enforced() {
+        let lib_src = include_str!("../lib.rs");
+        assert!(lib_src.contains("commands::workspace_d::compare_run_get"));
+        assert!(lib_src.contains("commands::workspace_d::compare_run_list"));
+
+        let state = make_state();
+        let conn = state.db.lock().unwrap();
+        for pid in ["proj-a", "proj-b"] {
+            conn.execute(
+                "INSERT INTO projects (id, name, description, icon, archived, created_at, updated_at)
+                 VALUES (?1, ?1, '', 'folder', 0, 1, 1)",
+                [pid],
+            )
+            .unwrap();
+        }
+        let conv_a = repo::conversation::create(&conn, "A").unwrap();
+        let conv_b = repo::conversation::create(&conn, "B").unwrap();
+        conn.execute("UPDATE conversations SET project_id = 'proj-a' WHERE id = ?1", [&conv_a.id]).unwrap();
+        conn.execute("UPDATE conversations SET project_id = 'proj-b' WHERE id = ?1", [&conv_b.id]).unwrap();
+        let run_a = repo::new_id();
+        conn.execute(
+            "INSERT INTO parallel_compare_runs (id, conversation_id, run_ids_json, budget_tokens, reserved_tokens, used_tokens, synthesis_id, status, branches_json, created_at, updated_at)
+             VALUES (?1, ?2, '[]', 1000, 0, 10, 'synth-done', 'completed', '[]', 1, 1)",
+            params![&run_a, &conv_a.id],
+        ).unwrap();
+
+        // Cross-conversation / cross-project access must be rejected.
+        assert!(compare_run_get_scoped(&conn, &run_a, Some(&conv_b.id), None).is_err());
+        assert!(compare_run_get_scoped(&conn, &run_a, Some(&conv_a.id), Some("proj-b")).is_err());
+        assert!(compare_run_get_scoped(&conn, &run_a, Some(&conv_a.id), Some("proj-a")).is_ok());
+        assert!(compare_run_list_scoped(&conn, &conv_a.id, Some("proj-b")).is_err());
+        assert!(compare_run_list_scoped(&conn, &conv_b.id, None).unwrap().is_empty());
+
+        // Cancelling an already completed run must never overwrite completed.
+        drop(conn);
+        let cancelled = compare_run_cancel_scoped_inner(&state, &run_a, Some(&conv_a.id), None).unwrap();
+        assert_eq!(cancelled.status, "completed");
+        assert_eq!(cancelled.synthesis_id.as_deref(), Some("synth-done"));
+        let conn = state.db.lock().unwrap();
+        let status: String = conn
+            .query_row("SELECT status FROM parallel_compare_runs WHERE id = ?1", [&run_a], |r| r.get(0))
+            .unwrap();
+        assert_eq!(status, "completed");
+        // Cross-conversation cancel is rejected too.
+        drop(conn);
+        assert!(compare_run_cancel_scoped_inner(&state, &run_a, Some(&conv_b.id), None).is_err());
+    }
+
+    #[tokio::test]
+    async fn q02r5_04_empty_branches_and_synthesis_failures_converge_and_release_reservation() {
+        let state = make_state();
+        let (conv_id, run_id) = {
+            let conn = state.db.lock().unwrap();
+            let conv = repo::conversation::create(&conn, "D02-empty").unwrap();
+            let run_id = repo::new_id();
+            conn.execute(
+                "INSERT INTO parallel_compare_runs (id, conversation_id, run_ids_json, budget_tokens, reserved_tokens, used_tokens, synthesis_id, status, branches_json, created_at, updated_at)
+                 VALUES (?1, ?2, '[\"r1\",\"r2\"]', 1000, 900, 0, NULL, 'running', ?3, 1, 1)",
+                params![
+                    &run_id,
+                    &conv.id,
+                    serde_json::to_string(&vec![
+                        ParallelCompareBranch { run_id: "r1".into(), model_id: "m1".into(), status: "failed".into(), content: None, usage_tokens: 0, error: Some("no key".into()) },
+                        ParallelCompareBranch { run_id: "r2".into(), model_id: "m2".into(), status: "failed".into(), content: None, usage_tokens: 0, error: Some("disabled".into()) },
+                    ]).unwrap()
+                ],
+            ).unwrap();
+            (conv.id, run_id)
+        };
+        let branches = vec![
+            ParallelCompareBranch { run_id: "r1".into(), model_id: "m1".into(), status: "failed".into(), content: None, usage_tokens: 0, error: Some("no key".into()) },
+            ParallelCompareBranch { run_id: "r2".into(), model_id: "m2".into(), status: "failed".into(), content: None, usage_tokens: 0, error: Some("disabled".into()) },
+        ];
+        finish_compare_branches(
+            &state,
+            &run_id,
+            &conv_id,
+            "prompt",
+            vec![],
+            branches,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        {
+            let conn = state.db.lock().unwrap();
+            let run = read_compare_run(&conn, &run_id).unwrap();
+            assert_eq!(run.status, "failed");
+            assert_eq!(run.reserved, 0);
+        }
+
+        // Synthesis failure (unknown/missing provider credentials) releases the reservation.
+        let run2 = repo::new_id();
+        {
+            let conn = state.db.lock().unwrap();
+            let branches_json = serde_json::to_string(&vec![ParallelCompareBranch {
+                run_id: "b".into(),
+                model_id: "missing-model".into(),
+                status: "done".into(),
+                content: Some("ok".into()),
+                usage_tokens: 10,
+                error: None,
+            }])
+            .unwrap();
+            conn.execute(
+                "INSERT INTO parallel_compare_runs (id, conversation_id, run_ids_json, budget_tokens, reserved_tokens, used_tokens, synthesis_id, status, branches_json, created_at, updated_at)
+                 VALUES (?1, ?2, '[\"b\"]', 500, 400, 10, NULL, 'awaiting_synthesis', ?3, 1, 1)",
+                params![&run2, &conv_id, branches_json],
+            ).unwrap();
+        }
+        assert!(synthesize_compare_run_inner(&state, &run2, vec![], Some(100)).await.is_err());
+        {
+            let conn = state.db.lock().unwrap();
+            let run = read_compare_run(&conn, &run2).unwrap();
+            assert_eq!(run.reserved, 0, "synthesis failure must release reserved tokens");
+            assert_ne!(run.status, "running");
+        }
+    }
+
+    #[tokio::test]
+    async fn q02r5_04_zero_synthesis_hint_without_usage_uses_estimate_and_enforces_budget() {
+        use axum::{http::{header, StatusCode}, response::IntoResponse, routing::post, Router};
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}}]}\n\ndata: [DONE]\n\n",
+                )
+                    .into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let state = make_state();
+        let (run_id, conv_id) = {
+            let conn = state.db.lock().unwrap();
+            let conv = repo::conversation::create(&conn, "budget").unwrap();
+            let prov = repo::provider::create(
+                &conn,
+                &crate::contract::NewProvider {
+                    name: "Loopback".into(),
+                    protocol: crate::contract::Protocol::OpenAiChat,
+                    base_url: format!("http://{addr}/v1"),
+                    preset_id: None,
+                    api_key: None,
+                    auth_mode: None,
+                },
+            ).unwrap();
+            state.creds.set(&prov.id, "sk-test").unwrap();
+            let model = repo::model::add(&conn, &prov.id, "m-no-usage", "M").unwrap();
+            let run_id = repo::new_id();
+            let branches_json = serde_json::to_string(&vec![ParallelCompareBranch {
+                run_id: "b".into(),
+                model_id: model.id.clone(),
+                status: "done".into(),
+                content: Some("branch".into()),
+                usage_tokens: 100,
+                error: None,
+            }]).unwrap();
+            // Budget only allows 10 more tokens after branch usage; model output is 80 chars
+            // (>= 20 tokens conservative estimate) and has no Usage chunk.
+            conn.execute(
+                "INSERT INTO parallel_compare_runs (id, conversation_id, run_ids_json, budget_tokens, reserved_tokens, used_tokens, synthesis_id, status, branches_json, created_at, updated_at)
+                 VALUES (?1, ?2, '[\"b\"]', 110, 200, 100, NULL, 'awaiting_synthesis', ?3, 1, 1)",
+                params![&run_id, &conv.id, branches_json],
+            ).unwrap();
+            (run_id, conv.id)
+        };
+        let err = synthesize_compare_run_inner(&state, &run_id, vec![], Some(0))
+            .await
+            .expect_err("zero synthesis hint must not bypass budget when usage is missing");
+        assert!(err.message.contains("预算"), "unexpected error: {}", err.message);
+        {
+            let conn = state.db.lock().unwrap();
+            let run = read_compare_run(&conn, &run_id).unwrap();
+            assert_eq!(run.reserved, 0);
+            assert_eq!(run.status, "failed");
+            let _ = conv_id;
+        }
+        server.abort();
+    }
+
+    #[test]
+    fn q02r5_06_refresh_scope_replay_and_new_origin_key() {
+        let conn = test_conn();
+        let conv_a = repo::conversation::create(&conn, "A").unwrap();
+        let conv_b = repo::conversation::create(&conn, "B").unwrap();
+        let msg_a = repo::message::insert(&conn, &conv_a.id, crate::contract::MessageRole::Assistant, "答案A", crate::contract::MessageStatus::Done, None).unwrap();
+        let old_sid = repo::new_id();
+        conn.execute(
+            "INSERT INTO source_snapshots (id, kind, origin_key, title, safe_url, retrieved_at, snippet, snippet_basis, supports_facts, created_at)
+             VALUES (?1, 'web', 'origin-old', '旧', 'https://example.com/a', 100, '旧文本原文', 'searchSnippet', 1, 100)",
+            [&old_sid],
+        ).unwrap();
+        let binding_a = repo::new_id();
+        conn.execute(
+            "INSERT INTO message_sources (id, message_id, source_id, local_label, label_group, position, created_at)
+             VALUES (?1, ?2, ?3, 'A1', 'manual', 0, 100)",
+            params![&binding_a, &msg_a.id, &old_sid],
+        ).unwrap();
+
+        // Binding must belong to the conversation and currently point at old snapshot.
+        assert!(validate_refresh_binding_scope(&conn, &binding_a, &old_sid, Some(&conv_a.id)).is_ok());
+        assert!(validate_refresh_binding_scope(&conn, &binding_a, &old_sid, Some(&conv_b.id)).is_err());
+        assert!(validate_refresh_binding_scope(&conn, &binding_a, "other-snap", Some(&conv_a.id)).is_err());
+        assert!(validate_refresh_binding_scope(&conn, &binding_a, &old_sid, None).is_ok());
+
+        // Refreshed snapshot must get a brand-new origin_key (never copy old origin_key).
+        let new_sid = create_refreshed_snapshot(&conn, &old_sid, "新文本原文", 200).unwrap();
+        let old_origin: String = conn.query_row("SELECT origin_key FROM source_snapshots WHERE id = ?1", [&old_sid], |r| r.get(0)).unwrap();
+        let new_origin: Option<String> = conn.query_row("SELECT origin_key FROM source_snapshots WHERE id = ?1", [&new_sid], |r| r.get(0)).unwrap();
+        assert_eq!(old_origin, "origin-old");
+        assert!(new_origin.is_some());
+        assert_ne!(new_origin.as_deref(), Some(old_origin.as_str()));
+
+        let refresh_id = repo::new_id();
+        conn.execute(
+            "INSERT INTO source_refresh_records (id, binding_id, old_snapshot_id, new_snapshot_id, old_hash, new_hash, diff_json, changed, offline_fallback, confirmed, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'h1', 'h2', '[]', 1, 0, 0, 200)",
+            params![&refresh_id, &binding_a, &old_sid, &new_sid],
+        ).unwrap();
+        let confirmed = source_binding_confirm_update_inner(&conn, &refresh_id, true).unwrap();
+        assert!(confirmed.confirmed);
+        let bound: String = conn.query_row("SELECT source_id FROM message_sources WHERE id = ?1", [&binding_a], |r| r.get(0)).unwrap();
+        assert_eq!(bound, new_sid);
+        // Replay confirm must fail and must not alter the already confirmed record.
+        assert!(source_binding_confirm_update_inner(&conn, &refresh_id, true).is_err());
+
+        // Old/stale confirmation for another refresh record referencing old snapshot must fail
+        // because binding no longer points at old_snapshot.
+        let refresh2 = repo::new_id();
+        conn.execute(
+            "INSERT INTO source_refresh_records (id, binding_id, old_snapshot_id, new_snapshot_id, old_hash, new_hash, diff_json, changed, offline_fallback, confirmed, created_at)
+             VALUES (?1, ?2, ?3, 'another-snap', 'h1', 'h3', '[]', 1, 0, 0, 300)",
+            params![&refresh2, &binding_a, &old_sid],
+        ).unwrap();
+        assert!(source_binding_confirm_update_inner(&conn, &refresh2, true).is_err());
+        let bound_after: String = conn.query_row("SELECT source_id FROM message_sources WHERE id = ?1", [&binding_a], |r| r.get(0)).unwrap();
+        assert_eq!(bound_after, new_sid);
+
+        // D04: quote location must reject cross-conversation scope even when a valid conv id is given.
+        assert!(evidence_locate_quote_inner(
+            &conn,
+            &old_sid,
+            "旧文本",
+            Some(&conv_b.id),
+            None,
+            Some(&binding_a),
+            None,
+            None,
+            None,
+        ).is_err());
+        let located = evidence_locate_quote_inner(
+            &conn,
+            &old_sid,
+            "旧文本",
+            Some(&conv_a.id),
+            None,
+            Some(&binding_a),
+            None,
+            None,
+            None,
+        );
+        // Binding was rebound to new_sid, so locating old snapshot with explicit binding must fail.
+        assert!(located.is_err());
     }
 }

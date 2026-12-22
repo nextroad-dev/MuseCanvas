@@ -6,6 +6,7 @@ import { TableIcon } from '@/components/icons/muse'
 import { buttonClass } from '@/components/ui/button'
 import { iconSize } from '@/components/ui/size'
 import { api } from '@/lib/backend'
+import { notifyArtifactDataChanged } from './artifact-data-events'
 import type {
   ArtifactDocument,
   ArtifactSummary,
@@ -187,6 +188,11 @@ export function SheetArtifactView({
         { ...workbook, sheets: nextSheets },
       )
       onUpdated?.(updated)
+      notifyArtifactDataChanged({
+        kind: 'datasetUpdated',
+        conversationId: artifact.conversationId,
+        datasetArtifactId: artifact.id,
+      })
       setNotice('已保存表格修改')
       if (binding) {
         const refreshed = await api.chartDataBindingGet(binding.id).catch(() => null)
@@ -221,6 +227,11 @@ export function SheetArtifactView({
     setImportCsv('')
     setImportOpen(false)
     notifySheetArtifactCreated(result.doc, { onUpdated, onSelectArtifact })
+    notifyArtifactDataChanged({
+      kind: 'artifactUpdated',
+      conversationId: artifact.conversationId,
+      artifactId: result.doc.id,
+    })
     setNotice('已导入 CSV 工作簿')
   }
 
@@ -249,6 +260,11 @@ export function SheetArtifactView({
     }
     setImportOpen(false)
     notifySheetArtifactCreated(result.doc, { onUpdated, onSelectArtifact })
+    notifyArtifactDataChanged({
+      kind: 'artifactUpdated',
+      conversationId: artifact.conversationId,
+      artifactId: result.doc.id,
+    })
     setNotice('已导入 XLSX 工作簿')
   }
 
@@ -302,6 +318,17 @@ export function SheetArtifactView({
       )
       setBinding(bound)
       setNotice(`已绑定图表数据源 (v=${bound.datasetVersion})`)
+      notifyArtifactDataChanged({
+        kind: 'artifactUpdated',
+        conversationId: artifact.conversationId,
+        artifactId: chartTargetId,
+        datasetArtifactId: artifact.id,
+      })
+      notifyArtifactDataChanged({
+        kind: 'datasetUpdated',
+        conversationId: artifact.conversationId,
+        datasetArtifactId: artifact.id,
+      })
     } catch (e) {
       setNotice(e instanceof Error ? e.message : '绑定图表数据源失败')
     }

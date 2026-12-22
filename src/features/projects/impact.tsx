@@ -1,12 +1,37 @@
 /**
  * Artifact dependency impact preview & selective update view (F02).
  */
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { CheckIcon, WarningCircleIcon } from '@/components/icons/muse'
 import { buttonClass } from '@/components/ui/button'
 import { iconSize } from '@/components/ui/size'
 import { api } from '@/lib/backend'
 import type { DependencyImpactPreview, DependencyUpdateResult } from '@/lib/contract'
+
+export interface ImpactVersionOption {
+  id: string
+  versionNumber: number
+}
+
+/**
+ * Orders real artifact versions (newest first) and picks a genuine from→to pair instead of
+ * repeating the current version id for both sides.
+ */
+export function resolveImpactVersionPair(
+  versions: ImpactVersionOption[],
+  currentVersionId: string | null | undefined,
+): { versions: ImpactVersionOption[]; fromVersion: string; toVersion: string } {
+  const seen = new Set<string>()
+  const sorted = [...versions]
+    .filter((v) => Boolean(v.id) && !seen.has(v.id) && Boolean(seen.add(v.id)))
+    .sort((a, b) => b.versionNumber - a.versionNumber)
+  const toVersion =
+    currentVersionId && sorted.some((v) => v.id === currentVersionId)
+      ? currentVersionId
+      : (sorted[0]?.id ?? '')
+  const fromVersion = sorted.find((v) => v.id !== toVersion)?.id ?? toVersion
+  return { versions: sorted, fromVersion, toVersion }
+}
 
 export function DependencyImpactPanel({
   artifactId,
@@ -19,12 +44,24 @@ export function DependencyImpactPanel({
   const [result, setResult] = useState<DependencyUpdateResult | null>(null)
   const [targetId, setTargetId] = useState('')
   const [linkNotice, setLinkNotice] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
 
+  // A new preview (different source artifact/target version/impact set) must reset the
+  // checkbox selection and previous update result instead of carrying stale IDs forward.
+  useEffect(() => {
+    setSelected([...preview.affectedIds])
+    setResult(null)
+    setLinkNotice(null)
+    setError(null)
+    setTargetId('')
+  }, [preview])
+
   const addDependencyLink = async () => {
-    if (!targetId.trim()) return
+    if (!targetId.trim() || busy) return
     setBusy(true)
     setLinkNotice(null)
+    setError(null)
     try {
       await api.artifactDependencyLink(artifactId, targetId.trim(), preview.toVersion)
       setLinkNotice(`已关联上游依赖 ${targetId.trim()}`)
@@ -37,19 +74,25 @@ export function DependencyImpactPanel({
   }
 
   const toggle = (id: string) => {
+    if (!preview.affectedIds.includes(id)) return
     setSelected((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
   }
 
   const apply = async () => {
+    if (busy) return
     setBusy(true)
+    setError(null)
     try {
+      const updateSet = selected.filter((id) => preview.affectedIds.includes(id))
       const res = await api.artifactDependencyUpdateSelected({
         artifactId,
         fromVersion: preview.fromVersion,
         toVersion: preview.toVersion,
-        updateSet: selected,
+        updateSet,
       })
       setResult(res)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '按需更新依赖失败')
     } finally {
       setBusy(false)
     }
@@ -63,7 +106,7 @@ export function DependencyImpactPanel({
         </span>
         <button
           type="button"
-          disabled={busy || preview.cycleDetected}
+          disabled={busy || preview.cycleDetected || selected.length === 0}
           onClick={() => void apply()}
           className={buttonClass('primary', 'sm')}
         >
@@ -72,6 +115,12 @@ export function DependencyImpactPanel({
         </button>
       </div>
 
+      {error && (
+        <div role="alert" className="rounded-control bg-danger-soft px-2.5 py-1.5 text-danger">
+          {error}
+        </div>
+      )}
+
       {preview.cycleDetected && (
         <div role="alert" className="flex items-center gap-1.5 rounded-control bg-danger-soft px-2.5 py-1.5 text-danger">
           <WarningCircleIcon className={iconSize.xs} aria-hidden="true" />
@@ -79,14 +128,18 @@ export function DependencyImpactPanel({
         </div>
       )}
 
-      <div className="flex flex-col gap-1">
-        {preview.affectedIds.map((id) => (
-          <label key={id} className="flex items-center gap-2 text-foreground">
-            <input type="checkbox" checked={selected.includes(id)} onChange={() => toggle(id)} />
-            <span className="font-mono">{id}</span>
-          </label>
-        ))}
-      </div>
+      {preview.affectedIds.length === 0 ? (
+        <div className="text-muted-foreground">当前没有受该版本变更影响的下游作品。</div>
+      ) : (
+        <div className="flex flex-col gap-1">
+          {preview.affectedIds.map((id) => (
+            <label key={id} className="flex items-center gap-2 text-foreground">
+              <input type="checkbox" checked={selected.includes(id)} onChange={() => toggle(id)} />
+              <span className="font-mono">{id}</span>
+            </label>
+          ))}
+        </div>
+      )}
 
       <div className="flex items-center gap-2 border-t border-border/60 pt-2">
         <input

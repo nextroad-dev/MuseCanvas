@@ -66,6 +66,7 @@ import type {
   ModelCapabilities,
   ParallelCompareRun,
   ReasoningSummaryMode,
+  RedactedRequestPreview,
   ScreenCaptureStageResult,
   SearchProviderInfo,
   SendPreviewSliceInput,
@@ -266,12 +267,20 @@ export function ChatPane({
   const [ephemeralMessages, setEphemeralMessages] = useState<Message[]>([])
   const [ephemeralStreaming, setEphemeralStreaming] = useState(false)
   const [ephemeralRequestId, setEphemeralRequestId] = useState<string | null>(null)
+  // Sentinel stored when ephemeral mode starts without an active conversation. Using a
+  // non-empty string keeps the "switch conversation auto-closes ephemeral" effect armed.
+  const EPHEMERAL_NO_CONVERSATION = '__ephemeral_no_conversation__'
   const ephemeralHomeRef = useRef<string | null>(null)
   const ephemeralSessionIdRef = useRef<string | null>(null)
   const ephemeralRequestIdRef = useRef<string | null>(null)
+  const ephemeralModeRef = useRef(false)
+  const ephemeralDraftKeyRef = useRef('')
+  const branchRequestIdRef = useRef<string | null>(null)
   ephemeralSessionIdRef.current = ephemeralSessionId
   ephemeralRequestIdRef.current = ephemeralRequestId
+  ephemeralModeRef.current = ephemeralMode
   const ephemeralDraftKey = `__ephemeral__:${ephemeralSessionId ?? 'pending'}`
+  ephemeralDraftKeyRef.current = ephemeralDraftKey
   const draftKey = ephemeralMode ? ephemeralDraftKey : (activeId ?? NEW_DRAFT_KEY)
   const draft = useStore((s) => s.drafts[draftKey] ?? EMPTY_DRAFT)
   const pendingArtifactTarget = useStore((s) => s.pendingArtifactTarget)
@@ -318,7 +327,10 @@ export function ChatPane({
   const activeConversation = useStore((s) => s.conversations.find((c) => c.id === s.activeId) ?? null)
   const projects = useStore((s) => s.projects)
   const toolApprovalPolicy = useStore((s) => s.toolApprovalPolicy)
-  const webSearchEnabled: boolean = activeConversation?.webSearchEnabled ?? draft.webSearchEnabled
+  // Ephemeral sessions never read or write the active conversation's DB-backed settings.
+  const webSearchEnabled: boolean = ephemeralMode
+    ? draft.webSearchEnabled
+    : (activeConversation?.webSearchEnabled ?? draft.webSearchEnabled)
   const providersLoaded = useStore((s) => s.providersLoaded)
   const settingsOpen = useStore((s) => s.settingsOpen)
   const capabilitiesRevision = useStore((s) => s.capabilitiesRevision)
@@ -420,6 +432,8 @@ export function ChatPane({
   const [mentionQuery, setMentionQuery] = useState('')
   const [mentionResults, setMentionResults] = useState<Awaited<ReturnType<typeof api.mentionSearchCandidates>>>([])
   const [redactedPreview, setRedactedPreview] = useState<Record<string, unknown> | null>(null)
+  const [redactedPreviewMeta, setRedactedPreviewMeta] = useState<RedactedRequestPreview | null>(null)
+  const redactedPreviewRequestSeqRef = useRef(0)
   const [branchModelId, setBranchModelId] = useState<string>('')
   const [branchRequestId, setBranchRequestId] = useState<string | null>(null)
   const [favoriteMessageIds, setFavoriteMessageIds] = useState<Record<string, boolean>>({})
@@ -441,6 +455,10 @@ export function ChatPane({
   const handleStartScreenCapture = useCallback(
     async () => {
       setCaptureNotice(null)
+      if (ephemeralMode) {
+        setCaptureNotice('临时会话不支持截屏暂存或提交附件（不会写入本地磁盘）')
+        return null
+      }
       try {
         const region = buildScreenCaptureRegion({
           displayId: captureMonitorId,
@@ -461,7 +479,7 @@ export function ChatPane({
         return null
       }
     },
-    [captureMonitorId, captureRegionInput],
+    [captureMonitorId, captureRegionInput, ephemeralMode],
   )
 
   useEffect(() => {
@@ -490,11 +508,16 @@ export function ChatPane({
   }, [stagedCapture, captureOverlay])
   const handleBranchRetryWithModel = useCallback(
     async (parentMessageId: string, nextModelId: string) => {
+      if (ephemeralMode) {
+        setWorkspaceToolNotice('临时会话不支持分支重答（不会写入本地数据库）')
+        return null
+      }
       if (!activeId) return null
       const requestId =
         typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
           ? crypto.randomUUID()
           : `branch-${Date.now()}-${Math.random().toString(36).slice(2)}`
+      branchRequestIdRef.current = requestId
       setBranchRequestId(requestId)
       try {
         const res = await api.chatBranchRetry(activeId, parentMessageId, nextModelId, null, requestId)
@@ -506,10 +529,11 @@ export function ChatPane({
         setWorkspaceToolNotice(e instanceof Error ? e.message : '分支重答失败')
         return null
       } finally {
+        if (branchRequestIdRef.current === requestId) branchRequestIdRef.current = null
         setBranchRequestId((current) => (current === requestId ? null : current))
       }
     },
-    [activeId],
+    [activeId, ephemeralMode],
   )
   const handleSearchMentions = useCallback(
     async (query: string) => {
@@ -520,70 +544,122 @@ export function ChatPane({
     },
     [activeId],
   )
+  const teardownEphemeralSession = useCallback(
+    async (notice?: string) => {
+      const req = ephemeralRequestIdRef.current
+      if (req) await api.chatCancel(req).catch(() => {})
+      const sid = ephemeralSessionIdRef.current
+      if (sid) await api.ephemeralSessionClose(sid).catch(() => {})
+      const draftKeyToClear = ephemeralDraftKeyRef.current || `__ephemeral__:${sid ?? 'pending'}`
+      const clearKey = draftKeyToClear.startsWith('__ephemeral__:')
+        ? draftKeyToClear
+        : `__ephemeral__:${sid ?? 'pending'}`
+      updateDraftText(clearKey, '')
+      updateDraftSources(clearKey, [])
+      updateDraftTempSearchProvider(clearKey, null)
+      updateDraftWebSearchEnabled(clearKey, false)
+      setStagedAssetsByDraft((prev) => {
+        let changed = false
+        const next: Record<string, StagedAttachment[]> = {}
+        for (const [draftKeyName, items] of Object.entries(prev)) {
+          if (draftKeyName.startsWith('__ephemeral__:')) {
+            changed = true
+            continue
+          }
+          next[draftKeyName] = items
+        }
+        return changed ? next : prev
+      })
+      ephemeralHomeRef.current = null
+      setEphemeralSessionId(null)
+      setEphemeralMessages([])
+      setEphemeralStreaming(false)
+      setEphemeralRequestId(null)
+      setEphemeralMode(false)
+      setRedactedPreview(null)
+      setRedactedPreviewMeta(null)
+      setThinkingOptionId(null)
+      setThinkingFallbackNotice(false)
+      setPreviewLocalId(null)
+      setSendPreview(null)
+      setAttachmentNotice(null)
+      if (notice) setWorkspaceToolNotice(notice)
+    },
+    [],
+  )
+
   const handleToggleEphemeralMode = useCallback(
     async (enabled: boolean) => {
       if (enabled) {
-        const created = await api.ephemeralSessionCreate(null)
-        ephemeralHomeRef.current = activeId
-        setEphemeralSessionId(created.id)
-        setEphemeralMessages([])
-        setEphemeralStreaming(false)
-        setEphemeralRequestId(null)
-        setEphemeralMode(true)
-        setWorkspaceToolNotice(`已开启临时会话 (${created.id.slice(0, 8)})，消息仅保存在内存，关闭后零落盘`)
+        try {
+          const created = await api.ephemeralSessionCreate(null)
+          ephemeralHomeRef.current = activeId ?? EPHEMERAL_NO_CONVERSATION
+          setEphemeralSessionId(created.id)
+          setEphemeralMessages([])
+          setEphemeralStreaming(false)
+          setEphemeralRequestId(null)
+          setEphemeralMode(true)
+          setWorkspaceToolNotice(`已开启临时会话 (${created.id.slice(0, 8)})，消息仅保存在内存，关闭后零落盘`)
+        } catch (e) {
+          setWorkspaceToolNotice(e instanceof Error ? e.message : '开启临时会话失败')
+        }
       } else {
-        if (ephemeralRequestId) {
-          await api.chatCancel(ephemeralRequestId).catch(() => {})
-        }
-        if (ephemeralSessionId) {
-          await api.ephemeralSessionClose(ephemeralSessionId).catch(() => {})
-        }
-        setEphemeralSessionId(null)
-        setEphemeralMessages([])
-        setEphemeralStreaming(false)
-        setEphemeralRequestId(null)
-        ephemeralHomeRef.current = null
-        setEphemeralMode(false)
-        setWorkspaceToolNotice('已关闭并清空临时会话内存')
+        await teardownEphemeralSession('已关闭并清空临时会话内存')
       }
     },
-    [ephemeralSessionId, ephemeralRequestId],
+    [activeId, teardownEphemeralSession],
   )
 
   useEffect(() => {
-    if (!ephemeralMode || !ephemeralHomeRef.current) return
-    if (activeId && activeId === ephemeralHomeRef.current) return
-    const req = ephemeralRequestIdRef.current
-    if (req) void api.chatCancel(req).catch(() => {})
-    const sid = ephemeralSessionIdRef.current
-    if (sid) void api.ephemeralSessionClose(sid).catch(() => {})
-    ephemeralHomeRef.current = null
-    setEphemeralSessionId(null)
-    setEphemeralMessages([])
-    setEphemeralStreaming(false)
-    setEphemeralRequestId(null)
-    setEphemeralMode(false)
-    setWorkspaceToolNotice('切换会话已自动关闭临时会话并取消在途请求')
-  }, [activeId, ephemeralMode])
+    if (!ephemeralMode) return
+    const home = ephemeralHomeRef.current
+    if (home === null) return
+    const currentHome = activeId ?? EPHEMERAL_NO_CONVERSATION
+    if (currentHome === home) return
+    // Switching away from the home conversation (including from the no-conversation state)
+    // cancels in-flight ephemeral requests, closes the session and clears ephemeral state.
+    void teardownEphemeralSession('切换会话已自动关闭临时会话并取消在途请求')
+  }, [activeId, ephemeralMode, teardownEphemeralSession])
 
   useEffect(
     () => () => {
+      // Unmount / view switch: cancel in-flight ephemeral & branch requests, close the ephemeral
+      // session and wipe its in-memory draft so nothing survives.
       const req = ephemeralRequestIdRef.current
       if (req) void api.chatCancel(req).catch(() => {})
+      const branchReq = branchRequestIdRef.current
+      if (branchReq) void api.chatCancel(branchReq).catch(() => {})
       const sid = ephemeralSessionIdRef.current
       if (sid) void api.ephemeralSessionClose(sid).catch(() => {})
+      if (ephemeralModeRef.current || sid) {
+        const key = `__ephemeral__:${sid ?? 'pending'}`
+        updateDraftText(key, '')
+        updateDraftSources(key, [])
+        updateDraftTempSearchProvider(key, null)
+        updateDraftWebSearchEnabled(key, false)
+      }
+      // Ignore any in-flight redacted preview response after unmount.
+      redactedPreviewRequestSeqRef.current += 1
     },
     [],
   )
   const handleToggleMessageFavorite = useCallback(async (messageId: string, nextFav: boolean) => {
+    if (ephemeralMode) {
+      setWorkspaceToolNotice('临时会话不支持消息收藏（不会写入本地数据库）')
+      return
+    }
     await api.messageSetFavorite(messageId, nextFav)
     setFavoriteMessageIds((prev) => ({ ...prev, [messageId]: nextFav }))
     notifyFavoritesChanged({ conversationId: activeId, messageId, favorite: nextFav })
     setWorkspaceToolNotice(nextFav ? '已收藏该消息' : '已取消消息收藏')
-  }, [activeId])
+  }, [activeId, ephemeralMode])
 
   const handleSelectMessageVariant = useCallback(
     async (parentMessageId: string, variantId: string) => {
+      if (ephemeralMode) {
+        setWorkspaceToolNotice('临时会话不支持切换分支（不会写入本地数据库）')
+        return
+      }
       if (!activeId) return
       await api.messageSelectVariant(activeId, parentMessageId, variantId)
       await loadMessages(activeId)
@@ -593,11 +669,15 @@ export function ChatPane({
           : `已切换至对话分支变体 ${variantId.slice(0, 8)}`,
       )
     },
-    [activeId],
+    [activeId, ephemeralMode],
   )
 
   const handleVerifyAndInsertMention = useCallback(
     async (cand: Awaited<ReturnType<typeof api.mentionSearchCandidates>>[number]) => {
+      if (ephemeralMode) {
+        setWorkspaceToolNotice('临时会话不支持 @ 引用（不会读取或写入当前会话绑定）')
+        return
+      }
       if (!activeId) return
       const verified = await api.mentionResolveAndVerify(activeId, [cand])
       const checked = verified[0]
@@ -609,13 +689,16 @@ export function ChatPane({
       updateDraftText(draftKey, `${draft.text} @[${checked.label}](${checked.kind}:${checked.id}${versionSuffix}) `)
       setWorkspaceToolNotice(`已校验并插入 @ 引用：${checked.label}`)
     },
-    [activeId, draft.text, draftKey],
+    [activeId, draft.text, draftKey, ephemeralMode],
   )
 
   const handleInspectRedactedPreview = useCallback(
     async (draftContent: string, ephemeral = ephemeralMode) => {
-      const targetConvId = ephemeral && ephemeralSessionId ? ephemeralSessionId : activeId
+      const targetConvId = ephemeral ? ephemeralSessionId : activeId
       if (!targetConvId || !modelId) return null
+      const requestSeq = ++redactedPreviewRequestSeqRef.current
+      setRedactedPreview(null)
+      setRedactedPreviewMeta(null)
       try {
         const selectedSlices: SendPreviewSliceInput[] = stagedAssets
           .filter(
@@ -634,15 +717,34 @@ export function ChatPane({
           modelId,
           draftContent,
           ephemeral,
-          selectedSlices,
-          draft.sources,
-          scopedTarget,
+          ephemeral ? [] : selectedSlices,
+          ephemeral ? [] : draft.sources,
+          ephemeral ? null : scopedTarget,
+          ephemeral ? null : activeArtifactContext,
+          ephemeral ? null : draft.tempSearchProviderId,
+          ephemeral ? null : webSearchEnabled,
+          ephemeral ? null : toolApprovalPolicy,
         )
+        if (redactedPreviewRequestSeqRef.current !== requestSeq) return null
         setRedactedPreview(preview.redactedPreview)
-        setWorkspaceToolNotice(null)
+        setRedactedPreviewMeta(preview)
+        const notice = preview.blockedReason
+          ? `上下文预算已阻断发送：${preview.blockedReason}`
+          : preview.trimmed
+            ? '上下文已按预算裁剪后生成请求预览'
+            : null
+        setWorkspaceToolNotice(notice)
         return preview.redactedPreview
       } catch (e) {
-        setWorkspaceToolNotice(e instanceof Error ? e.message : '脱敏预览失败')
+        if (redactedPreviewRequestSeqRef.current === requestSeq) {
+          const message =
+            e instanceof Error
+              ? e.message
+              : e && typeof e === 'object' && 'message' in e
+                ? String((e as { message?: unknown }).message ?? '脱敏预览失败')
+                : '脱敏预览失败'
+          setWorkspaceToolNotice(message)
+        }
         return null
       }
     },
@@ -653,10 +755,18 @@ export function ChatPane({
       ephemeralMode,
       stagedAssets,
       draft.sources,
+      draft.tempSearchProviderId,
       scopedTarget,
+      activeArtifactContext,
+      webSearchEnabled,
+      toolApprovalPolicy,
     ],
   )
   const handleStartParallelCompare = useCallback(async () => {
+    if (ephemeralMode) {
+      setWorkspaceToolNotice('临时会话不支持并行比较（不会写入本地数据库）')
+      return
+    }
     if (!activeId) return
     const chosen = compareSelectedModels.length >= 2
       ? compareSelectedModels
@@ -666,13 +776,42 @@ export function ChatPane({
       return
     }
     try {
-      const run = await api.compareRunStart(activeId, chosen, compareBudget)
+      const projectId = activeConversation?.projectId ?? null
+      const run = await api.compareRunStart(
+        activeId,
+        chosen,
+        compareBudget,
+        null,
+        null,
+        projectId,
+      )
       setCompareRun(run)
       setWorkspaceToolNotice(null)
     } catch (err) {
       setWorkspaceToolNotice(toAppError(err).message)
     }
-  }, [activeId, compareSelectedModels, compareBudget, availableModelList])
+  }, [activeId, activeConversation?.projectId, compareSelectedModels, compareBudget, availableModelList, ephemeralMode])
+
+  // Restore the latest persisted/background compare run when switching conversations so
+  // results produced after the initial `compare_run_start` response are recoverable.
+  useEffect(() => {
+    setCompareRun(null)
+    if (!activeId) return
+    let cancelled = false
+    void api
+      .compareRunList(activeId, activeConversation?.projectId ?? null)
+      .then((runs) => {
+        if (cancelled) return
+        const latest = runs[0] ?? null
+        setCompareRun(latest && latest.conversationId === activeId ? latest : null)
+      })
+      .catch(() => {
+        if (!cancelled) setCompareRun(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [activeId, activeConversation?.projectId])
   const handleRunEvidenceVerify = useCallback(async () => {
     if (!activeId) return
     const latestAssistant = [...messages].reverse().find((m) => m.role === 'assistant')
@@ -835,12 +974,14 @@ export function ChatPane({
           : `「${activeSearchProvider.name}」缺少 API Key，配置密钥后即可生效。`,
       )
     }
-    if (activeId) {
-      void setConversationWebSearchEnabled(activeId, next)
-    } else {
+    if (ephemeralMode || !activeId) {
+      // B07: never mutate the active conversation row in ephemeral mode; keep the toggle in
+      // the in-memory draft only.
       updateDraftWebSearchEnabled(draftKey, next)
+    } else {
+      void setConversationWebSearchEnabled(activeId, next)
     }
-  }, [activeId, activeSearchProvider, draftKey, webSearchEnabled])
+  }, [activeId, activeSearchProvider, draftKey, ephemeralMode, webSearchEnabled])
 
   const updateThinkingOption = (id: string | null) => {
     setThinkingFallbackNotice(false)
@@ -1275,6 +1416,12 @@ export function ChatPane({
 
   const handleFilesSelected = useCallback(async (files: File[]) => {
     if (files.length === 0) return
+    if (ephemeralMode) {
+      // B07: importing attachment bytes writes assets to disk, so ephemeral sessions reject it
+      // before touching the attachment pipeline/storage.
+      setAttachmentNotice('临时会话不支持导入附件（附件不会写入本地磁盘）')
+      return
+    }
     setAttachmentNotice(null)
     try {
       const encoded = await Promise.all(
@@ -1332,7 +1479,7 @@ export function ChatPane({
     } catch (error) {
       setAttachmentNotice(toAppError(error).message)
     }
-  }, [setStagedAssets])
+  }, [ephemeralMode, setStagedAssets])
 
   const targetModelSummary = useMemo<TargetModelSummary | null>(() => {
     if (!modelId) return null
@@ -1391,6 +1538,10 @@ export function ChatPane({
 
   const handleStartResearch = useCallback(async () => {
     setToolMenuOpen(false)
+    if (ephemeralMode) {
+      setSendError('临时会话不支持创建专题研究（不会写入本地数据库）')
+      return
+    }
     if (!activeId) {
       setSendError('请先打开或创建一个会话后再发起专题研究。')
       return
@@ -1423,7 +1574,7 @@ export function ChatPane({
     } catch (error) {
       setSendError(toAppError(error).message)
     }
-  }, [activeId, activeSearchProvider?.id, draft.text])
+  }, [activeId, activeSearchProvider?.id, draft.text, ephemeralMode])
 
   const refreshResearchCard = useCallback(
     async (runId: string) => {
@@ -1449,6 +1600,10 @@ export function ChatPane({
   const executeResearch = useCallback(
     async (runId: string) => {
       if (executingRef.current) return
+      if (ephemeralMode) {
+        setSendError('临时会话不支持执行专题研究（不会写入本地数据库）')
+        return
+      }
       if (!activeId) return
       if (!modelId) {
         setSendError('请先选择可用模型后再发起专题研究。')
@@ -1487,7 +1642,7 @@ export function ChatPane({
         setExecuting(false)
       }
     },
-    [activeId, modelId, selectedThinkingOption, draft.text, draftKey, updateDraftText, refreshResearchCard],
+    [activeId, modelId, selectedThinkingOption, draft.text, draftKey, updateDraftText, refreshResearchCard, ephemeralMode],
   )
 
   const onSend = useCallback(async () => {
@@ -1608,8 +1763,8 @@ export function ChatPane({
           [],
           null,
           [],
-          'ask',
-          false,
+          toolApprovalPolicy,
+          webSearchEnabled,
           null,
         )
         setEphemeralRequestId(res.requestId)
@@ -1919,7 +2074,7 @@ export function ChatPane({
 
   return (
     <AttachmentDropzone
-      disabled={!modelId || streaming}
+      disabled={!modelId || streaming || ephemeralMode}
       onFilesAccepted={(files, rejected, batchError) => {
         if (batchError) {
           setAttachmentNotice(batchError)
@@ -2460,7 +2615,7 @@ export function ChatPane({
             <AttachmentPickerButton
               size="composer"
               className="-ml-1.5"
-              disabled={!modelId || streaming}
+              disabled={!modelId || streaming || ephemeralMode}
               onFilesSelected={(files) => void handleFilesSelected(files)}
             />
             <ComposerToolMenu
@@ -2561,7 +2716,11 @@ export function ChatPane({
                 </div>
               )}
               {compareRun && (
-                <ParallelComparePanel run={compareRun} onUpdate={setCompareRun} />
+                <ParallelComparePanel
+              run={compareRun}
+              projectId={activeConversation?.projectId ?? null}
+              onUpdate={setCompareRun}
+            />
               )}
             </div>
           )}
@@ -2579,6 +2738,13 @@ export function ChatPane({
               </div>
               <EvidencePanel
                 checks={evidenceChecks}
+                scope={{
+                  conversationId: activeId,
+                  projectId: activeConversation?.projectId ?? null,
+                  messageId: [...messages].reverse().find((m) => m.role === 'assistant')?.id ?? null,
+                  artifactId: activeArtifactContext?.artifactId ?? null,
+                  versionId: activeArtifactContext?.displayedVersionId ?? null,
+                }}
                 refreshPreview={refreshPreview}
                 onRefreshUpdated={setRefreshPreview}
                 onJumpToSnapshot={(snapshotId, start, end) => {
@@ -2705,6 +2871,10 @@ export function ChatPane({
                       <button
                         type="button"
                         onClick={() => {
+                          if (ephemeralMode) {
+                            setCaptureNotice('临时会话不支持提交截图附件（不会写入本地磁盘）')
+                            return
+                          }
                           const canvas = captureCanvasRef.current
                           const flattenedPngBase64 = canvas
                             ? canvas.toDataURL('image/png').split(',')[1] ?? null
@@ -2884,6 +3054,16 @@ export function ChatPane({
                   查看脱敏请求载荷
                 </button>
               </div>
+              {redactedPreviewMeta?.blockedReason && (
+                <div role="alert" className="rounded-control bg-danger-soft px-2.5 py-1.5 text-danger">
+                  上下文预算阻断：{redactedPreviewMeta.blockedReason}
+                </div>
+              )}
+              {redactedPreviewMeta?.trimmed && !redactedPreviewMeta.blockedReason && (
+                <div role="status" className="rounded-control bg-tonal/60 px-2.5 py-1.5 text-muted-foreground">
+                  上下文已按预算裁剪{typeof redactedPreviewMeta.budgetTokens === 'number' ? `（预算 ${redactedPreviewMeta.budgetTokens} tokens）` : ''}。
+                </div>
+              )}
               {redactedPreview && (
                 <pre className="m-0 max-h-36 overflow-auto rounded-sm border border-border bg-tonal/40 p-2 font-mono text-xs text-foreground">
                   {JSON.stringify(redactedPreview, null, 2)}

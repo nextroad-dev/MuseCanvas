@@ -666,6 +666,13 @@ impl RemoteFetchAdapter for HttpRemoteFetchAdapter {
         if cancel.is_cancelled() {
             return Err(AppError::new(ErrorKind::Network, "网页抓取已取消"));
         }
+        crate::commands::settings::ensure_outbound_allowed_shared(
+            None,
+            self.config.endpoint.as_str(),
+            "fetch",
+            None,
+            None,
+        )?;
         let key = self.read_optional_key()?;
         let label = &self.config.display_name;
         let builder = self.build_request(url, key.as_deref(), options);
@@ -1278,5 +1285,72 @@ mod tests {
         assert_eq!(ecancel.kind, ErrorKind::Network);
 
         handle.abort();
+    }
+
+    struct ResetOffline;
+    impl Drop for ResetOffline {
+        fn drop(&mut self) {
+            crate::runtime::set_strict_offline_active(false);
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_fetch_adapter_blocks_db_strict_offline_before_network_and_audits() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _serial = crate::commands::settings::outbound_test_lock().lock().unwrap();
+        let _guard = ResetOffline;
+        crate::runtime::set_strict_offline_active(false);
+        let conn = crate::repo::test_conn();
+        let db = Arc::new(std::sync::Mutex::new(conn));
+        crate::commands::settings::register_outbound_db(&db);
+        {
+            let conn = db.lock().unwrap();
+            crate::repo::settings::set_strict_offline(&conn, true).unwrap();
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((_stream, _)) = listener.accept().await {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let creds = Arc::new(InMemoryCredentialStore::new());
+        let adapter = HttpRemoteFetchAdapter::new(
+            RemoteFetchConfig {
+                kind: FetchProviderKind::Firecrawl,
+                display_name: "Firecrawl Local".into(),
+                endpoint: format!("http://{addr}/scrape"),
+                credential_ref: None,
+                auth_optional: true,
+            },
+            creds,
+        )
+        .unwrap();
+        let err = adapter
+            .fetch_markdown(
+                "https://example.com/page",
+                &RemoteFetchOptions::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("离线"), "got: {}", err.message);
+        // Give any accidental connect a moment to show up.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        {
+            let conn = db.lock().unwrap();
+            let logs = crate::repo::settings::list_outbound_audit(&conn, Some(10)).unwrap();
+            assert_eq!(logs.len(), 1);
+            assert_eq!(logs[0].destination, format!("127.0.0.1:{}", addr.port()));
+            assert_eq!(logs[0].category, "fetch");
+            assert_eq!(logs[0].outcome, "blocked_offline");
+            assert_eq!(logs[0].bytes, 0);
+        }
+        server.abort();
     }
 }

@@ -3402,9 +3402,12 @@ export function createMockApi(): Api {
         overflowRects,
       }, 15)
     },
-    artifactExportPreview: (_conversationId, artifactId, mode: ArtifactExportMode, versionId = null, pageBreaks = null, knownLocalPaths = null): Promise<ArtifactExportPreview> => {
+    artifactExportPreview: (_conversationId, artifactId, mode: ArtifactExportMode, versionId = null, pageBreaks = null, knownLocalPaths = null, pdfHtml: string | null = null): Promise<ArtifactExportPreview> => {
       const doc = (versionId ? artifactVersions.get(versionId) : null) ?? artifacts.get(artifactId)
       if (!doc) return fail(err('notFound', '作品版本不存在'))
+      if (mode === 'pdf' && !pdfHtml?.trim()) {
+        return fail(err('invalid', 'PDF 导出预览缺少打印页面内容（pdfHtml），无法签发绑定打印载荷的预览摘要'))
+      }
       const lower = doc.content.toLowerCase()
       const hasInlineScripts = lower.includes('<script') || /on[a-z]+\s*=/.test(lower)
       const known = new Set(knownLocalPaths ?? [])
@@ -3431,6 +3434,14 @@ export function createMockApi(): Api {
         }
       }
       const breaks = [...new Set((pageBreaks ?? []).filter((n) => n > 0))].sort((a, b) => a - b)
+      const pdfHash = (() => {
+        let h = 2166136261
+        for (let i = 0; i < (pdfHtml ?? '').length; i++) {
+          h ^= (pdfHtml ?? '').charCodeAt(i)
+          h = Math.imul(h, 16777619)
+        }
+        return (h >>> 0).toString(16).padStart(8, '0')
+      })()
       return later({
         artifactId: doc.id,
         versionId: doc.versionId,
@@ -3438,7 +3449,7 @@ export function createMockApi(): Api {
         pageBreaks: breaks,
         pageCount: breaks.length + 1,
         manifest,
-        digest: `${doc.versionId}:${doc.sha256}:${mode}:${breaks.join(',')}`,
+        digest: `${doc.versionId}:${doc.sha256}:${mode}:${breaks.join(',')}:${pdfHash}`,
         hasInlineScripts,
         missingImages,
         externalLinks,

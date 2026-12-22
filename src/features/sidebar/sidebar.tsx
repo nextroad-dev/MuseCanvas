@@ -202,32 +202,42 @@ export function Sidebar({
           return null
         }
       }
+      setBatchStatus(null)
       if (!batchRequestIdRef.current) {
         batchRequestIdRef.current =
           typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
             ? `batch-${crypto.randomUUID()}`
             : `batch-${Date.now()}`
       }
-      const res = await api.conversationBatchAction({
-        ids: selectedBatchIds,
-        action,
-        target,
-        requestId: batchRequestIdRef.current,
-      })
-      batchRequestIdRef.current = ''
-      const okCount = res.itemResults.filter((r) => r.ok).length
-      const failCount = res.itemResults.length - okCount
-      const rejected = res.itemResults
-        .filter((r) => !r.ok && r.error)
-        .slice(0, 2)
-        .map((r) => r.error)
-        .join('；')
-      setBatchStatus(
-        `批量操作完成：成功 ${okCount} 项${failCount > 0 ? `，拒绝 ${failCount} 项${rejected ? `（${rejected}）` : ''}` : ''}${action === 'move' && target ? '，目标项目已预检' : ''}`,
-      )
-      setSelectedBatchIds([])
-      void loadConversations()
-      return res
+      try {
+        const res = await api.conversationBatchAction({
+          ids: selectedBatchIds,
+          action,
+          target,
+          requestId: batchRequestIdRef.current,
+        })
+        const okCount = res.itemResults.filter((r) => r.ok).length
+        const failCount = res.itemResults.length - okCount
+        const rejected = res.itemResults
+          .filter((r) => !r.ok && r.error)
+          .slice(0, 2)
+          .map((r) => r.error)
+          .join('；')
+        setBatchStatus(
+          `批量操作完成：成功 ${okCount} 项${failCount > 0 ? `，拒绝 ${failCount} 项${rejected ? `（${rejected}）` : ''}` : ''}${action === 'move' && target ? '，目标项目已预检' : ''}`,
+        )
+        setSelectedBatchIds([])
+        void loadConversations()
+        return res
+      } catch (e) {
+        setBatchStatus(
+          `批量操作失败：${e instanceof Error ? e.message : typeof e === 'object' && e !== null && 'message' in e ? String((e as { message?: unknown }).message ?? '未知错误') : '未知错误'}`,
+        )
+        return null
+      } finally {
+        // Always release the idempotency key so a failed request can be retried with a fresh one.
+        batchRequestIdRef.current = ''
+      }
     },
     [conversations, selectedBatchIds],
   )

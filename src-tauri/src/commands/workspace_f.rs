@@ -254,13 +254,15 @@ fn append_dependency_provenance(
     created_files: &mut Vec<std::path::PathBuf>,
 ) -> AppResult<String> {
     let doc = repo::artifact::read(conn, data_dir, target_id, None)?;
-    let marker = format!("dependency-update:{}@{}", source_id, to_version);
+    let key = format!("dependency-update:{}@{}", source_id, to_version);
+    let html_marker = format!("<!-- {key} -->");
+    let code_marker = format!("// {key}");
     let updated_doc = match doc.r#type {
         crate::contract::ArtifactType::Markdown => {
-            if doc.content.contains(&marker) {
+            if doc.content.contains(&html_marker) {
                 return Ok(doc.version_id);
             }
-            let next = format!("{}\n\n<!-- {marker} -->\n", doc.content);
+            let next = format!("{}\n{}\n", doc.content, html_marker);
             repo::artifact::update_with_options_in_tx(
                 conn,
                 data_dir,
@@ -279,10 +281,10 @@ fn append_dependency_provenance(
             )?
         }
         crate::contract::ArtifactType::Html => {
-            if doc.content.contains(&marker) {
+            if doc.content.contains(&html_marker) {
                 return Ok(doc.version_id);
             }
-            let next = format!("{}\n<!-- {marker} -->\n", doc.content);
+            let next = format!("{}\n{}\n", doc.content, html_marker);
             repo::artifact::update_with_options_in_tx(
                 conn,
                 data_dir,
@@ -301,10 +303,10 @@ fn append_dependency_provenance(
             )?
         }
         crate::contract::ArtifactType::Code => {
-            if doc.content.contains(&marker) {
+            if doc.content.contains(&code_marker) {
                 return Ok(doc.version_id);
             }
-            let next = format!("{}\n// {marker}\n", doc.content);
+            let next = format!("{}\n{}\n", doc.content, code_marker);
             repo::artifact::update_with_options_in_tx(
                 conn,
                 data_dir,
@@ -323,12 +325,12 @@ fn append_dependency_provenance(
             )?
         }
         crate::contract::ArtifactType::Svg => {
-            if doc.content.contains(&marker) {
+            if doc.content.contains(&html_marker) {
                 return Ok(doc.version_id);
             }
             let next = doc
                 .content
-                .replacen("</svg>", &format!("<!-- {marker} --></svg>"), 1);
+                .replacen("</svg>", &format!("{html_marker}</svg>"), 1);
             repo::artifact::update_with_options_in_tx(
                 conn,
                 data_dir,
@@ -349,19 +351,16 @@ fn append_dependency_provenance(
         crate::contract::ArtifactType::Chart
         | crate::contract::ArtifactType::Composition
         | crate::contract::ArtifactType::Custom(_) => {
-            // Strict specs reject unknown keys; create a new version via a bounded title suffix.
-            if doc.title.contains("（依赖更新）") {
+            // Strict specs reject unknown keys; provenance lives in the title as a complete
+            // `sourceId@version` marker with consistent full-width parentheses. Only the exact
+            // key is idempotent, so later dependency updates are never short-circuited.
+            let title_marker = format!("（依赖更新 {source_id}@{to_version}）");
+            if doc.title.contains(&title_marker) {
                 return Ok(doc.version_id);
             }
-            let next_title: String = format!(
-                "{}（依赖更新 {}@{})",
-                doc.title,
-                &source_id[..source_id.len().min(8)],
-                to_version
-            )
-            .chars()
-            .take(250)
-            .collect();
+            let max_base_chars = 250usize.saturating_sub(title_marker.chars().count());
+            let base: String = doc.title.chars().take(max_base_chars).collect();
+            let next_title = format!("{}{}", base.trim_end(), title_marker);
             repo::artifact::update_with_options_in_tx(
                 conn,
                 data_dir,
@@ -380,11 +379,15 @@ fn append_dependency_provenance(
             )?
         }
         _ => {
+            let source_version = format!("{source_id}@{to_version}");
             let mut val: Value = serde_json::from_str(&doc.content).unwrap_or(Value::Null);
             if let Some(obj) = val.as_object_mut() {
+                if obj.get("dependencySourceVersion").and_then(Value::as_str) == Some(source_version.as_str()) {
+                    return Ok(doc.version_id);
+                }
                 obj.insert(
                     "dependencySourceVersion".into(),
-                    json!(format!("{source_id}@{to_version}")),
+                    json!(source_version),
                 );
                 let next = serde_json::to_string_pretty(&val)?;
                 repo::artifact::update_with_options_in_tx(
@@ -404,7 +407,10 @@ fn append_dependency_provenance(
                     created_files,
                 )?
             } else {
-                let next = format!("{}\n\n<!-- {marker} -->\n", doc.content);
+                if doc.content.contains(&html_marker) {
+                    return Ok(doc.version_id);
+                }
+                let next = format!("{}\n{}\n", doc.content, html_marker);
                 repo::artifact::update_with_options_in_tx(
                     conn,
                     data_dir,
@@ -592,19 +598,115 @@ pub fn artifact_dependency_update_selected(
 
 // ---------------------------------------------------------------- F03: Parameterized Reusable Workflows
 
-#[tauri::command]
-pub fn workflow_save_from_session(
-    state: State<'_, AppState>,
+const SUPPORTED_WORKFLOW_TOOLS: &[&str] = &["artifact.create", "artifact.write"];
+
+/// Validates step ids and parameter keys are non-empty and unique and normalizes whitespace so
+/// persisted `steps_json`/`params_json` match what execution will actually run.
+fn normalize_and_validate_workflow(
+    steps: Vec<WorkflowStepDef>,
+    params_def: Vec<WorkflowParamDef>,
+) -> AppResult<(Vec<WorkflowStepDef>, Vec<WorkflowParamDef>)> {
+    if steps.is_empty() {
+        return Err(AppError::invalid("流程至少需要一个步骤"));
+    }
+    let mut step_ids = HashSet::new();
+    let mut normalized_steps = Vec::with_capacity(steps.len());
+    for (index, step) in steps.into_iter().enumerate() {
+        let id = step.id.trim().to_owned();
+        if id.is_empty() {
+            return Err(AppError::invalid(format!(
+                "第 {} 个步骤缺少非空的步骤 ID",
+                index + 1
+            )));
+        }
+        if id.chars().count() > 64 {
+            return Err(AppError::invalid(format!("步骤 ID 超过 64 个字符：{id}")));
+        }
+        if !step_ids.insert(id.clone()) {
+            return Err(AppError::invalid(format!("流程步骤 ID 重复：{id}")));
+        }
+        let title = step.title.trim().to_owned();
+        if title.is_empty() {
+            return Err(AppError::invalid(format!("步骤「{id}」标题不能为空")));
+        }
+        let tool_name = step
+            .tool_name
+            .map(|tool| tool.trim().to_owned())
+            .filter(|tool| !tool.is_empty());
+        if let Some(tool) = tool_name.as_deref() {
+            if !SUPPORTED_WORKFLOW_TOOLS.contains(&tool) {
+                return Err(AppError::invalid(format!(
+                    "步骤「{id}」引用了未受支持或未授权的工具：{tool}"
+                )));
+            }
+        }
+        normalized_steps.push(WorkflowStepDef {
+            id,
+            title,
+            tool_name,
+        });
+    }
+    let mut param_keys = HashSet::new();
+    let mut normalized_params = Vec::with_capacity(params_def.len());
+    for (index, param) in params_def.into_iter().enumerate() {
+        let key = param.key.trim().to_owned();
+        if key.is_empty() {
+            return Err(AppError::invalid(format!(
+                "第 {} 个参数缺少非空的参数键名",
+                index + 1
+            )));
+        }
+        if key.chars().count() > 64 {
+            return Err(AppError::invalid(format!("参数键名超过 64 个字符：{key}")));
+        }
+        if key
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '{' || c == '}')
+        {
+            return Err(AppError::invalid(format!(
+                "参数键名「{key}」不能包含空白、控制字符或花括号"
+            )));
+        }
+        if !param_keys.insert(key.clone()) {
+            return Err(AppError::invalid(format!("流程参数键名重复：{key}")));
+        }
+        normalized_params.push(WorkflowParamDef {
+            key,
+            label: param.label,
+            required: param.required,
+            default_value: param.default_value,
+        });
+    }
+    Ok((normalized_steps, normalized_params))
+}
+
+pub fn workflow_save_from_session_inner(
+    conn: &Connection,
     project_id: Option<String>,
     name: String,
     steps: Vec<WorkflowStepDef>,
     params_def: Vec<WorkflowParamDef>,
 ) -> AppResult<ProjectWorkflow> {
     let trimmed = name.trim();
-    if trimmed.is_empty() || steps.is_empty() {
-        return Err(AppError::invalid("流程名称与步骤列表不能为空"));
+    if trimmed.is_empty() {
+        return Err(AppError::invalid("流程名称不能为空"));
     }
-    let conn = lock_db(&state)?;
+    if trimmed.chars().count() > 160 {
+        return Err(AppError::invalid("流程名称超过 160 个字符"));
+    }
+    let (steps, params_def) = normalize_and_validate_workflow(steps, params_def)?;
+    let project_id = match project_id {
+        Some(raw) => {
+            let pid = raw.trim().to_owned();
+            if pid.is_empty() {
+                return Err(AppError::invalid("流程所属项目 ID 不能为空"));
+            }
+            // Ownership: a workflow may only be saved into a real existing project.
+            crate::projects::repo::get_project(conn, &pid)?;
+            Some(pid)
+        }
+        None => None,
+    };
     let id = repo::new_id();
     let now = repo::now_ms();
     conn.execute(
@@ -628,6 +730,18 @@ pub fn workflow_save_from_session(
         created_at: now,
         updated_at: now,
     })
+}
+
+#[tauri::command]
+pub fn workflow_save_from_session(
+    state: State<'_, AppState>,
+    project_id: Option<String>,
+    name: String,
+    steps: Vec<WorkflowStepDef>,
+    params_def: Vec<WorkflowParamDef>,
+) -> AppResult<ProjectWorkflow> {
+    let conn = lock_db(&state)?;
+    workflow_save_from_session_inner(&conn, project_id, name, steps, params_def)
 }
 
 #[tauri::command]
@@ -693,14 +807,40 @@ fn render_workflow_step_prompt(
     rendered
 }
 
-fn resolve_workflow_conversation(conn: &Connection, input_refs: &[String], param_values: &BTreeMap<String, String>) -> Option<String> {
+fn resolve_workflow_conversation(
+    conn: &Connection,
+    project_id: Option<&str>,
+    input_refs: &[String],
+    param_values: &BTreeMap<String, String>,
+) -> AppResult<Option<String>> {
+    if let Some(pid) = project_id {
+        crate::projects::repo::get_project(conn, pid)?;
+    }
+    let mut resolved: Option<String> = None;
     if let Some(cid) = param_values
         .get("conversationId")
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
     {
-        if repo::conversation::get(conn, cid).is_ok() {
-            return Some(cid.to_owned());
+        match repo::conversation::get(conn, cid) {
+            Ok(conv) => {
+                if let Some(pid) = project_id {
+                    if conv.project_id.as_deref() != Some(pid) {
+                        return Err(AppError::invalid(
+                            "目标会话不属于该工作流所属项目，已拒绝执行工作流",
+                        ));
+                    }
+                }
+                resolved = Some(conv.id);
+            }
+            Err(err) => {
+                if project_id.is_some() {
+                    return Err(AppError::invalid(format!(
+                        "工作流的目标会话不存在或不可访问：{}",
+                        err.message
+                    )));
+                }
+            }
         }
     }
     for raw in input_refs {
@@ -708,22 +848,50 @@ fn resolve_workflow_conversation(conn: &Connection, input_refs: &[String], param
         if trimmed.is_empty() {
             continue;
         }
+        let has_conversation_prefix = trimmed.starts_with("conversation:");
         let candidate = trimmed.strip_prefix("conversation:").unwrap_or(trimmed);
-        if repo::conversation::get(conn, candidate).is_ok() {
-            return Some(candidate.to_owned());
+        if let Ok(conv) = repo::conversation::get(conn, candidate) {
+            if let Some(pid) = project_id {
+                if conv.project_id.as_deref() != Some(pid) {
+                    return Err(AppError::invalid(
+                        "目标会话不属于该工作流所属项目，已拒绝执行工作流",
+                    ));
+                }
+            }
+            if resolved.is_none() {
+                resolved = Some(conv.id);
+            }
+            continue;
         }
-        if let Ok(Some(conv_id)) = conn
+        if let Ok(Some((conv_id, conv_project))) = conn
             .query_row(
-                "SELECT conversation_id FROM artifacts WHERE id = ?1",
+                "SELECT a.conversation_id, c.project_id
+                 FROM artifacts a JOIN conversations c ON c.id = a.conversation_id
+                 WHERE a.id = ?1",
                 [candidate],
-                |r| r.get::<_, String>(0),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
             )
             .optional()
         {
-            return Some(conv_id);
+            if let Some(pid) = project_id {
+                if conv_project.as_deref() != Some(pid) {
+                    return Err(AppError::invalid(
+                        "输入引用所属作品不属于该工作流所属项目，已拒绝执行工作流",
+                    ));
+                }
+            }
+            if resolved.is_none() {
+                resolved = Some(conv_id);
+            }
+            continue;
+        }
+        if project_id.is_some() && has_conversation_prefix {
+            return Err(AppError::invalid(
+                "输入引用指向不存在的会话，无法验证工作流项目归属",
+            ));
         }
     }
-    None
+    Ok(resolved)
 }
 
 fn create_workflow_artifact_in_tx(
@@ -809,15 +977,32 @@ fn execute_workflow_step(
 }
 
 /// Server-side authorization: verifies the workflow's tools against persisted runtime
-/// preferences/conversation policy instead of trusting the client boolean alone.
+/// preferences/conversation policy instead of trusting the client boolean alone, and enforces
+/// that the target conversation belongs to the workflow's project.
 /// The explicit per-call consent boolean is required fresh on every start/resume invocation
 /// and is never persisted as a standing grant.
 fn authorize_workflow_execution(
     conn: &Connection,
+    project_id: Option<&str>,
     steps: &[WorkflowStepDef],
     target_conv_id: Option<&str>,
     tool_authorized: bool,
 ) -> AppResult<()> {
+    let mut target_conv = None;
+    if let Some(conversation_id) = target_conv_id {
+        let conv = repo::conversation::get(conn, conversation_id)?;
+        if let Some(pid) = project_id {
+            if conv.project_id.as_deref() != Some(pid) {
+                return Err(AppError::invalid(
+                    "目标会话不属于该工作流所属项目，已拒绝执行工作流",
+                ));
+            }
+        }
+        if conv.deleted_at.is_some() {
+            return Err(AppError::invalid("目标会话位于回收站，无法执行工作流"));
+        }
+        target_conv = Some(conv);
+    }
     let required_tools: Vec<&str> = steps
         .iter()
         .filter_map(|s| {
@@ -833,13 +1018,9 @@ fn authorize_workflow_execution(
     if !tool_authorized {
         return Err(AppError::invalid("每次运行流程都需要重新确认工具授权"));
     }
-    let conversation_id = target_conv_id.ok_or_else(|| {
+    let conv = target_conv.ok_or_else(|| {
         AppError::invalid("工作流步骤需要可写的目标会话（请传入 conversationId 或 inputRefs）")
     })?;
-    let conv = repo::conversation::get(conn, conversation_id)?;
-    if conv.deleted_at.is_some() {
-        return Err(AppError::invalid("目标会话位于回收站，无法执行工作流"));
-    }
     if conv.tool_approval_policy == crate::contract::ToolApprovalPolicy::Deny {
         return Err(AppError::invalid("目标会话已拒绝工具授权，无法执行工作流"));
     }
@@ -848,8 +1029,8 @@ fn authorize_workflow_execution(
         return Err(AppError::invalid("工具功能已关闭，无法执行需要工具的工作流"));
     }
     for tool in required_tools {
-        let supported = matches!(tool, "artifact.create" | "artifact.write" | "artifact.update");
-        if !supported {
+        // Authorization must match what `execute_workflow_step` can actually perform.
+        if !SUPPORTED_WORKFLOW_TOOLS.contains(&tool) {
             return Err(AppError::invalid(format!(
                 "工作流步骤引用了未受支持或未授权的工具：{tool}"
             )));
@@ -857,12 +1038,9 @@ fn authorize_workflow_execution(
         let allowed = |name: &str| prefs.allowed_tools.iter().any(|t| t == name);
         let permitted = match tool {
             "artifact.create" => prefs.artifact_enabled && allowed("artifact.create"),
-            "artifact.update" => prefs.artifact_enabled && allowed("artifact.update"),
             "artifact.write" => {
                 prefs.artifact_enabled
-                    && (allowed("artifact.create")
-                        || allowed("artifact.update")
-                        || allowed("artifact.write"))
+                    && (allowed("artifact.create") || allowed("artifact.write"))
             }
             _ => false,
         };
@@ -895,16 +1073,20 @@ pub fn workflow_run_start_inner(
     input: WorkflowRunInput,
     max_steps_before_checkpoint: Option<usize>,
 ) -> AppResult<WorkflowRunState> {
-    let row: Option<(String, String)> = conn
+    let row: Option<(String, String, Option<String>)> = conn
         .query_row(
-            "SELECT steps_json, params_json FROM project_workflows WHERE id = ?1",
+            "SELECT steps_json, params_json, project_id FROM project_workflows WHERE id = ?1",
             [&input.workflow_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let (steps_raw, params_raw) = row.ok_or_else(|| AppError::not_found("工作流定义不存在"))?;
-    let steps: Vec<WorkflowStepDef> = serde_json::from_str(&steps_raw).unwrap_or_default();
-    let params_def: Vec<WorkflowParamDef> = serde_json::from_str(&params_raw).unwrap_or_default();
+    let (steps_raw, params_raw, project_id) =
+        row.ok_or_else(|| AppError::not_found("工作流定义不存在"))?;
+    let steps: Vec<WorkflowStepDef> = serde_json::from_str(&steps_raw)
+        .map_err(|err| AppError::invalid(format!("工作流步骤定义无效：{err}")))?;
+    let params_def: Vec<WorkflowParamDef> = serde_json::from_str(&params_raw)
+        .map_err(|err| AppError::invalid(format!("工作流参数定义无效：{err}")))?;
+    let (steps, params_def) = normalize_and_validate_workflow(steps, params_def)?;
 
     for p in &params_def {
         if p.required {
@@ -922,8 +1104,19 @@ pub fn workflow_run_start_inner(
             }
         }
     }
-    let target_conv_id = resolve_workflow_conversation(conn, &input.input_refs, &input.param_values);
-    authorize_workflow_execution(conn, &steps, target_conv_id.as_deref(), input.tool_authorized)?;
+    let target_conv_id = resolve_workflow_conversation(
+        conn,
+        project_id.as_deref(),
+        &input.input_refs,
+        &input.param_values,
+    )?;
+    authorize_workflow_execution(
+        conn,
+        project_id.as_deref(),
+        &steps,
+        target_conv_id.as_deref(),
+        input.tool_authorized,
+    )?;
 
     let run_id = repo::new_id();
     let now = repo::now_ms();
@@ -1072,13 +1265,20 @@ pub fn workflow_run_resume_inner(
     let mut outputs: Value = serde_json::from_str(&outputs_raw).unwrap_or_else(|_| json!({}));
     let param_values: BTreeMap<String, String> =
         serde_json::from_str(&params_val_raw).unwrap_or_default();
-    let (steps_raw, params_def_raw): (String, String) = conn.query_row(
-        "SELECT steps_json, params_json FROM project_workflows WHERE id = ?1",
-        [&workflow_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let steps: Vec<WorkflowStepDef> = serde_json::from_str(&steps_raw).unwrap_or_default();
-    let params_def: Vec<WorkflowParamDef> = serde_json::from_str(&params_def_raw).unwrap_or_default();
+    let wf_row: Option<(String, String, Option<String>)> = conn
+        .query_row(
+            "SELECT steps_json, params_json, project_id FROM project_workflows WHERE id = ?1",
+            [&workflow_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let (steps_raw, params_def_raw, project_id) =
+        wf_row.ok_or_else(|| AppError::not_found("工作流定义不存在或已被删除"))?;
+    let steps: Vec<WorkflowStepDef> = serde_json::from_str(&steps_raw)
+        .map_err(|err| AppError::invalid(format!("工作流步骤定义无效：{err}")))?;
+    let params_def: Vec<WorkflowParamDef> = serde_json::from_str(&params_def_raw)
+        .map_err(|err| AppError::invalid(format!("工作流参数定义无效：{err}")))?;
+    let (steps, params_def) = normalize_and_validate_workflow(steps, params_def)?;
 
     let mut existing_step_outputs = outputs
         .get("steps")
@@ -1094,8 +1294,19 @@ pub fn workflow_run_resume_inner(
                 .collect()
         })
         .unwrap_or_default();
-    let target_conv_id = resolve_workflow_conversation(conn, &input_refs, &param_values);
-    authorize_workflow_execution(conn, &steps, target_conv_id.as_deref(), tool_authorized)?;
+    let target_conv_id = resolve_workflow_conversation(
+        conn,
+        project_id.as_deref(),
+        &input_refs,
+        &param_values,
+    )?;
+    authorize_workflow_execution(
+        conn,
+        project_id.as_deref(),
+        &steps,
+        target_conv_id.as_deref(),
+        tool_authorized,
+    )?;
 
     // Execute ONLY remaining incomplete steps; each step's side effects and checkpoint
     // are committed in one transaction so a later failure never repeats committed steps.
@@ -2230,5 +2441,381 @@ mod tests {
         assert_eq!(std::fs::read(fresh_dir.join(&rel_path)).unwrap(), bytes.to_vec());
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&fresh_dir);
+    }
+
+    #[test]
+    fn q02r5_11_f02_provenance_uses_complete_source_version_key_and_reruns_are_idempotent() {
+        let conn = test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-f02-prov-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conv = conversation::create(&conn, "dep-prov").unwrap();
+        let src = repo::artifact::create(
+            &conn,
+            &dir,
+            &conv.id,
+            ArtifactType::Markdown,
+            "Source",
+            "s1",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let src_v2 = repo::artifact::update(
+            &conn,
+            &dir,
+            &src.id,
+            &src.version_id,
+            "s2",
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let src_v3 = repo::artifact::update(
+            &conn,
+            &dir,
+            &src.id,
+            &src_v2.version_id,
+            "s3",
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let chart_json = r#"{"schemaVersion":1,"kind":"bar","categories":["A"],"series":[{"name":"S","values":[1]}]}"#;
+        let chart = repo::artifact::create(
+            &conn,
+            &dir,
+            &conv.id,
+            ArtifactType::Chart,
+            "Chart",
+            chart_json,
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        // Markdown content with prose containing the old provenance phrase must not short-circuit.
+        let md = repo::artifact::create(
+            &conn,
+            &dir,
+            &conv.id,
+            ArtifactType::Markdown,
+            "Notes",
+            "正文提到（依赖更新）以及 dependency-update:someone@else 但未真正更新",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        for target in [&chart.id, &md.id] {
+            conn.execute(
+                "INSERT INTO artifact_dependencies (id, source_artifact_id, target_artifact_id, pinned_version_id, stale, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 0, 1)",
+                params![repo::new_id(), &src.id, target, &src.version_id],
+            )
+            .unwrap();
+        }
+
+        // First update writes the complete source@version marker (full-width consistent parens).
+        let first = update_selected_dependencies_inner(
+            &conn,
+            &dir,
+            &DependencyUpdateInput {
+                artifact_id: src.id.clone(),
+                from_version: src.version_id.clone(),
+                to_version: src_v2.version_id.clone(),
+                update_set: vec![chart.id.clone(), md.id.clone()],
+            },
+        )
+        .unwrap();
+        assert!(first.updated_ids.contains(&chart.id));
+        assert!(first.updated_ids.contains(&md.id));
+        let chart_after = repo::artifact::read(&conn, &dir, &chart.id, None).unwrap();
+        let expected_marker_v2 = format!("（依赖更新 {}@{}）", src.id, src_v2.version_id);
+        assert!(chart_after.title.contains(&expected_marker_v2), "title={}", chart_after.title);
+        assert!(!chart_after.title.contains(&format!("{}）", src.id)), "old mixed paren format must not appear");
+        let md_after = repo::artifact::read(&conn, &dir, &md.id, None).unwrap();
+        assert!(md_after
+            .content
+            .contains(&format!("<!-- dependency-update:{}@{} -->", src.id, src_v2.version_id)));
+        assert_eq!(repo::artifact::history(&conn, &chart.id).unwrap().len(), 2);
+        assert_eq!(repo::artifact::history(&conn, &md.id).unwrap().len(), 2);
+
+        // A subsequent upstream version must still update (never skipped just by marker phrase).
+        let second = update_selected_dependencies_inner(
+            &conn,
+            &dir,
+            &DependencyUpdateInput {
+                artifact_id: src.id.clone(),
+                from_version: src_v2.version_id.clone(),
+                to_version: src_v3.version_id.clone(),
+                update_set: vec![chart.id.clone(), md.id.clone()],
+            },
+        )
+        .unwrap();
+        assert!(second.updated_ids.contains(&chart.id));
+        assert!(second.updated_ids.contains(&md.id));
+        let chart_v3 = repo::artifact::read(&conn, &dir, &chart.id, None).unwrap();
+        assert!(chart_v3
+            .title
+            .contains(&format!("（依赖更新 {}@{}）", src.id, src_v3.version_id)));
+        assert_eq!(repo::artifact::history(&conn, &chart.id).unwrap().len(), 3);
+        let md_v3 = repo::artifact::read(&conn, &dir, &md.id, None).unwrap();
+        assert!(md_v3
+            .content
+            .contains(&format!("<!-- dependency-update:{}@{} -->", src.id, src_v3.version_id)));
+        assert_eq!(repo::artifact::history(&conn, &md.id).unwrap().len(), 3);
+
+        // Re-running the exact same source@version update is idempotent (no duplicate versions).
+        let rerun = update_selected_dependencies_inner(
+            &conn,
+            &dir,
+            &DependencyUpdateInput {
+                artifact_id: src.id.clone(),
+                from_version: src_v2.version_id.clone(),
+                to_version: src_v3.version_id.clone(),
+                update_set: vec![chart.id.clone(), md.id.clone()],
+            },
+        )
+        .unwrap();
+        assert!(rerun.updated_ids.contains(&chart.id));
+        assert!(rerun.updated_ids.contains(&md.id));
+        assert_eq!(repo::artifact::history(&conn, &chart.id).unwrap().len(), 3);
+        assert_eq!(repo::artifact::history(&conn, &md.id).unwrap().len(), 3);
+        let chart_still = repo::artifact::read(&conn, &dir, &chart.id, None).unwrap();
+        assert_eq!(chart_still.version_id, chart_v3.version_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn q02r5_11_f03_workflow_save_validates_and_serializes_real_steps_and_enforces_project_scope() {
+        let conn = test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-f03-scope-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let project_a = crate::projects::repo::create(&conn, "项目 A", None, None).unwrap();
+        let project_b = crate::projects::repo::create(&conn, "项目 B", None, None).unwrap();
+        let conv_a = conversation::create(&conn, "wf-a").unwrap();
+        let conv_b = conversation::create(&conn, "wf-b").unwrap();
+        conn.execute(
+            "UPDATE conversations SET project_id = ?1 WHERE id = ?2",
+            params![project_a.id, conv_a.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE conversations SET project_id = ?1 WHERE id = ?2",
+            params![project_b.id, conv_b.id],
+        )
+        .unwrap();
+
+        let real_steps = vec![
+            WorkflowStepDef {
+                id: "outline".into(),
+                title: "为主题 {{topic}} 写大纲".into(),
+                tool_name: Some("artifact.write".into()),
+            },
+            WorkflowStepDef {
+                id: "draft".into(),
+                title: "按 {{tone}} 扩写正文".into(),
+                tool_name: Some("artifact.create".into()),
+            },
+            WorkflowStepDef {
+                id: "review".into(),
+                title: "只读审阅 {{topic}}".into(),
+                tool_name: None,
+            },
+        ];
+        let real_params = vec![
+            WorkflowParamDef {
+                key: "topic".into(),
+                label: "主题".into(),
+                required: true,
+                default_value: None,
+            },
+            WorkflowParamDef {
+                key: "tone".into(),
+                label: "语气".into(),
+                required: false,
+                default_value: Some("专业".into()),
+            },
+        ];
+        let wf = workflow_save_from_session_inner(
+            &conn,
+            Some(project_a.id.clone()),
+            "真实会话流程".into(),
+            real_steps.clone(),
+            real_params.clone(),
+        )
+        .unwrap();
+        // Persisted JSON must be the real multi-step/multi-param definition, not a template.
+        let (steps_json, params_json): (String, String) = conn
+            .query_row(
+                "SELECT steps_json, params_json FROM project_workflows WHERE id = ?1",
+                [&wf.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let stored_steps: Vec<WorkflowStepDef> = serde_json::from_str(&steps_json).unwrap();
+        let stored_params: Vec<WorkflowParamDef> = serde_json::from_str(&params_json).unwrap();
+        assert_eq!(stored_steps.len(), 3);
+        assert_eq!(stored_steps[0].id, "outline");
+        assert_eq!(stored_steps[1].tool_name.as_deref(), Some("artifact.create"));
+        assert_eq!(stored_params.len(), 2);
+        assert_eq!(stored_params[1].key, "tone");
+
+        // Invalid definitions are rejected: empty/duplicate ids, empty/duplicate keys, unsupported tool.
+        assert!(workflow_save_from_session_inner(
+            &conn,
+            Some(project_a.id.clone()),
+            "bad".into(),
+            vec![WorkflowStepDef { id: "  ".into(), title: "x".into(), tool_name: None }],
+            vec![],
+        )
+        .is_err());
+        assert!(workflow_save_from_session_inner(
+            &conn,
+            Some(project_a.id.clone()),
+            "bad".into(),
+            vec![
+                WorkflowStepDef { id: "dup".into(), title: "x".into(), tool_name: None },
+                WorkflowStepDef { id: " dup ".into(), title: "y".into(), tool_name: None },
+            ],
+            vec![],
+        )
+        .is_err());
+        assert!(workflow_save_from_session_inner(
+            &conn,
+            Some(project_a.id.clone()),
+            "bad".into(),
+            vec![WorkflowStepDef { id: "s1".into(), title: "x".into(), tool_name: None }],
+            vec![
+                WorkflowParamDef { key: "k".into(), label: "a".into(), required: false, default_value: None },
+                WorkflowParamDef { key: "k".into(), label: "b".into(), required: false, default_value: None },
+            ],
+        )
+        .is_err());
+        assert!(workflow_save_from_session_inner(
+            &conn,
+            Some(project_a.id.clone()),
+            "bad".into(),
+            vec![WorkflowStepDef { id: "s1".into(), title: "x".into(), tool_name: None }],
+            vec![WorkflowParamDef { key: " ".into(), label: "a".into(), required: false, default_value: None }],
+        )
+        .is_err());
+        assert!(workflow_save_from_session_inner(
+            &conn,
+            Some(project_a.id.clone()),
+            "bad-tool".into(),
+            vec![WorkflowStepDef {
+                id: "s1".into(),
+                title: "x".into(),
+                tool_name: Some("artifact.update".into()),
+            }],
+            vec![],
+        )
+        .is_err());
+        assert!(workflow_save_from_session_inner(
+            &conn,
+            Some("missing-project".into()),
+            "bad-project".into(),
+            real_steps.clone(),
+            real_params.clone(),
+        )
+        .is_err());
+
+        // Cross-project execution is rejected even with valid params and tool consent.
+        let cross = workflow_run_start_inner(
+            &conn,
+            &dir,
+            WorkflowRunInput {
+                workflow_id: wf.id.clone(),
+                input_refs: vec![format!("conversation:{}", conv_b.id)],
+                param_values: BTreeMap::from([
+                    ("topic".into(), "AI".into()),
+                    ("conversationId".into(), conv_b.id.clone()),
+                ]),
+                tool_authorized: true,
+                max_steps_before_checkpoint: None,
+            },
+            None,
+        );
+        assert!(cross.is_err(), "cross-project conversation must be rejected");
+        let cross_by_ref = workflow_run_start_inner(
+            &conn,
+            &dir,
+            WorkflowRunInput {
+                workflow_id: wf.id.clone(),
+                input_refs: vec![format!("conversation:{}", conv_b.id)],
+                param_values: BTreeMap::from([("topic".into(), "AI".into())]),
+                tool_authorized: true,
+                max_steps_before_checkpoint: None,
+            },
+            None,
+        );
+        assert!(cross_by_ref.is_err(), "cross-project inputRef must be rejected");
+
+        // Same-project execution succeeds with real steps/params output.
+        let ok = workflow_run_start_inner(
+            &conn,
+            &dir,
+            WorkflowRunInput {
+                workflow_id: wf.id.clone(),
+                input_refs: vec![format!("conversation:{}", conv_a.id)],
+                param_values: BTreeMap::from([
+                    ("topic".into(), "AI".into()),
+                    ("tone".into(), "简洁".into()),
+                    ("conversationId".into(), conv_a.id.clone()),
+                ]),
+                tool_authorized: true,
+                max_steps_before_checkpoint: None,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(ok.status, "completed");
+        assert_eq!(ok.completed_step_ids, vec!["outline", "draft", "review"]);
+        assert_eq!(ok.outputs["steps"].as_array().unwrap().len(), 3);
+
+        // Unsupported artifact.update is rejected during execution even if inserted directly.
+        let legacy_wf_id = repo::new_id();
+        let legacy_steps = vec![WorkflowStepDef {
+            id: "update".into(),
+            title: "更新作品".into(),
+            tool_name: Some("artifact.update".into()),
+        }];
+        conn.execute(
+            "INSERT INTO project_workflows (id, project_id, name, steps_json, params_json, created_at, updated_at)
+             VALUES (?1, ?2, 'legacy', ?3, '[]', 1, 1)",
+            params![legacy_wf_id, project_a.id, serde_json::to_string(&legacy_steps).unwrap()],
+        )
+        .unwrap();
+        let legacy_run = workflow_run_start_inner(
+            &conn,
+            &dir,
+            WorkflowRunInput {
+                workflow_id: legacy_wf_id,
+                input_refs: vec![format!("conversation:{}", conv_a.id)],
+                param_values: BTreeMap::from([("conversationId".into(), conv_a.id.clone())]),
+                tool_authorized: true,
+                max_steps_before_checkpoint: None,
+            },
+            None,
+        );
+        assert!(legacy_run.is_err(), "artifact.update must not be authorized without execution support");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -42,6 +42,93 @@ export function imageCapabilityModelId(artifactModelId?: string | null): string 
   return trimmed ? trimmed : null
 }
 
+// Mirrors Rust `image_capabilities_get`: unknown/empty or explicitly limited models keep
+// advanced editing disabled (only local crop/upscale remain available).
+const KNOWN_IMAGE_EDITOR_MODEL_FAMILIES = [
+  'gpt-image',
+  'gemini-2.5-flash-image',
+  'gemini-2.0-flash-preview-image-generation',
+  'gemini-2.0-flash-exp-image-generation',
+  'flux',
+  'imagen',
+  'stable-diffusion',
+  'seedream',
+  'qwen-image',
+]
+const LIMITED_IMAGE_MODEL_MARKERS = ['basic', 'readonly', 'dall-e-2', 'embedding', 'whisper', 'tts']
+
+export const RESTRICTED_IMAGE_CAPABILITIES: ImageCapabilities = {
+  inpaint: false,
+  outpaint: false,
+  crop: true,
+  upscale: true,
+  matting: false,
+}
+
+export function imageModelSupportsAdvancedEdits(modelId?: string | null): boolean {
+  const key = (modelId ?? '').trim().toLowerCase()
+  if (!key) return false
+  const known = KNOWN_IMAGE_EDITOR_MODEL_FAMILIES.some((family) => key.includes(family))
+  const limited = !known || LIMITED_IMAGE_MODEL_MARKERS.some((marker) => key.includes(marker))
+  return !limited
+}
+
+/** Conservative capability floor derived from the artifact's own model id. */
+export function imageCapabilityFloor(modelId?: string | null): ImageCapabilities {
+  const advanced = imageModelSupportsAdvancedEdits(modelId)
+  return {
+    inpaint: advanced,
+    outpaint: advanced,
+    crop: true,
+    upscale: true,
+    matting: advanced,
+  }
+}
+
+/** Never grants a capability the model is not known to support, even if a remote says true. */
+export function mergeImageCapabilities(
+  modelId: string | null | undefined,
+  remote: ImageCapabilities | null | undefined,
+): ImageCapabilities {
+  const floor = imageCapabilityFloor(modelId)
+  return {
+    inpaint: Boolean(remote?.inpaint) && floor.inpaint,
+    outpaint: Boolean(remote?.outpaint) && floor.outpaint,
+    crop: Boolean(remote?.crop ?? true) && floor.crop,
+    upscale: Boolean(remote?.upscale ?? true) && floor.upscale,
+    matting: Boolean(remote?.matting) && floor.matting,
+  }
+}
+
+export function parseImagePngBase64(content: string): string | null {
+  try {
+    const parsed = JSON.parse(content) as { pngBase64?: unknown }
+    return typeof parsed.pngBase64 === 'string' && parsed.pngBase64.length > 0
+      ? parsed.pngBase64
+      : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Only promotes the just-saved image into the "before" slot after the edit succeeds,
+ * and never keeps a before image identical to the current/after image.
+ */
+export function resolveCompareBeforeImage(
+  currentPngBase64: string | null | undefined,
+  nextContentOrPng: { pngBase64: string | null } | { content: string },
+  previousPngBase64: string | null,
+): string | null {
+  const nextPng =
+    'pngBase64' in nextContentOrPng
+      ? nextContentOrPng.pngBase64
+      : parseImagePngBase64(nextContentOrPng.content)
+  if (!nextPng) return previousPngBase64
+  if (currentPngBase64 && currentPngBase64 !== nextPng) return currentPngBase64
+  return previousPngBase64 && previousPngBase64 !== nextPng ? previousPngBase64 : null
+}
+
 export function ImageArtifactView({
   artifact,
   onUpdated,
@@ -59,13 +146,7 @@ export function ImageArtifactView({
     }
   }, [artifact.content])
 
-  const [caps, setCaps] = useState<ImageCapabilities>({
-    inpaint: false,
-    outpaint: false,
-    crop: true,
-    upscale: true,
-    matting: false,
-  })
+  const [caps, setCaps] = useState<ImageCapabilities>(() => ({ ...RESTRICTED_IMAGE_CAPABILITIES }))
   const [busy, setBusy] = useState(false)
   const [compareBefore, setCompareBefore] = useState(false)
   const [genPrompt, setGenPrompt] = useState(data.prompt ?? '')
@@ -116,12 +197,15 @@ export function ImageArtifactView({
   const artifactModelId = imageCapabilityModelId(data.modelId)
   useEffect(() => {
     let cancelled = false
+    setCaps({ ...RESTRICTED_IMAGE_CAPABILITIES })
     void api
       .imageCapabilitiesGet(artifactModelId)
       .then((next) => {
-        if (!cancelled) setCaps(next)
+        if (!cancelled) setCaps(mergeImageCapabilities(artifactModelId, next))
       })
-      .catch(() => {})
+      .catch(() => {
+        if (!cancelled) setCaps({ ...RESTRICTED_IMAGE_CAPABILITIES })
+      })
     return () => {
       cancelled = true
     }
@@ -150,10 +234,6 @@ export function ImageArtifactView({
     setBusy(true)
     setError(null)
     try {
-      if (data.pngBase64) {
-        previousPngByArtifact.set(artifact.id, data.pngBase64)
-        setPrevPngBase64(data.pngBase64)
-      }
       const next = await api.imageEditApply({
         conversationId: artifact.conversationId,
         artifactId: artifact.id,
@@ -165,6 +245,18 @@ export function ImageArtifactView({
         alpha: patch.alpha ?? null,
         params: { reusedSeed: data.seed ?? null, ...patch },
       })
+      // Only update before/after state after the edit actually succeeded.
+      const nextBefore = resolveCompareBeforeImage(
+        data.pngBase64 ?? null,
+        { content: next.content },
+        prevPngBase64,
+      )
+      if (nextBefore) {
+        previousPngByArtifact.set(artifact.id, nextBefore)
+      } else {
+        previousPngByArtifact.delete(artifact.id)
+      }
+      setPrevPngBase64(nextBefore)
       onUpdated?.(next)
     } catch (e) {
       setError(e instanceof Error ? e.message : '图像编辑失败')

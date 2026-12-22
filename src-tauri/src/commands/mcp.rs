@@ -14,8 +14,22 @@ use crate::AppState;
 
 use rusqlite::Connection;
 use tauri::State;
+use tokio_util::sync::CancellationToken;
 
 const MAX_CREDENTIAL_CHARS: usize = 16_384;
+
+struct McpInflightCleanup<'a> {
+    state: &'a AppState,
+    key: String,
+}
+
+impl Drop for McpInflightCleanup<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.state.inflight.lock() {
+            map.remove(&self.key);
+        }
+    }
+}
 
 #[tauri::command]
 pub fn mcp_server_list(state: State<'_, AppState>) -> AppResult<Vec<McpServerInfo>> {
@@ -157,18 +171,50 @@ pub async fn mcp_server_connect(
 }
 
 async fn connect(state: &AppState, server_id: &str) -> AppResult<McpServerInfo> {
+    crate::commands::settings::register_outbound_db(&state.db);
     let config = {
         let conn = lock_db(state)?;
-        let cfg = repo::mcp::list(&conn)?
+        repo::mcp::list(&conn)?
             .into_iter()
             .find(|record| record.config.id == server_id)
             .map(|record| record.config)
-            .ok_or_else(|| AppError::not_found("MCP server not found"))?;
-        let dest = cfg.url.as_deref().unwrap_or(&cfg.name);
-        crate::runtime::ensure_outbound_allowed(&conn, dest, "mcp", None, None)?;
-        cfg
+            .ok_or_else(|| AppError::not_found("MCP server not found"))?
     };
-    let discovery = state.mcp.connect(&config).await?;
+    let destination = config
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| config.name.clone());
+    let inflight_key = format!("mcp-connect:{server_id}:{}", repo::new_id());
+    let cancel = CancellationToken::new();
+    if let Ok(mut map) = state.inflight.lock() {
+        map.insert(inflight_key.clone(), cancel.clone());
+    }
+    let _inflight = McpInflightCleanup {
+        state,
+        key: inflight_key.clone(),
+    };
+    {
+        let conn = lock_db(state)?;
+        crate::runtime::ensure_outbound_allowed(
+            &conn,
+            &destination,
+            "mcp",
+            None,
+            Some(&inflight_key),
+        )?;
+    }
+    let discovery = state
+        .mcp
+        .connect_with(
+            &config,
+            cancel,
+            Some(state.db.clone()),
+            Some(inflight_key),
+        )
+        .await?;
     let update = {
         let conn = lock_db(state)?;
         repo::mcp::update_discovery(
@@ -456,5 +502,131 @@ mod tests {
         assert!(!prefs.allowed_tools.contains(&tool_a));
         assert!(prefs.allowed_tools.contains(&tool_b));
         assert!(prefs.allowed_tools.contains(&"web.search".to_string()));
+    }
+
+    struct ResetOffline;
+    impl Drop for ResetOffline {
+        fn drop(&mut self) {
+            crate::runtime::set_strict_offline_active(false);
+        }
+    }
+
+    fn http_input(url: String) -> McpServerInput {
+        McpServerInput {
+            id: None,
+            name: "Loopback MCP".into(),
+            transport: McpTransport::StreamableHttp,
+            enabled: true,
+            command: None,
+            args: Vec::new(),
+            working_directory: None,
+            environment_variables: Vec::new(),
+            url: Some(url),
+            allow_private_network: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_connect_checks_db_offline_and_audits_blocked_and_cancelled() {
+        let _serial = crate::commands::settings::outbound_test_lock().lock().unwrap();
+        let _guard = ResetOffline;
+        crate::runtime::set_strict_offline_active(false);
+        let (state, _) = state();
+
+        // 1. DB strict offline with stale atomic=false blocks before any network hit and audits host:port.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = tokio::io::AsyncWriteExt::write_all(
+                    &mut stream,
+                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await;
+            }
+        });
+        let info = save(&state, http_input(format!("http://{addr}/mcp"))).await.unwrap();
+        {
+            let conn = lock_db(&state).unwrap();
+            repo::settings::set_strict_offline(&conn, true).unwrap();
+        }
+        let err = connect(&state, &info.config.id).await.unwrap_err();
+        assert!(err.message.contains("离线"), "got: {}", err.message);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(state
+            .inflight
+            .lock()
+            .unwrap()
+            .keys()
+            .all(|k| !k.starts_with("mcp-connect:")));
+        {
+            let conn = lock_db(&state).unwrap();
+            let logs = repo::settings::list_outbound_audit(&conn, Some(10)).unwrap();
+            let row = logs.iter().find(|l| l.category == "mcp").unwrap();
+            assert_eq!(row.destination, format!("127.0.0.1:{}", addr.port()));
+            assert_eq!(row.outcome, "blocked_offline");
+            assert_eq!(row.bytes, 0);
+            repo::settings::set_strict_offline(&conn, false).unwrap();
+        }
+
+        // 2. In-flight connect registers in state.inflight; cancelling aborts and audits cancelled.
+        let hang_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hang_addr = hang_listener.local_addr().unwrap();
+        let hang_server = tokio::spawn(async move {
+            let mut sockets = Vec::new();
+            loop {
+                match hang_listener.accept().await {
+                    Ok((stream, _)) => sockets.push(stream),
+                    Err(_) => break,
+                }
+            }
+        });
+        let hang_info = save(&state, http_input(format!("http://{hang_addr}/mcp"))).await.unwrap();
+        let state_arc = Arc::new(state);
+        let st = state_arc.clone();
+        let sid = hang_info.config.id.clone();
+        let handle = tokio::spawn(async move { connect(&st, &sid).await });
+        let key = {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                let found = state_arc
+                    .inflight
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(k, _)| k.starts_with("mcp-connect:"))
+                    .map(|(k, token)| (k.clone(), token.clone()));
+                if let Some((key, token)) = found {
+                    break (key, token);
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    panic!("mcp connect did not register an inflight cancellation token");
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        key.1.cancel();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), handle)
+            .await
+            .expect("cancelled MCP connect must abort promptly")
+            .unwrap();
+        let err = result.unwrap_err();
+        assert!(err.message.contains("取消"), "got: {}", err.message);
+        assert!(!state_arc.inflight.lock().unwrap().contains_key(&key.0));
+        {
+            let conn = lock_db(&state_arc).unwrap();
+            let logs = repo::settings::list_outbound_audit(&conn, Some(10)).unwrap();
+            let row = logs
+                .iter()
+                .find(|l| l.outcome == "cancelled" && l.category == "mcp")
+                .expect("cancelled MCP audit row");
+            assert_eq!(row.destination, format!("127.0.0.1:{}", hang_addr.port()));
+            assert_eq!(row.bytes, 0);
+        }
+        server.abort();
+        hang_server.abort();
     }
 }

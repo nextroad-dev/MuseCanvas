@@ -7,10 +7,17 @@ import { ArrowClockwiseIcon, CheckIcon, WarningCircleIcon } from '@/components/i
 import { buttonClass } from '@/components/ui/button'
 import { iconSize } from '@/components/ui/size'
 import { api } from '@/lib/backend'
-import type { EvidenceClaimCheck, EvidenceSnapshotRef, SourceRefreshPreview } from '@/lib/contract'
+import type {
+  EvidenceClaimCheck,
+  EvidenceLocateScope,
+  EvidenceSnapshotRef,
+  SourceRefreshPreview,
+} from '@/lib/contract'
 
 export interface EvidencePanelProps {
   checks: EvidenceClaimCheck[]
+  /** Current conversation/project/message/artifact scope required by the backend locate command. */
+  scope?: EvidenceLocateScope | null
   refreshPreview?: SourceRefreshPreview | null
   onJumpToSnapshot?: (snapshotId: string, start?: number, end?: number) => void
   onRefreshUpdated?: (preview: SourceRefreshPreview) => void
@@ -18,6 +25,7 @@ export interface EvidencePanelProps {
 
 export function EvidencePanel({
   checks,
+  scope,
   refreshPreview,
   onJumpToSnapshot,
   onRefreshUpdated,
@@ -25,13 +33,30 @@ export function EvidencePanel({
   const [busy, setBusy] = useState(false)
   const [locatedQuote, setLocatedQuote] = useState<{ snapshotId: string; excerpt: string } | null>(null)
 
-  const handleLocateQuote = async (snapshotId: string, query: string, fallbackStart?: number, fallbackEnd?: number) => {
+  const handleLocateQuote = async (
+    snapshotId: string,
+    query: string,
+    fallbackStart?: number,
+    fallbackEnd?: number,
+    bindingId?: string | null,
+  ) => {
     setBusy(true)
     try {
-      const range = await api.evidenceLocateQuote(snapshotId, query)
+      const range = await api.evidenceLocateQuote(snapshotId, query, {
+        conversationId: scope?.conversationId ?? null,
+        projectId: scope?.projectId ?? null,
+        bindingId: bindingId ?? scope?.bindingId ?? null,
+        messageId: scope?.messageId ?? null,
+        artifactId: scope?.artifactId ?? null,
+        versionId: scope?.versionId ?? null,
+      })
       setLocatedQuote({ snapshotId, excerpt: range?.quote ?? query })
       onJumpToSnapshot?.(snapshotId, range?.start ?? fallbackStart, range?.end ?? fallbackEnd)
-    } catch {
+    } catch (e) {
+      setLocatedQuote({
+        snapshotId,
+        excerpt: e instanceof Error ? e.message : '无法定位原文（缺少会话或绑定作用域）',
+      })
       onJumpToSnapshot?.(snapshotId, fallbackStart, fallbackEnd)
     } finally {
       setBusy(false)
@@ -41,7 +66,12 @@ export function EvidencePanel({
   const handleRefreshSnapshot = async (bindingId: string, oldSnapshotId: string) => {
     setBusy(true)
     try {
-      const next = await api.sourceSnapshotRefresh(bindingId, oldSnapshotId, null)
+      const next = await api.sourceSnapshotRefresh(
+        bindingId,
+        oldSnapshotId,
+        null,
+        scope?.conversationId ?? null,
+      )
       onRefreshUpdated?.(next)
     } catch (e) {
       setLocatedQuote({
@@ -93,6 +123,7 @@ export function EvidencePanel({
               ref.range?.quote?.trim() || claimId,
               ref.range?.start,
               ref.range?.end,
+              ref.bindingId ?? null,
             )
           }
           className={buttonClass('tonal', 'sm')}

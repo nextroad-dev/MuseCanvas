@@ -29,12 +29,19 @@ import type {
 import { api } from '@/lib/backend'
 import { artifactTypeLabel } from './extract-blocks'
 import {
-  collectLocalAssetRefs,
   detectHorizontalOverflow,
   measureHtmlLayoutFromMarkup,
   measureHtmlLayoutWithDom,
   planFullPageCaptureTiles,
 } from './export-client'
+import {
+  buildDefaultPdfHtml,
+  isExportPreviewFresh,
+  normalizePageBreaks,
+  requestFreshExportPreview,
+} from './export-preview'
+
+export { isExportPreviewFresh } from './export-preview'
 
 export interface ExportSubmitPayload {
   mode: ArtifactExportMode
@@ -45,6 +52,8 @@ export interface ExportSubmitPayload {
   pageBreaks?: number[]
   allowTiledLongScreenshot?: boolean
   previewDigest?: string | null
+  /** Exact PDF print HTML bound into previewDigest; must be reused for export submission. */
+  pdfHtml?: string | null
 }
 
 export function exportDialogSupportsMode(type: ArtifactType, mode: ArtifactExportMode): boolean {
@@ -56,13 +65,6 @@ export function exportDialogSupportsMode(type: ArtifactType, mode: ArtifactExpor
   if (mode === 'pptx') return type === 'slides'
   if (mode === 'raw') return true
   return false
-}
-
-export function isExportPreviewFresh(
-  preview: ArtifactExportPreview | null,
-  currentVersionId: string | null | undefined,
-): boolean {
-  return Boolean(preview && currentVersionId && preview.versionId === currentVersionId)
 }
 
 export interface ExportDialogProps {
@@ -77,6 +79,8 @@ export interface ExportDialogProps {
   onPickSavePath?: (defaultName: string, extension: string) => Promise<ArtifactExportPathSelection | null>
   onSubmit: (payload: ExportSubmitPayload) => Promise<void>
   onClose: () => void
+  /** Shared PDF print-HTML builder so preview digest and submitted export bind identical HTML. */
+  buildPdfHtml?: (artifact: ArtifactDocument, pageBreaks: number[]) => Promise<string | null>
 }
 
 export function defaultExportModeForType(type: ArtifactType): ArtifactExportMode {
@@ -136,6 +140,7 @@ export function ExportDialog({
   onPickSavePath,
   onSubmit,
   onClose,
+  buildPdfHtml,
 }: ExportDialogProps) {
   const [mode, setMode] = useState<ArtifactExportMode>('raw')
   const [targetPath, setTargetPath] = useState('')
@@ -147,6 +152,10 @@ export function ExportDialog({
   const [pageBreaks, setPageBreaks] = useState<number[]>([])
   const [allowTiledLongScreenshot, setAllowTiledLongScreenshot] = useState(false)
   const [exportPreview, setExportPreview] = useState<ArtifactExportPreview | null>(null)
+  const [previewPdfHtml, setPreviewPdfHtml] = useState<string | null>(null)
+  const [previewError, setPreviewError] = useState<string | null>(null)
+  const [previewLoading, setPreviewLoading] = useState(false)
+  const [previewNonce, setPreviewNonce] = useState(0)
   const [domHtmlLayout, setDomHtmlLayout] = useState<{
     fullHeight: number
     elements: Array<{ selector: string; left: number; right: number; top: number; height: number }>
@@ -159,32 +168,52 @@ export function ExportDialog({
   useEffect(() => {
     if (!open || !artifact) {
       setExportPreview(null)
+      setPreviewPdfHtml(null)
+      setPreviewError(null)
+      setPreviewLoading(false)
       return
     }
     let cancelled = false
     setExportPreview(null)
-    const knownLocalPaths = collectLocalAssetRefs(artifact.content)
-    void api
-      .artifactExportPreview(
-        artifact.conversationId,
-        artifact.id,
-        mode,
-        artifact.versionId,
-        pageBreaks,
-        knownLocalPaths,
-      )
-      .then((res) => {
-        if (!cancelled && res.versionId === artifact.versionId) {
-          setExportPreview(res)
+    setPreviewPdfHtml(null)
+    setPreviewError(null)
+    setPreviewLoading(true)
+    void (async () => {
+      try {
+        let html: string | null = null
+        if (mode === 'pdf') {
+          html = buildPdfHtml
+            ? await buildPdfHtml(artifact, pageBreaks)
+            : await buildDefaultPdfHtml(artifact, pageBreaks)
         }
-      })
-      .catch(() => {
-        if (!cancelled) setExportPreview(null)
-      })
+        if (cancelled) return
+        setPreviewPdfHtml(html)
+        const res = await requestFreshExportPreview(
+          { artifactExportPreview: api.artifactExportPreview },
+          artifact,
+          mode,
+          pageBreaks,
+          html,
+        )
+        if (cancelled) return
+        if (res.versionId === artifact.versionId) {
+          setExportPreview(res)
+        } else {
+          setExportPreview(null)
+        }
+      } catch (err) {
+        if (cancelled) return
+        setExportPreview(null)
+        setPreviewPdfHtml(null)
+        setPreviewError(err instanceof Error ? err.message : '导出预检失败，请重试')
+      } finally {
+        if (!cancelled) setPreviewLoading(false)
+      }
+    })()
     return () => {
       cancelled = true
     }
-  }, [open, artifact, mode, pageBreaks])
+  }, [open, artifact, mode, pageBreaks, previewNonce, buildPdfHtml])
 
   useEffect(() => {
     if (!open || !artifact || artifact.type !== 'html') {
@@ -250,10 +279,23 @@ export function ExportDialog({
     mode === 'png' && htmlLongPlan?.plan.requiresTiling && !allowTiledLongScreenshot,
   )
   const previewFresh = Boolean(
-    exportPreview && activeArtifact && isExportPreviewFresh(exportPreview, activeArtifact.versionId),
+    activeArtifact &&
+      exportPreview?.digest?.trim() &&
+      (mode !== 'pdf' || previewPdfHtml?.trim()) &&
+      isExportPreviewFresh(exportPreview, activeArtifact.versionId, {
+        artifactId: activeArtifact.id,
+        mode,
+        pageBreaks,
+      }),
   )
   const previewIsStale = Boolean(
-    exportPreview && activeArtifact && !isExportPreviewFresh(exportPreview, activeArtifact.versionId),
+    exportPreview &&
+      activeArtifact &&
+      !isExportPreviewFresh(exportPreview, activeArtifact.versionId, {
+        artifactId: activeArtifact.id,
+        mode,
+        pageBreaks,
+      }),
   )
   const previewMissing = !previewFresh
   const needsRawAck = supportsSafeStatic && mode === 'raw' && !acknowledgeRaw
@@ -556,9 +598,31 @@ export function ExportDialog({
             </div>
           )}
 
+          {previewLoading && (
+            <p role="status" className="m-0 rounded-control bg-tonal px-3 py-2 text-xs text-muted-foreground">
+              正在生成当前版本的导出预检…
+            </p>
+          )}
+
+          {previewError && (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-control bg-warning-soft px-3 py-2 text-xs text-warning"
+            >
+              <span>{previewError}</span>
+              <button
+                type="button"
+                onClick={() => setPreviewNonce((n) => n + 1)}
+                className={buttonClass('tonal', 'sm')}
+              >
+                重新预检
+              </button>
+            </div>
+          )}
+
           {previewIsStale && (
             <p role="alert" className="m-0 rounded-control bg-warning-soft px-3 py-2 text-xs text-warning">
-              作品版本已变化，旧导出预览摘要已失效，请重新预检后再导出。
+              作品版本、导出模式或分页已变化，旧导出预览摘要已失效，请重新预检后再导出。
             </p>
           )}
 
@@ -651,16 +715,23 @@ export function ExportDialog({
             type="button"
             disabled={exporting || needsUnsavedChoice || needsRawAck || needsTiledAck || previewMissing || !targetPath.trim()}
             onClick={() => {
-              if (previewMissing || !exportPreview) return
+              if (!activeArtifact || !exportPreview?.digest?.trim()) return
+              const stillFresh = isExportPreviewFresh(exportPreview, activeArtifact.versionId, {
+                artifactId: activeArtifact.id,
+                mode,
+                pageBreaks,
+              })
+              if (!stillFresh) return
               void onSubmit({
                 mode,
                 targetPath: targetPath.trim(),
                 allowOverwrite,
                 sourcesFormat,
                 acknowledgeRawUntrusted: acknowledgeRaw,
-                pageBreaks,
+                pageBreaks: normalizePageBreaks(pageBreaks),
                 allowTiledLongScreenshot,
                 previewDigest: exportPreview.digest,
+                pdfHtml: mode === 'pdf' ? previewPdfHtml : null,
               })
             }}
             className={buttonClass('primary', 'sm')}

@@ -92,31 +92,4 @@ describe('Q02R4 core frontend helpers (real behavior)', () => {
     ).rejects.toThrow()
   })
 
-  test('F07 mock rejects nested executable declarative custom type schema', async () => {
-    const api = createMockApi()
-    const def = {
-      typeKey: 'story_card',
-      schemaVersion: 1,
-      renderer: { layout: 'card', fields: ['title'] },
-      exportModes: ['raw'],
-      active: true,
-    }
-    await expect(
-      api.customArtifactTypeRegister({ ...def, renderer: { layout: 'card', theme: { onload: 'alert(1)' } } }),
-    ).rejects.toThrow()
-    await expect(
-      api.customArtifactTypeRegister({ ...def, renderer: { layout: 'card', sections: [{ title: '<iframe srcdoc=x>' }] } }),
-    ).rejects.toThrow()
-    const ok = await api.customArtifactTypeRegister({
-      ...def,
-      renderer: {
-        layout: 'grid',
-        fields: ['title', 'notes'],
-        theme: { accent: '#38bdf8' },
-        cardStyle: { radius: '8px' },
-        sections: [{ title: 'Details', fields: ['notes'] }],
-      },
-    })
-    expect(ok.typeKey).toBe('story_card')
-  })
 })

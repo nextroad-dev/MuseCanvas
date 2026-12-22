@@ -652,14 +652,69 @@ pub(crate) fn mention_search_candidates_inner(
         }
     }
     if allow(MentionKind::Source) {
+        // Scope filtering happens in SQL BEFORE any LIMIT so a flood of inaccessible snapshots
+        // (other conversations/projects/private/trash) can never starve visible candidates.
         let mut stmt = conn.prepare(
-            "SELECT id, title, COALESCE(safe_url, ''), COALESCE(snippet, ''), retrieved_at
-             FROM source_snapshots
-             ORDER BY retrieved_at DESC
-             LIMIT 100",
+            "SELECT s.id, s.title, COALESCE(s.safe_url, ''), COALESCE(s.snippet, ''), s.retrieved_at
+             FROM source_snapshots s
+             WHERE EXISTS (
+                 SELECT 1 FROM (
+                     SELECT a.conversation_id AS cid
+                     FROM artifact_version_sources avs
+                     JOIN artifacts a ON a.id = avs.artifact_id
+                     WHERE avs.source_id = s.id
+                     UNION
+                     SELECT m.conversation_id AS cid
+                     FROM message_sources ms
+                     JOIN messages m ON m.id = ms.message_id
+                     WHERE ms.source_id = s.id
+                     UNION
+                     SELECT rr.conversation_id AS cid
+                     FROM source_snapshots s2
+                     LEFT JOIN search_batches sb ON sb.id = s2.batch_id
+                     JOIN research_runs rr ON rr.id = COALESCE(s2.run_id, sb.run_id)
+                     WHERE s2.id = s.id
+                 ) linked
+                 WHERE linked.cid IS NOT NULL
+             )
+             AND NOT EXISTS (
+                 SELECT 1 FROM (
+                     SELECT a.conversation_id AS cid
+                     FROM artifact_version_sources avs
+                     JOIN artifacts a ON a.id = avs.artifact_id
+                     WHERE avs.source_id = s.id
+                     UNION
+                     SELECT m.conversation_id AS cid
+                     FROM message_sources ms
+                     JOIN messages m ON m.id = ms.message_id
+                     WHERE ms.source_id = s.id
+                     UNION
+                     SELECT rr.conversation_id AS cid
+                     FROM source_snapshots s2
+                     LEFT JOIN search_batches sb ON sb.id = s2.batch_id
+                     JOIN research_runs rr ON rr.id = COALESCE(s2.run_id, sb.run_id)
+                     WHERE s2.id = s.id
+                 ) owned
+                 LEFT JOIN conversations c ON c.id = owned.cid
+                 WHERE EXISTS (SELECT 1 FROM private_sessions ps WHERE ps.id = owned.cid)
+                    OR (c.id IS NOT NULL AND (
+                        c.deleted_at IS NOT NULL
+                        OR NOT (owned.cid = ?1 OR c.project_id IS ?2)
+                    ))
+             )
+             AND (
+                 ?3 = ''
+                 OR instr(lower(s.title), ?3) > 0
+                 OR instr(lower(COALESCE(s.safe_url, '')), ?3) > 0
+                 OR instr(lower(COALESCE(s.snippet, '')), ?3) > 0
+             )
+             ORDER BY s.retrieved_at DESC, s.id DESC
+             LIMIT 200",
         )?;
         let rows = stmt
-            .query_map([], |r| {
+            .query_map(
+                params![conversation_id, conv.project_id.as_deref(), &q],
+                |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -752,10 +807,31 @@ pub(crate) fn mention_search_candidates_inner(
             if !mem.enabled || !mem.send_to_model {
                 continue;
             }
-            if let Some(ref src) = mem.source_conversation_id {
-                if is_private_session(conn, src) {
-                    continue;
+            let accessible = match mem.source_conversation_id.as_deref() {
+                None => true,
+                Some(src) => {
+                    if is_private_session(conn, src) {
+                        false
+                    } else {
+                        let row: Option<(bool, Option<String>)> = conn
+                            .query_row(
+                                "SELECT (deleted_at IS NOT NULL), project_id FROM conversations WHERE id = ?1",
+                                [src],
+                                |r| Ok((r.get(0)?, r.get(1)?)),
+                            )
+                            .optional()?;
+                        match row {
+                            None => false,
+                            Some((true, _)) => false,
+                            Some((false, source_project)) => {
+                                source_project.as_deref() == conv.project_id.as_deref()
+                            }
+                        }
+                    }
                 }
+            };
+            if !accessible {
+                continue;
             }
             let content_preview: String = mem.content.chars().take(200).collect();
             if matches(&mem.content) {
@@ -1285,12 +1361,49 @@ pub(crate) fn context_budget_for_model(
         .unwrap_or(crate::runtime::DEFAULT_CONTEXT_BUDGET_TOKENS))
 }
 
-pub(crate) fn build_context_plan(conn: &Connection, conversation_id: &str) -> AppResult<ContextPlan> {
+/// Shared B06 budget resolution: explicit conversation override wins, otherwise the explicit
+/// model's capability budget, otherwise the conversation's preferred model, otherwise default.
+pub(crate) fn context_budget_for_conversation(
+    conn: &Connection,
+    conversation_id: &str,
+    model_id: Option<&str>,
+    model_meta_cache: Option<&crate::provider::capabilities::ModelMetaCache>,
+) -> AppResult<u32> {
     let conv = repo::conversation::get(conn, conversation_id)?;
-    let budget_tokens = conv
-        .context_budget_tokens
-        .unwrap_or(crate::runtime::DEFAULT_CONTEXT_BUDGET_TOKENS);
-    build_context_plan_with_budget(conn, conversation_id, budget_tokens)
+    if let Some(budget) = conv.context_budget_tokens {
+        return Ok(budget);
+    }
+    let effective_model = model_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or(conv.preferred_model_id)
+        .or_else(|| {
+            repo::settings::get(conn, repo::settings::KEY_MANUAL_MODEL_ID)
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        });
+    if let Some(mid) = effective_model {
+        return context_budget_for_model(conn, conversation_id, &mid, model_meta_cache);
+    }
+    Ok(crate::runtime::DEFAULT_CONTEXT_BUDGET_TOKENS)
+}
+
+pub(crate) fn build_context_plan_for_model(
+    conn: &Connection,
+    conversation_id: &str,
+    model_id: Option<&str>,
+    model_meta_cache: Option<&crate::provider::capabilities::ModelMetaCache>,
+) -> AppResult<ContextPlan> {
+    let budget = context_budget_for_conversation(conn, conversation_id, model_id, model_meta_cache)?;
+    build_context_plan_with_budget(conn, conversation_id, budget)
+}
+
+#[allow(dead_code)]
+pub(crate) fn build_context_plan(conn: &Connection, conversation_id: &str) -> AppResult<ContextPlan> {
+    build_context_plan_for_model(conn, conversation_id, None, None)
 }
 
 pub(crate) fn build_context_plan_with_budget(
@@ -1373,11 +1486,19 @@ pub(crate) fn build_context_plan_with_budget(
 pub fn context_plan_inspect(
     state: State<'_, AppState>,
     conversation_id: String,
+    model_id: Option<String>,
 ) -> AppResult<ContextPlan> {
-    build_context_plan(&*lock_db(&state)?, &conversation_id)
+    let conn = lock_db(&state)?;
+    build_context_plan_for_model(
+        &conn,
+        &conversation_id,
+        model_id.as_deref(),
+        Some(&state.model_meta_cache),
+    )
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub fn context_item_set_policy(
     state: State<'_, AppState>,
     conversation_id: String,
@@ -1386,6 +1507,7 @@ pub fn context_item_set_policy(
     pinned: bool,
     excluded: bool,
     token_estimate: Option<u32>,
+    model_id: Option<String>,
 ) -> AppResult<ContextPlan> {
     let conn = lock_db(&state)?;
     repo::conversation::get(&conn, &conversation_id)?;
@@ -1413,7 +1535,12 @@ pub fn context_item_set_policy(
             token_estimate.map(i64::from),
         ],
     )?;
-    build_context_plan(&conn, &conversation_id)
+    build_context_plan_for_model(
+        &conn,
+        &conversation_id,
+        model_id.as_deref(),
+        Some(&state.model_meta_cache),
+    )
 }
 
 #[tauri::command]
@@ -1422,6 +1549,7 @@ pub fn context_summary_update(
     conversation_id: String,
     summary_text: String,
     undo: Option<bool>,
+    model_id: Option<String>,
 ) -> AppResult<ContextPlan> {
     let conn = lock_db(&state)?;
     repo::conversation::get(&conn, &conversation_id)?;
@@ -1456,7 +1584,12 @@ pub fn context_summary_update(
             params![conversation_id, next_rev, summary_text, prev_text, now],
         )?;
     }
-    build_context_plan(&conn, &conversation_id)
+    build_context_plan_for_model(
+        &conn,
+        &conversation_id,
+        model_id.as_deref(),
+        Some(&state.model_meta_cache),
+    )
 }
 
 // ---------------------------------------------------------------- B07: Ephemeral Sessions & Redacted Request Preview
@@ -1467,15 +1600,56 @@ struct EphemeralSessionState {
     conversation: Conversation,
     messages: Vec<Message>,
     audit_entries: Vec<crate::contract::OutboundAuditEntry>,
+    inflight: HashMap<String, tokio_util::sync::CancellationToken>,
 }
 
 static EPHEMERAL_SESSIONS: LazyLock<Mutex<HashMap<String, EphemeralSessionState>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Registers an in-flight ephemeral request token so closing the session cancels it.
+pub fn register_ephemeral_inflight(
+    conversation_id: &str,
+    request_id: &str,
+    token: tokio_util::sync::CancellationToken,
+) {
+    if let Ok(mut map) = EPHEMERAL_SESSIONS.lock() {
+        if let Some(session) = map.get_mut(conversation_id) {
+            session.inflight.insert(request_id.to_owned(), token);
+        }
+    }
+}
+
+pub fn unregister_ephemeral_inflight(conversation_id: &str, request_id: &str) {
+    if let Ok(mut map) = EPHEMERAL_SESSIONS.lock() {
+        if let Some(session) = map.get_mut(conversation_id) {
+            session.inflight.remove(request_id);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn ephemeral_inflight_count(conversation_id: &str) -> usize {
+    EPHEMERAL_SESSIONS
+        .lock()
+        .ok()
+        .and_then(|m| m.get(conversation_id).map(|s| s.inflight.len()))
+        .unwrap_or(0)
+}
+
 pub fn is_ephemeral_session(conversation_id: &str) -> bool {
     EPHEMERAL_SESSIONS
         .lock()
         .map(|m| m.contains_key(conversation_id))
+        .unwrap_or(false)
+}
+
+pub fn is_ephemeral_message(message_id: &str) -> bool {
+    EPHEMERAL_SESSIONS
+        .lock()
+        .map(|m| {
+            m.values()
+                .any(|s| s.messages.iter().any(|msg| msg.id == message_id))
+        })
         .unwrap_or(false)
 }
 
@@ -1545,6 +1719,7 @@ pub fn ephemeral_session_create(title: Option<String>) -> AppResult<Conversation
             conversation: conv.clone(),
             messages: Vec::new(),
             audit_entries: Vec::new(),
+            inflight: HashMap::new(),
         },
     );
     Ok(conv)
@@ -1552,10 +1727,21 @@ pub fn ephemeral_session_create(title: Option<String>) -> AppResult<Conversation
 
 #[tauri::command]
 pub fn ephemeral_session_close(conversation_id: String) -> AppResult<bool> {
-    let mut map = EPHEMERAL_SESSIONS
-        .lock()
-        .map_err(|_| AppError::internal("ephemeral store poisoned"))?;
-    Ok(map.remove(&conversation_id).is_some())
+    let removed = {
+        let mut map = EPHEMERAL_SESSIONS
+            .lock()
+            .map_err(|_| AppError::internal("ephemeral store poisoned"))?;
+        map.remove(&conversation_id)
+    };
+    let Some(state) = removed else {
+        return Ok(false);
+    };
+    // Closing an ephemeral session cancels every in-flight request and discards all
+    // in-memory messages/audit drafts (zero disk/DB persistence).
+    for token in state.inflight.into_values() {
+        token.cancel();
+    }
+    Ok(true)
 }
 
 fn preview_draft_message(conversation_id: &str, content: &str, sources: Vec<AttachedSearchSource>) -> Message {
@@ -1583,6 +1769,7 @@ fn preview_draft_message(conversation_id: &str, content: &str, sources: Vec<Atta
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub fn chat_preview_redacted_request(
     state: State<'_, AppState>,
     conversation_id: String,
@@ -1592,6 +1779,10 @@ pub fn chat_preview_redacted_request(
     attachments: Option<Vec<SendPreviewSliceInput>>,
     sources: Option<Vec<AttachedSearchSource>>,
     edit_target: Option<ArtifactEditTargetRef>,
+    active_artifact: Option<crate::contract::ActiveArtifactContext>,
+    search_provider_id: Option<String>,
+    web_search_enabled: Option<bool>,
+    tool_approval_policy: Option<ToolApprovalPolicy>,
 ) -> AppResult<RedactedRequestPreview> {
     chat_preview_redacted_request_inner(
         &state,
@@ -1602,6 +1793,10 @@ pub fn chat_preview_redacted_request(
         attachments,
         sources,
         edit_target,
+        active_artifact,
+        search_provider_id,
+        web_search_enabled,
+        tool_approval_policy,
     )
 }
 
@@ -1615,14 +1810,22 @@ pub(crate) fn chat_preview_redacted_request_inner(
     attachments: Option<Vec<SendPreviewSliceInput>>,
     sources: Option<Vec<AttachedSearchSource>>,
     edit_target: Option<ArtifactEditTargetRef>,
+    active_artifact: Option<crate::contract::ActiveArtifactContext>,
+    search_provider_id: Option<String>,
+    web_search_enabled: Option<bool>,
+    tool_approval_policy: Option<ToolApprovalPolicy>,
 ) -> AppResult<RedactedRequestPreview> {
     let is_ephemeral = ephemeral.unwrap_or(false) || is_ephemeral_session(&conversation_id);
     let selected_attachments = attachments.unwrap_or_default();
     let attached_sources = sources.unwrap_or_default();
     if is_ephemeral {
-        if !selected_attachments.is_empty() || !attached_sources.is_empty() || edit_target.is_some() {
+        if !selected_attachments.is_empty()
+            || !attached_sources.is_empty()
+            || edit_target.is_some()
+            || active_artifact.is_some()
+        {
             return Err(AppError::invalid(
-                "Ephemeral sessions do not support attachments, sources, or edit targets",
+                "Ephemeral sessions do not support attachments, sources, artifacts, or edit targets",
             ));
         }
         let mut hist = get_ephemeral_messages(&conversation_id).unwrap_or_default();
@@ -1642,10 +1845,22 @@ pub(crate) fn chat_preview_redacted_request_inner(
     let conversation = repo::conversation::get(&conn, &conversation_id)?;
     let raw_hist = repo::message::list(&conn, &conversation_id)?;
     let branched = filter_active_branch_history(&conn, &conversation_id, raw_hist);
-    let budget = context_budget_for_model(&conn, &conversation_id, &model_id, Some(&state.model_meta_cache))?;
+    let budget =
+        context_budget_for_model(&conn, &conversation_id, &model_id, Some(&state.model_meta_cache))?;
     let ctx_plan = build_context_plan_with_budget(&conn, &conversation_id, budget)?;
+    // Mirror real send: pinned over-budget plans are blocked before any request preview.
+    if let Some(reason) = ctx_plan.blocked_reason {
+        return Err(AppError::invalid(reason));
+    }
+    let pinned_set: std::collections::HashSet<String> =
+        ctx_plan.pinned.iter().cloned().collect();
     let excluded_set: std::collections::HashSet<String> = ctx_plan.excluded.into_iter().collect();
-    let mut hist: Vec<Message> = branched.into_iter().filter(|m| !excluded_set.contains(&m.id)).collect();
+    let mut hist: Vec<Message> = branched
+        .into_iter()
+        .filter(|m| !excluded_set.contains(&m.id))
+        .collect();
+    let effective_web_search = web_search_enabled.unwrap_or(conversation.web_search_enabled);
+    let effective_policy = tool_approval_policy.unwrap_or(conversation.tool_approval_policy);
     let availability = crate::runtime::resolve_effective_tools_with_options(
         &conn,
         &*state.creds,
@@ -1653,18 +1868,17 @@ pub(crate) fn chat_preview_redacted_request_inner(
         &state.tools,
         None,
         &model_id,
-        None,
-        Some(conversation.web_search_enabled),
-        Some(conversation.tool_approval_policy),
-    )
-    .ok();
-    let effective_tools: Option<Vec<String>> = availability.as_ref().map(|a| a.effective_tools.clone());
+        search_provider_id.as_deref(),
+        Some(effective_web_search),
+        Some(effective_policy),
+    )?;
+    let effective_tools: Vec<String> = availability.effective_tools.clone();
     let (system, task, supports_system) = crate::runtime::preview_system_and_task(
         &conn,
         &conversation_id,
         &model_id,
         &draft_content,
-        effective_tools.as_deref(),
+        Some(effective_tools.as_slice()),
         Some(&state.model_meta_cache),
     );
     let mut preview_system = system.unwrap_or_default();
@@ -1697,65 +1911,72 @@ pub(crate) fn chat_preview_redacted_request_inner(
             &crate::clock::format_time_context_note(&now_snapshot),
         );
     }
-    let mut preview_notes: Vec<String> = Vec::new();
+    // Mirror real send: include active artifact metadata reference when artifact tools are active.
+    let mut tmp_request = crate::runtime::build_request(&model_id, &[]);
+    tmp_request.system = if preview_system.trim().is_empty() {
+        None
+    } else {
+        Some(preview_system.clone())
+    };
+    crate::runtime::append_active_artifact_context(
+        &conn,
+        &mut tmp_request,
+        &conversation_id,
+        active_artifact.as_ref(),
+        &effective_tools,
+    );
+    preview_system = tmp_request.system.unwrap_or_default();
     if let Some(target) = edit_target.as_ref() {
-        let tools = effective_tools.as_deref().unwrap_or(&[]);
         let note = crate::runtime::resolve_edit_target_note(
             &conn,
             &state.data_dir,
             &conversation_id,
             target,
-            tools,
+            &effective_tools,
         )?;
         // Real chat_send appends the edit-target note to the system prompt.
         append_system(&mut preview_system, &note);
     }
     let target = crate::runtime::resolve_target(&conn, &*state.creds, &model_id)?;
-    preview_notes.extend(super::chat::preview_turn_context_notes(
+    let mut context_notes = super::chat::preview_turn_context_notes(
         &conn,
         state,
         &conversation_id,
         &target,
         &selected_attachments,
-    )?);
-    let mentions = super::chat::parse_inline_mentions(&draft_content);
-    if !mentions.is_empty() {
-        let checked = mention_verify_only_inner(&conn, &state.data_dir, &conversation_id, mentions)?;
-        for m in checked {
-            if !m.valid {
-                return Err(AppError::invalid(format!(
-                    "引用「{}」已失权、过期或越界：{}",
-                    m.label,
-                    m.error.as_deref().unwrap_or("无访问权限")
-                )));
-            }
-            let excerpt = mention_excerpt_for(
-                &conn,
-                &state.data_dir,
-                &conversation_id,
-                m.kind,
-                &m.id,
-                m.version_id.as_deref(),
-            )
-            .unwrap_or_else(|_| m.label.clone());
-            preview_notes.push(format!(
-                "[exact mention {:?} id={} version={:?} scope={} hash={} excerpt={}]",
-                m.kind, m.id, m.version_id, m.scope, m.excerpt_hash, excerpt
-            ));
-        }
-    }
-    if !draft_content.trim().is_empty() || !preview_notes.is_empty() || !attached_sources.is_empty() {
+    )?;
+    // B03: same mention verification + excerpt injection as real send.
+    super::chat::verify_mentions_into_context_notes(
+        &conn,
+        &state.data_dir,
+        &conversation_id,
+        &draft_content,
+        &mut context_notes,
+    )?;
+    if !draft_content.trim().is_empty() || !context_notes.is_empty() || !attached_sources.is_empty() {
         // Mirror begin_send_with_notes_and_clock: context notes are appended to the current
         // user message content, while sources are formatted as a listing on that message.
         let mut content = draft_content.clone();
-        if !preview_notes.is_empty() {
+        if !context_notes.is_empty() {
             if !content.is_empty() {
                 content.push_str("\n\n");
             }
-            content.push_str(&preview_notes.join("\n\n"));
+            content.push_str(&context_notes.join("\n\n"));
         }
         hist.push(preview_draft_message(&conversation_id, &content, attached_sources));
     }
+    // Apply the same conservative context-budget trimming as real send (blocking when the
+    // current draft/pinned turns exceed the budget). Preview remains read-only.
+    crate::runtime::trim_preview_messages(
+        &mut hist,
+        if preview_system.trim().is_empty() {
+            None
+        } else {
+            Some(preview_system.as_str())
+        },
+        budget,
+        &pinned_set,
+    )?;
     Ok(crate::runtime::build_redacted_request_preview_full(
         &conversation_id,
         &model_id,
@@ -1765,7 +1986,9 @@ pub(crate) fn chat_preview_redacted_request_inner(
         } else {
             Some(preview_system.as_str())
         },
-        &preview_notes,
+        // Notes are already merged into the draft message content (matching real send), so
+        // contextNotes stays empty to avoid duplicate display.
+        &[],
         false,
     ))
 }
@@ -2470,6 +2693,10 @@ mod q02r4_workspace_b_tests {
             }]),
             None,
             None,
+            None,
+            None,
+            None,
+            None,
         );
         assert!(rejected.is_err());
         let secret = "Authorization: Bearer sk-secret-1234567890";
@@ -2478,6 +2705,10 @@ mod q02r4_workspace_b_tests {
             eph.id.clone(),
             model.id.clone(),
             secret.into(),
+            None,
+            None,
+            None,
+            None,
             None,
             None,
             None,
@@ -2511,6 +2742,10 @@ mod q02r4_workspace_b_tests {
             None,
             Some(vec![source]),
             None,
+            None,
+            None,
+            None,
+            None,
         )
         .unwrap();
         let preview_json = preview.redacted_preview.to_string();
@@ -2518,6 +2753,152 @@ mod q02r4_workspace_b_tests {
         let last_msg = preview.redacted_preview["messages"].as_array().unwrap().last().unwrap().clone();
         assert!(last_msg["content"].as_str().unwrap().contains("draft body"));
         assert_eq!(last_msg["sourceCount"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn q02r5_b03_source_and_memory_candidates_filter_scope_before_limit() {
+        let conn = test_conn();
+        let p1 = crate::projects::repo::create(&conn, "P1", None, None).unwrap();
+        let p2 = crate::projects::repo::create(&conn, "P2", None, None).unwrap();
+        let c1 = repo::conversation::create(&conn, "C1").unwrap();
+        let c2 = repo::conversation::create(&conn, "C2").unwrap();
+        conn.execute("UPDATE conversations SET project_id = ?1 WHERE id = ?2", params![&p1.id, &c1.id]).unwrap();
+        conn.execute("UPDATE conversations SET project_id = ?1 WHERE id = ?2", params![&p2.id, &c2.id]).unwrap();
+        let m2 = repo::message::insert(&conn, &c2.id, MessageRole::User, "other", MessageStatus::Done, None).unwrap();
+        // 120 newer inaccessible sources (other project) must not starve the older visible one.
+        for i in 0..120 {
+            let sid = format!("hidden-{i}");
+            conn.execute(
+                "INSERT INTO source_snapshots (id, kind, title, safe_url, retrieved_at, snippet, snippet_basis, supports_facts, created_at)
+                 VALUES (?1, 'web', ?2, 'https://hidden.invalid/x', ?3, ?2, 'searchSnippet', 1, ?3)",
+                params![&sid, format!("可见来源 hidden {i}"), 5000 + i],
+            ).unwrap();
+            let bid = format!("bind-hidden-{i}");
+            conn.execute(
+                "INSERT INTO message_sources (id, message_id, source_id, local_label, label_group, position, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 'manual', 0, 1)",
+                params![&bid, &m2.id, &sid, format!("H{i}")],
+            ).unwrap();
+        }
+        let m1 = repo::message::insert(&conn, &c1.id, MessageRole::User, "here", MessageStatus::Done, None).unwrap();
+        conn.execute(
+            "INSERT INTO source_snapshots (id, kind, title, safe_url, retrieved_at, snippet, snippet_basis, supports_facts, created_at)
+             VALUES ('visible-old', 'web', '可见来源 目标', 'https://visible.invalid/x', 100, '目标摘要', 'searchSnippet', 1, 100)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO message_sources (id, message_id, source_id, local_label, label_group, position, created_at)
+             VALUES ('bind-visible', ?1, 'visible-old', 'A1', 'manual', 0, 1)",
+            [&m1.id],
+        ).unwrap();
+        let sources = mention_search_candidates_inner(&conn, &c1.id, "可见来源", Some(MentionKind::Source)).unwrap();
+        assert!(sources.iter().any(|s| s.id == "visible-old"), "visible source must be found past inaccessible newer rows: {sources:?}");
+        assert!(!sources.iter().any(|s| s.id == "hidden-0"));
+
+        // Memory candidates must reject trashed/cross-project/private source conversations.
+        let c_trash = repo::conversation::create(&conn, "trash").unwrap();
+        conn.execute("UPDATE conversations SET project_id = ?1, deleted_at = 42 WHERE id = ?2", params![&p1.id, &c_trash.id]).unwrap();
+        let c_cross = repo::conversation::create(&conn, "cross").unwrap();
+        conn.execute("UPDATE conversations SET project_id = ?1 WHERE id = ?2", params![&p2.id, &c_cross.id]).unwrap();
+        let c_priv = repo::conversation::create(&conn, "priv").unwrap();
+        conn.execute("UPDATE conversations SET project_id = ?1 WHERE id = ?2", params![&p1.id, &c_priv.id]).unwrap();
+        conn.execute("INSERT INTO private_sessions(id) VALUES (?1)", [&c_priv.id]).unwrap();
+        for (idx, src) in [&c_trash.id, &c_cross.id, &c_priv.id].iter().enumerate() {
+            conn.execute(
+                "INSERT INTO user_memories (id, category, content, enabled, send_to_model, source_conversation_id, created_at, updated_at)
+                 VALUES (?1, 'profile_context', ?2, 1, 1, ?3, 1, 1)",
+                params![format!("mem-bad-{idx}"), format!("记忆隔离 bad {idx}"), src],
+            ).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO user_memories (id, category, content, enabled, send_to_model, source_conversation_id, created_at, updated_at)
+             VALUES ('mem-good', 'profile_context', '记忆隔离 good', 1, 1, ?1, 1, 1)",
+            [&c1.id],
+        ).unwrap();
+        let mems = mention_search_candidates_inner(&conn, &c1.id, "记忆隔离", Some(MentionKind::Memory)).unwrap();
+        assert_eq!(mems.len(), 1, "only same-project live memory should be mentionable: {mems:?}");
+        assert_eq!(mems[0].id, "mem-good");
+    }
+
+    #[test]
+    fn q02r5_b06_b07_budget_preview_and_ephemeral_close() {
+        let conn = test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-q02r5-b07-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let provider = repo::provider::create(
+            &conn,
+            &NewProvider {
+                name: "OpenAI".into(),
+                protocol: Protocol::OpenAiChat,
+                base_url: "https://api.openai.com/v1".into(),
+                preset_id: Some("openai".into()),
+                api_key: None,
+                auth_mode: None,
+            },
+        ).unwrap();
+        let model = repo::model::add(&conn, &provider.id, "gpt-4o", "GPT-4o").unwrap();
+        let conv = repo::conversation::create(&conn, "B07").unwrap();
+        let creds = Arc::new(InMemoryCredentialStore::new());
+        creds.set(&provider.id, "sk-test").unwrap();
+        let mut state = crate::AppState::new(conn, creds);
+        state.data_dir = dir.clone();
+        let conn = state.db.lock().unwrap();
+
+        // B06: command budget helper resolves same model capability budget as send when no override.
+        let model_budget = context_budget_for_model(&conn, &conv.id, &model.id, None).unwrap();
+        let plan = build_context_plan_for_model(&conn, &conv.id, Some(&model.id), None).unwrap();
+        assert_eq!(plan.budget_tokens, model_budget);
+
+        // Blocked pinned plan must make preview fail (respect blocked_reason).
+        conn.execute(
+            "INSERT INTO conversation_context_items (id, conversation_id, item_id, item_kind, pinned, excluded, token_estimate, updated_at)
+             VALUES (?1, ?2, 'huge', 'message', 1, 0, 99999999, 1)",
+            params![repo::new_id(), &conv.id],
+        ).unwrap();
+        drop(conn);
+        let blocked = chat_preview_redacted_request_inner(
+            &state,
+            conv.id.clone(),
+            model.id.clone(),
+            "blocked".into(),
+            Some(false),
+            None, None, None, None, None, None, None,
+        );
+        assert!(blocked.is_err(), "preview must respect context plan blocked_reason");
+        {
+            let conn = state.db.lock().unwrap();
+            conn.execute("DELETE FROM conversation_context_items WHERE conversation_id = ?1", [&conv.id]).unwrap();
+        }
+
+        // Preview notes appear once in draft content and NOT duplicated in contextNotes.
+        let draft = format!("hello @[会话](conversation:{})", conv.id);
+        let preview = chat_preview_redacted_request_inner(
+            &state,
+            conv.id.clone(),
+            model.id.clone(),
+            draft,
+            Some(false),
+            None, None, None, None, None, None, None,
+        ).unwrap();
+        let last = preview.redacted_preview["messages"].as_array().unwrap().last().unwrap().clone();
+        let content = last["content"].as_str().unwrap();
+        assert_eq!(content.matches("[精确引用").count(), 1, "mention note must appear exactly once: {content}");
+        assert_eq!(
+            preview.redacted_preview["contextNotes"].as_array().unwrap().len(),
+            0,
+            "notes must not be duplicated in contextNotes"
+        );
+
+        // Ephemeral close cancels registered in-flight tokens and clears session state.
+        let eph = ephemeral_session_create(None).unwrap();
+        let token = tokio_util::sync::CancellationToken::new();
+        register_ephemeral_inflight(&eph.id, "req-1", token.clone());
+        assert_eq!(ephemeral_inflight_count(&eph.id), 1);
+        assert!(ephemeral_session_close(eph.id.clone()).unwrap());
+        assert!(token.is_cancelled());
+        assert!(!is_ephemeral_session(&eph.id));
+        assert_eq!(ephemeral_inflight_count(&eph.id), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

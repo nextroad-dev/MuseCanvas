@@ -28,9 +28,21 @@ describe('RE04 · Python 隔离分析与图表数据绑定（行为测试）', (
     const api = createMockApi()
     const conv = await api.conversationCreate('Python 图表绑定')
     const sheet = await api.sheetImportFile(conv.id, '指标表', 'csv', CJK_CSV_FIXTURE)
+    const chart = await api.artifactCreate(
+      conv.id,
+      'chart',
+      '指标柱状图',
+      JSON.stringify({
+        schemaVersion: 1,
+        kind: 'bar',
+        title: '指标柱状图',
+        categories: ['初始'],
+        series: [{ name: '销售额', values: [1] }],
+      }),
+    )
 
     const binding = await api.chartBindDataset(
-      'chart-art-1',
+      chart.id,
       sheet.id,
       sheet.versionId,
       'A1:D5',
@@ -39,9 +51,35 @@ describe('RE04 · Python 隔离分析与图表数据绑定（行为测试）', (
     )
     expect(binding.stale).toBe(false)
     expect(binding.datasetVersion).toBe(sheet.versionId)
+    const chartAfterBind = await api.artifactRead(chart.id)
+    expect(JSON.parse(chartAfterBind.content).datasetBindingId).toBe(binding.id)
 
+    // Editing the dataset creates a new sheet version and marks the bound chart stale.
+    const updatedSheet = await api.sheetUpdateCells(conv.id, sheet.id, sheet.versionId, {
+      sheets: [
+        {
+          name: 'Sheet1',
+          columnTypes: ['text', 'text', 'number', 'text'],
+          cells: [
+            ['区域', '产品', '销售额', '备注'],
+            ['华东', 'A', '999', ''],
+          ],
+        },
+      ],
+      columnTypes: ['text', 'text', 'number', 'text'],
+      cells: [
+        ['区域', '产品', '销售额', '备注'],
+        ['华东', 'A', '999', ''],
+      ],
+      warnings: [],
+    })
+    const staleBinding = await api.chartDataBindingGet(binding.id)
+    expect(staleBinding.stale).toBe(true)
+
+    // Recompute uses the persisted sheet's real current version, ignoring caller-supplied data.
     const recomputed = await api.chartRecomputeBinding(binding.id, 'v2-updated', { x: '区域', y: '总计' })
-    expect(recomputed.datasetVersion).toBe('v2-updated')
+    expect(recomputed.datasetVersion).toBe(updatedSheet.versionId)
     expect(recomputed.stale).toBe(false)
+    expect((recomputed.seriesMap as { categories?: string[] }).categories).toContain('华东')
   })
 })

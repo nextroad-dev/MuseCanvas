@@ -390,6 +390,19 @@ pub fn inspect_export_preview(
     page_breaks: &[u32],
     known_local_paths: &[String],
 ) -> ArtifactExportPreview {
+    inspect_export_preview_with_print_payload(doc, mode, page_breaks, known_local_paths, None)
+}
+
+/// Variant of [`inspect_export_preview`] that also binds the exact PDF print HTML payload
+/// (`print_payload`) into the digest, so a different/tampered `pdfHtml` cannot pass validation
+/// against a preview issued for other content.
+pub fn inspect_export_preview_with_print_payload(
+    doc: &ArtifactDocument,
+    mode: ArtifactExportMode,
+    page_breaks: &[u32],
+    known_local_paths: &[String],
+    print_payload: Option<&str>,
+) -> ArtifactExportPreview {
     let mut manifest: Vec<ExportRiskItem> = Vec::new();
     let mut missing_images: Vec<String> = Vec::new();
     let mut external_links: Vec<String> = Vec::new();
@@ -477,9 +490,17 @@ pub fn inspect_export_preview(
     let mut sorted_known: Vec<String> = known_local_paths.iter().cloned().collect();
     sorted_known.sort();
     sorted_known.dedup();
+    let print_payload_hash = if mode == ArtifactExportMode::Pdf {
+        print_payload
+            .filter(|html| !html.trim().is_empty())
+            .map(|html| sha256_hex(html.as_bytes()))
+            .unwrap_or_else(|| "missing-print-payload".to_owned())
+    } else {
+        "n/a".to_owned()
+    };
     let digest_input = format!(
-        "{}|{}|{:?}|{:?}|{:?}",
-        doc.version_id, doc.sha256, mode, sorted_breaks, sorted_known
+        "{}|{}|{:?}|{:?}|{:?}|pdfHtml:{}",
+        doc.version_id, doc.sha256, mode, sorted_breaks, sorted_known, print_payload_hash
     );
     let digest = sha256_hex(digest_input.as_bytes());
 
@@ -1186,14 +1207,43 @@ mod a06 {
             reverted_from_version_id: None,
             created_at: 1,
         };
-        let p1 = inspect_export_preview(&doc1, ArtifactExportMode::Pdf, &[800, 1600], &[]);
+        let p1 = inspect_export_preview_with_print_payload(
+            &doc1,
+            ArtifactExportMode::Pdf,
+            &[800, 1600],
+            &[],
+            Some("<html><body>print payload</body></html>"),
+        );
         assert_eq!(p1.page_count, 3);
         assert!(p1.has_inline_scripts);
         assert_eq!(p1.missing_images, vec!["missing/a.png"]);
         assert_eq!(p1.external_links, vec!["https://cdn.invalid/x.png"]);
         let mut doc2 = doc1.clone();
         doc2.version_id = "v2".into();
-        let p2 = inspect_export_preview(&doc2, ArtifactExportMode::Pdf, &[800, 1600], &[]);
+        let p2 = inspect_export_preview_with_print_payload(
+            &doc2,
+            ArtifactExportMode::Pdf,
+            &[800, 1600],
+            &[],
+            Some("<html><body>print payload</body></html>"),
+        );
         assert_ne!(p1.digest, p2.digest);
+        // Same document version but a tampered/different print HTML must change the digest.
+        let tampered = inspect_export_preview_with_print_payload(
+            &doc1,
+            ArtifactExportMode::Pdf,
+            &[800, 1600],
+            &[],
+            Some("<html><body>tampered print payload</body></html>"),
+        );
+        assert_ne!(p1.digest, tampered.digest);
+        let missing_payload = inspect_export_preview_with_print_payload(
+            &doc1,
+            ArtifactExportMode::Pdf,
+            &[800, 1600],
+            &[],
+            None,
+        );
+        assert_ne!(p1.digest, missing_payload.digest);
     }
 }

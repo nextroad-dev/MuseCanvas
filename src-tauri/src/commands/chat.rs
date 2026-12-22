@@ -77,6 +77,120 @@ pub(crate) fn parse_inline_mentions(content: &str) -> Vec<crate::contract::Menti
     out
 }
 
+/// Verifies inline @-mentions for a turn, rejects invalid/unauthorized targets, and appends
+/// precise excerpt notes into `context_notes`. Shared by chat_send, chat_edit_resend and preview.
+pub(crate) fn verify_mentions_into_context_notes(
+    conn: &Connection,
+    data_dir: &std::path::Path,
+    conversation_id: &str,
+    content: &str,
+    context_notes: &mut Vec<String>,
+) -> AppResult<Vec<crate::contract::MentionReference>> {
+    let inline_mentions = parse_inline_mentions(content);
+    if inline_mentions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let checked = crate::commands::workspace_b::mention_verify_only_inner(
+        conn,
+        data_dir,
+        conversation_id,
+        inline_mentions,
+    )?;
+    for m in &checked {
+        if !m.valid {
+            return Err(AppError::invalid(format!(
+                "引用「{}」已失权、过期或越界：{}",
+                m.label,
+                m.error.as_deref().unwrap_or("无访问权限")
+            )));
+        }
+        let excerpt = crate::commands::workspace_b::mention_excerpt_for(
+            conn,
+            data_dir,
+            conversation_id,
+            m.kind,
+            &m.id,
+            m.version_id.as_deref(),
+        )
+        .unwrap_or_else(|_| m.label.clone());
+        context_notes.push(format!(
+            "[精确引用 {:?} id={} version={:?} scope={} hash={} 摘录={}]",
+            m.kind, m.id, m.version_id, m.scope, m.excerpt_hash, excerpt
+        ));
+    }
+    Ok(checked)
+}
+
+/// Persists verified mentions bound to a real user message. When `replace_existing` is true,
+/// previous mention rows for that message are cleared in the same transaction (edit-resend).
+pub(crate) fn persist_message_mentions(
+    conn: &Connection,
+    conversation_id: &str,
+    message_id: &str,
+    mentions: &[crate::contract::MentionReference],
+    replace_existing: bool,
+) -> AppResult<()> {
+    let tx = conn.unchecked_transaction()?;
+    if replace_existing {
+        tx.execute(
+            "DELETE FROM message_mentions WHERE message_id = ?1",
+            [message_id],
+        )?;
+    }
+    let mention_now = repo::now_ms();
+    for m in mentions {
+        let kind_str = serde_json::to_string(&m.kind)
+            .unwrap_or_else(|_| "\"source\"".into())
+            .trim_matches('"')
+            .to_owned();
+        tx.execute(
+            "INSERT INTO message_mentions
+             (id, conversation_id, message_id, kind, target_id, version_id, scope, excerpt_hash, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            rusqlite::params![
+                repo::new_id(),
+                conversation_id,
+                message_id,
+                kind_str,
+                &m.id,
+                &m.version_id,
+                &m.scope,
+                &m.excerpt_hash,
+                mention_now,
+            ],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Derives the routing task kind for a chat turn. Callers may pass an explicit task kind;
+/// otherwise infer deterministically from the request so routing never depends on rule order.
+pub(crate) fn resolve_chat_task_kind(
+    explicit: Option<&str>,
+    content: &str,
+    has_artifact_or_edit: bool,
+) -> String {
+    if let Some(kind) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return kind.to_owned();
+    }
+    if has_artifact_or_edit {
+        return "writing".to_owned();
+    }
+    let lower = content.to_ascii_lowercase();
+    if content.contains("```")
+        || lower.contains("fn ")
+        || lower.contains("function ")
+        || lower.contains("代码")
+        || lower.contains("bug")
+        || lower.contains("compile")
+    {
+        "coding".to_owned()
+    } else {
+        "analysis".to_owned()
+    }
+}
+
 #[tauri::command]
 pub fn chat_tool_availability(
     state: State<'_, AppState>,
@@ -291,6 +405,11 @@ fn enqueue_ephemeral_user_turn(
     if let Ok(mut map) = state.inflight.lock() {
         map.insert(request_id.to_owned(), cancel.clone());
     }
+    crate::commands::workspace_b::register_ephemeral_inflight(
+        conversation_id,
+        request_id,
+        cancel.clone(),
+    );
     (req, cancel)
 }
 
@@ -312,18 +431,25 @@ async fn run_ephemeral_stream(
     let mut full_text = String::new();
     let mut reasoning_text = String::new();
     let mut usage = None;
-    let stream_res = adapter.stream(req, cancel.clone()).await;
+    let stream_res = tokio::select! {
+        _ = cancel.cancelled() => Err(AppError::new(crate::contract::ErrorKind::Network, "已取消")),
+        res = adapter.stream(req, cancel.clone()) => res,
+    };
     let mut final_status = crate::contract::MessageStatus::Done;
     let mut final_error: Option<AppError> = None;
 
     match stream_res {
         Ok(mut stream) => {
             use futures_util::StreamExt;
-            while let Some(item) = stream.next().await {
-                if cancel.is_cancelled() {
-                    final_status = crate::contract::MessageStatus::Cancelled;
-                    break;
-                }
+            loop {
+                let next_item = tokio::select! {
+                    _ = cancel.cancelled() => {
+                        final_status = crate::contract::MessageStatus::Cancelled;
+                        break;
+                    }
+                    next = stream.next() => next,
+                };
+                let Some(item) = next_item else { break };
                 match item {
                     Ok(crate::provider::StreamChunk::Delta(delta)) => {
                         full_text.push_str(&delta);
@@ -361,6 +487,7 @@ async fn run_ephemeral_stream(
     if let Ok(mut map) = state.inflight.lock() {
         map.remove(request_id);
     }
+    crate::commands::workspace_b::unregister_ephemeral_inflight(conversation_id, request_id);
 
     if final_status == crate::contract::MessageStatus::Done
         || final_status == crate::contract::MessageStatus::Cancelled
@@ -721,6 +848,7 @@ pub async fn chat_send(
     tool_approval_policy: Option<ToolApprovalPolicy>,
     web_search_enabled: Option<bool>,
     edit_target: Option<ArtifactEditTargetRef>,
+    task_kind: Option<String>,
     on_event: Channel<ChatEvent>,
 ) -> AppResult<ChatSendResult> {
     // Check ephemeral FIRST so ephemeral sessions never write SQLite audit entries or touch DB
@@ -728,9 +856,10 @@ pub async fn chat_send(
         if attachments.as_ref().is_some_and(|a| !a.is_empty())
             || sources.as_ref().is_some_and(|s| !s.is_empty())
             || edit_target.is_some()
+            || active_artifact.is_some()
         {
             return Err(AppError::invalid(
-                "临时会话不支持附件、来源或编辑目标引用，请移除后再发送",
+                "临时会话不支持附件、来源、作品或编辑目标引用，请移除后再发送",
             ));
         }
         return start_ephemeral_turn(
@@ -743,6 +872,15 @@ pub async fn chat_send(
             on_event,
         );
     }
+    // Closed ephemeral conversation ids must fail before any OAuth/DB side effects too.
+    if conversation_id.starts_with("ephemeral-") {
+        return Err(AppError::not_found("临时会话不存在或已关闭"));
+    }
+    let resolved_task_kind = resolve_chat_task_kind(
+        task_kind.as_deref(),
+        &content,
+        edit_target.is_some() || active_artifact.is_some(),
+    );
     let oauth_provider_id = ensure_oauth_if_needed(&state, &model_id).await?;
     let selected_attachments = attachments.unwrap_or_default();
     let (prepared, adapter, config, pinned_search, attachment_excerpts, message_images, effective_policy) = {
@@ -758,39 +896,13 @@ pub async fn chat_send(
             kept_attachments,
         } = prepare_turn_attachments(&conn, &state, &conversation_id, &target, &selected_attachments)?;
         // B03: Re-verify inline @[label](kind:id[@version]) mentions BEFORE writing message rows or sending
-        let inline_mentions = parse_inline_mentions(&content);
-        let mut verified_mentions = Vec::new();
-        if !inline_mentions.is_empty() {
-            let checked = crate::commands::workspace_b::mention_verify_only_inner(
-                &conn,
-                &state.data_dir,
-                &conversation_id,
-                inline_mentions,
-            )?;
-            for m in &checked {
-                if !m.valid {
-                    return Err(AppError::invalid(format!(
-                        "引用「{}」已失权、过期或越界：{}",
-                        m.label,
-                        m.error.as_deref().unwrap_or("无访问权限")
-                    )));
-                }
-                let excerpt = crate::commands::workspace_b::mention_excerpt_for(
-                    &conn,
-                    &state.data_dir,
-                    &conversation_id,
-                    m.kind,
-                    &m.id,
-                    m.version_id.as_deref(),
-                )
-                .unwrap_or_else(|_| m.label.clone());
-                context_notes.push(format!(
-                    "[精确引用 {:?} id={} version={:?} scope={} hash={} 摘录={}]",
-                    m.kind, m.id, m.version_id, m.scope, m.excerpt_hash, excerpt
-                ));
-            }
-            verified_mentions = checked;
-        }
+        let verified_mentions = verify_mentions_into_context_notes(
+            &conn,
+            &state.data_dir,
+            &conversation_id,
+            &content,
+            &mut context_notes,
+        )?;
         let adapter = adapter_for(target.config.clone(), state.http.clone())?;
         let config = target.config.clone();
         let availability = runtime::resolve_effective_tools_with_options(
@@ -862,29 +974,13 @@ pub async fn chat_send(
         }
         // Persist verified @-mentions bound to the real user message id (B03).
         if !verified_mentions.is_empty() {
-            let mention_now = repo::now_ms();
-            for m in &verified_mentions {
-                let kind_str = serde_json::to_string(&m.kind)
-                    .unwrap_or_else(|_| "\"source\"".into())
-                    .trim_matches('"')
-                    .to_owned();
-                conn.execute(
-                    "INSERT INTO message_mentions
-                     (id, conversation_id, message_id, kind, target_id, version_id, scope, excerpt_hash, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                    rusqlite::params![
-                        repo::new_id(),
-                        &conversation_id,
-                        &prepared.user_message_id,
-                        kind_str,
-                        &m.id,
-                        &m.version_id,
-                        &m.scope,
-                        &m.excerpt_hash,
-                        mention_now,
-                    ],
-                )?;
-            }
+            persist_message_mentions(
+                &conn,
+                &conversation_id,
+                &prepared.user_message_id,
+                &verified_mentions,
+                false,
+            )?;
         }
         let offered_tools = crate::tools::artifact::with_guide_tool(
             &state.tools,
@@ -940,6 +1036,7 @@ pub async fn chat_send(
         attachment_excerpts,
         message_images,
         edit_target,
+        resolved_task_kind,
         on_event,
     ))
 }
@@ -959,8 +1056,18 @@ pub async fn chat_retry(
     search_provider_id: Option<String>,
     tool_approval_policy: Option<ToolApprovalPolicy>,
     web_search_enabled: Option<bool>,
+    task_kind: Option<String>,
     on_event: Channel<ChatEvent>,
 ) -> AppResult<ChatSendResult> {
+    if crate::commands::workspace_b::is_ephemeral_message(&assistant_message_id) {
+        return Err(AppError::invalid("临时会话消息不支持重试"));
+    }
+    // Read-only existence check before any OAuth token refresh / DB side effects.
+    {
+        let conn = lock_db(&state)?;
+        repo::message::get(&conn, &assistant_message_id)
+            .map_err(|_| AppError::not_found("消息不存在或无权访问"))?;
+    }
     let oauth_provider_id = ensure_oauth_if_needed(&state, &model_id).await?;
     let (
         prepared,
@@ -969,10 +1076,22 @@ pub async fn chat_retry(
         pinned_search,
         effective_policy,
         retry_edit_target,
+        resolved_task_kind,
     ) = {
         let conn = lock_db(&state)?;
         let existing_msg = repo::message::get(&conn, &assistant_message_id)?;
         let conv = repo::conversation::get(&conn, &existing_msg.conversation_id)?;
+        let retry_user_content = existing_msg
+            .parent_message_id
+            .as_deref()
+            .and_then(|pid| repo::message::get(&conn, pid).ok())
+            .map(|m| m.content)
+            .unwrap_or_else(|| existing_msg.content.clone());
+        let resolved_task_kind = resolve_chat_task_kind(
+            task_kind.as_deref(),
+            &retry_user_content,
+            active_artifact.is_some(),
+        );
         let effective_policy = tool_approval_policy.unwrap_or(conv.tool_approval_policy);
         let effective_web_search = web_search_enabled.unwrap_or(conv.web_search_enabled);
         let target = runtime::resolve_target(&conn, &*state.creds, &model_id)?;
@@ -1077,6 +1196,7 @@ pub async fn chat_retry(
             pinned_search,
             effective_policy,
             retry_edit_target,
+            resolved_task_kind,
         )
     };
     Ok(start(
@@ -1090,6 +1210,7 @@ pub async fn chat_retry(
         Vec::new(),
         Vec::new(),
         retry_edit_target,
+        resolved_task_kind,
         on_event,
     ))
 }
@@ -1124,8 +1245,22 @@ pub async fn chat_edit_resend(
     search_provider_id: Option<String>,
     tool_approval_policy: Option<ToolApprovalPolicy>,
     web_search_enabled: Option<bool>,
+    task_kind: Option<String>,
     on_event: Channel<ChatEvent>,
 ) -> AppResult<ChatSendResult> {
+    // Ephemeral sessions have no persisted user messages and must never write DB/token rows
+    // during edit-resend. Reject before any OAuth/DB side effects.
+    if crate::commands::workspace_b::is_ephemeral_session(&conversation_id)
+        || crate::commands::workspace_b::is_ephemeral_message(&user_message_id)
+        || conversation_id.starts_with("ephemeral-")
+    {
+        return Err(AppError::invalid("临时会话不支持编辑重发"));
+    }
+    let resolved_task_kind = resolve_chat_task_kind(
+        task_kind.as_deref(),
+        &content,
+        active_artifact.is_some(),
+    );
     let oauth_provider_id = ensure_oauth_if_needed(&state, &model_id).await?;
     let (
         prepared,
@@ -1159,6 +1294,15 @@ pub async fn chat_edit_resend(
             image_parts,
             kept_attachments: _,
         } = prepare_turn_attachments(&conn, &state, &conversation_id, &target, &stored_slices)?;
+
+        // B03: same mention verification + excerpt injection as chat_send, before DB mutation.
+        let verified_mentions = verify_mentions_into_context_notes(
+            &conn,
+            &state.data_dir,
+            &conversation_id,
+            &content,
+            &mut context_notes,
+        )?;
 
         let adapter = adapter_for(target.config.clone(), state.http.clone())?;
         let config = target.config.clone();
@@ -1208,6 +1352,14 @@ pub async fn chat_edit_resend(
             notes_block.as_deref(),
             clear_stale_edit_target,
             state.clock.as_ref(),
+        )?;
+        // Replace old mention rows with the newly verified set for this edited message.
+        persist_message_mentions(
+            &conn,
+            &conversation_id,
+            &user_message_id,
+            &verified_mentions,
+            true,
         )?;
         let offered_tools = crate::tools::artifact::with_guide_tool(
             &state.tools,
@@ -1266,6 +1418,7 @@ pub async fn chat_edit_resend(
         attachment_excerpts,
         message_images,
         edit_target,
+        resolved_task_kind,
         on_event,
     ))
 }
@@ -1309,6 +1462,7 @@ fn start(
     attachment_excerpts: Vec<String>,
     message_images: Vec<crate::provider::MessageImages>,
     edit_target: Option<ArtifactEditTargetRef>,
+    task_kind: String,
     on_event: Channel<ChatEvent>,
 ) -> ChatSendResult {
     let request_id = repo::new_id();
@@ -1362,6 +1516,7 @@ fn start(
         oauth_ctx,
         cancel,
         edit_target,
+        task_kind,
         on_event,
     ));
     result
@@ -1395,6 +1550,7 @@ async fn stream_task(
     oauth_ctx: Option<(String, ProviderConfig)>,
     cancel: CancellationToken,
     edit_target: Option<ArtifactEditTargetRef>,
+    task_kind: String,
     on_event: Channel<ChatEvent>,
 ) {
     let state = app.state::<AppState>();
@@ -1502,7 +1658,9 @@ async fn stream_task(
             );
         }
     }
-    // D01: On HTTP 429 RateLimit with zero committed content, try consented compatible fallback without mutating manualModelId
+    // D01: On HTTP 429 RateLimit with zero committed content, try a consented, enabled,
+    // credential-backed, capability-compatible fallback for the exact task kind without ever
+    // mutating the global manual model selection.
     let outcome = if outcome
         .error
         .as_ref()
@@ -1511,51 +1669,174 @@ async fn stream_task(
         && !cancel.is_cancelled()
         && buffered_rate_limit_error.is_some()
     {
+        let requires_tools = tool_runtime.is_some();
         let fallback_opt = state.db.lock().ok().and_then(|conn| {
             let primary_local_id = repo::message::get(&conn, &assistant_message_id)
                 .ok()
                 .and_then(|m| m.model_id)
                 .unwrap_or_default();
-            runtime::resolve_rate_limit_fallback_target(&conn, &*state.creds, &primary_local_id)
-                .ok()
-                .flatten()
+            runtime::resolve_rate_limit_fallback_target(
+                &conn,
+                &*state.creds,
+                &primary_local_id,
+                &task_kind,
+                Some(&state.model_meta_cache),
+                requires_tools,
+            )
+            .ok()
+            .flatten()
         });
         if let Some(fb_target) = fallback_opt {
             let fb_local_id = fb_target.model.id.clone();
-            if let Ok(fb_adapter) = adapter_for(fb_target.config, state.http.clone()) {
-                // Fallback accepted: discard the buffered 429 error and stream the fallback reply.
-                buffered_rate_limit_error = None;
-                let mut fb_req = request_for_fallback;
-                fb_req.model = fb_target.model.remote_id;
-                let emit_fb = |event: ChatEvent| {
-                    done = matches!(event, ChatEvent::Done);
-                    let _ = on_event.send(event);
-                };
-                let fb_outcome = runtime::run_stream_with_tools_images_and_target(
-                    state.db.as_ref(),
-                    fb_adapter.as_ref(),
-                    &assistant_message_id,
-                    fb_req,
-                    message_images,
-                    cancel,
-                    None::<fn() -> std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,
-                    tool_runtime,
-                    edit_target,
-                    emit_fb,
+            let fb_provider_id = fb_target.model.provider_id.clone();
+            let fb_remote_id = fb_target.model.remote_id.clone();
+            let fb_destination = fb_target.config.base_url.clone();
+            let fb_is_oauth = state
+                .db
+                .lock()
+                .ok()
+                .and_then(|conn| repo::provider::get(&conn, &fb_provider_id).ok())
+                .is_some_and(|p| p.auth_mode == AuthMode::CodexOAuth);
+            let mut fb_config = fb_target.config.clone();
+            let mut fb_ready = true;
+            if fb_is_oauth {
+                match codex::ensure_valid_codex_token(
+                    state.inner(),
+                    &CodexOAuthConfig::default(),
+                    &fb_provider_id,
+                    false,
                 )
-                .await;
-                if fb_outcome.status == crate::contract::MessageStatus::Done
-                    && fb_outcome.error.is_none()
+                .await
                 {
-                    if let Ok(conn) = state.db.lock() {
-                        let _ = conn.execute(
-                            "UPDATE messages SET model_id = ?1 WHERE id = ?2",
-                            rusqlite::params![fb_local_id, assistant_message_id],
-                        );
+                    Ok((token, account_id)) => {
+                        fb_config.api_key = token;
+                        fb_config.account_id = account_id;
+                    }
+                    Err(_) => {
+                        fb_ready = false;
                     }
                 }
-                fb_outcome
+            }
+            if fb_ready && !cancel.is_cancelled() {
+                if let Ok(fb_adapter) = adapter_for(fb_config.clone(), state.http.clone()) {
+                    // Fallback accepted: discard the buffered 429 error and stream the fallback reply.
+                    buffered_rate_limit_error = None;
+                    let mut fb_req = request_for_fallback;
+                    fb_req.model = fb_remote_id;
+                    let emit_fb = |event: ChatEvent| {
+                        done = matches!(event, ChatEvent::Done);
+                        let _ = on_event.send(event);
+                    };
+                    let fb_outcome = if fb_is_oauth {
+                        let app_for_refresh = app.clone();
+                        let provider_id_for_refresh = fb_provider_id.clone();
+                        let cfg_for_refresh = fb_config.clone();
+                        runtime::run_stream_with_tools_images_and_target(
+                            state.db.as_ref(),
+                            fb_adapter.as_ref(),
+                            &assistant_message_id,
+                            fb_req,
+                            message_images,
+                            cancel.clone(),
+                            Some(move || {
+                                let app_for_refresh = app_for_refresh.clone();
+                                let provider_id = provider_id_for_refresh.clone();
+                                let mut cfg = cfg_for_refresh.clone();
+                                async move {
+                                    let state = app_for_refresh.state::<AppState>();
+                                    let (token, account_id) = codex::ensure_valid_codex_token(
+                                        state.inner(),
+                                        &CodexOAuthConfig::default(),
+                                        &provider_id,
+                                        true,
+                                    )
+                                    .await?;
+                                    cfg.api_key = token;
+                                    cfg.account_id = account_id;
+                                    adapter_for(cfg, state.http.clone())
+                                }
+                            }),
+                            tool_runtime,
+                            edit_target,
+                            emit_fb,
+                        )
+                        .await
+                    } else {
+                        runtime::run_stream_with_tools_images_and_target(
+                            state.db.as_ref(),
+                            fb_adapter.as_ref(),
+                            &assistant_message_id,
+                            fb_req,
+                            message_images,
+                            cancel.clone(),
+                            None::<fn() -> std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,
+                            tool_runtime,
+                            edit_target,
+                            emit_fb,
+                        )
+                        .await
+                    };
+                    // Separate outbound audit row for the fallback provider/host/outcome.
+                    let fb_audit_outcome =
+                        if fb_outcome.status == crate::contract::MessageStatus::Done
+                            && fb_outcome.error.is_none()
+                        {
+                            "allowed"
+                        } else if fb_outcome.status
+                            == crate::contract::MessageStatus::Cancelled
+                            || cancel.is_cancelled()
+                        {
+                            "cancelled"
+                        } else {
+                            "error"
+                        };
+                    let fb_conv_id = state
+                        .db
+                        .lock()
+                        .ok()
+                        .and_then(|conn| repo::message::get(&conn, &assistant_message_id).ok())
+                        .map(|m| m.conversation_id);
+                    runtime::record_outbound_audit_db(
+                        state.db.as_ref(),
+                        &fb_destination,
+                        "model",
+                        req_bytes.saturating_add(fb_outcome.content.len() as u64),
+                        fb_audit_outcome,
+                        fb_conv_id.as_deref(),
+                        Some(&format!("{request_id}:fallback")),
+                    );
+                    if fb_outcome.status == crate::contract::MessageStatus::Done
+                        && fb_outcome.error.is_none()
+                    {
+                        if let Ok(conn) = state.db.lock() {
+                            let _ = conn.execute(
+                                "UPDATE messages SET model_id = ?1 WHERE id = ?2",
+                                rusqlite::params![fb_local_id, assistant_message_id],
+                            );
+                        }
+                    }
+                    fb_outcome
+                } else {
+                    outcome
+                }
             } else {
+                if !fb_ready {
+                    let fb_conv_id = state
+                        .db
+                        .lock()
+                        .ok()
+                        .and_then(|conn| repo::message::get(&conn, &assistant_message_id).ok())
+                        .map(|m| m.conversation_id);
+                    runtime::record_outbound_audit_db(
+                        state.db.as_ref(),
+                        &fb_destination,
+                        "model",
+                        0,
+                        "error",
+                        fb_conv_id.as_deref(),
+                        Some(&format!("{request_id}:fallback")),
+                    );
+                }
                 outcome
             }
         } else {
@@ -1801,5 +2082,56 @@ mod tests {
         assert!(!runtime::resolve_effective_tools(&conn, &*credentials, &registry, &supported_model.id).unwrap().available);
         repo::settings::set(&conn, runtime::TOOLS_ENABLED_SETTING, "false").unwrap();
         assert!(!runtime::resolve_effective_tools(&conn, &*credentials, &registry, &supported_model.id).unwrap().available);
+    }
+
+    #[test]
+    fn q02r5_b03_edit_resend_mention_helpers_verify_inject_and_replace_old_rows() {
+        let conn = crate::repo::test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-chat-b03-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = crate::projects::repo::create(&conn, "P1", None, None).unwrap();
+        let p2 = crate::projects::repo::create(&conn, "P2", None, None).unwrap();
+        let c1 = repo::conversation::create(&conn, "会话一").unwrap();
+        let c2 = repo::conversation::create(&conn, "会话二").unwrap();
+        conn.execute("UPDATE conversations SET project_id = ?1 WHERE id = ?2", rusqlite::params![&p1.id, &c1.id]).unwrap();
+        conn.execute("UPDATE conversations SET project_id = ?1 WHERE id = ?2", rusqlite::params![&p2.id, &c2.id]).unwrap();
+        let msg = repo::message::insert(
+            &conn,
+            &c1.id,
+            crate::contract::MessageRole::User,
+            "old",
+            crate::contract::MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+
+        // Invalid cross-conversation mention (no project) is rejected before any write.
+        let mut notes = Vec::new();
+        let bad = format!("hi @[其他](conversation:{})", c2.id);
+        assert!(verify_mentions_into_context_notes(&conn, &dir, &c1.id, &bad, &mut notes).is_err());
+        assert!(notes.is_empty());
+
+        // Valid same-conversation mention injects exact excerpt note.
+        let good = format!("hi @[本会话](conversation:{})", c1.id);
+        let verified = verify_mentions_into_context_notes(&conn, &dir, &c1.id, &good, &mut notes).unwrap();
+        assert_eq!(verified.len(), 1);
+        assert!(verified[0].valid);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("精确引用"));
+
+        // Persist once, then replace via edit-resend semantics: old rows are removed atomically.
+        persist_message_mentions(&conn, &c1.id, &msg.id, &verified, false).unwrap();
+        let count1: i64 = conn
+            .query_row("SELECT COUNT(*) FROM message_mentions WHERE message_id = ?1", [&msg.id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count1, 1);
+        persist_message_mentions(&conn, &c1.id, &msg.id, &verified, true).unwrap();
+        let count2: i64 = conn
+            .query_row("SELECT COUNT(*) FROM message_mentions WHERE message_id = ?1", [&msg.id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count2, 1, "edit-resend must replace old mentions instead of duplicating rows");
+        assert_eq!(resolve_chat_task_kind(Some("writing"), "代码", false), "writing");
+        assert_eq!(resolve_chat_task_kind(None, "写一段代码 ```fn main(){}```", false), "coding");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

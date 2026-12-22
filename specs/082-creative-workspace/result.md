@@ -953,3 +953,165 @@
   4. Microsoft PowerPoint / Excel 桌面端实开回读 `.pptx` / `.xlsx` 未执行（结构与 ZIP/XML 断言、Rust 导入回读测试已覆盖）。
   5. Q02R2-10 残留：历史 43 故事测试中仍有部分以 `createMockApi` 为入口（作为辅助回归保留）；若独立复审要求逐步替换全部历史 mock 入口，可继续迁移为前端组件/Store/Helper 或运行中 Tauri 集成测试。
 
+
+---
+
+## 阶段四（第 3 轮）：Q02 独立复审结果（Neon · 结论：返工）
+
+- **审查角色**：独立审查者（Neon，独立复审会话；与开发会话隔离，未调用 Codex）
+- **审查环境与仓库**：Windows PowerShell 7；工作树 `D:\Project\MuseCanvas-worktrees\kettu-musecanvas-codex-g-4e2641b9`，分支 `kettu/musecanvas-codex-google-antigravity`
+- **审查提交范围**：`b3f1109..38c1b9d`（含修复提交 `452e4f8`、`33c32bf`、`1531ef0`、`1ed5ad9`、`ec61b81` 与文档提交 `38c1b9d`；整体交付范围 `0302d52..38c1b9d`）
+- **最终判定**：**返工（Rework Required）** — 本轮在 A03 分支内容、A05 无 sanitize 包装、A06/E06 原生导出类型与 OOXML 必填件、B03 七类 `@`、C02 v1 锁定/rect、C03 SQL 列名与事务、C04 `setAttr`/脚本跳过、D05 基础 SSRF、F04 清理保留、F07 后端 `Custom` 类型等上取得实质进展；但独立逐行核查与实测仍确认多处 **P0 数据覆盖、严格离线绕过、隐私/跨会话泄漏与 100% 失效链路**，且 Q02R2-10 的 43 故事真实测试替换仍未执行，不能签收。
+
+---
+
+### 一、独立验证门禁与实测证据（本会话重跑）
+
+| 类别 | 命令 | 退出码 | 实测结果 |
+|---|---|---:|---|
+| 前端类型检查 | `bun run typecheck` | `0` | 严格 TypeScript 零错误 |
+| 设计令牌守卫 | `bun run check:tokens` | `0` | `134 files scanned, 193 tokens loaded` |
+| 前端生产构建 | `bun run build` | `0` | Vite `1514 modules transformed`，`built in 1.81s` |
+| 前端全量测试 | `bun test` | `0` | `494 pass / 0 fail / 7567 expect()`，89 文件 |
+| Rust 编译检查 | `cd src-tauri && cargo check --tests` | `0` | 0 errors / 0 warnings（`Finished dev profile in 1.88s`） |
+| Rust 全量测试 | `cd src-tauri && cargo test -- --test-threads=1` | `0` | lib `582 passed / 0 failed / 1 ignored`；集成 `4 + 2 + 4 + 3 passed` |
+| SQL/迁移静态预编译 | `bun:sqlite` 内存库执行 `0001–0030` 全部迁移并预编译源码中 806 条可解析 SQL 字符串 | `0` | 迁移无报错、`foreign_key_check=[]`；未复现上轮 `no such column` 类错误（余下仅动态 `{COLS}`/运行时 FTS 表片段） |
+| 只读主目录核对 | `git -C D:\Project\MuseCanvas status --short --branch` / `rev-parse --short HEAD` | `0` | `main...origin/main`，`HEAD=cfa7008`，工作区干净、零改动 |
+| 隔离原生冒烟 | 临时 `MUSECANVAS_DATA_DIR` 启动 `src-tauri\target\debug\musecanvas.exe` | `0` | `ALIVE=True DB_EXISTS=True`；已停止进程并删除临时目录 |
+| Kettu 浏览器冒烟 | `bun run dev -- --port 1439 --host 127.0.0.1` + `browser_navigate http://127.0.0.1:1439/?seed` | `0` | HTTP `200`、标题 `MuseCanvas`；主界面/侧栏回收站/智能筛选/上下文/并行比较/证据核查/截图/@引用/分支重答入口渲染；已终止 Vite，`1439` 端口关闭 |
+| 测试替换复核 | 统计 `tests/[A-F][0-9][0-9].test.ts` 与本轮改动文件 | `0` | **42/43 份故事测试仍含 `createMockApi`**；本轮仅改动 `A04/B04/C01/F07/ws5` 5 份测试（详见 Q02R3-13） |
+
+---
+
+### 二、全量 43 故事第 3 轮逐项结论
+
+> 统计：**通过 9 项**、**有条件通过 12 项**、**返工 22 项**（合计 43 项）。
+
+| 编号 | 结论 | 核心核对定位与阻塞摘要 |
+|---|---|---|
+| **A01** | **通过** | 会话选模/搜索隔离回归仍绿；未见新破坏。 |
+| **A02** | **通过** | 版本命名/清除/标星 UI 与 `set_version_meta` 刷新接通。 |
+| **A03** | **有条件通过** | 分支已传真实 `sourceDoc.content` 且后端校验类型/失败清文件；但多方案对比在切换基准后不清空/重算 `multiCompare`，仍显示旧基准（`version-compare-modal.tsx:119-135`）。 |
+| **A04** | **通过** | `ManagedHtmlArtifactPreview` 通过预览协议注册独立主题并重建 iframe，应用主题不变；辅助函数测试补充。 |
+| **A05** | **有条件通过** | 已改无 sanitize 的 `<svg><foreignObject>` 包装与分片/拒绝截断逻辑；但真实 WebView2 离屏 foreignObject 像素与 DOM 实测未在原生冒烟执行，A05 测试仍仅 mock。 |
+| **A06** | **返工** | **原生 PDF 导出忽略 `previewDigest` 与分页/路径校验**，接受任意 `pdfHtml`；版本变化后旧预览摘要在后端不失效（Q02R3-11）。 |
+| **A07** | **有条件通过** | 维持上轮条件通过：自动寻图仍只查项目资料，忽略会话附件/子目录/CSS `url()`。 |
+| **A08** | **通过** | 命令 ID 统一、绑定表驱动 App/桌面守卫、IME 守卫、冲突提示与撤销已接通。 |
+| **A09** | **有条件通过** | 收藏交集过滤与 `message_list_favorites` 已落地；但聊天窗收藏/取消收藏不通知侧栏，仅切换项目才刷新，不能即点即消失（Q02R3-12）。 |
+| **A10** | **有条件通过** | 导出走 `validate_export_directory`/`atomic_write_bytes` 并过滤 `deleted_at`，移动/标签 UI 补齐；跨项目移动仅 `window.confirm` 确认而非硬拒绝越权项，测试仍 mock。 |
+| **A11** | **通过** | 作品库/搜索过滤回收站、恢复重建索引、彻底删除刷新回收站均成立。 |
+| **A12** | **有条件通过** | `VA12` 物理双屏/OS 热键仍未实机验证；`App.tsx:295-305` 与 `artifact-panel.tsx:684` 在同一 Esc 上同时退出全屏/专注与面板展开，未做到逐层退出（Q02R3-12）。 |
+| **A13** | **有条件通过** | 维持上轮条件通过：画布仍强限 `560×320` 导致合成图降采样与坐标失配，缺真实屏幕框选覆盖层。 |
+| **B01** | **有条件通过** | 已真实渲染次栏 `ArtifactRenderer`；但窄屏仅 CSS 纵向堆叠而非单窗切换，标签只能按钮左右移、无拖拽重排（Q02R3-12）。 |
+| **B02** | **返工** | 切回原分支后新发言 `parent_message_id=NULL`，按时间成为隐藏变体子节点并从活动路径消失；取消分支重答仍插入空/错变体并切到它（Q02R3-03）。 |
+| **B03** | **返工** | 七类检索/真摘录/真实 `message_id` 已做；但 `mention_resolve_and_verify` 仍写入 `message_id=NULL` 孤儿行，未绑定来源快照对任意会话可见造成私密/跨项目泄漏（Q02R3-10）。 |
+| **B04** | **返工** | **P0 跨作品覆盖**：切换目标作品不清 `visualDiff`，应用时把旧预览内容写到新选中作品当前版本；切项目无 `key` 复旧状态（Q02R3-05）。 |
+| **B05** | **通过** | 模板列表/完整编辑器、空格占位符、JSON/HTML 转义、撞名唯一副本与导入导出闭环成立。 |
+| **B06** | **返工** | `trim_context` 固定项保护成立；但上下文计划用 `prefs.context_budget_tokens`、发送用模型预算导致拦截不一致，且被排除的附件资产仍被选入发送（Q02R3-10）。 |
+| **B07** | **返工** | 脱敏预览仍只含消息正文，遗漏实际发送的系统提示/项目指令/记忆/任务指令/附件摘录；临时模式草稿落入持久会话 draft 键、切会话不关闭、仍写 localStorage，临时发送丢弃 UI 已选附件/来源（Q02R3-04）。 |
+| **C01** | **返工** | v1 补丁/锁定/真实资源已修；但 `apply_visual_patch_with_assets` 只走 `root`，对 `schemaVersion:2`（`components`+`layout` refs）选区编辑返回 not found（Q02R3-09）。 |
+| **C02** | **返工** | v1 `rect/_lockedNodeIds` 校验与锁子节点已修；v2 节点操作找不到 `{"ref":...}` 叶节点，`duplicate` 未拦截锁定目标容器（Q02R3-09）。 |
+| **C03** | **返工** | SQL 列名/事务回滚已修；但区域批注提案目标为 `WholeDocument` 且默认 `proposedFragment=批注文本`：Markdown/HTML 接受后整篇被批注替换，Composition 因非法 JSON 无法创建；批量接受非 v2 版本丢来源绑定，reject 未限定 `artifact_id`（Q02R3-02）。 |
+| **C04** | **有条件通过** | script 体跳过、`setAttr` 替换、SVG 净化与 on* 拒绝已修；但解析/改写以首个 `>` 判标签结束，属性引号内含 `>` 会破坏文并漏检后置 `onmouseover`；前端 overlay nonce 用 `nonce===nonce` 自证且从未由面板传入（Q02R3-09）。 |
+| **D01** | **返工** | 429 缓冲与手选键保护已修；但发送链不传任务类型，仅按 `primary_id` 取字母序首个规则，未校验备选能力适配，备选流未带 OAuth 刷新回调（Q02R3-10）。 |
+| **D02** | **返工** | 后台适配器分支/取消/预算已改；但 `compare_run_start` 立即返回 running 后再无可查询命令/事件取回分支结果，综合只挡 cancelled，重放/并发可重复插入综合消息（Q02R3-10）。 |
+| **D03** | **返工** | 恢复/重试链路与 `prepare_resume` 修正已做；但仅跳过可选步（无 running 步）会把任务聚合为 `running`，随后 `prepare_resume` 必报“正在执行中，请勿重复继续”（Q02R3-10）。 |
+| **D04** | **返工** | 前端已传真实 `snapshotIds`；但证据定位/核查/绑定解析未按会话/项目作用域过滤，`binding_id_for_source` 取全局首个绑定，可读/改他会话来源（Q02R3-10）。 |
+| **D05** | **返工** | 静态 SSRF 变体/响应上限/真实 `bindingId` 已修；DNS 预检与实际连接二次解析存在 rebinding 窗口；刷新快照漏拷 `published_at` 等溯源列（Q02R3-10）。 |
+| **E01** | **返工** | 后端候选生成/入库/导出 PNG 闭环成立；但 `imageCommitCandidate` 返回的新作品被 `ArtifactPanel` 的 `onDocumentUpdated={() => onRetryLoad()}` 丢弃，UI 仍停在旧作品且列表/标签不刷新（Q02R3-08）。 |
+| **E02** | **有条件通过** | 前后对比状态提升到模块 Map，编辑后不丢；但能力查询用可编辑的生图模型输入而非作品 `modelId`，无前图时对比按钮仍可点并静默单图（Q02R3-08）。 |
+| **E03** | **返工** | 负数/XLSX 转义/受控单元格已修；但筛选值只用于透视/Python、不改变表格显示行；CSV 导入无异常处理；导入创建的新 Sheet 被面板回调丢弃，未选入列表（Q02R3-08）。 |
+| **E04** | **返工** | 绑定字段/真实重算/range 切片已做；但仅 `sheet_update_cells` 非事务地标 stale，通用 `artifact_update/revert` 不标 stale；重算先清 `stale=0` 再只回写 4 类图表且吞错；显式不存在工作表名静默回退首表（Q02R3-08）。 |
+| **E05** | **通过** | 主题变更不改页哈希/修订号、单页重做只动目标页、拖排备注随页与播放隐藏讲稿已接通。 |
+| **E06** | **有条件通过** | PPTX 补充 theme/master/clrMap/notesSlide/rels/标题 xfrm/fontMap ContentType，版本与覆盖参数已透传；真实 PowerPoint 实开回读未执行。 |
+| **F01** | **返工** | 画布框选内容已写入新会话真实草稿；但新会话绕过 store `createConversation/loadConversations/refreshProjects`，侧栏与项目详情不出现该会话，草稿键无法正常随会话刷新（Q02R3-12）。 |
+| **F02** | **返工** | 菱形/环路与全下游更新测试已过；但 UI 传 `${currentVersionId}-next` 假版本且后端不校验 `to_version` 存在/归属，多跳边统一钉到上游 `to_version`；更新边先于内容更新且无事务，失败无法保旧指针（Q02R3-07）。 |
+| **F03** | **返工** | 真实 `data_dir`、必填参数预检、两参数集独立结果已做；但检查点仅在整批成功后才落库，后续步骤失败/续跑失败会重跑已建产物的步骤造成重复写；工具授权复选框运行后不复位，后端仅信前端布尔（Q02R3-07）。 |
+| **F04** | **通过** | 清理预览/提交复核品牌与提及引用、保留最新可恢复备份校验已落地并有定向测试。 |
+| **F05** | **返工** | 多数父表已补齐；但提案表未迁移且批注 `proposal_id` 丢失、项目 `current_instruction_revision_id` 丢失导致活动指令为空，消息 blocks/tool_calls/usage、来源扩展元数据/anchor、已删会话状态、workflow_runs 丢失；未校验 bundle 引用但与 checksum 缺失的 blob；DB 提交后才依次 rename 文件无回滚（Q02R3-07）。 |
+| **F06** | **返工** | 离线取消/禁重定向/多处审计已加；但聊天后 `memory::learn` 延迟 450ms 的模型调用完全不受离线/取消/审计约束，综合阶段、抓取模型列表、来源刷新、工具检索/抓取、研究、MCP 与同步拉取缺审计或在途取消，同步拉取取消仍推进游标（Q02R3-01）。 |
+| **F07** | **返工** | Rust `Custom` 类型创建/读取/列表/raw 导出/卸载只读成立；声明式前端仍只把 JSON 打到 `<pre>`，注册 UI 固定 schema；校验器对 `theme/cardStyle/sections` 等任意嵌套结构与 `onload/iframe/srcdoc` 未做严格白名单（Q02R3-08）。 |
+| **F08** | **返工** | 主密钥保留（无配对密钥时）/私有品牌排除/加密拉取建新作品已做；但端点前缀校验可被 `http://localhost.evil.com`、`http://127.0.0.1@evil.com` 绕过明文发 Bearer，配对密钥可覆写既有主密钥，UI 无逐版本勾选且仅预览首项目，拉取重复建不同 ID 作品、取消丢对象仍推进游标、撤权不取消在途、409 不保留本地双版（Q02R3-06）。 |
+
+---
+
+### 三、第 3 轮独立审查阻塞缺口清单（Q02R3-01 至 Q02R3-13）
+
+#### P0/P1 · 数据覆盖、离线/隐私与核心流程
+
+1. **Q02R3-01（F06 严格离线仍有后台绕过 + 在线审计/在途取消覆盖不全）**
+   - **位置**：`commands/chat.rs:1522-1525`、`commands/memory.rs:139-152,180-203`、`commands/workspace_d.rs:443-482,644-682`、`commands/provider.rs:211-280`、`tools/web_search.rs:660-704`、`tools/web_fetch.rs:180-203`、`commands/research.rs:236-280`、`commands/mcp.rs:159-171`、`commands/sync.rs:598-604`、`commands/settings.rs:55-86`。
+   - **实测/核查**：普通聊天结束后后台 `memory::learn` 睡 450ms 再 `adapter.stream` 发真实模型请求，不查 DB/原子离线标志、未注册 `state.inflight`、不写审计；切离线不会取消该请求。`compare_run_synthesize` 使用游离 `CancellationToken::new()`；`fetch_models`、登录换 token、MCP connect、source refresh 等在途不可取消或完成后仍可继续；工具 `web.search/web.fetch`、research、MCP、source refresh、compare 分支/综合、同步 pull、`provider_fetch_models` 成功/失败均不写入 `outbound_audit_logs`；sync pull 遇取消返回空对象却在 `sync.rs:618-624` 继续推进游标，且 `?` 早退跳过 inflight 移除；多处 bytes 为估算值而非真实字节。
+   - **修复条件**：所有出站（含后台/工具/研究/MCP/同步/刷新/探测/比较）统一走可审计包装并在发请求前后检查 `ensure_outbound_allowed`；所有异步任务注册 `state.inflight` 并在离线/撤权时取消；离线切换中止拉取且不推进游标；记录脱敏主机、类别、真实收发字节与结果。
+
+2. **Q02R3-02（C03 区域批注提案整篇覆盖 + 批量接受丢绑定/拒绝越权）**
+   - **位置**：`commands/workspace_c.rs:208-236,393-435`、`repo/artifact.rs:1454-1465,2102-2104`、`features/artifact/artifact-panel.tsx:2382-2387`。
+   - **核查**：区域批注创建 `WholeDocument` 目标并把 `note`（或建议片段）当 `proposed_fragment`；接受后 `WholeArtifact` 直接用该文本替换整篇内容，Markdown/HTML 数据被批注文本覆盖；Composition 因片段非合法 Composition JSON 在 `proposal_create` 内校验失败无法提交。批量接受仅 Composition v2 自动复制来源绑定，其他类型新版本丢 `artifact_version_sources`；reject SQL 只按 `id+conversation_id` 未带 `artifact_id`。
+   - **修复条件**：批注应解析为真实节点/段落 target 或作为不直接覆盖全文的提案；接受/拒绝统一在原子事务内复制并重验证来源绑定并限定 `artifact_id`。
+
+3. **Q02R3-03（B02 新发言挂到隐藏分支 + 取消分支重答切走旧回复）**
+   - **位置**：`repo/message.rs:288-325`、`runtime.rs:1264-1280`、`commands/workspace_b.rs:101-225,285-345`、`provider/sse.rs:193-205`。
+   - **核查**：新消息均以 `parent_message_id=NULL` 插入，过滤算法把无 parent 消息接到时间顺序前一行；切回原回复后再发言会挂到隐藏变体后并从活动路径消失。分支重答取消时 SSE 以 `None` 结束，代码把空文本当结果插入 `Error` 变体并写入 branch selection，旧回复不再激活。
+   - **修复条件**：发送/重试/续聊时显式写入活动路径尾节点的 `parent_message_id`；分支重答结束后检查 `cancel.is_cancelled()`，取消不切换选择、不生成伪变体。
+
+4. **Q02R3-04（B07 预览与实际载荷不一致 + 临时会话状态泄漏/丢弃选材）**
+   - **位置**：`commands/workspace_b.rs:1483-1586`、`runtime.rs:130-165,1253-1262,1301-1337`、`features/chat/chat-pane.tsx:263-264,410-414,516-541,772-783,1465,2794`。
+   - **核查**：真实发送会加入项目/全局指令与记忆（system prompt）、上下文摘要、任务指令、时间注记与 @提及/附件摘录；预览只投影消息正文，上述内容既不展示也不脱敏。临时模式下输入仍写 `drafts[activeId]`（未发送草稿残留到普通会话），切会话/卸载不关闭临时会话，`muse-thinking:${activeId}:${modelId}` 仍写 localStorage；临时发送路径丢弃 UI 已选附件/来源，前端预览还带 mock 差异。
+   - **修复条件**：预览与发送共用同一请求构建（或从 `PreparedChat.request` 投影 system/messages/notes 并统一脱敏）；临时模式使用独立会话 draft key、切换/卸载时取消并关闭、禁用 localStorage 写入，并明确处理/展示附件与来源。
+
+5. **Q02R3-05（B04 品牌差异预览跨作品覆盖 P0 + 切项目残留）**
+   - **位置**：`features/projects/brand.tsx:156-182,193-237,330-346`、`features/projects/projects-view.tsx:1446-1451`。
+   - **核查**：`visualDiff` 仅由「预览」按钮基于当时 `selectedArtifactId` 生成，切换下拉框不清空；`handleApplyToArtifact` 读新选中作品当前版本却写入旧 `visualDiff.appliedContent`，可把作品 A 的品牌内容覆盖到作品 B。`ProjectBrandPanel` 未按 `projectId` 加 `key`，切项目仍保留旧项目选中作品/预览状态。
+   - **修复条件**：预览结果绑定 `(projectId, artifactId, versionId, 品牌参数)`，切换即清空；应用前重新读取并校验目标版本与差异生成时一致，不一致则拒绝并要求重预览；面板按项目重置。
+
+6. **Q02R3-06（F08 明文端点绕过/密钥覆写/无逐版本勾选/拉取幂等与取消）**
+   - **位置**：`commands/sync.rs:187-243,271-311,500-632,816-927`、`features/settings/sync.tsx:53-115`。
+   - **核查**：端点仅 `starts_with` 判断，`http://localhost.evil.com`、`http://127.0.0.1@evil.com` 通过校验并以明文发送 `paired_device_id` Bearer；提供 `pairing_secret` 时无条件覆写既有 `CRED_SYNC_KEY`，历史密文不可解；UI 预览固定首项目且 `selectedVersionIds=[]`，启用传 `null` 后后端把空当“全部当前版本”上传，且无法逐项目勾选版本/资源/画布，预览资产还含私有品牌资产；拉取新作品用新 ID、无远端映射，重连/多版本重复建作品；拉取取消/离线被当空对象并推进游标；`sync_disable_and_revoke` 不取消在途、吞凭据删除错误；409 仅回报 `kept_both` 不落实双版；缺字节/空 blob 仍建 confirmed 资产且不校验 SHA-256。
+   - **修复条件**：用 `url::Url` 严格校验（仅 loopback 允许 http，禁止 userinfo）；已有主密钥不覆写（改密需显式重加密/配对校验）；统一前后端逐项目勾选与预览/上传过滤；持久化远端对象/版本映射并事务化拉取；取消即中止且不推进游标；撤权取消 inflight 并传播凭据错误；实现 409 本地冲突副本与 blob 完整性校验。
+
+7. **Q02R3-07（F02/F03/F05 依赖更新假版本与非原子、流程检查点重复、迁移丢数据/非原子）**
+   - **位置**：`features/projects/projects-view.tsx:1483-1492`、`features/projects/impact.tsx:43-56`、`commands/workspace_f.rs:404-495,649-803,881-923`、`features/projects/workflow.tsx:23,49-67,144-147`、`backup/project_transfer.rs:21-62,151-173,579-606,884-927,1031-1044,1433-1490`。
+   - **核查**：F02 UI 把 `${currentVersionId}-next` 当目标版本，后端不验证 `to_version` 属于上游且多跳入边都钉到 `A` 的 `to_version`；先改边再写下游版本且无事务，写失败旧指针已被覆盖。F03 产物逐步创建但检查点整批后写，后续失败导致重跑重复写；授权复选框运行后不复位、后端只信客户端布尔。F05 未迁移 `artifact_edit_proposals`/`workflow_runs`，批注丢 `proposal_id`，项目丢 `current_instruction_revision_id`，消息丢 blocks/tool_calls/usage/error/model 引用，来源快照/绑定丢大量溯源列与 anchor，已删会话恢复成活动；bundle 引用的 blob 不在 checksum 映射时可静默产出空内容版本；`tx.commit()` 后才顺序 rename，失败留悬空引用。
+   - **修复条件**：F02 校验/创建真实源版本并按各上游实际新版本钉边，整批事务内先产物后边；F03 每步产物与检查点同事务落库，每轮强制重新授权并校验真实工具许可；F05 补齐提案/指令指针/消息完整字段/来源元数据/回收站状态/运行记录，校验所有引用 blob，落盘与 DB 提交用可补偿两阶段。
+
+8. **Q02R3-08（E04 图表绑定、E03/E01 新作品、F07 声明式、B01 窄屏等前端闭环）**
+   - **位置**：`commands/sheet.rs:348-352,579-595,762-1005`、`commands/artifact.rs`（通用更新路径）、`features/artifact/echarts-renderer.tsx:641-661`、`features/artifact/sheet.tsx:131-164,340-390`、`features/artifact/image.tsx:41-47,94-96,225-252`、`features/artifact/artifact-panel.tsx:2516-2533`、`features/artifact/artifact-renderer.tsx:883-896`、`commands/workspace_f.rs:1015-1081`、`library/library-view.tsx:121-139`、`artifact-panel.tsx:2473,2601-2632,1771-1783`。
+   - **核查**：E04 仅 `sheet_update_cells` 更新后另句标 stale（非事务），`artifact_update/revert` 不标 stale；重算先清 stale 再只回写 line/area/bar/stackedBar 且 `if let Ok` 吞错；`slice_workbook_by_range` 显式不存在表名静默退回首表；mock 未写 `datasetBindingId`/不标 stale。E03 筛选不改变显示行、CSV 导入无 catch；sheet import 与 image commit 返回新作品，但面板回调丢弃 doc 仅 `onRetryLoad`，新作品不选中不刷新。E02 能力按可编辑生图模型输入查询、`compareBefore` 无前图仍可点。F07 激活自定义类型只渲染 `<pre>{artifact.content}</pre>`，注册固定 schema，校验器对任意 `theme/cardStyle/sections` 与 `onload/iframe/srcdoc` 无严格白名单。B01 窄屏只 CSS 堆叠、无单窗切换，标签无拖拽。
+   - **修复条件**：stale 与源版本写入同事务并在所有写路径/触发器覆盖，重算全图表类型且失败回滚保 stale，显式表名缺失报错；导入/提交候选后按返回 doc 刷新列表并选中新 id；筛选应用到渲染行并捕错；F07 严格类型化声明式 schema 与安全卡片渲染；B01 增加窄屏单窗状态与拖拽排序。
+
+9. **Q02R3-09（C01/C02/C04 视觉编辑 v2 失效、解析器边界与覆盖层自证）**
+   - **位置**：`artifact_spec.rs:1191-1207`、`repo/component_chat.rs:133-228`、`artifact_preview.rs:512-589,717-759`、`features/artifact/artifact-renderer.tsx:728`、`artifact-panel.tsx:2516-2533`。
+   - **核查**：`apply_visual_patch_with_assets` 只遍历 `root`，`composer.rs` 规范化 v2 为 `components`+`layout` refs 后任何 patch 都 matched=0 not found；`apply_visual_node_ops` 在 `layout` 中按 `id` 找叶 `{"ref":uuid}` 失败，且 `duplicate` 不检查目标容器锁定。隔离源码编辑以首个 `>` 结束开标签，`<p title="a>b">` 被 setText 改坏并漏检后续 `onmouseover`；前端 `verifyOverlayMessageNonce(nonce, nonce)` 恒真且面板从未传入 `overlayNonce/selectedIsolatedNode/onSelectIsolatedNode`。
+   - **修复条件**：v2 通过 `composer::rendered`/组件池解析后修改 props/type/locks 并重新校验；duplicate 补锁定容器校验；隔离解析统一使用引号感知标签扫描器并在 inspect 阶段标记所有 `on*` 只读；移除自证校验或接入真实后端 nonce 状态与完整覆盖层 props。
+
+10. **Q02R3-10（B03/B06/D01–D05 隐私/作用域/执行链缺口）**
+    - **位置**：`commands/workspace_b.rs:403-449,915-930,953-960,1219-1222`、`runtime.rs:2064-2068`、`commands/chat.rs:488-497`、`commands/workspace_d.rs:864-876,934-969,1263-1286,1380-1389`、`runtime.rs:398-436`、`commands/chat.rs:1462-1490`、`commands/workspace_d.rs:576-723`、`repo/task_progress.rs:138-151,974-1002`。
+    - **核查**：B03 `mention_resolve_and_verify` 每次预校验插入 `message_id=NULL` 孤儿提及行；无绑定来源快照（含 research/刷新副本）对所有会话可见，记忆来源未校回收站/跨项目。B06 计划预算与发送预算来源不同，排除附件资产未从请求剔除。D01 未传任务类型、按字母序取首规则、未校验能力适配、备选无 OAuth 刷新回调；D02 后台比较结果无接口可取且综合缺幂等/在途守卫；D03 仅跳过步骤把任务聚合为 running 阻止 resume；D04 证据查询与绑定解析未按会话/项目作用域隔离；D05 DNS 预检与 reqwest 二次解析存在 rebinding，刷新快照漏拷 `published_at` 等列。
+    - **修复条件**：提及预校验改只读、来源按会话/项目/私密作用域判权；统一预算解析并把排除资产传入附件装配；D01 携带 taskKind 精确匹配规则/能力/刷新；D02 暴露分支结果查询/事件并加综合幂等锁；D03 仅真实执行步才 running；D04 所有证据查询绑定当前会话与具体消息/作品；D05 固定已验 IP 连接并保留 Host/SNI，刷新复制全部溯源列。
+
+11. **Q02R3-11（A06 PDF 后端不接受预览摘要校验）**
+    - **位置**：`commands/artifact.rs:541-616`（对比 `execute_export_with_bindings` `635-651`）、`features/artifact/export-dialog.tsx:252-254`、`features/artifact/artifact-panel.tsx:858-913`。
+    - **核查**：前端虽提交 `previewDigest`，`artifact_export_pdf` 完全不读 `input.preview_digest`/`preview_page_breaks`/`known_local_paths`，不重算 `inspect_export_preview` 摘要，任意/过期 `pdfHtml` 直接打印落盘；前端 `previewIsStale` 在 `exportPreview` 为空（版本刚变/预检未回）时为 false 仍可点确认。
+    - **修复条件**：`artifact_export_pdf` 必须先用当前版本、mode、pageBreaks、knownLocalPaths 重算摘要并与 `preview_digest` 严格比对（或服务端基于 doc/version 生成打印 HTML）；前端在预览未就绪或版本不匹配时禁用导出。
+
+12. **Q02R3-12（前端交互残余：F01/A09/A12/A03/E02）**
+    - **位置**：`features/projects/projects-view.tsx:1423-1441`、`features/sidebar/sidebar.tsx:111-146`、`features/chat/chat-pane.tsx:544-548`、`App.tsx:295-305`、`artifact-panel.tsx:684`、`version-compare-modal.tsx:119-135`、`image.tsx:41-47,232-252`。
+    - **核查**：F01 直接 `api.conversationCreate` 后仅 `updateDraftText`+`onOpenConversation`，不经 store 创建/刷新，侧栏与项目详情缺新会话；A09 收藏切换不派发事件刷新侧栏 `favoriteConversationIds`，收藏过滤不即时；A12 同一 Esc 同时触发 App 全屏/专注退出与面板展开收起；A03 多方案对比换基准不清旧结果；E02 对比按钮无前图仍可点、能力按可编辑生图模型查询。
+    - **修复条件**：F01 走 store 创建/移动并刷新列表与项目数据；A09 收藏后刷新收藏集合（事件/共享状态）；A12 用 `defaultPrevented`/模式门控保证逐层退出；A03 换基准清空/重算多方案结果；E02 能力按作品模型查询并在无前图时禁用对比。
+
+13. **Q02R3-13（Q02R2-10 未闭环：42/43 故事测试仍为 mock 入口，假绿/漂移仍在）**
+    - **位置**：`tests/[A-F][0-9][0-9].test.ts` 共 43 份；本轮仅改 `tests/A04.test.ts`、`B04.test.ts`、`C01.test.ts`、`F07.test.ts`、`ws5-appearance-settings.test.ts`；`src/lib/mock-workspace-082.ts`。
+    - **核查**：42 份故事测试仍调用 `createMockApi()`（A05/A06/B02/B03/B07/C03/D01–D05/E03/E04/F05/F08 等），上轮要求替换 32 份 mock-only 故事的整改未执行（本轮 43 份故事测试仅改动 A04/B04/C01/F07 4 份，且整体 42/43 仍含 `createMockApi`）；A05/A06 的预检/导出测试只测 mock，未能发现 Q02R3-11；B07 仅测 mock 脱敏，未覆盖真实 `chat_preview_redacted_request` 系统/附件/指令差异；mock 与 Rust 仍有漂移（图表绑定不写 `datasetBindingId`/不标 stale、脱敏预览不含历史、恢复回收站可落已删项目）；`result.md` 宣称“本轮全部 P0/P1 缺陷均已由真实…覆盖”与事实不符。
+    - **修复条件**：按上一轮要求逐份替换为真实组件/Store/Helper 或运行中 Tauri 集成/真实 SQLite 行为测试，保持 mock 仅作轻量 UI 夹具且与 Rust 契约一致；修复 Q02R3-01 至 Q02R3-12 时先写可复现失败的红测，再复跑全量门禁、浏览器/原生冒烟并再次提交独立 Neon 复审。
+
+---
+
+### 四、明确保留未验证项（不虚报）
+
+1. `VA12`：物理外接双显示器热插拔、跨应用物理 OS 快捷键唤醒最小化主窗口未在真机手工验证。
+2. macOS 专属路径（WKWebView 分片捕获、Keychain、Cmd 映射与全局热键）受 Windows 宿主限制未验证。
+3. 真实外部生产模型/OAuth/远端同步服务端未连接（遵守不外发真实数据原则；仅本地回环/加密与本地 SQLite 测试）。
+4. Microsoft PowerPoint / Excel 桌面端实开回读 `.pptx`/`.xlsx` 及 WebView2 原生 PDF/HTML 长图离屏像素未实际执行（仅结构/辅助函数与编译冒烟）。
+5. A05 的 `<svg><foreignObject>` 在 WebView2 下真实像素与多片拼接、A06 PDF 原生打印分页末行仍未在原生 UI 实测。
+
+

@@ -27,7 +27,7 @@ pub(super) fn lock_db(state: &AppState) -> AppResult<MutexGuard<'_, Connection>>
 }
 
 /// Parses `@[label](kind:id)` inline mentions from user message text (B03).
-fn parse_inline_mentions(content: &str) -> Vec<crate::contract::MentionReference> {
+pub(crate) fn parse_inline_mentions(content: &str) -> Vec<crate::contract::MentionReference> {
     let mut out = Vec::new();
     let mut cursor = 0usize;
     while let Some(rel) = content[cursor..].find("@[") {

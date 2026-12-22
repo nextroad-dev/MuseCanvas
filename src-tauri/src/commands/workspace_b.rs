@@ -168,7 +168,7 @@ pub(crate) fn filter_active_branch_history(
         let original = kids
             .iter()
             .copied()
-            .find(|&k| messages[k].parent_message_id.is_none());
+            .find(|&k| messages[k].variant_id.is_none());
         let variant_kids: Vec<usize> = kids
             .iter()
             .copied()
@@ -309,6 +309,24 @@ pub async fn chat_branch_retry(
         }
         if let Ok(mut map) = state.inflight.lock() {
             map.remove(&req_key);
+        }
+        if cancel.is_cancelled() {
+            if let Ok(mut map) = state.inflight.lock() {
+                map.remove(&req_key);
+            }
+            return Err(AppError::new(
+                crate::contract::ErrorKind::Network,
+                "分支重答已取消，未切换分支选择",
+            ));
+        }
+        if collected.trim().is_empty() {
+            if let Ok(mut map) = state.inflight.lock() {
+                map.remove(&req_key);
+            }
+            return Err(AppError::new(
+                crate::contract::ErrorKind::Provider,
+                "分支重答返回为空，未切换分支选择",
+            ));
         }
         collected
     };
@@ -1495,7 +1513,7 @@ pub fn chat_preview_redacted_request(
                 id: "ephemeral-draft".into(),
                 conversation_id: conversation_id.clone(),
                 role: MessageRole::User,
-                content: draft_content,
+                content: draft_content.clone(),
                 reasoning_content: None,
                 status: MessageStatus::Done,
                 model_id: None,
@@ -1558,7 +1576,7 @@ pub fn chat_preview_redacted_request(
                 id: "draft".into(),
                 conversation_id: conversation_id.clone(),
                 role: MessageRole::User,
-                content: draft_content,
+                content: draft_content.clone(),
                 reasoning_content: None,
                 status: MessageStatus::Done,
                 model_id: None,
@@ -1578,10 +1596,50 @@ pub fn chat_preview_redacted_request(
         }
         hist
     };
-    Ok(crate::runtime::build_redacted_request_preview(
+    let mut preview_system: Option<String> = None;
+    let mut preview_task_note: Vec<String> = Vec::new();
+    if !is_ephemeral {
+        let conn = lock_db(&state)?;
+        let (system, task) = crate::runtime::preview_system_and_task(
+            &conn,
+            &conversation_id,
+            &model_id,
+            &draft_content,
+        );
+        preview_system = system;
+        if let Some(t) = task {
+            preview_task_note.push(t);
+        }
+        // Include the same inline @mention excerpts that real send injects into user context notes.
+        let mentions = super::chat::parse_inline_mentions(&draft_content);
+        if !mentions.is_empty() {
+            if let Ok(checked) = mention_verify_only_inner(&conn, &state.data_dir, &conversation_id, mentions) {
+                for m in checked {
+                    if m.valid {
+                        if let Ok(excerpt) = mention_excerpt_for(
+                            &conn,
+                            &state.data_dir,
+                            &conversation_id,
+                            m.kind,
+                            &m.id,
+                            m.version_id.as_deref(),
+                        ) {
+                            preview_task_note.push(format!(
+                                "[精确引用 {:?} id={} version={:?} hash={} 摘录={}]",
+                                m.kind, m.id, m.version_id, m.excerpt_hash, excerpt
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(crate::runtime::build_redacted_request_preview_full(
         &conversation_id,
         &model_id,
         &messages,
+        preview_system.as_deref(),
+        &preview_task_note,
         is_ephemeral,
     ))
 }

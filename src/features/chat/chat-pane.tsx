@@ -260,7 +260,13 @@ export function ChatPane({
   focusRequestSeq = 0,
 }: ChatPaneProps = {}) {
   const activeId = useStore((s) => s.activeId)
-  const draftKey = activeId ?? NEW_DRAFT_KEY
+  const [ephemeralMode, setEphemeralMode] = useState(false)
+  const [ephemeralSessionId, setEphemeralSessionId] = useState<string | null>(null)
+  const [ephemeralMessages, setEphemeralMessages] = useState<Message[]>([])
+  const [ephemeralStreaming, setEphemeralStreaming] = useState(false)
+  const [ephemeralRequestId, setEphemeralRequestId] = useState<string | null>(null)
+  const ephemeralDraftKey = `__ephemeral__:${ephemeralSessionId ?? 'pending'}`
+  const draftKey = ephemeralMode ? ephemeralDraftKey : (activeId ?? NEW_DRAFT_KEY)
   const draft = useStore((s) => s.drafts[draftKey] ?? EMPTY_DRAFT)
   const pendingArtifactTarget = useStore((s) => s.pendingArtifactTarget)
   const scopedTarget = scopedPendingTarget(pendingArtifactTarget, activeId)
@@ -407,11 +413,6 @@ export function ChatPane({
   const [captureNotice, setCaptureNotice] = useState<string | null>(null)
   const [mentionQuery, setMentionQuery] = useState('')
   const [mentionResults, setMentionResults] = useState<Awaited<ReturnType<typeof api.mentionSearchCandidates>>>([])
-  const [ephemeralMode, setEphemeralMode] = useState(false)
-  const [ephemeralSessionId, setEphemeralSessionId] = useState<string | null>(null)
-  const [ephemeralMessages, setEphemeralMessages] = useState<Message[]>([])
-  const [ephemeralStreaming, setEphemeralStreaming] = useState(false)
-  const [ephemeralRequestId, setEphemeralRequestId] = useState<string | null>(null)
   const [redactedPreview, setRedactedPreview] = useState<Record<string, unknown> | null>(null)
   const [branchModelId, setBranchModelId] = useState<string>('')
   const [branchRequestId, setBranchRequestId] = useState<string | null>(null)
@@ -699,12 +700,16 @@ export function ChatPane({
       setThinkingOptionId(null)
       return
     }
+    if (ephemeralMode) {
+      setThinkingOptionId(null)
+      return
+    }
     try {
       setThinkingOptionId(localStorage.getItem(`muse-thinking:${activeId}:${modelId}`))
     } catch {
       setThinkingOptionId(null)
     }
-  }, [activeId, modelId])
+  }, [activeId, modelId, ephemeralMode])
 
   // If a previously saved thinking level is no longer valid after capability refresh, fall back to default and notify.
   useEffect(() => {
@@ -772,7 +777,7 @@ export function ChatPane({
   const updateThinkingOption = (id: string | null) => {
     setThinkingFallbackNotice(false)
     setThinkingOptionId(id)
-    if (!activeId || !modelId) return
+    if (!activeId || !modelId || ephemeralMode) return
     const key = `muse-thinking:${activeId}:${modelId}`
     try {
       if (id) localStorage.setItem(key, id)

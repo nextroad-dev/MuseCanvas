@@ -173,6 +173,28 @@ pub fn sync_preview_scope(
     })
 }
 
+fn validate_sync_endpoint(raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim();
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| AppError::invalid("同步端点 URL 格式无效"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AppError::invalid("同步端点禁止包含用户名或密码"));
+    }
+    if parsed.fragment().is_some() {
+        return Err(AppError::invalid("同步端点禁止包含片段标识"));
+    }
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let allowed = match parsed.scheme() {
+        "https" => !host.is_empty(),
+        "http" => host == "localhost" || host == "127.0.0.1" || host == "::1",
+        _ => false,
+    };
+    if !allowed {
+        return Err(AppError::invalid("跨设备同步端点必须使用 HTTPS（仅本机回环允许 HTTP）"));
+    }
+    Ok(trimmed.trim_end_matches('/').to_owned())
+}
+
 #[tauri::command]
 pub fn sync_enable(
     state: State<'_, AppState>,
@@ -184,26 +206,36 @@ pub fn sync_enable(
     include_board: Option<bool>,
     pairing_secret: Option<String>,
 ) -> AppResult<SyncConfig> {
-    let clean_ep = endpoint.trim();
-    if !clean_ep.starts_with("https://")
-        && !clean_ep.starts_with("http://127.0.0.1")
-        && !clean_ep.starts_with("http://localhost")
-    {
-        return Err(AppError::invalid("跨设备同步端点必须使用 HTTPS 协议"));
-    }
+    let clean_ep = validate_sync_endpoint(&endpoint)?;
     if paired_device_id.trim().is_empty() {
         return Err(AppError::invalid("启用跨设备同步前必须完成新设备配对"));
     }
     let conn = lock_db(&state)?;
     let now = repo::now_ms();
     repo::settings::set(&conn, KEY_SYNC_ENABLED, "true")?;
-    repo::settings::set(&conn, KEY_SYNC_ENDPOINT, clean_ep)?;
+    repo::settings::set(&conn, KEY_SYNC_ENDPOINT, &clean_ep)?;
     repo::settings::set(&conn, KEY_SYNC_DEVICE_ID, paired_device_id.trim())?;
     conn.execute("UPDATE sync_projects SET enabled = 0", [])?;
-    let selected_versions_json = serde_json::to_string(&selected_version_ids.unwrap_or_default())?;
+    let requested_versions = selected_version_ids.unwrap_or_default();
     let assets_flag = if include_assets.unwrap_or(true) { 1i64 } else { 0i64 };
     let board_flag = if include_board.unwrap_or(true) { 1i64 } else { 0i64 };
     for pid in &project_ids {
+        // Only versions that actually belong to this project may be synced; empty means none.
+        let mut version_stmt = conn.prepare(
+            "SELECT av.id FROM artifact_versions av
+             JOIN artifacts a ON a.id = av.artifact_id
+             JOIN conversations c ON c.id = a.conversation_id
+             WHERE c.project_id = ?1 AND c.deleted_at IS NULL",
+        )?;
+        let owned: std::collections::HashSet<String> = version_stmt
+            .query_map([pid], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let selected_for_project: Vec<String> = requested_versions
+            .iter()
+            .filter(|v| owned.contains(*v))
+            .cloned()
+            .collect();
+        let selected_versions_json = serde_json::to_string(&selected_for_project)?;
         conn.execute(
             "INSERT INTO sync_projects (project_id, enabled, selected_versions_json, include_assets, include_board, updated_at)
              VALUES (?1, 1, ?2, ?3, ?4, ?5)
@@ -223,21 +255,23 @@ pub fn sync_enable(
         .get(CRED_SYNC_KEY)?
         .map(|k| k.trim().to_owned())
         .filter(|k| !k.is_empty());
-    if let Some(secret) = pairing_secret
-        .map(|s| s.trim().to_owned())
-        .filter(|s| s.len() >= 12)
-    {
-        use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(secret.as_bytes());
-        let encoded_key = base64::engine::general_purpose::STANDARD.encode(digest.as_slice());
-        state.creds.set(CRED_SYNC_KEY, &encoded_key)?;
-    } else if existing_key.is_none() {
-        let rng = SystemRandom::new();
-        let mut key_raw = [0u8; 32];
-        rng.fill(&mut key_raw)
-            .map_err(|_| AppError::internal("同步主密钥生成失败"))?;
-        let encoded_key = base64::engine::general_purpose::STANDARD.encode(key_raw);
-        state.creds.set(CRED_SYNC_KEY, &encoded_key)?;
+    if existing_key.is_none() {
+        if let Some(secret) = pairing_secret
+            .map(|s| s.trim().to_owned())
+            .filter(|s| s.len() >= 12)
+        {
+            use sha2::{Digest, Sha256};
+            let digest = Sha256::digest(secret.as_bytes());
+            let encoded_key = base64::engine::general_purpose::STANDARD.encode(digest.as_slice());
+            state.creds.set(CRED_SYNC_KEY, &encoded_key)?;
+        } else {
+            let rng = SystemRandom::new();
+            let mut key_raw = [0u8; 32];
+            rng.fill(&mut key_raw)
+                .map_err(|_| AppError::internal("同步主密钥生成失败"))?;
+            let encoded_key = base64::engine::general_purpose::STANDARD.encode(key_raw);
+            state.creds.set(CRED_SYNC_KEY, &encoded_key)?;
+        }
     }
     load_sync_config(&conn)
 }
@@ -268,6 +302,7 @@ fn collect_encrypted_sync_envelopes(
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
+        let configured = proj_cfg.is_some();
         let (selected_versions_json, include_assets, include_board) =
             proj_cfg.unwrap_or_else(|| ("[]".into(), 1, 1));
         let selected_versions: Vec<String> =
@@ -302,11 +337,12 @@ fn collect_encrypted_sync_envelopes(
             })?
             .collect::<rusqlite::Result<_>>()?;
         for (artifact_id, version_id, kind, title, content, file_path, current_version_id) in rows {
-            if selected_versions.is_empty() {
-                if current_version_id.as_deref() != Some(version_id.as_str()) {
+            if configured {
+                if selected_versions.is_empty() || !selected_versions.contains(&version_id) {
                     continue;
                 }
-            } else if !selected_versions.contains(&version_id) {
+            } else if current_version_id.as_deref() != Some(version_id.as_str()) {
+                // Legacy unconfigured rows default to current versions only.
                 continue;
             }
             let resolved_content = if let Some(c) = content {

@@ -2383,7 +2383,7 @@ export function ArtifactPanel({
                             {
                               region: regionRect,
                               note: regionNote.trim(),
-                              proposedFragment: regionProposedFragment.trim() || regionNote.trim(),
+                              proposedFragment: regionProposedFragment.trim() || null,
                             },
                           ])
                           .then((created) => {

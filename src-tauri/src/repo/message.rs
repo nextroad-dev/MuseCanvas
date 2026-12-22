@@ -515,6 +515,14 @@ pub fn delete_many(conn: &Connection, ids: &[String]) -> AppResult<usize> {
 }
 
 /// Marks or unmarks a message as favorite (A09).
+pub fn set_parent_message_id(conn: &Connection, message_id: &str, parent_message_id: &str) -> AppResult<()> {
+    conn.execute(
+        "UPDATE messages SET parent_message_id = ?1 WHERE id = ?2",
+        params![parent_message_id, message_id],
+    )?;
+    Ok(())
+}
+
 pub fn set_favorite(conn: &Connection, message_id: &str, favorite: bool) -> AppResult<Message> {
     let n = conn.execute(
         "UPDATE messages SET favorite = ?1 WHERE id = ?2",

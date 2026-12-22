@@ -125,7 +125,7 @@ pub async fn learn(
     let Some(session) = lock_db(&state).ok().and_then(|c| smart::eligible(&c, &msg)) else {
         return;
     };
-    let lock = {
+    let _lock = {
         let Ok(mut locks) = LOCKS.lock() else { return };
         locks.retain(|_, v| v.strong_count() > 0);
         let lock = locks
@@ -135,36 +135,75 @@ pub async fn learn(
         locks.insert(session.clone(), Arc::downgrade(&lock));
         lock
     };
-    let _guard = lock.lock().await;
-    tokio::time::sleep(Duration::from_millis(450)).await;
-    let _cleanup = QueueCleanup(&state, &msg);
-    let Some(job) = lock_db(&state)
-        .ok()
-        .and_then(|c| smart::prepare(&c, &msg).ok())
-    else {
-        return;
+    let cancel = CancellationToken::new();
+    let inflight_key = format!("memory:{session}:{}", repo::new_id());
+    if let Ok(mut map) = state.inflight.lock() {
+        map.insert(inflight_key.clone(), cancel.clone());
+    }
+    let cleanup = |state: &AppState| {
+        if let Ok(mut map) = state.inflight.lock() {
+            map.remove(&inflight_key);
+        }
     };
-    if let Some(raw) = extract(
+    tokio::select! {
+        _ = cancel.cancelled() => { cleanup(&state); return; }
+        _ = tokio::time::sleep(Duration::from_millis(450)) => {}
+    }
+    let _cleanup = QueueCleanup(&state, &msg);
+    let job = {
+        let Ok(conn) = lock_db(&state) else { cleanup(&state); return; };
+        if crate::runtime::ensure_outbound_allowed(&conn, "memory.learn", "memory", Some(&session), Some(&inflight_key)).is_err() {
+            cleanup(&state);
+            return;
+        }
+        match smart::prepare(&conn, &msg) { Ok(j) => j, Err(_) => { cleanup(&state); return; } }
+    };
+    let audit_dest = job.model.as_deref().unwrap_or(&model).to_owned();
+    let input_bytes = job.input.len() as u64;
+    let outcome = extract_with_cancel(
         adapter.as_ref(),
-        job.model.as_deref().unwrap_or(&model),
+        &audit_dest,
         &job.input,
+        cancel.clone(),
     )
-    .await
-    {
-        if lock_db(&state)
-            .ok()
-            .and_then(|c| smart::apply(&c, &msg, job, &raw).ok())
-            == Some(true)
-        {
-            let _ = app.emit("memory-changed", session);
+    .await;
+    cleanup(&state);
+    if cancel.is_cancelled() {
+        crate::runtime::record_outbound_audit_db(state.db.as_ref(), &audit_dest, "memory", 0, "cancelled", Some(&session), Some(&inflight_key));
+        return;
+    }
+    match outcome {
+        Some(raw) => {
+            crate::runtime::record_outbound_audit_db(state.db.as_ref(), &audit_dest, "memory", input_bytes.saturating_add(raw.len() as u64), "allowed", Some(&session), Some(&inflight_key));
+            if lock_db(&state)
+                .ok()
+                .and_then(|c| smart::apply(&c, &msg, job, &raw).ok())
+                == Some(true)
+            {
+                let _ = app.emit("memory-changed", session);
+            }
+        }
+        None => {
+            crate::runtime::record_outbound_audit_db(state.db.as_ref(), &audit_dest, "memory", 0, "error", Some(&session), Some(&inflight_key));
         }
     }
 }
 
+#[allow(dead_code)]
+#[allow(dead_code)]
 pub(crate) async fn extract(
     adapter: &dyn ProviderAdapter,
     model: &str,
     input: &str,
+) -> Option<String> {
+    extract_with_cancel(adapter, model, input, CancellationToken::new()).await
+}
+
+pub(crate) async fn extract_with_cancel(
+    adapter: &dyn ProviderAdapter,
+    model: &str,
+    input: &str,
+    token: CancellationToken,
 ) -> Option<String> {
     let mut req = crate::runtime::build_request(model, &[]);
     req.system = Some(INSTRUCTION.into());
@@ -177,11 +216,16 @@ pub(crate) async fn extract(
         tool_call_name: None,
         images: vec![],
     });
-    let token = CancellationToken::new();
     let result = tokio::time::timeout(Duration::from_secs(35), async {
-        let mut stream = adapter.stream(req, token.clone()).await.ok()?;
+        let mut stream = tokio::select! {
+            _ = token.cancelled() => return None,
+            res = adapter.stream(req, token.clone()) => res.ok()?,
+        };
         let mut raw = String::new();
         while let Some(chunk) = stream.next().await {
+            if token.is_cancelled() {
+                return None;
+            }
             match chunk.ok()? {
                 StreamChunk::Delta(s) => {
                     raw.push_str(&s);

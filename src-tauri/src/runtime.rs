@@ -133,7 +133,42 @@ pub fn build_redacted_request_preview(
     messages: &[Message],
     ephemeral: bool,
 ) -> crate::contract::RedactedRequestPreview {
+    build_redacted_request_preview_full(conversation_id, model_id, messages, None, &[], ephemeral)
+}
+
+pub(crate) fn preview_system_and_task(
+    conn: &Connection,
+    conversation_id: &str,
+    model_id: &str,
+    user_query: &str,
+) -> (Option<String>, Option<String>) {
+    let conversation = match repo::conversation::get(conn, conversation_id) {
+        Ok(c) => c,
+        Err(_) => return (None, None),
+    };
+    let system = conversation_context_with_caches(conn, &conversation, model_id, user_query, None, None)
+        .ok()
+        .and_then(|v| v.0);
+    let task = repo::task_progress::build_active_task_runtime_directive(conn, conversation_id)
+        .ok()
+        .flatten();
+    (system, task)
+}
+
+pub fn build_redacted_request_preview_full(
+    conversation_id: &str,
+    model_id: &str,
+    messages: &[Message],
+    system: Option<&str>,
+    extra_notes: &[String],
+    ephemeral: bool,
+) -> crate::contract::RedactedRequestPreview {
     let mut redacted_segments = 0u32;
+    let clean_system = system.map(|raw| {
+        let (clean, count) = redact_sensitive_text(raw);
+        redacted_segments = redacted_segments.saturating_add(count);
+        clean
+    });
     let projected: Vec<Value> = messages
         .iter()
         .map(|m| {
@@ -147,10 +182,20 @@ pub fn build_redacted_request_preview(
             })
         })
         .collect();
+    let notes: Vec<String> = extra_notes
+        .iter()
+        .map(|raw| {
+            let (clean, count) = redact_sensitive_text(raw);
+            redacted_segments = redacted_segments.saturating_add(count);
+            clean
+        })
+        .collect();
     let payload = serde_json::json!({
         "modelId": model_id,
         "ephemeral": ephemeral,
+        "system": clean_system,
         "messages": projected,
+        "contextNotes": notes,
     });
     let estimated_bytes = serde_json::to_vec(&payload).map(|v| v.len() as u64).unwrap_or(0);
     crate::contract::RedactedRequestPreview {
@@ -1259,6 +1304,7 @@ pub fn begin_send_with_notes_and_clock(
             effective_tools_override,
             model_meta_cache,
         )?;
+    let active_tail_id: Option<String> = history.last().map(|m| m.id.clone());
     let first_exchange = !history.iter().any(|m| m.role == MessageRole::User);
 
     let user = repo::message::insert_with_sources(
@@ -1270,6 +1316,9 @@ pub fn begin_send_with_notes_and_clock(
         None,
         sources,
     )?;
+    if let Some(parent_id) = active_tail_id.as_deref() {
+        repo::message::set_parent_message_id(&tx, &user.id, parent_id)?;
+    }
     let assistant = repo::message::insert(
         &tx,
         conversation_id,
@@ -1278,6 +1327,7 @@ pub fn begin_send_with_notes_and_clock(
         MessageStatus::Streaming,
         Some(&target.model.id),
     )?;
+    repo::message::set_parent_message_id(&tx, &assistant.id, &user.id)?;
     if proj_rev_id.is_some() || proj_rev.is_some() {
         repo::message::set_project_instruction_ref(
             &tx,
@@ -1539,6 +1589,7 @@ pub fn begin_retry_with_caches_and_clock(
         MessageStatus::Streaming,
         Some(&target.model.id),
     )?;
+    repo::message::set_parent_message_id(&tx, &assistant.id, &user_message_id)?;
     if proj_rev_id.is_some() || proj_rev.is_some() {
         repo::message::set_project_instruction_ref(
             &tx,
@@ -1883,6 +1934,7 @@ pub fn begin_edit_resend_with_notes_and_clock(
         Some(&target.model.id),
         user_created_at,
     )?;
+    repo::message::set_parent_message_id(&tx, &assistant.id, &user_message_id)?;
     if proj_rev_id.is_some() || proj_rev.is_some() {
         repo::message::set_project_instruction_ref(
             &tx,

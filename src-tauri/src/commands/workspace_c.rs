@@ -10,6 +10,7 @@ use crate::contract::{
 };
 use crate::repo;
 use crate::AppState;
+use serde_json::Value;
 use base64::Engine as _;
 use rusqlite::{params, OptionalExtension};
 use tauri::State;
@@ -204,38 +205,47 @@ pub fn artifact_region_annotations_batch_inner(
             return Err(AppError::invalid("区域批注坐标或宽高不合法"));
         }
         let ann_id = repo::new_id();
-        // Every region annotation carries a concrete proposal fragment so it can be resolved later.
-        let proposed = item
+        // Region annotations never auto-generate a whole-document replacement proposal;
+        // only an explicit, non-empty replacement fragment creates a proposal.
+        let proposal_id = if let Some(proposed) = item
             .proposed_fragment
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(note);
-        let prop = repo::artifact::proposal_create(
-            &tx,
-            data_dir,
-            &ArtifactEditProposalCreateInput {
-                conversation_id: conversation_id.to_owned(),
-                artifact_id: artifact_id.to_owned(),
-                base_version_id: base_version_id.to_owned(),
-                target: ArtifactEditTarget {
-                    kind: ArtifactTargetKind::WholeDocument,
-                    node_id: None,
-                    start_line: None,
-                    end_line: None,
-                    paragraph_index: None,
-                    occurrence: None,
-                    heading_path: Vec::new(),
-                    preview_text: item.region.label.clone(),
+        {
+            if proposed == note {
+                return Err(AppError::invalid(
+                    "批注建议替换片段不能直接等同于批注说明，请明确填写局部替换内容",
+                ));
+            }
+            let prop = repo::artifact::proposal_create(
+                &tx,
+                data_dir,
+                &ArtifactEditProposalCreateInput {
+                    conversation_id: conversation_id.to_owned(),
+                    artifact_id: artifact_id.to_owned(),
+                    base_version_id: base_version_id.to_owned(),
+                    target: ArtifactEditTarget {
+                        kind: ArtifactTargetKind::WholeDocument,
+                        node_id: None,
+                        start_line: None,
+                        end_line: None,
+                        paragraph_index: None,
+                        occurrence: None,
+                        heading_path: Vec::new(),
+                        preview_text: item.region.label.clone(),
+                    },
+                    proposed_fragment: proposed.to_owned(),
+                    proposed_title: None,
+                    change_summary: Some(note.to_owned()),
+                    request_id: None,
+                    call_id: None,
                 },
-                proposed_fragment: proposed.to_owned(),
-                proposed_title: None,
-                change_summary: Some(note.to_owned()),
-                request_id: None,
-                call_id: None,
-            },
-        )?;
-        let proposal_id = Some(prop.id);
+            )?;
+            Some(prop.id)
+        } else {
+            None
+        };
         tx.execute(
             "INSERT INTO artifact_region_annotations
              (id, conversation_id, artifact_id, base_version_id, region_json, note, proposal_id, status, created_at)
@@ -416,6 +426,28 @@ pub(crate) fn artifact_proposal_resolve_batch_inner(
                             entry.proposal_id
                         )));
                     }
+                    // Preserve source bindings onto every accepted new version (not only Composition v2)
+                    // and revalidate binding references against the new content.
+                    let is_v2_comp = current.r#type == ArtifactType::Composition
+                        && serde_json::from_str::<Value>(&doc.content)
+                            .ok()
+                            .and_then(|v| v.get("schemaVersion").and_then(|s| s.as_u64()))
+                            == Some(2);
+                    if !is_v2_comp {
+                        crate::citations::binding::copy_bindings_to_version(
+                            &tx,
+                            &input.artifact_id,
+                            &working_version_id,
+                            &doc.version_id,
+                            None,
+                        )?;
+                    }
+                    crate::citations::binding::revalidate_version_bindings(
+                        &tx,
+                        &input.artifact_id,
+                        &doc.version_id,
+                        &doc.content,
+                    )?;
                     working_content = doc.content;
                     working_version_id = doc.version_id.clone();
                     applied_version_id = Some(doc.version_id);
@@ -424,8 +456,8 @@ pub(crate) fn artifact_proposal_resolve_batch_inner(
                 "reject" => {
                     let affected = tx.execute(
                         "UPDATE artifact_edit_proposals SET status = 'rejected', resolved_at = ?1
-                         WHERE id = ?2 AND conversation_id = ?3 AND status = 'pending'",
-                        params![repo::now_ms(), entry.proposal_id, input.conversation_id],
+                         WHERE id = ?2 AND conversation_id = ?3 AND artifact_id = ?4 AND status = 'pending'",
+                        params![repo::now_ms(), entry.proposal_id, input.conversation_id, input.artifact_id],
                     )?;
                     if affected == 0 {
                         return Err(AppError::invalid(format!(
@@ -856,16 +888,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(created.len(), 1);
-        let pid = created[0].proposal_id.clone().expect("annotation must create a proposal");
-        let (frag, summary): (String, String) = conn
-            .query_row(
-                "SELECT proposed_fragment, COALESCE(change_summary, '') FROM artifact_edit_proposals WHERE id = ?1",
-                [&pid],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(frag, "改为正式标题");
-        assert_eq!(summary, "改为正式标题");
+        assert!(created[0].proposal_id.is_none(), "annotation note alone must not create whole-doc proposal");
 
         // Stale base version must be rejected before writing anything.
         let stale = artifact_region_annotations_batch_inner(

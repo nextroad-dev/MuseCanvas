@@ -1543,6 +1543,12 @@ pub struct RedactedRequestPreview {
     pub redacted_preview: serde_json::Value,
     pub redacted_segments: u32,
     pub estimated_bytes: u64,
+    #[serde(default)]
+    pub blocked_reason: Option<String>,
+    #[serde(default)]
+    pub budget_tokens: Option<u32>,
+    #[serde(default)]
+    pub trimmed: bool,
 }
 
 // ---------------------------------------------------------------- C01-C04: Visual editing

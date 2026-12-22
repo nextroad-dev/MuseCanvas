@@ -1595,3 +1595,45 @@
 2. macOS 专属路径（WKWebView 分片捕获、Keychain、Cmd 映射、全局热键）未验证。
 3. 真实外部模型/OAuth/远端同步服务端未连接；本轮同步/出站验证仅本地 SQLite/回环 HTTP/mock；Kettu 浏览器由开发会话仅验证 `?seed`，本次独立审查未重做交互点击回归。
 4. PowerPoint/Excel 桌面端实开回读、WebView2 下 A05 `<foreignObject>` 像素与 A06 原生 PDF 打印分页未实测。
+
+---
+
+## 阶段七（第 6 轮修复）：Q02R6-01..09 修复记录（开发会话）
+
+- **仓库/分支**：`D:\Project\MuseCanvas-worktrees\kettu-musecanvas-codex-g-4e2641b9`，分支 `kettu/musecanvas-codex-google-antigravity`；起始 HEAD `31cb221`。主目录 `D:\Project\MuseCanvas` 保持只读未修改（`HEAD=cfa7008`）。
+- **本轮定位**：直接修复第 6 轮独立复审 Q02R6-01..09，并用真实 Rust/SQLite/回环 HTTP 及真实前端组件/Store/Helper 测试替换全部 story mock。
+
+### 一、修复落点
+
+1. **Q02R6-01 / D04**：`features/chat/chat-pane.tsx` 的 `EvidencePanel` scope 仅传 `conversationId`/`projectId`；`features/sources/evidence.tsx` 新增 `buildEvidenceLocateScope`，只发送 conversation/project/bindingId，不再混传 messageId/artifactId/versionId；`citations/binding.rs` 将显式 `bindingId` 设为会话内权威、无 bindingId 时 message 与 artifact/version 过滤按 OR 兼容；`workspace_d.rs::validate_evidence_entities` 对 binding 仅校验存在与所属会话、其余实体仍独立校验会话归属；新增 `q02r6_tests` 覆盖混合 scope、权威 binding、历史消息、跨会话与未绑定快照拒绝。
+2. **Q02R6-02 / F05**：`backup/project_transfer.rs` 碰撞导入对 messages `tool_calls_json`/`sources_json`/`edit_target_json`、`artifact_versions.edit_target_json`、`artifact_edit_proposals.target_json` 做 ID 重映射（含嵌套字符串与 `conversation:` 前缀），资产按 sha 复用时先预登记映射；`validate_bundle_blobs` 拒绝既无内联内容也无磁盘 blob 的版本、要求每个资产有 blob_key 且 SHA 匹配，并校验品牌/项目/消息/提及/来源引用的全部资产与 blob；导出前先解析 `project_brands.asset_ids_json` 加入资产引用集。新增碰撞 JSON 重映射、缺 blob 零写入与品牌独占资产碰撞往返回归。
+3. **Q02R6-03 / F08**：`commands/sync.rs` 拉取应用逐对象校验 `sync_projects.enabled=1` 与 `include_assets`/`include_board`/`selected_versions`，越界直接拒绝；`apply_pulled_sync_objects_in_tx` 与游标 upsert 纳入同一事务，失败回滚 DB 并清理本轮新写资产 blob（不动既有文件），成功原子提交；拉取创建/冲突分支使用事务内版本化写入；`sync_confirm_remote_delete` 校验返回回执的 objectId/projectId/deleted 元数据并要求项目在启用同步范围。新增 7 个 scope/回滚/原子提交/回执测试。
+4. **Q02R6-04 / D02**：`compare_run_get/list/cancel/synthesize` 归属校验要求非空 conversation 且与 run 一致、项目归属校验保留；补 null/空白/跨会话/跨项目测试。
+5. **Q02R6-05 / D01**：新增 `features/chat/task-kind.ts::classifyChatTaskKind`；`chat-pane` 临时会话与 `store.send`/`store.retry`/`store.editAndResendUserMessage` 全部显式传 taskKind；Rust `resolve_chat_task_kind` 改为 coding/analysis 线索优先，不再因 active artifact 强制 writing。补前后端分类与真实 store 传参测试。
+6. **Q02R6-06 / B07**：Rust `RedactedRequestPreview` 增加并序列化 `blockedReason`/`budgetTokens`/`trimmed`；预览预算阻断改为返回 Ok 预览携带原因并保留历史，裁剪时报告 `trimmed`；mock 对齐 blocked/trim/metadata；`chat-pane` 临时会话发送/事件回调/await 增加 generation + session 守卫，teardown 开始即失效旧回调。
+7. **Q02R6-07 / E03 + mock**：`sheet.tsx` 抽出 `executeSheetPython` 并把 Python 分析错误转为可展示提示与 busy 状态；mock `imageEditApply` 返回有效且不同的 `pngBase64`，图表重算补齐 scatter/radar/heatmap/范围切片/全部既有 kind，临时会话内存历史、来源格式化、trim/blocked 预览与 Rust 对齐；`mock-api.ts` 支持 taskKind 记录与临时会话发送/重试/编辑守卫。
+8. **Q02R6-08 / 测试**：`tests/q02r5-flow-ui.test.ts` 移除全部源码字符串断言并改为真实 helper/mock 行为断言；新增 `tests/q02r6-blockers.test.ts`（D04/D01/A06/E03 真实 helper/store 行为）与 `tests/q02r6-mock-parity.test.ts`（E02/E04/B07 mock 与 Rust 契约一致）；43 份 `tests/[A-F][0-9][0-9].test.ts` 全部改为真实前端组件/Store/Helper 测试，`createMockApi` 使用数 **42 → 0**。
+9. **Q02R6-09 / A06 + 其余**：`isExportPreviewFresh` 拒绝非字符串/空 digest；`provider.rs` probe 增加 cancel token `tokio::select!`；`overlay-portal.tsx`/`select.tsx` 增加 SSR/无 document/关闭态 portal 守卫。
+
+### 二、最终门禁实测
+
+| 类别 | 命令 | 退出码 | 实测结果 |
+|---|---|---:|---|
+| 前端类型检查 | `bun run typecheck` | `0` | `tsc` 零错误 |
+| 设计令牌 | `bun run check:tokens` | `0` | `142 files scanned, 193 tokens loaded` |
+| 前端构建 | `bun run build` | `0` | `tsc` + Vite 构建成功（`built in 1.04s`） |
+| 前端全量测试 | `bun test` | `0` | `556 pass / 0 fail / 8464 expect()`，96 个测试文件 |
+| 故事 mock 清理 | `rg "createMockApi" tests/[A-F][0-9][0-9].test.ts` | `-` | **0/43**（起始 42/43） |
+| Rust 检查 | `cd src-tauri && cargo check --tests` | `0` | 0 errors / 0 warnings |
+| Rust 全量测试 | `cd src-tauri && cargo test -- --test-threads=1` | `0` | lib `650 passed / 0 failed / 1 ignored`；集成 `4 + 2 + 4 + 3 passed`；无失败 |
+| SQL 预编译 | `bun:sqlite` 执行 `0001–0030` 迁移 + 预编译源码 SQL 字符串 | `0` | 30 迁移、`foreign_key_check=[]`；`checked=1076`，71 条运行时动态表/FTS/sync_remote_artifacts 片段跳过，其余 0 错误、无缺列错 |
+| 原生构建/冒烟 | `cd src-tauri && cargo build`；隔离临时 `MUSECANVAS_DATA_DIR` 启动最新 `musecanvas.exe` | `0` | 构建成功；`ALIVE=True DB_EXISTS=True`，已停止进程并清理临时目录 |
+| 只读主目录 | `git -C D:\Project\MuseCanvas status` / `rev-parse --short HEAD` | `0` | `HEAD=cfa7008`，工作区干净、零改动 |
+
+### 三、仍保留未验证项（不虚报）
+
+1. `VA12` 物理外接双屏热插拔与跨应用 OS 物理热键未真机实测。
+2. macOS 专属路径（WKWebView 分片捕获、Keychain、Cmd 映射、全局热键）未验证。
+3. 真实外部模型/OAuth/远端同步服务端未连接；本轮同步/出站验证仅本地 SQLite/回环 HTTP/mock；Kettu 浏览器未重做交互点击回归。
+4. PowerPoint/Excel 桌面端实开回读、WebView2 下 A05 `<foreignObject>` 像素与 A06 原生 PDF 打印分页未实测。
+5. 无 `AppState` 且未经过注册入口的孤立工具调用仍仅进程原子离线标志可阻断（无 DB 审计，生产启动已注册共享 DB）；远端删除回执在服务端不返回 objectId/projectId 元数据时按兼容模式仅校验 receiptId 非空且项目在启用 scope。

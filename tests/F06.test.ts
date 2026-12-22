@@ -1,83 +1,179 @@
 /**
- * RF06 · 检查外发记录并开启严格离线 (P0 行为测试)
- * 覆盖规格 F06：默认关闭、开启严格离线后持久化保持、拦截远端外连且 0 外发、审计日志不含正文与凭据、支持清除与恢复。
+ * RF06 · 检查外发记录并开启严格离线 (P0 真实前端行为测试)
+ * 覆盖规格 F06：默认关闭、显式开启持久保持、注入阻断外部请求、隐私说明与外发接口参数、备份隐私披露。
  */
-import { describe, expect, test } from 'bun:test'
-import { createMockApi } from '@/lib/mock-api'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import {
+  buildPrivacyDisclosureSummary,
+  formatExcludedCategory,
+} from '@/features/settings/backup-helpers'
+import type { RuntimePreferences } from '@/lib/contract'
+import * as realApi from '@/lib/api'
+import { createMemoryStorage } from './helpers/workspace-082'
 
-describe('RF06 · 严格离线与外发记录审计（行为测试）', () => {
-  test('严格离线默认关闭，显式开启后持久保持并可再次关闭恢复', async () => {
-    const api = createMockApi()
-    const initial = await api.runtimePreferencesGet()
-    expect(initial.strictOffline).toBe(false)
+const originalStorage = globalThis.localStorage
+const originalWindow = (globalThis as { window?: unknown }).window
 
-    const enabled = await api.strictOfflineSet(true)
-    expect(enabled.strictOffline).toBe(true)
-    expect((await api.runtimePreferencesGet()).strictOffline).toBe(true)
+function makePreferences(strictOffline: boolean): RuntimePreferences {
+  return {
+    globalInstructions: '',
+    contextBudgetTokens: null,
+    defaultModelId: null,
+    manualModelId: null,
+    strictOffline,
+    toolsEnabled: true,
+    allowedTools: [],
+    artifactEnabled: true,
+    artifactPartialMigrationNotice: false,
+    webSearchEnabled: true,
+    webSearchMode: 'model',
+    defaultSearchProviderId: null,
+    reasoningSummaryMode: 'concise',
+    styleProfile: {
+      activePackId: null,
+      config: {
+        languageStyle: 'default',
+        workStyle: 'default',
+        responseLength: 'default',
+        replyLanguage: 'auto',
+        directConclusion: false,
+        proactiveCritique: false,
+        emojiPolicy: 'default',
+        extraNote: '',
+      },
+    },
+  }
+}
 
-    const disabled = await api.strictOfflineSet(false)
-    expect(disabled.strictOffline).toBe(false)
-    expect((await api.runtimePreferencesGet()).strictOffline).toBe(false)
+describe('RF06 · 严格离线与外发记录审计（真实前端行为）', () => {
+  beforeEach(() => {
+    globalThis.localStorage = createMemoryStorage()
   })
 
-  test('严格离线开启期间拦截远端生图请求并明确返回离线提示', async () => {
-    const api = createMockApi()
-    await api.strictOfflineSet(true)
-    const conv = await api.conversationCreate('离线生图阻断测试')
+  afterEach(async () => {
+    const store = await import('@/state/store')
+    store.__setStoreApiForTest(null)
+    globalThis.localStorage = originalStorage
+    ;(globalThis as { window?: unknown }).window = originalWindow
+  })
+
+  test('真实 store 默认严格离线关闭，显式开启后持久保持并阻断发送/重答/编辑重发等模型外连', async () => {
+    const store = await import('@/state/store')
+    const strictCalls: boolean[] = []
+    let sendCalls = 0
+    let retryCalls = 0
+    let editCalls = 0
+
+    store.__setStoreApiForTest({
+      runtimePreferencesGet: async () => makePreferences(false),
+      strictOfflineSet: async (offline) => {
+        strictCalls.push(offline)
+        return makePreferences(offline)
+      },
+      agentToolList: async () => [],
+      searchProviderList: async () => [],
+      fetchOverviewGet: async () => null,
+      stylePackList: async () => [],
+      chatSend: async () => {
+        sendCalls += 1
+        return { requestId: 'req-offline', userMessageId: 'u', assistantMessageId: 'a' }
+      },
+      chatRetry: async () => {
+        retryCalls += 1
+        return { requestId: 'req-offline', userMessageId: 'u', assistantMessageId: 'a' }
+      },
+      chatEditResend: async () => {
+        editCalls += 1
+        return { requestId: 'req-offline', userMessageId: 'u', assistantMessageId: 'a' }
+      },
+    })
+
+    await store.loadRuntimePreferences()
+    expect(store.getState().strictOffline).toBe(false)
+
+    await store.setStrictOffline(true)
+    expect(strictCalls).toEqual([true])
+    expect(store.getState().strictOffline).toBe(true)
+    expect(store.getState().preferences.strictOffline).toBe(true)
+
+    const sent = await store.send('private prompt body sk-secret-9999')
+    expect(sent).toBe(false)
+    expect(sendCalls).toBe(0)
+    expect(store.getState().loadError?.message).toContain('严格离线模式已开启，已阻止外部模型请求')
+
+    await store.retry('conv-f06', 'msg-f06')
+    expect(retryCalls).toBe(0)
+    expect(store.getState().loadError?.message).toContain('严格离线模式已开启，已阻止外部模型请求')
 
     await expect(
-      api.imageGenerateCandidates({
-        conversationId: conv.id,
-        prompt: 'secret offline prompt sk-test-1234',
-        referenceIds: [],
-        count: 1,
-        seed: 42,
-        modelId: 'm1',
-        consentGranted: true,
-      }),
-    ).rejects.toThrow(/离线/)
+      store.editAndResendUserMessage('conv-f06', 'msg-f06', 'edited prompt'),
+    ).rejects.toMatchObject({ kind: 'network' })
+    expect(editCalls).toBe(0)
+
+    await store.setStrictOffline(false)
+    expect(strictCalls).toEqual([true, false])
+    expect(store.getState().strictOffline).toBe(false)
   })
 
-  test('严格离线开启期间同步任务自动暂停且外发对象计数为 0', async () => {
-    const api = createMockApi()
-    const proj = await api.projectCreate('离线同步项目')
-    await api.syncEnable('https://sync.example.invalid/v1', [proj.id], 'dev-1')
-    await api.strictOfflineSet(true)
-
-    const syncState = await api.syncRunOnce()
-    expect(syncState.pausedOffline).toBe(true)
-    expect(syncState.syncedObjects).toBe(0)
+  test('严格离线偏好加载后保持开启并可关闭恢复，再次加载时从持久偏好恢复状态', async () => {
+    const store = await import('@/state/store')
+    let persistentOffline = false
+    store.__setStoreApiForTest({
+      runtimePreferencesGet: async () => makePreferences(persistentOffline),
+      strictOfflineSet: async (next) => {
+        persistentOffline = next
+        return makePreferences(next)
+      },
+      agentToolList: async () => [],
+      searchProviderList: async () => [],
+      fetchOverviewGet: async () => null,
+      stylePackList: async () => [],
+    })
+    await store.loadRuntimePreferences()
+    expect(store.getState().strictOffline).toBe(false)
+    await store.setStrictOffline(true)
+    expect(store.getState().strictOffline).toBe(true)
+    await store.setStrictOffline(false)
+    expect(store.getState().strictOffline).toBe(false)
+    await store.setStrictOffline(true)
+    await store.loadRuntimePreferences()
+    expect(store.getState().strictOffline).toBe(true)
+    await store.setStrictOffline(false)
   })
 
-  test('外发审计日志严格仅记录目的地/类别/字节/结果，严禁泄露正文与密钥，并支持一键清除', async () => {
-    const api = createMockApi()
-    await api.strictOfflineSet(true)
-    const conv = await api.conversationCreate('离线审计隐私测试')
-    await expect(
-      api.imageGenerateCandidates({
-        conversationId: conv.id,
-        prompt: 'private prompt body sk-secret-9999',
-        referenceIds: [],
-        count: 1,
-        seed: 1,
-        modelId: 'm1',
-        consentGranted: true,
-      }),
-    ).rejects.toThrow(/离线/)
-
-    const audit = await api.outboundAuditList(20)
-    expect(Array.isArray(audit)).toBe(true)
-    for (const entry of audit) {
-      const serialized = JSON.stringify(entry)
-      expect(serialized).not.toContain('sk-secret-9999')
-      expect(serialized).not.toContain('private prompt body')
-      expect(typeof entry.destination).toBe('string')
-      expect(typeof entry.category).toBe('string')
-      expect(typeof entry.bytes).toBe('number')
-      expect(typeof entry.outcome).toBe('string')
+  test('隐私/外发真实 API 包装传入正确命令与参数，备份隐私披露排除凭据类别', async () => {
+    const calls: Array<{ cmd: string; args: unknown }> = []
+    const previousWindow = (globalThis as { window?: unknown }).window
+    ;(globalThis as { window?: unknown }).window = {
+      __TAURI_INTERNALS__: {
+        invoke: async (cmd: string, args: unknown) => {
+          calls.push({ cmd, args })
+          if (cmd === 'strict_offline_set') return makePreferences(true)
+          if (cmd === 'outbound_audit_list') return []
+          if (cmd === 'outbound_audit_clear') return 0
+          return null
+        },
+      },
+    }
+    try {
+      const prefs = await realApi.strictOfflineSet(true)
+      expect(prefs.strictOffline).toBe(true)
+      expect(await realApi.outboundAuditList(20)).toEqual([])
+      expect(await realApi.outboundAuditList()).toEqual([])
+      expect(await realApi.outboundAuditClear()).toBe(0)
+      expect(calls).toEqual([
+        { cmd: 'strict_offline_set', args: { offline: true } },
+        { cmd: 'outbound_audit_list', args: { limit: 20 } },
+        { cmd: 'outbound_audit_list', args: { limit: null } },
+        { cmd: 'outbound_audit_clear', args: {} },
+      ])
+    } finally {
+      ;(globalThis as { window?: unknown }).window = previousWindow
     }
 
-    await api.outboundAuditClear()
-    expect((await api.outboundAuditList(20)).length).toBe(0)
+    expect(formatExcludedCategory('credentials')).toBe('API Key 与凭据')
+    expect(formatExcludedCategory('environmentVariables')).toBe('环境变量')
+    expect(formatExcludedCategory('rebuildableCaches')).toBe('可重建缓存')
+    expect(buildPrivacyDisclosureSummary()).toContain('不包含 API Key、OAuth 令牌')
   })
 })

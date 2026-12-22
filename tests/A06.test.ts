@@ -3,12 +3,18 @@
  * 覆盖规格 A06：调整分页后 PDF 页数及末行与预览一致、列内联脚本/缺图/外链、版本变化使旧预览失效。
  */
 import { describe, expect, test } from 'bun:test'
-import { buildPaginatedPrintableHtml } from '@/features/artifact/export-client'
+import type { ArtifactExportPreview } from '@/lib/contract'
+import {
+  buildPaginatedPrintableHtml,
+  collectLocalAssetRefs,
+  sanitizeHtmlForCapture,
+} from '@/features/artifact/export-client'
 import {
   exportDialogSupportsMode,
   isExportPreviewFresh,
 } from '@/features/artifact/export-dialog'
-import { createMockApi } from '@/lib/mock-api'
+import { buildDefaultPdfHtml, requestFreshExportPreview } from '@/features/artifact/export-preview'
+import { sha256Hex } from '@/features/artifact/target-locator'
 import { MALICIOUS_HTML_FIXTURE } from './helpers/workspace-082'
 
 describe('RA06 · 真实导出预览、分页与脚本资源风险检查（行为测试）', () => {
@@ -52,50 +58,108 @@ describe('RA06 · 真实导出预览、分页与脚本资源风险检查（行�
     expect(slidesPdf.html).not.toContain('绝不出现在PDF的讲稿1')
   })
 
-  test('3) 预检准确识别内联脚本、缺失图片与外链风险，补齐已知本地路径后缺失清单清零', async () => {
-    const api = createMockApi()
-    const conv = await api.conversationCreate('A06 导出预检')
-    const v1 = await api.artifactCreate(conv.id, 'html', '风险页面', MALICIOUS_HTML_FIXTURE)
+  test('3) 预检准确识别内联脚本、外链与缺失图片，补齐已知本地路径后缺失清单清零', () => {
+    const localRefs = collectLocalAssetRefs(MALICIOUS_HTML_FIXTURE)
+    expect(localRefs).toEqual(['assets/logo.png', 'other/logo.png', 'missing/not-found.png'])
+    expect(localRefs.some((p) => p.includes('tracker.example.invalid'))).toBe(false)
 
-    const preview1 = await api.artifactExportPreview(conv.id, v1.id, 'safeStatic', v1.versionId, [1, 3], [])
-    expect(preview1.versionId).toBe(v1.versionId)
-    expect(preview1.hasInlineScripts).toBe(true)
-    expect(preview1.externalLinks.some((u) => u.includes('tracker.example.invalid'))).toBe(true)
-    expect(preview1.missingImages.some((p) => p.includes('missing/not-found.png'))).toBe(true)
-    expect(preview1.manifest.some((i) => i.kind === 'inlineScript')).toBe(true)
-    expect(preview1.manifest.some((i) => i.kind === 'externalLink')).toBe(true)
-    expect(preview1.manifest.some((i) => i.kind === 'missingImage')).toBe(true)
-    expect(preview1.pageBreaks).toEqual([1, 3])
-    expect(isExportPreviewFresh(preview1, v1.versionId)).toBe(true)
+    const clean = sanitizeHtmlForCapture(MALICIOUS_HTML_FIXTURE)
+    expect(clean).not.toContain('<script')
+    expect(clean).not.toContain('<link')
+    expect(clean).not.toContain('onload=')
+    expect(clean).toContain('Logo A')
+    expect(clean).toContain('溢出 20px 测试区域')
 
-    const previewResolved = await api.artifactExportPreview(
-      conv.id,
-      v1.id,
-      'safeStatic',
-      v1.versionId,
-      [1, 3],
-      ['missing/not-found.png', 'assets/logo.png', 'other/logo.png'],
+    // 离屏截图前同样剥离内联脚本、危险外链与事件属性，但保留资源引用以便缺失图片预检
+    const captured = sanitizeHtmlForCapture(
+      '<div onclick="steal()">ok</div><a href="javascript:alert(1)">x</a><iframe src="https://evil.invalid"></iframe><img src="missing/not-found.png" onerror="steal()">',
     )
-    expect(previewResolved.missingImages).toEqual([])
+    expect(captured).not.toContain('<script')
+    expect(captured).not.toContain('<iframe')
+    expect(captured).not.toContain('onclick')
+    expect(captured).not.toContain('onerror')
+    expect(captured).not.toContain('javascript:')
+    expect(captured).toContain('href="about:blank"')
+    expect(captured).toContain('missing/not-found.png')
+    expect(captured).toContain('ok')
+
+    const resolved = ['assets/logo.png', 'other/logo.png', 'missing/not-found.png']
+    expect(localRefs.filter((ref) => !resolved.includes(ref))).toEqual([])
   })
 
-  test('4) 版本变更后旧预览摘要自动失效（isExportPreviewFresh === false），新预览生成新 digest', async () => {
-    const api = createMockApi()
-    const conv = await api.conversationCreate('A06 版本失效')
-    const v1 = await api.artifactCreate(conv.id, 'html', '版本一', MALICIOUS_HTML_FIXTURE)
-    const p1 = await api.artifactExportPreview(conv.id, v1.id, 'pdf', v1.versionId, [1000], [], '<html><body>v1 print</body></html>')
-    await expect(
-      api.artifactExportPreview(conv.id, v1.id, 'pdf', v1.versionId, [1000], [], null),
-    ).rejects.toThrow()
+  test('4) 版本变更后旧预览摘要自动失效，真实 PDF HTML 摘要随版本变化且过期响应被拒绝', async () => {
+    const docV1 = {
+      id: 'art-1',
+      conversationId: 'conv-1',
+      versionId: 'v1',
+      type: 'html' as const,
+      title: '版本一',
+      content: MALICIOUS_HTML_FIXTURE,
+      versionNumber: 1,
+    }
+    const v1PdfHtml = await buildDefaultPdfHtml(docV1, [1000])
+    expect(v1PdfHtml).toContain('版本一')
+    expect(v1PdfHtml).not.toContain('<script')
 
-    const v2 = await api.artifactUpdate(v1.id, v1.versionId, '<main><h1>纯净页面</h1></main>', '纯净页面')
-    expect(isExportPreviewFresh(p1, v2.versionId)).toBe(false)
+    const p1: ArtifactExportPreview = {
+      artifactId: 'art-1',
+      versionId: 'v1',
+      mode: 'pdf',
+      pageBreaks: [1000],
+      pageCount: 2,
+      manifest: [{ kind: 'inlineScript', detail: '内联脚本', severity: 'high' }],
+      digest: `sha256:${await sha256Hex(v1PdfHtml)}`,
+      hasInlineScripts: false,
+      missingImages: [],
+      externalLinks: [],
+    }
+    expect(isExportPreviewFresh(p1, 'v1')).toBe(true)
 
-    const p2 = await api.artifactExportPreview(conv.id, v1.id, 'pdf', v2.versionId, [1000], [], '<html><body>v2 print</body></html>')
-    expect(isExportPreviewFresh(p2, v2.versionId)).toBe(true)
+    const docV2 = {
+      ...docV1,
+      versionId: 'v2',
+      versionNumber: 2,
+      title: '版本二',
+      content: '<main><h1>纯净页面</h1></main>',
+    }
+    expect(isExportPreviewFresh(p1, docV2.versionId)).toBe(false)
+
+    const v2PdfHtml = await buildDefaultPdfHtml(docV2, [1000])
+    expect(v2PdfHtml).toContain('纯净页面')
+    expect(v2PdfHtml).not.toBe(v1PdfHtml)
+    const p2: ArtifactExportPreview = {
+      ...p1,
+      versionId: 'v2',
+      digest: `sha256:${await sha256Hex(v2PdfHtml)}`,
+      hasInlineScripts: false,
+      manifest: [],
+    }
+    expect(isExportPreviewFresh(p2, docV2.versionId)).toBe(true)
     expect(p2.digest).not.toBe(p1.digest)
-    expect(p2.hasInlineScripts).toBe(false)
-    const p2Tampered = await api.artifactExportPreview(conv.id, v1.id, 'pdf', v2.versionId, [1000], [], '<html><body>tampered</body></html>')
-    expect(p2Tampered.digest).not.toBe(p2.digest)
+
+    const calls: unknown[][] = []
+    const staleClient = {
+      artifactExportPreview: async (...args: unknown[]) => {
+        calls.push(args)
+        return p1
+      },
+    }
+    await expect(requestFreshExportPreview(staleClient, docV2, 'pdf', [1000])).rejects.toThrow(/过期|版本/)
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toEqual([
+      'conv-1',
+      'art-1',
+      'pdf',
+      'v2',
+      [1000],
+      [],
+      v2PdfHtml,
+    ])
+
+    const freshClient = { artifactExportPreview: async () => p2 }
+    await expect(requestFreshExportPreview(freshClient, docV2, 'pdf', [1000])).resolves.toEqual(p2)
+
+    const blankDigestClient = { artifactExportPreview: async () => ({ ...p2, digest: '   ' }) }
+    await expect(requestFreshExportPreview(blankDigestClient, docV2, 'pdf', [1000])).rejects.toThrow(/过期|摘要/)
   })
 })

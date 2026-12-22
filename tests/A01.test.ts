@@ -4,7 +4,6 @@
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { Conversation, Message, Model, Provider } from '@/lib/contract'
-import { createMockApi } from '@/lib/mock-api'
 import {
   createMemoryStorage,
   makeTestConversation,
@@ -114,12 +113,14 @@ describe('RA01 · 会话选模与搜索隔离', () => {
     expect(effectiveModelId(state, legacyEmpty.id)).toBeNull()
   })
 
-  test('[RED gap] 手选甲再乙、回甲后新建取乙、禁用乙阻断发送、后端持久化 manualModelId/preferredModelId', async () => {
+  test('[RED gap] 手选甲再乙、回甲后新建取乙、禁用乙阻断发送、真实 store 持久化 manualModelId/preferredModelId', async () => {
     const store = await import('@/state/store')
     const convA = makeTestConversation({ id: 'conv-a', preferredModelId: null })
     const convB = makeTestConversation({ id: 'conv-b', preferredModelId: null })
     let createdIndex = 0
     let sendInvocations = 0
+    const preferredPersistCalls: Array<{ id: string; modelId: string | null }> = []
+    const manualPersistCalls: Array<string | null> = []
 
     store.__setStoreApiForTest({
       providerList: async () => [providerA, providerB],
@@ -130,6 +131,24 @@ describe('RA01 · 会话选模与搜索隔离', () => {
       taskProgressList: async () => [],
       conversationCreate: async (title) =>
         makeTestConversation({ id: `conv-new-${++createdIndex}`, title: title ?? '新会话', preferredModelId: null }),
+      conversationSetPreferredModel: async (conversationId, modelId) => {
+        preferredPersistCalls.push({ id: conversationId, modelId })
+        const base =
+          conversationId === convA.id
+            ? convA
+            : conversationId === convB.id
+              ? convB
+              : makeTestConversation({ id: conversationId })
+        return { ...base, preferredModelId: modelId }
+      },
+      runtimePreferencesUpdate: async (patch) => {
+        manualPersistCalls.push(patch.manualModelId ?? null)
+        const current = store.getState().preferences
+        return {
+          ...current,
+          manualModelId: patch.manualModelId ?? current.manualModelId ?? null,
+        }
+      },
       chatSend: async () => {
         sendInvocations += 1
         return { requestId: 'req-1', userMessageId: 'u-1', assistantMessageId: 'a-1' }
@@ -146,11 +165,21 @@ describe('RA01 · 会话选模与搜索隔离', () => {
     store.selectModel(modelB.id)
     store.selectConversation(convA.id)
     expect(store.getState().selectedModelId).toBe(modelB.id)
+    expect(globalThis.localStorage.getItem(`muse-model:${convA.id}`)).toBe(modelA.id)
+    expect(globalThis.localStorage.getItem(`muse-model:${convB.id}`)).toBe(modelB.id)
+    expect(globalThis.localStorage.getItem('muse-model')).toBe(modelB.id)
+    expect(manualPersistCalls).toEqual([modelA.id, modelB.id])
+    expect(preferredPersistCalls).toEqual([
+      { id: convA.id, modelId: modelA.id },
+      { id: convB.id, modelId: modelB.id },
+    ])
 
     // 新建会话应显式继承上次手选乙（持久化到新会话），而非依赖空消息隐式回退
     await store.newConversation()
     const newId = store.getState().activeId!
     expect(store.effectiveModelId(store.getState(), newId)).toBe(modelB.id)
+    expect(globalThis.localStorage.getItem(`muse-model:${newId}`)).toBe(modelB.id)
+    expect(preferredPersistCalls).toContainEqual({ id: newId, modelId: modelB.id })
 
     // 禁用乙后，新会话有效模型留空且必须阻止发送（sendInvocations 保持为 0）
     store.__setStoreApiForTest({
@@ -167,14 +196,25 @@ describe('RA01 · 会话选模与搜索隔离', () => {
     expect(sent).toBe(false)
     expect(sendInvocations).toBe(0)
 
-    // 行为持久化校验：runtimePreferences.manualModelId 与 conversationSetPreferredModel 真实往返
-    const mock = createMockApi()
-    const created = await mock.conversationCreate('持久化验证')
-    const updatedConv = await mock.conversationSetPreferredModel(created.id, modelB.id)
-    expect(updatedConv.preferredModelId).toBe(modelB.id)
-    const prefs = await mock.runtimePreferencesUpdate({ manualModelId: modelB.id })
-    expect(prefs.manualModelId).toBe(modelB.id)
-    const reloaded = await mock.runtimePreferencesGet()
-    expect(reloaded.manualModelId).toBe(modelB.id)
+    // 持久化与重启恢复校验：逐会话 localStorage 选择与后端 preferredModelId 均可在重启后恢复
+    const restartedA = { ...convA, preferredModelId: null }
+    const restartedB = { ...convB, preferredModelId: null }
+    const restartedFromBackend = makeTestConversation({
+      id: 'conv-restart-backend',
+      preferredModelId: modelB.id,
+    })
+    store.__setStoreApiForTest({
+      providerList: async () => [providerA, providerB],
+      modelList: async (pid) => (pid === providerA.id ? [modelA] : [modelB]),
+      conversationList: async () => [restartedA, restartedB, restartedFromBackend],
+      messageList: async () => [],
+      memoryProposalList: async () => [],
+      taskProgressList: async () => [],
+    })
+    await store.loadProviders()
+    await store.loadConversations()
+    expect(store.effectiveModelId(store.getState(), convA.id)).toBe(modelA.id)
+    expect(store.effectiveModelId(store.getState(), convB.id)).toBe(modelB.id)
+    expect(store.effectiveModelId(store.getState(), restartedFromBackend.id)).toBe(modelB.id)
   })
 })

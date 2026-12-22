@@ -22,10 +22,12 @@ describe('Q02R4 core frontend helpers (real behavior)', () => {
     expect(verifyOverlayMessageNonce('short', 'longer')).toBe(false)
   })
 
-  test('A06 preview freshness requires matching current version', () => {
-    const preview = { versionId: 'v1' } as Parameters<typeof isExportPreviewFresh>[0]
+  test('A06 preview freshness requires matching current version and a non-empty string digest', () => {
+    const preview = { versionId: 'v1', digest: 'sha256:abc' } as Parameters<typeof isExportPreviewFresh>[0]
     expect(isExportPreviewFresh(preview, 'v1')).toBe(true)
     expect(isExportPreviewFresh(preview, 'v2')).toBe(false)
+    expect(isExportPreviewFresh({ versionId: 'v1' } as Parameters<typeof isExportPreviewFresh>[0], 'v1')).toBe(false)
+    expect(isExportPreviewFresh({ versionId: 'v1', digest: '   ' } as Parameters<typeof isExportPreviewFresh>[0], 'v1')).toBe(false)
     expect(isExportPreviewFresh(null, 'v1')).toBe(false)
   })
 

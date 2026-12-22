@@ -1848,10 +1848,9 @@ pub(crate) fn chat_preview_redacted_request_inner(
     let budget =
         context_budget_for_model(&conn, &conversation_id, &model_id, Some(&state.model_meta_cache))?;
     let ctx_plan = build_context_plan_with_budget(&conn, &conversation_id, budget)?;
-    // Mirror real send: pinned over-budget plans are blocked before any request preview.
-    if let Some(reason) = ctx_plan.blocked_reason {
-        return Err(AppError::invalid(reason));
-    }
+    // Mirror real send: pinned over-budget plans block sending, but the preview still returns
+    // the redacted request plus blocked metadata so the UI can explain why sending is blocked.
+    let ctx_blocked_reason = ctx_plan.blocked_reason.clone();
     let pinned_set: std::collections::HashSet<String> =
         ctx_plan.pinned.iter().cloned().collect();
     let excluded_set: std::collections::HashSet<String> = ctx_plan.excluded.into_iter().collect();
@@ -1965,19 +1964,25 @@ pub(crate) fn chat_preview_redacted_request_inner(
         }
         hist.push(preview_draft_message(&conversation_id, &content, attached_sources));
     }
-    // Apply the same conservative context-budget trimming as real send (blocking when the
-    // current draft/pinned turns exceed the budget). Preview remains read-only.
-    crate::runtime::trim_preview_messages(
-        &mut hist,
-        if preview_system.trim().is_empty() {
-            None
-        } else {
-            Some(preview_system.as_str())
-        },
-        budget,
-        &pinned_set,
-    )?;
-    Ok(crate::runtime::build_redacted_request_preview_full(
+    // Apply the same conservative context-budget trimming as real send. Preview never errors
+    // on budget blocks: it reports blockedReason/trimmed metadata while keeping the built history.
+    let mut blocked_reason = ctx_blocked_reason;
+    let mut trimmed = false;
+    if blocked_reason.is_none() {
+        let trim_outcome = crate::runtime::trim_preview_messages(
+            &mut hist,
+            if preview_system.trim().is_empty() {
+                None
+            } else {
+                Some(preview_system.as_str())
+            },
+            budget,
+            &pinned_set,
+        );
+        blocked_reason = trim_outcome.blocked_reason;
+        trimmed = trim_outcome.trimmed;
+    }
+    Ok(crate::runtime::build_redacted_request_preview_full_with_meta(
         &conversation_id,
         &model_id,
         &hist,
@@ -1990,6 +1995,11 @@ pub(crate) fn chat_preview_redacted_request_inner(
         // contextNotes stays empty to avoid duplicate display.
         &[],
         false,
+        crate::runtime::PreviewMetadata {
+            blocked_reason,
+            budget_tokens: Some(budget),
+            trimmed,
+        },
     ))
 }
 
@@ -2716,6 +2726,13 @@ mod q02r4_workspace_b_tests {
         )
         .unwrap();
         assert!(eph_preview.ephemeral);
+        assert!(eph_preview.blocked_reason.is_none(), "ephemeral preview has no context budget block");
+        assert!(eph_preview.budget_tokens.is_none(), "ephemeral preview has no persisted budget");
+        assert!(!eph_preview.trimmed, "ephemeral preview is never budget-trimmed");
+        let eph_value = serde_json::to_value(&eph_preview).unwrap();
+        assert!(eph_value["blockedReason"].is_null());
+        assert!(eph_value["budgetTokens"].is_null());
+        assert_eq!(eph_value["trimmed"], false);
         let eph_json = eph_preview.redacted_preview.to_string();
         assert!(!eph_json.contains("sk-secret-1234567890"));
         assert_eq!(eph_preview.redacted_preview["messages"].as_array().unwrap().len(), 1);
@@ -2753,6 +2770,9 @@ mod q02r4_workspace_b_tests {
         let last_msg = preview.redacted_preview["messages"].as_array().unwrap().last().unwrap().clone();
         assert!(last_msg["content"].as_str().unwrap().contains("draft body"));
         assert_eq!(last_msg["sourceCount"], 1);
+        assert!(preview.blocked_reason.is_none());
+        assert!(preview.budget_tokens.is_some());
+        assert!(!preview.trimmed);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2864,8 +2884,29 @@ mod q02r4_workspace_b_tests {
             "blocked".into(),
             Some(false),
             None, None, None, None, None, None, None,
+        )
+        .expect("budget-blocked preview must still return redacted request metadata");
+        let blocked_reason = blocked
+            .blocked_reason
+            .as_deref()
+            .expect("blocked preview must explain why sending is blocked");
+        assert!(
+            blocked_reason.contains("固定") || blocked_reason.contains("预算"),
+            "unexpected blocked reason: {blocked_reason}"
         );
-        assert!(blocked.is_err(), "preview must respect context plan blocked_reason");
+        assert_eq!(blocked.budget_tokens, Some(model_budget));
+        assert!(!blocked.trimmed, "blocked preview must keep history untrimmed");
+        let blocked_value = serde_json::to_value(&blocked).unwrap();
+        assert!(blocked_value["blockedReason"].is_string());
+        assert_eq!(blocked_value["budgetTokens"], serde_json::json!(model_budget));
+        assert_eq!(blocked_value["trimmed"], false);
+        let blocked_last = blocked.redacted_preview["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .expect("blocked preview must retain the built draft message")
+            .clone();
+        assert_eq!(blocked_last["content"], "blocked");
         {
             let conn = state.db.lock().unwrap();
             conn.execute("DELETE FROM conversation_context_items WHERE conversation_id = ?1", [&conv.id]).unwrap();
@@ -2899,6 +2940,78 @@ mod q02r4_workspace_b_tests {
         assert!(token.is_cancelled());
         assert!(!is_ephemeral_session(&eph.id));
         assert_eq!(ephemeral_inflight_count(&eph.id), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn q02r6_b07_preview_reports_trimmed_metadata_when_older_turns_are_dropped() {
+        let conn = test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-q02r6-b07-trim-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let provider = repo::provider::create(
+            &conn,
+            &NewProvider {
+                name: "OpenAI".into(),
+                protocol: Protocol::OpenAiChat,
+                base_url: "https://api.openai.com/v1".into(),
+                preset_id: Some("openai".into()),
+                api_key: None,
+                auth_mode: None,
+            },
+        )
+        .unwrap();
+        let model = repo::model::add(&conn, &provider.id, "gpt-4o", "GPT-4o").unwrap();
+        let conv = repo::conversation::create(&conn, "B07-trim").unwrap();
+        let budget = 8192u32;
+        conn.execute(
+            "UPDATE conversations SET context_budget_tokens = ?1 WHERE id = ?2",
+            params![budget, &conv.id],
+        )
+        .unwrap();
+        let long_old_turn = "old context ".repeat(6000);
+        repo::message::insert(
+            &conn,
+            &conv.id,
+            MessageRole::User,
+            &long_old_turn,
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        repo::message::insert(
+            &conn,
+            &conv.id,
+            MessageRole::Assistant,
+            "old reply",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        let creds = Arc::new(InMemoryCredentialStore::new());
+        creds.set(&provider.id, "sk-test").unwrap();
+        let mut state = crate::AppState::new(conn, creds);
+        state.data_dir = dir.clone();
+
+        let preview = chat_preview_redacted_request_inner(
+            &state,
+            conv.id.clone(),
+            model.id.clone(),
+            "latest draft".into(),
+            Some(false),
+            None, None, None, None, None, None, None,
+        )
+        .unwrap();
+        assert!(preview.blocked_reason.is_none(), "trimmed preview must not be blocked");
+        assert_eq!(preview.budget_tokens, Some(budget));
+        assert!(preview.trimmed, "dropping an over-budget older turn must set trimmed=true");
+        let messages = preview.redacted_preview["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1, "older turn should be trimmed from preview history");
+        assert!(messages[0]["content"].as_str().unwrap().contains("latest draft"));
+        assert!(!messages[0]["content"].as_str().unwrap().contains("old context"));
+        let value = serde_json::to_value(&preview).unwrap();
+        assert!(value["blockedReason"].is_null());
+        assert_eq!(value["budgetTokens"], serde_json::json!(budget));
+        assert_eq!(value["trimmed"], true);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

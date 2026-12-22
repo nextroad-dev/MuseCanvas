@@ -180,24 +180,29 @@ fn validate_conversation_scope(
     conversation_id: &str,
     project_id: Option<&str>,
 ) -> AppResult<()> {
+    if conversation_id.trim().is_empty() {
+        return Err(AppError::invalid("会话标识不能为空"));
+    }
     validate_evidence_scope(conn, conversation_id, project_id)
 }
 
-/// Validates run ownership against an optional conversation/project scope. Run get/list/
+/// Validates run ownership against a conversation/project scope. Run get/list/
 /// cancel/synthesize all funnel through this guard so another conversation or project can
-/// never read, cancel, or synthesize a compare run it does not own.
+/// never read, cancel, or synthesize a compare run it does not own. A missing or blank
+/// conversation scope is always rejected instead of bypassing the ownership check.
 fn validate_compare_run_scope(
     conn: &Connection,
     run: &ParallelCompareRun,
     conversation_id: Option<&str>,
     project_id: Option<&str>,
 ) -> AppResult<()> {
-    if let Some(expected_conv) = conversation_id.map(str::trim).filter(|s| !s.is_empty()) {
-        if expected_conv != run.conversation_id {
-            return Err(AppError::not_found("并行比较不属于当前会话或项目"));
-        }
+    let Some(expected_conv) = conversation_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(AppError::invalid("并行比较必须限定当前会话"));
+    };
+    if expected_conv != run.conversation_id {
+        return Err(AppError::not_found("并行比较不属于当前会话或项目"));
     }
-    validate_conversation_scope(conn, &run.conversation_id, project_id)
+    validate_conversation_scope(conn, expected_conv, project_id)
 }
 
 fn release_compare_reservation(state: &AppState, compare_id: &str, terminal_status: Option<&str>) {
@@ -1154,6 +1159,7 @@ pub(crate) fn compare_run_cancel_inner(
     state: &AppState,
     compare_id: &str,
 ) -> AppResult<ParallelCompareRun> {
+    // Unscoped cancellation is always rejected by the ownership guard (missing conversation scope).
     compare_run_cancel_scoped_inner(state, compare_id, None, None)
 }
 
@@ -1402,6 +1408,9 @@ fn validate_evidence_entities(
         validate_evidence_entities(conn, conversation_id, None, None, Some(&aid), None)?;
     }
     if let Some(bid) = binding_id {
+        // An explicit binding is authoritative: verify the binding exists and belongs to the
+        // conversation, without requiring it to match any other supplied entity filter (those
+        // entities were already validated above against the same conversation).
         let msg_conv: Option<String> = conn
             .query_row(
                 "SELECT m.conversation_id
@@ -1412,53 +1421,25 @@ fn validate_evidence_entities(
                 |r| r.get(0),
             )
             .optional()?;
-        let art_row: Option<(String, String, String)> = conn
+        let art_conv: Option<String> = conn
             .query_row(
-                "SELECT a.conversation_id, avs.artifact_id, avs.version_id
+                "SELECT a.conversation_id
                  FROM artifact_version_sources avs
                  JOIN artifacts a ON a.id = avs.artifact_id
                  WHERE avs.id = ?1",
                 [bid],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| r.get(0),
             )
             .optional()?;
-        let (conv, binding_artifact, binding_version): (
-            String,
-            Option<String>,
-            Option<String>,
-        ) = match (msg_conv, art_row) {
-            (Some(c), _) => (c, None, None),
-            (None, Some((c, aid, vid))) => (c, Some(aid), Some(vid)),
+        let conv = match (msg_conv, art_conv) {
+            (Some(c), _) => c,
+            (None, Some(c)) => c,
             (None, None) => {
                 return Err(AppError::not_found("来源绑定不存在或无权访问"));
             }
         };
         if conv != conversation_id {
             return Err(AppError::not_found("来源绑定不属于当前会话"));
-        }
-        if let Some(mid) = message_id {
-            if let Some(msg) = repo::message::get(conn, mid).ok() {
-                let binding_conv: Option<String> = conn
-                    .query_row(
-                        "SELECT message_id FROM message_sources WHERE id = ?1",
-                        [bid],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()?;
-                if binding_conv.as_deref() != Some(msg.id.as_str()) {
-                    return Err(AppError::not_found("来源绑定不属于当前消息"));
-                }
-            }
-        }
-        if let Some(aid) = artifact_id {
-            if binding_artifact.as_deref() != Some(aid) {
-                return Err(AppError::not_found("来源绑定不属于当前作品"));
-            }
-        }
-        if let Some(vid) = version_id {
-            if binding_version.as_deref() != Some(vid) {
-                return Err(AppError::not_found("来源绑定不属于当前作品版本"));
-            }
         }
     }
     Ok(())
@@ -3274,5 +3255,462 @@ mod q02r5_d0x_tests {
         );
         // Binding was rebound to new_sid, so locating old snapshot with explicit binding must fail.
         assert!(located.is_err());
+    }
+}
+
+#[cfg(test)]
+mod q02r6_tests {
+    use super::*;
+    use crate::repo::test_conn;
+
+    fn insert_snapshot(conn: &Connection, id: &str, snippet: &str) {
+        conn.execute(
+            "INSERT INTO source_snapshots (id, kind, title, safe_url, retrieved_at, snippet, snippet_basis, supports_facts, created_at)
+             VALUES (?1, 'web', ?2, 'https://example.invalid/src', 100, ?3, 'searchSnippet', 1, 100)",
+            params![id, format!("Source {id}"), snippet],
+        )
+        .unwrap();
+    }
+
+    fn insert_message(conn: &Connection, conversation_id: &str, content: &str) -> String {
+        repo::message::insert(
+            conn,
+            conversation_id,
+            crate::contract::MessageRole::Assistant,
+            content,
+            crate::contract::MessageStatus::Done,
+            None,
+        )
+        .unwrap()
+        .id
+    }
+
+    fn insert_artifact_with_version(
+        conn: &Connection,
+        conversation_id: &str,
+        title: &str,
+    ) -> (String, String) {
+        let artifact_id = repo::new_id();
+        let version_id = repo::new_id();
+        let now = repo::now_ms();
+        conn.execute(
+            "INSERT INTO artifacts (id, conversation_id, type, title, current_version_id, created_at, updated_at)
+             VALUES (?1, ?2, 'markdown', ?3, NULL, ?4, ?4)",
+            params![&artifact_id, conversation_id, title, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO artifact_versions (id, artifact_id, source, content, created_at)
+             VALUES (?1, ?2, 'agent', 'body', ?3)",
+            params![&version_id, &artifact_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE artifacts SET current_version_id = ?1 WHERE id = ?2",
+            params![&version_id, &artifact_id],
+        )
+        .unwrap();
+        (artifact_id, version_id)
+    }
+
+    fn bind_message_source(
+        conn: &Connection,
+        message_id: &str,
+        snapshot_id: &str,
+        local_label: &str,
+    ) -> String {
+        let binding_id = repo::new_id();
+        conn.execute(
+            "INSERT INTO message_sources (id, message_id, source_id, local_label, label_group, position, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'manual', 0, 100)",
+            params![&binding_id, message_id, snapshot_id, local_label],
+        )
+        .unwrap();
+        binding_id
+    }
+
+    fn bind_artifact_source(
+        conn: &Connection,
+        artifact_id: &str,
+        version_id: &str,
+        snapshot_id: &str,
+        local_label: &str,
+    ) -> String {
+        let binding_id = repo::new_id();
+        conn.execute(
+            "INSERT INTO artifact_version_sources (id, artifact_id, version_id, source_id, local_label, label_group, position, verification_status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'manual', 0, 'verified', 100)",
+            params![&binding_id, artifact_id, version_id, snapshot_id, local_label],
+        )
+        .unwrap();
+        binding_id
+    }
+
+    #[test]
+    fn q02r6_01_locate_supports_combined_scope_and_authoritative_binding() {
+        let conn = test_conn();
+        let conv = repo::conversation::create(&conn, "d04-q02r6").unwrap();
+        let older_msg = insert_message(&conn, &conv.id, "older answer [A1]");
+        let latest_msg = insert_message(&conn, &conv.id, "latest answer [A1]");
+        let (artifact_a, version_a) =
+            insert_artifact_with_version(&conn, &conv.id, "Active Artifact");
+        let (artifact_b, version_b) =
+            insert_artifact_with_version(&conn, &conv.id, "Other Artifact");
+
+        let msg_snap = repo::new_id();
+        insert_snapshot(&conn, &msg_snap, "message bound quote");
+        let msg_binding = bind_message_source(&conn, &latest_msg, &msg_snap, "M1");
+
+        let art_snap = repo::new_id();
+        insert_snapshot(&conn, &art_snap, "artifact bound quote");
+        let art_binding =
+            bind_artifact_source(&conn, &artifact_a, &version_a, &art_snap, "A1");
+
+        // Combined latest messageId + active artifactId/versionId succeeds for either category.
+        let located_msg = evidence_locate_quote_inner(
+            &conn,
+            &msg_snap,
+            "message bound quote",
+            Some(&conv.id),
+            None,
+            None,
+            Some(&latest_msg),
+            Some(&artifact_a),
+            Some(&version_a),
+        )
+        .unwrap();
+        assert_eq!(located_msg.quote, "message bound quote");
+        let located_art = evidence_locate_quote_inner(
+            &conn,
+            &art_snap,
+            "artifact bound quote",
+            Some(&conv.id),
+            None,
+            None,
+            Some(&latest_msg),
+            Some(&artifact_a),
+            Some(&version_a),
+        )
+        .unwrap();
+        assert_eq!(located_art.quote, "artifact bound quote");
+
+        // Older message binding with a newer (latest) messageId succeeds once bindingId is supplied.
+        let older_snap = repo::new_id();
+        insert_snapshot(&conn, &older_snap, "older bound quote");
+        let older_binding = bind_message_source(&conn, &older_msg, &older_snap, "O1");
+        assert!(evidence_locate_quote_inner(
+            &conn,
+            &older_snap,
+            "older bound quote",
+            Some(&conv.id),
+            None,
+            Some(&older_binding),
+            Some(&latest_msg),
+            Some(&artifact_a),
+            Some(&version_a),
+        )
+        .is_ok());
+        // Without bindingId, latest message + active artifact filter does not match older binding.
+        assert!(evidence_locate_quote_inner(
+            &conn,
+            &older_snap,
+            "older bound quote",
+            Some(&conv.id),
+            None,
+            None,
+            Some(&latest_msg),
+            Some(&artifact_a),
+            Some(&version_a),
+        )
+        .is_err());
+
+        // BindingId is authoritative even with conflicting same-conversation entity filters.
+        assert!(evidence_locate_quote_inner(
+            &conn,
+            &msg_snap,
+            "message bound quote",
+            Some(&conv.id),
+            None,
+            Some(&msg_binding),
+            Some(&older_msg),
+            Some(&artifact_b),
+            Some(&version_b),
+        )
+        .is_ok());
+        assert!(evidence_locate_quote_inner(
+            &conn,
+            &art_snap,
+            "artifact bound quote",
+            Some(&conv.id),
+            None,
+            Some(&art_binding),
+            Some(&older_msg),
+            Some(&artifact_b),
+            Some(&version_b),
+        )
+        .is_ok());
+
+        // BindingId for a different snapshot still fails.
+        assert!(evidence_locate_quote_inner(
+            &conn,
+            &msg_snap,
+            "message bound quote",
+            Some(&conv.id),
+            None,
+            Some(&art_binding),
+            Some(&latest_msg),
+            Some(&artifact_a),
+            Some(&version_a),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn q02r6_01_locate_rejects_cross_conversation_and_unbound_with_entity_filter() {
+        let conn = test_conn();
+        let conv_a = repo::conversation::create(&conn, "conv-a").unwrap();
+        let conv_b = repo::conversation::create(&conn, "conv-b").unwrap();
+        let msg_a = insert_message(&conn, &conv_a.id, "a");
+        let msg_b = insert_message(&conn, &conv_b.id, "b");
+        let (art_a, ver_a) = insert_artifact_with_version(&conn, &conv_a.id, "Art A");
+        let (art_b, ver_b) = insert_artifact_with_version(&conn, &conv_b.id, "Art B");
+        let snap_b = repo::new_id();
+        insert_snapshot(&conn, &snap_b, "secret b quote");
+        let binding_msg_b = bind_message_source(&conn, &msg_b, &snap_b, "B1");
+        let binding_art_b = bind_artifact_source(&conn, &art_b, &ver_b, &snap_b, "B2");
+        let unbound = repo::new_id();
+        insert_snapshot(&conn, &unbound, "unbound quote");
+
+        // Cross-conversation message/artifact/version and binding are rejected.
+        assert!(evidence_locate_quote_inner(
+            &conn,
+            &snap_b,
+            "secret b quote",
+            Some(&conv_a.id),
+            None,
+            None,
+            Some(&msg_b),
+            None,
+            None,
+        )
+        .is_err());
+        assert!(evidence_locate_quote_inner(
+            &conn,
+            &snap_b,
+            "secret b quote",
+            Some(&conv_a.id),
+            None,
+            None,
+            Some(&msg_a),
+            Some(&art_b),
+            Some(&ver_b),
+        )
+        .is_err());
+        assert!(evidence_locate_quote_inner(
+            &conn,
+            &snap_b,
+            "secret b quote",
+            Some(&conv_a.id),
+            None,
+            Some(&binding_msg_b),
+            None,
+            None,
+            None,
+        )
+        .is_err());
+        assert!(evidence_locate_quote_inner(
+            &conn,
+            &snap_b,
+            "secret b quote",
+            Some(&conv_a.id),
+            None,
+            Some(&binding_art_b),
+            Some(&msg_a),
+            Some(&art_a),
+            Some(&ver_a),
+        )
+        .is_err());
+        // Cross-conversation snapshot with in-scope filters is rejected.
+        assert!(evidence_locate_quote_inner(
+            &conn,
+            &snap_b,
+            "secret b quote",
+            Some(&conv_a.id),
+            None,
+            None,
+            Some(&msg_a),
+            None,
+            None,
+        )
+        .is_err());
+        // Snapshot bound to conv B remains accessible inside conv B with combined scope.
+        assert!(evidence_locate_quote_inner(
+            &conn,
+            &snap_b,
+            "secret b quote",
+            Some(&conv_b.id),
+            None,
+            None,
+            Some(&msg_b),
+            Some(&art_b),
+            Some(&ver_b),
+        )
+        .is_ok());
+
+        // Unbound snapshot remains accessible without entity filters (legacy/manual), but an
+        // explicit entity filter must reject it.
+        assert!(evidence_locate_quote_inner(
+            &conn,
+            &unbound,
+            "unbound quote",
+            Some(&conv_a.id),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .is_ok());
+        assert!(evidence_locate_quote_inner(
+            &conn,
+            &unbound,
+            "unbound quote",
+            Some(&conv_a.id),
+            None,
+            None,
+            Some(&msg_a),
+            None,
+            None,
+        )
+        .is_err());
+        assert!(evidence_locate_quote_inner(
+            &conn,
+            &unbound,
+            "unbound quote",
+            Some(&conv_a.id),
+            None,
+            None,
+            None,
+            Some(&art_a),
+            Some(&ver_a),
+        )
+        .is_err());
+
+        // Artifact/version scope matches only its own artifact/version.
+        let snap_a = repo::new_id();
+        insert_snapshot(&conn, &snap_a, "artifact quote");
+        bind_artifact_source(&conn, &art_a, &ver_a, &snap_a, "A1");
+        assert!(evidence_locate_quote_inner(
+            &conn,
+            &snap_a,
+            "artifact quote",
+            Some(&conv_a.id),
+            None,
+            None,
+            Some(&msg_a),
+            Some(&art_a),
+            Some(&ver_a),
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn q02r6_04_compare_run_scope_rejects_missing_blank_and_cross_scope() {
+        use std::sync::Arc;
+        let state = crate::AppState::new(
+            test_conn(),
+            Arc::new(crate::contract::InMemoryCredentialStore::new()),
+        );
+        let (conv_a, conv_b, run_id) = {
+            let conn = state.db.lock().unwrap();
+            for pid in ["proj-a", "proj-b"] {
+                conn.execute(
+                    "INSERT INTO projects (id, name, description, icon, archived, created_at, updated_at)
+                     VALUES (?1, ?1, '', 'folder', 0, 1, 1)",
+                    [pid],
+                )
+                .unwrap();
+            }
+            let conv_a = repo::conversation::create(&conn, "A").unwrap();
+            let conv_b = repo::conversation::create(&conn, "B").unwrap();
+            conn.execute(
+                "UPDATE conversations SET project_id = 'proj-a' WHERE id = ?1",
+                [&conv_a.id],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE conversations SET project_id = 'proj-b' WHERE id = ?1",
+                [&conv_b.id],
+            )
+            .unwrap();
+            let run_id = repo::new_id();
+            conn.execute(
+                "INSERT INTO parallel_compare_runs (id, conversation_id, run_ids_json, budget_tokens, reserved_tokens, used_tokens, synthesis_id, status, branches_json, created_at, updated_at)
+                 VALUES (?1, ?2, '[\"r1\"]', 1000, 500, 100, NULL, 'running', '[]', 1, 1)",
+                params![&run_id, &conv_a.id],
+            )
+            .unwrap();
+            (conv_a.id, conv_b.id, run_id)
+        };
+
+        let is_scope_error = |e: AppError| {
+            matches!(e.kind, ErrorKind::Invalid | ErrorKind::NotFound)
+        };
+
+        {
+            let conn = state.db.lock().unwrap();
+            for bad in [None, Some(""), Some("   ")] {
+                let err = compare_run_get_scoped(&conn, &run_id, bad, None).unwrap_err();
+                assert!(is_scope_error(err));
+                let err =
+                    compare_run_get_scoped(&conn, &run_id, bad, Some("proj-a")).unwrap_err();
+                assert!(is_scope_error(err));
+                assert!(compare_run_list_scoped(&conn, bad.unwrap_or(""), None).is_err());
+            }
+            assert!(compare_run_list_scoped(&conn, "   ", None).is_err());
+            assert!(compare_run_list_scoped(&conn, &conv_a, Some("proj-b")).is_err());
+            assert!(compare_run_get_scoped(&conn, &run_id, Some(&conv_b), None).is_err());
+            assert!(compare_run_get_scoped(&conn, &run_id, Some(&conv_a), Some("proj-b")).is_err());
+            assert!(compare_run_get_scoped(&conn, &run_id, Some(&conv_a), Some("proj-a")).is_ok());
+            assert_eq!(
+                compare_run_list_scoped(&conn, &conv_a, Some("proj-a"))
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+
+        // Cancel rejects missing/blank/cross scope and must not mutate the run.
+        for bad in [None, Some(""), Some("   ")] {
+            assert!(compare_run_cancel_scoped_inner(&state, &run_id, bad, None).is_err());
+            assert!(
+                compare_run_cancel_scoped_inner(&state, &run_id, bad, Some("proj-a")).is_err()
+            );
+        }
+        assert!(
+            compare_run_cancel_scoped_inner(&state, &run_id, Some(&conv_b), None).is_err()
+        );
+        {
+            let conn = state.db.lock().unwrap();
+            let run = read_compare_run(&conn, &run_id).unwrap();
+            assert_eq!(run.status, "running");
+            assert_eq!(run.reserved, 500);
+        }
+
+        // Synthesize funnels through the same get guard before doing any synthesis work.
+        {
+            let conn = state.db.lock().unwrap();
+            for bad in [None, Some(""), Some("   ")] {
+                assert!(compare_run_get_scoped(&conn, &run_id, bad, None).is_err());
+            }
+            assert!(compare_run_get_scoped(&conn, &run_id, Some(&conv_b), None).is_err());
+            assert!(compare_run_get_scoped(&conn, &run_id, Some(&conv_a), Some("proj-b")).is_err());
+        }
+
+        // Valid scope still works for cancel.
+        let cancelled =
+            compare_run_cancel_scoped_inner(&state, &run_id, Some(&conv_a), Some("proj-a"))
+                .unwrap();
+        assert_eq!(cancelled.status, "cancelled");
     }
 }

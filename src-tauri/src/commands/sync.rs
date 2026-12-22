@@ -853,7 +853,9 @@ pub(crate) async fn sync_run_once_inner(state: &AppState) -> AppResult<SyncState
         }
     };
     let conn = lock_db(state)?;
-    if !pulled_objects.is_empty() {
+    let master_key = if pulled_objects.is_empty() {
+        None
+    } else {
         let key_b64 = state
             .creds
             .get(CRED_SYNC_KEY)?
@@ -861,17 +863,48 @@ pub(crate) async fn sync_run_once_inner(state: &AppState) -> AppResult<SyncState
         let key_bytes = base64::engine::general_purpose::STANDARD
             .decode(key_b64.trim())
             .map_err(|_| AppError::invalid("同步主密钥格式无效"))?;
-        let master_key = <[u8; 32]>::try_from(key_bytes.as_slice())
-            .map_err(|_| AppError::invalid("同步主密钥长度无效"))?;
-        apply_pulled_sync_objects(&conn, &state.data_dir, &master_key, &pulled_objects)?;
+        Some(
+            <[u8; 32]>::try_from(key_bytes.as_slice())
+                .map_err(|_| AppError::invalid("同步主密钥长度无效"))?,
+        )
+    };
+    // Apply pulled objects and advance the cursor in ONE transaction: a mid-apply failure
+    // rolls back every DB write, removes freshly staged asset blobs, and leaves the cursor
+    // untouched so the pull can be retried safely.
+    let mut staged_files = Vec::new();
+    let tx = conn.unchecked_transaction()?;
+    let apply_result: AppResult<()> = (|| {
+        if let Some(master_key) = master_key.as_ref() {
+            apply_pulled_sync_objects_in_tx(
+                &tx,
+                &state.data_dir,
+                master_key,
+                &pulled_objects,
+                &mut staged_files,
+            )?;
+        }
+        let now = repo::now_ms();
+        tx.execute(
+            "INSERT INTO sync_cursors (endpoint, cursor, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(endpoint) DO UPDATE SET cursor = excluded.cursor, updated_at = excluded.updated_at",
+            params![endpoint, next_cursor, now],
+        )?;
+        Ok(())
+    })();
+    match apply_result {
+        Ok(()) => {
+            if let Err(err) = tx.commit() {
+                cleanup_staged_sync_files(&staged_files);
+                return Err(err.into());
+            }
+        }
+        Err(err) => {
+            drop(tx);
+            cleanup_staged_sync_files(&staged_files);
+            return Err(err);
+        }
     }
-    let now = repo::now_ms();
-    conn.execute(
-        "INSERT INTO sync_cursors (endpoint, cursor, updated_at)
-         VALUES (?1, ?2, ?3)
-         ON CONFLICT(endpoint) DO UPDATE SET cursor = excluded.cursor, updated_at = excluded.updated_at",
-        params![endpoint, next_cursor, now],
-    )?;
 
     Ok(SyncState {
         cursor: next_cursor,
@@ -1017,13 +1050,286 @@ fn verify_sync_asset_sha(declared_sha: &str, bytes: &[u8]) -> AppResult<()> {
     Ok(())
 }
 
+fn cleanup_staged_sync_files(paths: &[std::path::PathBuf]) {
+    for path in paths {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+struct PulledSyncProjectScope {
+    selected_versions: Vec<String>,
+    include_assets: bool,
+    include_board: bool,
+}
+
+fn load_pulled_sync_project_scope(
+    conn: &Connection,
+    project_id: &str,
+) -> AppResult<Option<PulledSyncProjectScope>> {
+    let row: Option<(String, i64, i64)> = conn
+        .query_row(
+            "SELECT sp.selected_versions_json, sp.include_assets, sp.include_board
+             FROM sync_projects sp
+             JOIN projects p ON p.id = sp.project_id
+             WHERE sp.project_id = ?1 AND sp.enabled = 1",
+            [project_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((versions_json, include_assets, include_board)) = row else {
+        return Ok(None);
+    };
+    let selected_versions: Vec<String> = serde_json::from_str(&versions_json)
+        .map_err(|_| AppError::invalid("同步项目已选版本配置无效"))?;
+    Ok(Some(PulledSyncProjectScope {
+        selected_versions,
+        include_assets: include_assets != 0,
+        include_board: include_board != 0,
+    }))
+}
+
+/// Enforces that a pulled object targets an existing project explicitly opted into sync and
+/// that the object kind is covered by that project's configured sync scope.
+fn validate_pulled_sync_object_scope(
+    conn: &Connection,
+    project_id: &str,
+    kind: Option<&str>,
+) -> AppResult<()> {
+    let project_id = project_id.trim();
+    if project_id.is_empty() {
+        return Err(AppError::invalid("远端同步对象缺少项目标识"));
+    }
+    let scope = load_pulled_sync_project_scope(conn, project_id)?.ok_or_else(|| {
+        AppError::invalid(format!("远端同步对象所属项目未启用同步：{project_id}"))
+    })?;
+    match kind {
+        Some("asset") => {
+            if !scope.include_assets {
+                return Err(AppError::invalid(
+                    "远端同步资产超出同步范围：项目未启用资产同步",
+                ));
+            }
+        }
+        Some("board") => {
+            if !scope.include_board {
+                return Err(AppError::invalid(
+                    "远端同步画板超出同步范围：项目未启用画板同步",
+                ));
+            }
+        }
+        _ => {
+            if !scope
+                .selected_versions
+                .iter()
+                .any(|version_id| !version_id.trim().is_empty())
+            {
+                return Err(AppError::invalid(
+                    "远端同步作品超出同步范围：项目未选择任何同步版本",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+const SYNC_MAX_ARTIFACT_BYTES: usize = 2 * 1024 * 1024;
+const SYNC_MAX_TITLE_CHARS: usize = 256;
+
+fn sync_validate_artifact_title(raw: &str) -> AppResult<String> {
+    let title = raw.trim();
+    if title.is_empty() {
+        return Err(AppError::invalid("artifact title must not be empty"));
+    }
+    if title.chars().count() > SYNC_MAX_TITLE_CHARS {
+        return Err(AppError::invalid("artifact title exceeds 256 characters"));
+    }
+    Ok(title.to_owned())
+}
+
+fn sync_validate_artifact_content(
+    artifact_type: crate::contract::ArtifactType,
+    content: &str,
+) -> AppResult<()> {
+    if content.len() > SYNC_MAX_ARTIFACT_BYTES {
+        return Err(AppError::invalid("artifact content exceeds 2 MiB"));
+    }
+    match artifact_type {
+        crate::contract::ArtifactType::Chart => {
+            crate::artifact_spec::validate_chart_json(content)
+        }
+        crate::contract::ArtifactType::Composition => {
+            crate::artifact_spec::validate_composition_json(content)
+        }
+        crate::contract::ArtifactType::Custom(_) => {
+            if content.len() > crate::artifact_spec::MAX_ARTIFACT_SPEC_BYTES {
+                return Err(AppError::invalid("custom artifact content exceeds 2 MiB"));
+            }
+            let value: serde_json::Value = serde_json::from_str(content).map_err(|e| {
+                AppError::invalid(format!("custom artifact content must be valid JSON: {e}"))
+            })?;
+            if !value.is_object() {
+                return Err(AppError::invalid(
+                    "custom artifact content must be a JSON object",
+                ));
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Transaction-aware artifact creation used by pulled sync materialization.
+/// `repo::artifact::create` opens its own `unchecked_transaction`, which cannot nest inside the
+/// pull transaction, so the same rows are written directly on the caller's connection. Content is
+/// stored inline (valid for all artifact sizes up to the 2 MiB validation limit), avoiding extra
+/// untracked disk files.
+fn sync_create_artifact_in_tx(
+    conn: &Connection,
+    conversation_id: &str,
+    artifact_type: crate::contract::ArtifactType,
+    title: &str,
+    content: &str,
+    source: &str,
+) -> AppResult<(String, String)> {
+    if !matches!(source, "agent" | "user") {
+        return Err(AppError::invalid("artifact source must be agent or user"));
+    }
+    let title = sync_validate_artifact_title(title)?;
+    sync_validate_artifact_content(artifact_type, content)?;
+    repo::conversation::get(conn, conversation_id)?;
+    let artifact_id = repo::new_id();
+    let version_id = repo::new_id();
+    let created_at = repo::now_ms();
+    let sha256 = repo::artifact::hash_bytes(content.as_bytes());
+    conn.execute(
+        "INSERT INTO artifacts (id, conversation_id, type, title, current_version_id, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?5)",
+        params![
+            artifact_id,
+            conversation_id,
+            artifact_type.as_str(),
+            title,
+            created_at
+        ],
+    )?;
+    conn.execute(
+        "INSERT INTO artifact_versions
+         (id, artifact_id, parent_id, source, message_id, language, content, file_path, sha256,
+          title, change_summary, reverted_from_version_id, label, milestone, branch_id, created_at)
+         VALUES (?1, ?2, NULL, ?3, NULL, NULL, ?4, NULL, ?5, ?6, NULL, NULL, NULL, 0, NULL, ?7)",
+        params![version_id, artifact_id, source, content, sha256, title, created_at],
+    )?;
+    conn.execute(
+        "UPDATE artifacts SET current_version_id = ?1 WHERE id = ?2",
+        params![version_id, artifact_id],
+    )?;
+    Ok((artifact_id, version_id))
+}
+
+/// Transaction-aware conflict branch creation mirroring `repo::artifact::create_branch` (which
+/// also opens its own non-nestable transaction).
+fn sync_create_artifact_branch_in_tx(
+    conn: &Connection,
+    data_dir: &std::path::Path,
+    conversation_id: &str,
+    artifact_id: &str,
+    from_version_id: &str,
+    branch_label: Option<&str>,
+    content: &str,
+    source: &str,
+) -> AppResult<(String, String)> {
+    if !matches!(source, "agent" | "user") {
+        return Err(AppError::invalid("artifact source must be agent or user"));
+    }
+    let base_doc = repo::artifact::read_scoped(
+        conn,
+        data_dir,
+        conversation_id,
+        artifact_id,
+        Some(from_version_id),
+    )?;
+    sync_validate_artifact_content(base_doc.r#type, content)?;
+    let new_ver_id = repo::new_id();
+    let branch_id = repo::new_id();
+    let now = repo::now_ms();
+    let effective_title = sync_validate_artifact_title(&base_doc.title)?;
+    let clean_label: Option<String> = branch_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(120).collect());
+    let summary = clean_label
+        .as_deref()
+        .map(|lbl| format!("从 v{} 分支：{lbl}", base_doc.version_number))
+        .unwrap_or_else(|| format!("从 v{} 派生新方案", base_doc.version_number));
+    let sha256 = repo::artifact::hash_bytes(content.as_bytes());
+    conn.execute(
+        "INSERT INTO artifact_versions
+         (id, artifact_id, parent_id, source, message_id, language, content, file_path, sha256,
+          title, change_summary, reverted_from_version_id, label, milestone, branch_id, created_at)
+         VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, NULL, ?7, ?8, ?9, NULL, ?10, 0, ?11, ?12)",
+        params![
+            new_ver_id,
+            artifact_id,
+            from_version_id,
+            source,
+            base_doc.language,
+            content,
+            sha256,
+            effective_title,
+            summary,
+            clean_label,
+            branch_id,
+            now
+        ],
+    )?;
+    conn.execute(
+        "UPDATE artifacts SET updated_at = ?1 WHERE id = ?2",
+        params![now, artifact_id],
+    )?;
+    Ok((artifact_id.to_owned(), new_ver_id))
+}
+
 /// Decrypts pulled encrypted sync objects and preserves both local and remote versions
 /// as a conflict branch copy whenever an artifact already exists locally with different content.
+/// Runs in its own transaction, rolling back DB writes and removing staged asset blobs on failure.
 pub fn apply_pulled_sync_objects(
     conn: &Connection,
     data_dir: &std::path::Path,
     master_key: &[u8; 32],
     objects: &[serde_json::Value],
+) -> AppResult<u64> {
+    let mut staged_files = Vec::new();
+    let tx = conn.unchecked_transaction()?;
+    match apply_pulled_sync_objects_in_tx(
+        &tx,
+        data_dir,
+        master_key,
+        objects,
+        &mut staged_files,
+    ) {
+        Ok(applied) => {
+            if let Err(err) = tx.commit() {
+                cleanup_staged_sync_files(&staged_files);
+                return Err(err.into());
+            }
+            Ok(applied)
+        }
+        Err(err) => {
+            drop(tx);
+            cleanup_staged_sync_files(&staged_files);
+            Err(err)
+        }
+    }
+}
+
+/// Transaction-scoped pull apply. Caller owns the transaction and is responsible for calling
+/// [`cleanup_staged_sync_files`] with the returned staged paths if the transaction fails.
+pub(crate) fn apply_pulled_sync_objects_in_tx(
+    conn: &Connection,
+    data_dir: &std::path::Path,
+    master_key: &[u8; 32],
+    objects: &[serde_json::Value],
+    staged_files: &mut Vec<std::path::PathBuf>,
 ) -> AppResult<u64> {
     use crate::contract::{ArtifactType, AssetKind, AssetParseStatus};
     let mut applied = 0u64;
@@ -1043,7 +1349,9 @@ pub fn apply_pulled_sync_objects(
             .get("projectId")
             .and_then(|v| v.as_str())
             .unwrap_or_default();
-        if let Some(kind) = val.get("kind").and_then(|v| v.as_str()) {
+        let kind = val.get("kind").and_then(|v| v.as_str());
+        validate_pulled_sync_object_scope(conn, project_id, kind)?;
+        if let Some(kind) = kind {
             if kind == "asset" {
                 let sha = val.get("sha256").and_then(|v| v.as_str()).unwrap_or_default();
                 if sha.len() != 64 {
@@ -1085,13 +1393,21 @@ pub fn apply_pulled_sync_objects(
                     let rel = format!("assets/{sha}");
                     if !data_dir.as_os_str().is_empty() {
                         let abs = data_dir.join(&rel);
+                        let existed_before = abs.exists();
                         if let Some(parent) = abs.parent() {
                             std::fs::create_dir_all(parent).map_err(|e| {
                                 AppError::internal(format!("写入同步资产目录失败：{e}"))
                             })?;
                         }
-                        std::fs::write(&abs, bytes)
-                            .map_err(|e| AppError::internal(format!("写入同步资产失败：{e}")))?;
+                        if let Err(e) = std::fs::write(&abs, bytes) {
+                            if !existed_before {
+                                let _ = std::fs::remove_file(&abs);
+                            }
+                            return Err(AppError::internal(format!("写入同步资产失败：{e}")));
+                        }
+                        if !existed_before {
+                            staged_files.push(abs);
+                        }
                     }
                     let rec = repo::asset::upsert_by_sha256(
                         conn,
@@ -1158,8 +1474,12 @@ pub fn apply_pulled_sync_objects(
                 continue;
             }
         }
-        let Some(art_id) = val.get("artifactId").and_then(|v| v.as_str()) else {
-            continue;
+        let Some(art_id) = val
+            .get("artifactId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return Err(AppError::invalid("远端同步对象缺少作品标识"));
         };
         let remote_content = val
             .get("content")
@@ -1260,24 +1580,24 @@ pub fn apply_pulled_sync_objects(
                 )?;
                 if existing.content != remote_content {
                     // Preserve BOTH local and remote content as a conflict branch (never overwrite).
-                    let branch = repo::artifact::create_branch(
-                        conn,
-                        data_dir,
-                        &conv_id,
-                        &local_art_id,
-                        &base_vid,
-                        Some("跨设备冲突副本（保留双版）"),
-                        &remote_content,
-                        None,
-                        "agent",
-                    )?;
+                    let (branch_artifact_id, branch_version_id) =
+                        sync_create_artifact_branch_in_tx(
+                            conn,
+                            data_dir,
+                            &conv_id,
+                            &local_art_id,
+                            &base_vid,
+                            Some("跨设备冲突副本（保留双版）"),
+                            &remote_content,
+                            "agent",
+                        )?;
                     sync_remote_record(
                         conn,
                         project_id,
                         art_id,
                         remote_version_id,
-                        &branch.id,
-                        &branch.version_id,
+                        &branch_artifact_id,
+                        &branch_version_id,
                         now,
                     )?;
                     applied += 1;
@@ -1335,27 +1655,21 @@ pub fn apply_pulled_sync_objects(
             None
         };
         if let Some(cid) = conv_id {
-            let created = repo::artifact::create(
+            let (created_artifact_id, created_version_id) = sync_create_artifact_in_tx(
                 conn,
-                data_dir,
                 &cid,
                 artifact_type,
                 title,
                 &remote_content,
-                None,
                 "agent",
-                None,
-                None,
-                None,
-                None,
             )?;
             sync_remote_record(
                 conn,
                 project_id,
                 art_id,
                 remote_version_id,
-                &created.id,
-                &created.version_id,
+                &created_artifact_id,
+                &created_version_id,
                 now,
             )?;
             applied += 1;
@@ -1401,10 +1715,12 @@ pub async fn request_remote_delete_receipt(endpoint: &str, object_id: &str) -> O
 }
 
 /// Calls remote DELETE with strict offline checks, cancellation and audit already applied by caller;
-/// returns (receiptId, responseBytes).
+/// returns (receiptId, responseBytes). When `expected_project_id` is supplied it is sent with the
+/// request and any `projectId` echoed in the receipt must match both it and the requested object.
 async fn request_remote_delete_receipt_detailed(
     endpoint: &str,
     object_id: &str,
+    expected_project_id: Option<&str>,
     auth_token: Option<&str>,
 ) -> AppResult<(String, u64)> {
     let client = reqwest::Client::builder()
@@ -1414,11 +1730,19 @@ async fn request_remote_delete_receipt_detailed(
         .map_err(|e| AppError::internal(format!("创建远端删除 HTTP 客户端失败：{e}")))?;
     let encoded_id: String =
         url::form_urlencoded::byte_serialize(object_id.as_bytes()).collect();
-    let url = format!(
+    let mut url = format!(
         "{}/v1/sync/objects/{}",
         endpoint.trim_end_matches('/'),
         encoded_id
     );
+    if let Some(project_id) = expected_project_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let encoded_project: String =
+            url::form_urlencoded::byte_serialize(project_id.as_bytes()).collect();
+        url.push_str(&format!("?projectId={encoded_project}"));
+    }
     let mut req = client.delete(&url);
     if let Some(token) = auth_token.map(str::trim).filter(|t| !t.is_empty()) {
         req = req.bearer_auth(token);
@@ -1446,6 +1770,34 @@ async fn request_remote_delete_receipt_detailed(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| AppError::invalid("远端删除回执缺少 receiptId"))?
         .to_owned();
+    // Bind any object/project metadata echoed by the server to the requested DELETE target.
+    if let Some(raw_object_id) = body.get("objectId").filter(|v| !v.is_null()) {
+        let receipt_object_id = raw_object_id
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AppError::invalid("远端删除回执 objectId 无效"))?;
+        if receipt_object_id != object_id {
+            return Err(AppError::invalid("远端删除回执 objectId 与请求对象不匹配"));
+        }
+    }
+    if let Some(raw_project_id) = body.get("projectId").filter(|v| !v.is_null()) {
+        let receipt_project_id = raw_project_id
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AppError::invalid("远端删除回执 projectId 无效"))?;
+        if let Some(expected) = expected_project_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if receipt_project_id != expected {
+                return Err(AppError::invalid("远端删除回执 projectId 与请求项目不匹配"));
+            }
+        }
+    }
+    if let Some(deleted) = body.get("deleted").and_then(|v| v.as_str()) {
+        if !deleted.trim().is_empty() && deleted.trim() != object_id {
+            return Err(AppError::invalid("远端删除回执 deleted 与请求对象不匹配"));
+        }
+    }
     Ok((receipt, byte_len))
 }
 
@@ -1454,7 +1806,7 @@ pub async fn request_remote_delete_receipt_with_auth(
     object_id: &str,
     auth_token: Option<&str>,
 ) -> Option<String> {
-    request_remote_delete_receipt_detailed(endpoint, object_id, auth_token)
+    request_remote_delete_receipt_detailed(endpoint, object_id, None, auth_token)
         .await
         .ok()
         .map(|(receipt, _)| receipt)
@@ -1478,6 +1830,18 @@ pub async fn sync_confirm_remote_delete(
     .await
 }
 
+fn project_in_enabled_sync_scope(conn: &Connection, project_id: &str) -> AppResult<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM sync_projects sp
+            JOIN projects p ON p.id = sp.project_id
+            WHERE sp.project_id = ?1 AND sp.enabled = 1
+         )",
+        [project_id],
+        |r| r.get(0),
+    )?)
+}
+
 pub(crate) async fn sync_confirm_remote_delete_inner(
     state: &AppState,
     project_id: String,
@@ -1488,14 +1852,23 @@ pub(crate) async fn sync_confirm_remote_delete_inner(
     if !confirmed {
         return Err(AppError::invalid("远端删除必须经过用户二次确认"));
     }
+    if object_id.trim().is_empty() {
+        return Err(AppError::invalid("远端删除缺少对象标识"));
+    }
     // Never trust a client-supplied receipt: remote confirmation is only issued after a real
-    // DELETE against the configured endpoint succeeds and returns a server receipt.
+    // DELETE against the configured endpoint succeeds and returns a server receipt bound to the
+    // requested object/project within the enabled sync scope.
     let _ = remote_receipt_id;
     let (endpoint, auth_token) = {
         let conn = lock_db(state)?;
         let cfg = load_sync_config(&conn)?;
         if !cfg.enabled {
             return Err(AppError::invalid("跨设备同步未启用，无法确认远端删除"));
+        }
+        if !project_in_enabled_sync_scope(&conn, &project_id)? {
+            return Err(AppError::invalid(
+                "目标项目不在已启用的同步范围内，无法确认远端删除",
+            ));
         }
         let endpoint = cfg
             .endpoint
@@ -1511,7 +1884,7 @@ pub(crate) async fn sync_confirm_remote_delete_inner(
     }
     let result = tokio::select! {
         _ = cancel.cancelled() => Err(AppError::new(crate::contract::ErrorKind::Network, "远端删除已取消")),
-        res = request_remote_delete_receipt_detailed(&endpoint, &object_id, auth_token.as_deref()) => res,
+        res = request_remote_delete_receipt_detailed(&endpoint, &object_id, Some(&project_id), auth_token.as_deref()) => res,
     };
     if let Ok(mut map) = state.inflight.lock() {
         map.remove(&inflight_key);
@@ -1545,6 +1918,12 @@ pub(crate) async fn sync_confirm_remote_delete_inner(
     };
 
     let conn = lock_db(state)?;
+    let final_cfg = load_sync_config(&conn)?;
+    if !final_cfg.enabled || !project_in_enabled_sync_scope(&conn, &project_id)? {
+        return Err(AppError::invalid(
+            "同步已停用或目标项目不在同步范围内，无法确认远端删除",
+        ));
+    }
     let now = repo::now_ms();
     let id = repo::new_id();
     conn.execute(
@@ -1933,6 +2312,12 @@ mod q02r4_f08_extra_tests {
         let dir = std::env::temp_dir().join(format!("mc-f08-blob-{}", repo::new_id()));
         std::fs::create_dir_all(&dir).unwrap();
         let proj = crate::projects::repo::create(&conn, "BlobProj", None, None).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO sync_projects (project_id, enabled, selected_versions_json, include_assets, include_board, updated_at)
+             VALUES (?1, 1, ?2, 1, 1, 1)",
+            params![proj.id, serde_json::to_string(&vec!["v-opt-in".to_owned()]).unwrap()],
+        )
+        .unwrap();
         let key = [7u8; 32];
         let sha = format!("{:x}", sha2::Sha256::digest(b"asset-bytes"));
         let bad_sha = format!("{:x}", sha2::Sha256::digest(b"other-bytes"));
@@ -2153,6 +2538,12 @@ mod q02r5_f08_tests {
         let dir = std::env::temp_dir().join(format!("mc-f08-reupload-{}", repo::new_id()));
         std::fs::create_dir_all(&dir).unwrap();
         let proj = crate::projects::repo::create(&conn, "RoundTripProj", None, None).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO sync_projects (project_id, enabled, selected_versions_json, include_assets, include_board, updated_at)
+             VALUES (?1, 1, ?2, 0, 0, 1)",
+            params![proj.id, serde_json::to_string(&vec!["v-opt-in".to_owned()]).unwrap()],
+        )
+        .unwrap();
         let key = [5u8; 32];
         let remote = json!({
             "projectId": proj.id,
@@ -2219,6 +2610,12 @@ mod q02r5_f08_tests {
         let proj = {
             let conn = lock_db(&state).unwrap();
             let p = crate::projects::repo::create(&conn, "DeleteProj", None, None).unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO sync_projects (project_id, enabled, selected_versions_json, include_assets, include_board, updated_at)
+                 VALUES (?1, 1, ?2, 1, 1, 1)",
+                params![p.id, serde_json::to_string(&vec!["v-1".to_owned()]).unwrap()],
+            )
+            .unwrap();
             repo::settings::set(&conn, KEY_SYNC_ENABLED, "true").unwrap();
             repo::settings::set(&conn, KEY_SYNC_ENDPOINT, &ep).unwrap();
             repo::settings::set(&conn, KEY_SYNC_DEVICE_ID, "dev-1").unwrap();
@@ -2326,6 +2723,554 @@ mod q02r5_f08_tests {
         assert_eq!(cursor_rows, 0);
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
+        handle.abort();
+    }
+}
+
+#[cfg(test)]
+mod q02r6_03_f08_tests {
+    use super::*;
+    use crate::contract::InMemoryCredentialStore;
+    use crate::repo::test_conn;
+    use axum::{
+        extract::Path as AxumPath,
+        http::StatusCode,
+        routing::{delete, get, post},
+        Json, Router,
+    };
+    use sha2::{Digest as _, Sha256};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    fn enc_obj(key: &[u8; 32], payload: serde_json::Value) -> serde_json::Value {
+        let cipher =
+            encrypt_sync_envelope(key, &serde_json::to_vec(&payload).unwrap()).unwrap();
+        json!({
+            "objectId": format!("obj-{}", repo::new_id()),
+            "ciphertextBase64": base64::engine::general_purpose::STANDARD.encode(&cipher),
+            "byteLength": cipher.len(),
+            "timestamp": 1,
+        })
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    fn set_sync_project(
+        conn: &Connection,
+        project_id: &str,
+        enabled: i64,
+        versions: &[&str],
+        include_assets: i64,
+        include_board: i64,
+    ) {
+        let versions_json = serde_json::to_string(
+            &versions.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO sync_projects
+             (project_id, enabled, selected_versions_json, include_assets, include_board, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1)",
+            params![
+                project_id,
+                enabled,
+                versions_json,
+                include_assets,
+                include_board
+            ],
+        )
+        .unwrap();
+    }
+
+    fn asset_payload(project_id: &str, bytes: &[u8]) -> (String, serde_json::Value) {
+        let sha = sha256_hex(bytes);
+        let payload = json!({
+            "projectId": project_id,
+            "kind": "asset",
+            "assetId": format!("asset-{sha}"),
+            "sha256": sha,
+            "originalName": "synced.bin",
+            "mime": "application/octet-stream",
+            "dataBase64": base64::engine::general_purpose::STANDARD.encode(bytes),
+        });
+        (sha, payload)
+    }
+
+    fn artifact_payload(
+        project_id: &str,
+        artifact_id: &str,
+        version_id: &str,
+        content: &str,
+    ) -> serde_json::Value {
+        json!({
+            "projectId": project_id,
+            "artifactId": artifact_id,
+            "versionId": version_id,
+            "type": "markdown",
+            "title": "同步作品",
+            "content": content,
+        })
+    }
+
+    fn board_payload(project_id: &str) -> serde_json::Value {
+        json!({
+            "projectId": project_id,
+            "kind": "board",
+            "nodes": "[{\"id\":\"injected-node\"}]",
+            "edges": "[]",
+            "transform": "{\"x\":9,\"y\":9,\"scale\":2}",
+        })
+    }
+
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("mc-f08-r6-{label}-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn out_of_scope_project_objects_are_rejected_without_rows_or_files() {
+        let conn = test_conn();
+        ensure_sync_remote_map(&conn).unwrap();
+        let dir = temp_dir("out-of-scope");
+        let proj = crate::projects::repo::create(&conn, "UnconfiguredProj", None, None).unwrap();
+        let key = [11u8; 32];
+
+        let (sha, asset) = asset_payload(&proj.id, b"out-of-scope-asset");
+        assert!(apply_pulled_sync_objects(&conn, &dir, &key, &[enc_obj(&key, asset)]).is_err());
+        assert!(apply_pulled_sync_objects(&conn, &dir, &key, &[enc_obj(&key, board_payload(&proj.id))]).is_err());
+        assert!(apply_pulled_sync_objects(
+            &conn,
+            &dir,
+            &key,
+            &[enc_obj(&key, artifact_payload(&proj.id, "art-out", "v-out", "# out"))],
+        )
+        .is_err());
+        assert!(apply_pulled_sync_objects(
+            &conn,
+            &dir,
+            &key,
+            &[enc_obj(
+                &key,
+                json!({
+                    "projectId": "missing-project",
+                    "artifactId": "art-missing",
+                    "versionId": "v-missing",
+                    "content": "# missing"
+                }),
+            )],
+        )
+        .is_err());
+
+        // A valid first object for an opted-in project followed by an out-of-scope object must
+        // roll back the earlier asset DB rows and remove its freshly written blob.
+        let scoped = crate::projects::repo::create(&conn, "ScopedProj", None, None).unwrap();
+        set_sync_project(&conn, &scoped.id, 1, &["v-scoped"], 1, 1);
+        let (scoped_sha, scoped_asset) = asset_payload(&scoped.id, b"scoped-asset-bytes");
+        assert!(apply_pulled_sync_objects(
+            &conn,
+            &dir,
+            &key,
+            &[
+                enc_obj(&key, scoped_asset),
+                enc_obj(&key, artifact_payload(&proj.id, "art-late", "v-late", "# late")),
+            ],
+        )
+        .is_err());
+
+        let count = |table: &str| -> i64 {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(count("assets"), 0);
+        assert_eq!(count("project_assets"), 0);
+        assert_eq!(count("artifacts"), 0);
+        assert_eq!(count("artifact_versions"), 0);
+        assert_eq!(count("project_boards"), 0);
+        assert_eq!(count("sync_remote_artifacts"), 0);
+        assert!(!dir.join(format!("assets/{sha}")).exists());
+        assert!(!dir.join(format!("assets/{scoped_sha}")).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn include_assets_disabled_rejects_pulled_asset_without_writes() {
+        let conn = test_conn();
+        ensure_sync_remote_map(&conn).unwrap();
+        let dir = temp_dir("no-assets");
+        let proj = crate::projects::repo::create(&conn, "NoAssetsProj", None, None).unwrap();
+        set_sync_project(&conn, &proj.id, 1, &["v1"], 0, 1);
+        let key = [12u8; 32];
+        let (sha, payload) = asset_payload(&proj.id, b"asset-not-opted-in");
+        assert!(apply_pulled_sync_objects(&conn, &dir, &key, &[enc_obj(&key, payload)]).is_err());
+        let assets: i64 = conn.query_row("SELECT COUNT(*) FROM assets", [], |r| r.get(0)).unwrap();
+        let links: i64 = conn.query_row("SELECT COUNT(*) FROM project_assets", [], |r| r.get(0)).unwrap();
+        assert_eq!(assets, 0);
+        assert_eq!(links, 0);
+        assert!(!dir.join(format!("assets/{sha}")).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn include_board_disabled_rejects_pulled_board_without_overwrite() {
+        let conn = test_conn();
+        let proj = crate::projects::repo::create(&conn, "NoBoardProj", None, None).unwrap();
+        conn.execute(
+            "INSERT INTO project_boards (project_id, nodes_json, edges_json, transform_json, updated_at)
+             VALUES (?1, '[{\"id\":\"original\"}]', '[]', '{\"x\":0,\"y\":0,\"scale\":1}', 1)",
+            [&proj.id],
+        )
+        .unwrap();
+        set_sync_project(&conn, &proj.id, 1, &["v1"], 1, 0);
+        let key = [13u8; 32];
+        assert!(apply_pulled_sync_objects(
+            &conn,
+            &std::path::Path::new(""),
+            &key,
+            &[enc_obj(&key, board_payload(&proj.id))],
+        )
+        .is_err());
+        let nodes: String = conn
+            .query_row(
+                "SELECT nodes_json FROM project_boards WHERE project_id = ?1",
+                [&proj.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(nodes, "[{\"id\":\"original\"}]");
+    }
+
+    #[test]
+    fn artifact_for_disabled_project_or_empty_version_selection_is_rejected() {
+        let conn = test_conn();
+        let dir = temp_dir("artifact-scope");
+        let key = [14u8; 32];
+
+        let disabled = crate::projects::repo::create(&conn, "DisabledProj", None, None).unwrap();
+        set_sync_project(&conn, &disabled.id, 0, &["v1"], 1, 1);
+        assert!(apply_pulled_sync_objects(
+            &conn,
+            &dir,
+            &key,
+            &[enc_obj(&key, artifact_payload(&disabled.id, "art-disabled", "v1", "# disabled"))],
+        )
+        .is_err());
+
+        let empty_selection =
+            crate::projects::repo::create(&conn, "EmptySelectionProj", None, None).unwrap();
+        set_sync_project(&conn, &empty_selection.id, 1, &[], 1, 1);
+        assert!(apply_pulled_sync_objects(
+            &conn,
+            &dir,
+            &key,
+            &[enc_obj(&key, artifact_payload(&empty_selection.id, "art-empty", "v1", "# empty"))],
+        )
+        .is_err());
+
+        let count = |table: &str| -> i64 {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(count("artifacts"), 0);
+        assert_eq!(count("artifact_versions"), 0);
+        assert_eq!(count("conversations"), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mid_apply_failure_rolls_back_rows_removes_staged_asset_and_keeps_cursor() {
+        let dir = temp_dir("midfail");
+        let mut state = crate::AppState::new(test_conn(), Arc::new(InMemoryCredentialStore::new()));
+        state.data_dir = dir.clone();
+        let key = [21u8; 32];
+        let key_b64 = base64::engine::general_purpose::STANDARD.encode(key);
+        state.creds.set(CRED_SYNC_KEY, &key_b64).unwrap();
+
+        let proj = {
+            let conn = lock_db(&state).unwrap();
+            let p = crate::projects::repo::create(&conn, "MidFailProj", None, None).unwrap();
+            set_sync_project(&conn, &p.id, 1, &["v-opt-in"], 1, 0);
+            repo::settings::set(&conn, KEY_SYNC_ENABLED, "true").unwrap();
+            repo::settings::set(&conn, KEY_SYNC_DEVICE_ID, "dev-1").unwrap();
+            p
+        };
+        let (sha, asset) = asset_payload(&proj.id, b"staged-asset-that-must-be-removed");
+        let malformed_artifact = json!({
+            "projectId": proj.id,
+            "artifactId": "broken-artifact",
+            "versionId": "v-broken",
+            "type": "markdown",
+            "title": "Missing Content",
+        });
+        let pulled = vec![enc_obj(&key, asset), enc_obj(&key, malformed_artifact)];
+
+        let pull_objects = pulled.clone();
+        let app = Router::new()
+            .route(
+                "/v1/sync/push",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "cursor": "cur-new", "accepted": 0 })),
+                    )
+                }),
+            )
+            .route(
+                "/v1/sync/pull",
+                get(move || {
+                    let objects = pull_objects.clone();
+                    async move { (StatusCode::OK, Json(json!({ "objects": objects }))) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let ep = format!("http://{addr}");
+        {
+            let conn = lock_db(&state).unwrap();
+            repo::settings::set(&conn, KEY_SYNC_ENDPOINT, &ep).unwrap();
+            conn.execute(
+                "INSERT INTO sync_cursors (endpoint, cursor, updated_at) VALUES (?1, 'cur-old', 1)",
+                [&ep],
+            )
+            .unwrap();
+        }
+        let assets_dir = dir.join("assets");
+        std::fs::create_dir_all(&assets_dir).unwrap();
+        let pre_existing = assets_dir.join("keep-me.bin");
+        std::fs::write(&pre_existing, b"pre-existing").unwrap();
+        let staged_path = dir.join(format!("assets/{sha}"));
+
+        assert!(sync_run_once_inner(&state).await.is_err());
+
+        let conn = lock_db(&state).unwrap();
+        let cursor: String = conn
+            .query_row(
+                "SELECT cursor FROM sync_cursors WHERE endpoint = ?1",
+                [&ep],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cursor, "cur-old", "cursor must not advance on apply failure");
+        let count_rows = |table: &str| -> i64 {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(count_rows("assets"), 0);
+        assert_eq!(count_rows("project_assets"), 0);
+        assert_eq!(count_rows("artifacts"), 0);
+        assert_eq!(count_rows("artifact_versions"), 0);
+        assert_eq!(count_rows("sync_remote_artifacts"), 0);
+        assert!(!staged_path.exists(), "newly staged asset blob must be removed on rollback");
+        assert!(pre_existing.exists(), "pre-existing file must not be deleted");
+        drop(conn);
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn successful_pull_commits_materialized_rows_asset_and_cursor_together() {
+        let dir = temp_dir("success");
+        let mut state = crate::AppState::new(test_conn(), Arc::new(InMemoryCredentialStore::new()));
+        state.data_dir = dir.clone();
+        let key = [22u8; 32];
+        let key_b64 = base64::engine::general_purpose::STANDARD.encode(key);
+        state.creds.set(CRED_SYNC_KEY, &key_b64).unwrap();
+
+        let proj = {
+            let conn = lock_db(&state).unwrap();
+            let p = crate::projects::repo::create(&conn, "PullSuccessProj", None, None).unwrap();
+            set_sync_project(&conn, &p.id, 1, &["v-opt-in"], 1, 0);
+            repo::settings::set(&conn, KEY_SYNC_ENABLED, "true").unwrap();
+            repo::settings::set(&conn, KEY_SYNC_DEVICE_ID, "dev-1").unwrap();
+            p
+        };
+        let (sha, asset) = asset_payload(&proj.id, b"committed-asset-bytes");
+        let pulled = vec![
+            enc_obj(&key, asset),
+            enc_obj(
+                &key,
+                artifact_payload(&proj.id, "remote-art-ok", "remote-v-ok", "# committed artifact"),
+            ),
+        ];
+
+        let pull_objects = pulled.clone();
+        let app = Router::new()
+            .route(
+                "/v1/sync/push",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "cursor": "cur-next", "accepted": 0 })),
+                    )
+                }),
+            )
+            .route(
+                "/v1/sync/pull",
+                get(move || {
+                    let objects = pull_objects.clone();
+                    async move { (StatusCode::OK, Json(json!({ "objects": objects }))) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let ep = format!("http://{addr}");
+        {
+            let conn = lock_db(&state).unwrap();
+            repo::settings::set(&conn, KEY_SYNC_ENDPOINT, &ep).unwrap();
+        }
+
+        let sync_state = sync_run_once_inner(&state).await.unwrap();
+        assert_eq!(sync_state.cursor, "cur-next");
+        let conn = lock_db(&state).unwrap();
+        let cursor: String = conn
+            .query_row(
+                "SELECT cursor FROM sync_cursors WHERE endpoint = ?1",
+                [&ep],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cursor, "cur-next");
+        let asset_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM assets WHERE sha256 = ?1", [&sha], |r| r.get(0))
+            .unwrap();
+        assert_eq!(asset_count, 1);
+        let link_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM project_assets", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(link_count, 1);
+        let (title, content): (String, String) = conn
+            .query_row(
+                "SELECT a.title, v.content FROM artifacts a
+                 JOIN conversations c ON c.id = a.conversation_id
+                 JOIN artifact_versions v ON v.artifact_id = a.id
+                 WHERE c.project_id = ?1",
+                [&proj.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(title, "同步作品");
+        assert_eq!(content, "# committed artifact");
+        let remote_map_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sync_remote_artifacts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remote_map_count, 1);
+        assert!(dir.join(format!("assets/{sha}")).exists());
+        drop(conn);
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn remote_delete_rejects_mismatched_or_out_of_scope_receipt_metadata() {
+        let state = crate::AppState::new(test_conn(), Arc::new(InMemoryCredentialStore::new()));
+        let (proj, peer) = {
+            let conn = lock_db(&state).unwrap();
+            let p = crate::projects::repo::create(&conn, "BoundDeleteProj", None, None).unwrap();
+            let peer = crate::projects::repo::create(&conn, "OutOfScopeDeleteProj", None, None).unwrap();
+            set_sync_project(&conn, &p.id, 1, &["v1"], 1, 1);
+            repo::settings::set(&conn, KEY_SYNC_ENABLED, "true").unwrap();
+            repo::settings::set(&conn, KEY_SYNC_DEVICE_ID, "dev-1").unwrap();
+            (p, peer)
+        };
+        let expected_project = proj.id.clone();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_for_route = hits.clone();
+        let app = Router::new().route(
+            "/v1/sync/objects/{id}",
+            delete(move |AxumPath(id): AxumPath<String>| {
+                let expected_project = expected_project.clone();
+                let hits = hits_for_route.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let body = match id.as_str() {
+                        "obj-bad-object" => json!({
+                            "receiptId": "rcpt-bad-object",
+                            "objectId": "other-object",
+                            "projectId": expected_project,
+                        }),
+                        "obj-bad-project" => json!({
+                            "receiptId": "rcpt-bad-project",
+                            "objectId": id,
+                            "projectId": "other-project",
+                        }),
+                        "obj-bad-deleted" => json!({
+                            "receiptId": "rcpt-bad-deleted",
+                            "deleted": "other-object",
+                        }),
+                        _ => json!({
+                            "receiptId": format!("rcpt-{id}"),
+                            "objectId": id,
+                            "projectId": expected_project,
+                        }),
+                    };
+                    (StatusCode::OK, Json(body))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let ep = format!("http://{addr}");
+        {
+            let conn = lock_db(&state).unwrap();
+            repo::settings::set(&conn, KEY_SYNC_ENDPOINT, &ep).unwrap();
+        }
+
+        // Out-of-scope project is rejected before any DELETE is sent.
+        assert!(sync_confirm_remote_delete_inner(
+            &state,
+            peer.id.clone(),
+            "obj-peer".into(),
+            true,
+            None,
+        )
+        .await
+        .is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        for bad_object in ["obj-bad-object", "obj-bad-project", "obj-bad-deleted"] {
+            assert!(sync_confirm_remote_delete_inner(
+                &state,
+                proj.id.clone(),
+                bad_object.into(),
+                true,
+                Some("rcpt-bad-object".into()),
+            )
+            .await
+            .is_err());
+        }
+        {
+            let conn = lock_db(&state).unwrap();
+            let tombstones: i64 = conn
+                .query_row("SELECT COUNT(*) FROM sync_tombstones", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(tombstones, 0);
+        }
+
+        // Matching metadata plus a real server receipt succeeds and ignores the client receipt.
+        let tomb = sync_confirm_remote_delete_inner(
+            &state,
+            proj.id.clone(),
+            "obj-ok".into(),
+            true,
+            Some("forged-receipt".into()),
+        )
+        .await
+        .unwrap();
+        assert!(tomb.remote_confirmed);
+        assert_eq!(tomb.receipt_id.as_deref(), Some("rcpt-obj-ok"));
         handle.abort();
     }
 }

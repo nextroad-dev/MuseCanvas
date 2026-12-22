@@ -458,7 +458,8 @@ export function createMockApi(): Api {
 
   let learning = false
   const privateSessions = new Set<string>()
-  const workspace082Mock = createWorkspace082Mock({
+  const chatRequestDebug = new Map<string, { taskKind: string | null; editTargetArtifactId: string | null }>()
+  const workspace082MockWithBridge = createWorkspace082Mock({
     conversations,
     messages,
     newId: id,
@@ -484,6 +485,7 @@ export function createMockApi(): Api {
       })
     },
   })
+  const { __ephemeralBridge: ephemeralBridge, ...workspace082Mock } = workspace082MockWithBridge
   const mock: Omit<Api, keyof typeof extendedMock | keyof typeof workspace082Mock | 'memoryList' | 'memoryCreate' | 'memoryUpdate' | 'memoryDelete' | 'memoryClearAll' | 'memoryProposalList' | 'memoryProposalConfirm' | 'memoryProposalReject' | 'taskProgressList' | 'taskProgressCancel' | 'taskProgressPrepareResume' | 'taskProgressDismiss' | 'attachmentListConversation' | 'attachmentRevokeConversation' | 'attachmentPickFiles' | 'computePlatformStatus' | 'strictOfflineSet' | 'outboundAuditList' | 'outboundAuditClear' | 'artifactSetVersionMeta' | 'artifactBranch' | 'artifactCompareMulti' | 'artifactPreviewMeasure' | 'artifactExportPreview' | 'artifactExportZip'> = {
     smartSettings: async (session, value) => {
       if (value != null) {
@@ -1055,7 +1057,46 @@ export function createMockApi(): Api {
       })
     },
 
-    chatSend: (cid, modelId, content, _thinking, onEvent, activeArtifact = null, sources: AttachedSearchSource[] = [], _searchProviderId = null, _attachments: SendPreviewSliceInput[] = [], toolApprovalPolicy = null, _webSearchEnabled = null) => {
+    chatSend: (cid, modelId, content, _thinking, onEvent, activeArtifact = null, sources: AttachedSearchSource[] = [], _searchProviderId = null, attachments: SendPreviewSliceInput[] = [], toolApprovalPolicy = null, _webSearchEnabled = null, editTarget = null, taskKind = null) => {
+      if (ephemeralBridge.isSession(cid)) {
+        if (attachments.length > 0 || sources.length > 0 || editTarget !== null || activeArtifact !== null) {
+          return fail(err('invalid', '临时会话不支持附件、来源、作品或编辑目标引用，请移除后再发送'))
+        }
+        const model = requireModel(modelId)
+        if ('kind' in model) return fail(model)
+        const now = Date.now()
+        const user: Message = {
+          id: id(), conversationId: cid, role: 'user', content, status: 'done',
+          modelId: null, usage: null, error: null, toolCalls: [], sources: [], createdAt: now,
+        }
+        const assistant: Message = {
+          id: id(), conversationId: cid, role: 'assistant', content: '', status: 'pending',
+          modelId, usage: null, error: null, toolCalls: [], sources: [], createdAt: now + 1,
+        }
+        ephemeralBridge.pushMessage(cid, user)
+        const requestId = id()
+        chatRequestDebug.set(requestId, {
+          taskKind,
+          editTargetArtifactId: null,
+        })
+        const result: ChatSendResult = { requestId, userMessageId: user.id, assistantMessageId: assistant.id }
+        // Ephemeral history lives only in memory: the assistant message becomes visible to
+        // get_ephemeral_messages/getMessages once the stream reaches a terminal state.
+        let assistantStored = false
+        const storeAssistant = () => {
+          if (assistantStored) return
+          assistantStored = true
+          ephemeralBridge.pushMessage(cid, assistant)
+        }
+        stream(assistant, content, (ev) => {
+          if (ev.type === 'done' || ev.type === 'error') storeAssistant()
+          onEvent(ev)
+        }, requestId, content.includes('/error'))
+        return later(result, 30)
+      }
+      if (cid.startsWith('ephemeral-')) {
+        return fail(err('notFound', '临时会话不存在或已关闭'))
+      }
       const c = findConv(cid)
       if (!c) return fail(err('notFound', '会话不存在'))
       const model = requireModel(modelId)
@@ -1074,6 +1115,10 @@ export function createMockApi(): Api {
       c.archived = false
       c.archivedAt = null
       const requestId = id()
+      chatRequestDebug.set(requestId, {
+        taskKind,
+        editTargetArtifactId: editTarget?.artifactId ?? null,
+      })
       const result: ChatSendResult = { requestId, userMessageId: user.id, assistantMessageId: assistant.id }
       const provider = findProvider(model.providerId)
       const effectivePolicy = toolApprovalPolicy ?? c.toolApprovalPolicy
@@ -1086,7 +1131,10 @@ export function createMockApi(): Api {
       }
       return later(result, 30)
     },
-    chatRetry: (assistantMessageId, modelId, _thinking, onEvent, _activeArtifact = null, _searchProviderId = null, _toolApprovalPolicy = null, _webSearchEnabled = null) => {
+    chatRetry: (assistantMessageId, modelId, _thinking, onEvent, _activeArtifact = null, _searchProviderId = null, _toolApprovalPolicy = null, _webSearchEnabled = null, taskKind = null) => {
+      if (ephemeralBridge.hasMessage(assistantMessageId)) {
+        return fail(err('invalid', '临时会话消息不支持重试'))
+      }
       const msg = messages.find((m) => m.id === assistantMessageId)
       if (!msg) return fail(err('notFound', '消息不存在'))
       const model = requireModel(modelId)
@@ -1101,6 +1149,7 @@ export function createMockApi(): Api {
       }
       Object.assign(msg, { content: '', status: 'pending', error: null, usage: null, modelId })
       const requestId = id()
+      chatRequestDebug.set(requestId, { taskKind, editTargetArtifactId: null })
       stream(msg, prevUser?.content ?? '', onEvent, requestId, false)
       return later({ requestId, userMessageId: prevUser?.id ?? '', assistantMessageId: msg.id }, 30)
     },
@@ -1129,7 +1178,14 @@ export function createMockApi(): Api {
       }
       return later(res, 20)
     },
-    chatEditResend: (conversationId, userMessageId, content, modelId, _thinking, onEvent, activeArtifact = null, _searchProviderId = null, toolApprovalPolicy = null, _webSearchEnabled = null) => {
+    chatEditResend: (conversationId, userMessageId, content, modelId, _thinking, onEvent, activeArtifact = null, _searchProviderId = null, toolApprovalPolicy = null, _webSearchEnabled = null, taskKind = null) => {
+      if (
+        ephemeralBridge.isSession(conversationId) ||
+        ephemeralBridge.hasMessage(userMessageId) ||
+        conversationId.startsWith('ephemeral-')
+      ) {
+        return fail(err('invalid', '临时会话不支持编辑重发'))
+      }
       const c = findConv(conversationId)
       if (!c) return fail(err('notFound', '会话不存在'))
       const model = requireModel(modelId)
@@ -1156,6 +1212,7 @@ export function createMockApi(): Api {
       c.archived = false
       c.archivedAt = null
       const requestId = id()
+      chatRequestDebug.set(requestId, { taskKind, editTargetArtifactId: null })
       const result: ChatSendResult = { requestId, userMessageId: target.id, assistantMessageId: assistant.id }
       const provider = findProvider(model.providerId)
       const effectivePolicy = toolApprovalPolicy ?? c.toolApprovalPolicy

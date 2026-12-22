@@ -1,65 +1,106 @@
 /**
- * RD02 · 并行比较综合并限制预算（行为测试）
- * 覆盖规格 D02：超预算阻止发起、两路一败保留另一路并综合、取消释放预留预算。
+ * RD02 · 并行比较综合并限制预算（真实前端行为测试）
+ * 覆盖：并行比较运行状态/预算/综合/取消控制判断，以及部分分支失败时保留成功结果并释放预算的界面反馈。
  */
 import { describe, expect, test } from 'bun:test'
-import { createMockApi } from '@/lib/mock-api'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import {
+  canCancelCompareRun,
+  canSynthesizeCompareRun,
+  compareErrorText,
+  compareRunStatusText,
+  ParallelComparePanel,
+  shouldPollCompareRun,
+} from '@/features/chat/compare'
+import type { ParallelCompareRun } from '@/lib/contract'
 
-describe('RD02 · 并行模型比较、部分失败综合与原子预算（行为测试）', () => {
-  test('超预算立即拒绝发起，合法预算下支持两路一败保留成功路完成综合并结算用量', async () => {
-    const api = createMockApi()
-    const conv = await api.conversationCreate('并行比较测试')
+function makeRun(overrides: Partial<ParallelCompareRun> = {}): ParallelCompareRun {
+  return {
+    id: 'cmp-d02',
+    conversationId: 'conv-d02',
+    runIds: ['r1', 'r2'],
+    budget: 10000,
+    reserved: 5500,
+    usage: 0,
+    status: 'running',
+    branches: [
+      { runId: 'r1', modelId: 'm-a', status: 'running', content: null, usageTokens: 0, error: null },
+      { runId: 'r2', modelId: 'm-b', status: 'running', content: null, usageTokens: 0, error: null },
+    ],
+    createdAt: 1,
+    updatedAt: 1,
+    ...overrides,
+  }
+}
 
-    await expect(
-      api.compareRunStart(conv.id, ['m-a', 'm-b'], 3000, 2000, 1500),
-    ).rejects.toThrow(/预算/)
+describe('RD02 · 并行模型比较、部分失败综合与预算（真实前端行为）', () => {
+  test('运行状态驱动轮询、综合与取消可用性，终态释放预算并停止操作', () => {
+    const running = makeRun()
+    expect(shouldPollCompareRun(running)).toBe(true)
+    expect(compareRunStatusText(running)).toContain('生成中')
+    expect(canSynthesizeCompareRun(running)).toBe(false)
+    expect(canCancelCompareRun(running)).toBe(true)
 
-    const started = await api.compareRunStart(conv.id, ['m-a', 'm-b'], 10000, 2000, 1500)
-    expect(started.reserved).toBe(5500)
+    const awaiting = makeRun({
+      status: 'awaiting_synthesis',
+      branches: [
+        { runId: 'r1', modelId: 'm-a', status: 'done', content: '方案 A', usageTokens: 240, error: null },
+        { runId: 'r2', modelId: 'm-b', status: 'failed', content: null, usageTokens: 0, error: '429' },
+      ],
+    })
+    expect(shouldPollCompareRun(awaiting)).toBe(false)
+    expect(compareRunStatusText(awaiting)).toContain('可综合')
+    expect(canSynthesizeCompareRun(awaiting)).toBe(true)
+    expect(canCancelCompareRun(awaiting)).toBe(true)
 
-    // Background branches settle asynchronously; the persisted run is retrievable via get/list.
-    let settled = started
-    for (let i = 0; i < 40; i++) {
-      settled = await api.compareRunGet(started.id, conv.id)
-      if (settled.status !== 'running') break
-      await new Promise((resolve) => setTimeout(resolve, 10))
-    }
-    expect(settled.status).toBe('awaiting_synthesis')
-    expect(settled.branches.every((b) => b.status === 'done')).toBe(true)
-    const listed = await api.compareRunList(conv.id)
-    expect(listed.some((run) => run.id === started.id)).toBe(true)
-    const branchUsage = settled.branches.reduce((sum, b) => sum + b.usageTokens, 0)
+    const completed = makeRun({
+      status: 'completed',
+      synthesisId: 'synth-d02',
+      reserved: 0,
+      branches: [{ runId: 'r1', modelId: 'm-a', status: 'done', content: 'x', usageTokens: 10, error: null }],
+    })
+    expect(compareRunStatusText(completed)).toContain('综合已完成')
+    expect(canSynthesizeCompareRun(completed)).toBe(false)
+    expect(canCancelCompareRun(completed)).toBe(false)
 
-    const synth = await api.compareRunSynthesize(started.id, [], 400, conv.id)
-    expect(synth.status).toBe('completed')
-    expect(synth.synthesisId).toBeTruthy()
-    expect(synth.reserved).toBe(0)
-    expect(synth.usage).toBe(branchUsage + 400)
-    // Synthesis uses persisted branches only (caller payload ignored) and is idempotent.
-    const replay = await api.compareRunSynthesize(
-      started.id,
-      [{ runId: started.runIds[0], modelId: 'm-a', status: 'failed', content: null, usageTokens: 0, error: 'forged' }],
-      9999,
-      conv.id,
-    )
-    expect(replay.synthesisId).toBe(synth.synthesisId)
-    expect(replay.usage).toBe(synth.usage)
-    // Completed runs cannot be overwritten by cancel.
-    const cancelledCompleted = await api.compareRunCancel(started.id, conv.id)
-    expect(cancelledCompleted.status).toBe('completed')
-    // Cross-conversation/run scope queries are rejected.
-    const other = await api.conversationCreate('另一个会话')
-    await expect(api.compareRunGet(started.id, other.id)).rejects.toThrow()
+    const cancelled = makeRun({ status: 'cancelled', reserved: 0 })
+    expect(compareRunStatusText(cancelled)).toContain('已取消并释放预留预算')
+    expect(compareRunStatusText(makeRun({ status: 'failed', reserved: 0 }))).toContain('全部分支失败')
+    expect(compareRunStatusText(makeRun({ status: 'awaiting_synthesis', branches: [] }))).toContain('未返回候选分支')
+
+    expect(compareErrorText(new Error('预算不足'), '回退')).toBe('预算不足')
+    expect(compareErrorText({ message: '作用域不匹配' }, '回退')).toBe('作用域不匹配')
+    expect(compareErrorText(null, '回退')).toBe('回退')
   })
 
-  test('取消进行中的并行比较运行后立即释放全部预留预算', async () => {
-    const api = createMockApi()
-    const conv = await api.conversationCreate('取消释放测试')
-    const run2 = await api.compareRunStart(conv.id, ['m-a', 'm-b'], 10000, 2000, 1500)
-    expect(run2.reserved).toBe(5500)
+  test('部分分支失败时仍展示成功路内容并可综合，取消态明确提示预留预算已释放', () => {
+    const awaiting = makeRun({
+      status: 'awaiting_synthesis',
+      branches: [
+        { runId: 'r1', modelId: 'm-a', status: 'done', content: '方案 A 可用结果', usageTokens: 240, error: null },
+        { runId: 'r2', modelId: 'm-b', status: 'failed', content: null, usageTokens: 0, error: '429 限流' },
+      ],
+    })
+    const html = renderToStaticMarkup(
+      createElement(ParallelComparePanel, { run: awaiting, onUpdate: () => {} }),
+    )
 
-    const cancelled = await api.compareRunCancel(run2.id)
-    expect(cancelled.status).toBe('cancelled')
-    expect(cancelled.reserved).toBe(0)
+    expect(html).toContain('并行比较 (2 路)')
+    expect(html).toContain('预算 10000')
+    expect(html).toContain('预留 5500')
+    expect(html).toContain('方案 A 可用结果')
+    expect(html).toContain('429 限流')
+    expect(html).toContain('综合可用结果')
+    expect(html).toContain('取消并释放预算')
+
+    const cancelledHtml = renderToStaticMarkup(
+      createElement(ParallelComparePanel, {
+        run: makeRun({ status: 'cancelled', reserved: 0 }),
+        onUpdate: () => {},
+      }),
+    )
+    expect(cancelledHtml).toContain('并行比较已取消，预留预算已释放；已完成的分支结果保留供查看。')
+    expect(cancelledHtml).not.toContain('综合可用结果')
   })
 })

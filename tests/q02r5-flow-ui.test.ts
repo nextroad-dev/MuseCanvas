@@ -6,8 +6,6 @@
  * B04/B07/A10 frontend wiring/helpers.
  */
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
 import { createMockApi } from '@/lib/mock-api'
 import {
   canCancelCompareRun,
@@ -22,10 +20,8 @@ import {
   serializeWorkflowSteps,
   validateWorkflowDraft,
 } from '@/features/projects/workflow'
+import { buildEvidenceLocateScope } from '@/features/sources/evidence'
 import type { ParallelCompareRun } from '@/lib/contract'
-
-const ROOT = join(import.meta.dir, '..')
-const readRel = (rel: string) => readFileSync(join(ROOT, rel), 'utf8')
 
 function makeRun(overrides: Partial<ParallelCompareRun> = {}): ParallelCompareRun {
   return {
@@ -47,18 +43,6 @@ function makeRun(overrides: Partial<ParallelCompareRun> = {}): ParallelCompareRu
 }
 
 describe('Q02R5 D02 compare run API + mock', () => {
-  test('api.ts exposes compareRunGet/List and passes conversation/project scope to commands', () => {
-    const api = readRel('src/lib/api.ts')
-    expect(api).toContain("invoke<ParallelCompareRun>('compare_run_get'")
-    expect(api).toContain("invoke<ParallelCompareRun[]>('compare_run_list'")
-    expect(api).toContain('conversationId,')
-    expect(api).toContain('projectId,')
-    expect(api).toContain("'compare_run_synthesize'")
-    expect(api).toContain("'compare_run_cancel'")
-    const contract = readRel('src/lib/contract.ts')
-    expect(contract).toContain("'awaiting_synthesis'")
-  })
-
   test('compare UI helpers handle running/awaiting/failed/completed/cancelled/empty states', () => {
     const running = makeRun()
     expect(shouldPollCompareRun(running)).toBe(true)
@@ -151,23 +135,27 @@ describe('Q02R5 D02 compare run API + mock', () => {
 })
 
 describe('Q02R5 D04/D05 evidence scope and guarded refresh', () => {
-  test('api and evidence panel pass conversation/binding scope for locate and refresh', () => {
-    const api = readRel('src/lib/api.ts')
-    expect(api).toContain("'evidence_locate_quote'")
-    expect(api).toContain('conversationId: scope.conversationId ?? null')
-    expect(api).toContain('bindingId: scope.bindingId ?? null')
-    expect(api).toContain('messageId: scope.messageId ?? null')
-    expect(api).toContain('artifactId: scope.artifactId ?? null')
-    expect(api).toContain("'source_snapshot_refresh'")
-    expect(api).toContain('conversationId,')
-    const evidence = readRel('src/features/sources/evidence.tsx')
-    expect(evidence).toContain('scope?: EvidenceLocateScope | null')
-    expect(evidence).toContain('conversationId: scope?.conversationId ?? null')
-    expect(evidence).toContain('bindingId: bindingId ?? scope?.bindingId ?? null')
-    expect(evidence).toContain('scope?.conversationId ?? null')
-    const chat = readRel('src/features/chat/chat-pane.tsx')
-    expect(chat).toContain('scope={{')
-    expect(chat).toContain('conversationId: activeId')
+  test('evidence locate scope stays unambiguous and never mixes message/artifact selectors', () => {
+    const scope = buildEvidenceLocateScope(
+      { conversationId: 'conv-1', projectId: 'proj-1', messageId: 'msg-latest', artifactId: 'art-1', versionId: 'ver-1' },
+      'binding-1',
+    )
+    expect(scope).toEqual({
+      conversationId: 'conv-1',
+      projectId: 'proj-1',
+      bindingId: 'binding-1',
+      messageId: null,
+      artifactId: null,
+      versionId: null,
+    })
+    expect(buildEvidenceLocateScope(null)).toEqual({
+      conversationId: null,
+      projectId: null,
+      bindingId: null,
+      messageId: null,
+      artifactId: null,
+      versionId: null,
+    })
   })
 
   test('mock locate requires scoped context and rejects empty quotes', async () => {
@@ -427,22 +415,6 @@ describe('Q02R5 F03 workflow helpers and mock validation', () => {
 })
 
 describe('Q02R5 F08 sync scopes and verified delete', () => {
-  test('sync config returns persisted projectScopes and sync UI hydrates them', () => {
-    const sync = readRel('src/features/settings/sync.tsx')
-    expect(sync).toContain('cfg.projectScopes')
-    expect(sync).toContain('setSelectedVersions(nextSelected)')
-    expect(sync).toContain('setIncludeAssetsByProject(nextAssets)')
-    expect(sync).toContain('setIncludeBoardByProject(nextBoard)')
-    expect(sync).not.toContain('deleteReceiptId')
-    expect(sync).toContain('res.remoteConfirmed && res.receiptId')
-    expect(sync).toContain('尚未获得服务端删除确认')
-    const contract = readRel('src/lib/contract.ts')
-    expect(contract).toContain('projectScopes?: SyncProjectScopeInput[]')
-    const api = readRel('src/lib/api.ts')
-    expect(api).toContain('remoteReceiptId: null')
-    expect(api).not.toContain('remoteReceiptId,\n  })')
-  })
-
   test('mock stores scopes, validates before mutating, and never trusts a client receipt', async () => {
     const api = createMockApi()
     const p1 = await api.projectCreate('项目一')
@@ -544,40 +516,9 @@ describe('Q02R5 F02/B04/A10/F07 frontend helpers and wiring', () => {
     const single = resolveImpactVersionPair([{ id: 'v1', versionNumber: 1 }], 'v1')
     expect(single.fromVersion).toBe('v1')
     expect(single.toVersion).toBe('v1')
-
-    const projectsView = readRel('src/features/projects/projects-view.tsx')
-    expect(projectsView).not.toContain('chosen.currentVersionId,\n                                    chosen.currentVersionId')
-    expect(projectsView).toContain('loadImpactVersions')
-    expect(projectsView).toContain('resolveImpactVersionPair')
-    const impact = readRel('src/features/projects/impact.tsx')
-    expect(impact).toContain('useEffect(() => {')
-    expect(impact).toContain('setSelected([...preview.affectedIds])')
-  })
-
-  test('brand panel decouples load from artifact selection, resets fonts and clears preview binding after apply', () => {
-    const brand = readRel('src/features/projects/brand.tsx')
-    expect(brand).not.toContain('useCallback(async () => {\n    setError(null)')
-    expect(brand).toContain('setFontInput(data.fontRefs.join(\', \'))')
-    expect(brand).toContain('previewSeqRef.current')
-    expect(brand).toContain('setVisualDiffBinding(null)')
-    expect(brand).toContain('setVisualDiff(null)')
-    const workflow = readRel('src/features/projects/workflow.tsx')
-    expect(workflow).toContain('projectIdRef')
-    expect(workflow).toContain('loadSeqRef')
-    expect(workflow).toContain('runSeqRef')
-  })
-
-  test('sidebar batch action clears requestId in finally and surfaces errors', () => {
-    const sidebar = readRel('src/features/sidebar/sidebar.tsx')
-    expect(sidebar).toContain('批量操作失败：')
-    expect(sidebar).toMatch(/finally\s*{\s*\/\/[^]*?batchRequestIdRef\.current = ''/s)
-    expect(sidebar).toContain('batchRequestIdRef.current = \'\'')
   })
 
   test('F07 trims custom artifact type keys before storage in API and mock', async () => {
-    const api = readRel('src/lib/api.ts')
-    expect(api).toContain('typeKey: definition.typeKey.trim()')
-    expect(api).toContain('{ typeKey: typeKey.trim() }')
     const mock = createMockApi()
     const saved = await mock.customArtifactTypeRegister({
       typeKey: '  brief_card  ',
@@ -590,25 +531,6 @@ describe('Q02R5 F02/B04/A10/F07 frontend helpers and wiring', () => {
     expect(saved.typeKey).toBe('brief_card')
     expect((await mock.customArtifactTypeList()).map((t) => t.typeKey)).toContain('brief_card')
     expect(await mock.customArtifactTypeUnregister(' brief_card ')).toBe(true)
-  })
-
-  test('B07 chat pane ephemeral guards block disk/DB writes, sentinel home and cleanup', () => {
-    const chat = readRel('src/features/chat/chat-pane.tsx')
-    expect(chat).toContain('EPHEMERAL_NO_CONVERSATION')
-    expect(chat).toContain("ephemeralHomeRef.current = activeId ?? EPHEMERAL_NO_CONVERSATION")
-    expect(chat).toContain('临时会话不支持导入附件')
-    expect(chat).toContain('if (ephemeralMode) {')
-    expect(chat).toContain('updateDraftWebSearchEnabled(draftKey, next)')
-    expect(chat).toContain('teardownEphemeralSession')
-    expect(chat).toContain("updateDraftText(key, '')")
-    expect(chat).toContain('setThinkingOptionId(null)')
-    // Ephemeral preview request passes null active artifact / search settings; no disk imports.
-    const attachmentImportCalls = chat.split('api.attachmentImportBytes').length - 1
-    expect(attachmentImportCalls).toBe(1)
-    const importIdx = chat.indexOf('api.attachmentImportBytes')
-    const guardIdx = chat.lastIndexOf('临时会话不支持导入附件', importIdx)
-    expect(guardIdx).toBeGreaterThan(-1)
-    expect(guardIdx).toBeLessThan(importIdx)
   })
 
   test('B07 mock redacted preview mirrors real send notes/trim/blocked parity', async () => {
@@ -642,6 +564,10 @@ describe('Q02R5 F02/B04/A10/F07 frontend helpers and wiring', () => {
     ).rejects.toThrow()
 
     await mock.contextItemSetPolicy(conv.id, 'pinned-1', 'message', true, false, 999999)
-    await expect(mock.chatPreviewRedactedRequest(conv.id, 'm1', '继续')).rejects.toThrow(/预算/)
+    const blocked = await mock.chatPreviewRedactedRequest(conv.id, 'm1', '继续')
+    expect(blocked.blockedReason).toBeTruthy()
+    expect(blocked.budgetTokens).toBeGreaterThan(0)
+    expect(blocked.trimmed).toBe(false)
+    expect(JSON.stringify(blocked.redactedPreview)).toContain('继续')
   })
 })

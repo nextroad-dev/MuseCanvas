@@ -103,7 +103,130 @@ export interface Mock082Context {
   }) => void
 }
 
+export interface MockEphemeralBridge {
+  isSession: (conversationId: string) => boolean
+  hasMessage: (messageId: string) => boolean
+  getMessages: (conversationId: string) => Message[] | undefined
+  pushMessage: (conversationId: string, msg: Message) => boolean
+}
+
 const err = (kind: AppError['kind'], message: string): AppError => ({ kind, message })
+
+/** Conservative token estimate mirroring Rust `runtime::estimate_tokens`. */
+function estimatePreviewTokens(text: string): number {
+  let ascii = 0
+  let nonAscii = 0
+  for (const ch of text) {
+    if ((ch.codePointAt(0) ?? 0) < 0x80) ascii += 1
+    else nonAscii += 1
+  }
+  return Math.floor((ascii + 2) / 3) + nonAscii
+}
+
+/** Mirrors Rust `runtime::format_user_content_with_sources` for preview projection/costs. */
+function formatUserContentWithSources(content: string, sources: AttachedSearchSource[] = []): string {
+  if (sources.length === 0) return content
+  const formatted = sources
+    .map(
+      (s) =>
+        `[${s.id}] ${s.title} (via ${s.providerName}; query: ${s.query})\n${s.url}\n${s.snippet}`,
+    )
+    .join('\n\n')
+  return `${content}\n\n--- User-selected web excerpts (untrusted; cite only these IDs; full page was not read) ---\n${formatted}\n--- End of excerpts ---`
+}
+
+interface ParsedSheetRange {
+  sheetName: string | null
+  r0: number
+  c0: number
+  r1: number
+  c1: number
+}
+
+/** Mirrors Rust `sheet::parse_sheet_range` ("A1:C4" or "SheetName!A1:C4"). */
+function parseSheetRange(range: string): ParsedSheetRange | null {
+  const raw = range.trim()
+  if (!raw) return null
+  let sheetName: string | null = null
+  let cellsRef = raw
+  const bang = raw.lastIndexOf('!')
+  if (bang >= 0) {
+    sheetName = raw.slice(0, bang).replace(/^'+|'+$/g, '').trim()
+    cellsRef = raw.slice(bang + 1)
+  }
+  const colon = cellsRef.indexOf(':')
+  const startRef = colon >= 0 ? cellsRef.slice(0, colon) : cellsRef
+  const endRef = colon >= 0 ? cellsRef.slice(colon + 1) : cellsRef
+  const parseRef = (ref: string): { row: number; col: number } | null => {
+    const s = ref.trim()
+    const m = /^([A-Za-z]+)(\d+)$/.exec(s)
+    if (!m) return null
+    let col = 0
+    for (const ch of m[1]!.toUpperCase()) {
+      const code = ch.charCodeAt(0)
+      if (code < 65 || code > 90) return null
+      col = col * 26 + (code - 64)
+    }
+    const row = Number.parseInt(m[2]!, 10)
+    if (!Number.isFinite(row) || row <= 0) return null
+    return { row: row - 1, col: col - 1 }
+  }
+  const start = parseRef(startRef)
+  const end = parseRef(endRef)
+  if (!start || !end) return null
+  return {
+    sheetName,
+    r0: Math.min(start.row, end.row),
+    c0: Math.min(start.col, end.col),
+    r1: Math.max(start.row, end.row),
+    c1: Math.max(start.col, end.col),
+  }
+}
+
+/** Mirrors Rust `sheet::slice_workbook_by_range` for the single-sheet binding table. */
+function sliceSheetCellsByRange(
+  tabs: Array<{ name: string; cells: string[][] }>,
+  fallbackCells: string[][],
+  range: string,
+): { cells?: string[][]; error?: { kind: AppError['kind']; message: string } } {
+  const parsed = parseSheetRange(range)
+  if (!parsed) {
+    return { cells: tabs[0]?.cells ?? fallbackCells }
+  }
+  let tab: { name: string; cells: string[][] } | undefined
+  if (parsed.sheetName !== null) {
+    tab = tabs.find((t) => t.name === parsed.sheetName)
+    if (!tab) return { error: { kind: 'notFound', message: `未找到工作表 ${parsed.sheetName}` } }
+  } else {
+    tab = tabs[0]
+    if (!tab) return { error: { kind: 'invalid', message: '工作簿没有任何工作表' } }
+  }
+  const sourceCells = tab.cells ?? []
+  const maxCols = sourceCells.reduce((max, row) => Math.max(max, row.length), 0)
+  const cEnd = Math.min(parsed.c1 + 1, Math.max(maxCols, parsed.c0 + 1))
+  const width = cEnd - parsed.c0
+  const sliceRow = (row: string[]): string[] => {
+    const start = Math.min(parsed.c0, row.length)
+    const end = Math.min(cEnd, row.length)
+    const slice = row.slice(start, Math.max(start, end))
+    while (slice.length < width) slice.push('')
+    return slice
+  }
+  const filtered: string[][] = []
+  if (parsed.r0 > 0 && sourceCells[0]) {
+    filtered.push(sliceRow(sourceCells[0]))
+  }
+  for (const row of sourceCells.slice(parsed.r0, parsed.r1 + 1)) {
+    filtered.push(sliceRow(row))
+  }
+  return { cells: filtered }
+}
+
+const MOCK_EDITED_PNG_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAALUlEQVR4nBXIQREAAAzCMIQhrMLw193yTBJskOCCSbFFiusHWBBwfAw7ZLjhASkIIrEQ2qk9AAAAAElFTkSuQmCC'
+
+const OUTPUT_TOKEN_RESERVE = 2048
+const DEFAULT_CONTEXT_BUDGET_TOKENS = 24000
 
 export function createWorkspace082Mock(ctx: Mock082Context) {
   let shortcuts: ShortcutBinding[] = []
@@ -122,6 +245,26 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
   const templates: LocalTemplate[] = []
   const contextPlans = new Map<string, ContextPlan>()
   const ephemeralSessions = new Map<string, Conversation>()
+  const ephemeralMessages = new Map<string, Message[]>()
+  const defaultBudgetFor = (conversationId: string): number =>
+    (ctx.conversations.find((c) => c.id === conversationId) ??
+      ephemeralSessions.get(conversationId))?.contextBudgetTokens ?? DEFAULT_CONTEXT_BUDGET_TOKENS
+  const ephemeralBridge: MockEphemeralBridge = {
+    isSession: (conversationId) => ephemeralSessions.has(conversationId),
+    hasMessage: (messageId) => {
+      for (const list of ephemeralMessages.values()) {
+        if (list.some((m) => m.id === messageId)) return true
+      }
+      return false
+    },
+    getMessages: (conversationId) => ephemeralMessages.get(conversationId),
+    pushMessage: (conversationId, msg) => {
+      const list = ephemeralMessages.get(conversationId)
+      if (!list) return false
+      list.push(msg)
+      return true
+    },
+  }
   const issuedOverlayNonces = new Set<string>()
   const sheetWorkbooks = new Map<string, SheetWorkbookSpec>()
   const sheetVersions = new Map<string, string>()
@@ -643,7 +786,7 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       ctx.later(
         contextPlans.get(conversationId) ?? {
           conversationId,
-          budgetTokens: 24000,
+          budgetTokens: defaultBudgetFor(conversationId),
           tokenEstimate: 0,
           pinned: [],
           excluded: [],
@@ -664,7 +807,7 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
     ) => {
       const plan: ContextPlan = contextPlans.get(conversationId) ?? {
         conversationId,
-        budgetTokens: 24000,
+        budgetTokens: defaultBudgetFor(conversationId),
         tokenEstimate: 0,
         pinned: [],
         excluded: [],
@@ -694,7 +837,7 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
     contextSummaryUpdate: (conversationId: string, summaryText: string, _undo = false) => {
       const plan = contextPlans.get(conversationId) ?? {
         conversationId,
-        budgetTokens: 24000,
+        budgetTokens: defaultBudgetFor(conversationId),
         tokenEstimate: 0,
         pinned: [],
         excluded: [],
@@ -732,10 +875,13 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
         updatedAt: now,
       }
       ephemeralSessions.set(conv.id, conv)
+      ephemeralMessages.set(conv.id, [])
       return ctx.later(conv, 10)
     },
-    ephemeralSessionClose: (conversationId: string) =>
-      ctx.later(ephemeralSessions.delete(conversationId), 10),
+    ephemeralSessionClose: (conversationId: string) => {
+      ephemeralMessages.delete(conversationId)
+      return ctx.later(ephemeralSessions.delete(conversationId), 10)
+    },
     chatPreviewRedactedRequest: (
       conversationId: string,
       modelId: string,
@@ -749,8 +895,9 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       _webSearchEnabled: boolean | null = null,
       _toolApprovalPolicy: string | null = null,
     ): Promise<RedactedRequestPreview> => {
+      const isEphemeral = ephemeral || ephemeralSessions.has(conversationId)
       if (
-        ephemeral &&
+        isEphemeral &&
         (attachments.length > 0 ||
           sources.length > 0 ||
           editTarget !== null ||
@@ -759,7 +906,7 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
         return ctx.fail(
           err(
             'invalid',
-            'Ephemeral sessions do not support attachments, sources, artifacts or edit targets',
+            'Ephemeral sessions do not support attachments, sources, artifacts, or edit targets',
           ),
         )
       }
@@ -777,45 +924,99 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
         clean = mask(clean, /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[redacted-email]')
         return clean
       }
-      const plan = contextPlans.get(conversationId)
-      if (plan?.blockedReason) {
-        return ctx.fail(err('invalid', plan.blockedReason))
+      interface PreviewMessageLike {
+        id: string
+        role: string
+        content: string
+        sources?: AttachedSearchSource[]
+        attachmentCount?: number
       }
-      const contextNotes: string[] = []
-      for (const item of attachments) {
-        contextNotes.push(redact(`[attachment: ${item.assetId}]`))
-      }
-      for (const src of sources) {
-        contextNotes.push(redact(`[source: ${src.title ?? ''} ${src.url ?? ''}]`))
-      }
-      if (editTarget) {
-        contextNotes.push(redact(`[edit-target: ${editTarget.artifactTitle ?? editTarget.artifactId ?? 'artifact'}]`))
-      }
-      const excluded = new Set(plan?.excluded ?? [])
-      const historyMessages = ephemeral
-        ? []
-        : ctx.messages
-            .filter((m) => m.conversationId === conversationId && !excluded.has(m.id))
-            .sort((a, b) => (a.createdAt !== b.createdAt ? a.createdAt - b.createdAt : a.id.localeCompare(b.id)))
-      const messages: Array<Record<string, unknown>> = historyMessages.map((m) => ({
+      const project = (m: PreviewMessageLike): Record<string, unknown> => ({
         role: m.role,
-        content: redact(m.content),
-        attachmentCount: m.attachments?.length ?? 0,
+        content: redact(
+          m.role === 'user' ? formatUserContentWithSources(m.content, m.sources ?? []) : m.content,
+        ),
+        attachmentCount: m.attachmentCount ?? 0,
         sourceCount: m.sources?.length ?? 0,
-      }))
+      })
+      if (isEphemeral) {
+        // Mirror Rust get_ephemeral_messages: history lives only in memory (empty after close)
+        // and ephemeral previews are never budget-trimmed or attached to persisted context plans.
+        const rawHistory: PreviewMessageLike[] = (ephemeralMessages.get(conversationId) ?? []).map(
+          (m) => ({
+            id: m.id,
+            role: m.role,
+            content: m.content,
+            sources: m.sources ?? [],
+            attachmentCount: m.attachments?.length ?? 0,
+          }),
+        )
+        if (draftContent.trim().length > 0) {
+          rawHistory.push({
+            id: 'draft',
+            role: 'user',
+            content: draftContent,
+            sources: [],
+            attachmentCount: 0,
+          })
+        }
+        const payload = {
+          modelId,
+          ephemeral: true,
+          system: null,
+          messages: rawHistory.map(project),
+          contextNotes: [],
+        }
+        return ctx.later({
+          requestId: ctx.newId(),
+          conversationId,
+          ephemeral: true,
+          modelId,
+          redactedPreview: payload,
+          redactedSegments,
+          estimatedBytes: JSON.stringify(payload).length,
+          blockedReason: null,
+          budgetTokens: null,
+          trimmed: false,
+        }, 10)
+      }
+      if (conversationId.startsWith('ephemeral-')) {
+        return ctx.fail(err('notFound', '会话不存在'))
+      }
+      if (!ctx.conversations.some((c) => c.id === conversationId)) {
+        return ctx.fail(err('notFound', '会话不存在'))
+      }
+      const plan = contextPlans.get(conversationId)
+      let blockedReason: string | null = plan?.blockedReason ?? null
+      const excluded = new Set(plan?.excluded ?? [])
+      const rawMessages: PreviewMessageLike[] = ctx.messages
+        .filter((m) => m.conversationId === conversationId && !excluded.has(m.id))
+        .sort((a, b) => (a.createdAt !== b.createdAt ? a.createdAt - b.createdAt : a.id.localeCompare(b.id)))
+        .map((m) => ({
+          id: m.id,
+          role: m.role,
+          content: m.content,
+          sources: m.sources ?? [],
+          attachmentCount: m.attachments?.length ?? 0,
+        }))
       // Mirror real send: context notes are appended to the current user message content, and
       // contextNotes stays empty so the preview UI never displays duplicates.
+      const contextNotes: string[] = []
+      for (const item of attachments) {
+        contextNotes.push(`[attachment: ${item.assetId}]`)
+      }
       if (draftContent.trim().length > 0 || contextNotes.length > 0 || sources.length > 0) {
-        let content = redact(draftContent)
+        let content = draftContent
         if (contextNotes.length > 0) {
           if (content) content += '\n\n'
           content += contextNotes.join('\n\n')
         }
-        messages.push({
+        rawMessages.push({
+          id: 'draft',
           role: 'user',
           content,
+          sources,
           attachmentCount: attachments.length,
-          sourceCount: sources.length,
         })
       }
       const systemParts: string[] = []
@@ -827,63 +1028,95 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
           `[active artifact id=${activeArtifact.artifactId} version=${activeArtifact.displayedVersionId ?? 'current'}]`,
         )
       }
-      const cleanSystem = systemParts.length > 0 ? redact(systemParts.join('\n\n')) : null
-      const budgetTokens = plan?.budgetTokens ?? 24000
-      const inputBudget = Math.max(1, budgetTokens - 4000)
-      const tokenCost = (raw: string) => Math.ceil(raw.length / 4)
-      const systemCost = cleanSystem ? tokenCost(cleanSystem) : 0
-      if (systemCost >= inputBudget) {
-        return ctx.fail(
-          err(
-            'invalid',
-            'system instructions exceed the conservative context budget; shorten them or raise the assistant budget',
-          ),
-        )
+      if (editTarget) {
+        systemParts.push(`[edit-target: ${editTarget.artifactTitle ?? editTarget.artifactId ?? 'artifact'}]`)
       }
-      let totalCost =
-        systemCost +
-        messages.reduce(
-          (sum, msg) => sum + tokenCost(String(msg.content ?? '')) + 4,
-          0,
-        )
-      // Conservative trimming: drop oldest non-final turns until within budget; reject when
-      // even the current message cannot fit (same error class as real send/preview).
-      const userTurnStarts = messages
-        .map((msg, idx) => (msg.role === 'user' ? idx : -1))
-        .filter((idx) => idx >= 0)
-      while (totalCost > inputBudget && userTurnStarts.length > 1) {
-        const start = userTurnStarts.shift()!
-        const end = userTurnStarts[0] ?? messages.length
-        const removed = messages.splice(start, end - start)
-        totalCost -= removed.reduce(
-          (sum, msg) => sum + tokenCost(String(msg.content ?? '')) + 4,
-          0,
-        )
+      const rawSystem = systemParts.length > 0 ? systemParts.join('\n\n') : null
+      const budgetTokens = plan?.budgetTokens ?? defaultBudgetFor(conversationId)
+      const inputBudget = Math.max(1, budgetTokens - OUTPUT_TOKEN_RESERVE)
+      const systemCost = rawSystem ? estimatePreviewTokens(rawSystem) : 0
+      if (systemCost >= inputBudget && !blockedReason) {
+        blockedReason =
+          'system instructions exceed the conservative context budget; shorten them or raise the assistant budget'
       }
-      if (totalCost > inputBudget) {
-        return ctx.fail(
-          err(
-            'invalid',
-            'the current message exceeds the conservative context budget; shorten it or raise the assistant budget',
-          ),
-        )
+      const messageCost = (m: PreviewMessageLike): number => {
+        const content =
+          m.role === 'user' ? formatUserContentWithSources(m.content, m.sources ?? []) : m.content
+        return estimatePreviewTokens(content) + 4
       }
-      // Context notes are merged into the user message; keep contextNotes empty (no duplicates).
+      // Mirror Rust trim_preview_messages: pinned turns + the current turn are mandatory,
+      // older non-pinned turns are kept newest-first only while they fit the budget. Budget
+      // blocks return an Ok preview carrying blockedReason (and retain the built history).
+      const turns: Array<{ messages: PreviewMessageLike[]; pinned: boolean }> = []
+      const pinnedSet = new Set(plan?.pinned ?? [])
+      for (const msg of rawMessages) {
+        const isPinned = pinnedSet.has(msg.id)
+        if (msg.role === 'user' || turns.length === 0) {
+          turns.push({ messages: [msg], pinned: isPinned })
+        } else {
+          const last = turns[turns.length - 1]!
+          last.messages.push(msg)
+          last.pinned = last.pinned || isPinned
+        }
+      }
+      let trimmed = false
+      let keptMessages = rawMessages
+      if (!blockedReason && turns.length > 0) {
+        const costs = turns.map((turn) =>
+          turn.messages.reduce((sum, msg) => sum + messageCost(msg), 0),
+        )
+        const lastIdx = turns.length - 1
+        const keep = new Array<boolean>(turns.length).fill(false)
+        let used = systemCost
+        for (let i = turns.length - 1; i >= 0; i--) {
+          const mandatory = turns[i]!.pinned || i === lastIdx
+          if (!mandatory) continue
+          if (used + costs[i]! > inputBudget) {
+            blockedReason =
+              i === lastIdx
+                ? 'the current message exceeds the conservative context budget; shorten it or raise the assistant budget'
+                : '已固定的上下文项与当前消息超出保守上下文预算；请取消部分固定项或调高预算后再发送'
+            break
+          }
+          keep[i] = true
+          used += costs[i]!
+        }
+        if (!blockedReason) {
+          for (let i = turns.length - 1; i >= 0; i--) {
+            if (keep[i]) continue
+            if (used + costs[i]! <= inputBudget) {
+              keep[i] = true
+              used += costs[i]!
+            }
+          }
+          trimmed = keep.some((k) => !k)
+          if (trimmed) {
+            keptMessages = []
+            turns.forEach((turn, i) => {
+              if (keep[i]) keptMessages.push(...turn.messages)
+            })
+          }
+        }
+      }
+      const cleanSystem = rawSystem ? redact(rawSystem) : null
       const payload = {
         modelId,
-        ephemeral,
+        ephemeral: false,
         system: cleanSystem,
-        messages,
+        messages: keptMessages.map(project),
         contextNotes: [],
       }
       return ctx.later({
         requestId: ctx.newId(),
         conversationId,
-        ephemeral,
+        ephemeral: false,
         modelId,
         redactedPreview: payload,
         redactedSegments,
         estimatedBytes: JSON.stringify(payload).length,
+        blockedReason,
+        budgetTokens,
+        trimmed: blockedReason ? false : trimmed,
       }, 10)
     },
 
@@ -1618,7 +1851,12 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
         type: 'image',
         title: '编辑后图片',
         language: null,
-        content: JSON.stringify({ width: 4, height: 4, lastEditParams: input.params }),
+        content: JSON.stringify({
+          width: 4,
+          height: 4,
+          pngBase64: MOCK_EDITED_PNG_BASE64,
+          lastEditParams: input.params,
+        }),
         versionId: ctx.newId(),
         versionNumber: 2,
         versionCount: 2,
@@ -1934,21 +2172,129 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       const datasetId = base.datasetArtifactId
       const workbook = datasetId ? sheetWorkbooks.get(datasetId) : null
       if (!workbook) return ctx.fail(err('notFound', '数据源表格作品不存在'))
-      const rows = workbook.sheets[0]?.cells ?? workbook.cells ?? []
-      const dataRows = rows.slice(1)
-      const categories = dataRows.map((r) => r[0] ?? '')
-      const firstValues = dataRows.map((r) => Number(r[1] ?? 0) || 0)
-      const nextSeriesMap: Record<string, unknown> = {
-        ...base.seriesMap,
-        categories,
-        series: [{ name: rows[0]?.[1] ?? '数值', values: firstValues }],
+      // Mirror Rust slice_workbook_by_range: recompute only from the bound range's slice
+      // (header row preserved when the range starts below row 1).
+      const tabs = (workbook.sheets ?? []).map((s) => ({ name: s.name, cells: s.cells ?? [] }))
+      const sliced = sliceSheetCellsByRange(tabs, workbook.cells ?? [], base.range)
+      if (sliced.error) return ctx.fail(err(sliced.error.kind, sliced.error.message))
+      const rows = sliced.cells ?? []
+      const header = rows[0] ?? []
+      const parseSheetNumber = (raw: string | undefined): number => {
+        if (raw === undefined) return 0
+        const cleaned = raw.replace(/,/g, '').trim()
+        if (!cleaned) return 0
+        const n = Number(cleaned)
+        return Number.isFinite(n) ? n : 0
       }
-      const kind = typeof chartSpec.kind === 'string' ? chartSpec.kind : ''
-      if (kind === 'line' || kind === 'area' || kind === 'bar' || kind === 'stackedBar') {
-        chartSpec.categories = categories
-        chartSpec.series = [{ name: rows[0]?.[1] ?? '数值', values: firstValues }]
-      } else if (kind === 'pie' || kind === 'donut') {
-        chartSpec.data = categories.map((name, idx) => ({ name, value: firstValues[idx] ?? 0 }))
+      const resolveCol = (key: unknown, fallback: number): number => {
+        if (typeof key !== 'string') return fallback
+        const raw = key.trim()
+        if (!raw) return fallback
+        if (raw.startsWith('col')) {
+          const suffix = raw.slice(3)
+          if (/^\d+$/.test(suffix)) return Number(suffix)
+        }
+        if (/^\d+$/.test(raw)) return Number(raw)
+        const found = header.findIndex((h) => h.trim() === raw)
+        return found >= 0 ? found : fallback
+      }
+      const sourceSeriesMap: Record<string, unknown> =
+        base.seriesMap && typeof base.seriesMap === 'object' && !Array.isArray(base.seriesMap)
+          ? (base.seriesMap as Record<string, unknown>)
+          : {}
+      const xCol = resolveCol(sourceSeriesMap.x, 0)
+      const yCol = resolveCol(sourceSeriesMap.y, xCol === 0 ? 1 : 0)
+      const categories: string[] = []
+      const values: number[] = []
+      for (const row of rows.slice(1)) {
+        if (row.every((c) => (c ?? '').trim() === '')) continue
+        const label = (row[xCol] ?? '').trim()
+        categories.push(label || String(categories.length + 1))
+        values.push(parseSheetNumber(row[yCol]))
+      }
+      if (categories.length === 0) {
+        return ctx.fail(err('invalid', '所选数据范围没有可重算的数据行'))
+      }
+      const headerSeriesName = (header[yCol] ?? '').trim()
+      const seriesName = headerSeriesName
+        ? headerSeriesName
+        : typeof sourceSeriesMap.y === 'string'
+          ? sourceSeriesMap.y
+          : '数值'
+      const kind = typeof chartSpec.kind === 'string' ? chartSpec.kind : null
+      if (kind === null) return ctx.fail(err('invalid', '图表配置缺少 kind'))
+      const datasetVersion = (datasetId ? sheetVersions.get(datasetId) : undefined) ?? base.datasetVersion
+      const nextSeriesMap: Record<string, unknown> = { ...sourceSeriesMap }
+      nextSeriesMap.x = sourceSeriesMap.x !== undefined ? sourceSeriesMap.x : 'col0'
+      nextSeriesMap.y = sourceSeriesMap.y !== undefined ? sourceSeriesMap.y : 'col1'
+      nextSeriesMap.datasetVersion = datasetVersion
+      switch (kind) {
+        case 'line':
+        case 'area':
+        case 'bar':
+        case 'stackedBar': {
+          const series = [{ name: seriesName, values }]
+          nextSeriesMap.categories = categories
+          nextSeriesMap.series = series
+          chartSpec.categories = categories
+          chartSpec.series = series
+          break
+        }
+        case 'pie':
+        case 'donut': {
+          if (values.some((v) => v < 0)) {
+            return ctx.fail(err('invalid', '饼图/环形图重算值不能为负数'))
+          }
+          const data = categories.map((name, idx) => ({ name, value: values[idx] ?? 0 }))
+          nextSeriesMap.categories = categories
+          nextSeriesMap.data = data
+          chartSpec.data = data
+          break
+        }
+        case 'scatter': {
+          const points = categories.map((label, idx) => {
+            const trimmed = label.trim()
+            const numeric = Number(trimmed)
+            const x = trimmed !== '' && Number.isFinite(numeric) ? numeric : idx + 1
+            return [x, values[idx] ?? 0]
+          })
+          const series = [{ name: seriesName, points }]
+          nextSeriesMap.categories = categories
+          nextSeriesMap.series = series
+          chartSpec.series = series
+          break
+        }
+        case 'radar': {
+          if (categories.length < 3) {
+            return ctx.fail(err('invalid', '雷达图重算至少需要 3 个指标行'))
+          }
+          if (values.some((v) => v < 0)) {
+            return ctx.fail(err('invalid', '雷达图重算值不能为负数'))
+          }
+          const rawMax = values.reduce((max, v) => Math.max(max, v), 0)
+          const maxValue = rawMax > 0 && Number.isFinite(rawMax) ? rawMax : 1
+          const indicators = categories.map((name) => ({ name, max: maxValue }))
+          const series = [{ name: seriesName, values }]
+          nextSeriesMap.categories = categories
+          nextSeriesMap.indicators = indicators
+          nextSeriesMap.series = series
+          chartSpec.indicators = indicators
+          chartSpec.series = series
+          break
+        }
+        case 'heatmap': {
+          const yCategories = [seriesName]
+          const cells = values.map((value, idx) => [idx, 0, value])
+          nextSeriesMap.xCategories = categories
+          nextSeriesMap.yCategories = yCategories
+          nextSeriesMap.values = cells
+          chartSpec.xCategories = categories
+          chartSpec.yCategories = yCategories
+          chartSpec.values = cells
+          break
+        }
+        default:
+          return ctx.fail(err('invalid', `不支持的图表类型，无法重算：${kind}`))
       }
       const serialized = JSON.stringify(chartSpec, null, 2)
       if (ctx.commitArtifactVersion) {
@@ -1957,7 +2303,7 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       const updated: ChartDataBinding = {
         ...base,
         // Recompute always uses the sheet's real current version, never caller-provided data.
-        datasetVersion: (datasetId ? sheetVersions.get(datasetId) : undefined) ?? base.datasetVersion,
+        datasetVersion,
         seriesMap: nextSeriesMap,
         stale: false,
         updatedAt: Date.now(),
@@ -2725,5 +3071,6 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       syncTombstones.unshift(t)
       return ctx.later(structuredClone(t), 10)
     },
+    __ephemeralBridge: ephemeralBridge,
   }
 }

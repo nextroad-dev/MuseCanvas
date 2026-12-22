@@ -234,8 +234,41 @@ pub fn resolve_scoped_binding_id(
     scope: &SourceBindingScope<'_>,
     snapshot_id: &str,
 ) -> AppResult<Option<String>> {
-    // Message bindings are only eligible when no artifact/version scope was requested.
-    if scope.artifact_id.is_none() && scope.version_id.is_none() {
+    // An explicit binding ID is authoritative: resolve that exact binding inside the
+    // conversation and ignore any other message/artifact/version filters supplied alongside it.
+    if let Some(wanted_binding) = scope.binding_id {
+        let message_binding: Option<String> = conn
+            .query_row(
+                "SELECT ms.id
+                 FROM message_sources ms
+                 JOIN messages m ON m.id = ms.message_id
+                 WHERE ms.id = ?1 AND ms.source_id = ?2 AND m.conversation_id = ?3",
+                params![wanted_binding, snapshot_id, scope.conversation_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if message_binding.is_some() {
+            return Ok(message_binding);
+        }
+        let artifact_binding: Option<String> = conn
+            .query_row(
+                "SELECT avs.id
+                 FROM artifact_version_sources avs
+                 JOIN artifacts a ON a.id = avs.artifact_id
+                 WHERE avs.id = ?1 AND avs.source_id = ?2 AND a.conversation_id = ?3",
+                params![wanted_binding, snapshot_id, scope.conversation_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        return Ok(artifact_binding);
+    }
+
+    // Without an explicit binding ID, entity filters are OR-compatible across categories:
+    // a snapshot matches if it has a message binding matching `message_id` OR an
+    // artifact/version binding matching `artifact_id`/`version_id`.
+    let message_category_active = scope.message_id.is_some()
+        || (scope.artifact_id.is_none() && scope.version_id.is_none());
+    if message_category_active {
         let mut stmt = conn.prepare(
             "SELECT ms.id, ms.message_id
              FROM message_sources ms
@@ -248,11 +281,6 @@ pub fn resolve_scoped_binding_id(
         })?;
         for row in rows {
             let (binding_id, message_id) = row?;
-            if let Some(wanted) = scope.binding_id {
-                if binding_id != wanted {
-                    continue;
-                }
-            }
             if let Some(wanted) = scope.message_id {
                 if message_id != wanted {
                     continue;
@@ -262,8 +290,10 @@ pub fn resolve_scoped_binding_id(
         }
     }
 
-    // Artifact bindings are only eligible when no message scope was requested.
-    if scope.message_id.is_none() {
+    let artifact_category_active = scope.artifact_id.is_some()
+        || scope.version_id.is_some()
+        || scope.message_id.is_none();
+    if artifact_category_active {
         let mut stmt = conn.prepare(
             "SELECT avs.id, avs.artifact_id, avs.version_id
              FROM artifact_version_sources avs
@@ -280,11 +310,6 @@ pub fn resolve_scoped_binding_id(
         })?;
         for row in rows {
             let (binding_id, artifact_id, version_id) = row?;
-            if let Some(wanted) = scope.binding_id {
-                if binding_id != wanted {
-                    continue;
-                }
-            }
             if let Some(wanted) = scope.artifact_id {
                 if artifact_id != wanted {
                     continue;

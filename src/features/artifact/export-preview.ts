@@ -57,7 +57,7 @@ export function isExportPreviewFresh(
 ): boolean {
   if (!preview || !currentVersionId) return false
   if (preview.versionId !== currentVersionId) return false
-  if (typeof preview.digest === 'string' && !preview.digest.trim()) return false
+  if (typeof preview.digest !== 'string' || !preview.digest.trim()) return false
   if (expected?.artifactId && preview.artifactId !== expected.artifactId) return false
   if (expected?.mode && preview.mode !== expected.mode) return false
   if (expected?.pageBreaks !== undefined) {

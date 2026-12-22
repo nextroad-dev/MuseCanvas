@@ -165,7 +165,9 @@ pub(crate) fn persist_message_mentions(
 }
 
 /// Derives the routing task kind for a chat turn. Callers may pass an explicit task kind;
-/// otherwise infer deterministically from the request so routing never depends on rule order.
+/// otherwise inspect the request content deterministically before falling back to the
+/// active-artifact/edit default (`writing`), so an open artifact never forces writing when
+/// the user clearly asks for coding or analysis work.
 pub(crate) fn resolve_chat_task_kind(
     explicit: Option<&str>,
     content: &str,
@@ -174,21 +176,90 @@ pub(crate) fn resolve_chat_task_kind(
     if let Some(kind) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         return kind.to_owned();
     }
+    let lower = content.to_ascii_lowercase();
+    const CODING_CUES: &[&str] = &[
+        "```",
+        "fn",
+        "function",
+        "def ",
+        "sql",
+        "regex",
+        "正则",
+        "代码",
+        "函数",
+        "编程",
+        "调试",
+        "bug",
+        "debug",
+        "compile",
+        "编译",
+        "报错",
+        "脚本",
+        "语法",
+        "重构",
+        "refactor",
+        "单元测试",
+        "unit test",
+        "stack trace",
+        "stacktrace",
+        "exception",
+        "syntax error",
+        "typescript",
+        "javascript",
+        "python",
+        "golang",
+        "c++",
+        "c#",
+        "算法",
+        "数据结构",
+    ];
+    const ANALYSIS_CUES: &[&str] = &[
+        "分析",
+        "研究",
+        "对比",
+        "比较",
+        "总结",
+        "数据",
+        "趋势",
+        "论证",
+        "调研",
+        "评估",
+        "洞察",
+        "综述",
+        "归纳",
+        "推理",
+        "research",
+        "analyze",
+        "analyse",
+        "analysis",
+        "compare",
+        "comparison",
+        "summarize",
+        "summarise",
+        "summary",
+        "trend",
+        "data",
+        "evidence",
+        "evaluate",
+        "evaluation",
+        "investigate",
+        "survey",
+        "insight",
+        "statistics",
+        "statistical",
+        "correlation",
+        "forecast",
+    ];
+    if CODING_CUES.iter().any(|cue| lower.contains(cue)) {
+        return "coding".to_owned();
+    }
+    if ANALYSIS_CUES.iter().any(|cue| lower.contains(cue)) {
+        return "analysis".to_owned();
+    }
     if has_artifact_or_edit {
         return "writing".to_owned();
     }
-    let lower = content.to_ascii_lowercase();
-    if content.contains("```")
-        || lower.contains("fn ")
-        || lower.contains("function ")
-        || lower.contains("代码")
-        || lower.contains("bug")
-        || lower.contains("compile")
-    {
-        "coding".to_owned()
-    } else {
-        "analysis".to_owned()
-    }
+    "writing".to_owned()
 }
 
 #[tauri::command]
@@ -2133,5 +2204,54 @@ mod tests {
         assert_eq!(resolve_chat_task_kind(Some("writing"), "代码", false), "writing");
         assert_eq!(resolve_chat_task_kind(None, "写一段代码 ```fn main(){}```", false), "coding");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn q02r6_d01_resolve_chat_task_kind_uses_content_and_explicit_override() {
+        // Explicit taskKind always wins (trimmed), even when content says otherwise.
+        assert_eq!(
+            resolve_chat_task_kind(Some("writing"), "写代码修复 bug", true),
+            "writing"
+        );
+        assert_eq!(
+            resolve_chat_task_kind(Some("analysis"), "```fn main(){}```", false),
+            "analysis"
+        );
+        assert_eq!(
+            resolve_chat_task_kind(Some(" coding "), "帮我分析数据趋势", false),
+            "coding"
+        );
+
+        // Coding cues beat the active-artifact writing default.
+        assert_eq!(
+            resolve_chat_task_kind(None, "帮我写一段代码，修复这个 bug", true),
+            "coding"
+        );
+        assert_eq!(
+            resolve_chat_task_kind(None, "Write a SQL query to select users", true),
+            "coding"
+        );
+        assert_eq!(
+            resolve_chat_task_kind(None, "用 regex 匹配手机号", false),
+            "coding"
+        );
+
+        // Analysis cues also beat the active-artifact writing default.
+        assert_eq!(
+            resolve_chat_task_kind(None, "帮分析这段数据的趋势并做对比总结", true),
+            "analysis"
+        );
+        assert_eq!(
+            resolve_chat_task_kind(None, "Please research and analyze the market data", false),
+            "analysis"
+        );
+
+        // Artifact/edit default is writing when content has no coding/analysis cues.
+        assert_eq!(
+            resolve_chat_task_kind(None, "帮我润色这段文案", true),
+            "writing"
+        );
+        // Plain fallback is writing as well.
+        assert_eq!(resolve_chat_task_kind(None, "你好", false), "writing");
     }
 }

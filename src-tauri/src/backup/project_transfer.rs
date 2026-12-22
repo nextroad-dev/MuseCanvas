@@ -588,28 +588,40 @@ fn remap_id(id: &str, map: &mut BTreeMap<String, String>, collide: bool) -> Stri
     next
 }
 
-fn remap_json_value(value: &mut Value, id_map: &BTreeMap<String, String>) {
+fn remap_json_value(value: &mut Value, id_map: &BTreeMap<String, String>) -> bool {
     match value {
         Value::String(s) => {
             if let Some(mapped) = id_map.get(s.as_str()) {
-                *s = mapped.clone();
+                if mapped != s.as_str() {
+                    *s = mapped.clone();
+                    return true;
+                }
             } else if let Some(rest) = s.strip_prefix("conversation:") {
                 if let Some(mapped) = id_map.get(rest) {
-                    *s = format!("conversation:{mapped}");
+                    let next = format!("conversation:{mapped}");
+                    if next != *s {
+                        *s = next;
+                        return true;
+                    }
                 }
             }
+            false
         }
         Value::Array(items) => {
+            let mut changed = false;
             for item in items {
-                remap_json_value(item, id_map);
+                changed |= remap_json_value(item, id_map);
             }
+            changed
         }
         Value::Object(obj) => {
+            let mut changed = false;
             for v in obj.values_mut() {
-                remap_json_value(v, id_map);
+                changed |= remap_json_value(v, id_map);
             }
+            changed
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -619,8 +631,11 @@ fn remap_json_text(raw: &str, id_map: &BTreeMap<String, String>) -> String {
     }
     match serde_json::from_str::<Value>(raw) {
         Ok(mut value) => {
-            remap_json_value(&mut value, id_map);
-            serde_json::to_string(&value).unwrap_or_else(|_| raw.to_owned())
+            if remap_json_value(&mut value, id_map) {
+                serde_json::to_string(&value).unwrap_or_else(|_| raw.to_owned())
+            } else {
+                raw.to_owned()
+            }
         }
         Err(_) => {
             let mut out = raw.to_owned();
@@ -632,6 +647,13 @@ fn remap_json_text(raw: &str, id_map: &BTreeMap<String, String>) -> String {
             out
         }
     }
+}
+
+fn remap_optional_json_text(
+    raw: &Option<String>,
+    id_map: &BTreeMap<String, String>,
+) -> Option<String> {
+    raw.as_deref().map(|text| remap_json_text(text, id_map))
 }
 
 pub fn export_project_transfer(
@@ -1130,7 +1152,33 @@ pub fn export_project_transfer_with_data_dir(
         break;
     }
 
-    // Assets (including those referenced only by source snapshots / mentions) and their binary blobs.
+    // Project brand must be read before asset export so assets referenced only by
+    // `project_brands.asset_ids_json` are packaged together with their blobs.
+    let project_brand = conn
+        .query_row(
+            "SELECT palette_json, font_refs_json, asset_ids_json, updated_at
+             FROM project_brands WHERE project_id = ?1",
+            [project_id],
+            |r| {
+                Ok(TransferProjectBrand {
+                    palette_json: r.get(0)?,
+                    font_refs_json: r.get(1)?,
+                    asset_ids_json: r.get(2)?,
+                    updated_at: r.get(3)?,
+                })
+            },
+        )
+        .optional()?;
+    if let Some(ref brand) = project_brand {
+        let brand_asset_ids: Vec<String> =
+            serde_json::from_str(&brand.asset_ids_json).unwrap_or_default();
+        for aid in brand_asset_ids {
+            referenced_asset_ids.insert(aid);
+        }
+    }
+
+    // Assets (including those referenced only by project brands, source snapshots, or mentions)
+    // and their binary blobs.
     let mut assets = Vec::new();
     for aid in &referenced_asset_ids {
         if let Some(mut a) = conn
@@ -1182,21 +1230,6 @@ pub fn export_project_transfer_with_data_dir(
         }
     }
 
-    let project_brand = conn
-        .query_row(
-            "SELECT palette_json, font_refs_json, asset_ids_json, updated_at
-             FROM project_brands WHERE project_id = ?1",
-            [project_id],
-            |r| {
-                Ok(TransferProjectBrand {
-                    palette_json: r.get(0)?,
-                    font_refs_json: r.get(1)?,
-                    asset_ids_json: r.get(2)?,
-                    updated_at: r.get(3)?,
-                })
-            },
-        )
-        .optional()?;
     let exported_artifact_ids: BTreeSet<String> = artifacts.iter().map(|a| a.id.clone()).collect();
     let mut artifact_dependencies = Vec::new();
     {
@@ -1506,6 +1539,12 @@ fn validate_bundle_blobs(
     blobs: &BTreeMap<String, Vec<u8>>,
 ) -> AppResult<()> {
     for v in &bundle.artifact_versions {
+        if v.content.is_none() && v.disk_blob_key.is_none() {
+            return Err(AppError::invalid(format!(
+                "迁移包损坏：作品版本 {} 既无文本内容也无二进制数据，已拒绝导入（零写入）",
+                v.id
+            )));
+        }
         if let Some(key) = v.disk_blob_key.as_deref() {
             let bytes = blobs.get(key).ok_or_else(|| {
                 AppError::invalid(format!(
@@ -1533,20 +1572,65 @@ fn validate_bundle_blobs(
     let mut assets_by_id: BTreeMap<&str, &TransferAsset> = BTreeMap::new();
     for asset in &bundle.assets {
         assets_by_id.insert(asset.id.as_str(), asset);
-        if let Some(key) = asset.blob_key.as_deref() {
-            let bytes = blobs.get(key).ok_or_else(|| {
-                AppError::invalid(format!(
-                    "迁移包损坏：缺少资产 {} 的二进制数据 {key}，已拒绝导入（零写入）",
-                    asset.id
-                ))
-            })?;
-            let actual = sha256_bytes(bytes);
-            if !actual.eq_ignore_ascii_case(asset.sha256.trim()) {
-                return Err(AppError::invalid(format!(
-                    "迁移包资产 {} 的二进制校验和不匹配，已拒绝导入（零写入）",
-                    asset.id
-                )));
-            }
+    }
+    for asset in &bundle.assets {
+        let key = asset.blob_key.as_deref().ok_or_else(|| {
+            AppError::invalid(format!(
+                "迁移包损坏：资产 {} 缺少二进制数据引用，已拒绝导入（零写入）",
+                asset.id
+            ))
+        })?;
+        let bytes = blobs.get(key).ok_or_else(|| {
+            AppError::invalid(format!(
+                "迁移包损坏：缺少资产 {} 的二进制数据 {key}，已拒绝导入（零写入）",
+                asset.id
+            ))
+        })?;
+        let actual = sha256_bytes(bytes);
+        if !actual.eq_ignore_ascii_case(asset.sha256.trim()) {
+            return Err(AppError::invalid(format!(
+                "迁移包资产 {} 的二进制校验和不匹配，已拒绝导入（零写入）",
+                asset.id
+            )));
+        }
+    }
+
+    let require_referenced_asset = |context: &str, aid: &str| -> AppResult<()> {
+        let asset = assets_by_id.get(aid).ok_or_else(|| {
+            AppError::invalid(format!(
+                "迁移包损坏：{context} 引用的资产 {aid} 缺失，已拒绝导入（零写入）"
+            ))
+        })?;
+        let key = asset.blob_key.as_deref().ok_or_else(|| {
+            AppError::invalid(format!(
+                "迁移包损坏：{context} 引用的资产 {aid} 缺少二进制数据，已拒绝导入（零写入）"
+            ))
+        })?;
+        if !blobs.contains_key(key) {
+            return Err(AppError::invalid(format!(
+                "迁移包损坏：{context} 引用的资产 {aid} 二进制数据缺失，已拒绝导入（零写入）"
+            )));
+        }
+        Ok(())
+    };
+
+    if let Some(ref brand) = bundle.project_brand {
+        let brand_asset_ids: Vec<String> = serde_json::from_str(&brand.asset_ids_json).map_err(|_| {
+            AppError::invalid("迁移包损坏：项目品牌资产列表无法解析，已拒绝导入（零写入）")
+        })?;
+        for aid in brand_asset_ids {
+            require_referenced_asset("项目品牌", &aid)?;
+        }
+    }
+    for pa in &bundle.project_assets {
+        require_referenced_asset("项目资产", &pa.asset_id)?;
+    }
+    for ma in &bundle.message_assets {
+        require_referenced_asset("消息附件", &ma.asset_id)?;
+    }
+    for mention in &bundle.message_mentions {
+        if mention.kind == "file" {
+            require_referenced_asset("消息提及", &mention.target_id)?;
         }
     }
 
@@ -1559,24 +1643,7 @@ fn validate_bundle_blobs(
     let run_ids: BTreeSet<&str> = bundle.research_runs.iter().map(|r| r.id.as_str()).collect();
     for snap in &bundle.source_snapshots {
         if let Some(aid) = snap.asset_id.as_deref() {
-            let asset = assets_by_id.get(aid).ok_or_else(|| {
-                AppError::invalid(format!(
-                    "迁移包损坏：来源快照 {} 引用的资产 {aid} 缺失，已拒绝导入（零写入）",
-                    snap.id
-                ))
-            })?;
-            let key = asset.blob_key.as_deref().ok_or_else(|| {
-                AppError::invalid(format!(
-                    "迁移包损坏：来源快照 {} 引用的资产 {aid} 缺少二进制数据，已拒绝导入（零写入）",
-                    snap.id
-                ))
-            })?;
-            if !blobs.contains_key(key) {
-                return Err(AppError::invalid(format!(
-                    "迁移包损坏：来源快照 {} 引用的资产 {aid} 二进制数据缺失，已拒绝导入（零写入）",
-                    snap.id
-                )));
-            }
+            require_referenced_asset(&format!("来源快照 {}", snap.id), aid)?;
         }
         if let Some(dup) = snap.duplicate_of_source_id.as_deref() {
             if !snapshot_ids.contains(dup) {
@@ -1841,7 +1908,20 @@ pub fn import_project_transfer_with_data_dir(
         }
     }
     for asset in &bundle.assets {
-        remap_id(&asset.id, &mut id_map, exists);
+        // Assets are deduplicated by sha256 on import; resolve that mapping up front so JSON
+        // columns inserted earlier (e.g. message tool calls) reference the same final asset row.
+        if let Some(existing_id) = conn
+            .query_row(
+                "SELECT id FROM assets WHERE sha256 = ?1",
+                [&asset.sha256],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            id_map.insert(asset.id.clone(), existing_id);
+        } else {
+            remap_id(&asset.id, &mut id_map, exists);
+        }
     }
     for snap in &bundle.source_snapshots {
         remap_id(&snap.id, &mut id_map, exists);
@@ -2046,6 +2126,9 @@ pub fn import_project_transfer_with_data_dir(
             .project_instruction_revision_id
             .as_deref()
             .and_then(|rid| id_map.get(rid).cloned());
+        let tool_calls_json = remap_optional_json_text(&m.tool_calls_json, &id_map);
+        let sources_json = remap_optional_json_text(&m.sources_json, &id_map);
+        let edit_target_json = remap_optional_json_text(&m.edit_target_json, &id_map);
         tx.execute(
             "INSERT INTO messages
              (id, conversation_id, role, content, status, parent_message_id, variant_id, favorite,
@@ -2063,15 +2146,15 @@ pub fn import_project_transfer_with_data_dir(
                 if m.favorite { 1i64 } else { 0i64 },
                 m.created_at,
                 m.blocks_json,
-                m.tool_calls_json,
+                tool_calls_json,
                 m.reasoning_content,
                 m.usage_json,
                 m.error,
                 m.model_id,
-                m.sources_json,
+                sources_json,
                 new_instr_rev,
                 m.project_instruction_revision,
-                m.edit_target_json,
+                edit_target_json,
             ],
         )?;
     }
@@ -2145,6 +2228,7 @@ pub fn import_project_transfer_with_data_dir(
             }
             _ => (v.request_id.clone(), v.tool_call_id.clone()),
         };
+        let edit_target_json = remap_optional_json_text(&v.edit_target_json, &id_map);
         tx.execute(
             "INSERT INTO artifact_versions
              (id, artifact_id, parent_id, source, message_id, language, content, file_path, sha256,
@@ -2173,7 +2257,7 @@ pub fn import_project_transfer_with_data_dir(
                 new_copied_artifact,
                 new_copied_version,
                 new_copied_conv,
-                v.edit_target_json,
+                edit_target_json,
             ],
         )?;
     }
@@ -2561,6 +2645,7 @@ pub fn import_project_transfer_with_data_dir(
             .result_version_id
             .as_deref()
             .and_then(|vid| id_map.get(vid).cloned());
+        let target_json = remap_json_text(&proposal.target_json, &id_map);
         tx.execute(
             "INSERT INTO artifact_edit_proposals
              (id, conversation_id, artifact_id, base_version_id, target_json, original_hash,
@@ -2572,7 +2657,7 @@ pub fn import_project_transfer_with_data_dir(
                 new_cid,
                 new_aid,
                 new_base,
-                proposal.target_json,
+                target_json,
                 proposal.original_hash,
                 proposal.original_fragment,
                 proposal.proposed_fragment,
@@ -2804,6 +2889,26 @@ mod tests {
             archive.insert(k.clone(), ArchiveSource::Bytes(v.clone()));
         }
         crate::backup::archive::write_zip_archive(zip, &archive, ArchiveLimits::default()).unwrap();
+    }
+
+    fn write_zip_with_project_json(
+        zip: &Path,
+        entries: &BTreeMap<String, Vec<u8>>,
+        project: &Value,
+    ) {
+        let mut out = entries.clone();
+        let project_bytes = serde_json::to_vec_pretty(project).unwrap();
+        let mut manifest: ProjectTransferManifest =
+            serde_json::from_slice(out.get("manifest.json").unwrap()).unwrap();
+        manifest
+            .checksums
+            .insert("project.json".into(), sha256_bytes(&project_bytes));
+        out.insert("project.json".into(), project_bytes);
+        out.insert(
+            "manifest.json".into(),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        );
+        write_zip_entries(zip, &out);
     }
 
     struct Fixture {
@@ -4009,5 +4114,461 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&fresh_dir);
+    }
+
+    #[test]
+    fn collision_import_remaps_ids_inside_json_columns() {
+        let conn = crate::repo::test_conn();
+        let src_dir = temp_dir("json-refs-src");
+
+        let pid = repo::new_id();
+        let cid = repo::new_id();
+        let mid = repo::new_id();
+        let aid = repo::new_id();
+        let vid = repo::new_id();
+        let sid = repo::new_id();
+        let proposal = repo::new_id();
+
+        conn.execute(
+            "INSERT INTO projects (id, name, description, icon, archived, created_at, updated_at)
+             VALUES (?1, 'JSON引用项目', '', 'folder', 0, 1, 1)",
+            [&pid],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversations (id, title, project_id, created_at, updated_at)
+             VALUES (?1, '会话', ?2, 1, 1)",
+            params![&cid, &pid],
+        )
+        .unwrap();
+
+        let tool_calls_json = serde_json::to_string(&serde_json::json!([{
+            "callId": "call-1",
+            "toolName": "artifact.create",
+            "status": "completed",
+            "summary": format!("见 {aid} 的创建结果"),
+            "artifactId": aid,
+            "artifactVersionId": vid,
+            "artifactTitle": "作品标题",
+        }]))
+        .unwrap();
+        let sources_json = serde_json::to_string(&serde_json::json!([{
+            "id": "S1",
+            "title": "来源A",
+            "url": format!("https://example.com/ref/{aid}"),
+            "snippet": "摘录",
+            "retrievedAt": 10,
+            "providerId": "prov",
+            "providerName": "Provider",
+            "query": "q",
+            "sourceId": sid,
+            "artifactId": aid,
+            "conversationRef": format!("conversation:{cid}"),
+        }]))
+        .unwrap();
+        let message_edit_target_json = serde_json::to_string(&serde_json::json!({
+            "conversationId": cid,
+            "artifactId": aid,
+            "versionId": vid,
+            "artifactTitle": "作品标题",
+            "artifactType": "markdown",
+            "target": {"kind": "markdownParagraph", "paragraphIndex": 0},
+            "originalHash": "hash-1",
+            "originalFragment": "原始片段",
+        }))
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages
+             (id, conversation_id, role, content, status, created_at, tool_calls, sources, edit_target_json)
+             VALUES (?1, ?2, 'assistant', '回复', 'done', 2, ?3, ?4, ?5)",
+            params![
+                &mid,
+                &cid,
+                &tool_calls_json,
+                &sources_json,
+                &message_edit_target_json
+            ],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO artifacts (id, conversation_id, type, title, current_version_id, created_at, updated_at)
+             VALUES (?1, ?2, 'markdown', '作品', NULL, 3, 3)",
+            params![&aid, &cid],
+        )
+        .unwrap();
+        let version_edit_target_json = serde_json::to_string(&serde_json::json!({
+            "kind": "compositionNode",
+            "nodeId": aid,
+            "artifactId": aid,
+            "versionId": vid,
+            "previewText": "预览文本",
+        }))
+        .unwrap();
+        conn.execute(
+            "INSERT INTO artifact_versions
+             (id, artifact_id, parent_id, source, content, created_at, edit_target_json)
+             VALUES (?1, ?2, NULL, 'user', '# v1', 4, ?3)",
+            params![&vid, &aid, &version_edit_target_json],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE artifacts SET current_version_id = ?1 WHERE id = ?2",
+            params![&vid, &aid],
+        )
+        .unwrap();
+
+        let proposal_target_json = serde_json::to_string(&serde_json::json!({
+            "kind": "markdownParagraph",
+            "artifactId": aid,
+            "versionId": vid,
+            "previewText": "片段",
+        }))
+        .unwrap();
+        conn.execute(
+            "INSERT INTO artifact_edit_proposals
+             (id, conversation_id, artifact_id, base_version_id, target_json, original_hash,
+              original_fragment, proposed_fragment, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'hash-1', '旧', '新', 'pending', 5)",
+            params![&proposal, &cid, &aid, &vid, &proposal_target_json],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO source_snapshots
+             (id, kind, title, retrieved_at, snippet, snippet_basis, supports_facts, created_at)
+             VALUES (?1, 'manual', '来源', 6, '摘录', 'manualEntry', 1, 6)",
+            [&sid],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message_sources (id, message_id, source_id, local_label, label_group, created_at)
+             VALUES (?1, ?2, ?3, '1', 'manual', 6)",
+            params![repo::new_id(), &mid, &sid],
+        )
+        .unwrap();
+
+        let zip = src_dir.join("json-refs.museproject.zip");
+        export_project_transfer_with_data_dir(&conn, &src_dir, &pid, zip.to_str().unwrap(), true)
+            .unwrap();
+
+        let collision = import_project_transfer_with_data_dir(&conn, &src_dir, &zip).unwrap();
+        assert!(collision.remapped_for_collision);
+        let map = &collision.id_map;
+        let new_cid = map[&cid].clone();
+        let new_mid = map[&mid].clone();
+        let new_aid = map[&aid].clone();
+        let new_vid = map[&vid].clone();
+        let new_sid = map[&sid].clone();
+        let new_proposal = map[&proposal].clone();
+        assert_ne!(new_cid, cid);
+        assert_ne!(new_mid, mid);
+        assert_ne!(new_aid, aid);
+        assert_ne!(new_vid, vid);
+        assert_ne!(new_sid, sid);
+        assert_ne!(new_proposal, proposal);
+
+        let (c_tool_calls, c_sources, c_edit_target): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = conn
+            .query_row(
+                "SELECT tool_calls, sources, edit_target_json FROM messages WHERE id = ?1",
+                [&new_mid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+
+        let tool_calls: Value =
+            serde_json::from_str(c_tool_calls.as_deref().unwrap()).unwrap();
+        assert_eq!(tool_calls[0]["artifactId"], new_aid.as_str());
+        assert_eq!(tool_calls[0]["artifactVersionId"], new_vid.as_str());
+        assert_eq!(tool_calls[0]["summary"], format!("见 {aid} 的创建结果"));
+        assert_eq!(tool_calls[0]["artifactTitle"], "作品标题");
+        assert_eq!(tool_calls[0]["toolName"], "artifact.create");
+
+        let sources: Value = serde_json::from_str(c_sources.as_deref().unwrap()).unwrap();
+        assert_eq!(sources[0]["sourceId"], new_sid.as_str());
+        assert_eq!(sources[0]["artifactId"], new_aid.as_str());
+        assert_eq!(
+            sources[0]["conversationRef"],
+            format!("conversation:{new_cid}")
+        );
+        assert_eq!(
+            sources[0]["url"],
+            format!("https://example.com/ref/{aid}")
+        );
+        assert_eq!(sources[0]["title"], "来源A");
+
+        let edit_target: Value =
+            serde_json::from_str(c_edit_target.as_deref().unwrap()).unwrap();
+        assert_eq!(edit_target["conversationId"], new_cid.as_str());
+        assert_eq!(edit_target["artifactId"], new_aid.as_str());
+        assert_eq!(edit_target["versionId"], new_vid.as_str());
+        assert_eq!(edit_target["artifactTitle"], "作品标题");
+        assert_eq!(edit_target["originalFragment"], "原始片段");
+
+        let c_version_edit_target: Option<String> = conn
+            .query_row(
+                "SELECT edit_target_json FROM artifact_versions WHERE id = ?1",
+                [&new_vid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let version_edit_target: Value =
+            serde_json::from_str(c_version_edit_target.as_deref().unwrap()).unwrap();
+        assert_eq!(version_edit_target["nodeId"], new_aid.as_str());
+        assert_eq!(version_edit_target["artifactId"], new_aid.as_str());
+        assert_eq!(version_edit_target["versionId"], new_vid.as_str());
+        assert_eq!(version_edit_target["kind"], "compositionNode");
+
+        let c_proposal_target: String = conn
+            .query_row(
+                "SELECT target_json FROM artifact_edit_proposals WHERE id = ?1",
+                [&new_proposal],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let proposal_target: Value = serde_json::from_str(&c_proposal_target).unwrap();
+        assert_eq!(proposal_target["artifactId"], new_aid.as_str());
+        assert_eq!(proposal_target["versionId"], new_vid.as_str());
+        assert_eq!(proposal_target["previewText"], "片段");
+
+        let _ = std::fs::remove_dir_all(&src_dir);
+    }
+
+    #[test]
+    fn rejects_bundles_with_missing_blob_refs_before_db_writes() {
+        let conn = crate::repo::test_conn();
+        let src_dir = temp_dir("missing-blob-ref-src");
+        let pid = repo::new_id();
+        let cid = repo::new_id();
+        let aid = repo::new_id();
+        let vid = repo::new_id();
+        let asset_id = repo::new_id();
+        let asset_bytes = b"project asset bytes".to_vec();
+        let asset_sha = sha_hex(&asset_bytes);
+        let asset_rel = format!(
+            "attachments/objects/{}/{}/{}.bin",
+            &asset_sha[0..2],
+            &asset_sha[2..4],
+            asset_sha
+        );
+        std::fs::create_dir_all(src_dir.join(&asset_rel).parent().unwrap()).unwrap();
+        std::fs::write(src_dir.join(&asset_rel), &asset_bytes).unwrap();
+        let disk_bytes = b"disk artifact bytes".to_vec();
+        let disk_rel = format!("artifacts/{aid}/{vid}.content");
+        std::fs::create_dir_all(src_dir.join(format!("artifacts/{aid}"))).unwrap();
+        std::fs::write(src_dir.join(&disk_rel), &disk_bytes).unwrap();
+        let disk_sha = sha_hex(&disk_bytes);
+
+        conn.execute(
+            "INSERT INTO projects (id, name, description, icon, archived, created_at, updated_at)
+             VALUES (?1, '缺失blob引用项目', '', 'folder', 0, 1, 1)",
+            [&pid],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversations (id, title, project_id, created_at, updated_at)
+             VALUES (?1, '会话', ?2, 1, 1)",
+            params![&cid, &pid],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO artifacts (id, conversation_id, type, title, current_version_id, created_at, updated_at)
+             VALUES (?1, ?2, 'markdown', '作品', NULL, 1, 1)",
+            params![&aid, &cid],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO artifact_versions
+             (id, artifact_id, parent_id, source, language, content, file_path, sha256, created_at)
+             VALUES (?1, ?2, NULL, 'user', NULL, NULL, ?3, ?4, 1)",
+            params![&vid, &aid, &disk_rel, &disk_sha],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE artifacts SET current_version_id = ?1 WHERE id = ?2",
+            params![&vid, &aid],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO assets
+             (id, sha256, original_name, kind, mime, size_bytes, relative_path, parse_status, confirmed, created_at, updated_at)
+             VALUES (?1, ?2, 'a.bin', 'image', 'image/png', ?3, ?4, 'parsed', 1, 1, 1)",
+            params![
+                &asset_id,
+                &asset_sha,
+                asset_bytes.len() as i64,
+                &asset_rel
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO project_assets (project_id, asset_id, display_name, selected_for_context, added_at)
+             VALUES (?1, ?2, 'A', 0, 1)",
+            params![&pid, &asset_id],
+        )
+        .unwrap();
+
+        let zip = src_dir.join("blob-refs.museproject.zip");
+        export_project_transfer_with_data_dir(&conn, &src_dir, &pid, zip.to_str().unwrap(), true)
+            .unwrap();
+        let entries = read_zip_entries(&zip);
+        let original_project: Value =
+            serde_json::from_slice(entries.get("project.json").unwrap()).unwrap();
+
+        let assert_zero_writes = |label: &str, bad_zip: &Path| {
+            let fresh = crate::repo::test_conn();
+            let target =
+                std::env::temp_dir().join(format!("mc-xfer-missing-ref-{}", repo::new_id()));
+            let before = table_counts(&fresh);
+            let err = import_project_transfer_with_data_dir(&fresh, &target, bad_zip).unwrap_err();
+            assert!(
+                err.message.contains("校验")
+                    || err.message.contains("缺少")
+                    || err.message.contains("损坏")
+                    || err.message.contains("二进制"),
+                "{label}: unexpected error: {}",
+                err.message
+            );
+            assert_eq!(table_counts(&fresh), before, "{label}: DB must have zero writes");
+            assert!(!target.exists(), "{label}: target data dir must have no disk writes");
+        };
+
+        // 1. Asset with blob_key omitted/null must be rejected even when no source snapshot references it.
+        let mut missing_asset_key = original_project.clone();
+        missing_asset_key["assets"][0]["blobKey"] = Value::Null;
+        let missing_asset_key_zip = src_dir.join("missing-asset-key.museproject.zip");
+        write_zip_with_project_json(&missing_asset_key_zip, &entries, &missing_asset_key);
+        assert_zero_writes("asset without blobKey", &missing_asset_key_zip);
+
+        // 2. Asset blob_key points at a blob absent from the archive.
+        let mut missing_asset_blob = original_project.clone();
+        missing_asset_blob["assets"][0]["blobKey"] =
+            Value::String("blobs/asset-does-not-exist.bin".into());
+        let missing_asset_blob_zip = src_dir.join("missing-asset-blob.museproject.zip");
+        write_zip_with_project_json(&missing_asset_blob_zip, &entries, &missing_asset_blob);
+        assert_zero_writes("asset blob absent", &missing_asset_blob_zip);
+
+        // 3. Artifact version with neither inline content nor disk_blob_key.
+        let mut missing_version_blob = original_project.clone();
+        missing_version_blob["artifactVersions"][0]["content"] = Value::Null;
+        missing_version_blob["artifactVersions"][0]["diskBlobKey"] = Value::Null;
+        let missing_version_blob_zip = src_dir.join("missing-version-blob.museproject.zip");
+        write_zip_with_project_json(&missing_version_blob_zip, &entries, &missing_version_blob);
+        assert_zero_writes(
+            "version without content or diskBlobKey",
+            &missing_version_blob_zip,
+        );
+
+        let _ = std::fs::remove_dir_all(&src_dir);
+    }
+
+    #[test]
+    fn brand_only_asset_roundtrips_through_collision_import() {
+        let src_conn = crate::repo::test_conn();
+        let src_dir = temp_dir("brand-only-src");
+        let pid = repo::new_id();
+        let asset_id = repo::new_id();
+        let asset_bytes = b"brand-only logo bytes".to_vec();
+        let asset_sha = sha_hex(&asset_bytes);
+        let asset_rel = format!(
+            "attachments/objects/{}/{}/{}.bin",
+            &asset_sha[0..2],
+            &asset_sha[2..4],
+            asset_sha
+        );
+        std::fs::create_dir_all(src_dir.join(&asset_rel).parent().unwrap()).unwrap();
+        std::fs::write(src_dir.join(&asset_rel), &asset_bytes).unwrap();
+
+        src_conn
+            .execute(
+                "INSERT INTO projects (id, name, description, icon, archived, created_at, updated_at)
+                 VALUES (?1, '品牌资源项目', '', 'folder', 0, 1, 1)",
+                [&pid],
+            )
+            .unwrap();
+        src_conn
+            .execute(
+                "INSERT INTO assets
+                 (id, sha256, original_name, kind, mime, size_bytes, relative_path, parse_status, confirmed, created_at, updated_at)
+                 VALUES (?1, ?2, 'brand-logo.png', 'image', 'image/png', ?3, ?4, 'parsed', 1, 2, 2)",
+                params![
+                    &asset_id,
+                    &asset_sha,
+                    asset_bytes.len() as i64,
+                    &asset_rel
+                ],
+            )
+            .unwrap();
+        // Only project_brands references this asset (no project_assets/message_assets/mentions/snapshots).
+        src_conn
+            .execute(
+                "INSERT INTO project_brands (project_id, palette_json, font_refs_json, asset_ids_json, updated_at)
+                 VALUES (?1, '{\"primary\":\"#abcdef\"}', '[\"Inter\"]', ?2, 3)",
+                params![
+                    &pid,
+                    serde_json::to_string(&vec![&asset_id]).unwrap()
+                ],
+            )
+            .unwrap();
+
+        let zip = src_dir.join("brand-only.museproject.zip");
+        let manifest =
+            export_project_transfer_with_data_dir(&src_conn, &src_dir, &pid, zip.to_str().unwrap(), true)
+                .unwrap();
+        let asset_blob = format!("blobs/asset-{asset_sha}.bin");
+        assert!(
+            manifest.checksums.contains_key(&asset_blob),
+            "brand-only asset blob must be exported"
+        );
+        assert_eq!(manifest.counts.get("assets"), Some(&1));
+        let entries = read_zip_entries(&zip);
+        let bundle_json: Value =
+            serde_json::from_slice(entries.get("project.json").unwrap()).unwrap();
+        assert_eq!(bundle_json["assets"].as_array().unwrap().len(), 1);
+        assert_eq!(bundle_json["assets"][0]["id"], asset_id.as_str());
+
+        // Collision target DB already has a project with the same ID but no asset row, so the
+        // imported asset receives a freshly remapped ID.
+        let dst_conn = crate::repo::test_conn();
+        dst_conn
+            .execute(
+                "INSERT INTO projects (id, name, description, icon, archived, created_at, updated_at)
+                 VALUES (?1, '已有项目', '', 'folder', 0, 1, 1)",
+                [&pid],
+            )
+            .unwrap();
+        let dst_dir = std::env::temp_dir().join(format!("mc-xfer-brand-dst-{}", repo::new_id()));
+        let imp = import_project_transfer_with_data_dir(&dst_conn, &dst_dir, &zip).unwrap();
+        assert!(imp.remapped_for_collision);
+        assert_ne!(imp.imported_project_id, pid);
+        let new_asset_id = imp.id_map[&asset_id].clone();
+        assert_ne!(new_asset_id, asset_id);
+
+        let brand_asset_ids_json: String = dst_conn
+            .query_row(
+                "SELECT asset_ids_json FROM project_brands WHERE project_id = ?1",
+                [&imp.imported_project_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let brand_asset_ids: Vec<String> = serde_json::from_str(&brand_asset_ids_json).unwrap();
+        assert_eq!(brand_asset_ids, vec![new_asset_id.clone()]);
+
+        let (sha, rel): (String, String) = dst_conn
+            .query_row(
+                "SELECT sha256, relative_path FROM assets WHERE id = ?1",
+                [&new_asset_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(sha, asset_sha);
+        assert_eq!(std::fs::read(dst_dir.join(&rel)).unwrap(), asset_bytes);
+
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&dst_dir);
     }
 }

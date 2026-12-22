@@ -15,9 +15,9 @@ export function OverlayPortalProvider({ container, children }: OverlayPortalProv
   return <OverlayPortalContext.Provider value={container}>{children}</OverlayPortalContext.Provider>
 }
 
-export function useOverlayContainer(): HTMLElement {
+export function useOverlayContainer(): HTMLElement | null {
   const scoped = useContext(OverlayPortalContext)
-  return scoped ?? document.body
+  return scoped ?? (typeof document !== 'undefined' ? document.body : null)
 }
 
 /** Check if the user prefers reduced motion right now. */

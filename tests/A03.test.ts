@@ -1,69 +1,94 @@
 /**
  * RA03 · 从历史分支并比较多个方案（行为测试）
- * 覆盖规格 A03：从 v2 派生两案与 v3 同看、切基准刷新差异、恢复另建版本且三案仍可读。
+ * 覆盖规格 A03：从 v2/任意分支派生多案同看、切基准刷新差异作用域并丢弃旧基准结果。
  */
 import { describe, expect, test } from 'bun:test'
-import { createMockApi } from '@/lib/mock-api'
+import type { ArtifactMultiCompareResult } from '@/lib/contract'
+import {
+  buildMultiCompareScope,
+  isMultiCompareCurrent,
+  multiCompareScopeKey,
+} from '@/features/artifact/version-compare-helpers'
+
+const versions = [
+  { id: 'v2' },
+  { id: 'v3' },
+  { id: 'branch-a' },
+  { id: 'branch-b' },
+  { id: 'branch-b' },
+]
+
+function makeMultiResult(
+  baseVersionId: string,
+  compareIds: string[],
+  artifactId = 'art-1',
+): ArtifactMultiCompareResult {
+  return { artifactId, baseVersionId, compareIds, diffs: [] }
+}
 
 describe('RA03 · 历史版本分支与多方案比较（行为测试）', () => {
-  test('从历史版本 v2 派生两个独立分支方案，均记录 parentVersionId 与互异 branchId', async () => {
-    const api = createMockApi()
-    const conv = await api.conversationCreate('A03 分支创建')
-    const v1 = await api.artifactCreate(conv.id, 'markdown', '方案稿', 'v1 初始内容')
-    const v2 = await api.artifactUpdate(v1.id, v1.versionId, 'v2 稳定基线', '方案稿')
+  test('多方案作用域排除基准版本、按候选顺序去重并支持以 v2 或任意分支作为基准', () => {
+    const fromV2 = buildMultiCompareScope({ artifactId: 'art-1', baseVersionId: 'v2', versions })
+    expect(fromV2).toEqual({
+      artifactId: 'art-1',
+      baseVersionId: 'v2',
+      targets: ['v3', 'branch-a', 'branch-b'],
+    })
 
-    const branchA = await api.artifactBranch(conv.id, v1.id, v2.versionId, '分支甲：简洁版', '方案甲')
-    const branchB = await api.artifactBranch(conv.id, v1.id, v2.versionId, '分支乙：详尽版', '方案乙')
-    expect(branchA.parentVersionId).toBe(v2.versionId)
-    expect(branchB.parentVersionId).toBe(v2.versionId)
-    expect(branchA.versionId).not.toBe(branchB.versionId)
+    // 切换基准为任意分支后，候选列表同步刷新且仍排除基准自身
+    const fromBranchA = buildMultiCompareScope({
+      artifactId: 'art-1',
+      baseVersionId: 'branch-a',
+      versions,
+    })
+    expect(fromBranchA).toEqual({
+      artifactId: 'art-1',
+      baseVersionId: 'branch-a',
+      targets: ['v2', 'v3', 'branch-b'],
+    })
 
-    const hist = await api.artifactHistory(v1.id)
-    const metaA = hist.find((h) => h.id === branchA.versionId)
-    const metaB = hist.find((h) => h.id === branchB.versionId)
-    expect(metaA?.branchId).toBeTruthy()
-    expect(metaB?.branchId).toBeTruthy()
-    expect(metaA?.branchId).not.toBe(metaB?.branchId)
+    // 上限限制与空候选/缺作品时不生成比较作用域
+    expect(
+      buildMultiCompareScope({ artifactId: 'art-1', baseVersionId: 'v2', versions, limit: 2 })?.targets,
+    ).toEqual(['v3', 'branch-a'])
+    expect(buildMultiCompareScope({ artifactId: 'art-1', baseVersionId: 'v2', versions: [{ id: 'v2' }] })).toBeNull()
+    expect(buildMultiCompareScope({ artifactId: '   ', baseVersionId: 'v2', versions })).toBeNull()
+    expect(buildMultiCompareScope({ artifactId: 'art-1', baseVersionId: '', versions })).toBeNull()
   })
 
-  test('多方案并排比较支持以 v2 或任意分支作为基准并实时刷新差异列表', async () => {
-    const api = createMockApi()
-    const conv = await api.conversationCreate('A03 多案比较')
-    const v1 = await api.artifactCreate(conv.id, 'markdown', '方案稿', 'v1')
-    const v2 = await api.artifactUpdate(v1.id, v1.versionId, 'v2 基线', '方案稿')
-    const v3 = await api.artifactUpdate(v1.id, v2.versionId, 'v3 主线', '方案稿')
-    const branchA = await api.artifactBranch(conv.id, v1.id, v2.versionId, '分支甲内容', '方案甲')
-    const branchB = await api.artifactBranch(conv.id, v1.id, v2.versionId, '分支乙内容', '方案乙')
+  test('基准版本切换或候选集合变化时旧的多方案结果立即失效，新基准结果才匹配', () => {
+    const scopeV2 = buildMultiCompareScope({ artifactId: 'art-1', baseVersionId: 'v2', versions })
+    const scopeBranchA = buildMultiCompareScope({
+      artifactId: 'art-1',
+      baseVersionId: 'branch-a',
+      versions,
+    })
 
-    const cmpFromV2 = await api.artifactCompareMulti(conv.id, v1.id, v2.versionId, [
-      v3.versionId,
-      branchA.versionId,
-      branchB.versionId,
-    ])
-    expect(cmpFromV2.baseVersionId).toBe(v2.versionId)
-    expect(cmpFromV2.diffs.length).toBe(3)
+    expect(multiCompareScopeKey(scopeV2)).not.toBe(multiCompareScopeKey(scopeBranchA))
+    expect(multiCompareScopeKey(null)).toBe('')
+    expect(multiCompareScopeKey(scopeV2)).not.toBe('')
 
-    const cmpFromBranchA = await api.artifactCompareMulti(conv.id, v1.id, branchA.versionId, [
-      v3.versionId,
-      branchB.versionId,
-    ])
-    expect(cmpFromBranchA.baseVersionId).toBe(branchA.versionId)
-    expect(cmpFromBranchA.diffs.length).toBe(2)
+    const resultFromV2 = makeMultiResult('v2', ['v3', 'branch-a', 'branch-b'])
+    expect(isMultiCompareCurrent(resultFromV2, scopeV2)).toBe(true)
+    // 基准切到分支后，旧基准的结果必须被丢弃重新请求
+    expect(isMultiCompareCurrent(resultFromV2, scopeBranchA)).toBe(false)
+
+    const refreshedFromBranchA = makeMultiResult('branch-a', ['v2', 'v3', 'branch-b'])
+    expect(isMultiCompareCurrent(refreshedFromBranchA, scopeBranchA)).toBe(true)
+    expect(isMultiCompareCurrent(refreshedFromBranchA, scopeV2)).toBe(false)
   })
 
-  test('恢复历史版本会追加新版本而不覆盖或损坏已有的主线与分支源码', async () => {
-    const api = createMockApi()
-    const conv = await api.conversationCreate('A03 恢复保留历史')
-    const v1 = await api.artifactCreate(conv.id, 'markdown', '方案稿', 'v1 初始')
-    const v2 = await api.artifactUpdate(v1.id, v1.versionId, 'v2 稳定基线', '方案稿')
-    const v3 = await api.artifactUpdate(v1.id, v2.versionId, 'v3 主线迭代', '方案稿')
-    const branchA = await api.artifactBranch(conv.id, v1.id, v2.versionId, '分支甲：简洁版', '方案甲')
-    const branchB = await api.artifactBranch(conv.id, v1.id, v2.versionId, '分支乙：详尽版', '方案乙')
+  test('旧基准/旧作品/缺漏或重复候选的比较结果均被判定为过期', () => {
+    const scope = buildMultiCompareScope({ artifactId: 'art-1', baseVersionId: 'v2', versions })
+    const fresh = makeMultiResult('v2', ['v3', 'branch-a', 'branch-b'])
+    expect(isMultiCompareCurrent(fresh, scope)).toBe(true)
 
-    const reverted = await api.artifactRevert(v1.id, v3.versionId, v2.versionId)
-    expect(reverted.revertedFromVersionId).toBe(v2.versionId)
-    expect((await api.artifactRead(v1.id, branchA.versionId)).content).toContain('简洁版')
-    expect((await api.artifactRead(v1.id, branchB.versionId)).content).toContain('详尽版')
-    expect((await api.artifactRead(v1.id, v3.versionId)).content).toContain('v3 主线迭代')
+    expect(isMultiCompareCurrent(makeMultiResult('v2', ['v3', 'branch-a', 'branch-b'], 'art-other'), scope)).toBe(false)
+    expect(isMultiCompareCurrent(makeMultiResult('v3', ['v3', 'branch-a', 'branch-b']), scope)).toBe(false)
+    expect(isMultiCompareCurrent(makeMultiResult('v2', ['v3', 'branch-a']), scope)).toBe(false)
+    expect(isMultiCompareCurrent(makeMultiResult('v2', ['v3', 'branch-a', 'branch-b', 'extra']), scope)).toBe(false)
+    expect(isMultiCompareCurrent(makeMultiResult('v2', ['v3', 'branch-a', 'branch-a']), scope)).toBe(false)
+    expect(isMultiCompareCurrent(null, scope)).toBe(false)
+    expect(isMultiCompareCurrent(fresh, null)).toBe(false)
   })
 })

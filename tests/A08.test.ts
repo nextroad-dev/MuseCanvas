@@ -3,9 +3,26 @@
  * 覆盖规格 A08：输入法组合期间不触发、快捷键规范化、重绑检测同域冲突并可持久化与撤销。
  */
 import { describe, expect, test } from 'bun:test'
+import type { ShortcutBinding } from '@/lib/contract'
 import { formatKeyEventChord } from '@/features/commands/command-palette'
 import { installDesktopGuards } from '@/lib/desktop'
-import { createMockApi } from '@/lib/mock-api'
+
+function createWindowHarness() {
+  const listeners = new Map<string, Array<(e: unknown) => void>>()
+  const win = {
+    addEventListener: (type: string, fn: (e: unknown) => void) => {
+      const list = listeners.get(type) ?? []
+      list.push(fn)
+      listeners.set(type, list)
+    },
+    removeEventListener: (type: string, fn: (e: unknown) => void) => {
+      const list = (listeners.get(type) ?? []).filter((x) => x !== fn)
+      listeners.set(type, list)
+    },
+    getSelection: () => ({ toString: () => '' }),
+  } as unknown as Window & typeof globalThis
+  return { win, listeners }
+}
 
 describe('RA08 · 命令面板与快捷键管理（行为测试）', () => {
   test('桌面守卫在输入法 isComposing 期间忽略触发，正常按键正确分发并可清理', () => {
@@ -52,7 +69,7 @@ describe('RA08 · 命令面板与快捷键管理（行为测试）', () => {
     }
   })
 
-  test('formatKeyEventChord 正确规范化组合键，重绑持久化后标出同域冲突并支持撤销恢复', async () => {
+  test('formatKeyEventChord 正确规范化组合键，桌面守卫按持久化重绑键位分发并拒绝旧键位与输入法组合', () => {
     expect(
       formatKeyEventChord({ isComposing: false, ctrlKey: true, metaKey: false, altKey: false, shiftKey: true, key: 'p' } as KeyboardEvent),
     ).toBe('Mod+Shift+P')
@@ -62,22 +79,64 @@ describe('RA08 · 命令面板与快捷键管理（行为测试）', () => {
     expect(
       formatKeyEventChord({ isComposing: false, ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, key: 'Control' } as KeyboardEvent),
     ).toBeNull()
+    expect(
+      formatKeyEventChord({ isComposing: false, ctrlKey: false, metaKey: true, altKey: true, shiftKey: false, key: ',' } as KeyboardEvent),
+    ).toBe('Mod+Alt+,')
 
-    const api = createMockApi()
-    const saved = await api.shortcutBindingsSet([
-      { commandId: 'command.palette', scope: 'global', chord: 'Mod+P', conflictWith: null },
-      { commandId: 'chat.new', scope: 'global', chord: 'Mod+P', conflictWith: null },
-    ])
-    expect(saved[0]?.conflictWith).toBe('chat.new')
-    expect(saved[1]?.conflictWith).toBe('command.palette')
+    const { win, listeners } = createWindowHarness()
+    const origWindow = globalThis.window
+    globalThis.window = win
+    try {
+      const calls = { newConversation: 0, toggleSidebar: 0, toggleSettings: 0 }
+      const bindings: ShortcutBinding[] = [
+        { commandId: 'chat.new', scope: 'global', chord: 'Mod+Shift+N', conflictWith: null },
+        { commandId: 'sidebar.toggle', scope: 'global', chord: 'Mod+Shift+B', conflictWith: null },
+        { commandId: 'settings.open', scope: 'global', chord: ' Mod+Shift+, ' , conflictWith: null },
+      ]
+      const dispose = installDesktopGuards({
+        onNewConversation: () => { calls.newConversation += 1 },
+        onToggleSidebar: () => { calls.toggleSidebar += 1 },
+        onToggleSettings: () => { calls.toggleSettings += 1 },
+        getBindings: () => bindings,
+      })
+      const press = (event: Record<string, unknown>) => {
+        let prevented = false
+        for (const handler of listeners.get('keydown') ?? []) {
+          handler({
+            isComposing: false,
+            ctrlKey: false,
+            metaKey: false,
+            altKey: false,
+            shiftKey: false,
+            preventDefault: () => { prevented = true },
+            ...event,
+          })
+        }
+        return prevented
+      }
 
-    // 撤销冲突改回独立快捷键后冲突清零
-    const resolved = await api.shortcutBindingsSet([
-      { commandId: 'command.palette', scope: 'global', chord: 'Mod+K', conflictWith: null },
-      { commandId: 'chat.new', scope: 'global', chord: 'Mod+Shift+N', conflictWith: null },
-    ])
-    expect(resolved.every((b) => b.conflictWith === null)).toBe(true)
-    const reloaded = await api.shortcutBindingsGet()
-    expect(reloaded.find((b) => b.commandId === 'chat.new')?.chord).toBe('Mod+Shift+N')
+      // 重绑后旧默认键位不再触发
+      expect(press({ ctrlKey: true, key: 'n' })).toBe(false)
+      expect(press({ ctrlKey: true, key: 'b' })).toBe(false)
+      expect(press({ ctrlKey: true, key: ',' })).toBe(false)
+      expect(calls).toEqual({ newConversation: 0, toggleSidebar: 0, toggleSettings: 0 })
+
+      // 持久化后的新键位按规范化组合键触发并阻止默认行为
+      expect(press({ ctrlKey: true, shiftKey: true, key: 'N' })).toBe(true)
+      expect(press({ metaKey: true, shiftKey: true, key: 'B' })).toBe(true)
+      expect(press({ ctrlKey: true, shiftKey: true, key: ',' })).toBe(true)
+      expect(calls).toEqual({ newConversation: 1, toggleSidebar: 1, toggleSettings: 1 })
+
+      // 输入法组合期间不得触发重绑后的快捷键
+      expect(press({ ctrlKey: true, shiftKey: true, key: 'N', isComposing: true })).toBe(false)
+      expect(calls.newConversation).toBe(1)
+
+      // 冲突撤销/清理后监听器完全卸载
+      dispose()
+      expect(press({ ctrlKey: true, shiftKey: true, key: 'N' })).toBe(false)
+      expect(calls.newConversation).toBe(1)
+    } finally {
+      globalThis.window = origWindow
+    }
   })
 })

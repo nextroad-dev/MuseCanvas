@@ -16,11 +16,29 @@ import type {
 
 export interface EvidencePanelProps {
   checks: EvidenceClaimCheck[]
-  /** Current conversation/project/message/artifact scope required by the backend locate command. */
+  /** Current conversation/project/binding scope required by the backend locate command. */
   scope?: EvidenceLocateScope | null
   refreshPreview?: SourceRefreshPreview | null
   onJumpToSnapshot?: (snapshotId: string, start?: number, end?: number) => void
   onRefreshUpdated?: (preview: SourceRefreshPreview) => void
+}
+
+/**
+ * D04: build an unambiguous locate scope. `bindingId` is authoritative when present;
+ * message/artifact/version selectors are intentionally never mixed into the same request.
+ */
+export function buildEvidenceLocateScope(
+  scope: EvidenceLocateScope | null | undefined,
+  bindingId?: string | null,
+): EvidenceLocateScope {
+  return {
+    conversationId: scope?.conversationId ?? null,
+    projectId: scope?.projectId ?? null,
+    bindingId: bindingId ?? scope?.bindingId ?? null,
+    messageId: null,
+    artifactId: null,
+    versionId: null,
+  }
 }
 
 export function EvidencePanel({
@@ -42,14 +60,11 @@ export function EvidencePanel({
   ) => {
     setBusy(true)
     try {
-      const range = await api.evidenceLocateQuote(snapshotId, query, {
-        conversationId: scope?.conversationId ?? null,
-        projectId: scope?.projectId ?? null,
-        bindingId: bindingId ?? scope?.bindingId ?? null,
-        messageId: scope?.messageId ?? null,
-        artifactId: scope?.artifactId ?? null,
-        versionId: scope?.versionId ?? null,
-      })
+      const range = await api.evidenceLocateQuote(
+        snapshotId,
+        query,
+        buildEvidenceLocateScope(scope, bindingId),
+      )
       setLocatedQuote({ snapshotId, excerpt: range?.quote ?? query })
       onJumpToSnapshot?.(snapshotId, range?.start ?? fallbackStart, range?.end ?? fallbackEnd)
     } catch (e) {

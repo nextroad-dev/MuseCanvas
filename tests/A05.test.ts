@@ -10,7 +10,6 @@ import {
   planFullPageCaptureTiles,
 } from '@/features/artifact/export-client'
 import { exportDialogSupportsMode } from '@/features/artifact/export-dialog'
-import { createMockApi } from '@/lib/mock-api'
 
 describe('RA05 · 长截图与横向溢出检测（行为测试）', () => {
   test('1) 正常路径：三屏长页 (390×2532) 完整覆盖至末行，超宽 20px 元素标出精确横向溢出位置', () => {
@@ -66,19 +65,34 @@ describe('RA05 · 长截图与横向溢出检测（行为测试）', () => {
     expect(built.tileSvgs[4]).toContain('translateY(-16384px)')
   })
 
-  test('4) 导出入口与后端测量：ExportDialog 对 html 开放 png 长图导出，后端测量精确返回分片数与溢出量', async () => {
+  test('4) 导出入口与真实布局测量：ExportDialog 对 html 开放 png 长图导出，测量精确返回分片数与横向溢出量', () => {
     expect(exportDialogSupportsMode('html', 'png')).toBe(true)
     expect(exportDialogSupportsMode('image', 'png')).toBe(true)
-    const api = createMockApi()
-    const measured = await api.artifactPreviewMeasure(
-      '<div style="width:410px;height:12000px">末行内容</div>',
-      390,
-      844,
-      4096,
-    )
-    expect(measured.requiresTiling).toBe(true)
-    expect(measured.tileCount).toBe(3)
-    expect(measured.overflowRects.length).toBe(1)
-    expect(measured.overflowRects[0]?.overflowPx).toBe(20)
+    const html = '<div style="width:410px;height:12000px">末行内容</div>'
+    const measured = measureHtmlLayoutFromMarkup(html, 390, 844)
+    expect(measured.fullHeight).toBe(12000)
+    const overflows = detectHorizontalOverflow(390, measured.elements)
+    expect(overflows.length).toBe(1)
+    expect(overflows[0]?.overflowPx).toBe(20)
+
+    const plan = planFullPageCaptureTiles({ width: 390, height: 844 }, measured.fullHeight, 4096)
+    expect(plan.requiresTiling).toBe(true)
+    expect(plan.tiles.length).toBe(3)
+    expect(plan.tiles.reduce((acc, tile) => acc + tile.height, 0)).toBe(12000)
+
+    // 用户确认分片后生成覆盖 0..12000px 的全部切片且保留末行内容
+    const built = buildHtmlLongScreenshotTiles(html, { width: 390, height: 844 }, measured.fullHeight, {
+      maxSingleHeight: 4096,
+      allowTiled: true,
+    })
+    expect(built.requiresTiling).toBe(true)
+    expect(built.tileSvgs.length).toBe(3)
+    expect(built.tileSvgs[2]).toContain('末行内容')
+    expect(() =>
+      buildHtmlLongScreenshotTiles(html, { width: 390, height: 844 }, measured.fullHeight, {
+        maxSingleHeight: 4096,
+        allowTiled: false,
+      }),
+    ).toThrow(/分片|超限/)
   })
 })

@@ -90,6 +90,7 @@ import { EvidencePanel } from '@/features/sources/evidence'
 import { ContextControlPanel } from './context'
 import { ParallelComparePanel } from './compare'
 import { TaskEditor } from './task-editor'
+import { classifyChatTaskKind } from './task-kind'
 import {
   buildScreenCaptureRegion,
   createEmptyCaptureOverlayState,
@@ -274,6 +275,7 @@ export function ChatPane({
   const ephemeralSessionIdRef = useRef<string | null>(null)
   const ephemeralRequestIdRef = useRef<string | null>(null)
   const ephemeralModeRef = useRef(false)
+  const ephemeralGenRef = useRef(0)
   const ephemeralDraftKeyRef = useRef('')
   const branchRequestIdRef = useRef<string | null>(null)
   ephemeralSessionIdRef.current = ephemeralSessionId
@@ -546,10 +548,14 @@ export function ChatPane({
   )
   const teardownEphemeralSession = useCallback(
     async (notice?: string) => {
+      // Invalidate every in-flight ephemeral callback/result before awaiting backend teardown.
+      const teardownGen = ++ephemeralGenRef.current
       const req = ephemeralRequestIdRef.current
       if (req) await api.chatCancel(req).catch(() => {})
       const sid = ephemeralSessionIdRef.current
       if (sid) await api.ephemeralSessionClose(sid).catch(() => {})
+      // A newer ephemeral session was created while teardown was awaiting: leave its state intact.
+      if (ephemeralGenRef.current !== teardownGen) return
       const draftKeyToClear = ephemeralDraftKeyRef.current || `__ephemeral__:${sid ?? 'pending'}`
       const clearKey = draftKeyToClear.startsWith('__ephemeral__:')
         ? draftKeyToClear
@@ -591,8 +597,13 @@ export function ChatPane({
   const handleToggleEphemeralMode = useCallback(
     async (enabled: boolean) => {
       if (enabled) {
+        const gen = ++ephemeralGenRef.current
         try {
           const created = await api.ephemeralSessionCreate(null)
+          if (ephemeralGenRef.current !== gen) {
+            void api.ephemeralSessionClose(created.id).catch(() => {})
+            return
+          }
           ephemeralHomeRef.current = activeId ?? EPHEMERAL_NO_CONVERSATION
           setEphemeralSessionId(created.id)
           setEphemeralMessages([])
@@ -601,7 +612,9 @@ export function ChatPane({
           setEphemeralMode(true)
           setWorkspaceToolNotice(`已开启临时会话 (${created.id.slice(0, 8)})，消息仅保存在内存，关闭后零落盘`)
         } catch (e) {
-          setWorkspaceToolNotice(e instanceof Error ? e.message : '开启临时会话失败')
+          if (ephemeralGenRef.current === gen) {
+            setWorkspaceToolNotice(e instanceof Error ? e.message : '开启临时会话失败')
+          }
         }
       } else {
         await teardownEphemeralSession('已关闭并清空临时会话内存')
@@ -625,6 +638,7 @@ export function ChatPane({
     () => () => {
       // Unmount / view switch: cancel in-flight ephemeral & branch requests, close the ephemeral
       // session and wipe its in-memory draft so nothing survives.
+      ephemeralGenRef.current += 1
       const req = ephemeralRequestIdRef.current
       if (req) void api.chatCancel(req).catch(() => {})
       const branchReq = branchRequestIdRef.current
@@ -1668,6 +1682,12 @@ export function ChatPane({
       setSubmitting(true)
       setSendError(null)
       setEphemeralStreaming(true)
+      const sendGen = ephemeralGenRef.current
+      const sendSessionId = ephemeralSessionId
+      const isCurrentEphemeralSend = () =>
+        ephemeralGenRef.current === sendGen &&
+        ephemeralModeRef.current &&
+        ephemeralSessionIdRef.current === sendSessionId
       const now = Date.now()
       const userTmpId = `eph-u-${now}`
       const asstTmpId = `eph-a-${now}`
@@ -1712,6 +1732,7 @@ export function ChatPane({
           text,
           selectedThinkingOption?.setting ?? null,
           (ev) => {
+            if (!isCurrentEphemeralSend()) return
             if (ev.type === 'delta') {
               setEphemeralMessages((prev) =>
                 prev.map((m) => (m.id === asstTmpId ? { ...m, content: m.content + ev.text } : m)),
@@ -1766,9 +1787,12 @@ export function ChatPane({
           toolApprovalPolicy,
           webSearchEnabled,
           null,
+          classifyChatTaskKind(text),
         )
+        if (!isCurrentEphemeralSend()) return
         setEphemeralRequestId(res.requestId)
       } catch (err) {
+        if (!isCurrentEphemeralSend()) return
         const appErr = toAppError(err)
         setSendError(appErr.message)
         setEphemeralMessages((prev) =>
@@ -2741,9 +2765,6 @@ export function ChatPane({
                 scope={{
                   conversationId: activeId,
                   projectId: activeConversation?.projectId ?? null,
-                  messageId: [...messages].reverse().find((m) => m.role === 'assistant')?.id ?? null,
-                  artifactId: activeArtifactContext?.artifactId ?? null,
-                  versionId: activeArtifactContext?.displayedVersionId ?? null,
                 }}
                 refreshPreview={refreshPreview}
                 onRefreshUpdated={setRefreshPreview}

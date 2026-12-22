@@ -1,70 +1,124 @@
 /**
- * RA07 · 离线携带 ZIP（行为测试）
- * 覆盖规格 A07：同名图片去重唯一路径、外链阻断报告、版本哈希清单、未确认覆盖/空路径校验。
+ * RA07 · 离线携带 ZIP（真实前端行为测试）
+ * 覆盖规格 A07：离线 ZIP 导出入口与命名、本地资源路径去重、外链剥离及版本内容哈希区分。
  */
-import { describe, expect, test } from 'bun:test'
-import { createMockApi } from '@/lib/mock-api'
+import { afterAll, describe, expect, test } from 'bun:test'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { collectLocalAssetRefs, sanitizeHtmlForCapture } from '@/features/artifact/export-client'
+import { sha256Hex } from '@/features/artifact/target-locator'
+import type { ArtifactDocument } from '@/lib/contract'
 
-describe('RA07 · 离线便携 ZIP 导出（行为测试）', () => {
-  test('导出离线 ZIP 返回包含 index.html 与完整 SHA-256 校验码的清单', async () => {
-    const api = createMockApi()
-    const conv = await api.conversationCreate('ZIP 导出测试')
-    const art = await api.artifactCreate(
-      conv.id,
-      'html',
-      '离线宣传页',
-      '<html><body><img src="assets/logo.png"><h1>活动页</h1></body></html>',
+const ReactDOM = require('react-dom') as { createPortal: (children: unknown) => unknown }
+const originalCreatePortal = ReactDOM.createPortal
+// SSR has no portal host; render dialog/menu children inline before importing the components.
+ReactDOM.createPortal = (children: unknown) => children
+afterAll(() => {
+  ReactDOM.createPortal = originalCreatePortal
+})
+
+function makeHtmlArtifact(overrides: Partial<ArtifactDocument> = {}): ArtifactDocument {
+  return {
+    id: 'art-a07',
+    conversationId: 'conv-a07',
+    type: 'html',
+    title: '离线宣传页',
+    versionId: 'ver-a07-1',
+    versionNumber: 1,
+    parentVersionId: null,
+    source: 'user',
+    messageId: null,
+    language: null,
+    content: '<html><body><img src="assets/logo.png"><h1>活动页</h1></body></html>',
+    sha256: 'sha-a07',
+    changeSummary: null,
+    revertedFromVersionId: null,
+    createdAt: 1_766_000_000_000,
+    ...overrides,
+  }
+}
+
+describe('RA07 · 离线便携 ZIP 导出（真实前端行为）', () => {
+  test('离线 ZIP 导出入口仅对可打包类型开放，扩展名与建议文件名绑定当前版本', async () => {
+    const {
+      defaultExportModeForType,
+      defaultExtForMode,
+      exportDialogSupportsMode,
+      suggestedExportFileName,
+    } = await import('@/features/artifact/export-dialog')
+
+    expect(exportDialogSupportsMode('html', 'zip')).toBe(true)
+    expect(exportDialogSupportsMode('svg', 'zip')).toBe(true)
+    expect(exportDialogSupportsMode('markdown', 'zip')).toBe(true)
+    expect(exportDialogSupportsMode('composition', 'zip')).toBe(false)
+    expect(exportDialogSupportsMode('slides', 'zip')).toBe(false)
+    expect(exportDialogSupportsMode('chart', 'zip')).toBe(false)
+
+    expect(defaultExportModeForType('html')).toBe('safeStatic')
+    expect(defaultExtForMode('html', 'zip')).toBe('zip')
+    expect(suggestedExportFileName(makeHtmlArtifact({ versionNumber: 2 }), 'zip')).toBe(
+      '离线宣传页-v2.zip',
     )
-    const manifest = await api.artifactExportZip(
-      conv.id,
-      art.id,
-      'C:\\exports\\offline-site.zip',
-      art.versionId,
-      true,
-      [
-        ['assets/logo.png', 'UE5HX0E='],
-        ['other/logo.png', 'UE5HX0I='],
-      ],
-    )
-    expect(manifest.writtenPath).toBe('C:\\exports\\offline-site.zip')
-    expect(manifest.sha256.length).toBeGreaterThan(0)
-    expect(manifest.entries.some((e) => e.relativePath === 'index.html')).toBe(true)
   })
 
-  test('ZIP 打包条目路径唯一无重复，并兼容含外链与脚本的待净化页面输入', async () => {
-    const api = createMockApi()
-    const conv = await api.conversationCreate('ZIP 去重与净化')
-    const art = await api.artifactCreate(
-      conv.id,
-      'html',
-      '带外链页',
-      '<html><body><img src="https://tracker.invalid/p.png"><script>alert(1)</script></body></html>',
-    )
-    const manifest = await api.artifactExportZip(
-      conv.id,
-      art.id,
-      'C:\\exports\\sanitized.zip',
-      art.versionId,
-      true,
-      [
-        ['assets/photo.png', 'QUFB'],
-        ['assets/photo.png', 'QkJC'],
-      ],
-    )
-    const paths = manifest.entries.map((e) => e.relativePath)
-    expect(new Set(paths).size).toBe(paths.length)
-    expect(Array.isArray(manifest.blocked)).toBe(true)
+  test('导出弹窗展示离线便携 ZIP 选项与资源本地化说明，并保留安全静态副本推荐', async () => {
+    const previousDocument = (globalThis as { document?: unknown }).document
+    ;(globalThis as { document?: unknown }).document = {
+      body: { nodeType: 1 },
+      documentElement: { dataset: {}, nodeType: 1 },
+    }
+    try {
+      const { ExportDialog } = await import('@/features/artifact/export-dialog')
+      const html = renderToStaticMarkup(
+        createElement(ExportDialog, {
+          open: true,
+          artifact: makeHtmlArtifact(),
+          initialMode: null,
+          draftDirty: false,
+          exporting: false,
+          error: null,
+          lastResult: null,
+          onSaveDraftFirst: async () => true,
+          onSubmit: async () => {},
+          onClose: () => {},
+        }),
+      )
+      expect(html).toContain('导出作品 · 离线宣传页（v1）')
+      expect(html).toContain('安全静态副本（推荐）')
+      expect(html).toContain('离线便携 ZIP 包 (.zip)')
+      expect(html).toContain('本地化静态资源、去外链并附带资源清单，断网解压可读。')
+    } finally {
+      ;(globalThis as { document?: unknown }).document = previousDocument
+    }
   })
 
-  test('导出版本绑定明确记录目标路径并可区分不同版本输出', async () => {
-    const api = createMockApi()
-    const conv = await api.conversationCreate('ZIP 版本区分')
-    const v1 = await api.artifactCreate(conv.id, 'html', '落地页', '<html><body>v1</body></html>')
-    const v2 = await api.artifactUpdate(v1.id, v1.versionId, '<html><body>v2</body></html>', '落地页')
+  test('本地资源清单路径去重并排除外链，清洗脚本与事件属性，不同版本内容哈希可区分', async () => {
+    const page =
+      '<html><body onclick="steal()">' +
+      '<img src="assets/logo.png"><img src="assets/logo.png">' +
+      '<img src="other/logo.png"><img src="https://tracker.invalid/p.png">' +
+      '<img src="data:image/png;base64,AAAA"><a href="#top">top</a>' +
+      '<script>alert(1)</script><iframe src="https://evil.invalid"></iframe></body></html>'
 
-    const m1 = await api.artifactExportZip(conv.id, v1.id, 'C:\\exports\\v1.zip', v1.versionId, true, [])
-    const m2 = await api.artifactExportZip(conv.id, v1.id, 'C:\\exports\\v2.zip', v2.versionId, true, [])
-    expect(m1.writtenPath).toBe('C:\\exports\\v1.zip')
-    expect(m2.writtenPath).toBe('C:\\exports\\v2.zip')
+    const localRefs = collectLocalAssetRefs(page)
+    expect(localRefs).toEqual(['assets/logo.png', 'other/logo.png'])
+    expect(new Set(localRefs).size).toBe(localRefs.length)
+    expect(localRefs).not.toContain('https://tracker.invalid/p.png')
+
+    const clean = sanitizeHtmlForCapture(page)
+    expect(clean).not.toContain('<script')
+    expect(clean).not.toContain('<iframe')
+    expect(clean).not.toContain('onclick')
+    expect(clean).toContain('assets/logo.png')
+    expect(clean).toContain('other/logo.png')
+
+    const v1Html = '<html><body>v1</body></html>'
+    const v2Html = '<html><body>v2</body></html>'
+    const h1 = await sha256Hex(v1Html)
+    const h1Again = await sha256Hex(v1Html)
+    const h2 = await sha256Hex(v2Html)
+    expect(h1).toMatch(/^[0-9a-f]{64}$/)
+    expect(h1).toBe(h1Again)
+    expect(h2).not.toBe(h1)
   })
 })

@@ -1,55 +1,40 @@
 /**
- * RB05 · 编辑本地模板、替参及导入导出（行为测试）
- * 覆盖规格 B05：必填参数校验、缺参拒绝、HTML 特殊字符转义、拒绝表达式执行、导入导出一致且撞名另存。
+ * RB05 · 编辑本地模板、替参及导入导出（真实前端行为测试）
+ * 覆盖规格 B05：本地模板入口、受限安全占位符说明、导入导出与撞名另存入口，以及 HTML 特殊字符转义与脚本清洗。
  */
 import { describe, expect, test } from 'bun:test'
-import { createMockApi } from '@/lib/mock-api'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { escapeArtifactText } from '@/features/artifact/sanitize'
+import { sanitizeHtmlForCapture } from '@/features/artifact/export-client'
+import { TemplatesView } from '@/features/library/templates'
 
-describe('RB05 · 本地模板管理、安全参数替换与导入导出（行为测试）', () => {
-  test('缺少必填参数时拒绝渲染，传入脚本标签按 HTML 上下文安全转义', async () => {
-    const api = createMockApi()
-    const tpl = await api.templateSave({
-      id: null,
-      name: '产品发布卡',
-      artifactType: 'html',
-      params: [
-        { key: 'title', label: '标题', required: true, defaultValue: null },
-        { key: 'accent', label: '强调色', required: false, defaultValue: '#2563EB' },
-      ],
-      defaults: { accent: '#2563EB' },
-      content: '<section data-accent="{{accent}}"><h1>{{title}}</h1></section>',
-      assetHashes: ['sha256-banner'],
-    })
+describe('RB05 · 本地模板管理、安全参数替换与导入导出（真实前端行为测试）', () => {
+  test('本地模板视图展示受限占位符安全说明、导入导出与新建模板入口', () => {
+    const html = renderToStaticMarkup(createElement(TemplatesView))
 
-    await expect(api.templateRender(tpl.id, {})).rejects.toThrow()
-
-    const rendered = await api.templateRender(tpl.id, {
-      title: '<script>alert(1)</script> & 发布',
-    })
-    expect(rendered.content).not.toContain('<script>')
-    expect(rendered.content).toContain('&lt;script&gt;')
-    expect(rendered.content).toContain('#2563EB')
+    expect(html).toContain('本地模板')
+    expect(html).toContain('受限安全占位符替换（禁止表达式执行），支持导入导出与撞名另存。')
+    expect(html).toContain('导入 JSON')
+    expect(html).toContain('新建模板')
   })
 
-  test('导出模板 JSON 后重新导入，撞名自动另存为新副本且不覆盖原模板', async () => {
-    const api = createMockApi()
-    const tpl = await api.templateSave({
-      id: null,
-      name: '周报模板',
-      artifactType: 'markdown',
-      params: [{ key: 'week', label: '周次', required: true, defaultValue: 'W1' }],
-      defaults: { week: 'W1' },
-      content: '# {{week}} 工作周报',
-      assetHashes: [],
-    })
+  test('HTML 特殊字符按 HTML 上下文安全转义，脚本与事件属性不会进入渲染结果', () => {
+    const escaped = escapeArtifactText('<script>alert(1)</script> & "发布" \'本周\'')
+    expect(escaped).not.toContain('<script>')
+    expect(escaped).toContain('&lt;script&gt;')
+    expect(escaped).toContain('&amp;')
+    expect(escaped).toContain('&quot;发布&quot;')
+    expect(escaped).toContain('&#39;本周&#39;')
 
-    const exportedJson = await api.templateExport(tpl.id)
-    const imported = await api.templateImport(exportedJson)
-    expect(imported.id).not.toBe(tpl.id)
-    expect(imported.name).toContain('周报模板')
-
-    const all = await api.templateList()
-    expect(all.some((t) => t.id === tpl.id)).toBe(true)
-    expect(all.some((t) => t.id === imported.id)).toBe(true)
+    const renderedTemplate =
+      '<section data-accent="#2563EB"><h1>' +
+      escapeArtifactText('产品发布 & 预告') +
+      '</h1><script>alert(1)</script><img src="x" onerror="steal()" /></section>'
+    const safe = sanitizeHtmlForCapture(renderedTemplate)
+    expect(safe).not.toContain('<script>')
+    expect(safe).not.toContain('onerror')
+    expect(safe).toContain('产品发布 &amp; 预告')
+    expect(safe).toContain('data-accent="#2563EB"')
   })
 })

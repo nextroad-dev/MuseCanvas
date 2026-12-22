@@ -12,6 +12,7 @@ import type {
   ArtifactSummary,
   ChartDataBinding,
   SheetFilterRule,
+  SheetQueryInput,
   SheetQueryResult,
   SheetWorkbookSpec,
 } from '@/lib/contract'
@@ -85,6 +86,45 @@ export function notifySheetArtifactCreated(
   callbacks.onSelectArtifact?.(doc)
 }
 
+export interface SheetPythonClient {
+  sheetRunPythonAnalysis: (
+    conversationId: string,
+    datasetArtifactId: string,
+    range: string,
+    script: string,
+    query: SheetQueryInput,
+  ) => Promise<Record<string, unknown>>
+}
+
+export type SheetPythonRunResult =
+  | { ok: true; result: Record<string, unknown> }
+  | { ok: false; error: string }
+
+/** Executes isolated Python analysis and converts failures into a displayable error result. */
+export async function executeSheetPython(
+  client: SheetPythonClient,
+  input: {
+    conversationId: string
+    artifactId: string
+    range: string
+    script: string
+    query: SheetQueryInput
+  },
+): Promise<SheetPythonRunResult> {
+  try {
+    const result = await client.sheetRunPythonAnalysis(
+      input.conversationId,
+      input.artifactId,
+      input.range,
+      input.script,
+      input.query,
+    )
+    return { ok: true, result }
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : 'Python 分析失败' }
+  }
+}
+
 export function SheetArtifactView({
   artifact,
   onUpdated,
@@ -106,6 +146,7 @@ export function SheetArtifactView({
   const [pivotResult, setPivotResult] = useState<SheetQueryResult | null>(null)
   const [pyScript, setPyScript] = useState('')
   const [pyResult, setPyResult] = useState<Record<string, unknown> | null>(null)
+  const [pyBusy, setPyBusy] = useState(false)
   const [binding, setBinding] = useState<ChartDataBinding | null>(null)
   const [chartArtifacts, setChartArtifacts] = useState<ArtifactSummary[]>([])
   const [chartTargetId, setChartTargetId] = useState('')
@@ -290,15 +331,25 @@ export function SheetArtifactView({
   }
 
   const handleRunPython = async () => {
-    if (!pyScript.trim()) return
-    const res = await api.sheetRunPythonAnalysis(
-      artifact.conversationId,
-      artifact.id,
-      'A1:Z100',
-      pyScript,
-      { sheetName: tab?.name ?? null, filters, pivot: null },
-    )
-    setPyResult(res)
+    if (!pyScript.trim() || pyBusy) return
+    setPyBusy(true)
+    try {
+      const outcome = await executeSheetPython(api, {
+        conversationId: artifact.conversationId,
+        artifactId: artifact.id,
+        range: 'A1:Z100',
+        script: pyScript,
+        query: { sheetName: tab?.name ?? null, filters, pivot: null },
+      })
+      if (outcome.ok) {
+        setPyResult(outcome.result)
+        setNotice(null)
+      } else {
+        setNotice(outcome.error)
+      }
+    } finally {
+      setPyBusy(false)
+    }
   }
 
   const handleBindChart = async () => {
@@ -515,11 +566,11 @@ export function SheetArtifactView({
         />
         <button
           type="button"
-          disabled={!pyScript.trim()}
+          disabled={!pyScript.trim() || pyBusy}
           onClick={() => void handleRunPython()}
           className={buttonClass('tonal', 'sm')}
         >
-          Python 分析
+          {pyBusy ? '分析中…' : 'Python 分析'}
         </button>
       </div>
 

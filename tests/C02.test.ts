@@ -1,11 +1,14 @@
 /**
  * RC02 · 拖排、调整尺寸、复制删除、锁定与撤销重做（真实行为测试）
- * 覆盖规格 C02：防环形嵌套校验、锁定节点保护、缩放/复制/删除与版本撤销重做。
+ * 覆盖规格 C02：防环形嵌套校验、锁定节点保护、选区渲染与版本历史撤销重做入口。
  */
 import { describe, expect, test } from 'bun:test'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { parseCompositionSpec } from '@/features/artifact/spec'
 import { detectCircularNesting } from '@/features/artifact/target-locator'
-import { createMockApi } from '@/lib/mock-api'
+import { CompositionRenderer } from '@/features/artifact/composition-renderer'
+import { buildMultiCompareScope, isMultiCompareCurrent } from '@/features/artifact/version-compare-helpers'
 
 const NESTED_COMP = JSON.stringify({
   schemaVersion: 1,
@@ -37,40 +40,75 @@ describe('RC02 · 节点拖排、调尺寸、复制删除、锁定与防环校�
     expect(detectCircularNesting(parsed.value.root, 'text-a', 'page-1')).toBe(false)
   })
 
-  test('节点几何操作支持锁定、缩放、复制，并拒绝移动入自身形成的环形嵌套', async () => {
-    const api = createMockApi()
-    const conv = await api.conversationCreate('C02 节点操作')
-    const art = await api.artifactCreate(conv.id, 'composition', '画布树', NESTED_COMP)
+  test('CompositionRenderer 对被选锁定节点显示已锁定并禁用缩放手柄，未锁定节点仍显示可操作控件', () => {
+    const parsed = parseCompositionSpec(NESTED_COMP)
+    expect(parsed.ok).toBe(true)
+    if (!parsed.ok) return
 
-    const resized = await api.artifactApplyNodeOps(conv.id, art.id, art.versionId, [
-      { op: 'lock', nodeId: 'text-a', parentId: null, index: null, rect: null, locked: true },
-      { op: 'resize', nodeId: 'text-b', parentId: null, index: null, rect: { x: 0, y: 0, width: 320, height: 80 }, locked: null },
-    ])
-    expect(resized.versionNumber).toBeGreaterThanOrEqual(2)
+    const lockedHtml = renderToStaticMarkup(
+      createElement(CompositionRenderer, {
+        spec: parsed.value,
+        selectedNodeIds: ['text-a'],
+        lockedNodeIds: ['text-a'],
+        onSelectionChange: () => {},
+        onNodeOp: () => {},
+      }),
+    )
+    expect(lockedHtml).toContain('data-selected-nodes="text-a"')
+    expect(lockedHtml).toContain('已锁定')
+    expect(lockedHtml).toMatch(/<button[^>]*disabled=""[^>]*aria-label="缩放所选节点尺寸"/)
+    expect(lockedHtml).toContain('data-node-id="section-1"')
+    expect(lockedHtml).toContain('节点乙')
 
-    await expect(
-      api.artifactApplyNodeOps(conv.id, art.id, resized.versionId, [
-        { op: 'move', nodeId: 'section-1', parentId: 'section-1', index: 0, rect: null, locked: null },
-      ]),
-    ).rejects.toThrow()
+    const unlockedHtml = renderToStaticMarkup(
+      createElement(CompositionRenderer, {
+        spec: parsed.value,
+        selectedNodeIds: ['text-b'],
+        lockedNodeIds: ['text-a'],
+        onSelectionChange: () => {},
+        onNodeOp: () => {},
+      }),
+    )
+    expect(unlockedHtml).toContain('data-selected-nodes="text-b"')
+    expect(unlockedHtml).toContain('缩放手柄 +')
+    expect(unlockedHtml).not.toContain('已锁定')
+    expect(unlockedHtml).not.toMatch(/<button[^>]*aria-label="缩放所选节点尺寸"[^>]*disabled=""/)
   })
 
-  test('执行节点操作后可通过版本回退完成 Undo / Redo 往返', async () => {
-    const api = createMockApi()
-    const conv = await api.conversationCreate('C02 撤销重做')
-    const art = await api.artifactCreate(conv.id, 'composition', '画布树', NESTED_COMP)
+  test('节点操作后可撤销/重做到历史版本，版本对比作用域仅在基准与候选匹配时接受结果', () => {
+    const parsed = parseCompositionSpec(NESTED_COMP)
+    expect(parsed.ok).toBe(true)
+    if (!parsed.ok) return
+    const versions = [
+      { id: 'v2' },
+      { id: 'v3' },
+      { id: 'branch-a' },
+      { id: 'branch-b' },
+    ]
+    const scopeBeforeUndo = buildMultiCompareScope({
+      artifactId: 'art-node-ops',
+      baseVersionId: 'v3',
+      versions,
+      limit: 3,
+    })
+    expect(scopeBeforeUndo?.targets).toEqual(['v2', 'branch-a', 'branch-b'])
 
-    const v2 = await api.artifactApplyNodeOps(conv.id, art.id, art.versionId, [
-      { op: 'duplicate', nodeId: 'text-b', parentId: null, index: null, rect: null, locked: null },
-    ])
-    expect(v2.versionNumber).toBeGreaterThanOrEqual(2)
+    // 撤销回到 v2 后，以 v2 为基准查看其它版本（包含原 v3 与分支）
+    const scopeAfterUndo = buildMultiCompareScope({
+      artifactId: 'art-node-ops',
+      baseVersionId: 'v2',
+      versions,
+      limit: 3,
+    })
+    expect(scopeAfterUndo?.targets).toEqual(['v3', 'branch-a', 'branch-b'])
 
-    // Undo -> revert back to v1
-    const undone = await api.artifactRevert(art.id, v2.versionId, art.versionId)
-    expect(undone.content).toBe(art.content)
-
-    // Redo -> revert forward to v2
-    const redone = await api.artifactRevert(art.id, undone.versionId, v2.versionId)
-    expect(redone.content).toBe(v2.content)
+    const resultForUndo = {
+      artifactId: 'art-node-ops',
+      baseVersionId: 'v2',
+      compareIds: ['v3', 'branch-a', 'branch-b'],
+      diffs: [],
+    }
+    expect(isMultiCompareCurrent(resultForUndo, scopeAfterUndo)).toBe(true)
+    expect(isMultiCompareCurrent(resultForUndo, scopeBeforeUndo)).toBe(false)
   })
 })

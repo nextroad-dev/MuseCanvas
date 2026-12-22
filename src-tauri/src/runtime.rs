@@ -165,6 +165,13 @@ pub(crate) fn preview_system_and_task(
     (system, task, supports_system)
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PreviewMetadata {
+    pub(crate) blocked_reason: Option<String>,
+    pub(crate) budget_tokens: Option<u32>,
+    pub(crate) trimmed: bool,
+}
+
 pub fn build_redacted_request_preview_full(
     conversation_id: &str,
     model_id: &str,
@@ -172,6 +179,26 @@ pub fn build_redacted_request_preview_full(
     system: Option<&str>,
     extra_notes: &[String],
     ephemeral: bool,
+) -> crate::contract::RedactedRequestPreview {
+    build_redacted_request_preview_full_with_meta(
+        conversation_id,
+        model_id,
+        messages,
+        system,
+        extra_notes,
+        ephemeral,
+        PreviewMetadata::default(),
+    )
+}
+
+pub(crate) fn build_redacted_request_preview_full_with_meta(
+    conversation_id: &str,
+    model_id: &str,
+    messages: &[Message],
+    system: Option<&str>,
+    extra_notes: &[String],
+    ephemeral: bool,
+    metadata: PreviewMetadata,
 ) -> crate::contract::RedactedRequestPreview {
     let mut redacted_segments = 0u32;
     let clean_system = system.map(|raw| {
@@ -222,6 +249,9 @@ pub fn build_redacted_request_preview_full(
         redacted_preview: payload,
         redacted_segments,
         estimated_bytes,
+        blocked_reason: metadata.blocked_reason,
+        budget_tokens: metadata.budget_tokens,
+        trimmed: metadata.trimmed,
     }
 }
 
@@ -2609,20 +2639,32 @@ fn trim_context(
     Ok(())
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PreviewTrimOutcome {
+    pub(crate) blocked_reason: Option<String>,
+    pub(crate) trimmed: bool,
+}
+
 /// Applies the same conservative turn-trimming rules as `trim_context` to a preview history
 /// (draft included as the mandatory newest turn), so B07 preview matches the real send budget.
+/// Unlike the real-send gate this never errors on budget blocks: it returns the block reason
+/// while leaving the history untouched so the preview can still explain why sending is blocked.
 pub(crate) fn trim_preview_messages(
     messages: &mut Vec<Message>,
     system: Option<&str>,
     context_budget: u32,
     pinned_ids: &HashSet<String>,
-) -> AppResult<()> {
+) -> PreviewTrimOutcome {
     let input_budget = context_budget.saturating_sub(OUTPUT_TOKEN_RESERVE);
     let system_cost = system.map(estimate_tokens).unwrap_or_default();
     if system_cost >= input_budget {
-        return Err(AppError::invalid(
-            "system instructions exceed the conservative context budget; shorten them or raise the assistant budget",
-        ));
+        return PreviewTrimOutcome {
+            blocked_reason: Some(
+                "system instructions exceed the conservative context budget; shorten them or raise the assistant budget"
+                    .to_owned(),
+            ),
+            trimmed: false,
+        };
     }
     let message_cost = |m: &Message| -> u32 {
         let content = if m.role == MessageRole::User {
@@ -2633,7 +2675,7 @@ pub(crate) fn trim_preview_messages(
         estimate_tokens(&content).saturating_add(4)
     };
     let mut turns: Vec<(Vec<Message>, bool)> = Vec::new();
-    for message in messages.drain(..) {
+    for message in messages.iter().cloned() {
         let is_pinned = pinned_ids.contains(&message.id);
         if message.role == MessageRole::User || turns.is_empty() {
             turns.push((vec![message], is_pinned));
@@ -2643,7 +2685,7 @@ pub(crate) fn trim_preview_messages(
         }
     }
     if turns.is_empty() {
-        return Ok(());
+        return PreviewTrimOutcome::default();
     }
     let costs: Vec<u32> = turns
         .iter()
@@ -2658,14 +2700,17 @@ pub(crate) fn trim_preview_messages(
             continue;
         }
         if used.saturating_add(costs[i]) > input_budget {
-            if i == last_idx {
-                return Err(AppError::invalid(
-                    "the current message exceeds the conservative context budget; shorten it or raise the assistant budget",
-                ));
-            }
-            return Err(AppError::invalid(
-                "已固定的上下文项与当前消息超出保守上下文预算；请取消部分固定项或调高预算后再发送",
-            ));
+            let blocked_reason = if i == last_idx {
+                "the current message exceeds the conservative context budget; shorten it or raise the assistant budget"
+                    .to_owned()
+            } else {
+                "已固定的上下文项与当前消息超出保守上下文预算；请取消部分固定项或调高预算后再发送"
+                    .to_owned()
+            };
+            return PreviewTrimOutcome {
+                blocked_reason: Some(blocked_reason),
+                trimmed: false,
+            };
         }
         keep[i] = true;
         used = used.saturating_add(costs[i]);
@@ -2679,13 +2724,19 @@ pub(crate) fn trim_preview_messages(
             used = used.saturating_add(costs[i]);
         }
     }
-    *messages = turns
-        .into_iter()
-        .zip(keep)
-        .filter(|(_, keep_it)| *keep_it)
-        .flat_map(|((turn, _), _)| turn)
-        .collect();
-    Ok(())
+    let trimmed = keep.iter().any(|keep_it| !*keep_it);
+    if trimmed {
+        *messages = turns
+            .into_iter()
+            .zip(keep)
+            .filter(|(_, keep_it)| *keep_it)
+            .flat_map(|((turn, _), _)| turn)
+            .collect();
+    }
+    PreviewTrimOutcome {
+        blocked_reason: None,
+        trimmed,
+    }
 }
 
 fn estimate_message_tokens(message: &ChatMessage) -> u32 {

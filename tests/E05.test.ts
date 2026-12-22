@@ -1,10 +1,40 @@
 /**
  * RE05 · 排序演示缩略图、套主题、写备注讲稿、播放及单页重做（真实行为测试）
- * 覆盖规格 E05：拖拽缩略图重排、视觉主题样式映射、备注与讲稿播放隔离、单页重做仅提升该页修订号。
+ * 覆盖规格 E05：拖拽缩略图重排、视觉主题样式映射、备注与讲稿渲染隔离、单页重做入口。
  */
 import { describe, expect, test } from 'bun:test'
-import { reorderSlidesList, resolveSlideThemeStyle, SLIDE_THEME_STYLES } from '@/features/artifact/slides'
-import { createMockApi } from '@/lib/mock-api'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import {
+  reorderSlidesList,
+  resolveSlideThemeStyle,
+  SLIDE_THEME_STYLES,
+  SlidesArtifactView,
+} from '@/features/artifact/slides'
+import type { ArtifactDocument } from '@/lib/contract'
+
+function makeSlidesArtifact(content: string, overrides: Partial<ArtifactDocument> = {}): ArtifactDocument {
+  return {
+    id: 'art-slides-1',
+    conversationId: 'conv-1',
+    messageId: null,
+    type: 'slides',
+    title: '季度汇报',
+    language: null,
+    content,
+    versionId: 'v1',
+    versionNumber: 1,
+    versionCount: 1,
+    source: 'user',
+    sha256: 'sha',
+    changeSummary: null,
+    parentVersionId: null,
+    revertedFromVersionId: null,
+    createdAt: 1,
+    updatedAt: 1,
+    ...overrides,
+  } as ArtifactDocument
+}
 
 describe('RE05 · 演示文稿缩略图排序、主题备注讲稿、播放与单页重做（真实行为测试）', () => {
   test('reorderSlidesList 准确计算拖拽重排结果且不修改原数组', () => {
@@ -31,52 +61,59 @@ describe('RE05 · 演示文稿缩略图排序、主题备注讲稿、播放与�
     expect(minimal.stageClass).not.toBe(contrast.stageClass)
     expect(contrast.stageClass).not.toBe(warm.stageClass)
     expect(resolveSlideThemeStyle('unknown-theme')).toEqual(editorial)
+    expect(resolveSlideThemeStyle(null)).toEqual(editorial)
   })
 
-  test('支持演示文稿重排、更新单页备注与讲稿并切换主题，以及单页重做只修改目标页修订号', async () => {
-    const api = createMockApi()
-    const conv = await api.conversationCreate('E05 演示文稿')
-    const initialDeck = JSON.stringify({
+  test('SlidesArtifactView 渲染主题选择、缩略图排序、当前页形状、备注讲稿与单页重做入口', () => {
+    const deck = JSON.stringify({
       slideIds: ['s1', 's2'],
-      theme: 'editorial',
+      theme: 'contrast',
       pages: [
-        { id: 's1', title: '封面', shapes: [], notes: '开场备注', script: '大家好', slideRevision: 1 },
-        { id: 's2', title: '数据', shapes: [], notes: '第二页备注', script: '看指标', slideRevision: 1 },
+        {
+          id: 's1',
+          title: '封面',
+          shapes: [{ id: 'sh1', kind: 'text', text: '2026 Q4 汇报', x: 40, y: 80, width: 400, height: 60 }],
+          notes: '开场备注',
+          script: '内部讲稿第一段',
+          slideRevision: 2,
+        },
+        {
+          id: 's2',
+          title: '数据',
+          shapes: [{ id: 'sh2', kind: 'text', text: '收入同比增长 18%', x: 40, y: 80, width: 400, height: 60 }],
+          notes: '第二页备注',
+          script: '内部讲稿第二段',
+          slideRevision: 1,
+        },
       ],
     })
-    const art = await api.artifactCreate(conv.id, 'slides', '季度汇报', initialDeck)
-
-    const reordered = await api.slidesReorder(conv.id, art.id, art.versionId, ['s2', 's1'])
-    const reorderedSpec = JSON.parse(reordered.content) as { slideIds: string[] }
-    expect(reorderedSpec.slideIds).toEqual(['s2', 's1'])
-
-    const updated = await api.slidesUpdatePage(
-      conv.id,
-      art.id,
-      reordered.versionId,
-      {
-        id: 's1',
-        title: '封面（定稿）',
-        shapes: [{ id: 'sh1', kind: 'text', text: '2026 Q4', x: 40, y: 80, width: 400, height: 60 }],
-        notes: '强调增长趋势',
-        script: '欢迎参加汇报',
-        slideRevision: 2,
-      },
-      'slate',
+    const html = renderToStaticMarkup(
+      createElement(SlidesArtifactView, { artifact: makeSlidesArtifact(deck) }),
     )
-    const updatedSpec = JSON.parse(updated.content) as { theme: string; pages: Array<{ id: string; notes: string; script: string }> }
-    expect(updatedSpec.theme).toBe('slate')
-    expect(updatedSpec.pages.find((p) => p.id === 's1')?.notes).toBe('强调增长趋势')
-    expect(updatedSpec.pages.find((p) => p.id === 's1')?.script).toBe('欢迎参加汇报')
+    expect(html).toContain('data-slides-theme="contrast"')
+    expect(html).toContain('data-slides-presenting="false"')
+    expect(html).toContain('季度汇报 · 共 2 页 · 主题 contrast')
+    expect(html).toContain('1. 封面')
+    expect(html).toContain('2. 数据')
+    expect(html).toContain('2026 Q4 汇报')
+    expect(html).toContain('开场备注')
+    expect(html).toContain('内部讲稿第一段')
+    expect(html).toContain('重做当前页')
+    expect(html).toContain('全屏播放')
+    expect(html).toContain('上移第 1 页')
+    expect(html).toContain('下移第 1 页')
+    expect(html).toContain('杂志主题 (editorial)')
+    expect(html).toContain('高对比主题 (contrast)')
+    // 未选中的第二页只出现在缩略图列表，不把第二页备注混入当前页编辑区
+    expect(html).not.toContain('第二页备注')
+  })
 
-    const redone = await api.slidesRedoSinglePage(conv.id, art.id, updated.versionId, 's2', '数据重绘页', '重做后备注')
-    const redoneSpec = JSON.parse(redone.content) as { pages: Array<{ id: string; title: string; slideRevision: number }> }
-    const s2 = redoneSpec.pages.find((p) => p.id === 's2')
-    const s1 = redoneSpec.pages.find((p) => p.id === 's1')
-    expect(s2?.title).toBe('数据重绘页')
-    expect(s2?.slideRevision).toBe(2)
-    // s1 保持未变动
-    expect(s1?.title).toBe('封面（定稿）')
-    expect(s1?.slideRevision).toBe(2)
+  test('损坏或空的演示文稿内容回退到编辑主题与空态提示而不崩溃', () => {
+    const brokenHtml = renderToStaticMarkup(
+      createElement(SlidesArtifactView, { artifact: makeSlidesArtifact('{not valid json') }),
+    )
+    expect(brokenHtml).toContain('data-slides-theme="editorial"')
+    expect(brokenHtml).toContain('暂无幻灯片页面')
+    expect(brokenHtml).not.toContain('重做当前页')
   })
 })

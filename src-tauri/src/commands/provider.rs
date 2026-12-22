@@ -584,9 +584,22 @@ async fn probe_model(
         }
         Ok::<(bool, usize), AppError>((response_text_observed, output_bytes))
     };
-    let probe_res = tokio::time::timeout(std::time::Duration::from_secs(20), check).await;
+    let probe_res = tokio::select! {
+        _ = cancel.cancelled() => Err(AppError::new(
+            crate::contract::ErrorKind::Network,
+            "capability probe cancelled",
+        )),
+        res = tokio::time::timeout(std::time::Duration::from_secs(20), check) => match res {
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err(AppError::new(
+                crate::contract::ErrorKind::Network,
+                "capability probe timed out",
+            )),
+        },
+    };
     let (response_text_observed, output_bytes) = match probe_res {
-        Ok(Ok(v)) => {
+        Ok(v) => {
             crate::runtime::record_outbound_audit_db(
                 state.db.as_ref(),
                 &base_url_for_audit,
@@ -598,7 +611,7 @@ async fn probe_model(
             );
             v
         }
-        Ok(Err(err)) => {
+        Err(err) => {
             let outcome = if cancel.is_cancelled() { "cancelled" } else { "error" };
             crate::runtime::record_outbound_audit_db(
                 state.db.as_ref(),
@@ -610,22 +623,6 @@ async fn probe_model(
                 Some(&inflight_key),
             );
             return Err(err);
-        }
-        Err(_) => {
-            let outcome = if cancel.is_cancelled() { "cancelled" } else { "error" };
-            crate::runtime::record_outbound_audit_db(
-                state.db.as_ref(),
-                &base_url_for_audit,
-                "model",
-                0,
-                outcome,
-                None,
-                Some(&inflight_key),
-            );
-            return Err(AppError::new(
-                crate::contract::ErrorKind::Network,
-                "capability probe timed out",
-            ));
         }
     };
     let _ = output_bytes;

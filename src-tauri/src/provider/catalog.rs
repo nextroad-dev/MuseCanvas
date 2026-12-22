@@ -139,8 +139,15 @@ pub fn parse_models_dev_json(raw: &str, fetched_at: i64) -> AppResult<Vec<Catalo
 
 /// Fetches the public `models.dev/api.json` catalog without any user credentials.
 pub async fn fetch_models_dev(http: &reqwest::Client) -> AppResult<Vec<CatalogModelEntry>> {
+    fetch_models_dev_from(http, MODELS_DEV_API_URL).await
+}
+
+async fn fetch_models_dev_from(
+    http: &reqwest::Client,
+    url: &str,
+) -> AppResult<Vec<CatalogModelEntry>> {
     let resp = http
-        .get(MODELS_DEV_API_URL)
+        .get(url)
         .timeout(CATALOG_TIMEOUT)
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
@@ -502,5 +509,210 @@ mod tests {
         assert_eq!(gw_hit.reasoning, Some(true));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn spawn_raw(response: Vec<u8>) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+            }
+        });
+        format!("http://{addr}/api.json")
+    }
+
+    fn spawn_close() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::Read;
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+            }
+        });
+        format!("http://{addr}/api.json")
+    }
+
+    fn client() -> reqwest::Client {
+        reqwest::Client::builder().no_proxy().build().unwrap()
+    }
+
+    #[tokio::test]
+    async fn fetch_models_dev_public_wrapper_uses_models_dev_endpoint() {
+        // Force the request through a local listener that closes immediately so no
+        // external network is touched while still exercising the public wrapper.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                drop(stream);
+            }
+        });
+        let proxy = reqwest::Proxy::all(format!("http://{addr}")).unwrap();
+        let client = reqwest::Client::builder().proxy(proxy).build().unwrap();
+        let err = fetch_models_dev(&client).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Network);
+    }
+
+    #[test]
+    fn parse_models_dev_json_rejects_invalid_and_skips_blank_keys() {
+        let err = parse_models_dev_json("not-json", 1).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Provider);
+        let entries = parse_models_dev_json(
+            r#"{"  ": {"models": {"m": {"id": "m"}}}, "openai": {"models": {" ": {}}}}"#,
+            1,
+        )
+        .unwrap();
+        assert!(entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn fetch_models_dev_from_covers_transport_status_utf8_and_success() {
+        let err = fetch_models_dev_from(&client(), &spawn_close())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Network);
+
+        let status_err = fetch_models_dev_from(
+            &client(),
+            &spawn_raw(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status_err.kind, ErrorKind::Provider);
+        assert!(status_err.message.contains("HTTP 503"));
+
+        let read_err = fetch_models_dev_from(
+            &client(),
+            &spawn_raw(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nabc"
+                    .to_vec(),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(read_err.kind, ErrorKind::Network);
+
+        let utf8_err = fetch_models_dev_from(
+            &client(),
+            &spawn_raw(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n\xff\xfe"
+                    .to_vec(),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(utf8_err.kind, ErrorKind::Provider);
+        assert!(utf8_err.message.contains("编码无效"));
+
+        let ok_body = r#"{"openai":{"models":{"gpt-4o":{"id":"gpt-4o","name":"GPT-4o"}}}}"#;
+        let mut ok_response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            ok_body.len()
+        )
+        .into_bytes();
+        ok_response.extend_from_slice(ok_body.as_bytes());
+        let ok_url = spawn_raw(ok_response);
+        let entries = fetch_models_dev_from(&client(), &ok_url).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].provider_key, "openai");
+        assert_eq!(entries[0].model_id, "gpt-4o");
+        assert!(entries[0].fetched_at > 0);
+    }
+
+    #[tokio::test]
+    async fn fetch_models_dev_from_enforces_size_limits() {
+        let too_large_header = fetch_models_dev_from(
+            &client(),
+            &spawn_raw(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    MAX_CATALOG_BYTES + 1
+                )
+                .into_bytes(),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(too_large_header.kind, ErrorKind::Provider);
+        assert!(too_large_header.message.contains("16 MiB"));
+
+        let chunk = vec![b' '; MAX_CATALOG_BYTES + 1];
+        let mut response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+        response.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+        response.extend_from_slice(&chunk);
+        response.extend_from_slice(b"\r\n0\r\n\r\n");
+        let too_large_body = fetch_models_dev_from(&client(), &spawn_raw(response))
+            .await
+            .unwrap_err();
+        assert_eq!(too_large_body.kind, ErrorKind::Provider);
+        assert!(too_large_body.message.contains("16 MiB"));
+    }
+
+    #[test]
+    fn lookup_model_covers_preferred_presets_domains_and_empty_id() {
+        let conn = crate::repo::test_conn();
+        let fixture = r#"{
+          "groq": {"models": {"m-groq": {"id": "m-groq", "name": "Groq"}}},
+          "xai": {"models": {"m-xai": {"id": "m-xai", "name": "XAI"}}},
+          "mistral": {"models": {"m-mistral": {"id": "m-mistral", "name": "Mistral"}}},
+          "moonshotai": {"models": {"m-moonshot": {"id": "m-moonshot", "name": "Moonshot"}}},
+          "zhipuai": {"models": {"m-zhipu": {"id": "m-zhipu", "name": "Zhipu"}}},
+          "alibaba": {"models": {"m-alibaba": {"id": "m-alibaba", "name": "Alibaba"}}},
+          "volcengine": {"models": {"m-volc": {"id": "m-volc", "name": "Volc"}}},
+          "siliconflow": {"models": {"m-silicon": {"id": "m-silicon", "name": "Silicon"}}},
+          "openai": {"models": {"gpt-4o": {"id": "gpt-4o", "name": "GPT-4o"}}}
+        }"#;
+        let entries = parse_models_dev_json(fixture, 10).unwrap();
+        replace_catalog(&conn, CATALOG_SOURCE_MODELS_DEV, &entries).unwrap();
+
+        let custom_base = "https://custom-gateway.example/v1";
+        for (preset, model, expected_key) in [
+            ("groq", "m-groq", "groq"),
+            ("xai", "m-xai", "xai"),
+            ("mistral", "m-mistral", "mistral"),
+            ("moonshot", "m-moonshot", "moonshotai"),
+            ("zhipu", "m-zhipu", "zhipuai"),
+            ("qwen", "m-alibaba", "alibaba"),
+            ("dashscope", "m-alibaba", "alibaba"),
+            ("volcengine", "m-volc", "volcengine"),
+            ("siliconflow", "m-silicon", "siliconflow"),
+        ] {
+            let provider = sample_provider(Some(preset), custom_base);
+            let hit = lookup_model(&conn, &provider, model).unwrap().unwrap();
+            assert_eq!(hit.provider_key, expected_key, "preset {preset}");
+        }
+
+        for (base_url, model, expected_key) in [
+            ("https://ark.cn-beijing.volces.com/api/v3", "m-volc", "volcengine"),
+            ("https://api.siliconflow.com/v1", "m-silicon", "siliconflow"),
+            ("https://open.bigmodel.cn/api/paas/v4", "m-zhipu", "zhipuai"),
+            ("https://api.moonshot.cn/v1", "m-moonshot", "moonshotai"),
+            ("https://dashscope.aliyuncs.com/compatible-mode/v1", "m-alibaba", "alibaba"),
+        ] {
+            let provider = sample_provider(None, base_url);
+            let hit = lookup_model(&conn, &provider, model).unwrap().unwrap();
+            assert_eq!(hit.provider_key, expected_key, "base {base_url}");
+        }
+
+        let provider = sample_provider(None, custom_base);
+        assert!(lookup_model(&conn, &provider, "   ").unwrap().is_none());
+    }
+
+    #[test]
+    fn catalog_status_propagates_query_errors() {
+        let conn = crate::repo::test_conn();
+        conn.execute("DROP TABLE model_capability_catalog", [])
+            .unwrap();
+        assert!(catalog_status(&conn, CATALOG_SOURCE_MODELS_DEV).is_err());
     }
 }

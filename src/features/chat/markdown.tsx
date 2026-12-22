@@ -23,7 +23,7 @@ function hastText(node: HastNode | undefined): string {
   return (node.children ?? []).map(hastText).join('')
 }
 
-function CodeBlock({ node }: { node?: HastNode }) {
+export function CodeBlock({ node }: { node?: HastNode }) {
   const code = node?.children?.find((c) => c.tagName === 'code')
   const text = hastText(code).replace(/\n$/, '')
   const classes = code?.properties?.className
@@ -77,7 +77,7 @@ function CodeBlock({ node }: { node?: HastNode }) {
   )
 }
 
-const staticComponents: Components = {
+export const staticComponents: Components = {
   pre: ({ node }) => <CodeBlock node={node as HastNode} />,
   code: ({ children }) => <code className="rounded-sm bg-tonal px-1 py-0.5 font-mono text-[0.9em]">{children}</code>,
   a: ({ href, children }) => (
@@ -119,7 +119,7 @@ const CITATION_TOKEN_RE = /\[([ABF][1-9]\d{0,3})\]/g
 const CITATION_TOKEN_TEST_RE = /\[[ABF][1-9]\d{0,3}\]/
 const REMARK_PLUGINS = [remarkGfm]
 
-function renderInlineCitations(
+export function renderInlineCitations(
   children: ReactNode,
   sourceMap: ReadonlyMap<string, SourceBindingView>,
   onOpenSource?: (label: string) => void,

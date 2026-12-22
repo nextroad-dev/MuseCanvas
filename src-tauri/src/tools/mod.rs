@@ -217,15 +217,12 @@ impl ToolRegistry {
             .tools
             .read()
             .map_err(|_| AppError::internal("tool registry lock poisoned"))?;
-        let enabled = enabled_names.iter().collect::<HashSet<_>>();
         let mut selected = Vec::new();
         for name in enabled_names {
             let tool = tools.get(name).ok_or_else(|| {
                 AppError::invalid(format!("enabled tool is not registered: {name}"))
             })?;
-            if enabled.contains(name) {
-                selected.push(tool.definition());
-            }
+            selected.push(tool.definition());
         }
         Ok(selected)
     }
@@ -1177,5 +1174,613 @@ mod tests {
                 .name,
             "mcp.srv1.abcdef0123456789"
         );
+    }
+
+    fn base_descriptor(name: &str) -> ToolDescriptor {
+        ToolDescriptor {
+            name: name.into(),
+            description: "Test-only tool".into(),
+            input_schema: json!({"type":"object"}),
+            permission: "Explicit test approval".into(),
+            target: "local fake service".into(),
+            outbound_fields: Vec::new(),
+            result_destination: "current model request".into(),
+            timeout: Duration::from_secs(2),
+            max_result_bytes: 1024,
+        }
+    }
+
+    #[test]
+    fn failure_category_strings_and_protocol_logging_cover_all_variants() {
+        let categories = [
+            ToolFailureCategory::ProtocolFinishReason,
+            ToolFailureCategory::JsonParse,
+            ToolFailureCategory::UnknownTool,
+            ToolFailureCategory::SchemaValidation,
+            ToolFailureCategory::PrecheckRejected,
+            ToolFailureCategory::GuideGate,
+            ToolFailureCategory::Timeout,
+            ToolFailureCategory::UpstreamError,
+            ToolFailureCategory::ExecutionError,
+        ];
+        for category in categories {
+            assert!(!category.as_str().is_empty());
+        }
+        assert_eq!(ToolFailureCategory::Timeout.as_str(), "timeout");
+        for protocol in [
+            None,
+            Some(Protocol::OpenAiChat),
+            Some(Protocol::OpenAiResponses),
+            Some(Protocol::Anthropic),
+            Some(Protocol::Gemini),
+        ] {
+            log_tool_failure("tool", protocol, ToolFailureCategory::Timeout, false);
+        }
+    }
+
+    #[test]
+    fn descriptor_validation_rejects_every_boundary_violation() {
+        let mut invalid_names = vec![String::new(), "a".repeat(65), "bad name".into()];
+        invalid_names.push("bad/name".into());
+        for name in invalid_names {
+            let mut descriptor = base_descriptor(&name);
+            descriptor.description = "valid".into();
+            assert_eq!(
+                validate_descriptor(&descriptor).unwrap_err().kind,
+                crate::contract::ErrorKind::Invalid
+            );
+        }
+
+        let mut descriptor = base_descriptor("valid.tool");
+        descriptor.description = "   ".into();
+        assert!(validate_descriptor(&descriptor).is_err());
+        descriptor.description = "a".repeat(8_193);
+        assert!(validate_descriptor(&descriptor).is_err());
+
+        let mut descriptor = base_descriptor("valid.tool");
+        descriptor.permission = " ".into();
+        assert!(validate_descriptor(&descriptor).is_err());
+        let mut descriptor = base_descriptor("valid.tool");
+        descriptor.target = String::new();
+        assert!(validate_descriptor(&descriptor).is_err());
+
+        let mut descriptor = base_descriptor("valid.tool");
+        descriptor.result_destination = String::new();
+        assert!(validate_descriptor(&descriptor).is_err());
+        let mut descriptor = base_descriptor("valid.tool");
+        descriptor.timeout = Duration::ZERO;
+        assert!(validate_descriptor(&descriptor).is_err());
+        let mut descriptor = base_descriptor("valid.tool");
+        descriptor.max_result_bytes = 0;
+        assert!(validate_descriptor(&descriptor).is_err());
+
+        let mut descriptor = base_descriptor("valid.tool");
+        descriptor.input_schema = json!([]);
+        assert!(validate_descriptor(&descriptor).is_err());
+        let mut descriptor = base_descriptor("valid.tool");
+        descriptor.input_schema = json!({"type":"object","description":"a".repeat(33_000)});
+        assert!(validate_descriptor(&descriptor).is_err());
+
+        let mut descriptor = base_descriptor("valid.tool");
+        descriptor.input_schema = json!({"type":"object","pattern":"x"});
+        assert!(validate_descriptor(&descriptor).is_err());
+        let mut descriptor = base_descriptor("valid.tool");
+        descriptor.input_schema = json!({"type":"weird"});
+        assert!(validate_descriptor(&descriptor).is_err());
+        let mut descriptor = base_descriptor("valid.tool");
+        descriptor.input_schema = json!({"type":"object","required":[1]});
+        assert!(validate_descriptor(&descriptor).is_err());
+        let mut descriptor = base_descriptor("valid.tool");
+        descriptor.input_schema = json!({"type":"object","properties":[]});
+        assert!(validate_descriptor(&descriptor).is_err());
+        let mut descriptor = base_descriptor("valid.tool");
+        descriptor.input_schema = json!({"type":"object","additionalProperties":{}});
+        assert!(validate_descriptor(&descriptor).is_err());
+
+        // Array and scalar schema nodes are accepted as schema fragments.
+        let mut descriptor = base_descriptor("valid.tool");
+        descriptor.input_schema = json!({
+            "type":"object",
+            "properties":{
+                "list":{"type":"array","items":[{"type":"string"}]},
+                "scalar":"boolean"
+            }
+        });
+        assert!(validate_descriptor(&descriptor).is_ok());
+    }
+
+    #[test]
+    fn schema_validation_covers_types_bounds_const_enum_and_arrays() {
+        assert_eq!(
+            validate_arguments(&json!("not-an-object"), &json!({}))
+                .unwrap_err()
+                .kind,
+            crate::contract::ErrorKind::Invalid
+        );
+
+        let typed = json!({
+            "type":"object",
+            "properties":{
+                "s":{"type":"string","minLength":1,"maxLength":3},
+                "n":{"type":"number","minimum":1.0,"maximum":5.0},
+                "i":{"type":"integer"},
+                "b":{"type":"boolean"},
+                "z":{"type":"null"},
+                "arr":{"type":"array","minItems":1,"maxItems":2,"items":{"type":"integer"}}
+            },
+            "minProperties":1,
+            "maxProperties":6
+        });
+        assert!(validate_arguments(&typed, &json!({
+            "s":"abc","n":2.5,"i":2,"b":true,"z":null,"arr":[1,2]
+        })).is_ok());
+        assert!(validate_arguments(&typed, &json!({"s":"abcd"})).is_err());
+        assert!(validate_arguments(&typed, &json!({"s":""})).is_err());
+        assert!(validate_arguments(&typed, &json!({"n":0.5})).is_err());
+        assert!(validate_arguments(&typed, &json!({"n":5.5})).is_err());
+        assert!(validate_arguments(&typed, &json!({"i":2.5})).is_err());
+        assert!(validate_arguments(&typed, &json!({"b":"true"})).is_err());
+        assert!(validate_arguments(&typed, &json!({"z":false})).is_err());
+        assert!(validate_arguments(&typed, &json!({"arr":[]})).is_err());
+        assert!(validate_arguments(&typed, &json!({"arr":[1,2,3]})).is_err());
+        assert!(validate_arguments(&typed, &json!({"arr":[1,"two"]})).is_err());
+        assert!(validate_arguments(&typed, &json!({})).is_err());
+        assert!(validate_arguments(
+            &json!({"type":"object","maxProperties":1}),
+            &json!({"a":1,"b":2})
+        )
+        .is_err());
+
+        assert!(validate_arguments(
+            &json!({"type":"string","enum":["a","b"]}),
+            &json!("c")
+        )
+        .is_err());
+        assert!(validate_arguments(
+            &json!({"const":"fixed"}),
+            &json!("other")
+        )
+        .is_err());
+        assert!(validate_arguments(
+            &json!({"type":"object","additionalProperties":false,"properties":{"a":{}}}),
+            &json!({"b":1})
+        )
+        .is_err());
+        // Unknown declared types never match a value.
+        assert!(validate_arguments(&json!({"type":"weird"}), &json!("x")).is_err());
+        // Malformed child schema reaches validation and reports invalid.
+        assert!(validate_arguments(
+            &json!({"type":"object","properties":{"a":42}}),
+            &json!({"a":"x"})
+        )
+        .is_err());
+        // A schema with no type still validates enum/const and accepts nested scalars.
+        assert!(validate_arguments(
+            &json!({"type":"object","properties":{"a":{},"b":{}}}),
+            &json!({"a":"x","b":null})
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn normalization_covers_numbers_booleans_enums_arrays_and_non_objects() {
+        let mut raw = json!({"a":"unchanged"});
+        normalize_arguments(&json!(["not", "object"]), &mut raw);
+        assert_eq!(raw, json!({"a":"unchanged"}));
+
+        let schema = json!({
+            "type":"object",
+            "properties":{
+                "int_bad":{"type":"integer"},
+                "int_ok":{"type":"integer"},
+                "int_float_bad":{"type":"integer"},
+                "num_ok":{"type":"number"},
+                "num_bad":{"type":"number"},
+                "num_inf":{"type":"number"},
+                "bool_false":{"type":"boolean"},
+                "bool_bad":{"type":"boolean"},
+                "enum_exact":{"type":"string","enum":["Day","Week"]},
+                "enum_ambiguous":{"type":"string","enum":["Day","DAY"]},
+                "enum_pad":{"type":"string","enum":["week","month"]},
+                "list":{"type":"array","items":{"type":"integer"}}
+            },
+            "required":["int_bad"]
+        });
+        let mut args = json!({
+            "int_bad":"nope",
+            "int_ok":" 12 ",
+            "int_float_bad":4.5,
+            "num_ok":"3.5",
+            "num_bad":"nope",
+            "num_inf":"NaN",
+            "bool_false":" False ",
+            "bool_bad":"maybe",
+            "enum_exact":"Day",
+            "enum_ambiguous":"day",
+            "enum_pad":" week ",
+            "list":[1,"2","bad"]
+        });
+        normalize_arguments(&schema, &mut args);
+        assert_eq!(args["int_bad"], "nope");
+        assert_eq!(args["int_ok"], 12);
+        assert_eq!(args["int_float_bad"], 4.5);
+        assert_eq!(args["num_ok"], 3.5);
+        assert_eq!(args["num_bad"], "nope");
+        assert_eq!(args["num_inf"], "NaN");
+        assert_eq!(args["bool_false"], false);
+        assert_eq!(args["bool_bad"], "maybe");
+        assert_eq!(args["enum_exact"], "Day");
+        assert_eq!(args["enum_ambiguous"], "day");
+        assert_eq!(args["enum_pad"], "week");
+        assert_eq!(args["list"][0], 1);
+        assert_eq!(args["list"][1], 2);
+        assert_eq!(args["list"][2], "bad");
+
+        // A schema without properties leaves values untouched.
+        let mut plain = json!({"value": null});
+        normalize_arguments(&json!({"type":"object"}), &mut plain);
+        assert_eq!(plain, json!({"value": null}));
+    }
+
+    #[test]
+    fn registry_unregister_list_and_unknown_lookup_paths() {
+        let registry = ToolRegistry::new();
+        registry
+            .register(fake("beta.tool", json!({"type":"object"})))
+            .unwrap();
+        registry
+            .register(fake("alpha.tool", json!({"type":"object"})))
+            .unwrap();
+        let listed: Vec<_> = registry
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        assert_eq!(listed, vec!["alpha.tool", "beta.tool"]);
+
+        assert!(registry
+            .resolve_wire_name("mc_missing")
+            .err()
+            .unwrap()
+            .message
+            .contains("unknown tool"));
+        assert!(registry
+            .resolve_model_tool_name("missing")
+            .err()
+            .unwrap()
+            .message
+            .contains("unknown tool"));
+        assert!(registry
+            .definitions_for(&["alpha.tool".into(), "missing".into()])
+            .is_err());
+
+        let removed = registry.unregister("alpha.tool").unwrap();
+        assert_eq!(removed.unwrap().descriptor.name, "alpha.tool");
+        assert!(registry.unregister("alpha.tool").unwrap().is_none());
+        registry.unregister_prefix("beta.").unwrap();
+        assert!(registry.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn registry_rejects_long_aliases_and_invalid_wire_hints() {
+        let registry = ToolRegistry::new();
+        let long_name = "a".repeat(62);
+        assert_eq!(
+            registry
+                .register(fake(&long_name, json!({"type":"object"})))
+                .unwrap_err()
+                .kind,
+            crate::contract::ErrorKind::Invalid
+        );
+
+        struct BadHint(String);
+        #[async_trait]
+        impl AgentTool for BadHint {
+            fn descriptor(&self) -> ToolDescriptor {
+                base_descriptor("hinted.tool")
+            }
+            fn wire_name_hint(&self) -> Option<String> {
+                Some(self.0.clone())
+            }
+            async fn execute(
+                &self,
+                _context: ToolContext,
+                _arguments: Value,
+                _cancel: CancellationToken,
+            ) -> AppResult<ToolOutput> {
+                unreachable!()
+            }
+        }
+        for hint in vec![
+            String::new(),
+            "bad hint".into(),
+            "bad/hint".into(),
+            "a".repeat(65),
+        ] {
+            assert_eq!(
+                registry
+                    .register(Arc::new(BadHint(hint)))
+                    .unwrap_err()
+                    .kind,
+                crate::contract::ErrorKind::Invalid
+            );
+        }
+        registry
+            .register(Arc::new(BadHint("custom_hint".into())))
+            .unwrap();
+        // A raw protocol alias resolves through the custom-hint fallback when unambiguous.
+        assert_eq!(
+            registry
+                .resolve_model_tool_name("mc_hinted_tool")
+                .unwrap()
+                .descriptor
+                .name,
+            "hinted.tool"
+        );
+        assert!(registry
+            .resolve_model_tool_name(&"d".repeat(62))
+            .is_err());
+    }
+
+    #[test]
+    fn registry_ambiguous_aliases_and_long_model_names_fail_cleanly() {
+        struct Hinted(ToolDescriptor, &'static str);
+        #[async_trait]
+        impl AgentTool for Hinted {
+            fn descriptor(&self) -> ToolDescriptor {
+                self.0.clone()
+            }
+            fn wire_name_hint(&self) -> Option<String> {
+                Some(self.1.to_owned())
+            }
+            async fn execute(
+                &self,
+                _context: ToolContext,
+                _arguments: Value,
+                _cancel: CancellationToken,
+            ) -> AppResult<ToolOutput> {
+                unreachable!()
+            }
+        }
+        let registry = ToolRegistry::new();
+        registry
+            .register(Arc::new(Hinted(base_descriptor("first.tool"), "hint_one")))
+            .unwrap();
+        registry
+            .register(Arc::new(Hinted(base_descriptor("second.tool"), "hint_two")))
+            .unwrap();
+        // Neither raw descriptor name nor alias matches these hints, so they fail.
+        assert!(registry.resolve_model_tool_name("mc_unknown_tool").is_err());
+
+        let long_name = "b".repeat(62);
+        registry
+            .register(Arc::new(Hinted(
+                base_descriptor(&long_name),
+                "hint_three",
+            )))
+            .unwrap();
+        assert!(registry.resolve_model_tool_name(&long_name).is_ok());
+
+        // Two tools whose normalized aliases collide make the `mc_` fallback ambiguous.
+        let ambiguous = ToolRegistry::new();
+        ambiguous
+            .register(Arc::new(Hinted(base_descriptor("a.b"), "hint_x")))
+            .unwrap();
+        ambiguous
+            .register(Arc::new(Hinted(base_descriptor("a-b"), "hint_y")))
+            .unwrap();
+        assert!(ambiguous.resolve_model_tool_name("mc_a_b").is_err());
+    }
+
+    #[test]
+    fn poisoned_registry_locks_surface_internal_errors() {
+        let registry = ToolRegistry::new();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = registry.tools.write().unwrap();
+            panic!("poison registry");
+        }));
+        assert_eq!(
+            registry
+                .register(fake("new.tool", json!({"type":"object"})))
+                .unwrap_err()
+                .kind,
+            crate::contract::ErrorKind::Internal
+        );
+        assert_eq!(
+            registry.definitions_for(&[]).unwrap_err().kind,
+            crate::contract::ErrorKind::Internal
+        );
+        assert_eq!(
+            registry.resolve_wire_name("x").err().unwrap().kind,
+            crate::contract::ErrorKind::Internal
+        );
+        assert_eq!(
+            registry
+                .resolve_model_tool_name("x")
+                .err()
+                .unwrap()
+                .kind,
+            crate::contract::ErrorKind::Internal
+        );
+        assert_eq!(
+            registry.unregister("x").err().unwrap().kind,
+            crate::contract::ErrorKind::Internal
+        );
+        assert_eq!(
+            registry.unregister_prefix("x").unwrap_err().kind,
+            crate::contract::ErrorKind::Internal
+        );
+        assert_eq!(
+            registry.list().unwrap_err().kind,
+            crate::contract::ErrorKind::Internal
+        );
+    }
+
+    #[tokio::test]
+    async fn approval_receiver_drop_and_poisoned_locks_are_reported() {
+        let manager = Arc::new(ToolApprovalManager::new());
+        let tool = fake("test.drop", json!({"type":"object"}));
+        let descriptor = tool.descriptor();
+        let context = ToolContext {
+            conversation_id: "conversation".into(),
+            assistant_message_id: "assistant".into(),
+            request_id: "request".into(),
+            call_id: "call".into(),
+        };
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let manager_for_wait = manager.clone();
+        let context_for_wait = context.clone();
+        let descriptor_for_wait = descriptor.clone();
+        let handle = tokio::spawn(async move {
+            manager_for_wait
+                .request(
+                    &context_for_wait,
+                    &descriptor_for_wait,
+                    Vec::new(),
+                    &CancellationToken::new(),
+                    |event| sender.send(event).unwrap(),
+                )
+                .await
+        });
+        let Some(ChatEvent::ToolApprovalRequired {
+            approval_id,
+            request_id,
+            call_id,
+            ..
+        }) = receiver.recv().await
+        else {
+            panic!("approval event was not emitted");
+        };
+        handle.abort();
+        let _ = handle.await;
+        assert_eq!(
+            manager
+                .resolve(
+                    &request_id,
+                    &call_id,
+                    &approval_id,
+                    ToolApprovalDecision::Deny,
+                )
+                .unwrap_err()
+                .kind,
+            crate::contract::ErrorKind::NotFound
+        );
+
+        // Poison the pending mutex and confirm every locked operation reports Internal.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = manager.pending.lock().unwrap();
+            panic!("poison approvals");
+        }));
+        assert_eq!(
+            manager
+                .resolve(
+                    &request_id,
+                    &call_id,
+                    &approval_id,
+                    ToolApprovalDecision::Deny,
+                )
+                .unwrap_err()
+                .kind,
+            crate::contract::ErrorKind::Internal
+        );
+        assert_eq!(
+            manager
+                .request(&context, &descriptor, Vec::new(), &CancellationToken::new(), |_| {})
+                .await
+                .unwrap_err()
+                .kind,
+            crate::contract::ErrorKind::Internal
+        );
+    }
+
+    #[tokio::test]
+    async fn approval_lock_poisoned_while_waiting_is_reported_on_completion() {
+        let manager = Arc::new(ToolApprovalManager::new());
+        let tool = fake("test.late_poison", json!({"type":"object"}));
+        let descriptor = tool.descriptor();
+        let context = ToolContext {
+            conversation_id: "conversation".into(),
+            assistant_message_id: "assistant".into(),
+            request_id: "request".into(),
+            call_id: "call".into(),
+        };
+        let cancel = CancellationToken::new();
+        let cancel_for_wait = cancel.clone();
+        let manager_for_wait = manager.clone();
+        let context_for_wait = context.clone();
+        let descriptor_for_wait = descriptor.clone();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let handle = tokio::spawn(async move {
+            manager_for_wait
+                .request(
+                    &context_for_wait,
+                    &descriptor_for_wait,
+                    Vec::new(),
+                    &cancel_for_wait,
+                    |event| sender.send(event).unwrap(),
+                )
+                .await
+        });
+        assert!(receiver.recv().await.is_some());
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = manager.pending.lock().unwrap();
+            panic!("poison pending");
+        }));
+        cancel.cancel();
+        assert_eq!(
+            handle.await.unwrap().unwrap_err().kind,
+            crate::contract::ErrorKind::Internal
+        );
+    }
+
+    #[tokio::test]
+    async fn fake_tool_executes_and_registered_tool_delegates() {
+        let tool = fake("exec.tool", json!({"type":"object"}));
+        let output = tool
+            .execute(
+                ToolContext {
+                    conversation_id: "c".into(),
+                    assistant_message_id: "a".into(),
+                    request_id: "r".into(),
+                    call_id: "k".into(),
+                },
+                json!({"hello":"world"}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(output.summary, "fake execution");
+        assert!(output.content.contains("hello"));
+
+        let registry = ToolRegistry::new();
+        registry.register(tool).unwrap();
+        let resolved = registry.resolve_wire_name("mc_exec_tool").unwrap();
+        assert_eq!(resolved.definition().name, "mc_exec_tool");
+        resolved
+            .precheck(
+                &ToolContext {
+                    conversation_id: "c".into(),
+                    assistant_message_id: "a".into(),
+                    request_id: "r".into(),
+                    call_id: "k".into(),
+                },
+                &json!({}),
+            )
+            .unwrap();
+        let result = resolved
+            .execute(
+                ToolContext {
+                    conversation_id: "c".into(),
+                    assistant_message_id: "a".into(),
+                    request_id: "r".into(),
+                    call_id: "k".into(),
+                },
+                json!({}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.summary, "fake execution");
     }
 }

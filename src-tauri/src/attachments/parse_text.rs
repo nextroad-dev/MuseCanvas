@@ -185,3 +185,93 @@ pub fn extract_line_range(bytes: &[u8], start_line: usize, end_line: usize) -> A
         char_count,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_text_covers_limits_boms_utf16_gb_fallback_and_nul_rejection() {
+        let oversize = vec![b'a'; MAX_TEXT_BYTES + 1];
+        let err = decode_text_bytes(&oversize).unwrap_err();
+        assert!(err.message.contains("大小上限"));
+
+        // UTF-8 BOM with invalid UTF-8 tail emits replacement warning.
+        // Avoid a UTF-16 BOM-like tail because encoding_rs::Encoding::decode sniffs BOMs.
+        let bad_bom = [0xEF, 0xBB, 0xBF, 0xE4, 0xB8];
+        let decoded = decode_text_bytes(&bad_bom).unwrap();
+        assert_eq!(decoded.encoding, "UTF-8-BOM");
+        assert!(decoded.warnings.iter().any(|w| w.contains("替换字符")));
+
+        // UTF-16LE / UTF-16BE valid and malformed odd-length inputs.
+        let mut le = vec![0xFF, 0xFE];
+        for unit in "Hi".encode_utf16() {
+            le.extend_from_slice(&unit.to_le_bytes());
+        }
+        let decoded = decode_text_bytes(&le).unwrap();
+        assert_eq!(decoded.encoding, "UTF-16LE");
+        assert_eq!(decoded.text, "Hi");
+        assert!(decoded.warnings.is_empty());
+
+        let bad_le = [0xFF, 0xFE, 0x41];
+        let decoded = decode_text_bytes(&bad_le).unwrap();
+        assert_eq!(decoded.encoding, "UTF-16LE");
+        assert!(decoded.warnings.iter().any(|w| w.contains("UTF-16LE")));
+
+        let be = [0xFE, 0xFF, 0x00, 0x48, 0x00, 0x69];
+        let decoded = decode_text_bytes(&be).unwrap();
+        assert_eq!(decoded.encoding, "UTF-16BE");
+        assert_eq!(decoded.text, "Hi");
+
+        let bad_be = [0xFE, 0xFF, 0x48];
+        let decoded = decode_text_bytes(&bad_be).unwrap();
+        assert_eq!(decoded.encoding, "UTF-16BE");
+        assert!(decoded.warnings.iter().any(|w| w.contains("UTF-16BE")));
+
+        // Invalid GB18030 fallback emits replacement warning.
+        let decoded = decode_text_bytes(&[0xFF, 0xFF, 0xFF]).unwrap();
+        assert_eq!(decoded.encoding, "GB18030");
+        assert!(decoded.warnings.iter().any(|w| w.contains("替换字符")));
+
+        assert!(decode_text_bytes(b"a\0b").is_err());
+    }
+
+    #[test]
+    fn preview_headings_empty_text_line_limits_and_extraction_errors() {
+        assert!(split_lines_checked("").unwrap().is_empty());
+
+        let empty_preview = parse_preview(b"", false, 10).unwrap();
+        assert_eq!(empty_preview.total_lines, 0);
+        assert_eq!(empty_preview.total_chars, 0);
+
+        let too_many_lines = "\n".repeat(MAX_TEXT_LINES);
+        let err = parse_preview(too_many_lines.as_bytes(), false, 10).unwrap_err();
+        assert!(err.message.contains("行数超过安全上限"));
+
+        let err = extract_line_range(b"", 1, 1).unwrap_err();
+        assert!(err.message.contains("没有可读行"));
+
+        let err = extract_line_range(b"a\nb", 3, 4).unwrap_err();
+        assert!(err.message.contains("超出总行数"));
+        assert!(extract_line_range(b"a\nb", 0, 1).is_err());
+        assert!(extract_line_range(b"a\nb", 2, 1).is_err());
+
+        let clamped = extract_line_range(b"a\nb", 2, 99).unwrap();
+        assert_eq!(clamped.start_line, 2);
+        assert_eq!(clamped.end_line, 2);
+        assert_eq!(clamped.content, "b");
+        assert_eq!(clamped.char_count, 1);
+
+        let markdown = "#NoSpace\n#\tTab\n####### seven\n~~~\n# fenced\n~~~\n# Space\n## \n";
+        let preview = parse_preview(markdown.as_bytes(), true, 10).unwrap();
+        let titles: Vec<&str> = preview.headings.iter().map(|h| h.title.as_str()).collect();
+        assert_eq!(titles, vec!["Tab", "Space", ""]);
+        assert_eq!(preview.headings[0].level, 1);
+        assert_eq!(preview.headings[1].level, 1);
+        assert_eq!(preview.headings[2].level, 2);
+
+        // Sampling still returns at least one line when a zero limit is requested.
+        let sampled = parse_preview(b"one\ntwo", false, 0).unwrap();
+        assert_eq!(sampled.sample_lines, vec!["one"]);
+    }
+}

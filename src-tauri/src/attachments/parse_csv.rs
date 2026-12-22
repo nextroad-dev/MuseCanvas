@@ -299,3 +299,77 @@ pub fn extract_slice(
         warnings,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::attachments::limits::{MAX_CSV_COLS, MAX_CSV_ROWS};
+    use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn delimiters_markdown_and_empty_or_out_of_range_slices() {
+        let tsv = parse_preview(b"a\tb\n1\t2", "data.tsv", 5, None).unwrap();
+        assert_eq!(tsv.delimiter, "tab");
+        assert_eq!(tsv.total_cols, 2);
+
+        let tabbed = parse_preview(b"a\tb\tc,d\n1\t2\t3,4", "q.csv", 5, None).unwrap();
+        assert_eq!(tabbed.delimiter, "tab");
+
+        let semi = parse_preview(b"a;b;c,d\n1;2;3,4", "q.csv", 5, None).unwrap();
+        assert_eq!(semi.delimiter, "semicolon");
+
+        let tied = parse_preview(b"a\tb;c", "q.csv", 5, None).unwrap();
+        assert_eq!(tied.delimiter, "tab");
+
+        assert_eq!(format_markdown_table(&[], &[]), "");
+
+        let err = extract_slice(b"", "empty.csv", 1, 1, 1, 1, None).unwrap_err();
+        assert!(err.message.contains("没有可读数据"));
+
+        let err = extract_slice(b"a,b\n1,2\n", "a.csv", 0, 1, 1, 1, None).unwrap_err();
+        assert!(err.message.contains("范围无效"));
+        assert!(extract_slice(b"a,b\n1,2\n", "a.csv", 1, 1, 0, 1, None).is_err());
+        assert!(extract_slice(b"a,b\n1,2\n", "a.csv", 2, 1, 1, 1, None).is_err());
+
+        let row_oob = extract_slice(b"a,b\n1,2\n", "a.csv", 5, 5, 1, 1, None).unwrap_err();
+        assert!(row_oob.message.contains("超出表格边界"));
+        let col_oob = extract_slice(b"a,b\n1,2\n", "a.csv", 1, 1, 3, 5, None).unwrap_err();
+        assert!(col_oob.message.contains("超出表格边界"));
+
+        // Final record without trailing newline is emitted and clamps to bounds.
+        let slice = extract_slice(b"a,b\n1,2", "a.csv", 2, 9, 1, 9, None).unwrap();
+        assert_eq!(slice.row_start, 2);
+        assert_eq!(slice.row_end, 2);
+        assert_eq!(slice.col_end, 2);
+        assert_eq!(slice.rows, vec![vec!["1".to_owned(), "2".to_owned()]]);
+        assert!(slice.markdown_table.contains("| 1 | 2 |"));
+    }
+
+    #[test]
+    fn parse_records_enforces_caps_cancellation_and_quote_errors() {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let err = parse_preview(b"a,b\n", "q.csv", 10, Some(&cancel)).unwrap_err();
+        assert!(err.message.contains("CSV 解析已取消"));
+
+        let too_many_cols = vec!["a"; MAX_CSV_COLS + 1].join(",");
+        let err = parse_records(&too_many_cols, ',', None).unwrap_err();
+        assert!(err.message.contains("列数超过安全上限"));
+
+        let row_line = format!("{}\n", vec!["a"; MAX_CSV_COLS].join(","));
+        let huge_cells = row_line.repeat(1_000);
+        let err = parse_records(&huge_cells, ',', None).unwrap_err();
+        assert!(err.message.contains("单元格数量超过安全上限"));
+
+        let too_many_rows = "\n".repeat(MAX_CSV_ROWS + 1);
+        let err = parse_records(&too_many_rows, ',', None).unwrap_err();
+        assert!(err.message.contains("行数超过安全上限"));
+
+        let mut trailing_overflow = "\n".repeat(MAX_CSV_ROWS);
+        trailing_overflow.push_str("tail");
+        let err = parse_records(&trailing_overflow, ',', None).unwrap_err();
+        assert!(err.message.contains("行数超过安全上限"));
+
+        assert!(parse_records("a,\"unterminated", ',', None).is_err());
+    }
+}

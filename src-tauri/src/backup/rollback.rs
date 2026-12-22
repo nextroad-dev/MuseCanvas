@@ -232,3 +232,110 @@ pub fn replace_subdir_from(source_dir: &Path, target_dir: &Path) -> AppResult<()
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repo;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mc-rollback-{label}-{}", uuid::Uuid::now_v7()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn temp_dir_guard_cleanup_and_disarm() {
+        let guard = create_isolated_staging_dir("mc-test-guard").unwrap();
+        let path = guard.path().to_path_buf();
+        assert!(path.exists());
+        drop(guard);
+        assert!(!path.exists());
+
+        let dir = temp_dir("disarm");
+        let guard = TempDirGuard::new(dir.clone());
+        let retained = guard.disarm();
+        assert_eq!(retained, dir);
+        assert!(dir.exists());
+        drop(TempDirGuard::new(dir.clone()));
+        assert!(!dir.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_dir_regular_supports_missing_nested_and_skips_temp_entries() {
+        let root = temp_dir("copy");
+        let src = root.join("src");
+        let dst = root.join("dst");
+        assert_eq!(copy_dir_regular(&src, &dst).unwrap(), 0);
+
+        fs::create_dir_all(src.join("nested")).unwrap();
+        fs::write(src.join("a.txt"), b"a").unwrap();
+        fs::write(src.join("b.tmp"), b"tmp").unwrap();
+        fs::write(src.join("nested/c.txt"), b"c").unwrap();
+        fs::create_dir_all(src.join(".rollback")).unwrap();
+        fs::write(src.join(".rollback/old"), b"x").unwrap();
+
+        let copied = copy_dir_regular(&src, &dst).unwrap();
+        assert_eq!(copied, 2);
+        assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"a");
+        assert_eq!(fs::read(dst.join("nested/c.txt")).unwrap(), b"c");
+        assert!(!dst.join("b.tmp").exists());
+        assert!(!dst.join(".rollback").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn capture_prune_apply_and_replace_subdir_roundtrip() {
+        let root = temp_dir("snapshot");
+        let data_dir = root.join("data");
+        fs::create_dir_all(data_dir.join("artifacts")).unwrap();
+        fs::create_dir_all(data_dir.join("assets")).unwrap();
+        fs::write(data_dir.join("artifacts/a.txt"), b"artifact").unwrap();
+        fs::write(data_dir.join("assets/b.txt"), b"asset").unwrap();
+        let conn = repo::test_conn();
+        let rollback_dir = capture_rollback_snapshot(&conn, &data_dir, "musecanvas.db", 123).unwrap();
+        assert!(rollback_dir.join("musecanvas.db").is_file());
+        assert_eq!(fs::read(rollback_dir.join("artifacts/a.txt")).unwrap(), b"artifact");
+        assert_eq!(fs::read(rollback_dir.join("assets/b.txt")).unwrap(), b"asset");
+
+        // prune_snapshots handles missing root, ignores files, keeps newest N.
+        let empty = root.join("empty-data");
+        assert_eq!(prune_snapshots(&empty, 1), (0, 0));
+        let rb_root = data_dir.join(".rollback");
+        fs::write(rb_root.join("foreign-file"), b"x").unwrap();
+        for i in 0..4 {
+            fs::create_dir_all(rb_root.join(format!("1000-{i}"))).unwrap();
+        }
+        let (removed, ignored) = prune_snapshots(&data_dir, 2);
+        assert_eq!(removed, 3);
+        assert_eq!(ignored, 1);
+        let remaining = fs::read_dir(&rb_root).unwrap().count();
+        assert_eq!(remaining, 3); // 1 foreign file + 2 kept dirs
+
+        // apply_rollback_snapshot restores db and subdirs, removing sidecars.
+        let rollback = root.join("rb");
+        fs::create_dir_all(rollback.join("artifacts")).unwrap();
+        fs::create_dir_all(rollback.join("assets")).unwrap();
+        fs::write(rollback.join("musecanvas.db"), b"restored-db").unwrap();
+        fs::write(rollback.join("artifacts/new.txt"), b"new-art").unwrap();
+        fs::write(rollback.join("assets/new.bin"), b"new-asset").unwrap();
+        let live_db = data_dir.join("musecanvas.db");
+        fs::write(&live_db, b"old-db").unwrap();
+        fs::write(data_dir.join("musecanvas.db-wal"), b"wal").unwrap();
+        fs::write(data_dir.join("musecanvas.db-shm"), b"shm").unwrap();
+        apply_rollback_snapshot(&rollback, &data_dir, "musecanvas.db").unwrap();
+        assert_eq!(fs::read(&live_db).unwrap(), b"restored-db");
+        assert!(!data_dir.join("musecanvas.db-wal").exists());
+        assert!(!data_dir.join("musecanvas.db-shm").exists());
+        assert_eq!(fs::read(data_dir.join("artifacts/new.txt")).unwrap(), b"new-art");
+        assert!(!data_dir.join("artifacts/a.txt").exists());
+        assert_eq!(fs::read(data_dir.join("assets/new.bin")).unwrap(), b"new-asset");
+
+        // replace_subdir_from with missing source removes target; invalid names rejected.
+        replace_subdir_from(&root.join("missing-src"), &data_dir.join("assets")).unwrap();
+        assert!(!data_dir.join("assets").exists());
+        assert!(replace_subdir_from(&root.join("s"), Path::new("")).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+}

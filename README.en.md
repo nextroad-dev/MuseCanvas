@@ -1,7 +1,7 @@
 <div align="center">
   <img src="public/favicon.png" alt="MuseCanvas Logo" width="84" />
   <h1>MuseCanvas</h1>
-  <p><strong>Local-first cross-platform desktop workspace for creative AI agents and versioned artifacts</strong></p>
+  <p><strong>Make things with AI, not just chat. A local-first desktop workspace where every output is an artifact: previewable, editable, versioned. Built with Tauri 2, React, and Rust.</strong></p>
   <p>Built with Tauri 2, React 19, TypeScript, and Rust.</p>
   <p>
     <a href="./README.md">简体中文</a> ·

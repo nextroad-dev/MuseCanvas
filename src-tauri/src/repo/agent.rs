@@ -227,4 +227,57 @@ mod tests {
         );
         assert!(list(&conn).unwrap().is_empty());
     }
+
+    #[test]
+    fn validation_lengths_blank_and_missing_model_and_corrupt_row() {
+        use crate::repo::{model, provider};
+
+        let conn = test_conn();
+
+        let mut long_prompt = input();
+        long_prompt.system_prompt = "a".repeat(MAX_PROMPT_CHARS + 1);
+        assert_eq!(
+            create(&conn, &long_prompt).unwrap_err().kind,
+            ErrorKind::Invalid
+        );
+
+        let mut too_many_tools = input();
+        too_many_tools.config.enabled_tools =
+            (0..65).map(|i| format!("tool.{i}")).collect();
+        assert_eq!(
+            create(&conn, &too_many_tools).unwrap_err().kind,
+            ErrorKind::Invalid
+        );
+
+        let mut blank_model = input();
+        blank_model.model_id = Some("   ".into());
+        assert_eq!(
+            create(&conn, &blank_model).unwrap_err().kind,
+            ErrorKind::Invalid
+        );
+
+        let mut missing_model = input();
+        missing_model.model_id = Some("missing-model".into());
+        assert_eq!(
+            create(&conn, &missing_model).unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+
+        let prov = provider::create(&conn, &provider::sample("p")).unwrap();
+        let mdl = model::add(&conn, &prov.id, "gpt-test", "GPT Test").unwrap();
+        let mut valid_model = input();
+        valid_model.model_id = Some(format!("  {}  ", mdl.id));
+        let created = create(&conn, &valid_model).unwrap();
+        assert_eq!(created.model_id.as_deref(), Some(mdl.id.as_str()));
+
+        // Corrupt JSON config surfaces as an internal conversion error.
+        conn.execute(
+            "INSERT INTO agents (id, name, system_prompt, model_id, config, created_at, updated_at)
+             VALUES ('bad-agent', 'Bad', '', NULL, '{not-json', 1, 1)",
+            [],
+        )
+        .unwrap();
+        assert!(list(&conn).unwrap_err().kind == ErrorKind::Internal);
+        assert!(get(&conn, "bad-agent").unwrap_err().kind == ErrorKind::Internal);
+    }
 }

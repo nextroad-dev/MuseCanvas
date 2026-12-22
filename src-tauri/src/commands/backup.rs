@@ -228,7 +228,10 @@ pub fn restore_confirm(
 
 #[cfg(test)]
 mod tests {
-    use super::sanitize_default_backup_file_name;
+    use super::*;
+    use crate::contract::{InMemoryCredentialStore, ErrorKind};
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
 
     #[test]
     fn sanitize_default_backup_file_name_guards_input() {
@@ -260,5 +263,54 @@ mod tests {
             sanitize_default_backup_file_name(Some("CON.zip")),
             "MuseCanvas-backup.zip"
         );
+    }
+
+    #[test]
+    fn backup_commands_validate_paths_and_busy_state() {
+        let dir = std::env::temp_dir().join(format!("mc-commands-backup-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join(DB_FILE_NAME);
+        let conn = db::open(&db_path).unwrap();
+        let state = AppState::new_with_data_dir(
+            conn,
+            Arc::new(InMemoryCredentialStore::new()),
+            dir.clone(),
+        )
+        .unwrap();
+
+        assert!(max_supported_schema(&state).unwrap() > 0);
+        ensure_idle(&state).unwrap();
+
+        assert_eq!(export(&state, "   ", false).unwrap_err().kind, ErrorKind::Invalid);
+        assert_eq!(inspect(&state, "   ").unwrap_err().kind, ErrorKind::Invalid);
+        assert_eq!(
+            restore_confirm(&state, "   ", "sha").unwrap_err().kind,
+            ErrorKind::Invalid
+        );
+
+        // In-flight chat blocks restore before any DB mutation.
+        {
+            let mut inflight = state.inflight.lock().unwrap();
+            inflight.insert("req-1".into(), CancellationToken::new());
+        }
+        assert_eq!(ensure_idle(&state).unwrap_err().kind, ErrorKind::Invalid);
+        assert_eq!(
+            restore_confirm(&state, "whatever.zip", "sha").unwrap_err().kind,
+            ErrorKind::Invalid
+        );
+        state.inflight.lock().unwrap().clear();
+
+        // Export, inspect, and restore round-trip against the temp data dir.
+        let archive = dir.join("roundtrip.zip");
+        let archive_str = archive.to_string_lossy().into_owned();
+        let exported = export(&state, &archive_str, true).unwrap();
+        assert!(archive.exists());
+        assert!(!exported.sha256.is_empty());
+        let preview = inspect(&state, &archive_str).unwrap();
+        assert_eq!(preview.archive_sha256, exported.sha256);
+        restore_confirm(&state, &archive_str, &preview.archive_sha256).unwrap();
+
+        assert!(inspect(&state, dir.join("missing.zip").to_string_lossy().as_ref()).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

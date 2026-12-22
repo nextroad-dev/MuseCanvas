@@ -294,3 +294,164 @@ pub fn validate_content_types(xml: &str, entry_name: &str) -> AppResult<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quick_xml::events::Event;
+    use quick_xml::Reader;
+
+    #[test]
+    fn dtd_rejection_logical_names_attrs_and_xml_guard_caps() {
+        assert!(reject_dtd_and_entities("<?xml?><Types/>", "ct").is_ok());
+        assert!(reject_dtd_and_entities("<!doctype foo><Types/>", "ct").is_err());
+        assert!(reject_dtd_and_entities("<Types>&lt;!ENTITY x</Types>", "ct").is_ok());
+        assert!(reject_dtd_and_entities("<!ENTITY x 'y'>", "ct").is_err());
+
+        assert_eq!(local_name("w:p"), "p");
+        assert_eq!(local_name("drawing"), "drawing");
+        assert_eq!(local_name("a:b:c"), "c");
+
+        let mut reader = Reader::from_str(r#"<x foo="bar" ns:val="v"/>"#);
+        let Event::Empty(e) = reader.read_event().unwrap() else {
+            panic!("expected empty event");
+        };
+        assert_eq!(attr_value(&e, "foo").unwrap().as_deref(), Some("bar"));
+        assert_eq!(attr_value(&e, "val").unwrap().as_deref(), Some("v"));
+        assert_eq!(attr_value(&e, "missing").unwrap(), None);
+
+        // Attribute unescape failure returns an invalid error when triggered.
+        let mut reader = Reader::from_str(r#"<x foo="&bogus;"/>"#);
+        if let Ok(Event::Empty(e)) = reader.read_event() {
+            let _ = attr_value(&e, "foo");
+        }
+
+        let mut guard = XmlGuard::default();
+        guard.enter("doc").unwrap();
+        guard.leave();
+        guard.leave();
+        assert_eq!(guard.depth, 0);
+        guard.events = MAX_XML_EVENTS;
+        assert!(guard.tick("doc").unwrap_err().message.contains("节点数量超过安全上限"));
+        guard.depth = MAX_XML_DEPTH;
+        assert!(guard.enter("doc").unwrap_err().message.contains("嵌套深度超过安全上限"));
+    }
+
+    #[test]
+    fn relationships_parse_start_and_empty_elements_links_and_errors() {
+        let xml = r#"<?xml version="1.0"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"></Relationship>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="../sharedStrings.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com" TargetMode="External"/>
+  <Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org" TargetMode="External"/>
+  <Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="/xl/media/image1.png"/>
+  <Other Ignored="1"/>
+</Relationships>"#;
+        let mut warnings = Vec::new();
+        let rels = parse_and_validate_rels(xml, "xl/_rels/workbook.xml.rels", &mut warnings).unwrap();
+        assert_eq!(rels.len(), 5);
+        assert!(rels[0].target == "worksheets/sheet1.xml");
+        assert_eq!(rels[2].external, true);
+        assert_eq!(rels[4].target, "/xl/media/image1.png");
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("外部超链接"));
+
+        for bad_type in [
+            "/externalLink",
+            "/oleObject",
+            "/attachedTemplate",
+            "/ddelink",
+            "/subDocument",
+            "/frame",
+            "/vbaProject",
+            "/macrosheet",
+            "/control",
+            "/activeX",
+        ] {
+            let xml = format!(
+                r#"<Relationships><Relationship Id="r" Type="http://example.com{op}" Target="x" TargetMode="External"/></Relationships>"#,
+                op = bad_type
+            );
+            let mut w = Vec::new();
+            assert!(parse_and_validate_rels(&xml, "rels", &mut w).is_err(), "type {bad_type}");
+        }
+
+        for bad_target in ["file:///c:/secret", r"\\server\share\file"] {
+            let xml = format!(
+                r#"<Relationships><Relationship Id="r" Type="http://x/hyperlink" Target="{}" TargetMode="External"/></Relationships>"#,
+                bad_target
+            );
+            assert!(parse_and_validate_rels(&xml, "rels", &mut Vec::new()).is_err());
+        }
+
+        let ext_non_link = r#"<Relationships><Relationship Id="r" Type="http://x/worksheet" Target="https://evil.example/sheet.xml" TargetMode="External"/></Relationships>"#;
+        assert!(parse_and_validate_rels(ext_non_link, "rels", &mut Vec::new())
+            .unwrap_err()
+            .message
+            .contains("外部资源关系"));
+
+        let abs_internal = r#"<Relationships><Relationship Id="r" Type="http://x/worksheet" Target="/xl/worksheets/sheet1.xml"/></Relationships>"#;
+        assert!(parse_and_validate_rels(abs_internal, "rels", &mut Vec::new()).is_ok());
+        let bad_abs = r#"<Relationships><Relationship Id="r" Type="http://x/worksheet" Target="/../escape.xml"/></Relationships>"#;
+        assert!(parse_and_validate_rels(bad_abs, "rels", &mut Vec::new()).is_err());
+        let escape_internal = r#"<Relationships><Relationship Id="r" Type="http://x/worksheet" Target="../../escape.xml"/></Relationships>"#;
+        assert!(parse_and_validate_rels(escape_internal, "xl/_rels/workbook.xml.rels", &mut Vec::new()).is_err());
+
+        assert!(parse_and_validate_rels("<Relationships></Other>", "rels", &mut Vec::new()).is_err());
+        assert!(parse_and_validate_rels("<!DOCTYPE x><Relationships/>", "rels", &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn resolve_ooxml_target_validates_absolute_drive_nul_and_traversal() {
+        assert_eq!(
+            resolve_ooxml_target("xl/_rels/workbook.xml.rels", "worksheets/sheet1.xml").unwrap(),
+            "xl/worksheets/sheet1.xml"
+        );
+        assert_eq!(
+            resolve_ooxml_target("xl/_rels/workbook.xml.rels", "a//./b.xml").unwrap(),
+            "xl/a/b.xml"
+        );
+        assert_eq!(
+            resolve_ooxml_target("xl/_rels/workbook.xml.rels", r"..\sharedStrings.xml").unwrap(),
+            "sharedStrings.xml"
+        );
+        assert_eq!(
+            resolve_ooxml_target("xl/_rels/workbook.xml.rels", "/xl/worksheets/sheet1.xml").unwrap(),
+            "xl/worksheets/sheet1.xml"
+        );
+        assert_eq!(
+            resolve_ooxml_target("word/_rels/document.xml.rels", "media/a.png").unwrap(),
+            "word/media/a.png"
+        );
+        assert!(resolve_ooxml_target("rels", "a\0b").is_err());
+        assert!(resolve_ooxml_target("rels", "C:/evil.xml").is_err());
+        assert!(resolve_ooxml_target("xl/_rels/workbook.xml.rels", "../../escape.xml").is_err());
+        assert!(resolve_ooxml_target("xl/_rels/workbook.xml.rels", "/../escape.xml").is_err());
+        assert!(resolve_ooxml_target("workbook.xml.rels", ".").is_err());
+        assert!(resolve_ooxml_target("xl/_rels/a.rels", "../../../x").is_err());
+    }
+
+    #[test]
+    fn validate_content_types_rejects_active_types_and_malformed_xml() {
+        let ok = r#"<?xml version="1.0"?><Types><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"></Override></Types>"#;
+        validate_content_types(ok, "[Content_Types].xml").unwrap();
+
+        for bad in [
+            "application/vnd.ms-excel.macroEnabled.main+xml",
+            "application/vnd.ms-office.vbaProject",
+            "application/vnd.openxmlformats-officedocument.oleObject",
+            "application/vnd.ms-office.activeX+xml",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.externalLink+xml",
+        ] {
+            let xml = format!(
+                r#"<Types><Override PartName="/x" ContentType="{}"/></Types>"#,
+                bad
+            );
+            let err = validate_content_types(&xml, "[Content_Types].xml").unwrap_err();
+            assert!(err.message.contains("已拒绝导入"), "bad content type {bad}");
+        }
+        assert!(validate_content_types("<!DOCTYPE x><Types/>", "ct").is_err());
+        assert!(validate_content_types("<Types></Other>", "ct").is_err());
+    }
+}

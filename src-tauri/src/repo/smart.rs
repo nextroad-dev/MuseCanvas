@@ -606,4 +606,286 @@ mod memory_tests {
         assert!(!block.contains("hitCount") && !block.contains("enabled"));
         assert!(block.len() <= 350 && block.lines().count() <= 11);
     }
+
+    fn memory(cat: Cat, content: &str, hit_count: i64, updated_at: i64) -> UserMemory {
+        UserMemory {
+            hit_count,
+            source_session_title: None,
+            source_session_id: None,
+            id: new_id(),
+            category: cat,
+            content: content.into(),
+            enabled: true,
+            send_to_model: true,
+            source_conversation_id: None,
+            created_at: updated_at,
+            updated_at,
+        }
+    }
+
+    #[test]
+    fn prompt_scores_every_category_dimension_and_budget_edges() {
+        let now = now_ms();
+        let block = prompt(
+            vec![
+                memory(Cat::Constraints, "不要使用表情符号", 2, now),
+                memory(Cat::Constraints, "回复必须简洁", 0, now),
+            ],
+            "hi",
+            &[],
+        )
+        .unwrap();
+        assert!(block.contains("禁忌与约束"));
+        assert!(block.contains("不要使用表情符号"));
+        assert!(block.contains("回复必须简洁"));
+
+        let article = prompt(
+            vec![memory(Cat::CreativeStyle, "喜欢纯色插画", 0, now)],
+            "hello",
+            &["artifact.create".into()],
+        )
+        .unwrap();
+        assert!(article.contains("创作与审美"));
+
+        let study = prompt(
+            vec![memory(Cat::WorkflowFormat, "先给结论再列步骤", 0, now)],
+            "写研究报告",
+            &[],
+        )
+        .unwrap();
+        assert!(study.contains("研究与格式"));
+        let default_words = prompt(
+            vec![memory(Cat::WorkflowFormat, "默认分点回复", 0, now)],
+            "hello",
+            &[],
+        )
+        .unwrap();
+        assert!(default_words.contains("默认分点回复"));
+        let web_tool = prompt(
+            vec![memory(Cat::Preference, "喜欢用表格", 0, now)],
+            "hello",
+            &["web.search".into()],
+        )
+        .unwrap();
+        assert!(web_tool.contains("喜欢用表格"));
+        assert!(prompt(
+            vec![memory(Cat::Preference, "纯色背景", 0, now)],
+            "hello",
+            &[]
+        )
+        .is_none());
+        assert!(prompt(vec![memory(Cat::Name, "普通名字", 0, now)], "hello", &[]).is_none());
+
+        let profile = prompt(
+            vec![memory(Cat::ProfileContext, "称呼我为 Jude", 0, now)],
+            "hello",
+            &[],
+        )
+        .unwrap();
+        assert!(profile.contains("个人与项目"));
+
+        assert!(prompt(
+            vec![memory(Cat::Constraints, &"a".repeat(400), 0, now)],
+            "hi",
+            &[]
+        )
+        .is_none());
+
+        let capped = prompt(
+            vec![
+                memory(Cat::Constraints, "约束甲", 2, now),
+                memory(Cat::Constraints, "约束乙", 2, now - 1),
+                memory(Cat::Constraints, "约束丙", 2, now - 2),
+            ],
+            "hi",
+            &[],
+        )
+        .unwrap();
+        assert!(capped.contains("约束甲") && capped.contains("约束乙") && !capped.contains("约束丙"));
+
+        let dup = memory(Cat::Constraints, "重复约束", 2, now);
+        let deduped = prompt(vec![dup.clone(), dup], "hi", &[]).unwrap();
+        assert_eq!(deduped.matches("重复约束").count(), 1);
+    }
+
+    #[test]
+    fn prepare_covers_model_choice_secret_scrub_candidates_and_gates() {
+        use crate::contract::UserMemoryInput;
+        use crate::repo::{model, provider};
+
+        let c = db();
+        let prov = provider::create(&c, &provider::sample("p")).unwrap();
+        let _audio = model::add(&c, &prov.id, "gpt-4o-mini-audio", "A audio").unwrap();
+        let mini = model::add(&c, &prov.id, "gpt-4o-mini", "B mini").unwrap();
+        c.execute("UPDATE messages SET model_id = ?1 WHERE id = 'a'", [&mini.id])
+            .unwrap();
+
+        let job = prepare(&c, "a").unwrap();
+        assert_eq!(job.model.as_deref(), Some("gpt-4o-mini"));
+
+        // Populate enough memories to exercise candidate sorting and truncation.
+        for i in 0..14 {
+            memory::create(
+                &c,
+                &UserMemoryInput {
+                    category: Cat::Preference,
+                    content: format!("偏好条目 {i}"),
+                    enabled: None,
+                    send_to_model: None,
+                },
+                None,
+            )
+            .unwrap();
+        }
+        let job = prepare(&c, "a").unwrap();
+        assert_eq!(job.items.len(), 12);
+
+        // Secret-bearing conversation title and assistant answer are scrubbed.
+        turn(&c, "b");
+        c.execute(
+            "UPDATE conversations SET title = 'Bearer abcdef123456' WHERE id = 's'",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE messages SET content = 'Bearer abcdef123456' WHERE id = 'b'",
+            [],
+        )
+        .unwrap();
+        let secret_job = prepare(&c, "b").unwrap();
+        assert_eq!(secret_job.title, "来源会话");
+        let input: serde_json::Value = serde_json::from_str(&secret_job.input).unwrap();
+        assert_eq!(input["assistant"], "");
+
+        // Short message gate: plain short text is rejected, keyword-bearing short text allowed.
+        turn(&c, "d");
+        c.execute("UPDATE messages SET content = '天气' WHERE id = 'ud'", [])
+            .unwrap();
+        assert!(prepare(&c, "d").is_err());
+        c.execute("UPDATE messages SET content = '叫我A' WHERE id = 'ud'", [])
+            .unwrap();
+        let allowed = prepare(&c, "d").unwrap();
+        assert!(allowed.input.contains("叫我A"));
+
+        // Missing model row falls back to None instead of failing prepare.
+        turn(&c, "e");
+        c.execute(
+            "UPDATE messages SET model_id = 'missing-model' WHERE id = 'e'",
+            [],
+        )
+        .unwrap();
+        let missing_model = prepare(&c, "e").unwrap();
+        assert_eq!(missing_model.model, None);
+    }
+
+    #[test]
+    fn apply_parse_fences_noop_validation_dedup_and_capacity() {
+        use crate::contract::UserMemoryInput;
+
+        assert!(parse("```json\n[{\"op\":\"NOOP\"}]\n```").is_ok());
+        assert!(parse("```\n[{\"op\":\"NOOP\"}]\n```").is_ok());
+        assert!(parse("[{\"op\":\"NOOP\"},{\"op\":\"NOOP\"}]").is_err());
+        let five = format!(
+            "[{}]",
+            (0..5)
+                .map(|_| r#"{"op":"NOOP"}"#)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert!(parse(&five).is_err());
+
+        let c = db();
+        let job = prepare(&c, "a").unwrap();
+        assert!(!apply(&c, "a", job, r#"[{"op":"NOOP"}]"#).unwrap());
+
+        turn(&c, "b");
+        let job = prepare(&c, "b").unwrap();
+        assert!(apply(
+            &c,
+            "b",
+            job,
+            r#"[{"op":"ADD","category":"creative_style","content":"太短"}]"#
+        )
+        .is_err());
+
+        turn(&c, "c");
+        let job = prepare(&c, "c").unwrap();
+        let fenced = format!("```json\n{}\n```", ADD);
+        assert!(apply(&c, "c", job, &fenced).unwrap());
+
+        // Existing memory with the same alphanumeric-normalized content skips ADD.
+        let c = db();
+        memory::create(
+            &c,
+            &UserMemoryInput {
+                category: Cat::Preference,
+                content: "用户偏好纯色粗描边插画避免复杂渐变".into(),
+                enabled: None,
+                send_to_model: None,
+            },
+            None,
+        )
+        .unwrap();
+        let job = prepare(&c, "a").unwrap();
+        assert!(!apply(&c, "a", job, ADD).unwrap());
+
+        // Two UPDATE operations for the same memory id are rejected on the second one.
+        let c = db();
+        let mem = memory::create(
+            &c,
+            &UserMemoryInput {
+                category: Cat::CreativeStyle,
+                content: "用户偏好极简线稿插画，避免复杂渐变。".into(),
+                enabled: None,
+                send_to_model: None,
+            },
+            None,
+        )
+        .unwrap();
+        let job = prepare(&c, "a").unwrap();
+        let id = job
+            .items
+            .iter()
+            .find(|m| m.id == mem.id)
+            .unwrap()
+            .id
+            .clone();
+        let op = serde_json::json!({
+            "op": "UPDATE",
+            "id": id,
+            "category": "creative_style",
+            "content": "用户偏好纯色粗描边插画，避免复杂渐变。"
+        });
+        let ops = format!("[{},{}]", op, op);
+        assert!(apply(&c, "a", job, &ops).is_err());
+
+        // At MAX_MEMORIES, valid new ADD operations are skipped without error.
+        let c = db();
+        for i in 0..memory::MAX_MEMORIES {
+            memory::create(
+                &c,
+                &UserMemoryInput {
+                    category: Cat::Preference,
+                    content: format!("偏好条目 {i}"),
+                    enabled: None,
+                    send_to_model: None,
+                },
+                None,
+            )
+            .unwrap();
+        }
+        let job = prepare(&c, "a").unwrap();
+        let add_new =
+            r#"[{"op":"ADD","category":"creative_style","content":"用户喜欢在周末进行户外徒步旅行活动。"}]"#;
+        assert!(!apply(&c, "a", job, add_new).unwrap());
+    }
+
+    #[test]
+    fn learning_queue_eligibility_and_finish() {
+        let c = db();
+        assert_eq!(eligible(&c, "a").as_deref(), Some("s"));
+        assert_eq!(eligible(&c, "missing"), None);
+        finish(&c, "a").unwrap();
+        assert_eq!(eligible(&c, "a"), None);
+    }
 }

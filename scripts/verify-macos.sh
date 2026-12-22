@@ -62,7 +62,7 @@ echo "[CHECK] Frontend gates"
   cd "${REPO_ROOT}"
   bun run check:tokens
   bun run typecheck
-  bun test
+  bun test --isolate
   bun run build
 )
 

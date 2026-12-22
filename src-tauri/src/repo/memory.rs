@@ -975,4 +975,311 @@ mod tests {
         assert!(formatted.contains("本轮用户指令"));
         assert!(formatted.contains("不能授予任何工具权限"));
     }
+
+    #[test]
+    fn secret_pattern_edges_and_request_detection_variants() {
+        assert!(validate_memory_content("密码abcdef").is_err());
+        assert!(validate_memory_content("密码呀密码=abcd1234").is_err());
+        assert!(validate_memory_content("密码是abc").is_ok());
+        assert!(validate_memory_content("task-1 sk-1").is_ok());
+
+        assert_eq!(extract_explicit_clause(":::"), None);
+        assert_eq!(extract_explicit_clause("call me ::"), None);
+        assert_eq!(detect_explicit_memory_requests("   "), Vec::new());
+        assert_eq!(
+            detect_explicit_memory_requests("记住 叫我"),
+            vec![(MemoryCategory::Preference, "叫我".to_owned())]
+        );
+        let english = detect_explicit_memory_requests("respond in english");
+        assert_eq!(
+            english,
+            vec![(MemoryCategory::Language, "默认使用英文回复".to_owned())]
+        );
+        let detailed = detect_explicit_memory_requests("回答尽量详细");
+        assert_eq!(detailed[0].0, MemoryCategory::Style);
+        let unknown_clauses = detect_explicit_memory_requests("记住：我喜欢蓝色，周末不爬山");
+        assert_eq!(unknown_clauses.len(), 2);
+        assert!(unknown_clauses
+            .iter()
+            .all(|(cat, _)| *cat == MemoryCategory::Preference));
+        let duplicate = detect_explicit_memory_requests("记住：我喜欢蓝色，我喜欢蓝色");
+        assert_eq!(duplicate.len(), 1);
+        assert_eq!(duplicate[0].0, MemoryCategory::Preference);
+    }
+
+    #[test]
+    fn category_sort_injectable_filter_labels_and_corrupt_rows() {
+        let conn = test_conn();
+        let insert = |id: &str, cat: &str, content: &str, enabled: i64, send: i64, updated: i64| {
+            conn.execute(
+                "INSERT INTO user_memories
+                 (id, category, content, enabled, send_to_model, source_conversation_id, created_at, updated_at, hit_count, source_title)
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, 1, ?6, 1, NULL)",
+                params![id, cat, content, enabled, send, updated],
+            )
+            .unwrap();
+        };
+        insert("000-name", "name", "称呼我为 A", 1, 1, 10);
+        insert("001-language", "language", "默认中文", 1, 1, 10);
+        insert("002-style", "style", "简洁", 1, 1, 10);
+        insert("003-pref-a", "preference", "偏好一", 1, 1, 10);
+        insert("004-pref-b", "preference", "偏好二", 1, 1, 20);
+        insert("005-constraints", "constraints", "不要表情", 1, 1, 30);
+        insert("006-creative", "creative_style", "喜欢纯色", 1, 1, 30);
+        insert("007-workflow", "workflow_format", "结构化输出", 1, 0, 10);
+        insert("008-profile", "profile_context", "在写 Rust", 0, 1, 10);
+
+        let all = list(&conn).unwrap();
+        assert_eq!(
+            all.iter().map(|m| m.category).collect::<Vec<_>>(),
+            vec![
+                MemoryCategory::Name,
+                MemoryCategory::Language,
+                MemoryCategory::Style,
+                MemoryCategory::Preference,
+                MemoryCategory::Preference,
+                MemoryCategory::CreativeStyle,
+                MemoryCategory::Constraints,
+                MemoryCategory::ProfileContext,
+                MemoryCategory::WorkflowFormat,
+            ]
+        );
+        // Same category ranked by newest updated_at first.
+        assert_eq!(all[3].id, "004-pref-b");
+        assert_eq!(all[4].id, "003-pref-a");
+
+        let injectable = list_injectable(&conn).unwrap();
+        assert_eq!(injectable.len(), 7);
+        assert!(!injectable
+            .iter()
+            .any(|m| m.id == "007-workflow" || m.id == "008-profile"));
+
+        let formatted = format_memories_for_system_prompt(&all).unwrap();
+        for label in ["称呼", "语言", "风格", "偏好", "长期偏好"] {
+            assert!(formatted.contains(label), "missing label {label}");
+        }
+
+        // Corrupt category makes both full and injectable queries fail during row mapping.
+        conn.pragma_update(None, "ignore_check_constraints", "ON").unwrap();
+        conn.execute(
+            "UPDATE user_memories SET category = 'bogus', enabled = 1, send_to_model = 1 WHERE id = '000-name'",
+            [],
+        )
+        .unwrap();
+        conn.pragma_update(None, "ignore_check_constraints", "OFF").unwrap();
+        assert_eq!(list(&conn).unwrap_err().kind, crate::contract::ErrorKind::Internal);
+        assert_eq!(
+            list_injectable(&conn).unwrap_err().kind,
+            crate::contract::ErrorKind::Internal
+        );
+
+        // Non-single-slot matching collects all rows and reports malformed values.
+        let conn = test_conn();
+        let pref = create(
+            &conn,
+            &UserMemoryInput {
+                category: MemoryCategory::Preference,
+                content: "偏好条目".into(),
+                enabled: None,
+                send_to_model: None,
+            },
+            None,
+        )
+        .unwrap();
+        conn.pragma_update(None, "ignore_check_constraints", "ON").unwrap();
+        conn.execute(
+            "UPDATE user_memories SET enabled = 'corrupt' WHERE id = ?1",
+            [&pref.id],
+        )
+        .unwrap();
+        conn.pragma_update(None, "ignore_check_constraints", "OFF").unwrap();
+        assert!(create(
+            &conn,
+            &UserMemoryInput {
+                category: MemoryCategory::Preference,
+                content: "另一个偏好".into(),
+                enabled: None,
+                send_to_model: None,
+            },
+            None,
+        )
+        .is_err());
+
+        // Pending proposal list surfaces corrupt category rows as an error.
+        let conn = test_conn();
+        let conv = conversation::create(&conn, "Proposal corrupt").unwrap();
+        let proposal = create_proposal(
+            &conn,
+            &conv.id,
+            None,
+            MemoryCategory::Style,
+            "回答尽量简洁",
+        )
+        .unwrap();
+        conn.pragma_update(None, "ignore_check_constraints", "ON").unwrap();
+        conn.execute(
+            "UPDATE memory_proposals SET category = 'bogus' WHERE id = ?1",
+            [&proposal.id],
+        )
+        .unwrap();
+        conn.pragma_update(None, "ignore_check_constraints", "OFF").unwrap();
+        assert_eq!(
+            list_pending_proposals(&conn, &conv.id).unwrap_err().kind,
+            crate::contract::ErrorKind::Internal
+        );
+    }
+
+    #[test]
+    fn update_content_optional_conflicts_and_pending_proposal_cleanup() {
+        use crate::repo::message;
+
+        let conn = test_conn();
+        let name = create(
+            &conn,
+            &UserMemoryInput {
+                category: MemoryCategory::Name,
+                content: "称呼我为 Alex".into(),
+                enabled: None,
+                send_to_model: None,
+            },
+            None,
+        )
+        .unwrap();
+        let pref1 = create(
+            &conn,
+            &UserMemoryInput {
+                category: MemoryCategory::Preference,
+                content: "喜欢红茶".into(),
+                enabled: None,
+                send_to_model: None,
+            },
+            None,
+        )
+        .unwrap();
+        let pref2 = create(
+            &conn,
+            &UserMemoryInput {
+                category: MemoryCategory::Preference,
+                content: "喜欢咖啡".into(),
+                enabled: None,
+                send_to_model: None,
+            },
+            None,
+        )
+        .unwrap();
+
+        // Omitting content preserves existing content while toggling flags.
+        let toggled = update(
+            &conn,
+            &UserMemoryPatch {
+                id: pref1.id.clone(),
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(toggled.content, "喜欢红茶");
+        assert!(!toggled.enabled);
+
+        // Same content on the same row is not a conflict.
+        let same = update(
+            &conn,
+            &UserMemoryPatch {
+                id: pref2.id.clone(),
+                content: Some("喜欢咖啡".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(same.id, pref2.id);
+
+        // Duplicate non-single-slot content on another row is rejected.
+        assert_eq!(
+            update(
+                &conn,
+                &UserMemoryPatch {
+                    id: pref2.id.clone(),
+                    content: Some("喜欢红茶".into()),
+                    ..Default::default()
+                }
+            )
+            .unwrap_err()
+            .kind,
+            crate::contract::ErrorKind::Invalid
+        );
+        // Moving a preference into an occupied single-slot category is rejected.
+        assert_eq!(
+            update(
+                &conn,
+                &UserMemoryPatch {
+                    id: pref2.id.clone(),
+                    category: Some(MemoryCategory::Name),
+                    content: Some("称呼我为 Bob".into()),
+                    ..Default::default()
+                }
+            )
+            .unwrap_err()
+            .kind,
+            crate::contract::ErrorKind::Invalid
+        );
+        // Updating a single-slot memory in place with its own content is fine.
+        let renamed = update(
+            &conn,
+            &UserMemoryPatch {
+                id: name.id.clone(),
+                content: Some("称呼我为 Jude".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(renamed.content, "称呼我为 Jude");
+
+        assert_eq!(
+            update(
+                &conn,
+                &UserMemoryPatch {
+                    id: "missing".into(),
+                    ..Default::default()
+                }
+            )
+            .unwrap_err()
+            .kind,
+            crate::contract::ErrorKind::NotFound
+        );
+
+        let conv = conversation::create(&conn, "Cleanup").unwrap();
+        let msg1 = message::insert(
+            &conn,
+            &conv.id,
+            crate::contract::MessageRole::User,
+            "m1",
+            crate::contract::MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        let msg2 = message::insert(
+            &conn,
+            &conv.id,
+            crate::contract::MessageRole::User,
+            "m2",
+            crate::contract::MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        create_proposal(&conn, &conv.id, Some(&msg1.id), MemoryCategory::Style, "回答尽量简洁")
+            .unwrap();
+        create_proposal(&conn, &conv.id, Some(&msg2.id), MemoryCategory::Style, "回答尽量详细")
+            .unwrap();
+
+        assert_eq!(
+            delete_pending_proposals_for_messages(&conn, &conv.id, &[]).unwrap(),
+            0
+        );
+        let deleted =
+            delete_pending_proposals_for_messages(&conn, &conv.id, &[msg1.id.clone()]).unwrap();
+        assert_eq!(deleted, 1);
+        let remaining = list_pending_proposals(&conn, &conv.id).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].message_id.as_deref(), Some(msg2.id.as_str()));
+    }
 }

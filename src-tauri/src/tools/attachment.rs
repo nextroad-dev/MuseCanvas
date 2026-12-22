@@ -529,4 +529,91 @@ mod tests {
 
         std::fs::remove_dir_all(&data_dir).unwrap();
     }
+
+    #[tokio::test]
+    async fn poisoned_database_lock_is_reported_in_list_and_read_modes() {
+        let db = Arc::new(Mutex::new(repo::test_conn()));
+        let poison = db.clone();
+        assert!(std::thread::spawn(move || {
+            let _guard = poison.lock().unwrap();
+            panic!("poison database mutex");
+        })
+        .join()
+        .is_err());
+
+        let data_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("musecanvas-att-poison-{}", new_id()));
+        let tool = AttachmentReadAuthorizedTool::new(db, data_dir);
+        let ctx = make_ctx("conv-poison");
+
+        let list_err = tool
+            .execute(ctx.clone(), json!({}), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(list_err.message.contains("database lock poisoned"));
+
+        let read_err = tool
+            .execute(
+                ctx,
+                json!({"assetId": "asset-1"}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(read_err.message.contains("database lock poisoned"));
+    }
+
+    #[tokio::test]
+    async fn canceled_extraction_propagates_error_from_background_task() {
+        let data_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("musecanvas-att-cancel-{}", new_id()));
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let conn = repo::test_conn();
+        let conv = conversation::create(&conn, "取消提取").unwrap();
+        let msg = message::insert(
+            &conn,
+            &conv.id,
+            MessageRole::User,
+            "请读附件",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        let stored = store_bytes(&data_dir, "第一行\n第二行\n".as_bytes(), SniffKind::Text).unwrap();
+        let asset_rec = asset::upsert_by_sha256(
+            &conn,
+            asset::UpsertAssetInput {
+                sha256: &stored.sha256,
+                original_name: "取消.txt",
+                kind: AssetKind::Text,
+                mime: "text/plain",
+                size_bytes: stored.size_bytes,
+                relative_path: &stored.relative_path,
+                parse_status: AssetParseStatus::Parsed,
+                parse_error: None,
+                meta: None,
+                confirmed: true,
+            },
+        )
+        .unwrap();
+        asset::attach_to_message(&conn, &msg.id, &asset_rec.id, Some("F1"), None, true).unwrap();
+
+        let tool = AttachmentReadAuthorizedTool::new(Arc::new(Mutex::new(conn)), data_dir.clone());
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let err = tool
+            .execute(
+                make_ctx(&conv.id),
+                json!({"assetId": asset_rec.id, "lineStart": 1, "lineEnd": 2}),
+                cancel,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, crate::contract::ErrorKind::Invalid);
+
+        std::fs::remove_dir_all(&data_dir).unwrap();
+    }
 }

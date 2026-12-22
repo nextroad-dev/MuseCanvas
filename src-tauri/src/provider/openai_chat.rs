@@ -513,12 +513,55 @@ impl ProviderAdapter for OpenAiChatAdapter {
 #[cfg(test)]
 mod stream_tests {
     use super::*;
+    use crate::contract::{AuthMode, ErrorKind, MessageRole, Protocol, ReasoningSummaryMode};
+    use tokio_util::sync::CancellationToken;
 
     fn sse(payload: Value) -> SseEvent {
         SseEvent {
             event: None,
             data: payload.to_string(),
         }
+    }
+
+    fn chat_req(model: &str) -> ChatRequest {
+        ChatRequest {
+            model: model.into(),
+            system: None,
+            messages: Vec::new(),
+            tools: Vec::new(),
+            temperature: None,
+            max_tokens: None,
+            thinking: None,
+            reasoning_summary: ReasoningSummaryMode::Off,
+        }
+    }
+
+    fn msg(role: MessageRole, content: &str) -> ChatMessage {
+        ChatMessage {
+            role,
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_call_name: None,
+            images: Vec::new(),
+        }
+    }
+
+    fn image(detail: Option<&str>) -> ImagePart {
+        ImagePart {
+            mime_type: "image/png".into(),
+            base64_data: "aGVsbG8=".into(),
+            detail: detail.map(str::to_owned),
+            asset_id: None,
+        }
+    }
+
+    fn poison_continuation(cont: &Arc<Mutex<Option<DeepSeekContinuation>>>) {
+        let cloned = cont.clone();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = cloned.lock().unwrap();
+            panic!("poison continuation lock");
+        }));
     }
 
     #[test]
@@ -608,5 +651,285 @@ mod stream_tests {
             chunks.last(),
             Some(StreamChunk::TurnComplete(TurnFinishReason::Length))
         ));
+    }
+
+    #[test]
+    fn extract_reasoning_delta_handles_details_summary_text_and_fallbacks() {
+        assert_eq!(
+            extract_reasoning_delta(&json!({"reasoning_content": "direct", "reasoning": "ignored"})),
+            Some("direct".into())
+        );
+        assert_eq!(
+            extract_reasoning_delta(&json!({
+                "reasoning_details": [
+                    {"type": "reasoning.summary", "summary": "A"},
+                    {"type": "reasoning.summary"},
+                    {"type": "reasoning.text", "text": "B"},
+                    {"type": "reasoning.text"},
+                    {"type": "other", "text": "ignored"}
+                ]
+            })),
+            Some("AB".into())
+        );
+        assert_eq!(
+            extract_reasoning_delta(&json!({
+                "reasoning_details": [{"type": "other"}],
+                "reasoning": "fallback"
+            })),
+            Some("fallback".into())
+        );
+        assert_eq!(
+            extract_reasoning_delta(&json!({"reasoning": "", "reasoning_text": "tail"})),
+            Some("tail".into())
+        );
+        assert_eq!(
+            extract_reasoning_delta(&json!({"reasoning_content": "", "reasoning": "", "reasoning_text": ""})),
+            None
+        );
+        assert_eq!(extract_reasoning_delta(&json!({})), None);
+    }
+
+    #[test]
+    fn request_body_and_message_body_cover_openrouter_and_image_edges() {
+        let mut req = chat_req("gpt-4o");
+        req.system = Some("sys".into());
+        req.temperature = Some(0.4);
+        req.max_tokens = Some(128);
+        req.thinking = Some(ThinkingSetting::Effort { value: "high".into() });
+        req.reasoning_summary = ReasoningSummaryMode::Off;
+        let body = request_body(&req, "https://openrouter.ai/api/v1", None, &BTreeMap::new());
+        assert_eq!(
+            body["reasoning"],
+            json!({"effort": "high", "exclude": true})
+        );
+        assert_eq!(body["messages"][0]["role"], json!("system"));
+
+        req.thinking = None;
+        let body = request_body(&req, "https://openrouter.ai/api/v1", None, &BTreeMap::new());
+        assert_eq!(body["reasoning"], json!({"exclude": true}));
+
+        // Reasoning model uses developer role and max_completion_tokens.
+        let mut reasoning_req = chat_req("gpt-5");
+        reasoning_req.system = Some("sys".into());
+        reasoning_req.max_tokens = Some(64);
+        let body = request_body(&reasoning_req, "https://api.openai.com/v1", None, &BTreeMap::new());
+        assert_eq!(body["messages"][0]["role"], json!("developer"));
+        assert_eq!(body["max_completion_tokens"], json!(64));
+
+        let mut assistant = msg(MessageRole::Assistant, "thinking");
+        assistant.tool_calls = vec![ToolCall {
+            id: "call_1".into(),
+            name: "mc_web_search".into(),
+            arguments: "{}".into(),
+        }];
+        let body = message_body(&assistant, None, &[]);
+        assert_eq!(body["content"], json!("thinking"));
+
+        let user = msg(MessageRole::User, "");
+        let body = message_body(&user, None, &[image(Some("low"))]);
+        assert_eq!(
+            body["content"],
+            json!([{
+                "type": "image_url",
+                "image_url": {
+                    "url": "data:image/png;base64,aGVsbG8=",
+                    "detail": "low"
+                }
+            }])
+        );
+
+        let tool = ChatMessage {
+            role: MessageRole::Tool,
+            content: "result".into(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some("call_1".into()),
+            tool_call_name: None,
+            images: Vec::new(),
+        };
+        assert_eq!(message_body(&tool, None, &[])["role"], json!("tool"));
+    }
+
+    #[test]
+    fn stream_identifier_and_finish_reason_cover_all_branches() {
+        let mut slot = String::new();
+        merge_stream_identifier(&mut slot, "");
+        assert!(slot.is_empty());
+        merge_stream_identifier(&mut slot, "call_");
+        assert_eq!(slot, "call_");
+        merge_stream_identifier(&mut slot, "call_");
+        assert_eq!(slot, "call_");
+        merge_stream_identifier(&mut slot, "call_123");
+        assert_eq!(slot, "call_123");
+        let mut suffix = String::from("call_123");
+        merge_stream_identifier(&mut suffix, "123");
+        assert_eq!(suffix, "call_123");
+        let mut appended = String::from("call_");
+        merge_stream_identifier(&mut appended, "x");
+        assert_eq!(appended, "call_x");
+
+        assert_eq!(finish_reason("tool_calls"), TurnFinishReason::ToolCalls);
+        assert_eq!(finish_reason("function_call"), TurnFinishReason::ToolCalls);
+        assert_eq!(finish_reason("stop"), TurnFinishReason::Stop);
+        assert_eq!(finish_reason("length"), TurnFinishReason::Length);
+        assert_eq!(finish_reason("content_filter"), TurnFinishReason::Other);
+    }
+
+    #[test]
+    fn stream_covers_reasoning_content_and_tool_delta_edge_cases() {
+        let mut handler = OpenAiStream {
+            track_tools: true,
+            preserve_reasoning: true,
+            emit_reasoning: true,
+            continuation: Arc::new(Mutex::new(None)),
+            ..Default::default()
+        };
+        assert!(handler
+            .on_event(SseEvent {
+                event: None,
+                data: "   ".into(),
+            })
+            .unwrap()
+            .chunks
+            .is_empty());
+        // Delta without reasoning_content exercises the missing-field branch.
+        let flow = handler
+            .on_event(sse(json!({
+                "choices": [{"delta": {"content": "hi", "reasoning_details": [{"type": "reasoning.summary", "summary": "S"}]}}]
+            })))
+            .unwrap();
+        assert_eq!(
+            flow.chunks,
+            vec![
+                StreamChunk::ReasoningDelta("S".into()),
+                StreamChunk::Delta("hi".into())
+            ]
+        );
+        let flow = handler
+            .on_event(sse(json!({
+                "choices": [{"delta": {"reasoning_content": "deep"}}]
+            })))
+            .unwrap();
+        assert_eq!(flow.chunks, vec![StreamChunk::ReasoningDelta("deep".into())]);
+
+        let mut tools = OpenAiStream {
+            track_tools: true,
+            continuation: Arc::new(Mutex::new(None)),
+            ..Default::default()
+        };
+        let append = |handler: &mut OpenAiStream, payload: Value| {
+            handler.on_event(sse(payload)).unwrap().chunks
+        };
+        let first = append(
+            &mut tools,
+            json!({"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "id": "call_x", "function": {"name": "f", "arguments": "{\"a\":"}}
+            ]}}]}),
+        );
+        assert_eq!(
+            first,
+            vec![StreamChunk::ToolCallStart {
+                id: "call_x".into(),
+                name: "f".into()
+            }]
+        );
+        // Unindexed delta with no id appends to the latest call and omits name.
+        let second = append(
+            &mut tools,
+            json!({"choices": [{"delta": {"tool_calls": [
+                {"function": {"arguments": "1}"}}
+            ]}}]}),
+        );
+        assert!(second.is_empty());
+        // Matching id without index reuses the existing call slot; empty function object.
+        let third = append(
+            &mut tools,
+            json!({"choices": [{"delta": {"tool_calls": [
+                {"id": "call_x", "function": {}}
+            ]}}]}),
+        );
+        assert!(third.is_empty());
+        // Tool call delta without a function object at all.
+        let fourth = append(
+            &mut tools,
+            json!({"choices": [{"delta": {"tool_calls": [{"id": "call_x"}]}}]}),
+        );
+        assert!(fourth.is_empty());
+        // New unindexed id allocates a fresh slot after existing ids.
+        let fifth = append(
+            &mut tools,
+            json!({"choices": [{"delta": {"tool_calls": [
+                {"id": "call_y", "function": {"name": "g", "arguments": "{}"}}
+            ]}}]}),
+        );
+        assert_eq!(
+            fifth,
+            vec![StreamChunk::ToolCallStart {
+                id: "call_y".into(),
+                name: "g".into()
+            }]
+        );
+        let end = tools.on_end();
+        assert!(matches!(
+            end.first(),
+            Some(StreamChunk::ToolCall(call)) if call.id == "call_x" && call.arguments == "{\"a\":1}"
+        ));
+    }
+
+    #[test]
+    fn stream_on_end_handles_poisoned_continuation_lock() {
+        let mut with_calls = OpenAiStream {
+            track_tools: true,
+            preserve_reasoning: true,
+            reasoning_content: "plan".into(),
+            continuation: Arc::new(Mutex::new(None)),
+            ..Default::default()
+        };
+        with_calls.tool_calls.insert(
+            0,
+            PartialToolCall {
+                id: "call_1".into(),
+                name: "f".into(),
+                arguments: "{}".into(),
+                announced_id: "call_1".into(),
+                announced_name: "f".into(),
+            },
+        );
+        poison_continuation(&with_calls.continuation);
+        let chunks = with_calls.on_end();
+        assert!(chunks.iter().any(|c| matches!(c, StreamChunk::ToolCall(_))));
+
+        let mut without_calls = OpenAiStream {
+            track_tools: true,
+            continuation: Arc::new(Mutex::new(None)),
+            ..Default::default()
+        };
+        poison_continuation(&without_calls.continuation);
+        let chunks = without_calls.on_end();
+        assert!(matches!(
+            chunks.as_slice(),
+            [StreamChunk::TurnComplete(TurnFinishReason::Other)]
+        ));
+    }
+
+    #[tokio::test]
+    async fn stream_multimodal_reports_poisoned_continuation_lock() {
+        let adapter = OpenAiChatAdapter::new(
+            ProviderConfig {
+                protocol: Protocol::OpenAiChat,
+                base_url: "http://127.0.0.1:1".into(),
+                api_key: "sk-test".into(),
+                auth_mode: AuthMode::ApiKey,
+                account_id: None,
+            },
+            reqwest::Client::new(),
+        );
+        poison_continuation(&adapter.continuation);
+        let err = adapter
+            .stream(chat_req("gpt-4o"), CancellationToken::new())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.kind, ErrorKind::Internal);
+        assert!(err.message.contains("lock poisoned"));
     }
 }

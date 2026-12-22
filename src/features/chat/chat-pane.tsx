@@ -2017,7 +2017,7 @@ export function ChatPane({
   )
 }
 
-function ComposerToolMenu({
+export function ComposerToolMenu({
   open,
   onOpenChange,
   toolAvailability,
@@ -2119,7 +2119,7 @@ function ComposerToolMenu({
   )
 }
 
-function WebSearchToggleButton({
+export function WebSearchToggleButton({
   enabled,
   disabled,
   policyDenied,
@@ -2207,7 +2207,7 @@ const TOOL_POLICY_OPTIONS: ReadonlyArray<{
   },
 ]
 
-function ToolPermissionPicker({
+export function ToolPermissionPicker({
   value,
   disabled,
   onChange,
@@ -2257,7 +2257,7 @@ function ToolPermissionPicker({
   )
 }
 
-function NoModelState() {
+export function NoModelState() {
   return (
     <motion.div
       variants={messageEnterVariants}
@@ -2274,7 +2274,7 @@ function NoModelState() {
   )
 }
 
-interface MessageItemProps {
+export interface MessageItemProps {
   message: Message
   modelName: string | null
   live: boolean
@@ -2303,7 +2303,7 @@ interface MessageItemProps {
   onRetry: (conversationId: string, messageId: string) => void
 }
 
-const MessageItem = memo(function MessageItem(props: MessageItemProps) {
+export const MessageItem = memo(function MessageItem(props: MessageItemProps) {
   const { message: m } = props
   return (
     <ErrorBoundary
@@ -2338,7 +2338,7 @@ const MessageItem = memo(function MessageItem(props: MessageItemProps) {
   )
 })
 
-function UserMessageItem({
+export function UserMessageItem({
   message: m,
   highlighted,
   actionsDisabled,
@@ -2555,7 +2555,7 @@ function UserMessageItem({
   )
 }
 
-function AssistantMessageItem({
+export function AssistantMessageItem({
   message: m,
   modelName,
   live,
@@ -3002,7 +3002,7 @@ function AssistantMessageItem({
   )
 }
 
-function artifactTypeShortLabel(type: Message['toolCalls'][number]['artifactType']): string {
+export function artifactTypeShortLabel(type: Message['toolCalls'][number]['artifactType']): string {
   switch (type) {
     case 'markdown': return 'Markdown 文档'
     case 'code': return '代码'
@@ -3014,7 +3014,7 @@ function artifactTypeShortLabel(type: Message['toolCalls'][number]['artifactType
   }
 }
 
-function ToolGlyph({
+export function ToolGlyph({
   toolName,
   active = false,
   className,
@@ -3066,16 +3066,16 @@ function ToolGlyph({
   }
 }
 
-function formatTps(tps: number, estimated = false): string {
+export function formatTps(tps: number, estimated = false): string {
   return `${estimated ? '~' : ''}${tps.toFixed(1)} tok/s`
 }
 
-function formatDuration(ms: number): string {
+export function formatDuration(ms: number): string {
   if (ms < 1000) return `${ms}ms`
   return `${(ms / 1000).toFixed(1)}s`
 }
 
-function ToolApprovalCard({
+export function ToolApprovalCard({
   event,
   submitting,
 }: {
@@ -3160,7 +3160,7 @@ function ToolApprovalCard({
   )
 }
 
-const ThinkingBlock = memo(function ThinkingBlock({
+export const ThinkingBlock = memo(function ThinkingBlock({
   reasoning,
   isThinking,
   mode,
@@ -3437,7 +3437,7 @@ const ThinkingBlock = memo(function ThinkingBlock({
   )
 })
 
-function ThinkingPicker({
+export function ThinkingPicker({
   options,
   value,
   intensity,
@@ -3482,7 +3482,7 @@ function ThinkingPicker({
   )
 }
 
-function ManualSearchPopover({
+export function ManualSearchPopover({
   streaming,
   searchMode,
   providers,
@@ -3685,7 +3685,7 @@ function ManualSearchPopover({
   )
 }
 
-interface ComposerProps {
+export interface ComposerProps {
   draft: string
   onDraftChange: (text: string) => void
   disabled: boolean
@@ -3709,7 +3709,7 @@ interface ComposerProps {
   focusKey: string | null
 }
 
-function Composer({
+export function Composer({
   draft,
   onDraftChange,
   disabled,

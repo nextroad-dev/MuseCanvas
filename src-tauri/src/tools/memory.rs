@@ -194,4 +194,47 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind, crate::contract::ErrorKind::Invalid);
     }
+
+    #[tokio::test]
+    async fn memory_propose_tool_reports_invalid_arguments_and_poisoned_lock() {
+        let registry = ToolRegistry::new();
+        let db = Arc::new(Mutex::new(repo::test_conn()));
+        register(&registry, db.clone()).unwrap();
+        let tool = registry.resolve_wire_name("mc_memory_propose").unwrap();
+        let context = ToolContext {
+            conversation_id: "conv".into(),
+            assistant_message_id: "msg".into(),
+            request_id: "req".into(),
+            call_id: "call".into(),
+        };
+
+        let invalid = tool
+            .execute(
+                context.clone(),
+                json!({ "category": "name" }),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(invalid.kind, crate::contract::ErrorKind::Invalid);
+        assert!(invalid.message.contains("invalid memory.propose arguments"));
+
+        let poison = db.clone();
+        assert!(std::thread::spawn(move || {
+            let _guard = poison.lock().unwrap();
+            panic!("poison database mutex");
+        })
+        .join()
+        .is_err());
+
+        let poisoned = tool
+            .execute(
+                context,
+                json!({ "category": "name", "content": "称呼我为 Jude" }),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(poisoned.message.contains("database lock poisoned"));
+    }
 }

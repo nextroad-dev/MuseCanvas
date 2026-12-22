@@ -3089,4 +3089,63 @@ mod tests {
         store.delete("p").unwrap();
         assert_eq!(store.get("p").unwrap(), None);
     }
+    #[test]
+    fn error_helpers_and_serde_defaults_are_exercised() {
+        let stub = AppError::not_implemented();
+        assert_eq!(stub.kind, ErrorKind::Internal);
+        assert_eq!(stub.message, "not implemented");
+
+        let json_err: AppError = serde_json::from_str::<serde_json::Value>("{").unwrap_err().into();
+        assert_eq!(json_err.kind, ErrorKind::Internal);
+        assert!(!json_err.message.is_empty());
+
+        let input: FetchProviderCreateInput =
+            serde_json::from_value(json!({"kind": "firecrawl", "name": "Provider"})).unwrap();
+        assert!(input.add_to_pipeline);
+        assert!(!input.auth_optional);
+        let explicit: FetchProviderCreateInput = serde_json::from_value(
+            json!({"kind": "exa", "name": "Provider", "addToPipeline": false}),
+        )
+        .unwrap();
+        assert!(!explicit.add_to_pipeline);
+
+        let project: Project = serde_json::from_value(json!({
+            "id": "p1",
+            "name": "Project",
+            "description": "",
+            "archived": false,
+            "currentInstructionRevisionId": null,
+            "currentInstructionRevision": null,
+            "createdAt": 1,
+            "updatedAt": 2
+        }))
+        .unwrap();
+        assert_eq!(project.icon, "folder");
+        assert!(project.style_override.is_none());
+
+        let detail = json!({"state": "unknown", "source": "unknown", "reason": ""});
+        let details: ModelCapabilityDetails = serde_json::from_value(json!({
+            "streaming": detail,
+            "systemInstruction": detail,
+            "toolCalling": detail,
+            "temperature": detail,
+            "thinking": detail
+        }))
+        .unwrap();
+        assert_eq!(details.vision.state, CapabilityState::Unknown);
+        assert_eq!(details.vision.source, CapabilitySource::Unknown);
+        assert!(!details.vision.reason.is_empty());
+    }
+
+    #[test]
+    fn poisoned_in_memory_credential_store_reports_internal_errors() {
+        let store = InMemoryCredentialStore::new();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = store.map.lock().unwrap();
+            panic!("poison credentials map");
+        }));
+        assert_eq!(store.set("p", "s").unwrap_err().kind, ErrorKind::Internal);
+        assert_eq!(store.get("p").unwrap_err().kind, ErrorKind::Internal);
+        assert_eq!(store.delete("p").unwrap_err().kind, ErrorKind::Internal);
+    }
 }

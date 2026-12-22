@@ -648,3 +648,297 @@ fn searchable(kind:Option<ArtifactType>,body:String)->String{
         crate::artifact_spec::composer::visible(&body).unwrap_or_default()
     }else{body}
 }
+
+#[cfg(test)]
+mod inline_tests {
+    use super::*;
+    use crate::contract::{MessageRole, MessageStatus};
+    use crate::local_search::index::{ensure_index, upsert_message};
+    use crate::repo::{conversation, message, test_conn};
+    use std::path::PathBuf;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("tmp")
+            .join(format!("musecanvas-query-{label}-{}", crate::repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn verified_fts_post_filter_cancel_and_bad_row_paths() {
+        let data_dir = temp_dir("verify");
+        let conn = test_conn();
+        let cancel = CancellationToken::new();
+        ensure_index(&conn).unwrap();
+        let conv = conversation::create(&conn, "验证会话").unwrap();
+        let msg = message::insert(
+            &conn,
+            &conv.id,
+            MessageRole::User,
+            "verified NEEDLE body",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        upsert_message(&conn, &msg.id).unwrap();
+
+        // Non-empty verify_literals enters the verified post-filter branch.
+        let (rows, total, has_more, cancelled) = run_fts_query(
+            &conn,
+            &data_dir,
+            "\"NEEDLE\"",
+            &["needle".to_owned()],
+            None,
+            None,
+            SearchEntityKind::All,
+            None,
+            false,
+            None,
+            None,
+            10,
+            0,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(total, 1);
+        assert!(!has_more);
+        assert!(!cancelled);
+
+        // Offset past matches returns empty page but keeps total.
+        let (rows, total, has_more, cancelled) = run_fts_query(
+            &conn,
+            &data_dir,
+            "\"NEEDLE\"",
+            &["needle".to_owned()],
+            None,
+            None,
+            SearchEntityKind::All,
+            None,
+            false,
+            None,
+            None,
+            10,
+            5,
+            &cancel,
+        )
+        .unwrap();
+        assert!(rows.is_empty());
+        assert_eq!(total, 1);
+        assert!(!has_more);
+        assert!(!cancelled);
+
+        // Row fails literal verification -> excluded from matched rows.
+        let (rows, total, has_more, cancelled) = run_fts_query(
+            &conn,
+            &data_dir,
+            "\"NEEDLE\"",
+            &["needle".to_owned(), "absent".to_owned()],
+            None,
+            None,
+            SearchEntityKind::All,
+            None,
+            false,
+            None,
+            None,
+            10,
+            0,
+            &cancel,
+        )
+        .unwrap();
+        assert!(rows.is_empty());
+        assert_eq!(total, 0);
+        assert!(!has_more);
+        assert!(!cancelled);
+
+        // limit=0 makes slice length > limit so has_more is true while page is empty.
+        let (rows, total, has_more, cancelled) = run_fts_query(
+            &conn,
+            &data_dir,
+            "\"NEEDLE\"",
+            &["needle".to_owned()],
+            None,
+            None,
+            SearchEntityKind::All,
+            None,
+            false,
+            None,
+            None,
+            0,
+            0,
+            &cancel,
+        )
+        .unwrap();
+        assert!(rows.is_empty());
+        assert_eq!(total, 1);
+        assert!(has_more);
+        assert!(!cancelled);
+
+        // Pre-cancelled token aborts inside the verify candidate loop.
+        let cancelled_token = CancellationToken::new();
+        cancelled_token.cancel();
+        let (rows, total, has_more, cancelled) = run_fts_query(
+            &conn,
+            &data_dir,
+            "\"NEEDLE\"",
+            &["needle".to_owned()],
+            None,
+            None,
+            SearchEntityKind::All,
+            None,
+            false,
+            None,
+            None,
+            10,
+            0,
+            &cancelled_token,
+        )
+        .unwrap();
+        assert!(rows.is_empty());
+        assert_eq!(total, 0);
+        assert!(!has_more);
+        assert!(cancelled);
+
+        // Pre-cancelled token aborts the non-verified branch right after counting.
+        let (rows, total, has_more, cancelled) = run_fts_query(
+            &conn,
+            &data_dir,
+            "\"NEEDLE\"",
+            &[],
+            None,
+            None,
+            SearchEntityKind::All,
+            None,
+            false,
+            None,
+            None,
+            10,
+            0,
+            &cancelled_token,
+        )
+        .unwrap();
+        assert!(rows.is_empty());
+        assert_eq!(total, 0);
+        assert!(!has_more);
+        assert!(cancelled);
+
+        // Corrupt artifact_type in matching entry propagates a query mapping error.
+        conn.execute(
+            "UPDATE search_index_entries SET artifact_type = 'bogusType' WHERE doc_id = ?1",
+            [format!("msg:{}", msg.id)],
+        )
+        .unwrap();
+        let err = match run_fts_query(
+            &conn,
+            &data_dir,
+            "\"NEEDLE\"",
+            &[],
+            None,
+            None,
+            SearchEntityKind::All,
+            None,
+            false,
+            None,
+            None,
+            10,
+            0,
+            &cancel,
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("expected corrupted artifact_type to fail"),
+        };
+        assert_eq!(err.kind, crate::contract::ErrorKind::Internal);
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn like_fallback_cancellation_chunk_boundary_and_scan_cap() {
+        let data_dir = temp_dir("fallback");
+        let conn = test_conn();
+        let cancel = CancellationToken::new();
+        ensure_index(&conn).unwrap();
+        let conv = conversation::create(&conn, "回退会话").unwrap();
+        let msg = message::insert(
+            &conn,
+            &conv.id,
+            MessageRole::User,
+            "fallback BODY_TOKEN",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        upsert_message(&conn, &msg.id).unwrap();
+
+        let cancelled_token = CancellationToken::new();
+        cancelled_token.cancel();
+        let (_rows, _total, _more, cancelled) = run_like_fallback(
+            &conn,
+            &data_dir,
+            &["%body%".to_owned()],
+            &["body".to_owned()],
+            None,
+            None,
+            SearchEntityKind::All,
+            None,
+            false,
+            None,
+            None,
+            10,
+            0,
+            &cancelled_token,
+        )
+        .unwrap();
+        assert!(cancelled);
+
+        // Insert 50k matching entries (missing message rows, matching title/literal)
+        // with a huge offset so scanning hits FALLBACK_MAX_SCAN_ROWS without filling a page.
+        {
+            let tx = conn.unchecked_transaction().unwrap();
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO search_index_entries
+                     (doc_id, entity_kind, entity_id, conversation_id, project_id, version_id, version_number,
+                      is_current_version, artifact_type, title, created_at, updated_at)
+                     VALUES (?1, 'artifact', ?2, ?3, NULL, NULL, NULL, 1, NULL, 'x-match', ?4, ?4)",
+                )
+                .unwrap();
+            for i in 0..50_000i64 {
+                stmt.execute(rusqlite::params![
+                    format!("doc-scan-{i:05}"),
+                    format!("missing-art-{i}"),
+                    conv.id,
+                    i
+                ])
+                .unwrap();
+            }
+            drop(stmt);
+            tx.commit().unwrap();
+        }
+        let (rows, total, has_more, cancelled) = run_like_fallback(
+            &conn,
+            &data_dir,
+            &["%x%".to_owned()],
+            &["x".to_owned()],
+            None,
+            None,
+            SearchEntityKind::All,
+            None,
+            true,
+            None,
+            None,
+            10,
+            1_000_000,
+            &cancel,
+        )
+        .unwrap();
+        assert!(rows.is_empty());
+        assert_eq!(total, 50_000);
+        assert!(has_more);
+        assert!(!cancelled);
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+}

@@ -233,3 +233,74 @@ pub fn check_expansion_budget(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_validation_handles_empty_segments_dot_and_colon_segments() {
+        assert_eq!(
+            validate_archive_relative_path("./xl//worksheets/./sheet1.xml").unwrap(),
+            "xl/worksheets/sheet1.xml"
+        );
+        assert_eq!(
+            validate_archive_relative_path("xl\\worksheets\\sheet1.xml").unwrap(),
+            "xl/worksheets/sheet1.xml"
+        );
+        for bad in ["xl/a:b.xml", ".", "./.", "..", "a/../b", "xl/./..", ":"] {
+            assert!(validate_archive_relative_path(bad).is_err(), "should reject {bad}");
+        }
+    }
+
+    #[test]
+    fn sanitize_display_filename_handles_dots_controls_and_long_names() {
+        assert_eq!(sanitize_display_filename(".."), "attachment");
+        assert_eq!(sanitize_display_filename("..."), "attachment");
+        assert_eq!(sanitize_display_filename("dir/"), "attachment");
+        assert_eq!(sanitize_display_filename("   "), "attachment");
+        assert_eq!(sanitize_display_filename("dir\\a\x01b.txt"), "ab.txt");
+        assert_eq!(sanitize_display_filename(" ...hidden... "), "hidden");
+        let long = "a".repeat(220);
+        let cleaned = sanitize_display_filename(&long);
+        assert_eq!(cleaned.chars().count(), 180);
+    }
+
+    #[test]
+    fn expansion_budget_reports_entry_total_and_ratio_violations() {
+        assert!(
+            check_expansion_budget(1, 10, 10, 100, 1_000, 100, "plain").is_ok()
+        );
+        let entry = check_expansion_budget(1, 101, 101, 100, 1_000, 100, "entry")
+            .unwrap_err();
+        assert!(entry.message.contains("单条目上限"));
+
+        let total = check_expansion_budget(1, 10, 1_001, 100, 1_000, 100, "total")
+            .unwrap_err();
+        assert!(total.message.contains("总体积"));
+
+        // Ratio check activates once expanded bytes reach the floor.
+        let ratio = check_expansion_budget(
+            1,
+            ZIP_RATIO_CHECK_FLOOR_BYTES,
+            ZIP_RATIO_CHECK_FLOOR_BYTES,
+            10_000_000,
+            10_000_000,
+            100,
+            "ratio",
+        )
+        .unwrap_err();
+        assert!(ratio.message.contains("压缩比异常"));
+
+        assert!(check_expansion_budget(
+            ZIP_RATIO_CHECK_FLOOR_BYTES,
+            ZIP_RATIO_CHECK_FLOOR_BYTES,
+            ZIP_RATIO_CHECK_FLOOR_BYTES,
+            10_000_000,
+            10_000_000,
+            100,
+            "ratio-ok",
+        )
+        .is_ok());
+    }
+}

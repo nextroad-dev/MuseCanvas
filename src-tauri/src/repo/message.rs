@@ -865,4 +865,130 @@ mod tests {
             ErrorKind::NotFound
         );
     }
+
+    #[test]
+    fn pagination_default_limit_lifecycle_helpers_and_corrupt_row_errors() {
+        let conn = test_conn();
+        let conv = conversation::create(&conn, "edge").unwrap();
+        let m1 = insert(&conn, &conv.id, MessageRole::User, "one", MessageStatus::Done, None).unwrap();
+        let m2 = insert(&conn, &conv.id, MessageRole::Assistant, "two", MessageStatus::Done, None).unwrap();
+        conn.execute("UPDATE messages SET created_at = 10 WHERE id = ?1", [&m1.id]).unwrap();
+        conn.execute("UPDATE messages SET created_at = 20 WHERE id = ?1", [&m2.id]).unwrap();
+
+        // limit == 0 uses DEFAULT_MESSAGE_PAGE_LIMIT.
+        let default_limit = list_page_before(&conn, &conv.id, None, 0).unwrap();
+        assert_eq!(default_limit.messages.len(), 2);
+        assert!(!default_limit.has_older);
+        let clamped = list_page_before(&conn, &conv.id, None, MAX_MESSAGE_PAGE_LIMIT + 10).unwrap();
+        assert_eq!(clamped.messages.len(), 2);
+
+        let future = now_ms() + 10_000;
+        let inserted = insert_at_min_ts(
+            &conn,
+            &conv.id,
+            MessageRole::User,
+            "future",
+            MessageStatus::Done,
+            Some("m"),
+            future,
+        )
+        .unwrap();
+        assert_eq!(inserted.created_at, future);
+        let inserted_past = insert_at_min_ts(
+            &conn,
+            &conv.id,
+            MessageRole::User,
+            "past",
+            MessageStatus::Done,
+            None,
+            1,
+        )
+        .unwrap();
+        assert!(inserted_past.created_at >= 1);
+        assert_eq!(
+            insert_at_min_ts(
+                &conn,
+                "missing-conversation",
+                MessageRole::User,
+                "x",
+                MessageStatus::Done,
+                None,
+                1,
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            get_edit_target_json(&conn, "missing-message")
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(delete_many(&conn, &[]).unwrap(), 0);
+        assert_eq!(delete_many(&conn, &["missing-id".to_owned()]).unwrap(), 0);
+
+        let insert_corrupt = |conv_id: &str, id: &str, ts: i64| {
+            conn.execute(
+                "INSERT INTO messages (id, conversation_id, role, content, status, created_at, usage)
+                 VALUES (?1, ?2, 'user', 'x', 'done', ?3, '{bad-json')",
+                params![id, conv_id, ts],
+            )
+            .unwrap();
+        };
+
+        // Corrupt latest row fails list_page_before (no cursor).
+        let c1 = conversation::create(&conn, "c1").unwrap();
+        insert_corrupt(&c1.id, "bad-1", 10);
+        assert!(list_page_before(&conn, &c1.id, None, 5).is_err());
+        // Cursor path query fails collecting the same corrupt row.
+        let earlier = MessageCursor {
+            created_at: 20,
+            id: "zzz".into(),
+        };
+        assert!(list_page_before(&conn, &c1.id, Some(&earlier), 5).is_err());
+        let before_all = MessageCursor {
+            created_at: 5,
+            id: "aaa".into(),
+        };
+        assert!(list_page_after(&conn, &c1.id, &before_all, 5).is_err());
+
+        // Corrupt older row fails list_page_around's older query.
+        let c2 = conversation::create(&conn, "c2").unwrap();
+        insert_corrupt(&c2.id, "bad-old", 10);
+        let target_old = insert(
+            &conn,
+            &c2.id,
+            MessageRole::User,
+            "target",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE messages SET created_at = 20 WHERE id = ?1",
+            [&target_old.id],
+        )
+        .unwrap();
+        assert!(list_page_around(&conn, &c2.id, &target_old.id, 5, 5).is_err());
+
+        // Corrupt newer row fails list_page_around's newer query.
+        let c3 = conversation::create(&conn, "c3").unwrap();
+        let target_new = insert(
+            &conn,
+            &c3.id,
+            MessageRole::User,
+            "target",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE messages SET created_at = 10 WHERE id = ?1",
+            [&target_new.id],
+        )
+        .unwrap();
+        insert_corrupt(&c3.id, "bad-new", 20);
+        assert!(list_page_around(&conn, &c3.id, &target_new.id, 5, 5).is_err());
+    }
 }

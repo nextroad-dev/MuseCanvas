@@ -1429,4 +1429,223 @@ mod tests {
         let err = list_for_messages_with_chunk_size(&conn, &msg_ids[..80], 40).unwrap_err();
         assert_eq!(err.kind, crate::contract::ErrorKind::Internal);
     }
+
+    #[test]
+    fn kind_conversion_upsert_updates_and_attachment_errors() {
+        use crate::attachments::sniff::AssetKind as SniffKind;
+
+        assert_eq!(sniff_kind_to_contract(SniffKind::Png), AssetKind::Image);
+        assert_eq!(sniff_kind_to_contract(SniffKind::Jpeg), AssetKind::Image);
+        assert_eq!(sniff_kind_to_contract(SniffKind::Webp), AssetKind::Image);
+        assert_eq!(sniff_kind_to_contract(SniffKind::Text), AssetKind::Text);
+        assert_eq!(sniff_kind_to_contract(SniffKind::Markdown), AssetKind::Markdown);
+        assert_eq!(sniff_kind_to_contract(SniffKind::Csv), AssetKind::Csv);
+        assert_eq!(sniff_kind_to_contract(SniffKind::Pdf), AssetKind::Pdf);
+        assert_eq!(sniff_kind_to_contract(SniffKind::Xlsx), AssetKind::Xlsx);
+        assert_eq!(sniff_kind_to_contract(SniffKind::Docx), AssetKind::Docx);
+
+        assert_eq!(
+            contract_to_sniff_kind(AssetKind::Image, " IMAGE/PNG ").unwrap(),
+            SniffKind::Png
+        );
+        assert_eq!(
+            contract_to_sniff_kind(AssetKind::Image, "image/jpeg").unwrap(),
+            SniffKind::Jpeg
+        );
+        assert_eq!(
+            contract_to_sniff_kind(AssetKind::Image, "image/jpg").unwrap(),
+            SniffKind::Jpeg
+        );
+        assert_eq!(
+            contract_to_sniff_kind(AssetKind::Image, "image/webp").unwrap(),
+            SniffKind::Webp
+        );
+        assert!(contract_to_sniff_kind(AssetKind::Image, "image/gif").is_err());
+        assert_eq!(
+            contract_to_sniff_kind(AssetKind::Text, "text/plain").unwrap(),
+            SniffKind::Text
+        );
+        assert_eq!(
+            contract_to_sniff_kind(AssetKind::Markdown, "text/markdown").unwrap(),
+            SniffKind::Markdown
+        );
+        assert_eq!(
+            contract_to_sniff_kind(AssetKind::Csv, "text/csv").unwrap(),
+            SniffKind::Csv
+        );
+        assert_eq!(
+            contract_to_sniff_kind(AssetKind::Pdf, "application/pdf").unwrap(),
+            SniffKind::Pdf
+        );
+        assert_eq!(
+            contract_to_sniff_kind(AssetKind::Xlsx, "application/vnd.ms-excel").unwrap(),
+            SniffKind::Xlsx
+        );
+        assert_eq!(
+            contract_to_sniff_kind(
+                AssetKind::Docx,
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            )
+            .unwrap(),
+            SniffKind::Docx
+        );
+        assert!(contract_to_sniff_kind(AssetKind::Other, "application/octet-stream").is_err());
+
+        let conn = test_conn();
+        let sha = "d".repeat(64);
+        let first = upsert_by_sha256(
+            &conn,
+            UpsertAssetInput {
+                sha256: &sha,
+                original_name: "doc.txt",
+                kind: AssetKind::Text,
+                mime: "text/plain",
+                size_bytes: 12,
+                relative_path: "assets/dd/dd/d.txt",
+                parse_status: AssetParseStatus::Pending,
+                parse_error: None,
+                meta: None,
+                confirmed: false,
+            },
+        )
+        .unwrap();
+        assert!(!first.confirmed);
+
+        let meta = serde_json::json!({"pages": 2});
+        let updated = upsert_by_sha256(
+            &conn,
+            UpsertAssetInput {
+                sha256: &sha,
+                original_name: "doc.txt",
+                kind: AssetKind::Text,
+                mime: "text/plain",
+                size_bytes: 12,
+                relative_path: "assets/dd/dd/d.txt",
+                parse_status: AssetParseStatus::Parsed,
+                parse_error: Some("partial"),
+                meta: Some(&meta),
+                confirmed: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.id, first.id);
+        assert!(updated.confirmed);
+        assert_eq!(updated.parse_status, AssetParseStatus::Parsed);
+        assert_eq!(updated.meta, Some(meta.clone()));
+
+        // Same status/confirmed without meta skips the UPDATE branch but still returns the row.
+        let noop = upsert_by_sha256(
+            &conn,
+            UpsertAssetInput {
+                sha256: &sha,
+                original_name: "ignored-name",
+                kind: AssetKind::Text,
+                mime: "text/plain",
+                size_bytes: 12,
+                relative_path: "ignored-path",
+                parse_status: AssetParseStatus::Parsed,
+                parse_error: None,
+                meta: None,
+                confirmed: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(noop.id, first.id);
+        assert_eq!(noop.original_name, "doc.txt");
+        assert_eq!(noop.meta, Some(meta));
+
+        let conv = conversation::create(&conn, "Attach errors").unwrap();
+        let msg = message::insert(
+            &conn,
+            &conv.id,
+            crate::contract::MessageRole::User,
+            "hi",
+            crate::contract::MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        assert!(attach_to_message(&conn, "missing-msg", &first.id, None, None, true).is_err());
+        assert!(attach_to_project(&conn, "missing-project", &first.id, None, None, false).is_err());
+
+        insert_project(&conn, "p1", "项目一");
+        assert_eq!(
+            set_project_asset_selection(&conn, "p1", &first.id, None, true)
+                .unwrap_err()
+                .kind,
+            crate::contract::ErrorKind::NotFound
+        );
+        let bound = attach_to_project(&conn, "p1", &first.id, Some("Doc"), None, false).unwrap();
+        assert_eq!(bound.display_name, "Doc");
+        // Re-attaching without display name preserves the existing display name.
+        let rebound = attach_to_project(&conn, "p1", &first.id, None, None, true).unwrap();
+        assert_eq!(rebound.display_name, "Doc");
+        assert!(rebound.selected_for_context);
+
+        // Blank/non-unique message IDs return an empty map without querying.
+        assert!(list_for_messages_with_chunk_size(&conn, &[], 10).unwrap().is_empty());
+        assert!(list_for_messages_with_chunk_size(&conn, &[String::new()], 10)
+            .unwrap()
+            .is_empty());
+        // Chunk size zero clamps to one and still returns attachments.
+        attach_to_message(&conn, &msg.id, &first.id, Some("F1"), None, true).unwrap();
+        let loaded = list_for_messages_with_chunk_size(&conn, &[msg.id.clone()], 0).unwrap();
+        assert_eq!(loaded.get(&msg.id).unwrap().len(), 1);
+        assert!(asset_ids_for_messages(&conn, &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn authorized_assets_sort_ties_and_missing_conversation() {
+        let conn = test_conn();
+        insert_project(&conn, "p-tie", "排序项目");
+        let conv = conversation::create(&conn, "排序会话").unwrap();
+        conn.execute(
+            "UPDATE conversations SET project_id = 'p-tie' WHERE id = ?1",
+            [&conv.id],
+        )
+        .unwrap();
+
+        let make_asset = |ch: char, name: &str| {
+            upsert_by_sha256(
+                &conn,
+                UpsertAssetInput {
+                    sha256: &ch.to_string().repeat(64),
+                    original_name: name,
+                    kind: AssetKind::Text,
+                    mime: "text/plain",
+                    size_bytes: 1,
+                    relative_path: &format!("assets/{ch}/{ch}/{ch}.txt"),
+                    parse_status: AssetParseStatus::Parsed,
+                    parse_error: None,
+                    meta: None,
+                    confirmed: true,
+                },
+            )
+            .unwrap()
+        };
+        let asset_b = make_asset('b', "B original");
+        let asset_a = make_asset('a', "A original");
+        let asset_c = make_asset('c', "C original");
+        attach_to_project(&conn, "p-tie", &asset_b.id, Some("Zeta"), None, true).unwrap();
+        attach_to_project(&conn, "p-tie", &asset_a.id, Some("Alpha"), None, true).unwrap();
+        attach_to_project(&conn, "p-tie", &asset_c.id, None, None, true).unwrap();
+        conn.execute(
+            "UPDATE project_assets SET added_at = 500 WHERE project_id = 'p-tie'",
+            [],
+        )
+        .unwrap();
+
+        let items = list_authorized_for_conversation(&conn, &conv.id).unwrap();
+        assert_eq!(items.len(), 3);
+        // All share updated_at, so display_name breaks the tie ascending.
+        assert_eq!(
+            items.iter().map(|i| i.display_name.as_str()).collect::<Vec<_>>(),
+            vec!["Alpha", "C original", "Zeta"]
+        );
+        assert_eq!(items[0].source, "project");
+
+        // Missing conversation has no project context and returns empty.
+        assert!(list_authorized_for_conversation(&conn, "missing-conv")
+            .unwrap()
+            .is_empty());
+    }
 }

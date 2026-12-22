@@ -932,7 +932,7 @@ fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::contract::InMemoryCredentialStore;
+    use crate::contract::{InMemoryCredentialStore, WebSearchSource};
     use axum::body::Body;
     use axum::extract::State as AxumState;
     use axum::http::{HeaderMap, Response, StatusCode};
@@ -1385,5 +1385,414 @@ mod tests {
                 .query,
             "question"
         );
+    }
+
+    struct DefaultMetaProvider;
+
+    #[async_trait]
+    impl SearchProvider for DefaultMetaProvider {
+        fn id(&self) -> &'static str {
+            "dummy"
+        }
+
+        async fn search(
+            &self,
+            _query: &SearchQuery,
+            _cancel: CancellationToken,
+        ) -> AppResult<WebSearchResult> {
+            Ok(WebSearchResult {
+                provider: "dummy".to_owned(),
+                search_depth: "basic".to_owned(),
+                retrieved_at: 0,
+                sources: Vec::new(),
+                provider_id: None,
+                provider_name: None,
+                provider_revision: None,
+                query: None,
+                unsupported_filters: Vec::new(),
+            })
+        }
+    }
+
+    struct BigResultProvider;
+
+    #[async_trait]
+    impl SearchProvider for BigResultProvider {
+        fn id(&self) -> &'static str {
+            "big"
+        }
+
+        async fn search(
+            &self,
+            _query: &SearchQuery,
+            _cancel: CancellationToken,
+        ) -> AppResult<WebSearchResult> {
+            Ok(WebSearchResult {
+                provider: "big".to_owned(),
+                search_depth: "basic".to_owned(),
+                retrieved_at: 0,
+                sources: vec![WebSearchSource {
+                    id: "S1".to_owned(),
+                    title: "Big".to_owned(),
+                    url: "https://example.com/big".to_owned(),
+                    snippet: "x".repeat(MAX_RESULT_BYTES + 128),
+                    published_at: None,
+                    retrieved_at: 0,
+                    provider_id: None,
+                    provider_name: None,
+                    snippet_basis: None,
+                    supports_facts: None,
+                    domain: None,
+                    canonical_url: None,
+                    warnings: Vec::new(),
+                    source_id: None,
+                    local_label: None,
+                    duplicate_of: None,
+                    republication_of: None,
+                }],
+                provider_id: None,
+                provider_name: Some("Big Provider".to_owned()),
+                provider_revision: None,
+                query: None,
+                unsupported_filters: Vec::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn metadata_helpers_cover_all_language_ranges_and_dates() {
+        assert_eq!(endpoint_for(SearchProviderKind::Tavily), TAVILY_ENDPOINT);
+        assert_eq!(endpoint_for(SearchProviderKind::Exa), EXA_ENDPOINT);
+        assert_eq!(endpoint_for(SearchProviderKind::Brave), BRAVE_ENDPOINT);
+        assert_eq!(kind_display_name(SearchProviderKind::Tavily), "Tavily");
+        assert_eq!(kind_display_name(SearchProviderKind::Exa), "Exa");
+        assert_eq!(
+            kind_display_name(SearchProviderKind::Brave),
+            "Brave Search"
+        );
+        assert_eq!(host_for(SearchProviderKind::Tavily), "api.tavily.com");
+        assert_eq!(host_for(SearchProviderKind::Exa), "api.exa.ai");
+        assert_eq!(
+            host_for(SearchProviderKind::Brave),
+            "api.search.brave.com"
+        );
+
+        let strict_no_lang = SearchQuery::with_options("q", None, None, Some(2), true).unwrap();
+        assert_eq!(
+            preview_unsupported_filters(SearchProviderKind::Tavily, &strict_no_lang),
+            vec!["filterByLanguage"]
+        );
+        let strict_with_lang =
+            SearchQuery::with_options("q", Some("zh-cn"), None, Some(2), true).unwrap();
+        assert_eq!(
+            preview_unsupported_filters(SearchProviderKind::Exa, &strict_with_lang),
+            vec!["language", "filterByLanguage"]
+        );
+        assert_eq!(
+            preview_unsupported_filters(SearchProviderKind::Brave, &strict_no_lang),
+            vec!["filterByLanguage"]
+        );
+        assert!(preview_unsupported_filters(
+            SearchProviderKind::Tavily,
+            &SearchQuery::new("q", None, None, None).unwrap()
+        )
+        .is_empty());
+
+        for (input, expected) in [
+            ("en", Some("en")),
+            ("english", Some("en")),
+            ("en-us", Some("en-us")),
+            ("en-gb", Some("en-gb")),
+            ("en-uk", Some("en-gb")),
+            ("zh", Some("zh")),
+            ("chinese", Some("zh")),
+            ("cn", Some("zh")),
+            ("zh-cn", Some("zh-cn")),
+            ("zh-hans", Some("zh-cn")),
+            ("zh-hans-cn", Some("zh-cn")),
+            ("zh-sg", Some("zh-cn")),
+            ("zh-tw", Some("zh-tw")),
+            ("zh-hant", Some("zh-tw")),
+            ("zh-hant-tw", Some("zh-tw")),
+            ("zh-hk", Some("zh-tw")),
+            ("ja", Some("ja")),
+            ("jp", Some("ja")),
+            ("japanese", Some("ja")),
+            ("ko", Some("ko")),
+            ("kr", Some("ko")),
+            ("korean", Some("ko")),
+            ("fr", Some("fr")),
+            ("french", Some("fr")),
+            ("de", Some("de")),
+            ("german", Some("de")),
+            ("es", Some("es")),
+            ("spanish", Some("es")),
+            ("pt", Some("pt")),
+            ("pt-br", Some("pt")),
+            ("pt-pt", Some("pt")),
+            ("portuguese", Some("pt")),
+            ("ru", Some("ru")),
+            ("russian", Some("ru")),
+            ("xx", None),
+        ] {
+            assert_eq!(normalize_language(input), expected, "{input}");
+        }
+
+        assert_eq!(validate_time_range(" Day ").unwrap(), "day");
+        assert_eq!(validate_time_range("MONTH").unwrap(), "month");
+        assert_eq!(validate_time_range("year").unwrap(), "year");
+        assert!(validate_time_range("decade").is_err());
+
+        assert_eq!(map_brave_language_and_country("zh"), ("zh-hans", None));
+        assert_eq!(
+            map_brave_language_and_country("zh-cn"),
+            ("zh-hans", Some("CN"))
+        );
+        assert_eq!(
+            map_brave_language_and_country("zh-tw"),
+            ("zh-hant", Some("TW"))
+        );
+        assert_eq!(map_brave_language_and_country("en"), ("en", None));
+        assert_eq!(
+            map_brave_language_and_country("en-us"),
+            ("en", Some("US"))
+        );
+        assert_eq!(
+            map_brave_language_and_country("en-gb"),
+            ("en", Some("GB"))
+        );
+        assert_eq!(map_brave_language_and_country("ja"), ("jp", None));
+        assert_eq!(map_brave_language_and_country("ko"), ("ko", None));
+        assert_eq!(map_brave_language_and_country("fr"), ("fr", None));
+        assert_eq!(map_brave_language_and_country("de"), ("de", None));
+        assert_eq!(map_brave_language_and_country("es"), ("es", None));
+        assert_eq!(map_brave_language_and_country("pt"), ("pt-br", None));
+        assert_eq!(map_brave_language_and_country("ru"), ("ru", None));
+        assert_eq!(
+            map_brave_language_and_country("unknown"),
+            ("en", None)
+        );
+
+        for range in ["day", "week", "month", "year"] {
+            let start = exa_start_published_date(range).unwrap();
+            assert!(start.ends_with("T00:00:00.000Z"));
+            assert_eq!(start.len(), 24);
+        }
+        assert_eq!(exa_start_published_date("decade"), None);
+        assert_eq!(format_unix_date(0), "1970-01-01T00:00:00.000Z");
+    }
+
+    #[test]
+    fn trait_defaults_and_tavily_wrapper_expose_metadata() {
+        let dummy = DefaultMetaProvider;
+        assert_eq!(dummy.id(), "dummy");
+        assert_eq!(dummy.display_name(), "dummy");
+        assert_eq!(dummy.endpoint_url(), "");
+
+        let credentials = Arc::new(InMemoryCredentialStore::new());
+        let tavily = TavilySearchProvider::new(credentials).unwrap();
+        assert_eq!(tavily.id(), "tavily");
+        assert_eq!(tavily.display_name(), "Tavily");
+        assert_eq!(tavily.endpoint_url(), TAVILY_ENDPOINT);
+    }
+
+    #[tokio::test]
+    async fn provider_wrappers_and_tool_registration_execute_end_to_end() {
+        let registry = crate::tools::ToolRegistry::new();
+        register(&registry, Arc::new(DefaultMetaProvider)).unwrap();
+        let tool = registry.resolve_wire_name("mc_web_search").unwrap();
+        assert_eq!(tool.descriptor.name, "web.search");
+        let output = tool
+            .execute(context(), json!({"query": "hello"}), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(output.summary.contains("dummy"));
+        assert_eq!(output.side_effect_committed, true);
+
+        let big_err = execute_with_provider(
+            &BigResultProvider,
+            json!({"query": "big"}),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(big_err.kind, ErrorKind::Provider);
+        assert!(big_err.message.contains("results exceeded the output limit"));
+
+        let mut provider = DefaultMetaProvider;
+        // Exercise the trait-object metadata getters used by callers.
+        let provider_ref: &dyn SearchProvider = &mut provider;
+        assert_eq!(provider_ref.endpoint_url(), "");
+    }
+
+    #[tokio::test]
+    async fn brave_and_exa_request_options_and_invalid_or_truncated_payloads() {
+        let (brave, state, server) = mock_provider(
+            SearchProviderKind::Brave,
+            "br2",
+            "Brave Two",
+            "brave-key",
+            StatusCode::OK,
+            json!({"web": {"results": []}}),
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(brave.id(), "brave");
+        assert_eq!(brave.display_name(), "Brave Two");
+        assert!(brave.endpoint_url().ends_with("/res/v1/web/search"));
+        for (range, expected) in [
+            ("day", "pd"),
+            ("week", "pw"),
+            ("month", "pm"),
+            ("year", "py"),
+        ] {
+            let query = SearchQuery::new("q", Some("ja"), Some(range), Some(3)).unwrap();
+            let res = brave.search(&query, CancellationToken::new()).await.unwrap();
+            assert!(res.sources.is_empty());
+            let payload = state.captured_body.lock().unwrap().clone().unwrap();
+            assert_eq!(payload["freshness"], expected);
+            assert_eq!(payload["search_lang"], "jp");
+            assert!(payload.get("country").is_none());
+        }
+        server.abort();
+
+        let (exa, exa_state, exa_server) = mock_provider(
+            SearchProviderKind::Exa,
+            "exa2",
+            "Exa Two",
+            "exa-key",
+            StatusCode::OK,
+            json!({"results": []}),
+            Duration::ZERO,
+        )
+        .await;
+        let manual = SearchQuery {
+            query: "q".to_owned(),
+            language: None,
+            time_range: Some("decade".to_owned()),
+            max_results: 2,
+            strict_language_filter: false,
+        };
+        exa.search(&manual, CancellationToken::new()).await.unwrap();
+        let payload = exa_state.captured_body.lock().unwrap().clone().unwrap();
+        assert!(payload.get("startPublishedDate").is_none());
+        exa_server.abort();
+
+        let (tavily, _, tavily_server) = mock_provider(
+            SearchProviderKind::Tavily,
+            "tv-long",
+            "Tavily",
+            "k",
+            StatusCode::OK,
+            json!({"results": []}),
+            Duration::ZERO,
+        )
+        .await;
+        let long = "a".repeat(MAX_SNIPPET_CHARS + 50);
+        let body = serde_json::to_vec(&json!({
+            "results": [{"title": "Long", "url": "https://example.com/long", "content": long}]
+        }))
+        .unwrap();
+        let (sources, meta) = tavily
+            .parse_sources_with_meta(
+                &body,
+                &SearchQuery::new("q", None, None, Some(2)).unwrap(),
+                1,
+            )
+            .unwrap();
+        assert_eq!(sources.len(), 1);
+        assert!(meta[0].warnings.contains(&"truncated".to_owned()));
+
+        for (kind, key_name) in [
+            (SearchProviderKind::Tavily, "tavily"),
+            (SearchProviderKind::Exa, "exa"),
+            (SearchProviderKind::Brave, "brave"),
+        ] {
+            let _ = key_name;
+            let (provider, _, handle) = mock_provider_raw(
+                kind,
+                "bad",
+                "Bad",
+                "k",
+                StatusCode::OK,
+                b"not-json".to_vec(),
+                Duration::ZERO,
+                REQUEST_TIMEOUT,
+                None,
+                Duration::ZERO,
+            )
+            .await;
+            let err = provider
+                .search(
+                    &SearchQuery::new("q", None, None, Some(2)).unwrap(),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Provider);
+            assert!(err.message.contains("invalid search response"));
+            handle.abort();
+        }
+        tavily_server.abort();
+    }
+
+    #[tokio::test]
+    async fn non_timeout_transport_failure_maps_to_network_error() {
+        let credentials = Arc::new(InMemoryCredentialStore::new());
+        credentials.set("cred", "k").unwrap();
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let provider = HttpSearchProvider {
+            kind: SearchProviderKind::Tavily,
+            instance_id: Some("id".to_owned()),
+            instance_name: "Tavily".to_owned(),
+            revision: Some(1),
+            credential_ref: "cred".to_owned(),
+            credentials,
+            http: build_http_client().unwrap(),
+            endpoint: Url::parse(&format!("http://127.0.0.1:{dead_port}/search")).unwrap(),
+            request_timeout: REQUEST_TIMEOUT,
+        };
+        let err = provider
+            .search(
+                &SearchQuery::new("q", None, None, None).unwrap(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Network);
+        assert!(err.message.contains("search request failed"));
+    }
+
+    #[tokio::test]
+    async fn completes_streamed_response_chunks_without_delay() {
+        let chunks = vec![
+            br#"{"results":[{"title":"Chunked","url":"https://example.com/chunk","content":"chunked snippet""#.to_vec(),
+            br#"}]}"#.to_vec(),
+        ];
+        let (provider, _, handle) = mock_provider_raw(
+            SearchProviderKind::Tavily,
+            "stream",
+            "Tavily Stream",
+            "k",
+            StatusCode::OK,
+            Vec::new(),
+            Duration::ZERO,
+            REQUEST_TIMEOUT,
+            Some(chunks),
+            Duration::ZERO,
+        )
+        .await;
+        let result = provider
+            .search(
+                &SearchQuery::new("q", None, None, Some(2)).unwrap(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.sources.len(), 1);
+        assert_eq!(result.sources[0].title, "Chunked");
+        handle.abort();
     }
 }

@@ -817,8 +817,810 @@ mod tests {
             FetchStepTarget::FetchProvider { .. }
         ));
 
+        // Appending again resolves tiers of existing steps (including reused search) and
+        // an existing duplicate target toggles enabled instead of inserting a new row.
+        let expanded = append_step_by_cost_tier(
+            &conn,
+            FetchStepTarget::ReusedModelProvider {
+                provider_id: "mp1".into(),
+                adapter_kind: FetchProviderKind::Zhipu,
+            },
+            FetchCostTier::ReusedQuota,
+            true,
+            tier_of,
+        )
+        .unwrap();
+        assert_eq!(expanded.steps.len(), 5);
+        let toggled = append_step_by_cost_tier(
+            &conn,
+            FetchStepTarget::ReusedModelProvider {
+                provider_id: "mp1".into(),
+                adapter_kind: FetchProviderKind::Zhipu,
+            },
+            FetchCostTier::ReusedQuota,
+            false,
+            tier_of,
+        )
+        .unwrap();
+        assert_eq!(toggled.steps.len(), 5);
+        assert!(!toggled
+            .steps
+            .iter()
+            .find(|s| matches!(s.target, FetchStepTarget::ReusedModelProvider { .. }))
+            .unwrap()
+            .enabled);
+        remove_steps_for_model_provider(&conn, "mp1").unwrap();
+
         remove_steps_for_search_provider(&conn, "sp1").unwrap();
         let after = get_pipeline_config(&conn).unwrap();
         assert_eq!(after.steps.len(), 3);
+    }
+
+    fn provider_record(
+        preset_id: Option<&str>,
+        base_url: &str,
+        auth_mode: AuthMode,
+    ) -> ProviderRecord {
+        ProviderRecord {
+            id: "p".into(),
+            preset_id: preset_id.map(str::to_owned),
+            name: "Provider".into(),
+            protocol: crate::contract::Protocol::OpenAiChat,
+            base_url: base_url.into(),
+            auth_mode,
+            account_meta: None,
+            enabled: true,
+            created_at: 1,
+        }
+    }
+
+    #[test]
+    fn helper_detection_cost_tiers_and_validation_edges() {
+        use crate::contract::ErrorKind;
+
+        assert_eq!(credential_ref_for(FetchProviderKind::Jina, "abc"), "musecanvas:fetch:jina:abc");
+        assert!(kind_allows_custom_base_url(FetchProviderKind::Firecrawl));
+        assert!(kind_allows_custom_base_url(FetchProviderKind::Crawl4ai));
+        assert!(!kind_allows_custom_base_url(FetchProviderKind::Jina));
+        assert!(kind_requires_base_url(FetchProviderKind::Crawl4ai));
+        assert!(!kind_requires_base_url(FetchProviderKind::Firecrawl));
+        assert!(kind_requires_account_id(FetchProviderKind::Cloudflare));
+        assert!(!kind_requires_account_id(FetchProviderKind::Jina));
+
+        assert!(kind_allows_optional_auth(FetchProviderKind::Jina, None));
+        assert!(kind_allows_optional_auth(FetchProviderKind::Crawl4ai, None));
+        assert!(kind_allows_optional_auth(
+            FetchProviderKind::Firecrawl,
+            Some("http://localhost:3002")
+        ));
+        assert!(!kind_allows_optional_auth(
+            FetchProviderKind::Firecrawl,
+            Some("https://api.firecrawl.dev")
+        ));
+        assert!(!kind_allows_optional_auth(FetchProviderKind::Cloudflare, None));
+
+        // Model provider reuse detection.
+        assert_eq!(
+            detect_model_reuse_kind(&provider_record(None, "https://api.example.com", AuthMode::CodexOAuth)),
+            None
+        );
+        assert_eq!(
+            detect_model_reuse_kind(&provider_record(Some("zhipu"), "https://api.example.com", AuthMode::ApiKey)),
+            Some(FetchProviderKind::Zhipu)
+        );
+        assert_eq!(
+            detect_model_reuse_kind(&provider_record(None, "not a url", AuthMode::ApiKey)),
+            None
+        );
+        assert_eq!(
+            detect_model_reuse_kind(&provider_record(None, "file:///tmp/x", AuthMode::ApiKey)),
+            None
+        );
+        assert_eq!(
+            detect_model_reuse_kind(&provider_record(
+                None,
+                "https://open.bigmodel.cn/api/paas/v4",
+                AuthMode::ApiKey
+            )),
+            Some(FetchProviderKind::Zhipu)
+        );
+        assert_eq!(
+            detect_model_reuse_kind(&provider_record(
+                None,
+                "https://api.bigmodel.cn/v1",
+                AuthMode::ApiKey
+            )),
+            Some(FetchProviderKind::Zhipu)
+        );
+        assert_eq!(
+            detect_model_reuse_kind(&provider_record(None, "https://api.openai.com/v1", AuthMode::ApiKey)),
+            None
+        );
+
+        assert_eq!(
+            detect_search_reuse_kind(SearchProviderKind::Tavily),
+            Some(FetchProviderKind::Tavily)
+        );
+        assert_eq!(
+            detect_search_reuse_kind(SearchProviderKind::Exa),
+            Some(FetchProviderKind::Exa)
+        );
+        assert_eq!(detect_search_reuse_kind(SearchProviderKind::Brave), None);
+
+        // Name and URL validation branches.
+        let conn = test_conn();
+        let long_name = "n".repeat(MAX_NAME_CHARS + 1);
+        assert_eq!(
+            validate_name(&long_name).unwrap_err().kind,
+            ErrorKind::Invalid
+        );
+        assert_eq!(validate_name("   ").unwrap_err().kind, ErrorKind::Invalid);
+        assert_eq!(
+            validate_base_url(FetchProviderKind::Jina, Some("https://example.com"))
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        );
+        let long_url = format!("http://example.com/{}", "x".repeat(MAX_BASE_URL_CHARS));
+        assert_eq!(
+            validate_base_url(FetchProviderKind::Firecrawl, Some(&long_url))
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        );
+        assert_eq!(
+            validate_base_url(FetchProviderKind::Firecrawl, Some("http://example.com/\u{1}"))
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        );
+        assert_eq!(
+            validate_base_url(FetchProviderKind::Firecrawl, Some("ftp://example.com"))
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        );
+        assert_eq!(
+            validate_base_url(FetchProviderKind::Firecrawl, Some("https://user:pass@example.com"))
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        );
+        assert_eq!(
+            validate_base_url(FetchProviderKind::Firecrawl, Some("https://user@example.com"))
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        );
+        assert_eq!(validate_base_url(FetchProviderKind::Jina, None).unwrap(), None);
+        assert_eq!(
+            validate_base_url(FetchProviderKind::Firecrawl, Some("https://example.com///"))
+                .unwrap()
+                .as_deref(),
+            Some("https://example.com")
+        );
+
+        assert_eq!(
+            validate_account_id(FetchProviderKind::Cloudflare, None)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        );
+        assert_eq!(
+            validate_account_id(FetchProviderKind::Cloudflare, Some("bad id!"))
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        );
+        assert_eq!(
+            validate_account_id(FetchProviderKind::Firecrawl, Some("acct"))
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        );
+        assert_eq!(
+            validate_account_id(FetchProviderKind::Cloudflare, Some(" acct_1 "))
+                .unwrap(),
+            Some("acct_1".to_owned())
+        );
+
+        // Cost tiers and record info.
+        let crawl_local = create(
+            &conn,
+            &FetchProviderCreateInput {
+                kind: FetchProviderKind::Crawl4ai,
+                name: "Crawl local".into(),
+                api_key: None,
+                base_url: Some("http://localhost:11235/".into()),
+                account_id: None,
+                auth_optional: true,
+                add_to_pipeline: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(crawl_local.cost_tier(false), FetchCostTier::FreeLocal);
+        let crawl_remote = create(
+            &conn,
+            &FetchProviderCreateInput {
+                kind: FetchProviderKind::Crawl4ai,
+                name: "Crawl remote".into(),
+                api_key: None,
+                base_url: Some("https://crawl.example.com".into()),
+                account_id: None,
+                auth_optional: false,
+                add_to_pipeline: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(crawl_remote.cost_tier(true), FetchCostTier::PaidApi);
+        let firecrawl_local = create(
+            &conn,
+            &FetchProviderCreateInput {
+                kind: FetchProviderKind::Firecrawl,
+                name: "Firecrawl local".into(),
+                api_key: None,
+                base_url: Some("http://127.0.0.1:3002/".into()),
+                account_id: None,
+                auth_optional: true,
+                add_to_pipeline: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(firecrawl_local.cost_tier(false), FetchCostTier::FreeLocal);
+        assert_eq!(firecrawl_local.revision, 1);
+        let info = firecrawl_local.clone().into_info(true);
+        assert!(info.has_key);
+        assert_eq!(info.cost_tier, FetchCostTier::FreeLocal);
+
+        // find returns Some for existing and None for missing rows.
+        assert_eq!(find(&conn, &firecrawl_local.id).unwrap(), Some(firecrawl_local.clone()));
+        assert_eq!(find(&conn, "missing").unwrap(), None);
+        assert_eq!(
+            create(
+                &conn,
+                &FetchProviderCreateInput {
+                    kind: FetchProviderKind::Cloudflare,
+                    name: "CF optional".into(),
+                    api_key: None,
+                    base_url: None,
+                    account_id: Some("acct".into()),
+                    auth_optional: true,
+                    add_to_pipeline: true,
+                }
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::Invalid
+        );
+    }
+
+    #[test]
+    fn update_branches_results_and_corrupt_status_rows() {
+        use crate::contract::ErrorKind;
+
+        let conn = test_conn();
+        let crawl = create(
+            &conn,
+            &FetchProviderCreateInput {
+                kind: FetchProviderKind::Crawl4ai,
+                name: "Crawl".into(),
+                api_key: None,
+                base_url: Some("http://localhost:11235".into()),
+                account_id: None,
+                auth_optional: false,
+                add_to_pipeline: false,
+            },
+        )
+        .unwrap();
+        let renamed = update(
+            &conn,
+            &FetchProviderUpdateInput {
+                id: crawl.id.clone(),
+                name: Some("  Crawl Pro  ".into()),
+                base_url: None,
+                clear_base_url: false,
+                account_id: None,
+                clear_account_id: false,
+                auth_optional: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(renamed.name, "Crawl Pro");
+        assert_eq!(renamed.revision, 2);
+
+        let with_url = update(
+            &conn,
+            &FetchProviderUpdateInput {
+                id: crawl.id.clone(),
+                name: None,
+                base_url: Some("https://crawl.example.com/".into()),
+                clear_base_url: false,
+                account_id: None,
+                clear_account_id: false,
+                auth_optional: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(with_url.base_url.as_deref(), Some("https://crawl.example.com"));
+
+        let optional = update(
+            &conn,
+            &FetchProviderUpdateInput {
+                id: crawl.id.clone(),
+                name: None,
+                base_url: None,
+                clear_base_url: false,
+                account_id: None,
+                clear_account_id: false,
+                auth_optional: Some(true),
+            },
+        )
+        .unwrap();
+        assert!(optional.auth_optional);
+        let cleared_account = update(
+            &conn,
+            &FetchProviderUpdateInput {
+                id: crawl.id.clone(),
+                name: None,
+                base_url: None,
+                clear_base_url: false,
+                account_id: None,
+                clear_account_id: true,
+                auth_optional: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(cleared_account.account_id, None);
+
+        // Crawl4AI requires base_url; invalid URLs/names/accounts bubble errors.
+        for patch in [
+            FetchProviderUpdateInput {
+                id: crawl.id.clone(),
+                name: None,
+                base_url: None,
+                clear_base_url: true,
+                account_id: None,
+                clear_account_id: false,
+                auth_optional: None,
+            },
+            FetchProviderUpdateInput {
+                id: crawl.id.clone(),
+                name: None,
+                base_url: Some("ftp://bad.example.com".into()),
+                clear_base_url: false,
+                account_id: None,
+                clear_account_id: false,
+                auth_optional: None,
+            },
+            FetchProviderUpdateInput {
+                id: crawl.id.clone(),
+                name: Some("   ".into()),
+                base_url: None,
+                clear_base_url: false,
+                account_id: None,
+                clear_account_id: false,
+                auth_optional: None,
+            },
+            FetchProviderUpdateInput {
+                id: crawl.id.clone(),
+                name: None,
+                base_url: None,
+                clear_base_url: false,
+                account_id: Some("acct".into()),
+                clear_account_id: false,
+                auth_optional: None,
+            },
+        ] {
+            assert_eq!(update(&conn, &patch).unwrap_err().kind, ErrorKind::Invalid);
+        }
+
+        let cf = create(
+            &conn,
+            &FetchProviderCreateInput {
+                kind: FetchProviderKind::Cloudflare,
+                name: "CF".into(),
+                api_key: None,
+                base_url: None,
+                account_id: Some("  acct_1  ".into()),
+                auth_optional: false,
+                add_to_pipeline: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(cf.account_id.as_deref(), Some("acct_1"));
+        let cf_updated = update(
+            &conn,
+            &FetchProviderUpdateInput {
+                id: cf.id.clone(),
+                name: None,
+                base_url: None,
+                clear_base_url: false,
+                account_id: Some("  acct_2 ".into()),
+                clear_account_id: false,
+                auth_optional: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(cf_updated.account_id.as_deref(), Some("acct_2"));
+        assert_eq!(
+            update(
+                &conn,
+                &FetchProviderUpdateInput {
+                    id: cf.id.clone(),
+                    name: None,
+                    base_url: None,
+                    clear_base_url: false,
+                    account_id: None,
+                    clear_account_id: true,
+                    auth_optional: None,
+                }
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::Invalid
+        );
+        assert_eq!(
+            update(
+                &conn,
+                &FetchProviderUpdateInput {
+                    id: cf.id.clone(),
+                    name: None,
+                    base_url: None,
+                    clear_base_url: false,
+                    account_id: None,
+                    clear_account_id: false,
+                    auth_optional: Some(true),
+                }
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::Invalid
+        );
+
+        let local_fc = create(
+            &conn,
+            &FetchProviderCreateInput {
+                kind: FetchProviderKind::Firecrawl,
+                name: "FC local".into(),
+                api_key: None,
+                base_url: Some("http://127.0.0.1:3002".into()),
+                account_id: None,
+                auth_optional: true,
+                add_to_pipeline: false,
+            },
+        )
+        .unwrap();
+        // Moving a private local Firecrawl endpoint to public while keyless is rejected.
+        assert_eq!(
+            update(
+                &conn,
+                &FetchProviderUpdateInput {
+                    id: local_fc.id.clone(),
+                    name: None,
+                    base_url: Some("https://api.firecrawl.dev".into()),
+                    clear_base_url: false,
+                    account_id: None,
+                    clear_account_id: false,
+                    auth_optional: None,
+                }
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::Invalid
+        );
+        let keyed = update(
+            &conn,
+            &FetchProviderUpdateInput {
+                id: local_fc.id.clone(),
+                name: None,
+                base_url: None,
+                clear_base_url: false,
+                account_id: None,
+                clear_account_id: false,
+                auth_optional: Some(false),
+            },
+        )
+        .unwrap();
+        assert!(!keyed.auth_optional);
+        let cleared_base = update(
+            &conn,
+            &FetchProviderUpdateInput {
+                id: local_fc.id.clone(),
+                name: None,
+                base_url: None,
+                clear_base_url: true,
+                account_id: None,
+                clear_account_id: false,
+                auth_optional: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(cleared_base.base_url, None);
+
+        assert_eq!(
+            update(
+                &conn,
+                &FetchProviderUpdateInput {
+                    id: "missing".into(),
+                    name: Some("x".into()),
+                    base_url: None,
+                    clear_base_url: false,
+                    account_id: None,
+                    clear_account_id: false,
+                    auth_optional: None,
+                }
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::NotFound
+        );
+
+        let bumped = bump_revision(&conn, &crawl.id).unwrap();
+        assert!(bumped.revision > crawl.revision);
+        assert_eq!(
+            bump_revision(&conn, "missing").unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+
+        let raw_error = format!("bad\u{1}{}", "x".repeat(MAX_ERROR_CHARS + 10));
+        let tested =
+            record_test_result(&conn, &crawl.id, FetchTestStatus::Error, Some(&raw_error)).unwrap();
+        assert_eq!(tested.last_test_status, Some(FetchTestStatus::Error));
+        let sanitized = tested.last_test_error.unwrap();
+        assert_eq!(sanitized.chars().count(), MAX_ERROR_CHARS);
+        assert!(!sanitized.contains('\u{1}'));
+        let ok = record_test_result(&conn, &crawl.id, FetchTestStatus::Ok, None).unwrap();
+        assert_eq!(ok.last_test_status, Some(FetchTestStatus::Ok));
+        assert_eq!(ok.last_test_error, None);
+        assert_eq!(
+            record_test_result(&conn, "missing", FetchTestStatus::Ok, None)
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+
+        delete(&conn, &crawl.id).unwrap();
+        assert_eq!(delete(&conn, &crawl.id).unwrap_err().kind, ErrorKind::NotFound);
+
+        // Corrupt status enum text fails row conversion.
+        conn.pragma_update(None, "ignore_check_constraints", "ON").unwrap();
+        conn.execute(
+            "UPDATE fetch_providers SET last_test_status = 'bogus' WHERE id = ?1",
+            [&cf.id],
+        )
+        .unwrap();
+        conn.pragma_update(None, "ignore_check_constraints", "OFF").unwrap();
+        assert_eq!(get(&conn, &cf.id).unwrap_err().kind, ErrorKind::Internal);
+        assert_eq!(list(&conn).unwrap_err().kind, ErrorKind::Internal);
+    }
+
+    #[test]
+    fn pipeline_normalization_validation_removal_and_defaults() {
+        use crate::contract::ErrorKind;
+
+        let step = |id: &str, target: FetchStepTarget, enabled: bool| FetchPipelineStep {
+            id: id.into(),
+            target,
+            enabled,
+        };
+        assert_eq!(default_paid_fallback_policy(), FetchPaidFallbackPolicy::AskBeforePaid);
+        assert_eq!(
+            default_step_id_for_target(&FetchStepTarget::LocalHttp),
+            LOCAL_HTTP_STEP_ID
+        );
+        assert_eq!(
+            default_step_id_for_target(&FetchStepTarget::LocalBrowser),
+            LOCAL_BROWSER_STEP_ID
+        );
+        assert_eq!(
+            default_step_id_for_target(&FetchStepTarget::ReusedModelProvider {
+                provider_id: "p1".into(),
+                adapter_kind: FetchProviderKind::Zhipu,
+            }),
+            "model-p1"
+        );
+        assert_eq!(
+            default_step_id_for_target(&FetchStepTarget::ReusedSearchProvider {
+                search_provider_id: "s1".into(),
+                adapter_kind: FetchProviderKind::Tavily,
+            }),
+            "search-s1"
+        );
+        assert_eq!(
+            default_step_id_for_target(&FetchStepTarget::FetchProvider {
+                fetch_provider_id: "f1".into(),
+            }),
+            "fetch-f1"
+        );
+
+        let conn = test_conn();
+        for bad_id in ["", "bad id", "bad/id"] {
+            let cfg = FetchPipelineConfig {
+                paid_fallback_policy: FetchPaidFallbackPolicy::AskBeforePaid,
+                steps: vec![step(bad_id, FetchStepTarget::LocalHttp, true)],
+            };
+            assert_eq!(
+                save_pipeline_config(&conn, cfg).unwrap_err().kind,
+                ErrorKind::Invalid
+            );
+        }
+        let too_long_id = "x".repeat(MAX_STEP_ID_CHARS + 1);
+        let cfg = FetchPipelineConfig {
+            paid_fallback_policy: FetchPaidFallbackPolicy::AskBeforePaid,
+            steps: vec![step(&too_long_id, FetchStepTarget::LocalHttp, true)],
+        };
+        assert_eq!(
+            save_pipeline_config(&conn, cfg).unwrap_err().kind,
+            ErrorKind::Invalid
+        );
+
+        // Malformed persisted JSON falls back to defaults.
+        settings::set(&conn, settings::KEY_WEB_FETCH_PIPELINE, "{bad").unwrap();
+        let fallback = get_pipeline_config(&conn).unwrap();
+        assert_eq!(fallback.steps.len(), 2);
+
+        // Duplicate targets are dropped; duplicate ids fall back to target default id.
+        let cfg = FetchPipelineConfig {
+            paid_fallback_policy: FetchPaidFallbackPolicy::AskBeforePaid,
+            steps: vec![
+                step("dup", FetchStepTarget::LocalHttp, true),
+                step("dup2", FetchStepTarget::LocalHttp, true),
+                step(
+                    "dup",
+                    FetchStepTarget::FetchProvider {
+                        fetch_provider_id: "fp1".into(),
+                    },
+                    true,
+                ),
+                step(
+                    "ignored",
+                    FetchStepTarget::FetchProvider {
+                        fetch_provider_id: "fp1".into(),
+                    },
+                    true,
+                ),
+            ],
+        };
+        let saved = save_pipeline_config(&conn, cfg).unwrap();
+        assert_eq!(
+            saved.steps.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["dup", LOCAL_BROWSER_STEP_ID, "fetch-fp1"]
+        );
+
+        // When the fallback id is also taken, the step is skipped.
+        let cfg = FetchPipelineConfig {
+            paid_fallback_policy: FetchPaidFallbackPolicy::AskBeforePaid,
+            steps: vec![
+                step(
+                    "fetch-fp1",
+                    FetchStepTarget::ReusedModelProvider {
+                        provider_id: "p1".into(),
+                        adapter_kind: FetchProviderKind::Zhipu,
+                    },
+                    true,
+                ),
+                step(
+                    "fetch-fp1",
+                    FetchStepTarget::FetchProvider {
+                        fetch_provider_id: "fp1".into(),
+                    },
+                    true,
+                ),
+            ],
+        };
+        let saved = save_pipeline_config(&conn, cfg).unwrap();
+        assert_eq!(saved.steps.len(), 3);
+        assert!(!saved
+            .steps
+            .iter()
+            .any(|s| matches!(s.target, FetchStepTarget::FetchProvider { .. })));
+
+        // Empty steps still gain both built-in engines.
+        let empty = save_pipeline_config(
+            &conn,
+            FetchPipelineConfig {
+                paid_fallback_policy: FetchPaidFallbackPolicy::AutoFallback,
+                steps: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(empty.steps.len(), 2);
+        assert_eq!(empty.steps[0].target, FetchStepTarget::LocalHttp);
+        assert_eq!(empty.steps[1].target, FetchStepTarget::LocalBrowser);
+
+        // Missing LocalHttp with an existing provider step still inserts browser after http.
+        let only_provider = save_pipeline_config(
+            &conn,
+            FetchPipelineConfig {
+                paid_fallback_policy: FetchPaidFallbackPolicy::AskBeforePaid,
+                steps: vec![step(
+                    "custom",
+                    FetchStepTarget::FetchProvider {
+                        fetch_provider_id: "fp9".into(),
+                    },
+                    false,
+                )],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            only_provider
+                .steps
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![LOCAL_HTTP_STEP_ID, LOCAL_BROWSER_STEP_ID, "custom"]
+        );
+
+        // Skipping LocalHttp via id dedupe leaves no LocalHttp step; browser inserts at position 0.
+        let browser_first = save_pipeline_config(
+            &conn,
+            FetchPipelineConfig {
+                paid_fallback_policy: FetchPaidFallbackPolicy::AskBeforePaid,
+                steps: vec![
+                    step(
+                        "local-http",
+                        FetchStepTarget::FetchProvider {
+                            fetch_provider_id: "fp-x".into(),
+                        },
+                        true,
+                    ),
+                    step("local-http", FetchStepTarget::LocalHttp, true),
+                ],
+            },
+        )
+        .unwrap();
+        assert_eq!(browser_first.steps.len(), 2);
+        assert_eq!(browser_first.steps[0].target, FetchStepTarget::LocalBrowser);
+        assert_eq!(browser_first.steps[1].id, "local-http");
+
+        // Removal helpers operate across each target kind and are no-ops when absent.
+        let fresh = test_conn();
+        remove_steps_for_fetch_provider(&fresh, "missing").unwrap();
+
+        let all_targets = save_pipeline_config(
+            &conn,
+            FetchPipelineConfig {
+                paid_fallback_policy: FetchPaidFallbackPolicy::AskBeforePaid,
+                steps: vec![
+                    step("local-http", FetchStepTarget::LocalHttp, true),
+                    step("local-browser", FetchStepTarget::LocalBrowser, true),
+                    step(
+                        "fetch-fp1",
+                        FetchStepTarget::FetchProvider {
+                            fetch_provider_id: "fp1".into(),
+                        },
+                        true,
+                    ),
+                    step(
+                        "model-p1",
+                        FetchStepTarget::ReusedModelProvider {
+                            provider_id: "p1".into(),
+                            adapter_kind: FetchProviderKind::Zhipu,
+                        },
+                        true,
+                    ),
+                    step(
+                        "search-s1",
+                        FetchStepTarget::ReusedSearchProvider {
+                            search_provider_id: "s1".into(),
+                            adapter_kind: FetchProviderKind::Tavily,
+                        },
+                        true,
+                    ),
+                ],
+            },
+        )
+        .unwrap();
+        assert_eq!(all_targets.steps.len(), 5);
+        // Non-matching predicate leaves config unchanged.
+        remove_steps_for_fetch_provider(&conn, "other").unwrap();
+        assert_eq!(get_pipeline_config(&conn).unwrap().steps.len(), 5);
+        remove_steps_for_fetch_provider(&conn, "fp1").unwrap();
+        assert_eq!(get_pipeline_config(&conn).unwrap().steps.len(), 4);
+        remove_steps_for_model_provider(&conn, "p1").unwrap();
+        assert_eq!(get_pipeline_config(&conn).unwrap().steps.len(), 3);
+        remove_steps_for_search_provider(&conn, "s1").unwrap();
+        assert_eq!(get_pipeline_config(&conn).unwrap().steps.len(), 2);
     }
 }

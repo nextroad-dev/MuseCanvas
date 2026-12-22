@@ -1385,4 +1385,404 @@ mod tests {
         // Empty markdown fails cleanly.
         assert!(extract_markdown("   \n\n---", None, "fallback").is_err());
     }
+
+    #[test]
+    fn formats_blocks_and_covers_private_helpers() {
+        let text = ExtractedBlock::Text {
+            id: "P1".into(),
+            kind: "paragraph".into(),
+            heading_path: vec!["章节".into()],
+            text: "正文".into(),
+        };
+        assert_eq!(text.id(), "P1");
+        assert_eq!(text.format_for_model(), "[P1] (paragraph | 章节) 正文");
+        let heading = ExtractedBlock::Text {
+            id: "P2".into(),
+            kind: "heading".into(),
+            heading_path: vec!["章节".into()],
+            text: "章节".into(),
+        };
+        assert_eq!(heading.id(), "P2");
+        assert_eq!(heading.format_for_model(), "[P2] (heading) 章节");
+
+        let table = ExtractedBlock::Table {
+            id: "T1".into(),
+            heading_path: Vec::new(),
+            caption: Some("说明".into()),
+            headers: vec!["列一".into()],
+            rows: vec![vec!["a".into(), "b".into()]],
+        };
+        assert_eq!(table.id(), "T1");
+        let formatted = table.format_for_model();
+        assert!(formatted.contains("[T1] (table) 说明"));
+        assert!(formatted.contains("Columns: 列一"));
+        assert!(formatted.contains("Row 1: 列一=a | b"));
+
+        let table_no_headers = ExtractedBlock::Table {
+            id: "T2".into(),
+            heading_path: vec!["章节".into()],
+            caption: None,
+            headers: Vec::new(),
+            rows: Vec::new(),
+        };
+        assert_eq!(table_no_headers.id(), "T2");
+        assert_eq!(
+            table_no_headers.format_for_model(),
+            "[T2] (table | 章节)"
+        );
+        let table_empty_header = ExtractedBlock::Table {
+            id: "T3".into(),
+            heading_path: Vec::new(),
+            caption: None,
+            headers: vec![String::new()],
+            rows: vec![vec!["cell".into()]],
+        };
+        assert!(table_empty_header
+            .format_for_model()
+            .contains("Row 1: cell"));
+
+        assert_eq!(
+            decode_html_entities_single_pass(
+                "a &unknown; b &; c & d &lt;&gt;&apos;&nbsp;&amp;&quot;"
+            ),
+            "a &unknown; b &; c & d <>' &\""
+        );
+        assert_eq!(decode_entity("lt").as_deref(), Some("<"));
+        assert_eq!(decode_entity("gt").as_deref(), Some(">"));
+        assert_eq!(decode_entity("apos").as_deref(), Some("'"));
+        assert_eq!(decode_entity("nbsp").as_deref(), Some(" "));
+        assert_eq!(decode_entity("amp").as_deref(), Some("&"));
+        assert_eq!(decode_entity("quot").as_deref(), Some("\""));
+        assert_eq!(decode_entity("#x4e2d").as_deref(), Some("中"));
+        assert_eq!(decode_entity("#20013").as_deref(), Some("中"));
+        assert_eq!(decode_entity("#x0").as_deref(), None);
+        assert_eq!(decode_entity("bogus"), None);
+        assert_eq!(decode_entity("#999999999"), None);
+
+        assert_eq!(truncate_chars("abc", 3), "abc");
+        assert_eq!(truncate_chars("abcdef", 3), "ab…");
+        assert_eq!(truncate_chars("abcdef", 100), "abcdef");
+        assert_eq!(find_tag_end("no end"), None);
+        assert_eq!(find_tag_end("a > b"), Some(2));
+        assert_eq!(find_tag_end("a \"x>y\" >"), Some(8));
+        assert_eq!(heading_level("h1"), Some(1));
+        assert_eq!(heading_level("h2"), Some(2));
+        assert_eq!(heading_level("h3"), Some(3));
+        assert_eq!(heading_level("h4"), Some(4));
+        assert_eq!(heading_level("h5"), Some(5));
+        assert_eq!(heading_level("h6"), Some(6));
+        assert_eq!(heading_level("h7"), None);
+
+        assert_eq!(parse_atx_heading("#NoSpace"), None);
+        assert_eq!(parse_atx_heading("# #"), None);
+        assert_eq!(parse_atx_heading("####### too deep"), None);
+        assert_eq!(parse_atx_heading("## 标题 ##"), Some((2, "标题".into())));
+        assert!(!is_markdown_table_separator("abc"));
+        assert!(!is_markdown_table_separator("|||"));
+        assert!(is_markdown_table_separator("| --- | :---: |"));
+        assert!(!is_markdown_hr("--"));
+        assert!(is_markdown_hr("* * *"));
+        assert!(!looks_like_pipe_row("|||"));
+        assert!(looks_like_pipe_row("| a |"));
+        assert_eq!(parse_markdown_list_item("1. first"), Some("first".into()));
+        assert_eq!(parse_markdown_list_item("2) second"), Some("second".into()));
+        assert_eq!(parse_markdown_list_item("12345. too many"), None);
+        assert_eq!(parse_markdown_list_item("12.no"), None);
+        assert_eq!(parse_markdown_list_item("- dash"), Some("dash".into()));
+        assert_eq!(parse_markdown_list_item("* star"), Some("star".into()));
+        assert_eq!(parse_markdown_list_item("+ plus"), Some("plus".into()));
+        assert_eq!(parse_markdown_list_item("not a list"), None);
+    }
+
+    #[test]
+    fn decodes_charsets_from_headers_meta_tags_and_lossy_fallback() {
+        assert_eq!(
+            decode_bytes_to_string("你好".as_bytes(), "text/html; charset=utf-8"),
+            "你好"
+        );
+        assert_eq!(
+            decode_bytes_to_string("abc".as_bytes(), "text/html; charset=bogus-encoding"),
+            "abc"
+        );
+        assert_eq!(
+            decode_bytes_to_string("abc".as_bytes(), "text/html; Charset=UTF-8"),
+            "abc"
+        );
+
+        let gbk_bytes = encoding_rs::GBK.encode("中文").0.into_owned();
+        assert!(std::str::from_utf8(&gbk_bytes).is_err());
+        let mut html_bytes =
+            b"<html><head><meta charset=\"gbk\"><title>x</title></head><body>".to_vec();
+        html_bytes.extend_from_slice(&gbk_bytes);
+        html_bytes.extend_from_slice(b"</body></html>");
+        let decoded = decode_bytes_to_string(&html_bytes, "text/html");
+        assert!(decoded.contains("中文"));
+
+        let invalid = vec![0xff, 0xfe, 0xfd];
+        assert!(decode_bytes_to_string(&invalid, "text/plain").contains('\u{FFFD}'));
+
+        let mut script_prefix =
+            b"<html><head><meta charset='gbk'></head><body>".to_vec();
+        script_prefix.extend_from_slice(&gbk_bytes);
+        let meta_single_quote = decode_bytes_to_string(&script_prefix, "text/html");
+        assert!(meta_single_quote.contains("中文"));
+
+        assert_eq!(
+            extract_meta_charset("<meta charset='gbk'>").as_deref(),
+            Some("gbk")
+        );
+        assert_eq!(
+            extract_meta_charset("<meta charset=gbk;>").as_deref(),
+            Some("gbk")
+        );
+        assert_eq!(extract_meta_charset("<meta charset=gbk"), Some("gbk".into()));
+        assert_eq!(extract_meta_charset("<meta charset=>"), None);
+        assert_eq!(extract_meta_charset("<meta charset=\"\">"), None);
+        assert_eq!(extract_meta_charset("<meta>"), None);
+
+        assert_eq!(
+            extract_charset_from_header("text/html; charset=UTF-8").as_deref(),
+            Some("UTF-8")
+        );
+        assert_eq!(
+            extract_charset_from_header("text/html; CHARSET=\"utf-8\"").as_deref(),
+            Some("utf-8")
+        );
+        assert_eq!(
+            extract_charset_from_header("text/html; Charset='UTF-8'").as_deref(),
+            Some("utf-8")
+        );
+        assert_eq!(
+            extract_charset_from_header("text/html; charset=\"\"; charset=gbk").as_deref(),
+            Some("gbk")
+        );
+        assert_eq!(
+            extract_charset_from_header("text/html; Charset=\"\""),
+            None
+        );
+        assert_eq!(extract_charset_from_header("text/html"), None);
+    }
+
+    #[test]
+    fn handles_document_level_extraction_and_title_fallbacks() {
+        let md_doc = extract_document(
+            b"# Markdown Title\n\nEnough body text for the markdown content-type extraction path.",
+            "text/markdown; charset=utf-8",
+            "fallback",
+        )
+        .unwrap();
+        assert_eq!(md_doc.title, "Markdown Title");
+        let xmd_doc = extract_document(
+            b"# Markdown Title\n\nEnough body text for the markdown content-type extraction path.",
+            "text/x-markdown",
+            "fallback",
+        )
+        .unwrap();
+        assert_eq!(xmd_doc.title, "Markdown Title");
+
+        let html =
+            "<html><body><p>足够长度的正文段落内容，用于验证没有 title 标签时使用后备标题字段。本段继续补充更多中文文字，确保正文内容长度明确超过四十个非空白字符的最小阈值要求。</p></body></html>";
+        let no_title = extract_document(html.as_bytes(), "text/html", "后备标题").unwrap();
+        assert_eq!(no_title.title, "后备标题");
+
+        let empty_plain = extract_document(b"   \n\t\n", "text/plain", "fallback").unwrap_err();
+        assert!(empty_plain.message.contains("网页内容为空"));
+
+        let plain = extract_document(
+            b"First paragraph line\r\n\r\n\r\n  \r\n\r\nSecond paragraph with enough content for checks.",
+            "text/plain; charset=utf-8",
+            "fallback",
+        )
+        .unwrap();
+        assert_eq!(plain.title, "First paragraph line");
+        assert_eq!(plain.block_count, 2);
+
+        let md_fallback = extract_markdown(
+            "Just a reasonable paragraph without any heading included here.",
+            Some("   "),
+            "fallback-md",
+        )
+        .unwrap();
+        assert_eq!(md_fallback.title, "fallback-md");
+        let md_fallback2 = extract_markdown(
+            "Just a reasonable paragraph without any heading included here.",
+            None,
+            "fallback-md2",
+        )
+        .unwrap();
+        assert_eq!(md_fallback2.title, "fallback-md2");
+
+        let short = extract_markdown("# Hi\n\nshort", None, "fallback").unwrap();
+        assert!(short.warnings.contains(&"shortContent".to_owned()));
+        assert!(extract_markdown("---\n\n>", None, "fallback").is_err());
+
+        let md = "## A\n\n## B\n\nParagraph line\n>\n> quoted text\n\n1. one\n2) two\n";
+        let parsed = extract_markdown(md, None, "fallback").unwrap();
+        let page = paginate_document(&parsed, None, Some(12_000)).unwrap();
+        assert!(page.rendered_text.contains("Paragraph line quoted text"));
+        assert!(page.rendered_text.contains("one"));
+        assert!(page.rendered_text.contains("two"));
+    }
+
+    #[test]
+    fn pagination_validates_cursors_and_snippet_edge_cases() {
+        let make_doc = |blocks: Vec<ExtractedBlock>| ExtractedDocument {
+            title: "文档".into(),
+            content_version: "v1".into(),
+            block_count: blocks.len(),
+            table_count: 0,
+            blocks,
+            warnings: Vec::new(),
+        };
+        let huge = "字".repeat(700);
+        let doc = make_doc(vec![
+            ExtractedBlock::Text {
+                id: "P1".into(),
+                kind: "paragraph".into(),
+                heading_path: Vec::new(),
+                text: huge,
+            },
+            ExtractedBlock::Text {
+                id: "P2".into(),
+                kind: "paragraph".into(),
+                heading_path: Vec::new(),
+                text: "second block".into(),
+            },
+        ]);
+        let page = paginate_document(&doc, None, Some(200)).unwrap();
+        assert!(page.truncated);
+        assert_eq!(page.end_index, 1);
+        assert_eq!(page.next_cursor.as_deref(), Some("v1:1"));
+        assert!(page.snippet.ends_with('…'));
+        assert!(page.snippet.chars().count() <= 600);
+
+        let bad_format = paginate_document(&doc, Some("nocolon"), Some(200)).unwrap_err();
+        assert!(bad_format.message.contains("分页游标格式无效"));
+        let bad_index = paginate_document(&doc, Some("v1:x"), Some(200)).unwrap_err();
+        assert!(bad_index.message.contains("分页游标位置无效"));
+        let out_of_range = paginate_document(&doc, Some("v1:99"), Some(200)).unwrap_err();
+        assert!(out_of_range.message.contains("分页游标已超出网页末尾"));
+        let second = paginate_document(&doc, Some("v1:1"), Some(200)).unwrap();
+        assert_eq!(second.start_index, 1);
+        assert!(!second.truncated);
+        let blank_cursor = paginate_document(&doc, Some("   "), Some(200)).unwrap();
+        assert_eq!(blank_cursor.start_index, 0);
+
+        let snippet_doc = make_doc(vec![
+            ExtractedBlock::Text {
+                id: "P1".into(),
+                kind: "paragraph".into(),
+                heading_path: Vec::new(),
+                text: "   ".into(),
+            },
+            ExtractedBlock::Table {
+                id: "T1".into(),
+                heading_path: Vec::new(),
+                caption: Some("表标题".into()),
+                headers: vec!["列".into()],
+                rows: vec![vec!["值".into()]],
+            },
+            ExtractedBlock::Text {
+                id: "P2".into(),
+                kind: "paragraph".into(),
+                heading_path: Vec::new(),
+                text: "长".repeat(700),
+            },
+        ]);
+        let snippet_page = paginate_document(&snippet_doc, None, Some(12_000)).unwrap();
+        assert!(snippet_page.snippet.contains("表标题"));
+        assert!(snippet_page.snippet.chars().count() <= 600);
+    }
+
+    #[test]
+    fn html_parser_covers_skip_hidden_empty_heading_and_stray_table_tags() {
+        let html = r#"
+        <html><head><title>边缘 页面</title></head><body>
+        <!-- 注释不应进入正文 -->
+        <nav><header><aside>隐藏导航</aside></header></nav>
+        <div hidden/>隐藏自身关闭
+        <img hidden>
+        <br>
+        <p>第一段正文内容，足够长以验证实体与换行：a &lt; b &gt; c &apos;d&apos; &nbsp; &unknown; &amp;lt;</p>
+        <h2>   </h2>
+        <p>   </p>
+        <h2>同级一</h2>
+        <p>同级一内容段落，用于验证同级标题栈会正确弹出旧标题并保持最新路径。</p>
+        <h2>同级二</h2>
+        <h3>三级</h3>
+        <h4>四级</h4>
+        <h5>五级</h5>
+        <h6>六级</h6>
+        <p>行一<br>行二</p>
+        <thead></thead><tbody></tbody><caption></caption><tr></tr><th></th><td></td>
+        </thead></tbody></caption></tr></th></td>
+        </h1>
+        </>
+        <>
+        <table><tr><td><p>表内段落</p><li>表内列表</li></td></tr><tr><td>   </td></tr><tr><td>有效单元格</td></tr></table>
+        <table><tr><td>外层<table><tr><td>内层</td></tr></table>外层后续</td></tr></table>
+        <table><tr><td>未闭合表格单元格</td></tr>
+        </body></html>
+        "#;
+        let (title, blocks) = parse_html(html);
+        assert_eq!(title, "边缘 页面");
+        assert!(!blocks.is_empty());
+        let rendered: Vec<String> = blocks.iter().map(|b| b.format_for_model()).collect();
+        assert!(rendered
+            .iter()
+            .any(|line| line.contains("a < b > c 'd'")));
+        assert!(rendered.iter().any(|line| line.contains("行一 行二")));
+        assert!(rendered.iter().any(|line| line.contains("未闭合表格单元格")));
+
+        // Unclosed empty table at EOF returns no block.
+        let (_, empty_end) = parse_html("<p>正常正文段落</p><table>");
+        assert_eq!(empty_end.len(), 1);
+    }
+
+    #[test]
+    fn html_parser_covers_comments_doctype_raw_text_and_unterminated_tags() {
+        let (_, blocks) = parse_html(
+            "<!doctype html><p>正常正文内容一</p><!-- 注释内容 --><p>正常正文内容二</p>",
+        );
+        assert_eq!(blocks.len(), 2);
+
+        let (_, unclosed_comment) = parse_html("<p>正常正文内容</p><!-- 未闭合注释");
+        assert_eq!(unclosed_comment.len(), 1);
+
+        let (_, unterminated_pi) = parse_html("<p>正常正文内容</p><?未闭合处理指令");
+        assert_eq!(unterminated_pi.len(), 1);
+
+        let (_, doctype_prefix) = parse_html("<p>正常正文内容</p><!未闭合声明");
+        assert_eq!(doctype_prefix.len(), 1);
+
+        // Raw script content containing '<' that is not a closing tag.
+        let (_, script_lt) =
+            parse_html("<p>正常正文内容</p><script>if (a < b) { alert('x'); }</script>");
+        assert_eq!(script_lt.len(), 1);
+        let (_, script_other_close) =
+            parse_html("<p>正常正文内容</p><script>x </style> y</script>");
+        assert_eq!(script_other_close.len(), 1);
+        let (_, script_unterminated) =
+            parse_html("<p>正常正文内容</p><script>未结束 < 无闭合");
+        assert_eq!(script_unterminated.len(), 1);
+
+        // Generic unterminated '<' and empty/broken tags.
+        let (_, generic_lt) = parse_html("<p>正常正文内容</p>尾部 1 < 2");
+        assert_eq!(generic_lt.len(), 1);
+        let (_, broken_tags) = parse_html("<p>正常正文内容</p><></>后续文本足够长");
+        assert_eq!(broken_tags.len(), 1);
+    }
+
+    #[test]
+    fn extracts_tables_with_empty_rows_and_no_headers() {
+        let html = "<html><title>表格</title><body><p>足够长度的正文内容，用于验证空表格与空行以及无表头表格的提取行为。本段继续补充足够多的中文文字，确保正文内容明确超过四十个非空白字符的最小阈值要求。</p><table></table><table><tr><td>   </td></tr></table><table><tr><td>无表头</td></tr></table><table><tr><td>未闭合</td></tr>";
+        let doc = extract_document(html.as_bytes(), "text/html", "fallback").unwrap();
+        assert_eq!(doc.title, "表格");
+        assert_eq!(doc.table_count, 2);
+        let page = paginate_document(&doc, None, Some(12_000)).unwrap();
+        assert!(page.rendered_text.contains("[T1] (table)"));
+        assert!(!page.rendered_text.contains("Columns:"));
+        assert!(page.rendered_text.contains("无表头"));
+        assert!(page.rendered_text.contains("未闭合"));
+    }
 }

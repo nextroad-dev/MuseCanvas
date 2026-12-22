@@ -67,9 +67,21 @@ pub fn check_launch_environment() -> Result<(), String> {
 
 /// Reports a fatal startup error to stderr and, on Windows, shows a native error dialog.
 pub fn report_fatal_startup_error(title: &str, message: &str) {
+    report_fatal_startup_error_with(title, message, |title, message| {
+        #[cfg(target_os = "windows")]
+        win32::show_error_dialog(title, message);
+        #[cfg(not(target_os = "windows"))]
+        let _ = (title, message);
+    });
+}
+
+fn report_fatal_startup_error_with(
+    title: &str,
+    message: &str,
+    show_dialog: impl FnOnce(&str, &str),
+) {
     eprintln!("{title}: {message}");
-    #[cfg(target_os = "windows")]
-    win32::show_error_dialog(title, message);
+    show_dialog(title, message);
 }
 
 #[cfg(target_os = "windows")]
@@ -268,5 +280,30 @@ mod tests {
     fn current_process_integrity_rid_is_readable() {
         let rid = win32::current_process_integrity_rid().expect("should read Windows integrity RID");
         assert!(rid >= 0x1000, "unexpected integrity RID: 0x{rid:04X}");
+    }
+
+    #[test]
+    fn low_integrity_message_without_path_uses_placeholders() {
+        let msg = format_low_integrity_message(None, 0x0000);
+        assert!(msg.contains("musecanvas.exe"));
+        assert!(msg.contains("<应用所在目录>"));
+        assert!(msg.contains("0x0000"));
+    }
+
+    #[test]
+    fn launch_environment_check_passes_for_normal_integrity() {
+        assert_eq!(check_launch_environment(), Ok(()));
+    }
+
+    #[test]
+    fn fatal_startup_error_reports_message_and_invokes_dialog_once() {
+        let mut seen: Vec<(String, String)> = Vec::new();
+        report_fatal_startup_error_with("MuseCanvas 启动失败", "detail", |title, body| {
+            seen.push((title.to_owned(), body.to_owned()));
+        });
+        assert_eq!(
+            seen,
+            vec![("MuseCanvas 启动失败".into(), "detail".into())]
+        );
     }
 }

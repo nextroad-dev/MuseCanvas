@@ -589,6 +589,71 @@ impl ProviderAdapter for AnthropicAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::contract::{AuthMode, Protocol};
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use axum::Router;
+    use tokio_util::sync::CancellationToken;
+
+    fn chat_req(model: &str) -> ChatRequest {
+        ChatRequest {
+            model: model.into(),
+            system: None,
+            messages: Vec::new(),
+            tools: Vec::new(),
+            temperature: None,
+            max_tokens: None,
+            thinking: None,
+            reasoning_summary: ReasoningSummaryMode::Off,
+        }
+    }
+
+    fn msg(role: MessageRole, content: &str) -> ChatMessage {
+        ChatMessage {
+            role,
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_call_name: None,
+            images: Vec::new(),
+        }
+    }
+
+    fn image() -> ImagePart {
+        ImagePart {
+            mime_type: "image/png".into(),
+            base64_data: "aGVsbG8=".into(),
+            detail: None,
+            asset_id: None,
+        }
+    }
+
+    fn handler(track_tools: bool, emit_reasoning: bool) -> AnthropicStream {
+        AnthropicStream {
+            usage: None,
+            blocks: BTreeMap::new(),
+            partial_calls: BTreeMap::new(),
+            finish_reason: None,
+            continuation: Arc::new(Mutex::new(None)),
+            track_tools,
+            emit_reasoning,
+        }
+    }
+
+    fn sse(payload: Value) -> SseEvent {
+        SseEvent {
+            event: None,
+            data: payload.to_string(),
+        }
+    }
+
+    fn poison_continuation(cont: &Arc<Mutex<Option<Vec<Value>>>>) {
+        let cloned = cont.clone();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = cloned.lock().unwrap();
+            panic!("poison continuation lock");
+        }));
+    }
 
     #[test]
     fn encodes_query_values() {
@@ -630,5 +695,397 @@ mod tests {
                 name: "mc_python_exec".into(),
             }]
         );
+    }
+
+    #[test]
+    fn request_body_covers_images_system_malformed_and_thinking_edges() {
+        let mut req = chat_req("claude-sonnet-4-5");
+        req.system = Some("sys".into());
+        req.messages = vec![
+            msg(MessageRole::User, ""),
+            msg(MessageRole::System, "extra system"),
+            ChatMessage {
+                role: MessageRole::Assistant,
+                content: "thinking".into(),
+                tool_calls: vec![ToolCall {
+                    id: "call_1".into(),
+                    name: "mc_web_search".into(),
+                    arguments: r#"{"query":"x"}"#.into(),
+                }],
+                tool_call_id: None,
+                tool_call_name: None,
+                images: Vec::new(),
+            },
+        ];
+        let mut images = BTreeMap::new();
+        images.insert(0usize, vec![image()]);
+        let body = request_body(&req, None, &images).unwrap();
+        assert_eq!(body["system"], json!("sys\n\nextra system"));
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!([{
+                "type": "image",
+                "source": {"type": "base64", "media_type": "image/png", "data": "aGVsbG8="}
+            }])
+        );
+        assert_eq!(
+            body["messages"][1]["content"],
+            json!([
+                {"type": "text", "text": "thinking"},
+                {"type": "tool_use", "id": "call_1", "name": "mc_web_search", "input": {"query": "x"}}
+            ])
+        );
+
+        let mut malformed = chat_req("claude-sonnet-4-5");
+        malformed.messages = vec![ChatMessage {
+            role: MessageRole::Assistant,
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "call_bad".into(),
+                name: "f".into(),
+                arguments: "not-json".into(),
+            }],
+            tool_call_id: None,
+            tool_call_name: None,
+            images: Vec::new(),
+        }];
+        let err = request_body(&malformed, None, &BTreeMap::new()).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(err.message.contains("malformed arguments"));
+
+        let mut budget = chat_req("claude-sonnet-4-5");
+        budget.thinking = Some(ThinkingSetting::Budget { tokens: 1000 });
+        budget.max_tokens = Some(2000);
+        budget.reasoning_summary = ReasoningSummaryMode::Concise;
+        let body = request_body(&budget, None, &BTreeMap::new()).unwrap();
+        assert_eq!(body["max_tokens"], json!(2000));
+        assert_eq!(body["thinking"], json!({"type": "enabled", "budget_tokens": 1000}));
+    }
+
+    #[test]
+    fn stream_event_covers_empty_and_block_delta_branches() {
+        let mut h = handler(true, false);
+        assert!(h
+            .on_event(SseEvent {
+                event: None,
+                data: "   ".into(),
+            })
+            .unwrap()
+            .chunks
+            .is_empty());
+        assert!(h.on_event(sse(json!({"type": "message_start"}))).unwrap().chunks.is_empty());
+        h.on_event(sse(json!({
+            "type": "message_start",
+            "message": {"usage": {"input_tokens": 10, "cache_read_input_tokens": 5, "output_tokens": 1}}
+        })))
+        .unwrap();
+        assert_eq!(h.usage.as_ref().unwrap().input_tokens, 15);
+        assert!(h
+            .on_event(sse(json!({"type": "content_block_start", "index": 0})))
+            .unwrap()
+            .chunks
+            .is_empty());
+        // Empty id/name tool_use does not announce a start.
+        let started = h
+            .on_event(sse(json!({
+                "type": "content_block_start",
+                "index": 1,
+                "content_block": {"type": "tool_use", "id": "", "name": ""}
+            })))
+            .unwrap();
+        assert!(started.chunks.is_empty());
+
+        // Text block with tracked updates and an empty delta.
+        h.on_event(sse(json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "text"}
+        })))
+        .unwrap();
+        let delta = h
+            .on_event(sse(json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "hi"}
+            })))
+            .unwrap();
+        assert_eq!(delta.chunks, vec![StreamChunk::Delta("hi".into())]);
+        assert_eq!(h.blocks[&0]["text"], json!("hi"));
+        assert!(h
+            .on_event(sse(json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": ""}
+            })))
+            .unwrap()
+            .chunks
+            .is_empty());
+        // Unknown block index leaves blocks untouched.
+        assert!(h
+            .on_event(sse(json!({
+                "type": "content_block_delta",
+                "index": 99,
+                "delta": {"type": "text_delta", "text": "ignored"}
+            })))
+            .unwrap()
+            .chunks
+            .iter()
+            .any(|c| matches!(c, StreamChunk::Delta(s) if s == "ignored")));
+
+        // input_json_delta missing field or targeting unknown call.
+        assert!(h
+            .on_event(sse(json!({
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "input_json_delta"}
+            })))
+            .unwrap()
+            .chunks
+            .is_empty());
+        assert!(h
+            .on_event(sse(json!({
+                "type": "content_block_delta",
+                "index": 99,
+                "delta": {"type": "input_json_delta", "partial_json": "{}"}
+            })))
+            .unwrap()
+            .chunks
+            .is_empty());
+
+        // thinking_delta and signature_delta for unknown block index.
+        assert!(h
+            .on_event(sse(json!({
+                "type": "content_block_delta",
+                "index": 99,
+                "delta": {"type": "thinking_delta", "thinking": "t"}
+            })))
+            .unwrap()
+            .chunks
+            .is_empty());
+        assert!(h
+            .on_event(sse(json!({
+                "type": "content_block_delta",
+                "index": 99,
+                "delta": {"type": "signature_delta", "signature": "sig"}
+            })))
+            .unwrap()
+            .chunks
+            .is_empty());
+
+        // message_delta reasoning finish reasons and usage variants.
+        h.on_event(sse(json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "max_tokens"},
+            "usage": {"input_tokens": 7}
+        })))
+        .unwrap();
+        assert_eq!(h.finish_reason, Some(TurnFinishReason::Length));
+        assert_eq!(h.usage.as_ref().unwrap().input_tokens, 7);
+        h.on_event(sse(json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "pause_turn"}
+        })))
+        .unwrap();
+        assert_eq!(h.finish_reason, Some(TurnFinishReason::Other));
+        h.on_event(sse(json!({"type": "message_delta"}))).unwrap();
+        h.on_event(sse(json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "usage": {"input_tokens": 3, "output_tokens": 4}
+        })))
+        .unwrap();
+
+        let err = h
+            .on_event(sse(json!({"type": "error"})))
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Provider);
+        assert!(err.message.starts_with("stream error:"));
+    }
+
+    #[test]
+    fn on_end_covers_block_input_fallbacks_parse_failures_and_lock_poison() {
+        // Initial block input is serialized when no input_json_delta follows.
+        let mut with_input = handler(true, false);
+        with_input
+            .on_event(sse(json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "tool_use", "id": "c1", "name": "f", "input": {"a": 1}}
+            })))
+            .unwrap();
+        let chunks = with_input.on_end();
+        assert!(matches!(
+            chunks.first(),
+            Some(StreamChunk::ToolCall(call)) if call.arguments == "{\"a\":1}"
+        ));
+
+        // Missing initial input falls back to "{}".
+        let mut no_input = handler(true, false);
+        no_input
+            .on_event(sse(json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "tool_use", "id": "c2", "name": "f"}
+            })))
+            .unwrap();
+        let chunks = no_input.on_end();
+        assert!(matches!(
+            chunks.first(),
+            Some(StreamChunk::ToolCall(call)) if call.arguments == "{}"
+        ));
+
+        // Malformed accumulated arguments skip the block parse update.
+        let mut bad_parse = handler(true, false);
+        bad_parse.blocks.insert(0, json!({"type": "tool_use", "input": {}}));
+        bad_parse.partial_calls.insert(
+            0,
+            PartialCall {
+                id: "c3".into(),
+                name: "f".into(),
+                arguments: "{bad".into(),
+            },
+        );
+        let chunks = bad_parse.on_end();
+        assert!(matches!(
+            chunks.first(),
+            Some(StreamChunk::ToolCall(call)) if call.arguments == "{bad"
+        ));
+
+        // Partial call without matching block also succeeds.
+        let mut no_block = handler(true, false);
+        no_block.partial_calls.insert(
+            0,
+            PartialCall {
+                id: "c4".into(),
+                name: "f".into(),
+                arguments: "{}".into(),
+            },
+        );
+        let chunks = no_block.on_end();
+        assert!(matches!(
+            chunks.first(),
+            Some(StreamChunk::ToolCall(call)) if call.id == "c4"
+        ));
+
+        // Non-empty calls with a poisoned continuation still yield the calls.
+        let mut poisoned_calls = handler(true, false);
+        poisoned_calls.partial_calls.insert(
+            0,
+            PartialCall {
+                id: "c5".into(),
+                name: "f".into(),
+                arguments: "{}".into(),
+            },
+        );
+        poison_continuation(&poisoned_calls.continuation);
+        let chunks = poisoned_calls.on_end();
+        assert!(matches!(chunks.first(), Some(StreamChunk::ToolCall(_))));
+
+        // No calls with a normal continuation clears the stored state.
+        let mut no_calls = handler(true, false);
+        let chunks = no_calls.on_end();
+        assert!(matches!(
+            chunks.as_slice(),
+            [StreamChunk::TurnComplete(TurnFinishReason::Other)]
+        ));
+
+        // No calls with a poisoned continuation still completes cleanly.
+        let mut poisoned_empty = handler(true, false);
+        poison_continuation(&poisoned_empty.continuation);
+        assert!(matches!(
+            poisoned_empty.on_end().as_slice(),
+            [StreamChunk::TurnComplete(TurnFinishReason::Other)]
+        ));
+    }
+
+    #[tokio::test]
+    async fn stream_multimodal_reports_poisoned_continuation_lock() {
+        let adapter = AnthropicAdapter::new(
+            ProviderConfig {
+                protocol: Protocol::Anthropic,
+                base_url: "http://127.0.0.1:1".into(),
+                api_key: "sk-test".into(),
+                auth_mode: AuthMode::ApiKey,
+                account_id: None,
+            },
+            reqwest::Client::new(),
+        );
+        poison_continuation(&adapter.continuation);
+        let err = adapter
+            .stream(chat_req("claude-sonnet-4-5"), CancellationToken::new())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.kind, ErrorKind::Internal);
+        assert!(err.message.contains("lock poisoned"));
+    }
+
+    #[tokio::test]
+    async fn list_models_reports_missing_data_and_maps_capacity_fields() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route(
+                "/missing/v1/models",
+                get(|| async { axum::Json(json!({"object": "list"})) }),
+            )
+            .route(
+                "/ok/v1/models",
+                get(|| async {
+                    (
+                        axum::http::StatusCode::OK,
+                        axum::Json(json!({
+                            "data": [
+                                {"id": "claude-a", "display_name": "Claude A", "max_input_tokens": 200000, "max_tokens": 8192},
+                                {"id": "claude-b", "context_window": 100000, "max_output_tokens": 4096, "display_name": ""},
+                                {"id": "text-embedding-3-small", "max_input_tokens": 5000000000u64, "max_tokens": 0},
+                                {"id": "claude-c"}
+                            ],
+                            "has_more": false
+                        })),
+                    )
+                        .into_response()
+                }),
+            );
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let missing = AnthropicAdapter::new(
+            ProviderConfig {
+                protocol: Protocol::Anthropic,
+                base_url: format!("http://{addr}/missing/v1"),
+                api_key: "sk-test".into(),
+                auth_mode: AuthMode::ApiKey,
+                account_id: None,
+            },
+            client.clone(),
+        );
+        let err = missing.list_models().await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Provider);
+        assert!(err.message.contains("no `data` array"));
+
+        let adapter = AnthropicAdapter::new(
+            ProviderConfig {
+                protocol: Protocol::Anthropic,
+                base_url: format!("http://{addr}/ok/v1"),
+                api_key: "sk-test".into(),
+                auth_mode: AuthMode::ApiKey,
+                account_id: None,
+            },
+            client,
+        );
+        let models = adapter.list_models().await.unwrap();
+        assert_eq!(models.len(), 4);
+        assert_eq!(models[0].context_tokens, Some(200_000));
+        assert_eq!(models[0].max_output_tokens, Some(8192));
+        assert_eq!(models[1].context_tokens, Some(100_000));
+        assert_eq!(models[1].max_output_tokens, Some(4096));
+        assert_eq!(models[1].name, "claude-b");
+        assert_eq!(models[2].context_tokens, None);
+        assert_eq!(models[2].max_output_tokens, None);
+        assert_eq!(models[2].is_chat_model, Some(false));
+        assert_eq!(models[3].name, "claude-c");
     }
 }

@@ -720,4 +720,304 @@ mod tests {
         assert!(slice.markdown_table.contains("上海\u{00A0}A\u{2019}s Line2"));
         assert!(slice.markdown_table.contains("| 北京 | 200 |"));
     }
+
+    const CT_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+</Types>"#;
+
+    fn rels_with_target(target: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="{target}"/>
+</Relationships>"#
+        )
+    }
+
+    fn rels_standard() -> String {
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>
+</Relationships>"#
+            .to_owned()
+    }
+
+    fn build_xlsx_entries(
+        workbook: &str,
+        rels: &str,
+        shared: Option<&str>,
+        extra: &[(&str, &str)],
+    ) -> Vec<u8> {
+        let mut entries: Vec<(&str, &[u8])> = Vec::new();
+        entries.push(("[Content_Types].xml", CT_XML));
+        entries.push(("xl/workbook.xml", workbook.as_bytes()));
+        entries.push(("xl/_rels/workbook.xml.rels", rels.as_bytes()));
+        if let Some(ss) = shared {
+            entries.push(("xl/sharedStrings.xml", ss.as_bytes()));
+        }
+        for (name, content) in extra {
+            entries.push((*name, content.as_bytes()));
+        }
+        build_stored_zip(&entries)
+    }
+
+    fn basic_workbook() -> &'static str {
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#
+    }
+
+    #[test]
+    fn workbook_rels_sheet_refs_and_validation_errors() {
+        let wb = r#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="Sales" sheetId="1" r:id="rId1"></sheet>
+    <sheet name="Unknown" sheetId="2" r:id="rIdMissing"/>
+  </sheets>
+</workbook>"#;
+        let rels = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com" TargetMode="External"/>
+</Relationships>"#
+        );
+        let bytes = build_xlsx_entries(
+            wb,
+            &rels,
+            Some("<sst><si><t>Hi</t></si></sst>"),
+            &[
+                ("xl/worksheets/_rels/sheet1.xml.rels", "<Relationships></Relationships>"),
+                (
+                    "xl/worksheets/sheet1.xml",
+                    r#"<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row></sheetData></worksheet>"#,
+                ),
+            ],
+        );
+        let preview = parse_preview(&bytes, 10, None).unwrap();
+        assert_eq!(preview.sheets.len(), 1);
+        assert_eq!(preview.sheets[0].name, "Sales");
+        assert_eq!(preview.sheets[0].sample_rows[0][0], "Hi");
+
+        let missing_rels = rels_with_target("worksheets/sheet1.xml");
+        let missing_wb = build_stored_zip(&[
+            ("[Content_Types].xml", CT_XML),
+            ("xl/_rels/workbook.xml.rels", missing_rels.as_bytes()),
+        ]);
+        assert!(parse_preview(&missing_wb, 10, None)
+            .unwrap_err()
+            .message
+            .contains("缺少 xl/workbook.xml"));
+
+        let empty_wb = br#"<workbook><sheets></sheets></workbook>"#;
+        let no_sheets = build_xlsx_entries(
+            std::str::from_utf8(empty_wb).unwrap(),
+            &rels_standard(),
+            None,
+            &[],
+        );
+        assert!(parse_preview(&no_sheets, 10, None)
+            .unwrap_err()
+            .message
+            .contains("未包含任何工作表"));
+
+        let mut many_wb = String::from(
+            r#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>"#,
+        );
+        for i in 0..=MAX_XLSX_SHEETS {
+            many_wb.push_str(&format!(
+                r#"<sheet name="S{i}" sheetId="{i}" r:id="rId1"/>"#
+            ));
+        }
+        many_wb.push_str("</sheets></workbook>");
+        let too_many = build_xlsx_entries(
+            &many_wb,
+            &rels_with_target("worksheets/sheet1.xml"),
+            None,
+            &[("xl/worksheets/sheet1.xml", "<worksheet><sheetData/></worksheet>")],
+        );
+        assert!(parse_preview(&too_many, 10, None)
+            .unwrap_err()
+            .message
+            .contains("工作表数量超过安全上限"));
+
+        let malformed = build_xlsx_entries(
+            "<workbook></Other>",
+            &rels_standard(),
+            None,
+            &[],
+        );
+        assert!(parse_preview(&malformed, 10, None)
+            .unwrap_err()
+            .message
+            .contains("workbook.xml 解析失败"));
+    }
+
+    #[test]
+    fn shared_strings_skip_phonetic_guides_and_reject_bad_xml() {
+        let ss = r#"<?xml version="1.0" encoding="UTF-8"?>
+<sst><si><rPh><t>phonetic</t></rPh><t>A&#160;B&amp;</t></si><si><t>C</t></si></sst>"#;
+        let sheet = r#"<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row></sheetData></worksheet>"#;
+        let bytes = build_minimal_xlsx(ss, sheet);
+        let preview = parse_preview(&bytes, 10, None).unwrap();
+        assert_eq!(preview.sheets[0].sample_rows[0][0], "A\u{00A0}B&");
+        assert_eq!(preview.sheets[0].sample_rows[0][1], "C");
+
+        let bad = build_xlsx_entries(
+            basic_workbook(),
+            &rels_standard(),
+            Some("<sst></Other>"),
+            &[("xl/worksheets/sheet1.xml", "<worksheet><sheetData/></worksheet>")],
+        );
+        assert!(parse_preview(&bad, 10, None)
+            .unwrap_err()
+            .message
+            .contains("sharedStrings.xml 解析失败"));
+    }
+
+    #[test]
+    fn worksheet_parses_inline_entities_formulas_booleans_rows_and_errors() {
+        let formula_sheet = r#"<worksheet><sheetData><row r="1"><c r="A1"><f/></c></row></sheetData></worksheet>"#;
+        let preview = parse_preview(&build_minimal_xlsx("<sst/>", formula_sheet), 10, None).unwrap();
+        assert_eq!(preview.formula_cell_count, 1);
+        assert_eq!(preview.sheets[0].sample_rows[0][0], "[公式未计算]");
+
+        let inline_sheet = r#"<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>A&amp;B&#160;C</t></is></c></row></sheetData></worksheet>"#;
+        let preview = parse_preview(&build_minimal_xlsx("<sst/>", inline_sheet), 10, None).unwrap();
+        assert_eq!(preview.sheets[0].sample_rows[0][0], "A&B\u{00A0}C");
+
+        let bool_sheet = r#"<worksheet><sheetData><row r="1"><c r="A1" t="b"><v>1</v></c><c r="B1" t="b"><v>0</v></c></row></sheetData></worksheet>"#;
+        let preview = parse_preview(&build_minimal_xlsx("<sst/>", bool_sheet), 10, None).unwrap();
+        assert_eq!(preview.sheets[0].sample_rows[0], vec!["TRUE", "FALSE"]);
+
+        let gap_sheet = r#"<worksheet><sheetData><row r="5"><c r="A5"><v>x</v></c></row></sheetData></worksheet>"#;
+        let preview = parse_preview(&build_minimal_xlsx("<sst/>", gap_sheet), 10, None).unwrap();
+        assert_eq!(preview.sheets[0].row_count, 5);
+        assert_eq!(preview.sheets[0].sample_rows[4][0], "x");
+
+        let huge_col = r#"<worksheet><sheetData><row r="1"><c r="IW1"><v>x</v></c></row></sheetData></worksheet>"#;
+        assert!(parse_preview(&build_minimal_xlsx("<sst/>", huge_col), 10, None)
+            .unwrap_err()
+            .message
+            .contains("列数超过安全上限"));
+
+        let huge_row = r#"<worksheet><sheetData><row r="50001"><c r="A50001"><v>x</v></c></row></sheetData></worksheet>"#;
+        assert!(parse_preview(&build_minimal_xlsx("<sst/>", huge_row), 10, None)
+            .unwrap_err()
+            .message
+            .contains("行数超过安全上限"));
+
+        let malformed = build_minimal_xlsx("<sst/>", "<worksheet></Other>");
+        assert!(parse_preview(&malformed, 10, None)
+            .unwrap_err()
+            .message
+            .contains("工作表 XML 解析失败"));
+
+        let cancel_sheet = format!(
+            "<worksheet><sheetData>{}</sheetData></worksheet>",
+            "<row></row>".repeat(2100)
+        );
+        let cancel_bytes = build_minimal_xlsx("<sst/>", &cancel_sheet);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert!(parse_preview(&cancel_bytes, 10, Some(&cancel))
+            .unwrap_err()
+            .message
+            .contains("XLSX 解析已取消"));
+    }
+
+    #[test]
+    fn slice_validation_missing_sheets_empty_sheets_bounds_and_cell_ref_helpers() {
+        let sheet = r#"<worksheet><sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>2</v></c></row><row r="2"><c r="A2"><v>3</v></c><c r="B2"><v>4</v></c></row></sheetData></worksheet>"#;
+        let bytes = build_minimal_xlsx("<sst/>", sheet);
+
+        for args in [
+            (0usize, 1usize, 1usize, 1usize),
+            (2, 1, 1, 1),
+            (1, 1, 0, 1),
+            (1, 1, 2, 1),
+        ] {
+            let err = extract_sheet_slice(&bytes, 0, args.0, args.1, args.2, args.3, None).unwrap_err();
+            assert!(err.message.contains("XLSX 范围无效"));
+        }
+        assert!(extract_sheet_slice(&bytes, 5, 1, 1, 1, 1, None)
+            .unwrap_err()
+            .message
+            .contains("工作表序号超出范围"));
+        assert!(extract_sheet_slice(&bytes, 0, 5, 5, 1, 1, None)
+            .unwrap_err()
+            .message
+            .contains("所选范围超出工作表"));
+        assert!(extract_sheet_slice(&bytes, 0, 1, 1, 5, 5, None)
+            .unwrap_err()
+            .message
+            .contains("所选范围超出工作表"));
+
+        // Workbook references a worksheet XML file that is absent from the ZIP.
+        let missing_sheet = build_xlsx_entries(
+            basic_workbook(),
+            &rels_with_target("worksheets/missing.xml"),
+            None,
+            &[],
+        );
+        let preview = parse_preview(&missing_sheet, 10, None).unwrap();
+        assert!(preview.sheets.is_empty());
+        assert!(preview
+            .warnings
+            .iter()
+            .any(|w| w.contains("缺少对应 XML 内容")));
+        assert!(extract_sheet_slice(&missing_sheet, 0, 1, 1, 1, 1, None)
+            .unwrap_err()
+            .message
+            .contains("内容缺失"));
+
+        let empty_sheet = build_minimal_xlsx("<sst/>", "<worksheet><sheetData></sheetData></worksheet>");
+        assert!(extract_sheet_slice(&empty_sheet, 0, 1, 1, 1, 1, None)
+            .unwrap_err()
+            .message
+            .contains("没有可读数据"));
+
+        assert_eq!(col_letters_to_index("A"), Some(0));
+        assert_eq!(col_letters_to_index("Z"), Some(25));
+        assert_eq!(col_letters_to_index("AA"), Some(26));
+        assert_eq!(col_letters_to_index("A1"), Some(0));
+        assert_eq!(col_letters_to_index("1"), None);
+        assert_eq!(col_letters_to_index(""), None);
+        assert_eq!(col_letters_to_index("ZZZZZZZZZZZZZZ"), None);
+        assert_eq!(parse_cell_ref("A1"), (Some(0), Some(0)));
+        assert_eq!(parse_cell_ref("B12"), (Some(11), Some(1)));
+        assert_eq!(parse_cell_ref("12"), (Some(11), None));
+        assert_eq!(parse_cell_ref(""), (None, None));
+    }
+
+    #[test]
+    fn xlsx_caps_reject_oversized_shared_strings_and_cell_totals() {
+        let too_many_strings = format!(
+            "<sst>{}</sst>",
+            "<si></si>".repeat(MAX_XLSX_TOTAL_CELLS + 1)
+        );
+        let ss_bytes = build_minimal_xlsx(&too_many_strings, "<worksheet><sheetData/></worksheet>");
+        assert!(parse_preview(&ss_bytes, 10, None)
+            .unwrap_err()
+            .message
+            .contains("安全上限"));
+
+        let too_many_cells = format!(
+            "<worksheet><sheetData>{}</sheetData></worksheet>",
+            "<c r=\"A1\"></c>".repeat(MAX_XLSX_TOTAL_CELLS + 1)
+        );
+        let cell_bytes = build_minimal_xlsx("<sst/>", &too_many_cells);
+        assert!(parse_preview(&cell_bytes, 10, None)
+            .unwrap_err()
+            .message
+            .contains("安全上限"));
+    }
 }

@@ -666,3 +666,494 @@ pub async fn execute_python_with_paths(
         verified,
     }
 }
+
+#[cfg(test)]
+mod inline_tests {
+    use super::*;
+    use crate::contract::ComputeRunStatus;
+    use std::fs;
+    use std::path::PathBuf;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join("tmp")
+                .join(format!(
+                    "musecanvas-compute-{label}-{}",
+                    uuid::Uuid::now_v7()
+                ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[allow(unused_variables)]
+    fn write_script(dir: &Path, std_windows: &str, std_unix: &str) -> PathBuf {
+        #[cfg(windows)]
+        {
+            let path = dir.join("worker.cmd");
+            fs::write(&path, std_windows).unwrap();
+            path
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.join("worker.sh");
+            fs::write(&path, std_unix).unwrap();
+            let mut perms = fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&path, perms).unwrap();
+            path
+        }
+    }
+
+    fn response_worker(dir: &Path, response_json: &str) -> PathBuf {
+        fs::write(dir.join("response.json"), response_json).unwrap();
+        write_script(
+            dir,
+            "@echo off\r\ntype \"%~dp0response.json\"\r\n",
+            "#!/bin/sh\ncat \"$(dirname \"$0\")/response.json\"\n",
+        )
+    }
+
+    fn dual_stream_worker(dir: &Path, stdout_text: &str, stderr_text: &str) -> PathBuf {
+        fs::write(dir.join("stdout.txt"), stdout_text).unwrap();
+        fs::write(dir.join("stderr.txt"), stderr_text).unwrap();
+        write_script(
+            dir,
+            "@echo off\r\ntype \"%~dp0stdout.txt\"\r\ntype \"%~dp0stderr.txt\" 1>&2\r\n",
+            "#!/bin/sh\ncat \"$(dirname \"$0\")/stdout.txt\"\ncat \"$(dirname \"$0\")/stderr.txt\" >&2\n",
+        )
+    }
+
+    fn hanging_worker(dir: &Path) -> PathBuf {
+        write_script(
+            dir,
+            "@echo off\r\n:loop\r\ngoto loop\r\n",
+            "#!/bin/sh\n/bin/sleep 30\n",
+        )
+    }
+
+    fn paths_for(dir: &Path, worker_bin: PathBuf, with_cwasm: bool) -> ComputeRuntimePaths {
+        let wasm_path = dir.join("python.wasm");
+        if !wasm_path.exists() {
+            fs::write(&wasm_path, b"wasm-bytes").unwrap();
+        }
+        let lib_path = dir.join("lib");
+        fs::create_dir_all(&lib_path).unwrap();
+        if with_cwasm {
+            fs::write(dir.join("python.cwasm"), b"cwasm-bytes").unwrap();
+        }
+        ComputeRuntimePaths {
+            worker_bin,
+            wasm_path,
+            lib_path,
+        }
+    }
+
+    fn req(code: &str, input: Option<&str>, timeout_ms: Option<u64>) -> ComputeExecRequest {
+        ComputeExecRequest {
+            code: code.to_owned(),
+            input_data: input.map(str::to_owned),
+            input_label: Some("input.json".to_owned()),
+            timeout_ms,
+        }
+    }
+
+    fn success_response(structured: Option<&str>, truncated: bool, status: &str) -> String {
+        let structured_field = match structured {
+            Some(raw) => format!(",\"structuredResultJson\":{}", serde_json::to_string(raw).unwrap()),
+            None => String::new(),
+        };
+        format!(
+            "{{\"status\":\"{status}\",\"stdout\":\"done\",\"stderr\":\"\",\"durationMs\":5,\"truncated\":{truncated},\"runtimeVersion\":\"fake-1\"{structured_field}}}"
+        )
+    }
+
+    #[test]
+    fn execute_python_validates_request_bounds_and_reports_spawn_failures() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let cancel = CancellationToken::new();
+            let blank = execute_python(req("   ", None, None), cancel.clone()).await;
+            assert_eq!(blank.status, ComputeRunStatus::RuntimeError);
+            assert!(blank.stderr.contains("代码长度"));
+            assert!(!blank.verified);
+            assert!(blank.input_sha256.is_none());
+
+            let too_long = execute_python(
+                req(&"x".repeat(MAX_CODE_BYTES + 1), None, None),
+                cancel.clone(),
+            )
+            .await;
+            assert_eq!(too_long.status, ComputeRunStatus::RuntimeError);
+            assert!(too_long.stderr.contains("代码长度"));
+
+            let big_input = "y".repeat(MAX_INPUT_DATA_BYTES + 1);
+            let too_big = execute_python(
+                req("x = 1", Some(&big_input), None),
+                cancel.clone(),
+            )
+            .await;
+            assert_eq!(too_big.status, ComputeRunStatus::RuntimeError);
+            assert!(too_big.stderr.contains("inputData"));
+            assert!(too_big.input_sha256.is_some());
+
+            // Side-by-side cwasm skips precompile, then missing worker fails to spawn.
+            let dir = TempDir::new("spawn-fail");
+            let paths = paths_for(
+                dir.path(),
+                dir.path().join("missing-worker.exe"),
+                true,
+            );
+            let failed = execute_python_with_paths(
+                req("x = 1", Some("{\"a\":1}"), Some(1_000)),
+                paths,
+                cancel.clone(),
+            )
+            .await;
+            assert_eq!(failed.status, ComputeRunStatus::RuntimeError);
+            assert!(failed.stderr.contains("无法启动隔离计算进程"));
+            assert_eq!(failed.input_label.as_deref(), Some("input.json"));
+            let expected_sha = sha256_hex("{\"a\":1}");
+            assert_eq!(failed.input_sha256.as_deref(), Some(expected_sha.as_str()));
+            assert!(!failed.verified);
+
+            // Missing worker and wasm with no side-by-side cwasm exercises metadata failure.
+            let missing_dir = TempDir::new("missing-both");
+            let missing_paths = ComputeRuntimePaths {
+                worker_bin: missing_dir.path().join("nope.exe"),
+                wasm_path: missing_dir.path().join("nope.wasm"),
+                lib_path: missing_dir.path().join("lib"),
+            };
+            let missing = execute_python_with_paths(
+                req("x = 1", None, None),
+                missing_paths,
+                cancel,
+            )
+            .await;
+            assert_eq!(missing.status, ComputeRunStatus::RuntimeError);
+            assert!(missing.stderr.contains("无法启动隔离计算进程"));
+        });
+    }
+
+    #[test]
+    fn fake_worker_responses_cover_structured_truncated_overflow_and_parse_errors() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let cancel = CancellationToken::new();
+
+            // Valid structured result.
+            let ok_dir = TempDir::new("ok");
+            let ok_worker = response_worker(
+                ok_dir.path(),
+                &success_response(Some("{\"value\":42}"), false, "ok"),
+            );
+            let ok_paths = paths_for(ok_dir.path(), ok_worker, true);
+            let ok = execute_python_with_paths(
+                req("x = 1", Some("{}"), Some(2_000)),
+                ok_paths,
+                cancel.clone(),
+            )
+            .await;
+            assert_eq!(ok.status, ComputeRunStatus::Ok, "stderr: {}", ok.stderr);
+            assert!(ok.verified);
+            assert!(!ok.truncated);
+            assert_eq!(ok.stdout, "done");
+            assert_eq!(ok.runtime_version, "fake-1");
+            assert!(ok.duration_ms >= 5);
+            assert_eq!(ok.structured_result, Some(serde_json::json!({"value": 42})));
+
+            // Worker reports truncated even with Ok status -> OutputLimit.
+            let trunc_dir = TempDir::new("trunc");
+            let trunc_worker =
+                response_worker(trunc_dir.path(), &success_response(None, true, "ok"));
+            let trunc_paths = paths_for(trunc_dir.path(), trunc_worker, true);
+            let trunc = execute_python_with_paths(
+                req("x = 1", None, None),
+                trunc_paths,
+                cancel.clone(),
+            )
+            .await;
+            assert_eq!(trunc.status, ComputeRunStatus::OutputLimit);
+            assert!(trunc.truncated);
+            assert!(!trunc.verified);
+
+            // Non-Ok worker status with valid structured JSON remains RuntimeError.
+            let err_status_dir = TempDir::new("err-status");
+            let err_status_worker = response_worker(
+                err_status_dir.path(),
+                &success_response(Some("[1,2]"), false, "runtimeError"),
+            );
+            let err_status_paths = paths_for(err_status_dir.path(), err_status_worker, true);
+            let err_status = execute_python_with_paths(
+                req("x = 1", None, None),
+                err_status_paths,
+                cancel.clone(),
+            )
+            .await;
+            assert_eq!(err_status.status, ComputeRunStatus::RuntimeError);
+            assert_eq!(err_status.structured_result, Some(serde_json::json!([1, 2])));
+            assert!(!err_status.verified);
+
+            // Invalid structured JSON is rejected and appended to existing stderr.
+            let bad_struct_dir = TempDir::new("bad-struct");
+            let bad_struct_worker = response_worker(
+                bad_struct_dir.path(),
+                &success_response(Some("{\"a\":NaN}"), false, "ok"),
+            );
+            let bad_struct_paths = paths_for(bad_struct_dir.path(), bad_struct_worker, true);
+            let bad_struct = execute_python_with_paths(
+                req("x = 1", None, None),
+                bad_struct_paths,
+                cancel.clone(),
+            )
+            .await;
+            assert_eq!(bad_struct.status, ComputeRunStatus::RuntimeError);
+            assert!(bad_struct.stderr.contains("结构化结果校验失败"));
+            assert!(bad_struct.structured_result.is_none());
+
+            // Parse failure with empty stderr uses the serde error message.
+            let invalid_empty_dir = TempDir::new("invalid-empty");
+            let invalid_empty_worker =
+                dual_stream_worker(invalid_empty_dir.path(), "not json", "");
+            let invalid_empty_paths = paths_for(invalid_empty_dir.path(), invalid_empty_worker, true);
+            let invalid_empty = execute_python_with_paths(
+                req("x = 1", None, None),
+                invalid_empty_paths,
+                cancel.clone(),
+            )
+            .await;
+            assert_eq!(invalid_empty.status, ComputeRunStatus::RuntimeError);
+            assert!(invalid_empty.stderr.contains("worker 响应解析失败"));
+
+            // Parse failure with worker stderr prefers stderr content.
+            let invalid_err_dir = TempDir::new("invalid-err");
+            let invalid_err_worker =
+                dual_stream_worker(invalid_err_dir.path(), "not json", "engine exploded");
+            let invalid_err_paths = paths_for(invalid_err_dir.path(), invalid_err_worker, true);
+            let invalid_err = execute_python_with_paths(
+                req("x = 1", None, None),
+                invalid_err_paths,
+                cancel.clone(),
+            )
+            .await;
+            assert_eq!(invalid_err.status, ComputeRunStatus::RuntimeError);
+            assert_eq!(invalid_err.stderr, "engine exploded");
+
+            // Oversized stdout is bounded and classified as OutputLimit.
+            let overflow_dir = TempDir::new("stdout-overflow");
+            let overflow_worker = dual_stream_worker(
+                overflow_dir.path(),
+                &"A".repeat(MAX_WORKER_RESPONSE_BYTES + 4096),
+                "",
+            );
+            let overflow_paths = paths_for(overflow_dir.path(), overflow_worker, true);
+            let overflow = execute_python_with_paths(
+                req("x = 1", None, None),
+                overflow_paths,
+                cancel.clone(),
+            )
+            .await;
+            assert_eq!(overflow.status, ComputeRunStatus::OutputLimit);
+            assert!(overflow.truncated);
+            assert!(!overflow.verified);
+            assert!(overflow.stdout.is_empty());
+            assert!(overflow.stderr.contains("worker 响应超出大小上限"));
+
+            // Oversized stderr marks an otherwise-ok response truncated -> OutputLimit.
+            let stderr_dir = TempDir::new("stderr-overflow");
+            fs::write(stderr_dir.path().join("stderr.txt"), "E".repeat(MAX_STDERR_BYTES + 4096))
+                .unwrap();
+            fs::write(
+                stderr_dir.path().join("stdout.txt"),
+                success_response(None, false, "ok"),
+            )
+            .unwrap();
+            let stderr_worker = write_script(
+                stderr_dir.path(),
+                "@echo off\r\ntype \"%~dp0stdout.txt\"\r\ntype \"%~dp0stderr.txt\" 1>&2\r\n",
+                "#!/bin/sh\ncat \"$(dirname \"$0\")/stdout.txt\"\ncat \"$(dirname \"$0\")/stderr.txt\" >&2\n",
+            );
+            let stderr_paths = paths_for(stderr_dir.path(), stderr_worker, true);
+            let stderr_overflow = execute_python_with_paths(
+                req("x = 1", None, None),
+                stderr_paths,
+                cancel,
+            )
+            .await;
+            assert_eq!(stderr_overflow.status, ComputeRunStatus::OutputLimit);
+            assert!(stderr_overflow.truncated);
+            assert!(!stderr_overflow.verified);
+            assert!(stderr_overflow.stderr.len() <= MAX_STDERR_BYTES);
+        });
+    }
+
+    #[test]
+    fn execute_python_with_paths_honors_cancel_and_timeout() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let hang_dir = TempDir::new("cancel");
+            let hang_worker = hanging_worker(hang_dir.path());
+            let hang_paths = paths_for(hang_dir.path(), hang_worker, true);
+            let cancelled_token = CancellationToken::new();
+            cancelled_token.cancel();
+            let cancelled = execute_python_with_paths(
+                req("while True: pass", None, Some(500)),
+                hang_paths,
+                cancelled_token,
+            )
+            .await;
+            assert_eq!(cancelled.status, ComputeRunStatus::Cancelled);
+            assert!(!cancelled.verified);
+            assert!(cancelled.stderr.contains("计算已取消"));
+
+            let timeout_dir = TempDir::new("timeout");
+            let timeout_worker = hanging_worker(timeout_dir.path());
+            let timeout_paths = paths_for(timeout_dir.path(), timeout_worker, true);
+            let timed_out = execute_python_with_paths(
+                req("while True: pass", None, Some(500)),
+                timeout_paths,
+                CancellationToken::new(),
+            )
+            .await;
+            assert_eq!(timed_out.status, ComputeRunStatus::Timeout);
+            assert!(!timed_out.verified);
+            assert!(timed_out.stderr.contains("计算超时"));
+        });
+    }
+
+    #[test]
+    fn set_runtime_dirs_and_precompile_cwasm_paths() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            set_resource_dir(manifest.clone());
+            let cache_dir = TempDir::new("cache");
+            set_cache_dir(cache_dir.path().to_path_buf());
+
+            // Precompile path: no side-by-side .cwasm, fake worker implements --precompile.
+            let pre_dir = TempDir::new("precompile");
+            fs::write(
+                pre_dir.path().join("response.json"),
+                success_response(None, false, "ok"),
+            )
+            .unwrap();
+            let pre_worker = write_script(
+                pre_dir.path(),
+                "@echo off\r\nif \"%~1\"==\"--precompile\" (\r\n  echo x> \"%~3\"\r\n  exit /b 0\r\n)\r\ntype \"%~dp0response.json\"\r\n",
+                "#!/bin/sh\nif [ \"$1\" = \"--precompile\" ]; then\n  echo x > \"$3\"\n  exit 0\nfi\ncat \"$(dirname \"$0\")/response.json\"\n",
+            );
+            let wasm_path = pre_dir.path().join("python.wasm");
+            fs::write(&wasm_path, b"wasm-precompile").unwrap();
+            let lib_path = pre_dir.path().join("lib");
+            fs::create_dir_all(&lib_path).unwrap();
+            let pre_paths = ComputeRuntimePaths {
+                worker_bin: pre_worker,
+                wasm_path: wasm_path.clone(),
+                lib_path: lib_path.clone(),
+            };
+            let first = execute_python_with_paths(
+                req("x = 1", None, Some(2_000)),
+                pre_paths.clone(),
+                CancellationToken::new(),
+            )
+            .await;
+            assert_eq!(first.status, ComputeRunStatus::Ok, "stderr: {}", first.stderr);
+            assert!(first.verified);
+            let cached: Vec<_> = fs::read_dir(cache_dir.path())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .collect();
+            assert!(!cached.is_empty(), "precompiled cwasm must be cached");
+
+            // Second call hits the cache file early without invoking --precompile.
+            let second = execute_python_with_paths(
+                req("x = 2", None, None),
+                pre_paths,
+                CancellationToken::new(),
+            )
+            .await;
+            assert_eq!(second.status, ComputeRunStatus::Ok, "stderr: {}", second.stderr);
+
+            // Existing worker but missing wasm -> resolve returns None and worker still runs.
+            let missing_wasm_dir = TempDir::new("missing-wasm");
+            let missing_wasm_worker = response_worker(
+                missing_wasm_dir.path(),
+                &success_response(None, false, "ok"),
+            );
+            let missing_wasm_paths = ComputeRuntimePaths {
+                worker_bin: missing_wasm_worker,
+                wasm_path: missing_wasm_dir.path().join("absent.wasm"),
+                lib_path: missing_wasm_dir.path().join("lib"),
+            };
+            let missing_wasm = execute_python_with_paths(
+                req("x = 1", None, None),
+                missing_wasm_paths,
+                CancellationToken::new(),
+            )
+            .await;
+            assert_eq!(
+                missing_wasm.status,
+                ComputeRunStatus::Ok,
+                "stderr: {}",
+                missing_wasm.stderr
+            );
+
+            // Failing precompile status is tolerated; worker then returns empty stdout.
+            let fail_dir = TempDir::new("fail-precompile");
+            fs::write(fail_dir.path().join("python.wasm"), b"wasm-fail").unwrap();
+            let fail_worker = write_script(
+                fail_dir.path(),
+                "@echo off\r\nexit /b 1\r\n",
+                "#!/bin/sh\nexit 1\n",
+            );
+            let fail_paths = ComputeRuntimePaths {
+                worker_bin: fail_worker,
+                wasm_path: fail_dir.path().join("python.wasm"),
+                lib_path: fail_dir.path().join("lib"),
+            };
+            let failed = execute_python_with_paths(
+                req("x = 1", None, None),
+                fail_paths,
+                CancellationToken::new(),
+            )
+            .await;
+            assert_eq!(failed.status, ComputeRunStatus::RuntimeError);
+            assert!(failed.stderr.contains("worker 响应解析失败"));
+        });
+    }
+
+    #[test]
+    fn platform_status_and_wasm_root_candidates_cover_optional_inputs() {
+        let status = platform_compute_status();
+        assert_eq!(status.platform, std::env::consts::OS);
+        let manifest = Path::new("/manifest");
+        let none = wasm_root_candidates(None, None, manifest);
+        assert_eq!(none, vec![manifest.join(DEV_WASM_REL_DIR)]);
+        let with_exe = wasm_root_candidates(None, Some(Path::new("/exe-dir")), manifest);
+        assert!(with_exe.contains(&PathBuf::from("/exe-dir").join(DEV_WASM_REL_DIR)));
+        let root_exe = wasm_root_candidates(None, Some(Path::new("/")), manifest);
+        assert!(root_exe.contains(&manifest.join(DEV_WASM_REL_DIR)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_job_object_rejects_invalid_pid() {
+        let job = win_job::KillOnCloseJob::new().unwrap();
+        assert!(!job.assign_pid(0));
+        job.terminate();
+    }
+}

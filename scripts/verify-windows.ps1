@@ -84,7 +84,7 @@ if (-not $SkipFrontendChecks) {
     if ($LASTEXITCODE -eq 0) { Add-Check 'Frontend:typecheck' 'PASS' 'strict tsc clean' }
     else { Add-Check 'Frontend:typecheck' 'FAIL' "exit $LASTEXITCODE" }
 
-    & bun test
+    & bun test --isolate
     if ($LASTEXITCODE -eq 0) { Add-Check 'Frontend:test' 'PASS' 'bun test passed' }
     else { Add-Check 'Frontend:test' 'FAIL' "exit $LASTEXITCODE" }
 

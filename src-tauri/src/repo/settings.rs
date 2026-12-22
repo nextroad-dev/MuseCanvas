@@ -483,4 +483,262 @@ mod tests {
         assert_eq!(empty.web_search_mode, WebSearchMode::Model);
         assert!(!empty.artifact_partial_migration_notice);
     }
+
+    #[test]
+    fn runtime_preferences_parse_trimmed_and_fallback_values() {
+        let conn = test_conn();
+        set(&conn, KEY_DEFAULT_MODEL_ID, "  model-1  ").unwrap();
+        set(&conn, KEY_DEFAULT_SEARCH_PROVIDER_ID, "  sp-1  ").unwrap();
+        set(&conn, KEY_REASONING_SUMMARY_MODE, "detailed").unwrap();
+        set(&conn, KEY_TOOLS_ENABLED, "false").unwrap();
+        set(&conn, KEY_STYLE_PROFILE, "{invalid").unwrap();
+
+        // Legacy fallback when mode key is absent and web search was disabled.
+        delete(&conn, KEY_WEB_SEARCH_MODE).unwrap();
+        set(&conn, KEY_WEB_SEARCH_ENABLED, "false").unwrap();
+        let prefs = get_runtime_preferences(&conn).unwrap();
+        assert_eq!(prefs.default_model_id.as_deref(), Some("model-1"));
+        assert_eq!(prefs.default_search_provider_id.as_deref(), Some("sp-1"));
+        assert_eq!(prefs.reasoning_summary_mode, ReasoningSummaryMode::Detailed);
+        assert!(!prefs.tools_enabled);
+        assert_eq!(prefs.web_search_mode, WebSearchMode::Off);
+        assert!(!prefs.web_search_enabled);
+        assert_eq!(prefs.style_profile, StyleProfile::default());
+
+        // Invalid stored mode value falls back to concise reasoning summary.
+        set(&conn, KEY_REASONING_SUMMARY_MODE, "not-a-mode").unwrap();
+        set(&conn, KEY_STYLE_PROFILE, "{}").unwrap();
+        let prefs = get_runtime_preferences(&conn).unwrap();
+        assert_eq!(prefs.reasoning_summary_mode, ReasoningSummaryMode::Concise);
+    }
+
+    #[test]
+    fn update_runtime_preferences_validation_clears_and_references() {
+        use crate::contract::{SearchProviderKind, StyleConfig};
+        use crate::repo::{model, provider, search};
+
+        let conn = test_conn();
+
+        let long = "a".repeat(MAX_INSTRUCTIONS_CHARS + 1);
+        let err = update_runtime_preferences(
+            &conn,
+            &RuntimePreferencesPatch {
+                global_instructions: Some(long),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+
+        let out_of_range = update_runtime_preferences(
+            &conn,
+            &RuntimePreferencesPatch {
+                context_budget_tokens: Some(100),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(out_of_range.kind, ErrorKind::Invalid);
+        let with_budget = update_runtime_preferences(
+            &conn,
+            &RuntimePreferencesPatch {
+                context_budget_tokens: Some(32_000),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(with_budget.context_budget_tokens, Some(32_000));
+        let cleared_budget = update_runtime_preferences(
+            &conn,
+            &RuntimePreferencesPatch {
+                clear_context_budget: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cleared_budget.context_budget_tokens, None);
+
+        let prov = provider::create(&conn, &provider::sample("p")).unwrap();
+        let mdl = model::add(&conn, &prov.id, "gpt-test", "GPT Test").unwrap();
+        let with_model = update_runtime_preferences(
+            &conn,
+            &RuntimePreferencesPatch {
+                default_model_id: Some(format!("  {}  ", mdl.id)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(with_model.default_model_id.as_deref(), Some(mdl.id.as_str()));
+        let cleared_model = update_runtime_preferences(
+            &conn,
+            &RuntimePreferencesPatch {
+                clear_default_model: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cleared_model.default_model_id, None);
+        let blank_model = update_runtime_preferences(
+            &conn,
+            &RuntimePreferencesPatch {
+                default_model_id: Some("   ".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(blank_model.default_model_id, None);
+        assert_eq!(
+            update_runtime_preferences(
+                &conn,
+                &RuntimePreferencesPatch {
+                    default_model_id: Some("missing-model".into()),
+                    ..Default::default()
+                }
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::NotFound
+        );
+
+        let sp = search::create(&conn, SearchProviderKind::Tavily, "Tavily").unwrap();
+        let with_search = update_runtime_preferences(
+            &conn,
+            &RuntimePreferencesPatch {
+                default_search_provider_id: Some(format!("  {}  ", sp.id)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            with_search.default_search_provider_id.as_deref(),
+            Some(sp.id.as_str())
+        );
+        let cleared_search = update_runtime_preferences(
+            &conn,
+            &RuntimePreferencesPatch {
+                clear_default_search_provider: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cleared_search.default_search_provider_id, None);
+        let blank_search = update_runtime_preferences(
+            &conn,
+            &RuntimePreferencesPatch {
+                default_search_provider_id: Some("  ".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(blank_search.default_search_provider_id, None);
+        assert_eq!(
+            update_runtime_preferences(
+                &conn,
+                &RuntimePreferencesPatch {
+                    default_search_provider_id: Some("missing-search".into()),
+                    ..Default::default()
+                }
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::NotFound
+        );
+
+        let detailed = update_runtime_preferences(
+            &conn,
+            &RuntimePreferencesPatch {
+                reasoning_summary_mode: Some(ReasoningSummaryMode::Detailed),
+                tools_enabled: Some(false),
+                global_instructions: Some("Be precise".into()),
+                style_profile: Some(StyleProfile {
+                    active_pack_id: None,
+                    config: StyleConfig {
+                        extra_note: "  concise bullets  ".into(),
+                        ..Default::default()
+                    },
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(detailed.reasoning_summary_mode, ReasoningSummaryMode::Detailed);
+        assert!(!detailed.tools_enabled);
+        assert_eq!(detailed.global_instructions, "Be precise");
+        assert_eq!(detailed.style_profile.config.extra_note, "concise bullets");
+    }
+
+    #[test]
+    fn web_search_patch_modes_and_legacy_allowed_tools_inference() {
+        let conn = test_conn();
+
+        let off = update_runtime_preferences(
+            &conn,
+            &RuntimePreferencesPatch {
+                web_search_enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(off.web_search_mode, WebSearchMode::Off);
+        assert!(!off.web_search_enabled);
+        assert!(!off.allowed_tools.iter().any(|t| t == "web.search"));
+
+        // Enabling without web.search in allowed tools upgrades to Manual.
+        let manual = update_runtime_preferences(
+            &conn,
+            &RuntimePreferencesPatch {
+                web_search_enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(manual.web_search_mode, WebSearchMode::Manual);
+        assert!(!manual.allowed_tools.iter().any(|t| t == "web.search"));
+
+        // Malformed allowed tools JSON falls back to an empty list -> Manual.
+        set(&conn, KEY_ALLOWED_TOOLS, "{not-json").unwrap();
+        let manual_again = update_runtime_preferences(
+            &conn,
+            &RuntimePreferencesPatch {
+                web_search_enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(manual_again.web_search_mode, WebSearchMode::Manual);
+
+        // When allowed tools already include web.search, legacy enable maps back to Model.
+        set(&conn, KEY_ALLOWED_TOOLS, r#"["web.search"]"#).unwrap();
+        let model = update_runtime_preferences(
+            &conn,
+            &RuntimePreferencesPatch {
+                web_search_enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(model.web_search_mode, WebSearchMode::Model);
+        assert!(model.allowed_tools.iter().any(|t| t == "web.search"));
+
+        let mode_off = update_runtime_preferences(
+            &conn,
+            &RuntimePreferencesPatch {
+                web_search_mode: Some(WebSearchMode::Off),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(mode_off.web_search_mode, WebSearchMode::Off);
+
+        let mode_on = update_runtime_preferences(
+            &conn,
+            &RuntimePreferencesPatch {
+                web_search_mode: Some(WebSearchMode::Model),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(mode_on.web_search_mode, WebSearchMode::Model);
+        assert!(mode_on.allowed_tools.iter().any(|t| t == "web.search"));
+    }
 }

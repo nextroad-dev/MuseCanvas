@@ -585,4 +585,549 @@ mod tests {
         assert_eq!(fetch_notices[0].id, paid.id);
         assert!(fetch_notices[0].name.contains("Firecrawl Work"));
     }
+
+    use crate::backup::archive::{write_zip_archive, ArchiveSource};
+    use crate::backup::manifest::{
+        file_protection_note, sha256_bytes, BACKUP_FORMAT_VERSION, EXCLUDED_CATEGORIES,
+    };
+    use crate::contract::{BackupFileEntry, BackupManifest, AuthMode, NewProvider, Protocol};
+    use serde_json::json;
+
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("mc-restore-{label}-{}", uuid::Uuid::now_v7()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn manifest_bytes(schema_version: i64, files: Vec<BackupFileEntry>) -> Vec<u8> {
+        serde_json::to_vec(&BackupManifest {
+            format_version: BACKUP_FORMAT_VERSION,
+            app_version: "0.0.2".into(),
+            schema_version,
+            created_at: 1,
+            includes_private_history: true,
+            file_protection_note: file_protection_note(),
+            excluded_categories: EXCLUDED_CATEGORIES.iter().map(|s| (*s).to_owned()).collect(),
+            counts: Default::default(),
+            files,
+        })
+        .unwrap()
+    }
+
+    fn file_entry(rel: &str, bytes: &[u8]) -> BackupFileEntry {
+        BackupFileEntry {
+            relative_path: rel.into(),
+            sha256: sha256_bytes(bytes),
+            size_bytes: bytes.len() as u64,
+        }
+    }
+
+    fn zip_with(dir: &std::path::Path, label: &str, entries: Vec<(&str, Vec<u8>)>) -> std::path::PathBuf {
+        let path = dir.join(format!("{label}-{}.zip", uuid::Uuid::now_v7()));
+        let mut map = std::collections::BTreeMap::new();
+        for (name, bytes) in entries {
+            map.insert(name.to_owned(), ArchiveSource::Bytes(bytes));
+        }
+        write_zip_archive(&path, &map, ArchiveLimits::default()).unwrap();
+        path
+    }
+
+    fn valid_db_bytes(dir: &std::path::Path) -> Vec<u8> {
+        let path = dir.join(format!("db-{}.sqlite", uuid::Uuid::now_v7()));
+        let conn = db::open(&path).unwrap();
+        drop(conn);
+        fs::read(&path).unwrap()
+    }
+
+    #[test]
+    fn sqlite_header_and_reconfigure_notices_cover_all_provider_kinds() {
+        let root = temp_dir("header");
+        let missing = root.join("missing");
+        assert!(check_sqlite_header(&missing).is_err());
+        let short = root.join("short");
+        fs::write(&short, b"SQLite").unwrap();
+        assert!(check_sqlite_header(&short).is_err());
+        let wrong = root.join("wrong");
+        fs::write(&wrong, [0u8; 16]).unwrap();
+        assert!(check_sqlite_header(&wrong).is_err());
+        let ok = root.join("ok");
+        fs::write(&ok, SQLITE_MAGIC).unwrap();
+        check_sqlite_header(&ok).unwrap();
+
+        let conn = repo::test_conn();
+        let api = repo::provider::create(&conn, &repo::provider::sample("API")).unwrap();
+        let oauth = repo::provider::create(
+            &conn,
+            &NewProvider {
+                name: "OAuth".into(),
+                protocol: Protocol::OpenAiResponses,
+                base_url: "https://chatgpt.com/backend-api/codex".into(),
+                preset_id: Some("openai-codex".into()),
+                api_key: None,
+                auth_mode: Some(AuthMode::CodexOAuth),
+            },
+        )
+        .unwrap();
+        let _ = api;
+        let _ = oauth;
+        let _ = repo::search::create(&conn, crate::contract::SearchProviderKind::Tavily, "TV")
+            .unwrap();
+        let _ = repo::fetch::create(
+            &conn,
+            &FetchProviderCreateInput {
+                kind: FetchProviderKind::Firecrawl,
+                name: "FC".into(),
+                api_key: None,
+                base_url: None,
+                account_id: None,
+                auth_optional: false,
+                add_to_pipeline: false,
+            },
+        )
+        .unwrap();
+        let _ = repo::fetch::create(
+            &conn,
+            &FetchProviderCreateInput {
+                kind: FetchProviderKind::Jina,
+                name: "Jina".into(),
+                api_key: None,
+                base_url: None,
+                account_id: None,
+                auth_optional: true,
+                add_to_pipeline: false,
+            },
+        )
+        .unwrap();
+        repo::settings::set(
+            &conn,
+            "mcp.servers.v1",
+            &json!([
+                {"config": {"id": "s1", "name": "S1"}},
+                {"config": {}},
+                {"unexpected": true}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let notices = collect_reconfigure_notices(&conn).unwrap();
+        assert_eq!(
+            notices
+                .iter()
+                .filter(|n| n.kind == BackupReconfigureKind::ModelProvider)
+                .count(),
+            2
+        );
+        assert!(notices
+            .iter()
+            .any(|n| n.kind == BackupReconfigureKind::ModelProvider
+                && n.message.contains("OAuth")));
+        assert!(notices
+            .iter()
+            .any(|n| n.kind == BackupReconfigureKind::SearchProvider));
+        assert_eq!(
+            notices
+                .iter()
+                .filter(|n| n.kind == BackupReconfigureKind::FetchProvider)
+                .count(),
+            1
+        );
+        let mcp_notices: Vec<_> = notices
+            .iter()
+            .filter(|n| n.kind == BackupReconfigureKind::McpServer)
+            .collect();
+        assert_eq!(mcp_notices.len(), 3);
+        assert!(mcp_notices.iter().any(|n| n.name == "MCP 服务" && n.id.is_empty()));
+
+        // Malformed MCP JSON is ignored without dropping provider notices.
+        repo::settings::set(&conn, "mcp.servers.v1", "not-json").unwrap();
+        let without_mcp: Vec<_> = collect_reconfigure_notices(&conn)
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.kind == BackupReconfigureKind::McpServer)
+            .collect();
+        assert!(without_mcp.is_empty());
+
+        // Legacy schema with providers lacking auth_mode falls back to api-key.
+        let legacy = Connection::open_in_memory().unwrap();
+        legacy
+            .execute_batch(
+                "CREATE TABLE providers (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER);
+                 INSERT INTO providers VALUES ('old', 'Legacy', 1);",
+            )
+            .unwrap();
+        let legacy_notices = collect_reconfigure_notices(&legacy).unwrap();
+        assert_eq!(legacy_notices.len(), 1);
+        assert!(legacy_notices[0].message.contains("API Key"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_referenced_files_covers_artifacts_assets_and_legacy_schema() {
+        let root = temp_dir("verify");
+        let stage = root.join("stage");
+        fs::create_dir_all(stage.join("artifacts")).unwrap();
+        fs::create_dir_all(stage.join("assets")).unwrap();
+        fs::write(stage.join("artifacts/ok.md"), b"artifact-ok").unwrap();
+        fs::write(stage.join("artifacts/bad.md"), b"artifact-bad").unwrap();
+        fs::write(stage.join("assets/ok.txt"), b"asset-ok").unwrap();
+        fs::write(stage.join("assets/bad.txt"), b"asset-bad").unwrap();
+
+        let conn_with_artifact = || {
+            let conn = repo::test_conn();
+            let conv = repo::conversation::create(&conn, "c").unwrap();
+            let doc = repo::artifact::create(
+                &conn,
+                &stage,
+                &conv.id,
+                crate::contract::ArtifactType::Markdown,
+                "t",
+                "inline",
+                None,
+                "user",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            (conn, doc.version_id)
+        };
+        let set_artifact = |conn: &Connection, version: &str, rel: &str, sha: &str| {
+            conn.execute(
+                "UPDATE artifact_versions SET content = NULL, file_path = ?1, sha256 = ?2 WHERE id = ?3",
+                rusqlite::params![rel, sha, version],
+            )
+            .unwrap();
+        };
+
+        let (conn, version) = conn_with_artifact();
+        set_artifact(&conn, &version, "artifacts/ok.md", &sha256_bytes(b"artifact-ok"));
+        assert!(verify_referenced_files(&conn, &stage).unwrap().is_empty());
+
+        let cases = [
+            ("elsewhere/a.md", "outside artifacts", Some("artifact-ok")),
+            ("artifacts/missing.md", "missing referenced artifact", None),
+            ("artifacts/bad.md", "hash mismatch", Some("artifact-ok")),
+        ];
+        for (rel, needle, _) in cases {
+            let (conn, version) = conn_with_artifact();
+            set_artifact(&conn, &version, rel, &sha256_bytes(b"artifact-ok"));
+            let err = verify_referenced_files(&conn, &stage).unwrap_err();
+            assert!(err.message.contains(needle), "rel {rel} err {}", err.message);
+        }
+        // Hash matches empty expected => skipped hash check; valid file still accepted.
+        let (conn, version) = conn_with_artifact();
+        set_artifact(&conn, &version, "artifacts/ok.md", "");
+        assert!(verify_referenced_files(&conn, &stage).unwrap().is_empty());
+
+        let (conn, version) = conn_with_artifact();
+        set_artifact(&conn, &version, "artifacts/ok.md", &sha256_bytes(b"artifact-ok"));
+        let insert_asset = |conn: &Connection, id: &str, rel: &str, sha: &str, confirmed: i64| {
+            conn.execute(
+                "INSERT INTO assets (id, sha256, original_name, kind, mime, size_bytes, relative_path, parse_status, confirmed, created_at, updated_at)
+                 VALUES (?1, ?2, 'n', 'text', 'text/plain', 1, ?3, 'parsed', ?4, 1, 1)",
+                rusqlite::params![id, sha, rel, confirmed],
+            )
+            .unwrap();
+        };
+        insert_asset(&conn, "a1", "elsewhere/a.txt", "x1", 1);
+        assert!(verify_referenced_files(&conn, &stage).unwrap_err().message.contains("outside assets"));
+        conn.execute("DELETE FROM assets WHERE id = 'a1'", []).unwrap();
+        insert_asset(&conn, "a2", "assets/missing.txt", "x2", 1);
+        assert!(verify_referenced_files(&conn, &stage).unwrap_err().message.contains("missing referenced asset"));
+        conn.execute("DELETE FROM assets WHERE id = 'a2'", []).unwrap();
+        insert_asset(&conn, "a3", "assets/missing.txt", "x3", 0);
+        let warnings = verify_referenced_files(&conn, &stage).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("已跳过"));
+        conn.execute("DELETE FROM assets WHERE id = 'a3'", []).unwrap();
+        insert_asset(&conn, "a4", "assets/bad.txt", &sha256_bytes(b"asset-ok"), 1);
+        assert!(verify_referenced_files(&conn, &stage).unwrap_err().message.contains("hash mismatch"));
+        conn.execute("DELETE FROM assets WHERE id = 'a4'", []).unwrap();
+        insert_asset(&conn, "a5", "assets/ok.txt", &sha256_bytes(b"asset-ok"), 1);
+        assert!(verify_referenced_files(&conn, &stage).unwrap().is_empty());
+
+        // Legacy assets table without `confirmed` column uses literal 1.
+        let legacy = Connection::open_in_memory().unwrap();
+        legacy
+            .execute_batch(&format!(
+                "CREATE TABLE assets (relative_path TEXT, sha256 TEXT);
+                 INSERT INTO assets VALUES ('assets/ok.txt', '{}');",
+                sha256_bytes(b"asset-ok")
+            ))
+            .unwrap();
+        assert!(verify_referenced_files(&legacy, &stage).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage_validation_rejects_manifest_listing_and_schema_mismatch() {
+        let root = temp_dir("stage");
+        let db_bytes = valid_db_bytes(&root);
+
+        // Missing manifest.
+        let no_manifest = zip_with(&root, "no-manifest", vec![(DB_ENTRY_PATH, db_bytes.clone())]);
+        assert!(inspect_backup(&no_manifest, 100, ArchiveLimits::default())
+            .unwrap_err()
+            .message
+            .contains("missing manifest.json"));
+
+        // Invalid manifest JSON.
+        let bad_json = zip_with(
+            &root,
+            "bad-json",
+            vec![
+                (MANIFEST_ENTRY_PATH, b"{not json".to_vec()),
+                (DB_ENTRY_PATH, db_bytes.clone()),
+            ],
+        );
+        assert!(inspect_backup(&bad_json, 100, ArchiveLimits::default())
+            .unwrap_err()
+            .message
+            .contains("invalid backup manifest JSON"));
+
+        // Missing listed file.
+        let manifest = manifest_bytes(1, vec![file_entry(DB_ENTRY_PATH, &db_bytes), file_entry("artifacts/missing.md", b"x")]);
+        let missing_listed = zip_with(
+            &root,
+            "missing-listed",
+            vec![
+                (MANIFEST_ENTRY_PATH, manifest),
+                (DB_ENTRY_PATH, db_bytes.clone()),
+            ],
+        );
+        assert!(inspect_backup(&missing_listed, 100, ArchiveLimits::default())
+            .unwrap_err()
+            .message
+            .contains("missing listed file"));
+
+        // Size mismatch and hash mismatch.
+        let mut wrong_size = file_entry(DB_ENTRY_PATH, &db_bytes);
+        wrong_size.size_bytes += 1;
+        let size_zip = zip_with(
+            &root,
+            "size",
+            vec![
+                (MANIFEST_ENTRY_PATH, manifest_bytes(1, vec![wrong_size])),
+                (DB_ENTRY_PATH, db_bytes.clone()),
+            ],
+        );
+        assert!(inspect_backup(&size_zip, 100, ArchiveLimits::default())
+            .unwrap_err()
+            .message
+            .contains("size mismatch"));
+        let mut wrong_hash = file_entry(DB_ENTRY_PATH, &db_bytes);
+        wrong_hash.sha256 = "a".repeat(64);
+        let hash_zip = zip_with(
+            &root,
+            "hash",
+            vec![
+                (MANIFEST_ENTRY_PATH, manifest_bytes(1, vec![wrong_hash])),
+                (DB_ENTRY_PATH, db_bytes.clone()),
+            ],
+        );
+        assert!(inspect_backup(&hash_zip, 100, ArchiveLimits::default())
+            .unwrap_err()
+            .message
+            .contains("SHA-256 mismatch"));
+
+        // Unlisted extra file.
+        let extra_zip = zip_with(
+            &root,
+            "extra",
+            vec![
+                (MANIFEST_ENTRY_PATH, manifest_bytes(1, vec![file_entry(DB_ENTRY_PATH, &db_bytes)])),
+                (DB_ENTRY_PATH, db_bytes.clone()),
+                ("artifacts/extra.md", b"extra".to_vec()),
+            ],
+        );
+        assert!(inspect_backup(&extra_zip, 100, ArchiveLimits::default())
+            .unwrap_err()
+            .message
+            .contains("unlisted file"));
+
+        // Invalid SQLite header inside listed db file.
+        let fake_db = b"not a sqlite file at all".to_vec();
+        let bad_db_zip = zip_with(
+            &root,
+            "bad-db",
+            vec![
+                (MANIFEST_ENTRY_PATH, manifest_bytes(1, vec![file_entry(DB_ENTRY_PATH, &fake_db)])),
+                (DB_ENTRY_PATH, fake_db),
+            ],
+        );
+        assert!(inspect_backup(&bad_db_zip, 100, ArchiveLimits::default())
+            .unwrap_err()
+            .message
+            .contains("not valid SQLite"));
+
+        // Schema version mismatch between manifest and DB.
+        let db_path = root.join("zero-version.sqlite");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch("CREATE TABLE t (x);").unwrap();
+        }
+        let zero_db = fs::read(&db_path).unwrap();
+        let schema_zip = zip_with(
+            &root,
+            "schema",
+            vec![
+                (MANIFEST_ENTRY_PATH, manifest_bytes(1, vec![file_entry(DB_ENTRY_PATH, &zero_db)])),
+                (DB_ENTRY_PATH, zero_db),
+            ],
+        );
+        assert!(inspect_backup(&schema_zip, 100, ArchiveLimits::default())
+            .unwrap_err()
+            .message
+            .contains("schema version mismatch"));
+
+        // Older schema (v1) passes validation and rehearses forward migrations with warning.
+        let legacy_path = root.join("legacy-v1.sqlite");
+        {
+            let conn = Connection::open(&legacy_path).unwrap();
+            conn.execute_batch(include_str!("../../migrations/0001_init.sql")).unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+        }
+        let legacy_db = fs::read(&legacy_path).unwrap();
+        let legacy_zip = zip_with(
+            &root,
+            "legacy",
+            vec![
+                (MANIFEST_ENTRY_PATH, manifest_bytes(1, vec![file_entry(DB_ENTRY_PATH, &legacy_db)])),
+                (DB_ENTRY_PATH, legacy_db),
+            ],
+        );
+        let preview = inspect_backup(&legacy_zip, crate::db::schema_version(&repo::test_conn()).unwrap(), ArchiveLimits::default()).unwrap();
+        assert!(preview.migrations_needed);
+        assert!(preview.warnings.iter().any(|w| w.contains("升级")));
+        assert_eq!(preview.archive_path, legacy_zip.display().to_string());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_failure_branches_invalid_sha_fault_and_rollback() {
+        let root = temp_dir("restore-fault");
+        let db_bytes = valid_db_bytes(&root);
+        let schema = crate::db::schema_version(&repo::test_conn()).unwrap();
+        let archive = zip_with(
+            &root,
+            "valid",
+            vec![
+                (MANIFEST_ENTRY_PATH, manifest_bytes(schema, vec![file_entry(DB_ENTRY_PATH, &db_bytes)])),
+                (DB_ENTRY_PATH, db_bytes),
+            ],
+        );
+        let (sha, _) = sha256_file(&archive).unwrap();
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        let data_dir = root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        assert!(restore_backup_with_fault(
+            &mut conn,
+            &data_dir,
+            "musecanvas.db",
+            &archive,
+            "not-a-sha",
+            schema,
+            1,
+            ArchiveLimits::default(),
+            SwapFaultInjection::None,
+        )
+        .unwrap_err()
+        .message
+        .contains("SHA-256 is invalid"));
+        assert!(restore_backup_with_fault(
+            &mut conn,
+            &data_dir,
+            "musecanvas.db",
+            &archive,
+            &"a".repeat(64),
+            schema,
+            1,
+            ArchiveLimits::default(),
+            SwapFaultInjection::None,
+        )
+        .unwrap_err()
+        .message
+        .contains("changed after preview"));
+
+        // Data directory path is an existing file.
+        let blocking = root.join("blocking");
+        fs::write(&blocking, b"x").unwrap();
+        assert!(restore_backup_confirmed(
+            &mut conn,
+            &blocking,
+            "musecanvas.db",
+            &archive,
+            &sha,
+            schema,
+            1,
+            ArchiveLimits::default(),
+        )
+        .is_err());
+
+        // Restore without previous live DB succeeds and leaves no safety snapshot.
+        let fresh_dir = root.join("fresh");
+        let fresh = restore_backup_confirmed(
+            &mut conn,
+            &fresh_dir,
+            "musecanvas.db",
+            &archive,
+            &sha,
+            schema,
+            1,
+            ArchiveLimits::default(),
+        )
+        .unwrap();
+        assert!(fresh.safety_backup_path.is_none());
+
+        // Restore with existing live DB + injected post-swap failure rolls back cleanly.
+        let live_dir = root.join("live");
+        fs::create_dir_all(&live_dir).unwrap();
+        let live_db = live_dir.join("musecanvas.db");
+        let mut live_conn = db::open(&live_db).unwrap();
+        live_conn
+            .execute(
+                "INSERT INTO conversations (id, title, created_at, updated_at) VALUES ('keep', 'Keep', 1, 1)",
+                [],
+            )
+            .unwrap();
+        let err = restore_backup_with_fault(
+            &mut live_conn,
+            &live_dir,
+            "musecanvas.db",
+            &archive,
+            &sha,
+            schema,
+            2,
+            ArchiveLimits::default(),
+            SwapFaultInjection::FailAfterStagingDb,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("rolled back cleanly"), "{}", err.message);
+        let kept: i64 = live_conn
+            .query_row("SELECT COUNT(*) FROM conversations WHERE id = 'keep'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, 1);
+
+        // Same fault with no live DB simply removes the staged DB and returns the error.
+        let fresh_fault_dir = root.join("fresh-fault");
+        fs::create_dir_all(&fresh_fault_dir).unwrap();
+        let mut empty_conn = Connection::open_in_memory().unwrap();
+        let err = restore_backup_with_fault(
+            &mut empty_conn,
+            &fresh_fault_dir,
+            "musecanvas.db",
+            &archive,
+            &sha,
+            schema,
+            3,
+            ArchiveLimits::default(),
+            SwapFaultInjection::FailAfterStagingDb,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("simulated swap failure"));
+        assert!(!fresh_fault_dir.join("musecanvas.db").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
 }

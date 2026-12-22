@@ -860,4 +860,289 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    fn single_entry_zip(dir: &Path) -> (PathBuf, Vec<u8>) {
+        let zip = dir.join(format!("base-{}.zip", uuid::Uuid::now_v7()));
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            "manifest.json".to_owned(),
+            ArchiveSource::Bytes(b"{}".to_vec()),
+        );
+        write_zip_archive(&zip, &entries, ArchiveLimits::default()).unwrap();
+        let bytes = fs::read(&zip).unwrap();
+        (zip, bytes)
+    }
+
+    fn eocd_offset(bytes: &[u8]) -> usize {
+        bytes.len() - 22
+    }
+
+    fn cd_offset_of(bytes: &[u8]) -> usize {
+        let e = eocd_offset(bytes);
+        u32::from_le_bytes(bytes[e + 16..e + 20].try_into().unwrap()) as usize
+    }
+
+    fn try_extract(dir: &Path, label: &str, bytes: &[u8]) -> AppResult<Vec<ExtractedEntry>> {
+        let path = dir.join(format!("case-{label}-{}.zip", uuid::Uuid::now_v7()));
+        fs::write(&path, bytes).unwrap();
+        let stage = dir.join(format!("stage-{label}-{}", uuid::Uuid::now_v7()));
+        extract_zip_archive(&path, &stage, ArchiveLimits::default())
+    }
+
+    #[test]
+    fn write_zip_rejects_limits_duplicates_and_handles_file_sources() {
+        let dir = temp_dir("write-errors");
+        let mut entries = BTreeMap::new();
+        entries.insert("a.txt".to_owned(), ArchiveSource::Bytes(b"ab".to_vec()));
+
+        let tiny_entries = ArchiveLimits {
+            max_entries: 0,
+            ..ArchiveLimits::default()
+        };
+        assert!(write_zip_archive(&dir.join("x.zip"), &entries, tiny_entries).is_err());
+        assert!(write_zip_archive(Path::new("x.zip"), &entries, ArchiveLimits::default()).is_err());
+
+        let mut dup = BTreeMap::new();
+        dup.insert("a.txt".to_owned(), ArchiveSource::Bytes(b"1".to_vec()));
+        dup.insert("A.TXT".to_owned(), ArchiveSource::Bytes(b"2".to_vec()));
+        assert!(write_zip_archive(&dir.join("dup.zip"), &dup, ArchiveLimits::default()).is_err());
+
+        let single_limit = ArchiveLimits {
+            max_single_entry_bytes: 1,
+            ..ArchiveLimits::default()
+        };
+        assert!(write_zip_archive(&dir.join("s.zip"), &entries, single_limit).is_err());
+
+        let total_limit = ArchiveLimits {
+            max_single_entry_bytes: 100,
+            max_total_bytes: 3,
+            ..ArchiveLimits::default()
+        };
+        let mut two = BTreeMap::new();
+        two.insert("a.txt".to_owned(), ArchiveSource::Bytes(b"ab".to_vec()));
+        two.insert("b.txt".to_owned(), ArchiveSource::Bytes(b"cd".to_vec()));
+        assert!(write_zip_archive(&dir.join("t.zip"), &two, total_limit).is_err());
+
+        let mut missing = BTreeMap::new();
+        missing.insert(
+            "missing.txt".to_owned(),
+            ArchiveSource::File(dir.join("nope.bin")),
+        );
+        assert!(write_zip_archive(&dir.join("m.zip"), &missing, ArchiveLimits::default()).is_err());
+        let mut directory_source = BTreeMap::new();
+        directory_source.insert("dir.txt".to_owned(), ArchiveSource::File(dir.clone()));
+        assert!(
+            write_zip_archive(&dir.join("d.zip"), &directory_source, ArchiveLimits::default())
+                .is_err()
+        );
+
+        let source_file = dir.join("source.bin");
+        fs::write(&source_file, b"file-content").unwrap();
+        let mut file_entries = BTreeMap::new();
+        file_entries.insert(
+            "artifacts/source.bin".to_owned(),
+            ArchiveSource::File(source_file),
+        );
+        let archive = dir.join("file.zip");
+        write_zip_archive(&archive, &file_entries, ArchiveLimits::default()).unwrap();
+        let staged = extract_zip_archive(&archive, &dir.join("file-stage"), ArchiveLimits::default())
+            .unwrap();
+        assert_eq!(staged.len(), 1);
+        assert_eq!(
+            fs::read(dir.join("file-stage/artifacts/source.bin")).unwrap(),
+            b"file-content"
+        );
+        let err = write_zip_archive_with_overwrite(
+            &archive,
+            &file_entries,
+            ArchiveLimits::default(),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("已存在"));
+        write_zip_archive_with_overwrite(
+            &archive,
+            &file_entries,
+            ArchiveLimits::default(),
+            true,
+        )
+        .unwrap();
+
+        assert!(read_u16(&[1], 0).is_err());
+        assert!(read_u32(&[1, 2, 3], 0).is_err());
+        assert_eq!(read_u16(&[1, 2], 0).unwrap(), 0x0201);
+        assert_eq!(read_u32(&[1, 2, 3, 4], 0).unwrap(), 0x0403_0201);
+
+        for bad in [
+            String::new(),
+            "a".repeat(513),
+            "bad:name".to_owned(),
+            "a\u{7}b".to_owned(),
+            "a/b ".to_owned(),
+            "nul.txt".to_owned(),
+        ] {
+            assert!(validate_archive_rel_path(&bad).is_err(), "bad path {bad:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_rejects_non_regular_and_oversized_containers() {
+        let dir = temp_dir("container");
+        let missing = dir.join("missing.zip");
+        assert!(extract_zip_archive(&missing, &dir.join("s0"), ArchiveLimits::default()).is_err());
+        assert!(
+            extract_zip_archive(&dir, &dir.join("s1"), ArchiveLimits::default()).is_err()
+        );
+        let tiny = dir.join("tiny.zip");
+        fs::write(&tiny, b"short").unwrap();
+        assert!(extract_zip_archive(&tiny, &dir.join("s2"), ArchiveLimits::default()).is_err());
+        let big = dir.join("big.bin");
+        fs::write(&big, vec![0u8; 70 * 1024]).unwrap();
+        let zero_limits = ArchiveLimits {
+            max_total_bytes: 0,
+            max_entries: 0,
+            ..ArchiveLimits::default()
+        };
+        assert!(extract_zip_archive(&big, &dir.join("s3"), zero_limits).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_rejects_every_mutated_zip_invariant() {
+        let dir = temp_dir("mutations");
+        let (_zip, bytes) = single_entry_zip(&dir);
+        let eocd = eocd_offset(&bytes);
+        let cd = cd_offset_of(&bytes);
+
+        // EOCD field invariants.
+        for patch in vec![
+            (eocd + 4, vec![1u8, 0]),
+            (eocd + 6, vec![1u8, 0]),
+            (eocd + 8, vec![2u8, 0]),
+            (eocd + 20, vec![1u8, 0]),
+            (eocd + 10, vec![0xffu8, 0xff]),
+            (eocd + 12, vec![0xffu8, 0xff, 0xff, 0xff]),
+            (eocd + 16, vec![0xffu8, 0xff, 0xff, 0xff]),
+        ] {
+            let mut b = bytes.clone();
+            b[patch.0..patch.0 + patch.1.len()].copy_from_slice(&patch.1);
+            assert!(try_extract(&dir, "eocd", &b).is_err(), "patch at {}", patch.0);
+        }
+
+        // Zero entry count (cd_size=0, cd_offset=eocd-? => cd_offset = eocd, cd_end=cd_end matches).
+        let mut b = bytes.clone();
+        b[eocd + 8..eocd + 12].copy_from_slice(&[0, 0, 0, 0]);
+        b[eocd + 12..eocd + 16].copy_from_slice(&0u32.to_le_bytes());
+        b[eocd + 16..eocd + 20].copy_from_slice(&(eocd as u32).to_le_bytes());
+        assert!(try_extract(&dir, "zero-count", &b).is_err());
+
+        // cd_end mismatch.
+        let mut b = bytes.clone();
+        b[eocd + 16..eocd + 20].copy_from_slice(&((cd + 1) as u32).to_le_bytes());
+        assert!(try_extract(&dir, "cd-mismatch", &b).is_err());
+
+        // Central directory too short to hold a header.
+        let mut b = bytes.clone();
+        b[eocd + 12..eocd + 16].copy_from_slice(&10u32.to_le_bytes());
+        b[eocd + 16..eocd + 20].copy_from_slice(&((eocd - 10) as u32).to_le_bytes());
+        assert!(try_extract(&dir, "cd-short", &b).is_err());
+
+        // Central directory signature / fields.
+        let mut b = bytes.clone();
+        b[cd] ^= 0xff;
+        assert!(try_extract(&dir, "cd-sig", &b).is_err());
+
+        for (off, value) in vec![
+            (cd + 8, vec![1, 0]),
+            (cd + 8, vec![8, 0]),
+            (cd + 10, vec![8, 0]),
+            (cd + 20, vec![9, 0, 0, 0]),
+            (cd + 34, vec![1, 0]),
+            (cd + 42, vec![1, 0, 0, 0]),
+            (cd + 28, vec![0xff, 0xff]),
+        ] {
+            let mut b = bytes.clone();
+            b[off..off + value.len()].copy_from_slice(&value);
+            assert!(try_extract(&dir, "cd-field", &b).is_err(), "patch at {off}");
+        }
+
+        // Windows reparse attribute + invalid UTF-8 name.
+        let mut b = bytes.clone();
+        b[cd + 4..cd + 6].copy_from_slice(&0u16.to_le_bytes());
+        b[cd + 38..cd + 42].copy_from_slice(&0x0400u32.to_le_bytes());
+        assert!(try_extract(&dir, "reparse", &b).is_err());
+        let mut b = bytes.clone();
+        b[cd + 46] = 0xff;
+        assert!(try_extract(&dir, "utf8", &b).is_err());
+
+        // Local header invariants.
+        let mut b = bytes.clone();
+        b[0] ^= 0xff;
+        assert!(try_extract(&dir, "lfh-sig", &b).is_err());
+        let mut b = bytes.clone();
+        b[6..8].copy_from_slice(&[1, 0]);
+        assert!(try_extract(&dir, "lfh-flags", &b).is_err());
+        let mut b = bytes.clone();
+        b[8..10].copy_from_slice(&[8, 0]);
+        assert!(try_extract(&dir, "lfh-method", &b).is_err());
+        let mut b = bytes.clone();
+        b[30] = b'X';
+        assert!(try_extract(&dir, "lfh-name", &b).is_err());
+
+        // Manifest and per-entry size limits.
+        let manifest_limit = ArchiveLimits {
+            max_manifest_bytes: 0,
+            ..ArchiveLimits::default()
+        };
+        let zip_path = dir.join("limit.zip");
+        fs::write(&zip_path, &bytes).unwrap();
+        assert!(extract_zip_archive(&zip_path, &dir.join("ls1"), manifest_limit).is_err());
+        let single_limit = ArchiveLimits {
+            max_single_entry_bytes: 1,
+            ..ArchiveLimits::default()
+        };
+        assert!(extract_zip_archive(&zip_path, &dir.join("ls2"), single_limit).is_err());
+
+        // Staging path cannot be created because it is an existing file.
+        let blocking = dir.join("blocking-file");
+        fs::write(&blocking, b"x").unwrap();
+        assert!(extract_zip_archive(&zip_path, &blocking, ArchiveLimits::default()).is_err());
+
+        // Duplicate case-insensitive names.
+        let dup_zip = dir.join("dup-src.zip");
+        let mut dup_entries = BTreeMap::new();
+        dup_entries.insert("aa.txt".to_owned(), ArchiveSource::Bytes(b"1".to_vec()));
+        dup_entries.insert("bb.txt".to_owned(), ArchiveSource::Bytes(b"2".to_vec()));
+        write_zip_archive(&dup_zip, &dup_entries, ArchiveLimits::default()).unwrap();
+        let mut b = fs::read(&dup_zip).unwrap();
+        let cd = cd_offset_of(&b);
+        let first_len = 46 + "aa.txt".len();
+        b[cd + first_len + 46..cd + first_len + 46 + 2].copy_from_slice(b"AA");
+        assert!(try_extract(&dir, "duplicate", &b).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_replace_handles_existing_and_missing_paths() {
+        let dir = temp_dir("atomic");
+        let tmp = dir.join("new.txt");
+        let dest = dir.join("dest.txt");
+        fs::write(&tmp, b"new").unwrap();
+        fs::write(&dest, b"old").unwrap();
+        atomic_replace_file(&tmp, &dest).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"new");
+        assert!(!tmp.exists());
+
+        let missing_tmp = dir.join("missing.txt");
+        let dest2 = dir.join("dest2.txt");
+        fs::write(&dest2, b"keep").unwrap();
+        assert!(atomic_replace_file(&missing_tmp, &dest2).is_err());
+        assert_eq!(fs::read(&dest2).unwrap(), b"keep");
+
+        let dest3 = dir.join("dest3.txt");
+        assert!(atomic_replace_file(&missing_tmp, &dest3).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

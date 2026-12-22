@@ -800,3 +800,209 @@ fn sanitize_error_message(msg: &str) -> String {
         .take(240)
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repo;
+    use crate::research::lifecycle::ResearchMode;
+
+    fn draft_run(conn: &Connection) -> ResearchRun {
+        let conv = repo::conversation::create(conn, "c").unwrap();
+        create_run(
+            conn,
+            &CreateRunInput {
+                conversation_id: conv.id,
+                request_id: Some("req".into()),
+                goal: "goal".into(),
+                subquestions: vec!["q".into()],
+                expected_output: None,
+                mode: ResearchMode::Research,
+                allowed_provider_id: Some("p".into()),
+                allowed_provider_name: Some("P".into()),
+                allowed_provider_kind: Some(SearchProviderKind::Tavily),
+                allowed_provider_revision: Some(1),
+                budget_limit: Some(2),
+                initial_stage: ResearchStage::Draft,
+            },
+        )
+        .unwrap()
+    }
+
+    fn batch_input(run_id: &str, call_id: Option<&str>, hash: &str) -> DispatchBatchInput {
+        DispatchBatchInput {
+            run_id: run_id.into(),
+            call_id: call_id.map(str::to_owned),
+            turn_index: 1,
+            query_hash: hash.into(),
+            query_text: "query".into(),
+            filters: serde_json::json!({}),
+            provider_id: "p".into(),
+            provider_name: "P".into(),
+            provider_kind: SearchProviderKind::Tavily,
+            provider_revision: 1,
+        }
+    }
+    #[test]
+    fn error_kind_roundtrip_and_message_sanitization_cover_all_variants() {
+        let kinds = [
+            ErrorKind::NotFound,
+            ErrorKind::Invalid,
+            ErrorKind::Auth,
+            ErrorKind::Network,
+            ErrorKind::RateLimit,
+            ErrorKind::Provider,
+            ErrorKind::Internal,
+        ];
+        for kind in kinds {
+            let raw = error_kind_str(kind);
+            assert_eq!(parse_error_kind(raw), Some(kind));
+        }
+        assert_eq!(parse_error_kind("unknown"), None);
+        assert_eq!(sanitize_error_message("a\nb\tc"), "abc");
+        let long = "x".repeat(300);
+        assert_eq!(sanitize_error_message(&long).chars().count(), 240);
+    }
+
+    #[test]
+    fn create_run_searching_and_record_unbilled_idempotency_paths() {
+        let conn = repo::test_conn();
+        let conv = repo::conversation::create(&conn, "c").unwrap();
+        let searching = create_run(
+            &conn,
+            &CreateRunInput {
+                conversation_id: conv.id.clone(),
+                request_id: None,
+                goal: "goal".into(),
+                subquestions: vec![],
+                expected_output: None,
+                mode: ResearchMode::Manual,
+                allowed_provider_id: None,
+                allowed_provider_name: None,
+                allowed_provider_kind: None,
+                allowed_provider_revision: None,
+                budget_limit: None,
+                initial_stage: ResearchStage::Searching,
+            },
+        )
+        .unwrap();
+        assert_eq!(searching.current_turn, 1);
+        let err = create_run(
+            &conn,
+            &CreateRunInput {
+                conversation_id: conv.id,
+                request_id: None,
+                goal: "   ".into(),
+                subquestions: vec![],
+                expected_output: None,
+                mode: ResearchMode::Manual,
+                allowed_provider_id: None,
+                allowed_provider_name: None,
+                allowed_provider_kind: None,
+                allowed_provider_revision: None,
+                budget_limit: None,
+                initial_stage: ResearchStage::Draft,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+
+        let run = draft_run(&conn);
+        let bad = record_unbilled_batch(
+            &conn,
+            &batch_input(&run.id, Some("c-bad"), "h"),
+            BatchStatus::Completed,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(bad.kind, ErrorKind::Invalid);
+        let created = record_unbilled_batch(
+            &conn,
+            &batch_input(&run.id, Some("c1"), "h1"),
+            BatchStatus::Cancelled,
+            Some("user cancelled\nline"),
+        )
+        .unwrap();
+        assert_eq!(created.status, "cancelled");
+        assert_eq!(created.error_message.as_deref(), Some("user cancelledline"));
+        let same = record_unbilled_batch(
+            &conn,
+            &batch_input(&run.id, Some("c1"), "h2"),
+            BatchStatus::Rejected,
+            None,
+        )
+        .unwrap();
+        assert_eq!(same.id, created.id);
+        // A second unbilled row without call_id gets next sequence.
+        let second = record_unbilled_batch(
+            &conn,
+            &batch_input(&run.id, None, "h3"),
+            BatchStatus::Pending,
+            None,
+        )
+        .unwrap();
+        assert_eq!(second.seq, 2);
+        let listed = list_batches(&conn, &run.id).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(get_batch(&conn, &created.id).unwrap().id, created.id);
+    }
+
+    #[test]
+    fn dispatch_blocks_terminal_and_reuses_completed_query() {
+        let conn = repo::test_conn();
+        let run = draft_run(&conn);
+        let rejected = transition_stage(
+            &conn,
+            &run.id,
+            ResearchStage::Rejected,
+            Some(ErrorKind::Invalid),
+            Some("bad\nreason"),
+        )
+        .unwrap();
+        assert_eq!(rejected.stage, ResearchStage::Rejected);
+        assert_eq!(rejected.error_kind, Some(ErrorKind::Invalid));
+        assert_eq!(rejected.error_message.as_deref(), Some("badreason"));
+        let err = begin_batch_dispatch(&conn, &batch_input(&run.id, Some("c"), "h")).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+
+        let run2 = draft_run(&conn);
+        let run2 = transition_stage(&conn, &run2.id, ResearchStage::AwaitingConfirm, None, None).unwrap();
+        let run2 = transition_stage(&conn, &run2.id, ResearchStage::Searching, None, None).unwrap();
+        let first = match begin_batch_dispatch(&conn, &batch_input(&run2.id, Some("a"), "hash")).unwrap() {
+            DispatchOutcome::Proceed(b) => b,
+            other => panic!("expected proceed: {other:?}"),
+        };
+        // Same call_id returns idempotent existing.
+        let idem = begin_batch_dispatch(&conn, &batch_input(&run2.id, Some("a"), "hash")).unwrap();
+        assert!(matches!(idem, DispatchOutcome::IdempotentExisting(b) if b.id == first.id));
+        finish_batch(
+            &conn,
+            &first.id,
+            BatchStatus::Completed,
+            10,
+            1,
+            Some(&AppError::new(ErrorKind::RateLimit, "slow")),
+        )
+        .unwrap();
+        let done = get_batch(&conn, &first.id).unwrap();
+        assert_eq!(done.status, "completed");
+        assert_eq!(done.error_kind, Some(ErrorKind::RateLimit));
+        let reused = begin_batch_dispatch(&conn, &batch_input(&run2.id, Some("b"), "hash")).unwrap();
+        match reused {
+            DispatchOutcome::ReuseExisting { batch, source_batch_id } => {
+                assert_eq!(source_batch_id, first.id);
+                assert_eq!(batch.status, "reused");
+                assert_eq!(batch.result_count, 1);
+            }
+            other => panic!("expected reuse: {other:?}"),
+        }
+        assert_eq!(get_run(&conn, &run2.id).unwrap().budget_used, 1);
+        // Pause active runs marks searching/synthesizing/generating for reconfirm.
+        let affected = pause_active_runs_for_restart(&conn).unwrap();
+        assert_eq!(affected, 1);
+        let resumed = confirm_resume(&conn, &run2.id, Some("new goal"), Some(3)).unwrap();
+        assert_eq!(resumed.goal, "new goal");
+        assert_eq!(resumed.budget_limit, 3);
+        assert!(!resumed.reconfirm_required);
+    }
+}

@@ -536,4 +536,64 @@ mod tests {
         assert!(!unarchived.archived);
         assert_eq!(unarchived.archived_at, None);
     }
+
+    #[test]
+    fn create_or_reuse_rejects_missing_project_and_configure_limits() {
+        let conn = test_conn();
+        assert_eq!(
+            create_or_reuse_empty(&conn, "新会话", Some("missing-project"))
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+        // Blank project id is treated as unassigned.
+        let global = create_or_reuse_empty(&conn, "New chat", Some("   ")).unwrap();
+        assert_eq!(global.project_id, None);
+        assert_eq!(
+            create_or_reuse_empty(&conn, "   ", None).unwrap_err().kind,
+            ErrorKind::Invalid
+        );
+
+        let long = "a".repeat(crate::repo::settings::MAX_INSTRUCTIONS_CHARS + 1);
+        assert_eq!(
+            configure(&conn, &global.id, SystemPromptMode::Append, Some(&long))
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        );
+        assert_eq!(
+            configure(&conn, &global.id, SystemPromptMode::Replace, Some(&long))
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        );
+        // Empty override for append/replace stores an empty string without exceeding the limit.
+        let empty = configure(&conn, &global.id, SystemPromptMode::Replace, None).unwrap();
+        assert_eq!(empty.system_prompt_override.as_deref(), Some(""));
+
+        assert_eq!(
+            set_tool_approval_policy(&conn, "missing", ToolApprovalPolicy::Deny)
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            set_web_search_enabled(&conn, "missing", false)
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            set_archived(&conn, "missing", true)
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            configure(&conn, "missing", SystemPromptMode::Empty, None)
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+    }
 }

@@ -69,4 +69,17 @@ mod tests {
         assert!(first.is_cancelled());
         assert!(!second.is_cancelled());
     }
+
+    #[test]
+    fn poisoned_registry_lock_is_tolerated() {
+        let reg = SearchCancelRegistry::new();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = reg.tokens.lock().unwrap();
+            panic!("poison registry lock");
+        }));
+        let token = reg.register("s2");
+        assert!(!token.is_cancelled());
+        assert!(!reg.cancel("s2"));
+        reg.finish("s2");
+    }
 }

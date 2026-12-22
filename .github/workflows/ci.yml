@@ -34,8 +34,19 @@ jobs:
       - name: Typecheck
         run: bun run typecheck
 
-      - name: Run frontend tests
-        run: bun test
+      - name: Run frontend tests with coverage
+        run: bun test --isolate --coverage --coverage-reporter=text --coverage-reporter=lcov --coverage-dir=coverage
+
+      - name: Check frontend coverage thresholds
+        run: bun scripts/check-frontend-coverage.mjs coverage/lcov.info
+
+      - name: Upload frontend lcov report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-lcov
+          path: coverage/lcov.info
+          if-no-files-found: ignore
 
       - name: Build frontend
         run: bun run build
@@ -77,6 +88,20 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install llvm-tools for coverage (Linux)
+        if: runner.os == 'Linux'
+        run: rustup component add llvm-tools-preview
+
+      - name: Install cargo-llvm-cov (Linux)
+        if: runner.os == 'Linux'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+
+      - name: Setup Bun for coverage check (Linux)
+        if: runner.os == 'Linux'
+        uses: oven-sh/setup-bun@v2
+
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
@@ -106,5 +131,24 @@ jobs:
           ls -lh resources/python-wasm/cpython-3.15.3/python.cwasm
 
       - name: Run Rust test suite (including WASM sandbox isolation tests)
+        if: runner.os != 'Linux'
         working-directory: src-tauri
         run: cargo test --no-fail-fast
+
+      - name: Run Rust tests and generate lcov coverage (Linux)
+        if: runner.os == 'Linux'
+        working-directory: src-tauri
+        run: cargo llvm-cov --no-fail-fast --lcov --output-path rust-lcov.info --ignore-filename-regex '(/|^)tests\.rs$|/bin/musecanvas_pyworker\.rs$'
+
+      - name: Check Rust coverage threshold (Linux)
+        if: runner.os == 'Linux'
+        working-directory: src-tauri
+        run: bun ../scripts/check-rust-coverage.mjs rust-lcov.info --src-root src --min-lines=70
+
+      - name: Upload Rust lcov report (Linux)
+        if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-lcov
+          path: src-tauri/rust-lcov.info
+          if-no-files-found: ignore

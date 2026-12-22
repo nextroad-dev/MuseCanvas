@@ -518,3 +518,425 @@ pub fn check_search_query_isolated(query: &str, attachment_excerpts: &[&str]) ->
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::{AuthMode, CapabilityState, Protocol};
+
+    fn target(
+        protocol: Protocol,
+        auth_mode: AuthMode,
+        preset_id: Option<&str>,
+        base_url: &str,
+        model: &str,
+    ) -> VisionTarget {
+        VisionTarget {
+            protocol,
+            auth_mode,
+            preset_id: preset_id.map(str::to_owned),
+            base_url: base_url.to_owned(),
+            remote_model_id: model.to_owned(),
+            capability_vision: None,
+        }
+    }
+
+    fn official_openai(model: &str) -> VisionTarget {
+        target(
+            Protocol::OpenAiChat,
+            AuthMode::ApiKey,
+            Some("openai"),
+            "https://api.openai.com/v1",
+            model,
+        )
+    }
+
+    #[test]
+    fn explicit_vision_capabilities_cover_all_states_and_channels() {
+        let mut t = official_openai("gpt-4o");
+        t.capability_vision = Some(CapabilityState::Supported);
+        let d = evaluate_vision_support(&t);
+        assert!(d.allowed);
+        assert_eq!(d.state, CapabilityState::Supported);
+        assert!(d.reason.contains("已确认支持"));
+
+        t.auth_mode = AuthMode::CodexOAuth;
+        let d = evaluate_vision_support(&t);
+        assert!(d.allowed);
+        assert_eq!(d.state, CapabilityState::Supported);
+        assert!(d.reason.contains("订阅通道"));
+
+        t.capability_vision = Some(CapabilityState::Unsupported);
+        let d = evaluate_vision_support(&t);
+        assert!(!d.allowed);
+        assert_eq!(d.state, CapabilityState::Unsupported);
+        assert!(d.reason.contains("明确不支持"));
+
+        t.capability_vision = Some(CapabilityState::Unknown);
+        let d = evaluate_vision_support(&t);
+        assert!(!d.allowed);
+        assert_eq!(d.state, CapabilityState::Unknown);
+        assert!(d.reason.contains("订阅通道"));
+
+        t.auth_mode = AuthMode::ApiKey;
+        let d = evaluate_vision_support(&t);
+        assert!(!d.allowed);
+        assert_eq!(d.state, CapabilityState::Unknown);
+        assert!(d.reason.contains("自定义端点"));
+    }
+
+    #[test]
+    fn official_rule_matching_handles_exact_suffixes_dates_and_normalization() {
+        let cases = [
+            "gpt-4o",
+            "gpt-4o-latest",
+            "gpt-4o-preview",
+            "gpt-4o-exp",
+            "gpt-4o-2024-08-06",
+            "gpt-4o-preview-2024-08-06",
+            "gpt-4o-exp-2024-08-06",
+            "gpt-4o-12-34",
+            "gpt-4o-20241231",
+            "gpt-4o-2024",
+            "gpt-5.4",
+            "o4-mini",
+            "models/GPT-4O-PREVIEW",
+        ];
+        for model in cases {
+            let mut t = official_openai(model);
+            t.base_url = "  https://API.OPENAI.COM/v1/  ".to_owned();
+            let d = evaluate_vision_support(&t);
+            assert!(d.allowed, "model {model} should be supported: {}", d.reason);
+            assert_eq!(d.state, CapabilityState::Supported);
+        }
+
+        for model in [
+            "gpt-4o-unknown",
+            "gpt-4o-2024-1-1",
+            "gpt-4o-2024-13",
+            "gpt-4o-123",
+            "gpt-3.5-turbo",
+            "claude-sonnet-4",
+        ] {
+            let t = official_openai(model);
+            let d = evaluate_vision_support(&t);
+            assert!(!d.allowed, "model {model} must not match openai rule");
+            assert_eq!(d.state, CapabilityState::Unknown);
+        }
+
+        // Wrong protocol/base/preset combos fall through without matching.
+        let wrong_proto = target(
+            Protocol::OpenAiResponses,
+            AuthMode::ApiKey,
+            Some("openai"),
+            "https://api.openai.com/v1",
+            "gpt-4o",
+        );
+        assert!(evaluate_vision_support(&wrong_proto).allowed);
+        let wrong_base = target(
+            Protocol::OpenAiChat,
+            AuthMode::ApiKey,
+            Some("openai"),
+            "https://proxy.example/v1",
+            "gpt-4o",
+        );
+        assert!(!evaluate_vision_support(&wrong_base).allowed);
+        let wrong_preset = target(
+            Protocol::OpenAiChat,
+            AuthMode::ApiKey,
+            Some("custom"),
+            "https://api.openai.com/v1",
+            "gpt-4o",
+        );
+        assert!(!evaluate_vision_support(&wrong_preset).allowed);
+        let no_preset = target(
+            Protocol::Anthropic,
+            AuthMode::ApiKey,
+            None,
+            "https://api.anthropic.com/v1",
+            "claude-sonnet-4",
+        );
+        assert!(!evaluate_vision_support(&no_preset).allowed);
+    }
+
+    #[test]
+    fn official_anthropic_and_gemini_rules_match_and_reject() {
+        let anthropic = target(
+            Protocol::Anthropic,
+            AuthMode::ApiKey,
+            Some("anthropic"),
+            "https://api.anthropic.com/v1",
+            "claude-sonnet-4-5-20250929",
+        );
+        let d = evaluate_vision_support(&anthropic);
+        assert!(d.allowed);
+        assert!(d.reason.contains("官方 API"));
+
+        let anthropic_exact = target(
+            Protocol::Anthropic,
+            AuthMode::ApiKey,
+            Some("anthropic"),
+            "https://api.anthropic.com/v1/",
+            "models/claude-3-7-sonnet",
+        );
+        assert!(evaluate_vision_support(&anthropic_exact).allowed);
+
+        let anthropic_reject = target(
+            Protocol::Anthropic,
+            AuthMode::ApiKey,
+            Some("anthropic"),
+            "https://api.anthropic.com/v1",
+            "claude-unknown",
+        );
+        assert!(!evaluate_vision_support(&anthropic_reject).allowed);
+
+        let gemini = target(
+            Protocol::Gemini,
+            AuthMode::ApiKey,
+            Some("gemini"),
+            "https://generativelanguage.googleapis.com/v1beta",
+            "gemini-2.5-pro",
+        );
+        let d = evaluate_vision_support(&gemini);
+        assert!(d.allowed);
+        assert_eq!(d.state, CapabilityState::Supported);
+
+        let gemini_preview = target(
+            Protocol::Gemini,
+            AuthMode::ApiKey,
+            Some("gemini"),
+            "https://generativelanguage.googleapis.com/v1beta/",
+            "gemini-3.1-flash-lite-preview",
+        );
+        assert!(evaluate_vision_support(&gemini_preview).allowed);
+
+        let gemini_reject = target(
+            Protocol::Gemini,
+            AuthMode::ApiKey,
+            Some("gemini"),
+            "https://generativelanguage.googleapis.com/v1beta",
+            "gemini-1.0-pro",
+        );
+        assert!(!evaluate_vision_support(&gemini_reject).allowed);
+    }
+
+    fn image_item(name: &str, bytes: usize) -> SendPreviewItem {
+        SendPreviewItem {
+            asset_id: format!("id-{name}"),
+            original_name: name.to_owned(),
+            kind: AssetKind::Png,
+            sha256: "a".repeat(64),
+            is_image: true,
+            locator: AttachmentLocator {
+                kind: "png".to_owned(),
+                page_start: None,
+                page_end: None,
+                sheet_index: None,
+                sheet_name: None,
+                row_start: None,
+                row_end: None,
+                col_start: None,
+                col_end: None,
+                line_start: None,
+                line_end: None,
+                para_start: None,
+                para_end: None,
+                width: Some(10),
+                height: Some(10),
+            },
+            text_content: None,
+            char_count: 0,
+            estimated_tokens: 0,
+            image_bytes: bytes,
+            warnings: Vec::new(),
+        }
+    }
+
+    fn text_item(chars: usize) -> SendPreviewItem {
+        SendPreviewItem {
+            asset_id: "text".to_owned(),
+            original_name: "a.txt".to_owned(),
+            kind: AssetKind::Text,
+            sha256: "b".repeat(64),
+            is_image: false,
+            locator: AttachmentLocator {
+                kind: "text".to_owned(),
+                page_start: None,
+                page_end: None,
+                sheet_index: None,
+                sheet_name: None,
+                row_start: None,
+                row_end: None,
+                col_start: None,
+                col_end: None,
+                line_start: Some(1),
+                line_end: Some(1),
+                para_start: None,
+                para_end: None,
+                width: None,
+                height: None,
+            },
+            text_content: Some("x".repeat(chars)),
+            char_count: chars,
+            estimated_tokens: estimate_tokens_conservative(chars),
+            image_bytes: 0,
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn send_preview_enforces_image_count_total_single_and_anthropic_caps() {
+        let stored = official_openai("gpt-4o");
+        // 7 images exceeds MAX_IMAGES_PER_MESSAGE.
+        let items = (0..MAX_IMAGES_PER_MESSAGE + 1)
+            .map(|i| image_item(&format!("i{i}"), 16))
+            .collect();
+        let preview = build_send_preview(&stored, items, None);
+        assert!(preview.over_budget);
+        assert!(preview.blocked_reason.as_deref().unwrap().contains("最多附加"));
+        assert!(enforce_send_preview(&preview).is_err());
+
+        // More than 20 MiB total image bytes (3 x 7 MiB).
+        let items = (0..3)
+            .map(|i| image_item(&format!("t{i}"), 7 * 1024 * 1024))
+            .collect();
+        let preview = build_send_preview(&stored, items, None);
+        assert!(preview.over_budget);
+        assert!(preview
+            .blocked_reason
+            .as_deref()
+            .unwrap()
+            .contains("总大小"));
+
+        // Single image above 10 MiB.
+        let preview = build_send_preview(&stored, vec![image_item("big", MAX_IMAGE_SEND_BYTES + 1)], None);
+        assert!(preview.over_budget);
+        assert!(preview
+            .blocked_reason
+            .as_deref()
+            .unwrap()
+            .contains("单张发送上限"));
+
+        // Anthropic 5 MiB image cap (under the generic 10 MiB cap).
+        let anthropic = target(
+            Protocol::Anthropic,
+            AuthMode::ApiKey,
+            Some("anthropic"),
+            "https://api.anthropic.com/v1",
+            "claude-sonnet-4",
+        );
+        let preview = build_send_preview(
+            &anthropic,
+            vec![image_item("a", ANTHROPIC_MAX_IMAGE_BYTES + 1)],
+            None,
+        );
+        assert!(preview.over_budget);
+        assert!(preview
+            .blocked_reason
+            .as_deref()
+            .unwrap()
+            .contains("Anthropic"));
+    }
+
+    #[test]
+    fn send_preview_blocks_unverified_vision_only_when_images_selected() {
+        let custom = target(
+            Protocol::OpenAiChat,
+            AuthMode::ApiKey,
+            None,
+            "https://gateway.example/v1",
+            "gpt-4o",
+        );
+        let preview = build_send_preview(&custom, vec![image_item("x", 100)], None);
+        assert!(!preview.over_budget);
+        assert!(preview.blocked_reason.is_some());
+        assert!(!preview.vision.allowed);
+        assert!(enforce_send_preview(&preview).is_err());
+
+        // Text-only selection is allowed even on unverified channels, and enforce passes.
+        let preview = build_send_preview(&custom, vec![text_item(10)], None);
+        assert!(!preview.over_budget);
+        assert!(preview.blocked_reason.is_none());
+        assert!(enforce_send_preview(&preview).is_ok());
+        assert_eq!(preview.budget_chars, DEFAULT_SEND_CHAR_BUDGET);
+        assert_eq!(preview.image_budget_bytes, MAX_IMAGE_SEND_TOTAL_BYTES);
+    }
+
+    #[test]
+    fn image_encoding_and_search_isolation_guards() {
+        assert!(encode_image_base64(b"").is_err());
+        let oversized = vec![0u8; MAX_IMAGE_SEND_BYTES + 1];
+        assert!(encode_image_base64(&oversized).is_err());
+        assert_eq!(encode_image_base64(b"hello").unwrap(), "aGVsbG8=");
+
+        assert!(check_search_query_isolated("   ", &["a sufficiently long excerpt"]).is_ok());
+        assert!(check_search_query_isolated("short", &["tiny"]).is_ok());
+        assert!(check_search_query_isolated(
+            "unrelated query",
+            &["this excerpt is definitely long enough"]
+        )
+        .is_ok());
+        assert!(check_search_query_isolated(
+            "prefix THIS EXCERPT IS DEFINITELY long enough suffix",
+            &["this excerpt is definitely long enough"]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn citations_and_snippets_cover_short_long_and_non_table_kinds() {
+        assert_eq!(make_citation_snippet("  short  "), "short");
+        let long = "字".repeat(MAX_CITATION_SNIPPET_CHARS + 20);
+        let snippet = make_citation_snippet(&long);
+        assert_eq!(snippet.chars().count(), MAX_CITATION_SNIPPET_CHARS + 1);
+        assert!(snippet.ends_with('…'));
+
+        let locator = AttachmentLocator {
+            kind: "pdf".to_owned(),
+            page_start: Some(1),
+            page_end: Some(2),
+            sheet_index: None,
+            sheet_name: None,
+            row_start: None,
+            row_end: None,
+            col_start: None,
+            col_end: None,
+            line_start: None,
+            line_end: None,
+            para_start: None,
+            para_end: None,
+            width: None,
+            height: None,
+        };
+        let cit = build_citation(
+            "asset-pdf",
+            &"c".repeat(64),
+            "doc.pdf",
+            AssetKind::Pdf,
+            locator.clone(),
+            "pdf excerpt",
+            "F1",
+            vec!["w".to_owned()],
+        );
+        assert_eq!(cit.source_kind, "attachmentPage");
+        assert_eq!(cit.snippet_basis, "attachmentExcerpt");
+        assert_eq!(cit.locator, locator);
+        assert_eq!(cit.warnings, vec!["w".to_owned()]);
+
+        let docx_locator = AttachmentLocator {
+            kind: "docx".to_owned(),
+            ..locator
+        };
+        let cit = build_citation(
+            "asset-docx",
+            &"d".repeat(64),
+            "doc.docx",
+            AssetKind::Docx,
+            docx_locator,
+            "docx excerpt",
+            "F2",
+            vec![],
+        );
+        assert_eq!(cit.source_kind, "attachmentPage");
+    }
+}

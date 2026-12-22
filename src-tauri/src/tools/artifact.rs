@@ -1813,4 +1813,826 @@ mod tests {
             .iter()
             .all(|tool| tool.target == "Local artifacts in the current conversation"));
     }
+
+    async fn run_tool(
+        registry: &ToolRegistry,
+        ctx: &ToolContext,
+        wire: &str,
+        args: Value,
+    ) -> AppResult<ToolOutput> {
+        let tool = registry.resolve_wire_name(wire).unwrap();
+        tool.execute(
+            ToolContext {
+                call_id: repo::new_id(),
+                ..ctx.clone()
+            },
+            args,
+            CancellationToken::new(),
+        )
+        .await
+    }
+
+    #[test]
+    fn strip_json_wrapper_handles_fences_prose_and_malformed_edges() {
+        assert_eq!(strip_json_wrapper("{\"a\":1}"), None);
+        assert_eq!(strip_json_wrapper("[1,2]"), None);
+        assert_eq!(strip_json_wrapper("```json\n```"), None);
+        assert_eq!(strip_json_wrapper("```json"), None);
+        assert_eq!(
+            strip_json_wrapper("```json\n{\"a\":1}\n```"),
+            Some("{\"a\":1}\n".to_owned())
+        );
+        assert_eq!(
+            strip_json_wrapper("Here is the JSON:\n{\"a\":1}\nDone."),
+            Some("{\"a\":1}".to_owned())
+        );
+        assert_eq!(strip_json_wrapper("prefix {\"a\":1"), None);
+        assert_eq!(strip_json_wrapper("}{"), None);
+        assert_eq!(strip_json_wrapper("no json here"), None);
+    }
+
+    #[test]
+    fn normalize_fields_covers_non_objects_coercion_and_missing_collections() {
+        let mut non_object = json!([1, 2]);
+        normalize_fields("artifact.create", &mut non_object);
+        assert_eq!(non_object, json!([1, 2]));
+
+        let mut unknown = json!({"value": 1});
+        normalize_fields("other.tool", &mut unknown);
+        assert_eq!(unknown, json!({"value": 1}));
+
+        let mut object_create =
+            json!({"type":"composition","title":"T","content":{"schemaVersion":2}});
+        normalize_fields("artifact.create", &mut object_create);
+        assert!(object_create["content"].is_string());
+        let parsed: Value =
+            serde_json::from_str(object_create["content"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["schemaVersion"], 2);
+
+        let mut chart = json!({
+            "type":"chart",
+            "title":"C",
+            "content":"```json\n{\"type\":\"bar\"}\n```"
+        });
+        normalize_fields("artifact.create", &mut chart);
+        assert_eq!(chart["content"], "{\"type\":\"bar\"}\n");
+
+        let mut non_string = json!({"type":"composition","title":"T","content":42});
+        normalize_fields("artifact.create", &mut non_string);
+        assert_eq!(non_string["content"], 42);
+
+        let mut missing_content = json!({"type":"composition","title":"T"});
+        normalize_fields("artifact.create", &mut missing_content);
+        assert!(missing_content.get("content").is_none());
+
+        let mut update = json!({"content":"```json\nnew\n```"});
+        normalize_fields("artifact.update", &mut update);
+        assert_eq!(update["content"], "new\n");
+
+        let mut update_edge = json!({"content":"```json\n```"});
+        normalize_fields("artifact.update", &mut update_edge);
+        assert_eq!(update_edge["content"], "```json\n```");
+
+        let mut patch = json!({"operations":[
+            {"op":"put","props":"{\"title\":\"Ask\"}","position":"FIRST"},
+            {"op":"shelve","props":"not-json","position":5},
+            "ignored"
+        ]});
+        normalize_fields("artifact.patch", &mut patch);
+        assert_eq!(patch["operations"][0]["props"], json!({"title":"Ask"}));
+        assert_eq!(patch["operations"][0]["position"], "first");
+        assert_eq!(patch["operations"][1]["props"], "not-json");
+        assert_eq!(patch["operations"][1]["position"], 5);
+
+        let mut patch_bad = json!({"operations": {"not": "array"}});
+        normalize_fields("artifact.patch", &mut patch_bad);
+        assert!(patch_bad["operations"].is_object());
+    }
+
+    #[test]
+    fn classify_feedback_labels_and_contract_helpers_cover_every_branch() {
+        let cases = vec![
+            (AppError::invalid("guide required"), "guide_required"),
+            (AppError::invalid("size exceeds 64 KiB"), "too_large"),
+            (AppError::invalid("size exceeds 2 MiB"), "too_large"),
+            (AppError::invalid("identical rejected input"), "repeated"),
+            (AppError::invalid("artifact changed since read"), "stale"),
+            (AppError::invalid("草稿已更新"), "stale"),
+            (AppError::invalid("hash mismatch"), "stale"),
+            (AppError::invalid("作品已变化"), "stale"),
+            (AppError::invalid("use artifact.patch"), "wrong_tool"),
+            (AppError::invalid("draft base mismatch"), "draft_base"),
+            (AppError::invalid("draft too large"), "read_too_large"),
+            (AppError::invalid("exceeds 512 KiB"), "read_too_large"),
+            (AppError::invalid("use the source panel"), "read_too_large"),
+            (AppError::invalid("patch requires an active composition"), "not_composition"),
+            (AppError::invalid("component missing"), "component_missing"),
+            (AppError::invalid("belongs to another conversation"), "other_conversation"),
+            (AppError::invalid("may be quoted"), "excerpt"),
+            (AppError::invalid("invalid excerpt"), "excerpt"),
+            (AppError::invalid("invalid message id"), "excerpt"),
+            (AppError::invalid("invalid JSON"), "json"),
+            (AppError::not_found("record not found"), "not_found"),
+            (AppError::invalid("delta"), "invalid_chart"),
+            (AppError::invalid("series"), "invalid_chart"),
+            (AppError::invalid("columns"), "invalid_chart"),
+            (AppError::invalid("rows"), "invalid_chart"),
+            (AppError::invalid("chart"), "invalid_chart"),
+            (AppError::invalid("layout"), "invalid_layout"),
+            (AppError::invalid("composition"), "invalid_layout"),
+            (AppError::invalid("unexpected failure"), "invalid_arguments"),
+        ];
+        for (error, code) in cases {
+            let failure = classify(&error);
+            assert_eq!(failure.code, code, "{}", error.message);
+            assert!(!failure.user.is_empty());
+            assert!(!failure.next.is_empty());
+            let (label, hint) = feedback(&error);
+            assert_eq!(label, failure.user);
+            if code == "guide_required" {
+                assert!(hint.contains("artifact.guide"));
+            } else {
+                assert!(hint.contains(code));
+            }
+        }
+        let (_, hint) = feedback(&AppError::invalid(
+            "guide required: call artifact.guide with type \"chart\"",
+        ));
+        assert!(hint.contains("type \"chart\""));
+        let (_, hint) = feedback(&AppError::invalid("guide required"));
+        assert!(hint.contains("the work's type"));
+
+        for (artifact_type, key, label) in [
+            (ArtifactType::Markdown, "markdown", "Markdown"),
+            (ArtifactType::Code, "code", "代码"),
+            (ArtifactType::Html, "html", "网页"),
+            (ArtifactType::Svg, "svg", "SVG"),
+            (ArtifactType::Chart, "chart", "图表"),
+            (ArtifactType::Composition, "composition", "组合页面"),
+        ] {
+            assert_eq!(type_key(artifact_type), key);
+            assert_eq!(type_label(artifact_type), label);
+        }
+
+        ensure_conversation("same", "same").unwrap();
+        assert!(ensure_conversation("a", "b")
+            .unwrap_err()
+            .message
+            .contains("belongs to another conversation"));
+
+        let err = parse_arguments::<ReadArgs>(json!({})).err().unwrap();
+        assert!(err.message.contains("arguments are invalid"));
+        let parsed: ReadArgs = parse_arguments(json!({"artifactId":"a"})).unwrap();
+        assert_eq!(parsed.artifact_id, "a");
+    }
+
+    #[test]
+    fn read_view_supports_outline_component_full_and_default_views() {
+        let content = json!({
+            "components": {
+                "obj": {"name":"N","type":"Markdown","props":{"content":"secret"}},
+                "raw": 7
+            },
+            "variants": {"alt": {"theme": {}}}
+        })
+        .to_string();
+        let args = |view: Option<&str>, component: Option<&str>| ReadArgs {
+            view: view.map(str::to_owned),
+            component_id: component.map(str::to_owned),
+            artifact_id: "art".into(),
+            version_id: None,
+        };
+
+        let outline = read_view(&args(Some("outline"), None), &content, "v1", 3).unwrap();
+        let outline_value: Value = serde_json::from_str(&outline).unwrap();
+        assert_eq!(outline_value["draftRevision"], 3);
+        assert_eq!(outline_value["variantNames"], json!(["alt"]));
+        assert!(outline_value["outline"]["components"]["obj"]
+            .get("props")
+            .is_none());
+        assert_eq!(outline_value["outline"]["components"]["raw"], 7);
+
+        let component = read_view(&args(Some("component"), Some("obj")), &content, "v1", 0)
+            .unwrap();
+        let component_value: Value = serde_json::from_str(&component).unwrap();
+        assert_eq!(component_value["name"], "N");
+        assert!(read_view(&args(Some("component"), Some("missing")), &content, "v1", 0)
+            .unwrap_err()
+            .message
+            .contains("component missing"));
+        assert!(read_view(&args(Some("component"), None), &content, "v1", 0)
+            .unwrap_err()
+            .message
+            .contains("component missing"));
+
+        assert_eq!(
+            read_view(&args(Some("full"), None), &content, "v1", 0).unwrap(),
+            content
+        );
+        assert_eq!(
+            read_view(&args(None, None), &content, "v1", 0).unwrap(),
+            content
+        );
+        assert_eq!(
+            read_view(&args(Some("other"), None), &content, "v1", 0).unwrap(),
+            content
+        );
+    }
+
+    #[test]
+    fn resolve_excerpt_validates_citation_ranges_roles_and_conversation() {
+        use crate::contract::{MessageRole, MessageStatus};
+        let conn = repo::test_conn();
+        let conv = repo::conversation::create(&conn, "excerpt").unwrap();
+        let other = repo::conversation::create(&conn, "other").unwrap();
+        let user = repo::message::insert(
+            &conn,
+            &conv.id,
+            MessageRole::User,
+            "hello",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        let assistant = repo::message::insert(
+            &conn,
+            &conv.id,
+            MessageRole::Assistant,
+            "world",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        let system = repo::message::insert(
+            &conn,
+            &conv.id,
+            MessageRole::System,
+            "sys",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        let streaming = repo::message::insert(
+            &conn,
+            &conv.id,
+            MessageRole::User,
+            "partial",
+            MessageStatus::Streaming,
+            None,
+        )
+        .unwrap();
+        let foreign = repo::message::insert(
+            &conn,
+            &other.id,
+            MessageRole::User,
+            "secret",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+
+        let mut other_type = json!({"type":"Text","props":{"messageIds":[]}});
+        resolve_excerpt(&conn, &conv.id, &mut other_type).unwrap();
+        assert_eq!(other_type["props"]["messageIds"], json!([]));
+
+        let mut no_ids = json!({"type":"ChatSnapshot","props":{}});
+        resolve_excerpt(&conn, &conv.id, &mut no_ids).unwrap();
+        assert!(no_ids["props"].get("messageIds").is_none());
+
+        for bad in [
+            json!({"type":"ChatSnapshot","props":{"messageIds":"bad"}}),
+            json!({"type":"ChatSnapshot","props":{"messageIds":[]}}),
+            json!({"type":"ChatSnapshot","props":{"messageIds": vec!["x"; 101]}}),
+        ] {
+            let mut value = bad;
+            assert!(resolve_excerpt(&conn, &conv.id, &mut value)
+                .unwrap_err()
+                .message
+                .contains("invalid excerpt"));
+        }
+
+        let mut bad_id = json!({"type":"ChatSnapshot","props":{"messageIds":[42]}});
+        assert!(resolve_excerpt(&conn, &conv.id, &mut bad_id)
+            .unwrap_err()
+            .message
+            .contains("invalid message id"));
+
+        let mut missing_msg = json!({"type":"ChatSnapshot","props":{"messageIds":["missing-id"]}});
+        assert!(resolve_excerpt(&conn, &conv.id, &mut missing_msg).is_err());
+
+        let mut foreign_ids =
+            json!({"type":"ChatSnapshot","props":{"messageIds":[foreign.id.clone()]}});
+        assert!(resolve_excerpt(&conn, &conv.id, &mut foreign_ids)
+            .unwrap_err()
+            .message
+            .contains("belongs to another conversation"));
+
+        let mut system_ids =
+            json!({"type":"ChatSnapshot","props":{"messageIds":[system.id.clone()]}});
+        assert!(resolve_excerpt(&conn, &conv.id, &mut system_ids)
+            .unwrap_err()
+            .message
+            .contains("may be quoted"));
+
+        let mut streaming_ids =
+            json!({"type":"ChatSnapshot","props":{"messageIds":[streaming.id.clone()]}});
+        assert!(resolve_excerpt(&conn, &conv.id, &mut streaming_ids)
+            .unwrap_err()
+            .message
+            .contains("may be quoted"));
+
+        let mut valid =
+            json!({"type":"ChatSnapshot","props":{"messageIds":[user.id.clone(), assistant.id.clone()]}});
+        resolve_excerpt(&conn, &conv.id, &mut valid).unwrap();
+        assert_eq!(
+            valid["props"],
+            json!({"messages":[
+                {"role":"user","text":"hello"},
+                {"role":"assistant","text":"world"}
+            ]})
+        );
+    }
+
+    #[test]
+    fn guide_ledger_handles_poisoned_state_and_block_map_cleanup() {
+        let ledger = GuideLedger::default();
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = ledger.state.lock().unwrap();
+            panic!("poison ledger state");
+        }));
+        assert!(poisoned.is_err());
+        ledger.mark_read("conv", ArtifactType::Markdown);
+        assert!(ledger
+            .check("conv", "req", ArtifactType::Markdown, "artifact.create")
+            .is_ok());
+
+        let ledger = GuideLedger::default();
+        for index in 0..258 {
+            let request_id = format!("loop-{index}");
+            assert!(ledger
+                .check("conv", &request_id, ArtifactType::Code, "artifact.create")
+                .is_err());
+        }
+        assert_eq!(ledger.state.lock().unwrap().blocked.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelled_poisoned_invalid_and_guarded_calls_cover_error_paths() {
+        let dir = std::env::temp_dir().join(format!("musecanvas-art-errors-{}", repo::new_id()));
+        let db = Arc::new(Mutex::new(repo::test_conn()));
+        let registry = ToolRegistry::new();
+        register(&registry, db.clone(), dir.clone()).unwrap();
+        let ctx = ToolContext {
+            conversation_id: "conv".into(),
+            assistant_message_id: "msg".into(),
+            request_id: "req".into(),
+            call_id: "call".into(),
+        };
+        let list = registry.resolve_wire_name("mc_artifact_list").unwrap();
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let err = list
+            .execute(ctx.clone(), json!({}), cancelled)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("artifact operation cancelled"));
+
+        let guide = registry.resolve_wire_name("mc_artifact_guide").unwrap();
+        let err = guide
+            .execute(ctx.clone(), json!({"type": 5}), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("arguments are invalid"));
+
+        let poison = db.clone();
+        assert!(std::thread::spawn(move || {
+            let _guard = poison.lock().unwrap();
+            panic!("poison artifact database mutex");
+        })
+        .join()
+        .is_err());
+        let err = list
+            .execute(ctx.clone(), json!({}), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("database lock poisoned"));
+
+        let guarded = ToolRegistry::new();
+        register_guarded(&guarded, db, dir.clone()).unwrap();
+        let create = guarded.resolve_wire_name("mc_artifact_create").unwrap();
+        create.precheck(&ctx, &markdown_create()).unwrap();
+
+        let guarded_fresh = ToolRegistry::new();
+        register_guarded(&guarded_fresh, Arc::new(Mutex::new(repo::test_conn())), dir).unwrap();
+        let update = guarded_fresh.resolve_wire_name("mc_artifact_update").unwrap();
+        let err = update
+            .execute(
+                ctx,
+                json!({"artifactId":"missing","baseVersionId":"ver","content":"text"}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, crate::contract::ErrorKind::NotFound);
+    }
+
+    #[tokio::test]
+    async fn tool_list_persisted_reads_composition_fallback_and_limits() {
+        use crate::contract::{MessageRole, MessageStatus};
+        let conn = repo::test_conn();
+        let conv = repo::conversation::create(&conn, "reads").unwrap();
+        let msg = repo::message::insert(
+            &conn,
+            &conv.id,
+            MessageRole::Assistant,
+            "work",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        let conv_id = conv.id.clone();
+        let msg_id = msg.id.clone();
+        let db = Arc::new(Mutex::new(conn));
+        let dir = std::env::temp_dir().join(format!("musecanvas-art-reads-{}", repo::new_id()));
+        let registry = ToolRegistry::new();
+        register(&registry, db.clone(), dir.clone()).unwrap();
+        let ctx = ToolContext {
+            conversation_id: conv_id.clone(),
+            assistant_message_id: msg_id,
+            request_id: repo::new_id(),
+            call_id: repo::new_id(),
+        };
+
+        let created = run_tool(
+            &registry,
+            &ctx,
+            "mc_artifact_create",
+            json!({"title":"Notes","type":"markdown","content":"# Notes\n\nBody"}),
+        )
+        .await
+        .unwrap();
+        let markdown_id = created.artifact_id.clone().unwrap();
+        let markdown_version = created.artifact_version_id.clone().unwrap();
+
+        let listed = run_tool(&registry, &ctx, "mc_artifact_list", json!({}))
+            .await
+            .unwrap();
+        let listed_value: Value = serde_json::from_str(&listed.content).unwrap();
+        assert_eq!(listed_value.as_array().unwrap().len(), 1);
+        assert_eq!(listed_value[0]["id"], markdown_id);
+        assert_eq!(listed_value[0]["type"], "markdown");
+        assert_eq!(listed_value[0]["title"], "Notes");
+        assert_eq!(listed_value[0]["currentVersionId"], markdown_version);
+        assert!(listed_value[0]["updatedAt"].is_number());
+
+        let read_markdown = run_tool(
+            &registry,
+            &ctx,
+            "mc_artifact_read",
+            json!({"artifactId": markdown_id.clone()}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read_markdown.content, "# Notes\n\nBody");
+        assert_eq!(read_markdown.artifact_operation.as_deref(), Some("read"));
+
+        let tree = json!({
+            "schemaVersion":2,
+            "components":{"m":{"name":"M","type":"Markdown","props":{"content":"Hi"}}},
+            "layout":{"id":"page","type":"Page","children":[{"ref":"m"}]},
+            "tray":[]
+        });
+        let composition = run_tool(
+            &registry,
+            &ctx,
+            "mc_artifact_create",
+            json!({"title":"Comp","type":"composition","content": tree.to_string()}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(composition.artifact_operation.as_deref(), Some("create"));
+        assert!(composition.side_effect_committed);
+        let comp_id = composition.artifact_id.clone().unwrap();
+        let comp_version = composition.artifact_version_id.clone().unwrap();
+
+        let bad_json = run_tool(
+            &registry,
+            &ctx,
+            "mc_artifact_create",
+            json!({"title":"Bad","type":"composition","content":"{oops"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(bad_json.message.contains("invalid JSON in content at line"));
+
+        let missing_pool = run_tool(
+            &registry,
+            &ctx,
+            "mc_artifact_create",
+            json!({"title":"NoPool","type":"composition","content":"{\"schemaVersion\":2}"}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing_pool.kind, crate::contract::ErrorKind::Invalid);
+
+        let outline = run_tool(
+            &registry,
+            &ctx,
+            "mc_artifact_read",
+            json!({"artifactId": comp_id.clone(), "view": "outline"}),
+        )
+        .await
+        .unwrap();
+        let outline_value: Value = serde_json::from_str(&outline.content).unwrap();
+        assert_eq!(outline_value["baseVersionId"], comp_version);
+
+        let big = "x".repeat(MAX_READ_BYTES + 1024);
+        let big_doc = {
+            let conn = db.lock().unwrap();
+            repo::artifact::create_with_summary(
+                &conn,
+                &dir,
+                &conv_id,
+                ArtifactType::Markdown,
+                "Big",
+                &big,
+                None,
+                "agent",
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let too_large =
+            run_tool(&registry, &ctx, "mc_artifact_read", json!({"artifactId": big_doc.id}))
+                .await
+                .unwrap_err();
+        assert!(too_large.message.contains("512 KiB"));
+
+        let wrong_update = run_tool(
+            &registry,
+            &ctx,
+            "mc_artifact_update",
+            json!({"artifactId": comp_id.clone(), "baseVersionId": comp_version.clone(), "content": "x"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(wrong_update.message.contains("use artifact.patch"));
+
+        let wrong_patch = run_tool(
+            &registry,
+            &ctx,
+            "mc_artifact_patch",
+            json!({
+                "artifactId": markdown_id,
+                "baseVersionId": markdown_version,
+                "operations":[{"op":"setTheme","theme":{"mode":"dark"}}]
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(wrong_patch.message.contains("patch requires an active composition"));
+
+        let patched = run_tool(
+            &registry,
+            &ctx,
+            "mc_artifact_patch",
+            json!({
+                "artifactId": comp_id.clone(),
+                "baseVersionId": comp_version,
+                "operations":[{"op":"setTheme","theme":{"mode":"dark"}}]
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(patched.artifact_operation.as_deref(), Some("update"));
+        let new_version = patched.artifact_version_id.unwrap();
+        let saved = repo::artifact::read(&db.lock().unwrap(), &dir, &comp_id, Some(&new_version))
+            .unwrap();
+        assert!(saved.content.contains("dark"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn draft_read_paths_cover_snapshot_success_and_too_large() {
+        use crate::contract::{MessageRole, MessageStatus};
+        let conn = repo::test_conn();
+        let conv = repo::conversation::create(&conn, "draft read").unwrap();
+        let msg = repo::message::insert(
+            &conn,
+            &conv.id,
+            MessageRole::Assistant,
+            "work",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        let db = Arc::new(Mutex::new(conn));
+        let dir = std::env::temp_dir().join(format!("musecanvas-art-draft-reads-{}", repo::new_id()));
+        let registry = ToolRegistry::new();
+        register(&registry, db.clone(), dir.clone()).unwrap();
+        let ctx = ToolContext {
+            conversation_id: conv.id.clone(),
+            assistant_message_id: msg.id.clone(),
+            request_id: repo::new_id(),
+            call_id: repo::new_id(),
+        };
+        let drafts = drafts::Drafts::default();
+        let token = CancellationToken::new();
+        let tree = json!({
+            "schemaVersion":2,
+            "components":{"m":{"name":"M","type":"Markdown","props":{"content":"Hi"}}},
+            "layout":{"id":"page","type":"Page","children":[{"ref":"m"}]},
+            "tray":[]
+        });
+
+        let mut components = serde_json::Map::new();
+        let mut children = Vec::new();
+        for index in 0..9 {
+            let id = format!("c{index}");
+            components.insert(
+                id.clone(),
+                json!({
+                    "name": format!("C{index}"),
+                    "type": "Markdown",
+                    "props": {"content": "a".repeat(60_000)}
+                }),
+            );
+            children.push(json!({"ref": id}));
+        }
+        let big_tree = json!({
+            "schemaVersion":2,
+            "components": components,
+            "layout": {"id":"page","type":"Page","children":children},
+            "tray":[]
+        });
+
+        drafts::ACTIVE
+            .scope(drafts.clone(), async {
+                let create = registry.resolve_wire_name("mc_artifact_create").unwrap();
+                let small = create
+                    .execute(
+                        ToolContext {
+                            call_id: repo::new_id(),
+                            ..ctx.clone()
+                        },
+                        json!({"title":"Small","type":"composition","content": tree.to_string()}),
+                        token.clone(),
+                    )
+                    .await
+                    .unwrap();
+                let small_id = small.artifact_id.unwrap();
+                let read = registry.resolve_wire_name("mc_artifact_read").unwrap();
+                let draft_read = read
+                    .execute(
+                        ToolContext {
+                            call_id: repo::new_id(),
+                            ..ctx.clone()
+                        },
+                        json!({"artifactId": small_id}),
+                        token.clone(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(draft_read.summary.contains("草稿"));
+                assert_eq!(draft_read.artifact_operation.as_deref(), Some("read"));
+                let parsed: Value = serde_json::from_str(&draft_read.content).unwrap();
+                assert_eq!(parsed["schemaVersion"], 2);
+
+                let big = create
+                    .execute(
+                        ToolContext {
+                            call_id: repo::new_id(),
+                            ..ctx.clone()
+                        },
+                        json!({"title":"Big","type":"composition","content": big_tree.to_string()}),
+                        token.clone(),
+                    )
+                    .await
+                    .unwrap();
+                let big_id = big.artifact_id.unwrap();
+                let err = read
+                    .execute(
+                        ToolContext {
+                            call_id: repo::new_id(),
+                            ..ctx.clone()
+                        },
+                        json!({"artifactId": big_id.clone()}),
+                        token.clone(),
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(err.message.contains("draft too large"));
+
+                let outlined = read
+                    .execute(
+                        ToolContext {
+                            call_id: repo::new_id(),
+                            ..ctx.clone()
+                        },
+                        json!({"artifactId": big_id, "view": "outline"}),
+                        token.clone(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(outlined.summary.contains("草稿"));
+                let outline: Value = serde_json::from_str(&outlined.content).unwrap();
+                assert_eq!(outline["draftRevision"], 1);
+            })
+            .await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn patch_with_draft_revision_validates_revision_and_stages_update() {
+        let conn = repo::test_conn();
+        let conv = repo::conversation::create(&conn, "draft patch revision").unwrap();
+        let msg = repo::message::insert(
+            &conn,
+            &conv.id,
+            crate::contract::MessageRole::Assistant,
+            "work",
+            crate::contract::MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        let db = Arc::new(Mutex::new(conn));
+        let dir = std::env::temp_dir().join(format!("musecanvas-art-draft-patch-{}", repo::new_id()));
+        let registry = ToolRegistry::new();
+        register(&registry, db, dir.clone()).unwrap();
+        let ctx = ToolContext {
+            conversation_id: conv.id,
+            assistant_message_id: msg.id,
+            request_id: repo::new_id(),
+            call_id: repo::new_id(),
+        };
+        let drafts = drafts::Drafts::default();
+        let token = CancellationToken::new();
+        let tree = json!({
+            "schemaVersion":2,
+            "components":{"m":{"name":"M","type":"Markdown","props":{"content":"Hi"}}},
+            "layout":{"id":"page","type":"Page","children":[{"ref":"m"}]},
+            "tray":[]
+        });
+
+        drafts::ACTIVE
+            .scope(drafts.clone(), async {
+                let create = registry.resolve_wire_name("mc_artifact_create").unwrap();
+                let staged = create
+                    .execute(
+                        ToolContext {
+                            call_id: repo::new_id(),
+                            ..ctx.clone()
+                        },
+                        json!({"title":"Staged","type":"composition","content": tree.to_string()}),
+                        token.clone(),
+                    )
+                    .await
+                    .unwrap();
+                let key = staged.artifact_id.unwrap();
+                let patch = registry.resolve_wire_name("mc_artifact_patch").unwrap();
+                let stale = patch
+                    .execute(
+                        ToolContext {
+                            call_id: repo::new_id(),
+                            ..ctx.clone()
+                        },
+                        json!({
+                            "artifactId": key.clone(),
+                            "baseVersionId": "draft",
+                            "draftRevision": 2,
+                            "operations":[{"op":"setTheme","theme":{"mode":"dark"}}]
+                        }),
+                        token.clone(),
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(stale.message.contains("草稿已更新"));
+
+                let updated = patch
+                    .execute(
+                        ToolContext {
+                            call_id: repo::new_id(),
+                            ..ctx.clone()
+                        },
+                        json!({
+                            "artifactId": key.clone(),
+                            "baseVersionId": "draft",
+                            "draftRevision": 1,
+                            "operations":[{"op":"setTheme","theme":{"mode":"dark"}}]
+                        }),
+                        token.clone(),
+                    )
+                    .await
+                    .unwrap();
+                let value: Value = serde_json::from_str(&updated.content).unwrap();
+                assert_eq!(value["draftRevision"], 2);
+                assert!(drafts.read(&key).unwrap().unwrap().contains("dark"));
+            })
+            .await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -471,4 +471,117 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind, ErrorKind::Invalid);
     }
+
+    #[test]
+    fn status_label_zh_covers_every_step_status() {
+        assert_eq!(status_label_zh(TaskStepStatus::Pending), "待开始");
+        assert_eq!(status_label_zh(TaskStepStatus::Running), "执行中");
+        assert_eq!(status_label_zh(TaskStepStatus::Completed), "已完成");
+        assert_eq!(status_label_zh(TaskStepStatus::Failed), "已失败");
+        assert_eq!(status_label_zh(TaskStepStatus::Cancelled), "已取消");
+        assert_eq!(status_label_zh(TaskStepStatus::Interrupted), "已中断");
+    }
+
+    #[test]
+    fn precheck_validates_active_step_research_guard_and_poisoned_lock() {
+        let db = test_db();
+        let conv_id = {
+            let conn = db.lock().unwrap();
+            crate::repo::conversation::create(&conn, "Precheck")
+                .unwrap()
+                .id
+        };
+        let ctx = ToolContext {
+            conversation_id: conv_id.clone(),
+            assistant_message_id: String::new(),
+            request_id: "req-precheck".into(),
+            call_id: "call-precheck".into(),
+        };
+        let tool = TaskPlanTool::new(db.clone());
+
+        let zero = tool
+            .precheck(
+                &ctx,
+                &json!({"title":"T","steps":["a"],"activeStep":0}),
+            )
+            .unwrap_err();
+        assert!(zero.message.contains("activeStep 必须在 1 到 1 之间"));
+
+        let too_high = tool
+            .precheck(
+                &ctx,
+                &json!({"title":"T","steps":["a"],"activeStep":2}),
+            )
+            .unwrap_err();
+        assert!(too_high.message.contains("activeStep 必须在 1 到 1 之间"));
+
+        tool.precheck(&ctx, &json!({"title":"T","steps":["a"],"activeStep":1}))
+            .unwrap();
+
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO research_runs (id, conversation_id, mode, stage, created_at, updated_at)
+                 VALUES (?1, ?2, 'research', 'searching', ?3, ?3)",
+                rusqlite::params![crate::repo::new_id(), conv_id, crate::repo::now_ms()],
+            )
+            .unwrap();
+        }
+        let research = tool
+            .precheck(&ctx, &json!({"title":"T","steps":["a"]}))
+            .unwrap_err();
+        assert!(research.message.contains("专题研究任务"));
+
+        let poisoned_db = test_db();
+        let poison = poisoned_db.clone();
+        assert!(std::thread::spawn(move || {
+            let _guard = poison.lock().unwrap();
+            panic!("poison database mutex");
+        })
+        .join()
+        .is_err());
+        let poisoned_tool = TaskPlanTool::new(poisoned_db);
+        let poisoned = poisoned_tool
+            .precheck(&ctx, &json!({"title":"T","steps":["a"]}))
+            .unwrap_err();
+        assert!(poisoned.message.contains("database lock poisoned"));
+    }
+
+    #[tokio::test]
+    async fn execute_reports_poisoned_lock_for_plan_and_update() {
+        let db = test_db();
+        let poison = db.clone();
+        assert!(std::thread::spawn(move || {
+            let _guard = poison.lock().unwrap();
+            panic!("poison database mutex");
+        })
+        .join()
+        .is_err());
+        let ctx = ToolContext {
+            conversation_id: "conv".into(),
+            assistant_message_id: "msg".into(),
+            request_id: "req".into(),
+            call_id: "call".into(),
+        };
+
+        let plan_err = TaskPlanTool::new(db.clone())
+            .execute(
+                ctx.clone(),
+                json!({"title":"T","steps":["a"]}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(plan_err.message.contains("database lock poisoned"));
+
+        let update_err = TaskUpdateTool::new(db)
+            .execute(
+                ctx,
+                json!({"updates":[{"seq":1,"status":"running"}]}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(update_err.message.contains("database lock poisoned"));
+    }
 }

@@ -2363,4 +2363,496 @@ mod tests {
         assert_eq!(plain_caps.details.thinking.source, CapabilitySource::ThirdPartyCatalog);
         assert!(plain_caps.thinking_options.is_empty());
     }
+
+    fn provider_record(
+        protocol: Protocol,
+        base_url: &str,
+        preset: Option<&str>,
+        auth_mode: AuthMode,
+    ) -> ProviderRecord {
+        ProviderRecord {
+            id: format!("prov-{}", repo::new_id()),
+            name: "Test".into(),
+            protocol,
+            base_url: base_url.into(),
+            preset_id: preset.map(str::to_owned),
+            enabled: true,
+            auth_mode,
+            account_meta: None,
+            created_at: 1,
+        }
+    }
+
+    fn catalog_hit(provider_key: &str, model_id: &str) -> super::super::catalog::CatalogModelEntry {
+        super::super::catalog::CatalogModelEntry {
+            catalog_source: "models.dev".into(),
+            provider_key: provider_key.into(),
+            model_id: model_id.into(),
+            normalized_id: normalize_model_id(model_id),
+            display_name: None,
+            tool_call: None,
+            vision: None,
+            reasoning: None,
+            temperature: None,
+            context_tokens: None,
+            max_input_tokens: None,
+            max_output_tokens: None,
+            fetched_at: 1,
+        }
+    }
+
+    fn cached_meta(levels: &[&str], source: &str, fetched_at: i64) -> CachedModelMetadata {
+        CachedModelMetadata {
+            remote_model_id: "gpt-5.4".into(),
+            display_name: Some("GPT-5.4".into()),
+            context_tokens: Some(400_000),
+            max_input_tokens: Some(272_000),
+            max_output_tokens: Some(128_000),
+            reasoning_levels: levels.iter().map(|s| (*s).to_owned()).collect(),
+            is_chat_model: Some(true),
+            source: source.into(),
+            rule_version: RULE_VERSION.into(),
+            fetched_at,
+        }
+    }
+
+    fn poison_cache_locks(cache: &ModelMetaCache) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = cache.entries.lock().unwrap();
+            panic!("poison entries lock");
+        }));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = cache.sync_states.lock().unwrap();
+            panic!("poison sync lock");
+        }));
+    }
+
+    #[test]
+    fn model_meta_cache_handles_poisoned_locks_and_sync_failure() {
+        let cache = ModelMetaCache::new();
+        let provider = provider_record(
+            Protocol::OpenAiResponses,
+            "https://chatgpt.com/backend-api/codex",
+            Some("openai-codex"),
+            AuthMode::CodexOAuth,
+        );
+        let long = "x".repeat(300);
+        cache.record_sync_failure(&provider, 1_000, &long);
+        let status = cache.get_sync_status(&provider).unwrap();
+        assert_eq!(status.last_synced_at, None);
+        assert_eq!(status.last_attempt_at, Some(1_000));
+        assert_eq!(status.source, ModelSyncSource::Unknown);
+        assert!(status.stale);
+        assert_eq!(status.last_error.as_deref().map(str::len), Some(240));
+        cache.record_sync_failure(&provider, 2_000, "second");
+        let status = cache.get_sync_status(&provider).unwrap();
+        assert_eq!(status.last_attempt_at, Some(2_000));
+        assert_eq!(status.last_error.as_deref(), Some("second"));
+        cache.clear_all();
+        assert!(cache.get_sync_status(&provider).is_none());
+
+        let poisoned = ModelMetaCache::new();
+        poison_cache_locks(&poisoned);
+        let models = vec![RemoteModel {
+            remote_id: "gpt-5.4".into(),
+            name: "GPT-5.4".into(),
+            context_tokens: None,
+            max_input_tokens: None,
+            max_output_tokens: None,
+            reasoning_levels: Vec::new(),
+            is_chat_model: None,
+        }];
+        poisoned.store_scope(&provider, &models, 5);
+        assert!(poisoned.get(&provider, "gpt-5.4").is_none());
+        assert!(poisoned.get_sync_status(&provider).is_none());
+        poisoned.record_sync_failure(&provider, 7, "ignored");
+        poisoned.clear_provider(&provider.id);
+        poisoned.clear_all();
+    }
+
+    #[test]
+    fn record_sync_failure_and_preset_sync_cover_session_and_db_paths() {
+        let conn = crate::repo::test_conn();
+        let cache = ModelMetaCache::new();
+        let session_provider = provider_record(
+            Protocol::OpenAiResponses,
+            "https://chatgpt.com/backend-api/codex",
+            Some("openai-codex"),
+            AuthMode::CodexOAuth,
+        );
+        record_preset_sync(&conn, &session_provider, 100, Some("ignored")).unwrap();
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM model_sync_state", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
+        record_sync_failure(&conn, &cache, &session_provider, 100, "bad\ncontrol\u{0007} error").unwrap();
+        let session_status = cache.get_sync_status(&session_provider).unwrap();
+        assert_eq!(session_status.last_attempt_at, Some(100));
+        assert_eq!(session_status.last_error.as_deref(), Some("badcontrol error"));
+
+        let durable = repo::provider::create(
+            &conn,
+            &NewProvider {
+                name: "OpenAI".into(),
+                protocol: Protocol::OpenAiChat,
+                base_url: "https://api.openai.com/v1".into(),
+                preset_id: Some("openai".into()),
+                api_key: None,
+                auth_mode: Some(AuthMode::ApiKey),
+            },
+        )
+        .unwrap();
+        record_sync_failure(&conn, &cache, &durable, 500, "oops\nline").unwrap();
+        let status = get_sync_status(&conn, &cache, &durable).unwrap();
+        assert_eq!(status.last_attempt_at, Some(500));
+        assert_eq!(status.last_error.as_deref(), Some("oopsline"));
+        assert_eq!(status.source, ModelSyncSource::Unknown);
+        assert!(status.stale);
+        assert_eq!(status.last_synced_at, None);
+        // Upsert path refreshes the attempt and error.
+        record_sync_failure(&conn, &cache, &durable, 600, "again").unwrap();
+        let status = get_sync_status(&conn, &cache, &durable).unwrap();
+        assert_eq!(status.last_attempt_at, Some(600));
+        assert_eq!(status.last_error.as_deref(), Some("again"));
+
+        // Preset sync records attempts/errors and upserts on conflict.
+        let long_error = "e".repeat(300);
+        record_preset_sync(&conn, &durable, 400, Some(&long_error)).unwrap();
+        let status = get_sync_status(&conn, &cache, &durable).unwrap();
+        assert_eq!(status.last_attempt_at, Some(400));
+        // The upsert path only updates attempt/error; the original unknown source remains.
+        assert_eq!(status.source, ModelSyncSource::Unknown);
+        assert_eq!(status.last_error.as_deref().map(str::len), Some(240));
+        record_preset_sync(&conn, &durable, 450, None).unwrap();
+        let status = get_sync_status(&conn, &cache, &durable).unwrap();
+        assert_eq!(status.last_attempt_at, Some(450));
+        assert_eq!(status.last_error, None);
+        assert!(!status.stale);
+
+        // Missing sync-state table surfaces a query error.
+        conn.execute("DROP TABLE model_sync_state", []).unwrap();
+        assert!(get_sync_status(&conn, &cache, &durable).is_err());
+    }
+
+    #[test]
+    fn cached_metadata_and_for_model_with_caches_handle_missing_sync_table() {
+        let conn = crate::repo::test_conn();
+        let cache = ModelMetaCache::new();
+        let durable = repo::provider::create(
+            &conn,
+            &NewProvider {
+                name: "OpenAI".into(),
+                protocol: Protocol::OpenAiChat,
+                base_url: "https://api.openai.com/v1".into(),
+                preset_id: Some("openai".into()),
+                api_key: None,
+                auth_mode: Some(AuthMode::ApiKey),
+            },
+        )
+        .unwrap();
+        let _model_id = repo::model::add(&conn, &durable.id, "gpt-4o", "GPT-4o").unwrap().id;
+        assert!(get_cached_metadata(&conn, &cache, &durable, "gpt-4o").unwrap().is_none());
+        conn.execute("DROP TABLE model_capability_cache", []).unwrap();
+        assert!(get_cached_metadata(&conn, &cache, &durable, "gpt-4o").is_err());
+
+        // Only the sync table is missing: model caches resolve with no sync metadata.
+        let conn = crate::repo::test_conn();
+        let durable = repo::provider::create(
+            &conn,
+            &NewProvider {
+                name: "OpenAI".into(),
+                protocol: Protocol::OpenAiChat,
+                base_url: "https://api.openai.com/v1".into(),
+                preset_id: Some("openai".into()),
+                api_key: None,
+                auth_mode: Some(AuthMode::ApiKey),
+            },
+        )
+        .unwrap();
+        let model_id = repo::model::add(&conn, &durable.id, "gpt-4o", "GPT-4o").unwrap().id;
+        conn.execute("DROP TABLE model_sync_state", []).unwrap();
+        let caps = for_model_with_caches(&conn, &cache, &model_id).unwrap();
+        assert_eq!(caps.tool_calling, CapabilityState::Supported);
+        assert_eq!(caps.metadata_source, None);
+    }
+
+    #[test]
+    fn resolve_wrappers_and_codex_metadata_labels_and_empty_levels() {
+        let provider = provider_record(
+            Protocol::OpenAiResponses,
+            "https://api.openai.com/v1",
+            Some("openai"),
+            AuthMode::ApiKey,
+        );
+        let caps = resolve(&provider, "gpt-4o");
+        assert_eq!(caps.tool_calling, CapabilityState::Supported);
+
+        let codex = provider_record(
+            Protocol::OpenAiResponses,
+            "https://chatgpt.com/backend-api/codex",
+            Some("openai-codex"),
+            AuthMode::CodexOAuth,
+        );
+        let meta = cached_meta(
+            &["none", "minimal", "low", "medium", "high", "xhigh", "weird"],
+            "remote",
+            repo::now_ms(),
+        );
+        let caps = resolve_with_metadata(&codex, "gpt-5.4", Some(&meta));
+        let labels: Vec<_> = caps
+            .thinking_options
+            .iter()
+            .map(|option| option.label.as_str())
+            .collect();
+        assert_eq!(
+            labels,
+            vec!["关闭", "极低", "低", "中", "高", "极高", "默认"]
+        );
+        assert_eq!(caps.details.thinking.source, CapabilitySource::ProviderMetadata);
+
+        let empty = cached_meta(&[], "remote", repo::now_ms());
+        let caps = resolve_with_metadata(&codex, "gpt-5.4", Some(&empty));
+        assert!(caps.thinking_options.is_empty());
+        assert_eq!(caps.details.thinking.state, CapabilityState::Unknown);
+        assert_eq!(caps.details.thinking.source, CapabilitySource::Unknown);
+        assert_eq!(caps.context_tokens, Some(400_000));
+    }
+
+    #[test]
+    fn official_unmatched_models_and_vision_fallbacks() {
+        let (conn, ant_id) = model(
+            "anthropic",
+            Protocol::Anthropic,
+            "https://api.anthropic.com/v1",
+            AuthMode::ApiKey,
+            "claude-2.1",
+        );
+        let ant = for_model(&conn, &ant_id).unwrap();
+        assert_eq!(ant.vision, CapabilityState::Unknown);
+        assert_eq!(ant.tool_calling, CapabilityState::Unknown);
+        assert_eq!(ant.temperature, CapabilityState::Unknown);
+        assert_eq!(ant.details.thinking.state, CapabilityState::Unknown);
+        assert!(ant.thinking_options.is_empty());
+
+        let (conn, gem_id) = model(
+            "gemini",
+            Protocol::Gemini,
+            "https://generativelanguage.googleapis.com/v1beta",
+            AuthMode::ApiKey,
+            "gemini-1.5-pro",
+        );
+        let gem = for_model(&conn, &gem_id).unwrap();
+        assert_eq!(gem.vision, CapabilityState::Unknown);
+        assert_eq!(gem.tool_calling, CapabilityState::Unknown);
+        assert_eq!(gem.temperature, CapabilityState::Unknown);
+        assert_eq!(gem.details.thinking.state, CapabilityState::Unknown);
+        assert!(gem.thinking_options.is_empty());
+
+        let (conn, ds_id) = model(
+            "deepseek",
+            Protocol::OpenAiChat,
+            "https://api.deepseek.com/v1",
+            AuthMode::ApiKey,
+            "deepseek-coder",
+        );
+        let ds = for_model(&conn, &ds_id).unwrap();
+        assert_eq!(ds.tool_calling, CapabilityState::Unknown);
+        assert_eq!(ds.temperature, CapabilityState::Unknown);
+        assert_eq!(ds.details.thinking.state, CapabilityState::Unknown);
+        assert!(ds.thinking_options.is_empty());
+
+        let (conn, oa_id) = model(
+            "openai",
+            Protocol::OpenAiChat,
+            "https://api.openai.com/v1",
+            AuthMode::ApiKey,
+            "gpt-3.5-turbo",
+        );
+        let oa = for_model(&conn, &oa_id).unwrap();
+        assert_eq!(oa.tool_calling, CapabilityState::Unknown);
+        assert_eq!(oa.temperature, CapabilityState::Unknown);
+        assert_eq!(oa.details.thinking.state, CapabilityState::Unknown);
+        assert!(oa.thinking_options.is_empty());
+
+        // Codex OAuth against a non-official endpoint is treated as a custom gateway.
+        let (conn, custom_codex_id) = model(
+            "custom-codex",
+            Protocol::OpenAiResponses,
+            "https://custom.example/v1",
+            AuthMode::CodexOAuth,
+            "gpt-5.4",
+        );
+        let custom_codex = for_model(&conn, &custom_codex_id).unwrap();
+        assert_eq!(custom_codex.system_instruction, CapabilityState::Unknown);
+        assert_eq!(custom_codex.tool_calling, CapabilityState::Unknown);
+        assert_eq!(custom_codex.vision, CapabilityState::Unknown);
+
+        // Optional requested thinking settings are accepted without validation.
+        validate_thinking(&conn, &custom_codex_id, None).unwrap();
+        let cache = ModelMetaCache::new();
+        validate_thinking_with_caches(&conn, &cache, &custom_codex_id, None).unwrap();
+    }
+
+    #[test]
+    fn catalog_enrichment_covers_supported_unsupported_and_none_fields() {
+        let gateway = provider_record(
+            Protocol::OpenAiChat,
+            "https://gateway.example/v1",
+            None,
+            AuthMode::ApiKey,
+        );
+
+        // Catalog entry with every optional flag unset leaves Unknown defaults untouched.
+        let empty = catalog_hit("custom", "custom-model");
+        let caps = resolve_with_sources(&gateway, "custom-model", None, Some(&empty));
+        assert_eq!(caps.tool_calling, CapabilityState::Unknown);
+        assert_eq!(caps.vision, CapabilityState::Unknown);
+        assert_eq!(caps.temperature, CapabilityState::Unknown);
+        assert_eq!(caps.details.thinking.state, CapabilityState::Unknown);
+
+        // Official provider with known tool rules ignores catalog overrides for tool calling.
+        let official = provider_record(
+            Protocol::OpenAiResponses,
+            "https://api.openai.com/v1",
+            Some("openai"),
+            AuthMode::ApiKey,
+        );
+        let mut catalog_tool = catalog_hit("openai", "gpt-4o");
+        catalog_tool.tool_call = Some(false);
+        let caps = resolve_with_sources(&official, "gpt-4o", None, Some(&catalog_tool));
+        assert_eq!(caps.tool_calling, CapabilityState::Supported);
+        assert_eq!(caps.details.tool_calling.source, CapabilitySource::OfficialRule);
+
+        // Supported vision + false temperature + false reasoning.
+        let mut supported = catalog_hit("custom", "custom-model");
+        supported.tool_call = Some(true);
+        supported.vision = Some(true);
+        supported.temperature = Some(false);
+        supported.reasoning = Some(false);
+        supported.context_tokens = Some(320_000);
+        supported.max_input_tokens = Some(100_000);
+        supported.max_output_tokens = Some(16_000);
+        let caps = resolve_with_sources(&gateway, "custom-model", None, Some(&supported));
+        assert_eq!(caps.tool_calling, CapabilityState::Supported);
+        assert_eq!(caps.vision, CapabilityState::Supported);
+        assert_eq!(caps.temperature, CapabilityState::Unsupported);
+        assert_eq!(caps.details.thinking.state, CapabilityState::Unsupported);
+        assert_eq!(caps.context_tokens, Some(320_000));
+        assert_eq!(caps.max_input_tokens, Some(100_000));
+        assert_eq!(caps.max_output_tokens, Some(16_000));
+        assert_eq!(caps.details.vision.source, CapabilitySource::ThirdPartyCatalog);
+        assert_eq!(caps.details.temperature.source, CapabilitySource::ThirdPartyCatalog);
+
+        // Unsupported vision branch.
+        let mut no_vision = catalog_hit("custom", "custom-model");
+        no_vision.vision = Some(false);
+        let caps = resolve_with_sources(&gateway, "custom-model", None, Some(&no_vision));
+        assert_eq!(caps.vision, CapabilityState::Unsupported);
+        assert_eq!(caps.details.vision.source, CapabilitySource::ThirdPartyCatalog);
+    }
+
+    #[test]
+    fn catalog_reasoning_defaults_cover_protocols_and_empty_option_models() {
+        let mut reasoning = catalog_hit("custom", "gpt-5.4");
+        reasoning.reasoning = Some(true);
+
+        let openai_gateway = provider_record(
+            Protocol::OpenAiChat,
+            "https://gateway.example/v1",
+            None,
+            AuthMode::ApiKey,
+        );
+        let caps = resolve_with_sources(&openai_gateway, "gpt-5.4", None, Some(&reasoning));
+        assert_eq!(caps.details.thinking.state, CapabilityState::Supported);
+        assert_eq!(caps.thinking_options.len(), 4);
+        assert_eq!(
+            caps.thinking_options[3].label,
+            "极高"
+        );
+
+        // Non-GPT-5 OpenAI catalog reasoning model uses three levels.
+        let mut plain_reasoning = catalog_hit("custom", "custom-model");
+        plain_reasoning.reasoning = Some(true);
+        let caps = resolve_with_sources(&openai_gateway, "custom-model", None, Some(&plain_reasoning));
+        assert_eq!(caps.thinking_options.len(), 3);
+
+        // Models whose catalog reasoning has no configurable levels keep empty options.
+        let mut reasoner = catalog_hit("custom", "deepseek-reasoner");
+        reasoner.reasoning = Some(true);
+        let caps = resolve_with_sources(&openai_gateway, "deepseek-reasoner", None, Some(&reasoner));
+        assert_eq!(caps.details.thinking.state, CapabilityState::Supported);
+        assert!(caps.thinking_options.is_empty());
+        assert_eq!(caps.details.thinking.source, CapabilitySource::ThirdPartyCatalog);
+
+        let mut qwq = catalog_hit("custom", "qwq-32b");
+        qwq.reasoning = Some(true);
+        let caps = resolve_with_sources(&openai_gateway, "qwq-32b", None, Some(&qwq));
+        assert!(caps.thinking_options.is_empty());
+
+        // Anthropic adaptive vs budget defaults.
+        let anthropic_gateway = provider_record(
+            Protocol::Anthropic,
+            "https://gateway.example/v1",
+            None,
+            AuthMode::ApiKey,
+        );
+        let mut adaptive = catalog_hit("custom", "claude-sonnet-4-5");
+        adaptive.reasoning = Some(true);
+        let caps = resolve_with_sources(&anthropic_gateway, "claude-sonnet-4-5", None, Some(&adaptive));
+        assert_eq!(caps.thinking_options.len(), 3);
+        assert!(matches!(
+            caps.thinking_options[0].setting,
+            ThinkingSetting::Effort { .. }
+        ));
+        let mut budget = catalog_hit("custom", "claude-sonnet-4");
+        budget.reasoning = Some(true);
+        let caps = resolve_with_sources(&anthropic_gateway, "claude-sonnet-4", None, Some(&budget));
+        assert_eq!(caps.thinking_options.len(), 4);
+        assert!(matches!(
+            caps.thinking_options[0].setting,
+            ThinkingSetting::Budget { tokens: 2048 }
+        ));
+
+        // Gemini 3 level defaults vs Gemini 2.5 budget defaults.
+        let gemini_gateway = provider_record(
+            Protocol::Gemini,
+            "https://gateway.example/v1",
+            None,
+            AuthMode::ApiKey,
+        );
+        let mut gemini3 = catalog_hit("custom", "gemini-3-pro");
+        gemini3.reasoning = Some(true);
+        let caps = resolve_with_sources(&gemini_gateway, "gemini-3-pro", None, Some(&gemini3));
+        assert_eq!(caps.thinking_options.len(), 4);
+        assert!(matches!(
+            caps.thinking_options[0].setting,
+            ThinkingSetting::Level { .. }
+        ));
+        assert_eq!(caps.thinking_options[0].label, "极低");
+        assert_eq!(caps.thinking_options[1].label, "低");
+        assert_eq!(caps.thinking_options[2].label, "中");
+        assert_eq!(caps.thinking_options[3].label, "高");
+
+        let mut gemini3_custom = catalog_hit("custom", "gemini-3.5-flash");
+        gemini3_custom.reasoning = Some(true);
+        let caps = resolve_with_sources(
+            &gemini_gateway,
+            "gemini-3.5-flash",
+            None,
+            Some(&gemini3_custom),
+        );
+        assert!(matches!(
+            caps.thinking_options[0].setting,
+            ThinkingSetting::Level { .. }
+        ));
+
+        let mut gemini25 = catalog_hit("custom", "gemini-2.5-pro");
+        gemini25.reasoning = Some(true);
+        let caps = resolve_with_sources(&gemini_gateway, "gemini-2.5-pro", None, Some(&gemini25));
+        assert_eq!(caps.thinking_options.len(), 4);
+        assert!(matches!(
+            caps.thinking_options[0].setting,
+            ThinkingSetting::Budget { tokens: 1024 }
+        ));
+    }
 }

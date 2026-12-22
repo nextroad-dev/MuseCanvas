@@ -211,3 +211,89 @@ pub fn adapter_for(
         Protocol::Gemini => Ok(Box::new(gemini::GeminiAdapter::new(cfg, http))),
     }
 }
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+    use futures_util::stream::{self, StreamExt};
+
+    struct DummyAdapter;
+
+    #[async_trait::async_trait]
+    impl ProviderAdapter for DummyAdapter {
+        async fn stream(
+            &self,
+            _req: ChatRequest,
+            _cancel: CancellationToken,
+        ) -> AppResult<BoxStream<'static, AppResult<StreamChunk>>> {
+            Ok(stream::empty::<AppResult<StreamChunk>>().boxed())
+        }
+
+        async fn list_models(&self) -> AppResult<Vec<RemoteModel>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn validate_message_images_rejects_empty_base64() {
+        let messages = vec![ChatMessage {
+            role: MessageRole::User,
+            content: "hello".into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_call_name: None,
+            images: Vec::new(),
+        }];
+        let images = vec![MessageImages {
+            message_index: 0,
+            images: vec![ImagePart {
+                mime_type: "image/png".into(),
+                base64_data: "   ".into(),
+                detail: None,
+                asset_id: None,
+            }],
+        }];
+        let err = validate_message_images(&messages, &images).unwrap_err();
+        assert_eq!(err.kind, crate::contract::ErrorKind::Invalid);
+        assert!(err.message.contains("Base64"));
+    }
+
+    #[tokio::test]
+    async fn default_stream_multimodal_forwards_empty_and_rejects_images() {
+        let adapter = DummyAdapter;
+        let req = ChatRequest {
+            model: "m".into(),
+            system: None,
+            messages: Vec::new(),
+            tools: Vec::new(),
+            temperature: None,
+            max_tokens: None,
+            thinking: None,
+            reasoning_summary: crate::contract::ReasoningSummaryMode::Off,
+        };
+        let streamed = adapter
+            .stream_multimodal(req.clone(), Vec::new(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(streamed.collect::<Vec<_>>().await.is_empty());
+
+        let err = adapter
+            .stream_multimodal(
+                req,
+                vec![MessageImages {
+                    message_index: 0,
+                    images: vec![ImagePart {
+                        mime_type: "image/png".into(),
+                        base64_data: "aGVsbG8=".into(),
+                        detail: None,
+                        asset_id: None,
+                    }],
+                }],
+                CancellationToken::new(),
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.kind, crate::contract::ErrorKind::Invalid);
+    }
+}

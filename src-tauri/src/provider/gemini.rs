@@ -610,6 +610,70 @@ impl ProviderAdapter for GeminiAdapter {
 #[cfg(test)]
 mod stream_tests {
     use super::*;
+    use crate::contract::{AuthMode, Protocol};
+    use axum::routing::get;
+    use axum::Router;
+    use tokio_util::sync::CancellationToken;
+
+    fn gemini_request(model: &str) -> ChatRequest {
+        ChatRequest {
+            model: model.into(),
+            system: None,
+            messages: Vec::new(),
+            tools: Vec::new(),
+            temperature: None,
+            max_tokens: None,
+            thinking: None,
+            reasoning_summary: ReasoningSummaryMode::Off,
+        }
+    }
+
+    fn msg(role: MessageRole, content: &str) -> ChatMessage {
+        ChatMessage {
+            role,
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_call_name: None,
+            images: Vec::new(),
+        }
+    }
+
+    fn image() -> ImagePart {
+        ImagePart {
+            mime_type: "image/png".into(),
+            base64_data: "aGVsbG8=".into(),
+            detail: None,
+            asset_id: None,
+        }
+    }
+
+    fn handler(track_tools: bool, emit_reasoning: bool) -> GeminiStream {
+        GeminiStream {
+            usage: None,
+            continuation: Arc::new(Mutex::new(None)),
+            track_tools,
+            emit_reasoning,
+            calls: BTreeMap::new(),
+            candidate_content: None,
+            finish_reason: None,
+        }
+    }
+
+    fn sse(payload: Value) -> SseEvent {
+        SseEvent {
+            event: None,
+            data: payload.to_string(),
+        }
+    }
+
+    fn poison_continuation(cont: &Arc<Mutex<Option<GeminiContinuation>>>) {
+        let cloned = cont.clone();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = cloned.lock().unwrap();
+            panic!("poison continuation lock");
+        }));
+    }
 
     #[test]
     fn gemini_stream_emits_tool_call_start_with_matching_call_id() {
@@ -655,5 +719,472 @@ mod stream_tests {
             end_chunks.first(),
             Some(StreamChunk::ToolCall(call)) if call.id == start_id && call.name == "mc_web_fetch"
         ));
+    }
+
+    #[test]
+    fn model_name_validates_and_strips_prefix() {
+        assert_eq!(model_name("models/gemini-2.5-pro").unwrap(), "gemini-2.5-pro");
+        assert_eq!(model_name("gemini_3.0-preview").unwrap(), "gemini_3.0-preview");
+        assert_eq!(model_name("").unwrap_err().kind, ErrorKind::Invalid);
+        assert_eq!(model_name("bad/id").unwrap_err().kind, ErrorKind::Invalid);
+        assert_eq!(model_name("bad id").unwrap_err().kind, ErrorKind::Invalid);
+    }
+
+    #[test]
+    fn request_body_covers_images_system_tools_and_thinking_edges() {
+        let mut req = gemini_request("gemini-2.5-pro");
+        req.system = Some("sys".into());
+        req.temperature = Some(0.5);
+        req.max_tokens = Some(2048);
+        req.messages = vec![
+            msg(MessageRole::User, ""),
+            msg(MessageRole::System, "ignored system"),
+            ChatMessage {
+                role: MessageRole::Assistant,
+                content: "plan".into(),
+                tool_calls: vec![ToolCall {
+                    id: "call_1".into(),
+                    name: "mc_web_search".into(),
+                    arguments: r#"{"query":"x"}"#.into(),
+                }],
+                tool_call_id: None,
+                tool_call_name: None,
+                images: Vec::new(),
+            },
+            msg(MessageRole::Assistant, "hello"),
+            ChatMessage {
+                role: MessageRole::Tool,
+                content: "result".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: Some("call_1".into()),
+                tool_call_name: Some("mc_web_search".into()),
+                images: Vec::new(),
+            },
+        ];
+        let mut images = BTreeMap::new();
+        images.insert(0usize, vec![image()]);
+        let body = request_body(&req, None, &images).unwrap();
+        assert_eq!(body["systemInstruction"], json!({"parts": [{"text": "sys"}]}));
+        assert_eq!(body["generationConfig"]["temperature"], json!(0.5));
+        assert_eq!(body["generationConfig"]["maxOutputTokens"], json!(2048));
+        assert_eq!(
+            body["contents"][0],
+            json!({"role": "user", "parts": [{"inlineData": {"mimeType": "image/png", "data": "aGVsbG8="}}]})
+        );
+        assert_eq!(
+            body["contents"][1],
+            json!({"role": "model", "parts": [
+                {"text": "plan"},
+                {"functionCall": {"name": "mc_web_search", "args": {"query": "x"}}}
+            ]})
+        );
+        assert_eq!(body["contents"][2], json!({"role": "model", "parts": [{"text": "hello"}]}));
+        assert_eq!(
+            body["contents"][3],
+            json!({"role": "user", "parts": [{"functionResponse": {"name": "mc_web_search", "response": {"result": "result"}}}]})
+        );
+
+        let mut malformed = gemini_request("gemini-2.5-pro");
+        malformed.messages = vec![ChatMessage {
+            role: MessageRole::Assistant,
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "call_bad".into(),
+                name: "f".into(),
+                arguments: "not-json".into(),
+            }],
+            tool_call_id: None,
+            tool_call_name: None,
+            images: Vec::new(),
+        }];
+        let err = request_body(&malformed, None, &BTreeMap::new()).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(err.message.contains("malformed arguments"));
+
+        let mut missing_tool_name = gemini_request("gemini-2.5-pro");
+        missing_tool_name.messages = vec![ChatMessage {
+            role: MessageRole::Tool,
+            content: "result".into(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some("c1".into()),
+            tool_call_name: None,
+            images: Vec::new(),
+        }];
+        let err = request_body(&missing_tool_name, None, &BTreeMap::new()).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(err.message.contains("missing its function name"));
+
+        // Effort thinking arm is a no-op for Gemini.
+        let mut effort = gemini_request("gemini-2.5-pro");
+        effort.thinking = Some(ThinkingSetting::Effort { value: "low".into() });
+        let body = request_body(&effort, None, &BTreeMap::new()).unwrap();
+        assert!(body.get("generationConfig").is_none());
+
+        // Default includeThoughts for known thinking models.
+        let mut thoughts = gemini_request("models/gemini-3-pro");
+        thoughts.reasoning_summary = ReasoningSummaryMode::Concise;
+        let body = request_body(&thoughts, None, &BTreeMap::new()).unwrap();
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"],
+            json!({"includeThoughts": true})
+        );
+        for model in ["gemini-2.5-pro", "gemini-4-ultra", "gpt-4o"] {
+            let mut req = gemini_request(model);
+            req.reasoning_summary = ReasoningSummaryMode::Concise;
+            let body = request_body(&req, None, &BTreeMap::new()).unwrap();
+            if model == "gpt-4o" {
+                assert!(body.get("generationConfig").is_none());
+            } else {
+                assert_eq!(
+                    body["generationConfig"]["thinkingConfig"],
+                    json!({"includeThoughts": true})
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sanitize_gemini_schema_covers_non_object_and_present_enum() {
+        assert_eq!(sanitize_gemini_schema(&json!("raw")), json!("raw"));
+        let preserved = sanitize_gemini_schema(&json!({"const": "a", "enum": ["a", "b"]}));
+        assert_eq!(preserved, json!({"enum": ["a", "b"]}));
+        let non_object_props = sanitize_gemini_schema(&json!({"properties": "nope", "type": "object"}));
+        assert_eq!(non_object_props, json!({"type": "object"}));
+        let nested = sanitize_gemini_schema(&json!({
+            "properties": {
+                "a": {"type": "string", "maxLength": 5},
+                "b": {"const": "fixed"}
+            },
+            "items": {"type": "number", "minLength": 1}
+        }));
+        assert_eq!(
+            nested,
+            json!({
+                "properties": {
+                    "a": {"type": "string"},
+                    "b": {"enum": ["fixed"]}
+                },
+                "items": {"type": "number"}
+            })
+        );
+    }
+
+    #[test]
+    fn stream_event_covers_errors_block_reasons_and_finish_reasons() {
+        let mut h = handler(false, false);
+        assert!(h
+            .on_event(SseEvent {
+                event: None,
+                data: "  ".into(),
+            })
+            .unwrap()
+            .chunks
+            .is_empty());
+
+        let err = h
+            .on_event(sse(json!({"error": {"message": "boom", "type": "bad"}})))
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Provider);
+        assert!(err.message.contains("boom (bad)"));
+
+        let err = h
+            .on_event(sse(json!({"promptFeedback": {"blockReason": "SAFETY"}})))
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Provider);
+        assert!(err.message.contains("blocked the request (SAFETY)"));
+
+        let err = h
+            .on_event(sse(json!({
+                "candidates": [{"index": 0, "finishReason": "BLOCKLIST"}]
+            })))
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Provider);
+        assert!(err.message.contains("blocked the response (BLOCKLIST)"));
+
+        // Non-zero candidate index is ignored.
+        let flow = h
+            .on_event(sse(json!({
+                "candidates": [{"index": 1, "content": {"parts": [{"text": "skipped"}]}}]
+            })))
+            .unwrap();
+        assert!(flow.chunks.is_empty());
+
+        // MAX_TOKENS maps to Length; unknown reason maps to Other.
+        assert!(h
+            .on_event(sse(json!({
+                "candidates": [{"index": 0, "finishReason": "MAX_TOKENS", "content": {"parts": [{"text": "cut"}]}}]
+            })))
+            .unwrap()
+            .chunks
+            .iter()
+            .any(|c| matches!(c, StreamChunk::Delta(t) if t == "cut")));
+        assert_eq!(h.finish_reason, Some(TurnFinishReason::Length));
+
+        assert!(h
+            .on_event(sse(json!({"candidates": [{"index": 0, "finishReason": "RECITATION"}]})))
+            .unwrap()
+            .chunks
+            .is_empty());
+        assert_eq!(h.finish_reason, Some(TurnFinishReason::Other));
+
+        // functionCall part while tool tracking is disabled is still skipped cleanly.
+        assert!(h
+            .on_event(sse(json!({
+                "candidates": [{"index": 0, "content": {"parts": [{"functionCall": {"name": "f", "args": {}}}]}}]
+            })))
+            .unwrap()
+            .chunks
+            .is_empty());
+
+        // Usage metadata with reasoning tokens.
+        h.on_event(sse(json!({
+            "usageMetadata": {"promptTokenCount": 11, "candidatesTokenCount": 4, "thoughtsTokenCount": 2},
+            "candidates": []
+        })))
+        .unwrap();
+        let usage = h.usage.as_ref().unwrap();
+        assert_eq!(usage.input_tokens, 11);
+        assert_eq!(usage.output_tokens, 6);
+        assert_eq!(usage.reasoning_tokens, Some(2));
+
+        // Empty text / missing text parts produce no deltas.
+        assert!(h
+            .on_event(sse(json!({
+                "candidates": [{"index": 0, "content": {"parts": [
+                    {"text": ""},
+                    {"text": "ok"},
+                    {"no_text": true}
+                ]}}]
+            })))
+            .unwrap()
+            .chunks
+            .iter()
+            .any(|c| matches!(c, StreamChunk::Delta(t) if t == "ok")));
+
+        // No candidates key at all.
+        assert!(h
+            .on_event(sse(json!({"usageMetadata": {"promptTokenCount": 1}})))
+            .unwrap()
+            .chunks
+            .is_empty());
+
+        // Emit reasoning branches: thought parts with text, empty text, and missing text.
+        let mut reasoning = handler(false, true);
+        let flow = reasoning
+            .on_event(sse(json!({
+                "candidates": [{"index": 0, "content": {"parts": [
+                    {"thought": true, "text": "hmm"},
+                    {"thought": true, "text": ""},
+                    {"thought": true}
+                ]}}]
+            })))
+            .unwrap();
+        assert_eq!(flow.chunks, vec![StreamChunk::ReasoningDelta("hmm".into())]);
+        // Thought parts are suppressed when reasoning emission is off.
+        let mut no_reasoning = handler(false, false);
+        let flow = no_reasoning
+            .on_event(sse(json!({
+                "candidates": [{"index": 0, "content": {"parts": [{"thought": true, "text": "hidden"}]}}]
+            })))
+            .unwrap();
+        assert!(flow.chunks.is_empty());
+    }
+
+    #[test]
+    fn stream_tool_call_covers_default_args_duplicate_announcement_and_tracking() {
+        let mut h = handler(true, false);
+        let first = h
+            .on_event(sse(json!({
+                "candidates": [{
+                    "index": 0,
+                    "content": {"role": "model", "parts": [
+                        {"functionCall": {"id": "fc_1", "name": "f"}},
+                        {"functionCall": {"id": "fc_2", "name": "h", "args": {"x": 1}}}
+                    ]}
+                }]
+            })))
+            .unwrap();
+        assert_eq!(
+            first.chunks,
+            vec![
+                StreamChunk::ToolCallStart { id: "fc_1".into(), name: "f".into() },
+                StreamChunk::ToolCallStart { id: "fc_2".into(), name: "h".into() }
+            ]
+        );
+
+        // Repeated identical function calls do not re-announce.
+        let second = h
+            .on_event(sse(json!({
+                "candidates": [{
+                    "index": 0,
+                    "content": {"role": "model", "parts": [
+                        {"functionCall": {"id": "fc_1", "name": "f"}},
+                        {"functionCall": {"id": "fc_2", "name": "h", "args": {"x": 1}}}
+                    ]}
+                }]
+            })))
+            .unwrap();
+        assert!(second.chunks.is_empty());
+
+        // Missing id generates one; missing/empty name prevents announcement.
+        let third = h
+            .on_event(sse(json!({
+                "candidates": [{
+                    "index": 0,
+                    "content": {"role": "model", "parts": [
+                        {"functionCall": {"id": "fc_1", "name": "f"}},
+                        {"functionCall": {"id": "fc_2", "name": "h", "args": {"x": 1}}},
+                        {"functionCall": {"args": {"y": 2}}},
+                        {"functionCall": {"id": "fc_empty_name", "name": "", "args": {}}}
+                    ]}
+                }]
+            })))
+            .unwrap();
+        assert!(third.chunks.is_empty());
+
+        let end = h.on_end();
+        assert!(end.iter().any(|c| matches!(c, StreamChunk::ToolCall(call) if call.id == "fc_1" && call.arguments == "{}")));
+        assert!(end.iter().any(|c| matches!(c, StreamChunk::ToolCall(call) if call.id == "fc_2")));
+        assert!(matches!(end.last(), Some(StreamChunk::TurnComplete(TurnFinishReason::ToolCalls))));
+
+        // Length finish reason is preserved even with tool calls.
+        let mut truncated = handler(true, false);
+        truncated
+            .on_event(sse(json!({
+                "candidates": [{
+                    "index": 0,
+                    "finishReason": "MAX_TOKENS",
+                    "content": {"role": "model", "parts": [{"functionCall": {"id": "fc_cut", "name": "f", "args": {}}}]}
+                }]
+            })))
+            .unwrap();
+        assert!(matches!(
+            truncated.on_end().last(),
+            Some(StreamChunk::TurnComplete(TurnFinishReason::Length))
+        ));
+    }
+
+    #[test]
+    fn on_end_covers_continuation_paths_and_poisoned_locks() {
+        let mut with_call = handler(true, false);
+        with_call.calls.insert(
+            0,
+            PartialFunctionCall {
+                id: "fc_1".into(),
+                name: "f".into(),
+                arguments: "{}".into(),
+                announced: true,
+            },
+        );
+        with_call.candidate_content = Some(json!({"role": "model"}));
+        poison_continuation(&with_call.continuation);
+        let chunks = with_call.on_end();
+        assert!(matches!(chunks.first(), Some(StreamChunk::ToolCall(_))));
+
+        // Candidate content without calls takes the clear branch.
+        let mut no_calls = handler(true, false);
+        let chunks = no_calls.on_end();
+        assert!(matches!(
+            chunks.as_slice(),
+            [StreamChunk::TurnComplete(TurnFinishReason::Other)]
+        ));
+
+        // Poisoned lock with no candidate content/calls still completes.
+        let mut poisoned_empty = handler(true, false);
+        poisoned_empty.finish_reason = Some(TurnFinishReason::Length);
+        poison_continuation(&poisoned_empty.continuation);
+        assert_eq!(
+            poisoned_empty.on_end(),
+            vec![StreamChunk::TurnComplete(TurnFinishReason::Length)]
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_multimodal_reports_poisoned_continuation_lock() {
+        let adapter = GeminiAdapter::new(
+            ProviderConfig {
+                protocol: Protocol::Gemini,
+                base_url: "http://127.0.0.1:1".into(),
+                api_key: "sk-test".into(),
+                auth_mode: AuthMode::ApiKey,
+                account_id: None,
+            },
+            reqwest::Client::new(),
+        );
+        poison_continuation(&adapter.continuation);
+        let err = adapter
+            .stream(gemini_request("gemini-2.5-pro"), CancellationToken::new())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.kind, ErrorKind::Internal);
+        assert!(err.message.contains("lock poisoned"));
+    }
+
+    #[tokio::test]
+    async fn list_models_reports_missing_models_and_token_limits() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route(
+                "/missing/v1beta/models",
+                get(|| async { axum::Json(json!({"object": "list"})) }),
+            )
+            .route(
+                "/ok/v1beta/models",
+                get(|| async {
+                    axum::Json(json!({
+                        "models": [
+                            {"name": "models/gemini-2.5-pro", "displayName": "Gemini 2.5 Pro", "supportedGenerationMethods": ["generateContent"], "inputTokenLimit": 1048576, "outputTokenLimit": 65536},
+                            {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"], "inputTokenLimit": 5000000000u64, "outputTokenLimit": 0},
+                            {"name": "models/embedding-001", "supportedGenerationMethods": ["generateContent"], "inputTokenLimit": 0, "outputTokenLimit": 8192},
+                            {"name": "models/bad model", "supportedGenerationMethods": ["generateContent"]},
+                            {"name": "models/no-generate", "supportedGenerationMethods": ["embedContent"]},
+                            {"name": "", "supportedGenerationMethods": ["generateContent"]},
+                            {"displayName": "no-name"}
+                        ]
+                    }))
+                }),
+            );
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let missing = GeminiAdapter::new(
+            ProviderConfig {
+                protocol: Protocol::Gemini,
+                base_url: format!("http://{addr}/missing/v1beta"),
+                api_key: "sk-test".into(),
+                auth_mode: AuthMode::ApiKey,
+                account_id: None,
+            },
+            client.clone(),
+        );
+        let err = missing.list_models().await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Provider);
+        assert!(err.message.contains("no `models` array"));
+
+        let adapter = GeminiAdapter::new(
+            ProviderConfig {
+                protocol: Protocol::Gemini,
+                base_url: format!("http://{addr}/ok/v1beta"),
+                api_key: "sk-test".into(),
+                auth_mode: AuthMode::ApiKey,
+                account_id: None,
+            },
+            client,
+        );
+        let models = adapter.list_models().await.unwrap();
+        assert_eq!(models.len(), 3);
+        assert_eq!(models[0].remote_id, "gemini-2.5-pro");
+        assert_eq!(models[0].max_input_tokens, Some(1_048_576));
+        assert_eq!(models[0].max_output_tokens, Some(65_536));
+        assert_eq!(models[1].max_input_tokens, None);
+        assert_eq!(models[1].max_output_tokens, None);
+        assert_eq!(models[2].remote_id, "embedding-001");
+        assert_eq!(models[2].max_input_tokens, None);
+        assert_eq!(models[2].max_output_tokens, Some(8192));
+        assert_eq!(models[2].is_chat_model, Some(false));
     }
 }

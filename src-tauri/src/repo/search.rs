@@ -345,4 +345,90 @@ mod tests {
             .unwrap();
         assert_eq!((runs, batches, snaps), (1, 1, 1));
     }
+
+    #[test]
+    fn crud_rename_record_test_result_and_invalid_rows() {
+        use crate::contract::ErrorKind;
+
+        let conn = test_conn();
+        let rec = create(&conn, SearchProviderKind::Exa, "  Exa One  ").unwrap();
+        assert_eq!(rec.name, "Exa One");
+        assert_eq!(
+            rec.credential_ref,
+            format!("musecanvas:search:exa:{}", rec.id)
+        );
+        assert_eq!(get(&conn, &rec.id).unwrap(), rec);
+        assert_eq!(find(&conn, &rec.id).unwrap(), Some(rec.clone()));
+        assert_eq!(find(&conn, "missing").unwrap(), None);
+        assert_eq!(list(&conn).unwrap(), vec![rec.clone()]);
+        let info = rec.clone().into_info(true, true);
+        assert!(info.has_key && info.is_default);
+
+        assert_eq!(
+            rename(&conn, &rec.id, "   ").unwrap_err().kind,
+            ErrorKind::Invalid
+        );
+        assert_eq!(
+            rename(&conn, &rec.id, &"x".repeat(MAX_NAME_CHARS + 1))
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        );
+        let renamed = rename(&conn, &rec.id, " Renamed ").unwrap();
+        assert_eq!(renamed.name, "Renamed");
+        assert_eq!(renamed.revision, rec.revision + 1);
+        assert_eq!(
+            rename(&conn, "missing", "x").unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+
+        let bumped = bump_revision(&conn, &rec.id).unwrap();
+        assert_eq!(bumped.revision, rec.revision + 2);
+        assert_eq!(
+            bump_revision(&conn, "missing").unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+
+        let ok = record_test_result(&conn, &rec.id, SearchTestStatus::Ok, None).unwrap();
+        assert_eq!(ok.last_test_status, Some(SearchTestStatus::Ok));
+        assert_eq!(ok.last_test_error, None);
+        assert!(ok.last_test_at.is_some());
+
+        let raw_error = format!("bad\u{1}{}", "x".repeat(MAX_ERROR_CHARS + 20));
+        let errored =
+            record_test_result(&conn, &rec.id, SearchTestStatus::Error, Some(&raw_error)).unwrap();
+        assert_eq!(errored.last_test_status, Some(SearchTestStatus::Error));
+        let sanitized = errored.last_test_error.unwrap();
+        assert_eq!(sanitized.chars().count(), MAX_ERROR_CHARS);
+        assert!(!sanitized.contains('\u{1}'));
+        assert!(sanitized.starts_with("badx"));
+        assert_eq!(
+            record_test_result(&conn, "missing", SearchTestStatus::Ok, None)
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+
+        delete(&conn, &rec.id).unwrap();
+        assert!(list(&conn).unwrap().is_empty());
+        assert_eq!(
+            delete(&conn, &rec.id).unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+
+        // Corrupt status text surfaces as a conversion error from row mapping.
+        let corrupt = create(&conn, SearchProviderKind::Brave, "Brave").unwrap();
+        conn.pragma_update(None, "ignore_check_constraints", "ON").unwrap();
+        conn.execute(
+            "UPDATE search_providers SET last_test_status = 'bogus' WHERE id = ?1",
+            [&corrupt.id],
+        )
+        .unwrap();
+        conn.pragma_update(None, "ignore_check_constraints", "OFF").unwrap();
+        assert_eq!(
+            get(&conn, &corrupt.id).unwrap_err().kind,
+            ErrorKind::Internal
+        );
+        assert_eq!(list(&conn).unwrap_err().kind, ErrorKind::Internal);
+    }
 }

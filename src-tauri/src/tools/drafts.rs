@@ -347,3 +347,248 @@ fn one_stale_draft_does_not_block_the_others_from_committing() {
     assert!(by_call(&fresh_ctx.call_id).result.is_ok());
     assert_eq!(repo::artifact::list(&db.lock().unwrap(), &conv.id).unwrap().len(), 2);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::{MessageRole, MessageStatus, RuntimePreferencesPatch};
+
+    fn fixture(name: &str) -> (Arc<Mutex<Connection>>, String, String, PathBuf, ToolContext) {
+        let conn = repo::test_conn();
+        let conv = repo::conversation::create(&conn, name).unwrap();
+        let conv_id = conv.id.clone();
+        let msg = repo::message::insert(
+            &conn,
+            &conv.id,
+            MessageRole::Assistant,
+            "working",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        let msg_id = msg.id.clone();
+        let dir = std::env::temp_dir().join(format!("musecanvas-drafts-{}", repo::new_id()));
+        let ctx = ToolContext {
+            conversation_id: conv_id.clone(),
+            assistant_message_id: msg_id.clone(),
+            call_id: repo::new_id(),
+            request_id: repo::new_id(),
+        };
+        (Arc::new(Mutex::new(conn)), conv_id, msg_id, dir, ctx)
+    }
+
+    #[test]
+    fn snapshot_revision_read_event_titles_and_context_edges() {
+        let (db, _conv, _msg, dir, ctx) = fixture("drafts-state");
+        let drafts = Drafts::default();
+        assert!(drafts.snapshot("missing").unwrap().is_none());
+        assert!(drafts.read("missing").unwrap().is_none());
+        drafts.check_revision("missing", 0).unwrap();
+        assert!(drafts.check_revision("missing", 1).unwrap_err().message.contains("草稿已更新"));
+        assert!(drafts.event("missing").unwrap_err().message.contains("missing draft"));
+        assert!(drafts.titles().unwrap().is_empty());
+        assert!(drafts.first_context().unwrap_err().message.contains("missing draft"));
+
+        let raw = include_str!("../../../tests/composer.json");
+        let output = drafts
+            .stage(db, dir, ctx.clone(), None, "Draft".into(), raw.into(), None)
+            .unwrap();
+        let key = output.artifact_id.unwrap();
+        let (title, content, base, rev) = drafts.snapshot(&key).unwrap().unwrap();
+        assert_eq!((title.as_str(), base.as_str(), rev), ("Draft", "draft", 1));
+        assert_eq!(content, raw);
+        drafts.check_revision(&key, 1).unwrap();
+        assert!(drafts.check_revision(&key, 2).is_err());
+        assert_eq!(drafts.read(&key).unwrap().as_deref(), Some(raw));
+        match drafts.event(&key).unwrap() {
+            ChatEvent::ArtifactDraft { request_id, artifact_id, seq, title, .. } => {
+                assert_eq!(request_id, ctx.request_id);
+                assert_eq!(artifact_id, key);
+                assert_eq!(seq, 1);
+                assert_eq!(title, "Draft");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert_eq!(drafts.titles().unwrap(), vec!["Draft".to_owned()]);
+        assert_eq!(drafts.first_context().unwrap(), ctx);
+        drafts.discard().unwrap();
+        assert!(drafts.snapshot(&key).unwrap().is_none());
+    }
+
+    #[test]
+    fn stage_rejects_base_mismatch_and_tracks_explicit_base() {
+        let (db, _conv, _msg, dir, ctx) = fixture("drafts-base");
+        let drafts = Drafts::default();
+        let raw = include_str!("../../../tests/composer.json");
+        drafts
+            .stage(
+                db.clone(),
+                dir.clone(),
+                ctx.clone(),
+                Some(("art-1", "draft")),
+                "Draft".into(),
+                raw.into(),
+                None,
+            )
+            .unwrap();
+        let err = drafts
+            .stage(
+                db.clone(),
+                dir,
+                ctx,
+                Some(("art-1", "version-1")),
+                "Draft".into(),
+                raw.into(),
+                None,
+            )
+            .unwrap_err();
+        assert!(err.message.contains("draft base mismatch"));
+        assert_eq!(drafts.snapshot("art-1").unwrap().unwrap().3, 1);
+
+        let (db, _conv, _msg, dir, ctx) = fixture("drafts-base-ok");
+        let drafts = Drafts::default();
+        drafts
+            .stage(
+                db.clone(),
+                dir.clone(),
+                ctx.clone(),
+                Some(("art-2", "version-2")),
+                "Draft".into(),
+                raw.into(),
+                None,
+            )
+            .unwrap();
+        let (_, _, base, rev) = drafts.snapshot("art-2").unwrap().unwrap();
+        assert_eq!((base.as_str(), rev), ("version-2", 1));
+        drafts
+            .stage(
+                db,
+                dir,
+                ctx,
+                Some(("art-2", "version-2")),
+                "Draft".into(),
+                raw.into(),
+                None,
+            )
+            .unwrap();
+        let (_, _, base, rev) = drafts.snapshot("art-2").unwrap().unwrap();
+        assert_eq!((base.as_str(), rev), ("version-2", 2));
+    }
+
+    #[test]
+    fn poisoned_draft_store_lock_is_reported() {
+        let drafts = Drafts::default();
+        let poison = drafts.clone();
+        assert!(std::thread::spawn(move || {
+            let _guard = poison.0.lock().unwrap();
+            panic!("poison draft store mutex");
+        })
+        .join()
+        .is_err());
+        let err = drafts.snapshot("any").unwrap_err();
+        assert!(err.message.contains("draft lock failed"));
+    }
+
+    #[test]
+    fn commit_refuses_disabled_preferences() {
+        let (db, _conv, _msg, dir, ctx) = fixture("drafts-disabled");
+        {
+            let conn = db.lock().unwrap();
+            repo::settings::update_runtime_preferences(
+                &conn,
+                &RuntimePreferencesPatch {
+                    tools_enabled: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let drafts = Drafts::default();
+        let raw = include_str!("../../../tests/composer.json");
+        drafts
+            .stage(db, dir, ctx, None, "Disabled".into(), raw.into(), None)
+            .unwrap();
+        let results = drafts.commit(&CancellationToken::new()).unwrap();
+        assert_eq!(results.len(), 1);
+        let err = results.into_iter().next().unwrap().result.err().unwrap();
+        assert!(err.message.contains("artifact disabled"));
+    }
+
+    #[test]
+    fn commit_one_reports_poisoned_database_and_cancelled_token() {
+        let (db, _conv, _msg, dir, ctx) = fixture("drafts-poison");
+        let raw = include_str!("../../../tests/composer.json");
+        let drafts = Drafts::default();
+        drafts
+            .stage(db.clone(), dir.clone(), ctx.clone(), None, "Poison".into(), raw.into(), None)
+            .unwrap();
+        let poison = db.clone();
+        assert!(std::thread::spawn(move || {
+            let _guard = poison.lock().unwrap();
+            panic!("poison draft database mutex");
+        })
+        .join()
+        .is_err());
+        let results = drafts.commit(&CancellationToken::new()).unwrap();
+        let err = results.into_iter().next().unwrap().result.err().unwrap();
+        assert!(err.message.contains("database lock failed"));
+
+        let (db, _conv, _msg, dir, ctx) = fixture("drafts-commit-cancel");
+        let drafts = Drafts::default();
+        drafts
+            .stage(db, dir, ctx, None, "Cancel".into(), raw.into(), None)
+            .unwrap();
+        let draft = {
+            let mut guard = drafts.0.lock().unwrap();
+            while guard.len() > 1 {
+                guard.pop();
+            }
+            guard.pop().unwrap()
+        };
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let err = match commit_one(draft, &cancel) {
+            Err(error) => error,
+            Ok(_) => panic!("cancelled draft commit must fail"),
+        };
+        assert!(err.message.contains("saved cancelled"));
+    }
+
+    #[test]
+    fn commit_reports_unchanged_when_content_matches_base() {
+        let (db, _conv, _msg, dir, ctx) = fixture("drafts-unchanged");
+        let drafts = Drafts::default();
+        let raw = include_str!("../../../tests/composer.json");
+        drafts
+            .stage(db.clone(), dir.clone(), ctx.clone(), None, "Same".into(), raw.into(), None)
+            .unwrap();
+        let saved = drafts.commit(&CancellationToken::new()).unwrap().remove(0).result.unwrap();
+        assert!(saved.created);
+        assert!(!saved.unchanged);
+
+        drafts
+            .stage(
+                db.clone(),
+                dir.clone(),
+                ctx,
+                Some((&saved.document.id, &saved.document.version_id)),
+                "Same".into(),
+                raw.into(),
+                None,
+            )
+            .unwrap();
+        let results = drafts.commit(&CancellationToken::new()).unwrap();
+        assert_eq!(results.len(), 1);
+        let outcome = results.into_iter().next().unwrap().result.unwrap();
+        assert!(!outcome.created);
+        assert!(outcome.unchanged);
+        assert_eq!(outcome.document.version_id, saved.document.version_id);
+        assert_eq!(
+            repo::artifact::history(&db.lock().unwrap(), &saved.document.id)
+                .unwrap()
+                .len(),
+            1
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

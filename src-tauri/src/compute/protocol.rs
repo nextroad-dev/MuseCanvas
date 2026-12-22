@@ -194,3 +194,65 @@ except BaseException:
 "#
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_lossy_handles_exact_limit_invalid_utf8_and_continuation_boundaries() {
+        let (text, truncated) = truncate_utf8_lossy(b"hello", 8);
+        assert_eq!(text, "hello");
+        assert!(!truncated);
+
+        let (text, truncated) = truncate_utf8_lossy(&[0xFF, 0xFE, b'a'], 2);
+        assert!(truncated);
+        assert!(text.contains('\u{FFFD}'));
+
+        // Cutting in the middle of a multi-byte char backs up to the boundary.
+        let bytes = "a中b".as_bytes();
+        let (text, truncated) = truncate_utf8_lossy(bytes, 3);
+        assert!(truncated);
+        assert_eq!(text, "a");
+    }
+
+    #[test]
+    fn structured_result_extraction_handles_absent_and_crlf_lines() {
+        assert_eq!(
+            extract_structured_result("plain line\nsecond"),
+            ("plain line\nsecond".to_owned(), None)
+        );
+        let stdout = "keep\r\n__MUSECANVAS_RESULT_JSON__:{\"a\":1}\r\n__MUSECANVAS_RESULT_JSON__:[2]\r\n";
+        let (cleaned, raw) = extract_structured_result(stdout);
+        assert_eq!(raw.as_deref(), Some("[2]"));
+        assert!(cleaned.contains("keep"));
+        assert!(!cleaned.contains("__MUSECANVAS_RESULT_JSON__"));
+    }
+
+    #[test]
+    fn finite_json_rejects_oversize_and_nested_values_validate() {
+        let oversized = " ".repeat(MAX_STRUCTURED_RESULT_BYTES + 1);
+        assert!(parse_finite_json(&oversized).is_err());
+        assert!(parse_finite_json(r#"{"nested":[1,2,{"x":3.5}],"ok":true,"s":"t"}"#).is_ok());
+        assert!(parse_finite_json(r#"{"nested":[1,{"x":NaN}]}"#).is_err());
+    }
+
+    #[test]
+    fn python_bootstrap_embeds_code_input_and_marker_safely() {
+        let none_script = build_python_bootstrap("print('hi')", None);
+        assert!(none_script.contains("_MC_RAW_INPUT = None"));
+        assert!(none_script.contains("_MC_CODE = \"print('hi')\""));
+        assert!(none_script.contains(RESULT_MARKER_PREFIX));
+        assert!(none_script.contains("INPUT_DATA = None"));
+
+        let with_input = build_python_bootstrap("x = \"quoted\"\n", Some(r#"{"a":1}"#));
+        assert!(with_input.contains(r#"_MC_RAW_INPUT = "{\"a\":1}""#));
+        assert!(with_input.contains(r#"_MC_CODE = "x = \"quoted\"\n""#));
+        assert!(with_input.contains("json.loads(_MC_RAW_INPUT)"));
+
+        // Non-ASCII and control characters must still serialize into valid JSON strings.
+        let unicode = build_python_bootstrap("print('中文')\t", Some("输入"));
+        assert!(unicode.contains("print('中文')"));
+        assert!(unicode.contains("输入"));
+    }
+}

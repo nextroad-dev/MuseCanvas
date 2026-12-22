@@ -984,4 +984,238 @@ mod tests {
 
         fs::remove_dir_all(dir).unwrap();
     }
+    #[test]
+    fn suggested_file_name_marks_safe_static_html_and_svg_suffixes() {
+        let html = sample_doc(ArtifactType::Html, "演示页", "<p>x</p>", Some("html"));
+        let svg = sample_doc(ArtifactType::Svg, "图", "<svg></svg>", Some("svg"));
+        let md = sample_doc(ArtifactType::Markdown, "说明", "# x", None);
+        assert_eq!(suggested_file_name(&html, ExportMode::SafeStatic), "演示页-v1-safe.html");
+        assert_eq!(suggested_file_name(&html, ExportMode::Raw), "演示页-v1.html");
+        assert_eq!(suggested_file_name(&svg, ExportMode::SafeStatic), "图-v1-safe.svg");
+        assert_eq!(suggested_file_name(&md, ExportMode::SafeStatic), "说明-v1.md");
+    }
+
+    #[test]
+    fn export_validates_safe_static_modes_and_reports_sanitization_warnings() {
+        let dir = tmp_dir("safe-static-warnings");
+        let dirty_html = sample_doc(
+            ArtifactType::Html,
+            "脏页面",
+            "<!doctype html><html><body onload=\"x()\"><script>alert(1)</script><a href=\"https://evil.example\">x</a></body></html>",
+            Some("html"),
+        );
+        let html_out = export_artifact(
+            &dirty_html,
+            &ExportRequest {
+                target_path: dir.join("dirty-safe.html").to_string_lossy().into_owned(),
+                mode: ExportMode::SafeStatic,
+                allow_overwrite: false,
+                include_sources_markdown: false,
+                include_sources_json: false,
+            },
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(html_out.is_sanitized_copy);
+        assert!(html_out.warnings.iter().any(|w| w.contains("已安全净化")));
+        assert_eq!(html_out.removed_handlers, 1);
+
+        let dirty_svg = sample_doc(
+            ArtifactType::Svg,
+            "脏图",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" onload=\"x()\"><script>alert(1)</script><image href=\"https://evil.example/a.png\"/></svg>",
+            Some("svg"),
+        );
+        let svg_out = export_artifact(
+            &dirty_svg,
+            &ExportRequest {
+                target_path: dir.join("dirty-safe.svg").to_string_lossy().into_owned(),
+                mode: ExportMode::SafeStatic,
+                allow_overwrite: false,
+                include_sources_markdown: false,
+                include_sources_json: false,
+            },
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(svg_out.warnings.iter().any(|w| w.contains("已安全净化")));
+        assert!(svg_out.mode_label.contains("安全静态 SVG"));
+
+        let raw_svg = export_artifact(
+            &dirty_svg,
+            &ExportRequest {
+                target_path: dir.join("raw.svg").to_string_lossy().into_owned(),
+                mode: ExportMode::Raw,
+                allow_overwrite: false,
+                include_sources_markdown: false,
+                include_sources_json: false,
+            },
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(!raw_svg.is_sanitized_copy);
+        assert!(raw_svg.warnings.iter().any(|w| w.contains("未经安全净化")));
+
+        let md = sample_doc(ArtifactType::Markdown, "md", "# x", None);
+        assert_eq!(
+            export_artifact(
+                &md,
+                &ExportRequest {
+                    target_path: dir.join("bad-safe.md").to_string_lossy().into_owned(),
+                    mode: ExportMode::SafeStatic,
+                    allow_overwrite: false,
+                    include_sources_markdown: false,
+                    include_sources_json: false,
+                },
+                None,
+                None,
+                &[],
+            )
+            .unwrap_err()
+            .message,
+            "安全静态副本导出仅适用于 HTML 和 SVG 作品"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn export_png_rejects_wrong_type_and_covers_sidecar_combinations() {
+        let dir = tmp_dir("png-combos");
+        let png_bytes = encode_minimal_png(1, 1, [1, 2, 3, 255]);
+        let md = sample_doc(ArtifactType::Markdown, "md", "# x", None);
+        assert!(export_png(
+            &md,
+            &dir.join("bad.png").to_string_lossy(),
+            &png_bytes,
+            false,
+            false,
+            false,
+            None,
+            &[],
+        )
+        .is_err());
+
+        let chart = sample_doc(
+            ArtifactType::Chart,
+            "图",
+            r#"{"schemaVersion":1,"kind":"bar","categories":["Q1"],"series":[{"name":"S","values":[1]}]}"#,
+            None,
+        );
+        let md_only = export_png(
+            &chart,
+            &dir.join("md-only.png").to_string_lossy(),
+            &png_bytes,
+            false,
+            true,
+            false,
+            None,
+            &sample_sources(),
+        )
+        .unwrap();
+        assert_eq!(md_only.sidecar_paths.len(), 1);
+        assert!(md_only.sidecar_paths[0].ends_with(".sources.md"));
+
+        let json_only = export_png(
+            &chart,
+            &dir.join("json-only.png").to_string_lossy(),
+            &png_bytes,
+            false,
+            false,
+            true,
+            None,
+            &sample_sources(),
+        )
+        .unwrap();
+        assert_eq!(json_only.sidecar_paths.len(), 1);
+        assert!(json_only.sidecar_paths[0].ends_with(".sources.json"));
+
+        let none = export_png(
+            &chart,
+            &dir.join("none.png").to_string_lossy(),
+            &png_bytes,
+            false,
+            false,
+            false,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(none.sidecar_paths.is_empty());
+        assert!(none.mode_label.contains("1×1"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn preflight_export_paths_checks_target_and_sidecars() {
+        let dir = tmp_dir("preflight");
+        let target = dir.join("out.md").to_string_lossy().into_owned();
+        preflight_export_paths(&target, false, true, true).unwrap();
+
+        fs::write(dir.join("out.md"), "exists").unwrap();
+        assert!(preflight_export_paths(&target, false, false, false).is_err());
+        preflight_export_paths(&target, true, false, false).unwrap();
+
+        let target2 = dir.join("fresh.md").to_string_lossy().into_owned();
+        fs::write(dir.join("fresh.sources.md"), "exists").unwrap();
+        assert!(preflight_export_paths(&target2, false, true, false).is_err());
+        assert!(!dir.join("fresh.md").exists());
+
+        let target3 = dir.join("fresh2.md").to_string_lossy().into_owned();
+        fs::write(dir.join("fresh2.sources.json"), "exists").unwrap();
+        assert!(preflight_export_paths(&target3, false, false, true).is_err());
+
+        assert!(preflight_export_paths(
+            &dir.join("missing-dir/file.md").to_string_lossy(),
+            false,
+            false,
+            false,
+        )
+        .is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn export_pdf_covers_sidecar_combinations_and_manifest_override() {
+        let dir = tmp_dir("pdf-sidecars");
+        let report = include_str!("../../tests/fixtures/artifact/monthly_report.json");
+        let comp = sample_doc(ArtifactType::Composition, "月报", report, None);
+        let valid_pdf = b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n";
+        let manifest = Some(serde_json::json!({"sources": [{"localLabel": "M1"}]}));
+
+        let both = export_pdf(
+            &comp,
+            &dir.join("both.pdf").to_string_lossy(),
+            valid_pdf,
+            false,
+            true,
+            true,
+            manifest.clone(),
+            &sample_sources(),
+        )
+        .unwrap();
+        assert_eq!(both.sidecar_paths.len(), 2);
+        assert!(both.sidecar_paths[0].ends_with(".sources.md"));
+        assert!(both.sidecar_paths[1].ends_with(".sources.json"));
+        assert_eq!(both.mode_label, "PDF 文档");
+
+        let none = export_pdf(
+            &comp,
+            &dir.join("none.pdf").to_string_lossy(),
+            valid_pdf,
+            false,
+            false,
+            false,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(none.sidecar_paths.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

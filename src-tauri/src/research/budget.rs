@@ -129,4 +129,19 @@ mod tests {
         assert_ne!(a, c);
         assert_ne!(a, d);
     }
+
+    #[test]
+    fn budget_snapshot_clamps_turn_cap_and_saturates_remaining() {
+        let snap = BudgetSnapshot::new(5, 3, 1, 0);
+        assert_eq!(snap.used, 5);
+        assert_eq!(snap.limit, 3);
+        assert_eq!(snap.remaining, 0);
+        assert_eq!(snap.turn_used, 1);
+        assert_eq!(snap.turn_cap, 1);
+        assert!(snap.unit_label.contains("非账单"));
+
+        let snap = BudgetSnapshot::new(0, 6, 0, 99);
+        assert_eq!(snap.remaining, 6);
+        assert_eq!(snap.turn_cap, MAX_SEARCHES_PER_TURN);
+    }
 }

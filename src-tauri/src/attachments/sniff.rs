@@ -308,3 +308,235 @@ pub fn sniff_attachment(bytes: &[u8], original_name: &str) -> AppResult<SniffRes
         warnings,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn zip_store(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for (name, data) in entries {
+            let mut hasher = crc32fast::Hasher::new();
+            hasher.update(data);
+            let crc = hasher.finalize();
+            let name_bytes = name.as_bytes();
+            let size = data.len() as u32;
+            let lfh_offset = out.len() as u32;
+
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            cd.extend_from_slice(b"PK\x01\x02");
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&size.to_le_bytes());
+            cd.extend_from_slice(&size.to_le_bytes());
+            cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&lfh_offset.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn asset_kind_string_db_mime_extension_and_image_flags() {
+        let cases = [
+            (AssetKind::Png, "png", "image/png", "png", true),
+            (AssetKind::Jpeg, "jpeg", "image/jpeg", "jpg", true),
+            (AssetKind::Webp, "webp", "image/webp", "webp", true),
+            (AssetKind::Text, "text", "text/plain", "txt", false),
+            (AssetKind::Markdown, "markdown", "text/markdown", "md", false),
+            (AssetKind::Csv, "csv", "text/csv", "csv", false),
+            (AssetKind::Pdf, "pdf", "application/pdf", "pdf", false),
+            (
+                AssetKind::Xlsx,
+                "xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "xlsx",
+                false,
+            ),
+            (
+                AssetKind::Docx,
+                "docx",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "docx",
+                false,
+            ),
+        ];
+        for (kind, s, mime, ext, is_image) in cases {
+            assert_eq!(kind.as_str(), s);
+            assert_eq!(kind.mime(), mime);
+            assert_eq!(kind.safe_extension(), ext);
+            assert_eq!(kind.is_image(), is_image);
+            assert_eq!(AssetKind::from_db(s).unwrap(), kind);
+        }
+        assert!(AssetKind::from_db("bogus").is_err());
+    }
+
+    #[test]
+    fn sniff_text_fallbacks_extensions_and_extension_content_mismatches() {
+        assert!(sniff_attachment(&[], "a.txt").is_err());
+        assert!(!looks_like_text(&[]));
+        assert!(!looks_like_text(b"a\0b"));
+        assert!(looks_like_text(b"\xFF\xFE\x41\x00"));
+
+        assert_eq!(
+            sniff_attachment(&[0xFF, 0xFE, 0x41, 0x00], "utf16.txt")
+                .unwrap()
+                .kind,
+            AssetKind::Text
+        );
+        assert_eq!(
+            sniff_attachment(&[0xFE, 0xFF, 0x00, 0x41], "utf16.md")
+                .unwrap()
+                .kind,
+            AssetKind::Markdown
+        );
+        assert_eq!(
+            sniff_attachment(b"# title", "notes.md").unwrap().kind,
+            AssetKind::Markdown
+        );
+        assert_eq!(
+            sniff_attachment(b"# title", "notes.markdown").unwrap().kind,
+            AssetKind::Markdown
+        );
+        assert_eq!(
+            sniff_attachment(b"a\tb", "data.tsv").unwrap().kind,
+            AssetKind::Csv
+        );
+        assert_eq!(
+            sniff_attachment(b"a,b", "data.csv").unwrap().kind,
+            AssetKind::Csv
+        );
+        assert_eq!(
+            sniff_attachment(b"plain", "README").unwrap().kind,
+            AssetKind::Text
+        );
+        assert_eq!(
+            sniff_attachment(b"log line", "run.log").unwrap().kind,
+            AssetKind::Text
+        );
+
+        assert!(sniff_attachment(b"plain", "data.json").is_err());
+        assert!(sniff_attachment(b"plain", "fake.png").is_err());
+        assert!(sniff_attachment(&[0x00, 0x01, 0x02, 0x03], "binary.txt").is_err());
+
+        let png = b"\x89PNG\r\n\x1a\nrest";
+        let mismatch = sniff_attachment(png, "photo.jpg").unwrap();
+        assert_eq!(mismatch.kind, AssetKind::Png);
+        assert!(mismatch
+            .warnings
+            .iter()
+            .any(|w| w.contains("与实际内容类型") && w.contains("jpg")));
+
+        let unknown_ext = sniff_attachment(png, "blob.bin").unwrap();
+        assert_eq!(unknown_ext.kind, AssetKind::Png);
+        assert!(unknown_ext.warnings.is_empty());
+
+        // JPEG magic recognized as Jpeg with a .png expected mismatch.
+        let jpeg = b"\xFF\xD8\xFF\xE0rest";
+        let mismatch = sniff_attachment(jpeg, "photo.png").unwrap();
+        assert_eq!(mismatch.kind, AssetKind::Jpeg);
+        assert!(mismatch.warnings.iter().any(|w| w.contains("png")));
+    }
+
+    #[test]
+    fn sniff_zip_containers_reject_macros_external_links_ambiguity_and_generic_zip() {
+        assert!(sniff_attachment(b"PK\x05\x06", "empty.xlsx")
+            .unwrap_err()
+            .message
+            .contains("空归档"));
+        assert!(sniff_attachment(b"PK\x07\x08", "split.xlsx")
+            .unwrap_err()
+            .message
+            .contains("分卷"));
+
+        let generic = zip_store(&[("hello.txt", b"hi")]);
+        let err = sniff_attachment(&generic, "archive.xlsx").unwrap_err();
+        assert!(err.message.contains("不支持普通 ZIP"));
+
+        let macro_zip = zip_store(&[
+            ("xl/workbook.xml", b"<workbook/>"),
+            ("xl/vbaProject.bin", b"vba"),
+        ]);
+        assert!(sniff_attachment(&macro_zip, "a.xlsx")
+            .unwrap_err()
+            .message
+            .contains("宏或 VBA"));
+
+        let external_zip = zip_store(&[
+            ("xl/workbook.xml", b"<workbook/>"),
+            ("xl/externalLinks/externalLink1.xml", b"<link/>"),
+        ]);
+        assert!(sniff_attachment(&external_zip, "a.xlsx")
+            .unwrap_err()
+            .message
+            .contains("外部工作簿链接"));
+
+        let embeddings_zip = zip_store(&[
+            ("word/document.xml", b"<doc/>"),
+            ("word/embeddings/oleObject1.bin", b"ole"),
+        ]);
+        assert!(sniff_attachment(&embeddings_zip, "a.docx").is_err());
+
+        let ambiguous = zip_store(&[
+            ("xl/workbook.xml", b"<workbook/>"),
+            ("word/document.xml", b"<doc/>"),
+        ]);
+        assert!(sniff_attachment(&ambiguous, "both.zip")
+            .unwrap_err()
+            .message
+            .contains("结构异常"));
+
+        let xlsx = zip_store(&[("xl/workbook.xml", b"<workbook/>")]);
+        assert_eq!(sniff_attachment(&xlsx, "a.xlsx").unwrap().kind, AssetKind::Xlsx);
+        let renamed_xls = sniff_attachment(&xlsx, "legacy.xls").unwrap();
+        assert_eq!(renamed_xls.kind, AssetKind::Xlsx);
+        assert!(renamed_xls
+            .warnings
+            .iter()
+            .any(|w| w.contains("扩展名与实际 XLSX 内容不符")));
+
+        let docx = zip_store(&[("word/document.xml", b"<doc/>")]);
+        assert_eq!(sniff_attachment(&docx, "a.docx").unwrap().kind, AssetKind::Docx);
+        let renamed_doc = sniff_attachment(&docx, "legacy.doc").unwrap();
+        assert_eq!(renamed_doc.kind, AssetKind::Docx);
+        assert!(renamed_doc
+            .warnings
+            .iter()
+            .any(|w| w.contains("扩展名与实际 DOCX 内容不符")));
+    }
+}

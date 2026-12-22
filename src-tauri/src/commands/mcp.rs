@@ -454,4 +454,133 @@ mod tests {
         assert!(prefs.allowed_tools.contains(&tool_b));
         assert!(prefs.allowed_tools.contains(&"web.search".to_string()));
     }
+
+    #[tokio::test]
+    async fn mcp_command_error_paths_and_streamable_http_credentials() {
+        let (state, creds) = state();
+
+        // Updating an unknown id returns NotFound; blank optional fields are trimmed away.
+        let mut unknown = input();
+        unknown.id = Some("missing".into());
+        assert_eq!(
+            save(&state, unknown).await.unwrap_err().kind,
+            crate::contract::ErrorKind::NotFound
+        );
+        let mut trimmed = input();
+        trimmed.working_directory = Some("   ".into());
+        trimmed.url = Some("   ".into());
+        trimmed.enabled = false;
+        let trimmed_info = save(&state, trimmed).await.unwrap();
+        assert!(trimmed_info.config.working_directory.is_none());
+        assert!(trimmed_info.config.url.is_none());
+        assert!(!trimmed_info.connected);
+        assert_eq!(
+            trimmed_info.status_message.as_deref(),
+            Some("Server is disabled; it will not be started")
+        );
+
+        // Credential validation errors.
+        assert_eq!(
+            set_credential(&state, &trimmed_info.config.id, "FIXTURE_TOKEN", "   ")
+                .await
+                .unwrap_err()
+                .kind,
+            crate::contract::ErrorKind::Invalid
+        );
+        let too_long = "x".repeat(MAX_CREDENTIAL_CHARS + 1);
+        assert_eq!(
+            set_credential(&state, &trimmed_info.config.id, "FIXTURE_TOKEN", &too_long)
+                .await
+                .unwrap_err()
+                .kind,
+            crate::contract::ErrorKind::Invalid
+        );
+        assert_eq!(
+            clear_credential(&state, &trimmed_info.config.id, "UNLISTED")
+                .await
+                .unwrap_err()
+                .kind,
+            crate::contract::ErrorKind::Invalid
+        );
+        assert_eq!(
+            set_credential(&state, "missing", "FIXTURE_TOKEN", "secret")
+                .await
+                .unwrap_err()
+                .kind,
+            crate::contract::ErrorKind::NotFound
+        );
+        assert_eq!(
+            clear_credential(&state, "missing", "FIXTURE_TOKEN")
+                .await
+                .unwrap_err()
+                .kind,
+            crate::contract::ErrorKind::NotFound
+        );
+
+        // Streamable HTTP server uses the single HTTP credential slot.
+        let mut http = input();
+        http.name = "HTTP fixture".into();
+        http.transport = McpTransport::StreamableHttp;
+        http.command = None;
+        http.args.clear();
+        http.environment_variables.clear();
+        http.url = Some("https://mcp.example.com/mcp".into());
+        let http_info = save(&state, http).await.unwrap();
+        set_credential(
+            &state,
+            &http_info.config.id,
+            MCP_HTTP_CREDENTIAL_NAME,
+            " bearer-secret ",
+        )
+        .await
+        .unwrap();
+        let listed = list(&state).unwrap();
+        let http_listed = listed
+            .iter()
+            .find(|item| item.config.id == http_info.config.id)
+            .unwrap();
+        assert!(http_listed
+            .configured_credentials
+            .contains(&MCP_HTTP_CREDENTIAL_NAME.to_string()));
+        assert_eq!(
+            creds
+                .get(&credential_id(
+                    &http_info.config.id,
+                    MCP_HTTP_CREDENTIAL_NAME
+                ))
+                .unwrap()
+                .as_deref(),
+            Some("bearer-secret")
+        );
+        clear_credential(&state, &http_info.config.id, MCP_HTTP_CREDENTIAL_NAME)
+            .await
+            .unwrap();
+        assert!(list(&state)
+            .unwrap()
+            .iter()
+            .find(|item| item.config.id == http_info.config.id)
+            .unwrap()
+            .configured_credentials
+            .is_empty());
+
+        // Missing server paths for remove/connect/disconnect.
+        assert_eq!(
+            remove(&state, "missing").await.unwrap_err().kind,
+            crate::contract::ErrorKind::NotFound
+        );
+        assert_eq!(
+            connect(&state, "missing").await.unwrap_err().kind,
+            crate::contract::ErrorKind::NotFound
+        );
+        assert_eq!(
+            disconnect(&state, "missing").await.unwrap_err().kind,
+            crate::contract::ErrorKind::NotFound
+        );
+
+        // Connecting a stdio fixture with a non-existent binary fails locally.
+        assert!(connect(&state, &trimmed_info.config.id).await.is_err());
+        let dis = disconnect(&state, &http_info.config.id).await.unwrap();
+        assert!(!dis.connected);
+        assert!(dis.status_message.unwrap().contains("Disconnected"));
+    }
 }

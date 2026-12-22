@@ -420,4 +420,133 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn validation_limits_missing_find_and_corrupt_rows() {
+        let conn = test_conn();
+
+        assert_eq!(find(&conn, "   ").unwrap(), None);
+        assert_eq!(find(&conn, "missing").unwrap(), None);
+        assert_eq!(get(&conn, "missing").unwrap_err().kind, ErrorKind::NotFound);
+
+        let mut long_name = sample_input("x");
+        long_name.name = "a".repeat(MAX_PACK_NAME_CHARS + 1);
+        assert_eq!(create(&conn, &long_name).unwrap_err().kind, ErrorKind::Invalid);
+
+        let mut long_desc = sample_input("ok");
+        long_desc.description = "a".repeat(MAX_PACK_DESCRIPTION_CHARS + 1);
+        assert_eq!(create(&conn, &long_desc).unwrap_err().kind, ErrorKind::Invalid);
+
+        // Reaches the 30-pack cap and rejects the next create.
+        for i in 0..MAX_STYLE_PACKS {
+            create(&conn, &sample_input(&format!("pack-{i}"))).unwrap();
+        }
+        assert_eq!(
+            create(&conn, &sample_input("pack-overflow"))
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        );
+
+        // Corrupt config JSON is surfaced as an internal conversion error.
+        conn.execute(
+            "INSERT INTO style_packs (id, name, description, config_json, created_at, updated_at)
+             VALUES ('corrupt', 'Corrupt', '', '{bad', 1, 1)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(list(&conn).unwrap_err().kind, ErrorKind::Internal);
+        assert_eq!(find(&conn, "corrupt").unwrap_err().kind, ErrorKind::Internal);
+    }
+
+    #[test]
+    fn update_and_delete_skip_unrelated_or_malformed_global_and_project_bindings() {
+        let conn = test_conn();
+        let pack = create(&conn, &sample_input("绑定")).unwrap();
+        let pack_ref = format!("custom:{}", pack.id);
+        let other_pack = create(&conn, &sample_input("其他包")).unwrap();
+        let other_ref = format!("custom:{}", other_pack.id);
+
+        // Global style JSON is malformed: update/delete must ignore it gracefully.
+        settings::set(&conn, settings::KEY_STYLE_PROFILE, "{bad").unwrap();
+        let p_custom = crate::projects::repo::create(&conn, "自定义项目", None, None).unwrap();
+        crate::projects::repo::update_style_override(
+            &conn,
+            &p_custom.id,
+            Some(&ProjectStyleOverride::Custom {
+                config: StyleConfig::default(),
+            }),
+        )
+        .unwrap();
+        let p_other = crate::projects::repo::create(&conn, "其他包项目", None, None).unwrap();
+        crate::projects::repo::update_style_override(
+            &conn,
+            &p_other.id,
+            Some(&ProjectStyleOverride::Pack {
+                pack_id: other_ref.clone(),
+                snapshot: StyleConfig::default(),
+            }),
+        )
+        .unwrap();
+        let p_bad = crate::projects::repo::create(&conn, "损坏项目", None, None).unwrap();
+        conn.execute(
+            "UPDATE projects SET style_override_json = '{bad' WHERE id = ?1",
+            [&p_bad.id],
+        )
+        .unwrap();
+        let p_match = crate::projects::repo::create(&conn, "绑定项目", None, None).unwrap();
+        crate::projects::repo::update_style_override(
+            &conn,
+            &p_match.id,
+            Some(&ProjectStyleOverride::Pack {
+                pack_id: pack_ref.clone(),
+                snapshot: StyleConfig::default(),
+            }),
+        )
+        .unwrap();
+
+        let mut edited = sample_input("绑定");
+        edited.config.reply_language = ReplyLanguage::En;
+        let updated = update(&conn, &pack.id, &edited).unwrap();
+        assert_eq!(updated.config.reply_language, ReplyLanguage::En);
+        // Malformed global setting remains untouched; matching project snapshot was refreshed.
+        assert_eq!(
+            settings::get(&conn, settings::KEY_STYLE_PROFILE).unwrap().as_deref(),
+            Some("{bad")
+        );
+        let matching = crate::projects::repo::get_project(&conn, &p_match.id).unwrap();
+        assert_eq!(
+            matching.style_override,
+            Some(ProjectStyleOverride::Pack {
+                pack_id: pack_ref.clone(),
+                snapshot: updated.config.clone(),
+            })
+        );
+
+        // A different active global bind and non-matching/malformed project rows are not flagged.
+        settings::set(
+            &conn,
+            settings::KEY_STYLE_PROFILE,
+            &serde_json::to_string(&StyleProfile {
+                active_pack_id: Some(other_ref.clone()),
+                config: StyleConfig::default(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let impact = delete_impact(&conn, &pack.id).unwrap();
+        assert!(!impact.used_by_global);
+        assert_eq!(impact.project_names, vec!["绑定项目".to_owned()]);
+
+        let deleted = delete(&conn, &pack.id).unwrap();
+        assert_eq!(deleted.deleted_pack_id, pack.id);
+        assert!(!deleted.detached_global);
+        assert_eq!(deleted.detached_project_count, 1);
+        // Global active binding remains on the other pack.
+        let prefs = settings::get_runtime_preferences(&conn).unwrap();
+        assert_eq!(
+            prefs.style_profile.active_pack_id.as_deref(),
+            Some(other_ref.as_str())
+        );
+    }
 }

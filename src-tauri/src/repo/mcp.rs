@@ -161,4 +161,48 @@ mod tests {
             crate::contract::ErrorKind::NotFound
         );
     }
+
+    #[test]
+    fn corrupt_settings_and_update_edge_cases() {
+        let conn = test_conn();
+        settings::set(&conn, SETTINGS_KEY, "{not-json").unwrap();
+        assert_eq!(
+            list(&conn).unwrap_err().kind,
+            crate::contract::ErrorKind::Internal
+        );
+        assert_eq!(
+            save_config(&conn, config("x", true)).unwrap_err().kind,
+            crate::contract::ErrorKind::Internal
+        );
+        assert_eq!(
+            remove(&conn, "x").unwrap_err().kind,
+            crate::contract::ErrorKind::Internal
+        );
+
+        settings::delete(&conn, SETTINGS_KEY).unwrap();
+        // Saving an identical config keeps existing discovery metadata intact.
+        save_config(&conn, config("server-1", true)).unwrap();
+        let tools = vec![McpToolInfo {
+            name: "echo".into(),
+            registry_name: None,
+            title: None,
+            description: "Fixture tool".into(),
+            input_schema: serde_json::json!({"type":"object"}),
+            supported: true,
+            unsupported_reason: None,
+        }];
+        update_discovery(&conn, "server-1", tools.clone(), Some("v1".into()), Some("ok".into())).unwrap();
+        save_config(&conn, config("server-1", true)).unwrap();
+        let stored = list(&conn).unwrap();
+        assert_eq!(stored[0].tools, tools);
+        assert_eq!(stored[0].protocol_version.as_deref(), Some("v1"));
+
+        // Updating discovery for an unknown server is NotFound.
+        assert_eq!(
+            update_discovery(&conn, "missing", vec![], None, None)
+                .unwrap_err()
+                .kind,
+            crate::contract::ErrorKind::NotFound
+        );
+    }
 }

@@ -448,4 +448,31 @@ mod tests {
         assert!(day2.contains("2026-Q2 (2026-04-01 to 2026-06-30)"));
         assert!(!day2.contains("Now: 2026-06-30"));
     }
+
+    #[test]
+    fn weekday_labels_timezone_blank_and_invalid_calendar_paths() {
+        assert_eq!(weekday_label_zh(chrono::Weekday::Mon), "星期一");
+        assert_eq!(weekday_label_zh(chrono::Weekday::Wed), "星期三");
+        let snap = LocalDateTimeSnapshot::from_parts(
+            2026,
+            6,
+            30,
+            22,
+            0,
+            0,
+            0,
+            Some("   ".into()),
+        );
+        let note = format_time_context_note(&snap);
+        assert!(note.contains("UTC+00:00\n"));
+        assert!(!note.contains("()"));
+
+        let mut invalid = snap.clone();
+        invalid.month = 0;
+        invalid.timezone_name = None;
+        assert!(compute_relative_anchors(&invalid).is_none());
+        let fallback = format_time_context_note(&invalid);
+        assert!(!fallback.contains("Yesterday:"));
+        assert!(fallback.contains("If the user explicitly specifies"));
+    }
 }

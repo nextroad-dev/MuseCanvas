@@ -1,0 +1,2519 @@
+import { afterAll, afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
+import { installDesktopGuards, isTauriDesktop } from '@/lib/desktop'
+
+// ---------------------------------------------------------------------------
+// Tauri IPC mock for src/lib/api.ts
+//
+// Capture the real module first, then install a process-wide module mock for
+// `@tauri-apps/api/core`. src/lib/api.ts only imports `invoke` and `Channel`
+// from that module. After this file finishes we flip `delegateToActualInvoke`
+// so later tests that happen to load `src/lib/api.ts` delegate to the real
+// `invoke` again (Bun 1.4 cannot un-register a `mock.module` replacement).
+// ---------------------------------------------------------------------------
+
+const actualCore = await import('@tauri-apps/api/core')
+
+type InvokeArgs = Record<string, unknown> | undefined
+interface RecordedInvoke {
+  command: string
+  args: InvokeArgs
+}
+
+const invokeCalls: RecordedInvoke[] = []
+let invokeResult: unknown = undefined
+let invokeError: unknown = null
+let delegateToActualInvoke = false
+let channelCounter = 0
+
+class MockChannel<T = unknown> {
+  id: number
+  onmessage: ((event: T) => void) | null = null
+
+  constructor(onmessage?: (event: T) => void) {
+    this.id = ++channelCounter
+    this.onmessage = onmessage ?? null
+  }
+
+  send(message: T) {
+    this.onmessage?.(message)
+  }
+}
+
+const invokeMock = mock(async (command: string, args?: Record<string, unknown>) => {
+  if (delegateToActualInvoke) {
+    return actualCore.invoke(command, args)
+  }
+  invokeCalls.push({ command, args })
+  if (invokeError !== null) {
+    throw invokeError
+  }
+  return invokeResult
+})
+
+mock.module('@tauri-apps/api/core', () => ({
+  ...actualCore,
+  invoke: invokeMock,
+  Channel: MockChannel,
+}))
+
+const api = await import('@/lib/api')
+
+beforeEach(() => {
+  invokeCalls.length = 0
+  invokeResult = undefined
+  invokeError = null
+})
+
+afterAll(() => {
+  // Preserve real Tauri IPC behavior for any test files that run after this one.
+  delegateToActualInvoke = true
+})
+
+async function expectInvoke<T>(
+  run: () => Promise<T>,
+  command: string,
+  args: InvokeArgs,
+): Promise<T> {
+  const sentinel = { marker: command, nonce: Math.random() }
+  invokeResult = sentinel
+  const result = await run()
+  expect(result).toBe(sentinel as unknown as T)
+  expect(invokeCalls).toHaveLength(1)
+  expect(invokeCalls[0].command).toBe(command)
+  if (args === undefined) {
+    expect(invokeCalls[0].args).toBeUndefined()
+  } else {
+    expect(invokeCalls[0].args).toStrictEqual(args)
+  }
+  return result
+}
+
+interface WrapperCase {
+  exportName: string
+  label: string
+  run: () => Promise<unknown>
+  command: string
+  args: InvokeArgs
+}
+
+const coveredExports = new Set<string>()
+
+function defineWrapperCases(group: string, cases: WrapperCase[]) {
+  describe(group, () => {
+    for (const c of cases) {
+      coveredExports.add(c.exportName)
+      it(`${c.exportName} (${c.label})`, async () => {
+        await expectInvoke(c.run, c.command, c.args)
+      })
+    }
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Conversations, messages, built-in tools
+// ---------------------------------------------------------------------------
+
+defineWrapperCases('Tauri API: conversations & messages', [
+  {
+    exportName: 'conversationList',
+    label: 'no args',
+    run: () => api.conversationList(),
+    command: 'conversation_list',
+    args: undefined,
+  },
+  {
+    exportName: 'conversationCreate',
+    label: 'defaults to null title/projectId',
+    run: () => api.conversationCreate(),
+    command: 'conversation_create',
+    args: { title: null, projectId: null },
+  },
+  {
+    exportName: 'conversationCreate',
+    label: 'explicit title and projectId',
+    run: () => api.conversationCreate('New chat', 'project-1'),
+    command: 'conversation_create',
+    args: { title: 'New chat', projectId: 'project-1' },
+  },
+  {
+    exportName: 'conversationSetArchived',
+    label: 'archives conversation',
+    run: () => api.conversationSetArchived('conv-1', true),
+    command: 'conversation_set_archived',
+    args: { conversationId: 'conv-1', archived: true },
+  },
+  {
+    exportName: 'conversationRename',
+    label: 'renames by id',
+    run: () => api.conversationRename('conv-1', 'Renamed'),
+    command: 'conversation_rename',
+    args: { id: 'conv-1', title: 'Renamed' },
+  },
+  {
+    exportName: 'conversationDelete',
+    label: 'deletes by id',
+    run: () => api.conversationDelete('conv-1'),
+    command: 'conversation_delete',
+    args: { id: 'conv-1' },
+  },
+  {
+    exportName: 'conversationConfigure',
+    label: 'prompt mode and override',
+    run: () => api.conversationConfigure('conv-1', 'replace', 'custom prompt'),
+    command: 'conversation_configure',
+    args: {
+      conversationId: 'conv-1',
+      systemPromptMode: 'replace',
+      systemPromptOverride: 'custom prompt',
+    },
+  },
+  {
+    exportName: 'conversationConfigure',
+    label: 'null prompt override',
+    run: () => api.conversationConfigure('conv-1', 'inherit', null),
+    command: 'conversation_configure',
+    args: {
+      conversationId: 'conv-1',
+      systemPromptMode: 'inherit',
+      systemPromptOverride: null,
+    },
+  },
+  {
+    exportName: 'conversationSetToolApprovalPolicy',
+    label: 'sets policy',
+    run: () => api.conversationSetToolApprovalPolicy('conv-1', 'allow'),
+    command: 'conversation_set_tool_approval_policy',
+    args: { conversationId: 'conv-1', policy: 'allow' },
+  },
+  {
+    exportName: 'conversationSetWebSearchEnabled',
+    label: 'sets enabled flag',
+    run: () => api.conversationSetWebSearchEnabled('conv-1', false),
+    command: 'conversation_set_web_search_enabled',
+    args: { conversationId: 'conv-1', enabled: false },
+  },
+  {
+    exportName: 'messageList',
+    label: 'lists all messages',
+    run: () => api.messageList('conv-1'),
+    command: 'message_list',
+    args: { conversationId: 'conv-1' },
+  },
+  {
+    exportName: 'messageListPage',
+    label: 'defaults to null cursors and limit',
+    run: () => api.messageListPage('conv-1'),
+    command: 'message_list_page',
+    args: { conversationId: 'conv-1', before: null, after: null, limit: null },
+  },
+  {
+    exportName: 'messageListPage',
+    label: 'explicit cursors and limit',
+    run: () =>
+      api.messageListPage(
+        'conv-1',
+        { createdAt: 100, id: 'msg-before' },
+        { createdAt: 200, id: 'msg-after' },
+        25,
+      ),
+    command: 'message_list_page',
+    args: {
+      conversationId: 'conv-1',
+      before: { createdAt: 100, id: 'msg-before' },
+      after: { createdAt: 200, id: 'msg-after' },
+      limit: 25,
+    },
+  },
+  {
+    exportName: 'messageListAround',
+    label: 'defaults to null limits',
+    run: () => api.messageListAround('conv-1', 'msg-5'),
+    command: 'message_list_around',
+    args: {
+      conversationId: 'conv-1',
+      targetMessageId: 'msg-5',
+      beforeLimit: null,
+      afterLimit: null,
+    },
+  },
+  {
+    exportName: 'messageListAround',
+    label: 'explicit limits',
+    run: () => api.messageListAround('conv-1', 'msg-5', 12, 8),
+    command: 'message_list_around',
+    args: {
+      conversationId: 'conv-1',
+      targetMessageId: 'msg-5',
+      beforeLimit: 12,
+      afterLimit: 8,
+    },
+  },
+  {
+    exportName: 'agentToolList',
+    label: 'no args',
+    run: () => api.agentToolList(),
+    command: 'agent_tool_list',
+    args: undefined,
+  },
+])
+
+// ---------------------------------------------------------------------------
+// Artifacts & previews
+// ---------------------------------------------------------------------------
+
+const exportInput = {
+  artifactId: 'art-1',
+  versionId: 'ver-1',
+  format: 'html',
+  destinationPath: 'C:/out/art.html',
+  safeStaticCopy: true,
+}
+const editTarget = { kind: 'html', path: 'body > h1', occurrence: 1 }
+const proposalInput = {
+  conversationId: 'conv-1',
+  artifactId: 'art-1',
+  baseVersionId: 'ver-1',
+  title: 'Fix heading',
+  summary: 'Update heading text',
+  edits: [{ target: editTarget, replacement: 'Hello' }],
+}
+
+defineWrapperCases('Tauri API: artifacts & previews', [
+  {
+    exportName: 'artifactList',
+    label: 'scoped to conversation',
+    run: () => api.artifactList('conv-1'),
+    command: 'artifact_list',
+    args: { conversationId: 'conv-1' },
+  },
+  {
+    exportName: 'artifactRead',
+    label: 'defaults versionId to null',
+    run: () => api.artifactRead('art-1'),
+    command: 'artifact_read',
+    args: { artifactId: 'art-1', versionId: null },
+  },
+  {
+    exportName: 'artifactRead',
+    label: 'explicit versionId',
+    run: () => api.artifactRead('art-1', 'ver-2'),
+    command: 'artifact_read',
+    args: { artifactId: 'art-1', versionId: 'ver-2' },
+  },
+  {
+    exportName: 'artifactHistory',
+    label: 'reads version history',
+    run: () => api.artifactHistory('art-1'),
+    command: 'artifact_history',
+    args: { artifactId: 'art-1' },
+  },
+  {
+    exportName: 'artifactCreate',
+    label: 'defaults language to null',
+    run: () => api.artifactCreate('conv-1', 'html', 'Page', '<h1>Hi</h1>'),
+    command: 'artifact_create',
+    args: {
+      conversationId: 'conv-1',
+      artifactType: 'html',
+      title: 'Page',
+      content: '<h1>Hi</h1>',
+      language: null,
+    },
+  },
+  {
+    exportName: 'artifactCreate',
+    label: 'explicit language',
+    run: () => api.artifactCreate('conv-1', 'code', 'Script', 'print(1)', 'python'),
+    command: 'artifact_create',
+    args: {
+      conversationId: 'conv-1',
+      artifactType: 'code',
+      title: 'Script',
+      content: 'print(1)',
+      language: 'python',
+    },
+  },
+  {
+    exportName: 'artifactUpdate',
+    label: 'defaults title and changeSummary to null',
+    run: () => api.artifactUpdate('art-1', 'ver-1', 'updated body'),
+    command: 'artifact_update',
+    args: {
+      artifactId: 'art-1',
+      baseVersionId: 'ver-1',
+      content: 'updated body',
+      title: null,
+      changeSummary: null,
+    },
+  },
+  {
+    exportName: 'artifactUpdate',
+    label: 'explicit title and changeSummary',
+    run: () =>
+      api.artifactUpdate('art-1', 'ver-1', 'updated body', 'New title', 'Tweak copy'),
+    command: 'artifact_update',
+    args: {
+      artifactId: 'art-1',
+      baseVersionId: 'ver-1',
+      content: 'updated body',
+      title: 'New title',
+      changeSummary: 'Tweak copy',
+    },
+  },
+  {
+    exportName: 'artifactRevert',
+    label: 'reverts to target version',
+    run: () => api.artifactRevert('art-1', 'ver-3', 'ver-1'),
+    command: 'artifact_revert',
+    args: { artifactId: 'art-1', baseVersionId: 'ver-3', targetVersionId: 'ver-1' },
+  },
+  {
+    exportName: 'artifactDiff',
+    label: 'diffs two versions',
+    run: () => api.artifactDiff('conv-1', 'art-1', 'ver-1', 'ver-2'),
+    command: 'artifact_diff',
+    args: {
+      conversationId: 'conv-1',
+      artifactId: 'art-1',
+      fromVersionId: 'ver-1',
+      toVersionId: 'ver-2',
+    },
+  },
+  {
+    exportName: 'artifactLocateTarget',
+    label: 'forwards target object',
+    run: () => api.artifactLocateTarget('conv-1', 'art-1', 'ver-1', editTarget),
+    command: 'artifact_locate_target',
+    args: {
+      conversationId: 'conv-1',
+      artifactId: 'art-1',
+      versionId: 'ver-1',
+      target: editTarget,
+    },
+  },
+  {
+    exportName: 'artifactProposalList',
+    label: 'defaults artifactId to null',
+    run: () => api.artifactProposalList('conv-1'),
+    command: 'artifact_proposal_list',
+    args: { conversationId: 'conv-1', artifactId: null },
+  },
+  {
+    exportName: 'artifactProposalList',
+    label: 'filters by artifactId',
+    run: () => api.artifactProposalList('conv-1', 'art-1'),
+    command: 'artifact_proposal_list',
+    args: { conversationId: 'conv-1', artifactId: 'art-1' },
+  },
+  {
+    exportName: 'artifactProposalCreate',
+    label: 'wraps input',
+    run: () => api.artifactProposalCreate(proposalInput),
+    command: 'artifact_proposal_create',
+    args: { input: proposalInput },
+  },
+  {
+    exportName: 'artifactProposalApply',
+    label: 'applies proposal',
+    run: () => api.artifactProposalApply('conv-1', 'prop-1'),
+    command: 'artifact_proposal_apply',
+    args: { conversationId: 'conv-1', proposalId: 'prop-1' },
+  },
+  {
+    exportName: 'artifactProposalReject',
+    label: 'rejects proposal',
+    run: () => api.artifactProposalReject('conv-1', 'prop-1'),
+    command: 'artifact_proposal_reject',
+    args: { conversationId: 'conv-1', proposalId: 'prop-1' },
+  },
+  {
+    exportName: 'artifactExport',
+    label: 'wraps input',
+    run: () => api.artifactExport(exportInput),
+    command: 'artifact_export',
+    args: { input: exportInput },
+  },
+  {
+    exportName: 'artifactExportPng',
+    label: 'wraps input',
+    run: () => api.artifactExportPng(exportInput),
+    command: 'artifact_export_png',
+    args: { input: exportInput },
+  },
+  {
+    exportName: 'artifactExportPdf',
+    label: 'wraps input',
+    run: () => api.artifactExportPdf(exportInput),
+    command: 'artifact_export_pdf',
+    args: { input: exportInput },
+  },
+  {
+    exportName: 'artifactPickExportPath',
+    label: 'defaults to null filename and extension',
+    run: () => api.artifactPickExportPath(),
+    command: 'artifact_pick_export_path',
+    args: { defaultFileName: null, extension: null },
+  },
+  {
+    exportName: 'artifactPickExportPath',
+    label: 'explicit filename and extension',
+    run: () => api.artifactPickExportPath('report', 'pdf'),
+    command: 'artifact_pick_export_path',
+    args: { defaultFileName: 'report', extension: 'pdf' },
+  },
+  {
+    exportName: 'artifactPreviewRegister',
+    label: 'registers html',
+    run: () => api.artifactPreviewRegister('<h1>Preview</h1>'),
+    command: 'artifact_preview_register',
+    args: { html: '<h1>Preview</h1>' },
+  },
+  {
+    exportName: 'artifactPreviewRelease',
+    label: 'releases by id',
+    run: () => api.artifactPreviewRelease('preview-1'),
+    command: 'artifact_preview_release',
+    args: { id: 'preview-1' },
+  },
+])
+
+// ---------------------------------------------------------------------------
+// Attachments
+// ---------------------------------------------------------------------------
+
+const sliceSelector = { sliceId: 'slice-1', start: 0, end: 100 }
+const visionTarget = { modelId: 'model-1', assetId: 'asset-1' }
+const sendPreviewSlices = [{ sliceId: 'slice-1', includeText: true }]
+const bytesItems = [
+  { originalName: 'notes.txt', base64Data: 'aGVsbG8=', confirmed: true },
+]
+const locator = { kind: 'page', pageStart: 1, pageEnd: 1 }
+const citationWarnings = ['cropped']
+
+defineWrapperCases('Tauri API: attachments', [
+  {
+    exportName: 'attachmentImport',
+    label: 'defaults jobId and confirmed to null',
+    run: () => api.attachmentImport(['C:/a.txt', 'C:/b.pdf']),
+    command: 'attachment_import',
+    args: { paths: ['C:/a.txt', 'C:/b.pdf'], jobId: null, confirmed: null },
+  },
+  {
+    exportName: 'attachmentImport',
+    label: 'explicit jobId and confirmed',
+    run: () => api.attachmentImport(['C:/a.txt'], 'job-1', true),
+    command: 'attachment_import',
+    args: { paths: ['C:/a.txt'], jobId: 'job-1', confirmed: true },
+  },
+  {
+    exportName: 'attachmentImportBytes',
+    label: 'defaults jobId to null',
+    run: () => api.attachmentImportBytes(bytesItems),
+    command: 'attachment_import_bytes',
+    args: { items: bytesItems, jobId: null },
+  },
+  {
+    exportName: 'attachmentImportBytes',
+    label: 'explicit jobId',
+    run: () => api.attachmentImportBytes(bytesItems, 'job-2'),
+    command: 'attachment_import_bytes',
+    args: { items: bytesItems, jobId: 'job-2' },
+  },
+  {
+    exportName: 'attachmentCancelParse',
+    label: 'cancels job',
+    run: () => api.attachmentCancelParse('job-1'),
+    command: 'attachment_cancel_parse',
+    args: { jobId: 'job-1' },
+  },
+  {
+    exportName: 'attachmentPreview',
+    label: 'reads preview',
+    run: () => api.attachmentPreview('asset-1'),
+    command: 'attachment_preview',
+    args: { assetId: 'asset-1' },
+  },
+  {
+    exportName: 'attachmentExtractSlice',
+    label: 'extracts slice',
+    run: () => api.attachmentExtractSlice('asset-1', sliceSelector),
+    command: 'attachment_extract_slice',
+    args: { assetId: 'asset-1', slice: sliceSelector },
+  },
+  {
+    exportName: 'attachmentBuildSendPreview',
+    label: 'defaults budgetChars to null',
+    run: () => api.attachmentBuildSendPreview(visionTarget, sendPreviewSlices),
+    command: 'attachment_build_send_preview',
+    args: { target: visionTarget, slices: sendPreviewSlices, budgetChars: null },
+  },
+  {
+    exportName: 'attachmentBuildSendPreview',
+    label: 'explicit budgetChars',
+    run: () => api.attachmentBuildSendPreview(visionTarget, sendPreviewSlices, 8000),
+    command: 'attachment_build_send_preview',
+    args: { target: visionTarget, slices: sendPreviewSlices, budgetChars: 8000 },
+  },
+  {
+    exportName: 'attachmentListProject',
+    label: 'lists project attachments',
+    run: () => api.attachmentListProject('project-1'),
+    command: 'attachment_list_project',
+    args: { projectId: 'project-1' },
+  },
+  {
+    exportName: 'attachmentAttachProject',
+    label: 'defaults optional fields to null',
+    run: () => api.attachmentAttachProject('project-1', 'asset-1'),
+    command: 'attachment_attach_project',
+    args: {
+      projectId: 'project-1',
+      assetId: 'asset-1',
+      displayName: null,
+      selectedSlice: null,
+      selectedForContext: null,
+    },
+  },
+  {
+    exportName: 'attachmentAttachProject',
+    label: 'explicit optional fields',
+    run: () =>
+      api.attachmentAttachProject('project-1', 'asset-1', 'Notes', sliceSelector, true),
+    command: 'attachment_attach_project',
+    args: {
+      projectId: 'project-1',
+      assetId: 'asset-1',
+      displayName: 'Notes',
+      selectedSlice: sliceSelector,
+      selectedForContext: true,
+    },
+  },
+  {
+    exportName: 'attachmentDetachProject',
+    label: 'detaches asset',
+    run: () => api.attachmentDetachProject('project-1', 'asset-1'),
+    command: 'attachment_detach_project',
+    args: { projectId: 'project-1', assetId: 'asset-1' },
+  },
+  {
+    exportName: 'attachmentReferenceImpact',
+    label: 'queries impact',
+    run: () => api.attachmentReferenceImpact('asset-1'),
+    command: 'attachment_reference_impact',
+    args: { assetId: 'asset-1' },
+  },
+  {
+    exportName: 'attachmentDeleteIfUnreferenced',
+    label: 'deletes unreferenced asset',
+    run: () => api.attachmentDeleteIfUnreferenced('asset-1'),
+    command: 'attachment_delete_if_unreferenced',
+    args: { assetId: 'asset-1' },
+  },
+  {
+    exportName: 'attachmentRenderPdfPageImage',
+    label: 'renders page',
+    run: () => api.attachmentRenderPdfPageImage('asset-1', 3),
+    command: 'attachment_render_pdf_page_image',
+    args: { assetId: 'asset-1', page: 3 },
+  },
+  {
+    exportName: 'attachmentBuildCitation',
+    label: 'defaults warnings to null',
+    run: () => api.attachmentBuildCitation('asset-1', locator, 'quoted', 'p.1'),
+    command: 'attachment_build_citation',
+    args: {
+      assetId: 'asset-1',
+      locator,
+      snippet: 'quoted',
+      localLabel: 'p.1',
+      warnings: null,
+    },
+  },
+  {
+    exportName: 'attachmentBuildCitation',
+    label: 'explicit warnings',
+    run: () =>
+      api.attachmentBuildCitation('asset-1', locator, 'quoted', 'p.1', citationWarnings),
+    command: 'attachment_build_citation',
+    args: {
+      assetId: 'asset-1',
+      locator,
+      snippet: 'quoted',
+      localLabel: 'p.1',
+      warnings: citationWarnings,
+    },
+  },
+  {
+    exportName: 'attachmentListConversation',
+    label: 'lists conversation attachments',
+    run: () => api.attachmentListConversation('conv-1'),
+    command: 'attachment_list_conversation',
+    args: { conversationId: 'conv-1' },
+  },
+  {
+    exportName: 'attachmentRevokeConversation',
+    label: 'revokes attachment',
+    run: () => api.attachmentRevokeConversation('conv-1', 'asset-1'),
+    command: 'attachment_revoke_conversation',
+    args: { conversationId: 'conv-1', assetId: 'asset-1' },
+  },
+  {
+    exportName: 'attachmentPickFiles',
+    label: 'no args',
+    run: () => api.attachmentPickFiles(),
+    command: 'attachment_pick_files',
+    args: undefined,
+  },
+])
+
+// ---------------------------------------------------------------------------
+// Projects, local search & library
+// ---------------------------------------------------------------------------
+
+const styleOverride = { activePackId: 'pack-1' }
+const projectAttachment = {
+  projectId: 'project-1',
+  assetId: 'asset-1',
+  displayName: 'Notes',
+  selectedSlice: sliceSelector,
+  selectedForContext: true,
+}
+const searchQuery = { text: 'brand guidelines', kinds: ['artifact'] }
+const libraryQuery = { query: 'brand', cursor: null, limit: 20 }
+
+defineWrapperCases('Tauri API: projects, search & library', [
+  {
+    exportName: 'projectList',
+    label: 'defaults includeArchived to null',
+    run: () => api.projectList(),
+    command: 'project_list',
+    args: { includeArchived: null },
+  },
+  {
+    exportName: 'projectList',
+    label: 'explicit includeArchived',
+    run: () => api.projectList(true),
+    command: 'project_list',
+    args: { includeArchived: true },
+  },
+  {
+    exportName: 'projectGet',
+    label: 'gets detail',
+    run: () => api.projectGet('project-1'),
+    command: 'project_get',
+    args: { projectId: 'project-1' },
+  },
+  {
+    exportName: 'projectCreate',
+    label: 'defaults optional fields to null',
+    run: () => api.projectCreate('Campaign'),
+    command: 'project_create',
+    args: {
+      name: 'Campaign',
+      description: null,
+      initialInstructions: null,
+      icon: null,
+    },
+  },
+  {
+    exportName: 'projectCreate',
+    label: 'explicit fields',
+    run: () => api.projectCreate('Campaign', 'Launch plan', 'Be concise', 'rocket'),
+    command: 'project_create',
+    args: {
+      name: 'Campaign',
+      description: 'Launch plan',
+      initialInstructions: 'Be concise',
+      icon: 'rocket',
+    },
+  },
+  {
+    exportName: 'projectUpdateIcon',
+    label: 'sets icon',
+    run: () => api.projectUpdateIcon('project-1', 'star'),
+    command: 'project_update_icon',
+    args: { projectId: 'project-1', icon: 'star' },
+  },
+  {
+    exportName: 'projectRename',
+    label: 'renames',
+    run: () => api.projectRename('project-1', 'Renamed project'),
+    command: 'project_rename',
+    args: { projectId: 'project-1', name: 'Renamed project' },
+  },
+  {
+    exportName: 'projectUpdateDescription',
+    label: 'updates description',
+    run: () => api.projectUpdateDescription('project-1', 'Updated description'),
+    command: 'project_update_description',
+    args: { projectId: 'project-1', description: 'Updated description' },
+  },
+  {
+    exportName: 'projectSetArchived',
+    label: 'sets archived',
+    run: () => api.projectSetArchived('project-1', true),
+    command: 'project_set_archived',
+    args: { projectId: 'project-1', archived: true },
+  },
+  {
+    exportName: 'projectUpdateStyleOverride',
+    label: 'null style override',
+    run: () => api.projectUpdateStyleOverride('project-1', null),
+    command: 'project_update_style_override',
+    args: { projectId: 'project-1', styleOverride: null },
+  },
+  {
+    exportName: 'projectUpdateStyleOverride',
+    label: 'explicit style override',
+    run: () => api.projectUpdateStyleOverride('project-1', styleOverride),
+    command: 'project_update_style_override',
+    args: { projectId: 'project-1', styleOverride },
+  },
+  {
+    exportName: 'projectDeleteImpact',
+    label: 'queries delete impact',
+    run: () => api.projectDeleteImpact('project-1'),
+    command: 'project_delete_impact',
+    args: { projectId: 'project-1' },
+  },
+  {
+    exportName: 'projectDelete',
+    label: 'deletes project',
+    run: () => api.projectDelete('project-1'),
+    command: 'project_delete',
+    args: { projectId: 'project-1' },
+  },
+  {
+    exportName: 'projectUpdateInstructions',
+    label: 'updates instructions',
+    run: () => api.projectUpdateInstructions('project-1', 'Always cite sources'),
+    command: 'project_update_instructions',
+    args: { projectId: 'project-1', content: 'Always cite sources' },
+  },
+  {
+    exportName: 'projectListInstructionRevisions',
+    label: 'lists revisions',
+    run: () => api.projectListInstructionRevisions('project-1'),
+    command: 'project_list_instruction_revisions',
+    args: { projectId: 'project-1' },
+  },
+  {
+    exportName: 'projectMoveConversation',
+    label: 'moves out of project (null)',
+    run: () => api.projectMoveConversation('conv-1', null),
+    command: 'project_move_conversation',
+    args: { conversationId: 'conv-1', projectId: null },
+  },
+  {
+    exportName: 'projectMoveConversation',
+    label: 'moves into project',
+    run: () => api.projectMoveConversation('conv-1', 'project-1'),
+    command: 'project_move_conversation',
+    args: { conversationId: 'conv-1', projectId: 'project-1' },
+  },
+  {
+    exportName: 'projectListAssets',
+    label: 'lists assets',
+    run: () => api.projectListAssets('project-1'),
+    command: 'project_list_assets',
+    args: { projectId: 'project-1' },
+  },
+  {
+    exportName: 'projectAttachAsset',
+    label: 'defaults optional fields to null',
+    run: () => api.projectAttachAsset('project-1', 'asset-1'),
+    command: 'project_attach_asset',
+    args: {
+      projectId: 'project-1',
+      assetId: 'asset-1',
+      displayName: null,
+      selectedSlice: null,
+      selectedForContext: null,
+    },
+  },
+  {
+    exportName: 'projectAttachAsset',
+    label: 'explicit optional fields',
+    run: () =>
+      api.projectAttachAsset('project-1', 'asset-1', 'Notes', sliceSelector, true),
+    command: 'project_attach_asset',
+    args: projectAttachment,
+  },
+  {
+    exportName: 'projectDetachAsset',
+    label: 'detaches asset',
+    run: () => api.projectDetachAsset('project-1', 'asset-1'),
+    command: 'project_detach_asset',
+    args: { projectId: 'project-1', assetId: 'asset-1' },
+  },
+  {
+    exportName: 'projectSetAssetSelected',
+    label: 'defaults selectedSlice to null',
+    run: () => api.projectSetAssetSelected('project-1', 'asset-1', false),
+    command: 'project_set_asset_selected',
+    args: {
+      projectId: 'project-1',
+      assetId: 'asset-1',
+      selectedForContext: false,
+      selectedSlice: null,
+    },
+  },
+  {
+    exportName: 'projectSetAssetSelected',
+    label: 'explicit selectedSlice',
+    run: () =>
+      api.projectSetAssetSelected('project-1', 'asset-1', true, sliceSelector),
+    command: 'project_set_asset_selected',
+    args: {
+      projectId: 'project-1',
+      assetId: 'asset-1',
+      selectedForContext: true,
+      selectedSlice: sliceSelector,
+    },
+  },
+  {
+    exportName: 'librarySearchCapability',
+    label: 'no args',
+    run: () => api.librarySearchCapability(),
+    command: 'library_search_capability',
+    args: undefined,
+  },
+  {
+    exportName: 'librarySearch',
+    label: 'wraps query',
+    run: () => api.librarySearch(searchQuery),
+    command: 'library_search',
+    args: { query: searchQuery },
+  },
+  {
+    exportName: 'librarySearchCancel',
+    label: 'cancels search',
+    run: () => api.librarySearchCancel('search-1'),
+    command: 'library_search_cancel',
+    args: { searchId: 'search-1' },
+  },
+  {
+    exportName: 'librarySearchRebuild',
+    label: 'defaults searchId to null',
+    run: () => api.librarySearchRebuild(),
+    command: 'library_search_rebuild',
+    args: { searchId: null },
+  },
+  {
+    exportName: 'librarySearchRebuild',
+    label: 'explicit searchId',
+    run: () => api.librarySearchRebuild('search-2'),
+    command: 'library_search_rebuild',
+    args: { searchId: 'search-2' },
+  },
+  {
+    exportName: 'libraryListArtifacts',
+    label: 'wraps query',
+    run: () => api.libraryListArtifacts(libraryQuery),
+    command: 'library_list_artifacts',
+    args: { query: libraryQuery },
+  },
+  {
+    exportName: 'libraryCopyArtifact',
+    label: 'null source version',
+    run: () => api.libraryCopyArtifact('art-1', null, 'conv-2'),
+    command: 'library_copy_artifact',
+    args: {
+      sourceArtifactId: 'art-1',
+      sourceVersionId: null,
+      targetConversationId: 'conv-2',
+    },
+  },
+  {
+    exportName: 'libraryCopyArtifact',
+    label: 'explicit source version',
+    run: () => api.libraryCopyArtifact('art-1', 'ver-2', 'conv-2'),
+    command: 'library_copy_artifact',
+    args: {
+      sourceArtifactId: 'art-1',
+      sourceVersionId: 'ver-2',
+      targetConversationId: 'conv-2',
+    },
+  },
+])
+
+// ---------------------------------------------------------------------------
+// Providers, models, chat controls, settings & style packs
+// ---------------------------------------------------------------------------
+
+const newProvider = {
+  name: 'OpenAI',
+  protocol: 'openai-chat',
+  baseUrl: 'https://api.openai.com/v1',
+}
+const providerPatch = { name: 'OpenAI Updated', baseUrl: 'https://example.test/v1' }
+const runtimePatch = { temperature: 0.4, maxTokens: 2048 }
+const stylePackInput = { name: 'Editorial', description: 'Crisp', config: { languageStyle: 'direct' } }
+const componentAskInput = {
+  artifactId: 'art-1',
+  conversationId: 'conv-1',
+  componentId: 'chart-1',
+  versionId: 'ver-1',
+  modelId: 'model-1',
+  prompt: 'Summarize this chart',
+  requestId: 'req-1',
+  read: ['data'],
+  update: ['title'],
+  create: false,
+  createParentId: 'parent-1',
+}
+
+defineWrapperCases('Tauri API: providers, models, chat controls & settings', [
+  {
+    exportName: 'providerList',
+    label: 'no args',
+    run: () => api.providerList(),
+    command: 'provider_list',
+    args: undefined,
+  },
+  {
+    exportName: 'providerCreate',
+    label: 'wraps input',
+    run: () => api.providerCreate(newProvider),
+    command: 'provider_create',
+    args: { input: newProvider },
+  },
+  {
+    exportName: 'providerUpdate',
+    label: 'sends id and patch',
+    run: () => api.providerUpdate('prov-1', providerPatch),
+    command: 'provider_update',
+    args: { id: 'prov-1', patch: providerPatch },
+  },
+  {
+    exportName: 'providerDelete',
+    label: 'deletes by id',
+    run: () => api.providerDelete('prov-1'),
+    command: 'provider_delete',
+    args: { id: 'prov-1' },
+  },
+  {
+    exportName: 'providerSetKey',
+    label: 'sets key',
+    run: () => api.providerSetKey('prov-1', 'test-key-value'),
+    command: 'provider_set_key',
+    args: { id: 'prov-1', key: 'test-key-value' },
+  },
+  {
+    exportName: 'providerClearKey',
+    label: 'clears key',
+    run: () => api.providerClearKey('prov-1'),
+    command: 'provider_clear_key',
+    args: { id: 'prov-1' },
+  },
+  {
+    exportName: 'providerFetchModels',
+    label: 'fetches remote models',
+    run: () => api.providerFetchModels('prov-1'),
+    command: 'provider_fetch_models',
+    args: { id: 'prov-1' },
+  },
+  {
+    exportName: 'providerSyncStatus',
+    label: 'reads sync status',
+    run: () => api.providerSyncStatus('prov-1'),
+    command: 'provider_sync_status',
+    args: { id: 'prov-1' },
+  },
+  {
+    exportName: 'modelList',
+    label: 'lists by provider',
+    run: () => api.modelList('prov-1'),
+    command: 'model_list',
+    args: { providerId: 'prov-1' },
+  },
+  {
+    exportName: 'modelAdd',
+    label: 'defaults name to null',
+    run: () => api.modelAdd('prov-1', 'gpt-5'),
+    command: 'model_add',
+    args: { providerId: 'prov-1', remoteId: 'gpt-5', name: null },
+  },
+  {
+    exportName: 'modelAdd',
+    label: 'explicit name',
+    run: () => api.modelAdd('prov-1', 'gpt-5', 'GPT-5'),
+    command: 'model_add',
+    args: { providerId: 'prov-1', remoteId: 'gpt-5', name: 'GPT-5' },
+  },
+  {
+    exportName: 'modelDelete',
+    label: 'deletes by id',
+    run: () => api.modelDelete('model-1'),
+    command: 'model_delete',
+    args: { id: 'model-1' },
+  },
+  {
+    exportName: 'modelCapabilities',
+    label: 'reads capabilities',
+    run: () => api.modelCapabilities('model-1'),
+    command: 'model_capabilities',
+    args: { modelId: 'model-1' },
+  },
+  {
+    exportName: 'modelProbe',
+    label: 'defaults thinking to null',
+    run: () => api.modelProbe('model-1'),
+    command: 'model_probe',
+    args: { modelId: 'model-1', thinking: null },
+  },
+  {
+    exportName: 'modelProbe',
+    label: 'explicit thinking setting',
+    run: () => api.modelProbe('model-1', { kind: 'effort', value: 'high' }),
+    command: 'model_probe',
+    args: { modelId: 'model-1', thinking: { kind: 'effort', value: 'high' } },
+  },
+  {
+    exportName: 'chatToolAvailability',
+    label: 'defaults optional fields to null',
+    run: () => api.chatToolAvailability('model-1'),
+    command: 'chat_tool_availability',
+    args: {
+      modelId: 'model-1',
+      searchProviderId: null,
+      conversationId: null,
+      webSearchEnabled: null,
+      toolApprovalPolicy: null,
+    },
+  },
+  {
+    exportName: 'chatToolAvailability',
+    label: 'explicit fields',
+    run: () =>
+      api.chatToolAvailability('model-1', 'search-1', 'conv-1', true, 'ask'),
+    command: 'chat_tool_availability',
+    args: {
+      modelId: 'model-1',
+      searchProviderId: 'search-1',
+      conversationId: 'conv-1',
+      webSearchEnabled: true,
+      toolApprovalPolicy: 'ask',
+    },
+  },
+  {
+    exportName: 'chatRollback',
+    label: 'rolls back to user message',
+    run: () => api.chatRollback('conv-1', 'msg-1'),
+    command: 'chat_rollback',
+    args: { conversationId: 'conv-1', userMessageId: 'msg-1' },
+  },
+  {
+    exportName: 'componentHistory',
+    label: 'reads component versions',
+    run: () => api.componentHistory('art-1', 'component-1', 'ver-1'),
+    command: 'component_history',
+    args: { artifactId: 'art-1', componentId: 'component-1', versionId: 'ver-1' },
+  },
+  {
+    exportName: 'componentAsk',
+    label: 'wraps input',
+    run: () => api.componentAsk(componentAskInput),
+    command: 'component_ask',
+    args: { input: componentAskInput },
+  },
+  {
+    exportName: 'chatCancel',
+    label: 'cancels request',
+    run: () => api.chatCancel('req-1'),
+    command: 'chat_cancel',
+    args: { requestId: 'req-1' },
+  },
+  {
+    exportName: 'chatApproveTool',
+    label: 'sends approval decision',
+    run: () => api.chatApproveTool('req-1', 'call-1', 'appr-1', 'allowOnce'),
+    command: 'chat_approve_tool',
+    args: {
+      requestId: 'req-1',
+      callId: 'call-1',
+      approvalId: 'appr-1',
+      decision: 'allowOnce',
+    },
+  },
+  {
+    exportName: 'settingsGet',
+    label: 'reads key',
+    run: () => api.settingsGet('theme'),
+    command: 'settings_get',
+    args: { key: 'theme' },
+  },
+  {
+    exportName: 'settingsSet',
+    label: 'writes key/value',
+    run: () => api.settingsSet('theme', 'dark'),
+    command: 'settings_set',
+    args: { key: 'theme', value: 'dark' },
+  },
+  {
+    exportName: 'settingsGetAll',
+    label: 'no args',
+    run: () => api.settingsGetAll(),
+    command: 'settings_get_all',
+    args: undefined,
+  },
+  {
+    exportName: 'runtimePreferencesGet',
+    label: 'no args',
+    run: () => api.runtimePreferencesGet(),
+    command: 'runtime_preferences_get',
+    args: undefined,
+  },
+  {
+    exportName: 'runtimePreferencesUpdate',
+    label: 'wraps patch',
+    run: () => api.runtimePreferencesUpdate(runtimePatch),
+    command: 'runtime_preferences_update',
+    args: { patch: runtimePatch },
+  },
+  {
+    exportName: 'stylePackList',
+    label: 'no args',
+    run: () => api.stylePackList(),
+    command: 'style_pack_list',
+    args: undefined,
+  },
+  {
+    exportName: 'stylePackCreate',
+    label: 'wraps input',
+    run: () => api.stylePackCreate(stylePackInput),
+    command: 'style_pack_create',
+    args: { input: stylePackInput },
+  },
+  {
+    exportName: 'stylePackUpdate',
+    label: 'sends id and input',
+    run: () => api.stylePackUpdate('pack-1', stylePackInput),
+    command: 'style_pack_update',
+    args: { id: 'pack-1', input: stylePackInput },
+  },
+  {
+    exportName: 'stylePackDeleteImpact',
+    label: 'queries delete impact',
+    run: () => api.stylePackDeleteImpact('pack-1'),
+    command: 'style_pack_delete_impact',
+    args: { id: 'pack-1' },
+  },
+  {
+    exportName: 'stylePackDelete',
+    label: 'deletes pack',
+    run: () => api.stylePackDelete('pack-1'),
+    command: 'style_pack_delete',
+    args: { id: 'pack-1' },
+  },
+])
+
+// ---------------------------------------------------------------------------
+// Search providers, fetch pipeline, research, sources
+// ---------------------------------------------------------------------------
+
+const searchProviderInput = {
+  name: 'Brave',
+  kind: 'brave',
+  baseUrl: 'https://search.example.test',
+}
+const searchProviderPatch = { id: 'sp-1', name: 'Brave Updated' }
+const fetchConfig = {
+  mode: 'auto',
+  providerOrder: ['fp-1'],
+  maxPages: 5,
+}
+const fetchProviderInput = {
+  name: 'Local Reader',
+  kind: 'jina',
+  baseUrl: 'https://fetch.example.test',
+}
+const fetchProviderPatch = { id: 'fp-1', name: 'Reader Updated' }
+const fetchTarget = { kind: 'provider', providerId: 'fp-1' }
+const searchResultArg = {
+  providerId: 'sp-1',
+  expectedRevision: 4,
+  query: 'tauri ipc',
+  language: 'en',
+  timeRange: 'week',
+  maxResults: 10,
+  strictLanguageFilter: true,
+  searchId: 'search-1',
+}
+const researchRunArgs = {
+  conversationId: 'conv-1',
+  goal: 'Compare options',
+  subquestions: ['What changed?', 'Who benefits?'],
+  expectedOutput: 'Brief',
+  providerId: 'sp-1',
+  budgetLimit: 6,
+  requestId: 'req-2',
+}
+const manifestInput = {
+  entityKind: 'artifact',
+  entityId: 'art-1',
+  versionId: 'ver-1',
+  content: '<h1>Hello</h1>',
+}
+const manualSearchArgs = {
+  conversationId: 'conv-1',
+  runId: 'run-1',
+  callId: 'call-1',
+  providerId: 'sp-1',
+  expectedRevision: 2,
+  query: 'citation policy',
+  language: 'en',
+  timeRange: 'month',
+  maxResults: 5,
+  strictLanguageFilter: false,
+}
+
+defineWrapperCases('Tauri API: web search, fetch, research & sources', [
+  {
+    exportName: 'searchProviderList',
+    label: 'no args',
+    run: () => api.searchProviderList(),
+    command: 'search_provider_list',
+    args: undefined,
+  },
+  {
+    exportName: 'searchProviderCreate',
+    label: 'wraps input',
+    run: () => api.searchProviderCreate(searchProviderInput),
+    command: 'search_provider_create',
+    args: { input: searchProviderInput },
+  },
+  {
+    exportName: 'searchProviderUpdate',
+    label: 'wraps input',
+    run: () => api.searchProviderUpdate(searchProviderPatch),
+    command: 'search_provider_update',
+    args: { input: searchProviderPatch },
+  },
+  {
+    exportName: 'searchProviderDelete',
+    label: 'deletes by id',
+    run: () => api.searchProviderDelete('sp-1'),
+    command: 'search_provider_delete',
+    args: { id: 'sp-1' },
+  },
+  {
+    exportName: 'searchProviderSetKey',
+    label: 'sets key',
+    run: () => api.searchProviderSetKey('sp-1', 'search-key'),
+    command: 'search_provider_set_key',
+    args: { id: 'sp-1', key: 'search-key' },
+  },
+  {
+    exportName: 'searchProviderClearKey',
+    label: 'clears key',
+    run: () => api.searchProviderClearKey('sp-1'),
+    command: 'search_provider_clear_key',
+    args: { id: 'sp-1' },
+  },
+  {
+    exportName: 'searchProviderTestPreview',
+    label: 'reads test preview',
+    run: () => api.searchProviderTestPreview('sp-1'),
+    command: 'search_provider_test_preview',
+    args: { id: 'sp-1' },
+  },
+  {
+    exportName: 'searchProviderTest',
+    label: 'tests provider',
+    run: () => api.searchProviderTest('sp-1'),
+    command: 'search_provider_test',
+    args: { id: 'sp-1' },
+  },
+  {
+    exportName: 'webSearchCancel',
+    label: 'cancels search',
+    run: () => api.webSearchCancel('search-1'),
+    command: 'web_search_cancel',
+    args: { searchId: 'search-1' },
+  },
+  {
+    exportName: 'fetchOverviewGet',
+    label: 'no args',
+    run: () => api.fetchOverviewGet(),
+    command: 'fetch_overview_get',
+    args: undefined,
+  },
+  {
+    exportName: 'fetchPipelineUpdate',
+    label: 'wraps config',
+    run: () => api.fetchPipelineUpdate(fetchConfig),
+    command: 'fetch_pipeline_update',
+    args: { config: fetchConfig },
+  },
+  {
+    exportName: 'fetchProviderCreate',
+    label: 'wraps input',
+    run: () => api.fetchProviderCreate(fetchProviderInput),
+    command: 'fetch_provider_create',
+    args: { input: fetchProviderInput },
+  },
+  {
+    exportName: 'fetchProviderUpdate',
+    label: 'wraps input',
+    run: () => api.fetchProviderUpdate(fetchProviderPatch),
+    command: 'fetch_provider_update',
+    args: { input: fetchProviderPatch },
+  },
+  {
+    exportName: 'fetchProviderSetKey',
+    label: 'sets key',
+    run: () => api.fetchProviderSetKey('fp-1', 'fetch-key'),
+    command: 'fetch_provider_set_key',
+    args: { id: 'fp-1', key: 'fetch-key' },
+  },
+  {
+    exportName: 'fetchProviderClearKey',
+    label: 'clears key',
+    run: () => api.fetchProviderClearKey('fp-1'),
+    command: 'fetch_provider_clear_key',
+    args: { id: 'fp-1' },
+  },
+  {
+    exportName: 'fetchProviderDelete',
+    label: 'deletes provider',
+    run: () => api.fetchProviderDelete('fp-1'),
+    command: 'fetch_provider_delete',
+    args: { id: 'fp-1' },
+  },
+  {
+    exportName: 'fetchProviderTestPreview',
+    label: 'reads test preview',
+    run: () => api.fetchProviderTestPreview('fp-1'),
+    command: 'fetch_provider_test_preview',
+    args: { id: 'fp-1' },
+  },
+  {
+    exportName: 'fetchProviderTest',
+    label: 'tests provider',
+    run: () => api.fetchProviderTest('fp-1'),
+    command: 'fetch_provider_test',
+    args: { id: 'fp-1' },
+  },
+  {
+    exportName: 'fetchReusedTestPreview',
+    label: 'wraps target',
+    run: () => api.fetchReusedTestPreview(fetchTarget),
+    command: 'fetch_reused_test_preview',
+    args: { target: fetchTarget },
+  },
+  {
+    exportName: 'fetchReusedTest',
+    label: 'wraps target',
+    run: () => api.fetchReusedTest(fetchTarget),
+    command: 'fetch_reused_test',
+    args: { target: fetchTarget },
+  },
+  {
+    exportName: 'webSearchExecute',
+    label: 'defaults optional fields to null',
+    run: () => api.webSearchExecute('sp-1', 4, 'tauri ipc'),
+    command: 'web_search_execute',
+    args: {
+      providerId: 'sp-1',
+      expectedRevision: 4,
+      query: 'tauri ipc',
+      language: null,
+      timeRange: null,
+      maxResults: null,
+      strictLanguageFilter: null,
+      searchId: null,
+    },
+  },
+  {
+    exportName: 'webSearchExecute',
+    label: 'explicit optional fields',
+    run: () =>
+      api.webSearchExecute(
+        'sp-1',
+        4,
+        'tauri ipc',
+        'en',
+        'week',
+        10,
+        true,
+        'search-1',
+      ),
+    command: 'web_search_execute',
+    args: searchResultArg,
+  },
+  {
+    exportName: 'researchRunCreate',
+    label: 'defaults optional fields to null',
+    run: () => api.researchRunCreate('conv-1', 'Compare options'),
+    command: 'research_run_create',
+    args: {
+      conversationId: 'conv-1',
+      goal: 'Compare options',
+      subquestions: null,
+      expectedOutput: null,
+      providerId: null,
+      budgetLimit: null,
+      requestId: null,
+    },
+  },
+  {
+    exportName: 'researchRunCreate',
+    label: 'explicit optional fields',
+    run: () =>
+      api.researchRunCreate(
+        'conv-1',
+        'Compare options',
+        ['What changed?', 'Who benefits?'],
+        'Brief',
+        'sp-1',
+        6,
+        'req-2',
+      ),
+    command: 'research_run_create',
+    args: researchRunArgs,
+  },
+  {
+    exportName: 'researchRunGet',
+    label: 'gets detail',
+    run: () => api.researchRunGet('run-1'),
+    command: 'research_run_get',
+    args: { runId: 'run-1' },
+  },
+  {
+    exportName: 'researchRunList',
+    label: 'lists for conversation',
+    run: () => api.researchRunList('conv-1'),
+    command: 'research_run_list',
+    args: { conversationId: 'conv-1' },
+  },
+  {
+    exportName: 'researchRunConfirm',
+    label: 'defaults budgetLimit to null',
+    run: () => api.researchRunConfirm('run-1'),
+    command: 'research_run_confirm',
+    args: { runId: 'run-1', budgetLimit: null },
+  },
+  {
+    exportName: 'researchRunConfirm',
+    label: 'explicit budgetLimit',
+    run: () => api.researchRunConfirm('run-1', 12),
+    command: 'research_run_confirm',
+    args: { runId: 'run-1', budgetLimit: 12 },
+  },
+  {
+    exportName: 'researchRunAdvance',
+    label: 'advances stage',
+    run: () => api.researchRunAdvance('run-1', 'searching'),
+    command: 'research_run_advance',
+    args: { runId: 'run-1', stage: 'searching' },
+  },
+  {
+    exportName: 'researchRunUpdateBudget',
+    label: 'updates budget',
+    run: () => api.researchRunUpdateBudget('run-1', 20),
+    command: 'research_run_update_budget',
+    args: { runId: 'run-1', budgetLimit: 20 },
+  },
+  {
+    exportName: 'researchRunResumeConfirm',
+    label: 'defaults goal and budgetLimit to null',
+    run: () => api.researchRunResumeConfirm('run-1'),
+    command: 'research_run_resume_confirm',
+    args: { runId: 'run-1', goal: null, budgetLimit: null },
+  },
+  {
+    exportName: 'researchRunResumeConfirm',
+    label: 'explicit goal and budgetLimit',
+    run: () => api.researchRunResumeConfirm('run-1', 'Refined goal', 8),
+    command: 'research_run_resume_confirm',
+    args: { runId: 'run-1', goal: 'Refined goal', budgetLimit: 8 },
+  },
+  {
+    exportName: 'researchRunCancel',
+    label: 'cancels run',
+    run: () => api.researchRunCancel('run-1'),
+    command: 'research_run_cancel',
+    args: { runId: 'run-1' },
+  },
+  {
+    exportName: 'researchRunReject',
+    label: 'rejects run',
+    run: () => api.researchRunReject('run-1'),
+    command: 'research_run_reject',
+    args: { runId: 'run-1' },
+  },
+  {
+    exportName: 'sourcesForMessage',
+    label: 'reads sources',
+    run: () => api.sourcesForMessage('msg-1'),
+    command: 'sources_for_message',
+    args: { messageId: 'msg-1' },
+  },
+  {
+    exportName: 'sourcesForMessages',
+    label: 'reads batch sources',
+    run: () => api.sourcesForMessages('conv-1', ['msg-1', 'msg-2']),
+    command: 'sources_for_messages',
+    args: { conversationId: 'conv-1', messageIds: ['msg-1', 'msg-2'] },
+  },
+  {
+    exportName: 'sourcesForArtifactVersion',
+    label: 'reads version sources',
+    run: () => api.sourcesForArtifactVersion('art-1', 'ver-1'),
+    command: 'sources_for_artifact_version',
+    args: { artifactId: 'art-1', versionId: 'ver-1' },
+  },
+  {
+    exportName: 'sourcesExportManifest',
+    label: 'explicit versionId',
+    run: () =>
+      api.sourcesExportManifest('artifact', 'art-1', 'ver-1', '<h1>Hello</h1>'),
+    command: 'sources_export_manifest',
+    args: manifestInput,
+  },
+  {
+    exportName: 'sourcesExportManifest',
+    label: 'null versionId',
+    run: () =>
+      api.sourcesExportManifest('artifact', 'art-1', null, '<h1>Hello</h1>'),
+    command: 'sources_export_manifest',
+    args: {
+      entityKind: 'artifact',
+      entityId: 'art-1',
+      versionId: null,
+      content: '<h1>Hello</h1>',
+    },
+  },
+  {
+    exportName: 'manualSearchWithSnapshot',
+    label: 'defaults optional fields to null',
+    run: () =>
+      api.manualSearchWithSnapshot(
+        'conv-1',
+        'run-1',
+        'call-1',
+        'sp-1',
+        2,
+        'citation policy',
+      ),
+    command: 'manual_search_with_snapshot',
+    args: {
+      conversationId: 'conv-1',
+      runId: 'run-1',
+      callId: 'call-1',
+      providerId: 'sp-1',
+      expectedRevision: 2,
+      query: 'citation policy',
+      language: null,
+      timeRange: null,
+      maxResults: null,
+      strictLanguageFilter: null,
+    },
+  },
+  {
+    exportName: 'manualSearchWithSnapshot',
+    label: 'explicit optional fields',
+    run: () =>
+      api.manualSearchWithSnapshot(
+        'conv-1',
+        'run-1',
+        'call-1',
+        'sp-1',
+        2,
+        'citation policy',
+        'en',
+        'month',
+        5,
+        false,
+      ),
+    command: 'manual_search_with_snapshot',
+    args: manualSearchArgs,
+  },
+])
+
+// ---------------------------------------------------------------------------
+// Capability catalog & backup/restore
+// ---------------------------------------------------------------------------
+
+defineWrapperCases('Tauri API: capability catalog & backup', [
+  {
+    exportName: 'capabilityCatalogStatus',
+    label: 'no args',
+    run: () => api.capabilityCatalogStatus(),
+    command: 'capability_catalog_status',
+    args: undefined,
+  },
+  {
+    exportName: 'capabilityCatalogSync',
+    label: 'no args',
+    run: () => api.capabilityCatalogSync(),
+    command: 'capability_catalog_sync',
+    args: undefined,
+  },
+  {
+    exportName: 'backupPickExportPath',
+    label: 'defaults defaultFileName to null',
+    run: () => api.backupPickExportPath(),
+    command: 'backup_pick_export_path',
+    args: { defaultFileName: null },
+  },
+  {
+    exportName: 'backupPickExportPath',
+    label: 'explicit defaultFileName',
+    run: () => api.backupPickExportPath('musecanvas-backup'),
+    command: 'backup_pick_export_path',
+    args: { defaultFileName: 'musecanvas-backup' },
+  },
+  {
+    exportName: 'backupPickRestorePath',
+    label: 'no args',
+    run: () => api.backupPickRestorePath(),
+    command: 'backup_pick_restore_path',
+    args: undefined,
+  },
+  {
+    exportName: 'backupExport',
+    label: 'defaults allowOverwrite to false',
+    run: () => api.backupExport('C:/backups/muse.zip'),
+    command: 'backup_export',
+    args: { destinationPath: 'C:/backups/muse.zip', allowOverwrite: false },
+  },
+  {
+    exportName: 'backupExport',
+    label: 'explicit allowOverwrite',
+    run: () => api.backupExport('C:/backups/muse.zip', true),
+    command: 'backup_export',
+    args: { destinationPath: 'C:/backups/muse.zip', allowOverwrite: true },
+  },
+  {
+    exportName: 'backupInspectArchive',
+    label: 'inspects archive',
+    run: () => api.backupInspectArchive('C:/backups/muse.zip'),
+    command: 'backup_inspect_archive',
+    args: { archivePath: 'C:/backups/muse.zip' },
+  },
+  {
+    exportName: 'backupRestoreConfirm',
+    label: 'confirms restore with expected sha',
+    run: () => api.backupRestoreConfirm('C:/backups/muse.zip', 'abc123'),
+    command: 'backup_restore_confirm',
+    args: { archivePath: 'C:/backups/muse.zip', expectedArchiveSha256: 'abc123' },
+  },
+])
+
+// ---------------------------------------------------------------------------
+// MCP, Codex OAuth, memory, task progress, compute
+// ---------------------------------------------------------------------------
+
+const mcpInput = { name: 'filesystem', command: 'npx', args: ['-y', 'mcp-server-fs'] }
+const memoryInput = { content: 'Prefer concise answers', category: 'style' }
+const memoryPatch = { id: 'mem-1', content: 'Prefer very concise answers', category: 'style' }
+
+defineWrapperCases('Tauri API: MCP, Codex, memory, tasks & compute', [
+  {
+    exportName: 'mcpServerList',
+    label: 'no args',
+    run: () => api.mcpServerList(),
+    command: 'mcp_server_list',
+    args: undefined,
+  },
+  {
+    exportName: 'mcpServerSave',
+    label: 'wraps input',
+    run: () => api.mcpServerSave(mcpInput),
+    command: 'mcp_server_save',
+    args: { input: mcpInput },
+  },
+  {
+    exportName: 'mcpServerRemove',
+    label: 'removes server',
+    run: () => api.mcpServerRemove('srv-1'),
+    command: 'mcp_server_remove',
+    args: { serverId: 'srv-1' },
+  },
+  {
+    exportName: 'mcpServerConnect',
+    label: 'connects server',
+    run: () => api.mcpServerConnect('srv-1'),
+    command: 'mcp_server_connect',
+    args: { serverId: 'srv-1' },
+  },
+  {
+    exportName: 'mcpServerDisconnect',
+    label: 'disconnects server',
+    run: () => api.mcpServerDisconnect('srv-1'),
+    command: 'mcp_server_disconnect',
+    args: { serverId: 'srv-1' },
+  },
+  {
+    exportName: 'mcpServerSetCredential',
+    label: 'sets credential',
+    run: () => api.mcpServerSetCredential('srv-1', 'token', 'secret-value'),
+    command: 'mcp_server_set_credential',
+    args: { serverId: 'srv-1', name: 'token', secret: 'secret-value' },
+  },
+  {
+    exportName: 'mcpServerClearCredential',
+    label: 'clears credential',
+    run: () => api.mcpServerClearCredential('srv-1', 'token'),
+    command: 'mcp_server_clear_credential',
+    args: { serverId: 'srv-1', name: 'token' },
+  },
+  {
+    exportName: 'openExternalUrl',
+    label: 'opens url',
+    run: () => api.openExternalUrl('https://example.test/docs'),
+    command: 'open_external_url',
+    args: { url: 'https://example.test/docs' },
+  },
+  {
+    exportName: 'codexLoginStart',
+    label: 'defaults providerId to null',
+    run: () => api.codexLoginStart(),
+    command: 'codex_login_start',
+    args: { providerId: null },
+  },
+  {
+    exportName: 'codexLoginStart',
+    label: 'explicit providerId',
+    run: () => api.codexLoginStart('prov-1'),
+    command: 'codex_login_start',
+    args: { providerId: 'prov-1' },
+  },
+  {
+    exportName: 'codexLoginStatus',
+    label: 'reads login status',
+    run: () => api.codexLoginStatus('login-1'),
+    command: 'codex_login_status',
+    args: { loginId: 'login-1' },
+  },
+  {
+    exportName: 'codexLoginCompleteUrl',
+    label: 'completes callback url',
+    run: () => api.codexLoginCompleteUrl('login-1', 'http://localhost/callback?code=abc'),
+    command: 'codex_login_complete_url',
+    args: { loginId: 'login-1', callbackUrl: 'http://localhost/callback?code=abc' },
+  },
+  {
+    exportName: 'codexLoginCancel',
+    label: 'cancels login',
+    run: () => api.codexLoginCancel('login-1'),
+    command: 'codex_login_cancel',
+    args: { loginId: 'login-1' },
+  },
+  {
+    exportName: 'codexLogout',
+    label: 'logs out provider',
+    run: () => api.codexLogout('prov-1'),
+    command: 'codex_logout',
+    args: { providerId: 'prov-1' },
+  },
+  {
+    exportName: 'smartSettings',
+    label: 'defaults session and value to null',
+    run: () => api.smartSettings(),
+    command: 'smart_settings',
+    args: { session: null, value: null },
+  },
+  {
+    exportName: 'smartSettings',
+    label: 'explicit session and value',
+    run: () => api.smartSettings('session-1', true),
+    command: 'smart_settings',
+    args: { session: 'session-1', value: true },
+  },
+  {
+    exportName: 'memoryChanges',
+    label: 'lists changes for session',
+    run: () => api.memoryChanges('session-1'),
+    command: 'memory_changes',
+    args: { session: 'session-1' },
+  },
+  {
+    exportName: 'memoryUndo',
+    label: 'undoes change',
+    run: () => api.memoryUndo('msg-1', 'id-1'),
+    command: 'memory_undo',
+    args: { messageId: 'msg-1', id: 'id-1' },
+  },
+  {
+    exportName: 'memoryList',
+    label: 'no args',
+    run: () => api.memoryList(),
+    command: 'memory_list',
+    args: undefined,
+  },
+  {
+    exportName: 'memoryCreate',
+    label: 'defaults sourceConversationId to null',
+    run: () => api.memoryCreate(memoryInput),
+    command: 'memory_create',
+    args: { input: memoryInput, sourceConversationId: null },
+  },
+  {
+    exportName: 'memoryCreate',
+    label: 'explicit sourceConversationId',
+    run: () => api.memoryCreate(memoryInput, 'conv-1'),
+    command: 'memory_create',
+    args: { input: memoryInput, sourceConversationId: 'conv-1' },
+  },
+  {
+    exportName: 'memoryUpdate',
+    label: 'wraps patch',
+    run: () => api.memoryUpdate(memoryPatch),
+    command: 'memory_update',
+    args: { patch: memoryPatch },
+  },
+  {
+    exportName: 'memoryDelete',
+    label: 'deletes memory',
+    run: () => api.memoryDelete('mem-1'),
+    command: 'memory_delete',
+    args: { id: 'mem-1' },
+  },
+  {
+    exportName: 'memoryClearAll',
+    label: 'no args',
+    run: () => api.memoryClearAll(),
+    command: 'memory_clear_all',
+    args: undefined,
+  },
+  {
+    exportName: 'memoryProposalList',
+    label: 'lists proposals',
+    run: () => api.memoryProposalList('conv-1'),
+    command: 'memory_proposal_list',
+    args: { conversationId: 'conv-1' },
+  },
+  {
+    exportName: 'memoryProposalConfirm',
+    label: 'defaults edited fields to null',
+    run: () => api.memoryProposalConfirm('prop-1'),
+    command: 'memory_proposal_confirm',
+    args: {
+      proposalId: 'prop-1',
+      editedContent: null,
+      editedCategory: null,
+    },
+  },
+  {
+    exportName: 'memoryProposalConfirm',
+    label: 'explicit edited fields',
+    run: () => api.memoryProposalConfirm('prop-1', 'Edited content', 'constraints'),
+    command: 'memory_proposal_confirm',
+    args: {
+      proposalId: 'prop-1',
+      editedContent: 'Edited content',
+      editedCategory: 'constraints',
+    },
+  },
+  {
+    exportName: 'memoryProposalReject',
+    label: 'rejects proposal',
+    run: () => api.memoryProposalReject('prop-1'),
+    command: 'memory_proposal_reject',
+    args: { proposalId: 'prop-1' },
+  },
+  {
+    exportName: 'taskProgressList',
+    label: 'lists tasks',
+    run: () => api.taskProgressList('conv-1'),
+    command: 'task_progress_list',
+    args: { conversationId: 'conv-1' },
+  },
+  {
+    exportName: 'taskProgressCancel',
+    label: 'cancels task',
+    run: () => api.taskProgressCancel('conv-1', 'task-1'),
+    command: 'task_progress_cancel',
+    args: { conversationId: 'conv-1', taskId: 'task-1' },
+  },
+  {
+    exportName: 'taskProgressPrepareResume',
+    label: 'prepares resume context',
+    run: () => api.taskProgressPrepareResume('conv-1', 'task-1'),
+    command: 'task_progress_prepare_resume',
+    args: { conversationId: 'conv-1', taskId: 'task-1' },
+  },
+  {
+    exportName: 'taskProgressDismiss',
+    label: 'dismisses task',
+    run: () => api.taskProgressDismiss('conv-1', 'task-1'),
+    command: 'task_progress_dismiss',
+    args: { conversationId: 'conv-1', taskId: 'task-1' },
+  },
+  {
+    exportName: 'computePlatformStatus',
+    label: 'no args',
+    run: () => api.computePlatformStatus(),
+    command: 'compute_platform_status',
+    args: undefined,
+  },
+])
+
+// ---------------------------------------------------------------------------
+// Streaming Channel wrappers
+// ---------------------------------------------------------------------------
+
+interface ChannelCase {
+  exportName: string
+  label: string
+  run: (onEvent: (event: unknown) => void) => Promise<unknown>
+  command: string
+  args: Record<string, unknown>
+  events: unknown[]
+}
+
+const artifactContext = { artifactId: 'art-1', versionId: 'ver-1' }
+const attachedSources = [{ sourceId: 'src-1', title: 'Spec' }]
+const chatAttachments = [{ sliceId: 'slice-1', assetId: 'asset-1' }]
+const editTargetRef = { artifactId: 'art-1', versionId: 'ver-1', target: editTarget }
+
+const channelCases: ChannelCase[] = [
+  {
+    exportName: 'chatSend',
+    label: 'defaults + Channel',
+    run: (onEvent) =>
+      api.chatSend('conv-1', 'model-1', 'Hello', null, onEvent),
+    command: 'chat_send',
+    args: {
+      conversationId: 'conv-1',
+      modelId: 'model-1',
+      content: 'Hello',
+      thinking: null,
+      activeArtifact: null,
+      sources: [],
+      searchProviderId: null,
+      attachments: [],
+      toolApprovalPolicy: null,
+      webSearchEnabled: null,
+      editTarget: null,
+    },
+    events: [{ type: 'delta', text: 'Hi' }],
+  },
+  {
+    exportName: 'chatSend',
+    label: 'all explicit options + Channel',
+    run: (onEvent) =>
+      api.chatSend(
+        'conv-1',
+        'model-1',
+        'Hello',
+        { kind: 'effort', value: 'high' },
+        onEvent,
+        artifactContext,
+        attachedSources,
+        'search-1',
+        chatAttachments,
+        'ask',
+        true,
+        editTargetRef,
+      ),
+    command: 'chat_send',
+    args: {
+      conversationId: 'conv-1',
+      modelId: 'model-1',
+      content: 'Hello',
+      thinking: { kind: 'effort', value: 'high' },
+      activeArtifact: artifactContext,
+      sources: attachedSources,
+      searchProviderId: 'search-1',
+      attachments: chatAttachments,
+      toolApprovalPolicy: 'ask',
+      webSearchEnabled: true,
+      editTarget: editTargetRef,
+    },
+    events: [{ type: 'done', requestId: 'req-1' }],
+  },
+  {
+    exportName: 'chatRetry',
+    label: 'defaults + Channel',
+    run: (onEvent) =>
+      api.chatRetry('msg-1', 'model-1', null, onEvent),
+    command: 'chat_retry',
+    args: {
+      assistantMessageId: 'msg-1',
+      modelId: 'model-1',
+      thinking: null,
+      activeArtifact: null,
+      searchProviderId: null,
+      toolApprovalPolicy: null,
+      webSearchEnabled: null,
+    },
+    events: [{ type: 'delta', text: 'Retry' }],
+  },
+  {
+    exportName: 'chatRetry',
+    label: 'explicit options + Channel',
+    run: (onEvent) =>
+      api.chatRetry(
+        'msg-1',
+        'model-1',
+        { kind: 'budget', tokens: 1024 },
+        onEvent,
+        artifactContext,
+        'search-1',
+        'allow',
+        false,
+      ),
+    command: 'chat_retry',
+    args: {
+      assistantMessageId: 'msg-1',
+      modelId: 'model-1',
+      thinking: { kind: 'budget', tokens: 1024 },
+      activeArtifact: artifactContext,
+      searchProviderId: 'search-1',
+      toolApprovalPolicy: 'allow',
+      webSearchEnabled: false,
+    },
+    events: [{ type: 'done', requestId: 'req-2' }],
+  },
+  {
+    exportName: 'chatEditResend',
+    label: 'defaults + Channel',
+    run: (onEvent) =>
+      api.chatEditResend('conv-1', 'msg-1', 'Edited text', 'model-1', null, onEvent),
+    command: 'chat_edit_resend',
+    args: {
+      conversationId: 'conv-1',
+      userMessageId: 'msg-1',
+      content: 'Edited text',
+      modelId: 'model-1',
+      thinking: null,
+      activeArtifact: null,
+      searchProviderId: null,
+      toolApprovalPolicy: null,
+      webSearchEnabled: null,
+    },
+    events: [{ type: 'delta', text: 'Edited reply' }],
+  },
+  {
+    exportName: 'chatEditResend',
+    label: 'explicit options + Channel',
+    run: (onEvent) =>
+      api.chatEditResend(
+        'conv-1',
+        'msg-1',
+        'Edited text',
+        'model-1',
+        { kind: 'level', value: 'medium' },
+        onEvent,
+        artifactContext,
+        'search-1',
+        'deny',
+        true,
+      ),
+    command: 'chat_edit_resend',
+    args: {
+      conversationId: 'conv-1',
+      userMessageId: 'msg-1',
+      content: 'Edited text',
+      modelId: 'model-1',
+      thinking: { kind: 'level', value: 'medium' },
+      activeArtifact: artifactContext,
+      searchProviderId: 'search-1',
+      toolApprovalPolicy: 'deny',
+      webSearchEnabled: true,
+    },
+    events: [{ type: 'done', requestId: 'req-3' }],
+  },
+  {
+    exportName: 'researchRunExecute',
+    label: 'thinking + Channel',
+    run: (onEvent) =>
+      api.researchRunExecute('run-1', 'model-1', { kind: 'effort', value: 'low' }, onEvent),
+    command: 'research_run_execute',
+    args: {
+      runId: 'run-1',
+      modelId: 'model-1',
+      thinking: { kind: 'effort', value: 'low' },
+    },
+    events: [{ type: 'delta', text: 'Section' }],
+  },
+]
+
+describe('Tauri API: Channel streaming wrappers', () => {
+  for (const c of channelCases) {
+    coveredExports.add(c.exportName)
+    it(`${c.exportName} (${c.label})`, async () => {
+      const sentinel = { stream: c.command }
+      invokeResult = sentinel
+      const received: unknown[] = []
+      const onEvent = (event: unknown) => {
+        received.push(event)
+      }
+
+      const result = await c.run(onEvent)
+      expect(result).toBe(sentinel)
+      expect(invokeCalls).toHaveLength(1)
+      const call = invokeCalls[0]
+      expect(call.command).toBe(c.command)
+      expect(call.args).toBeDefined()
+      const payload = call.args as Record<string, unknown>
+      for (const [key, value] of Object.entries(c.args)) {
+        expect(payload[key]).toStrictEqual(value)
+      }
+      expect(Object.keys(payload).sort()).toEqual([...Object.keys(c.args), 'onEvent'].sort())
+
+      const channelInstance = payload.onEvent
+      expect(channelInstance).toBeInstanceOf(MockChannel)
+      const channel = channelInstance as MockChannel<unknown>
+      expect(typeof channel.id).toBe('number')
+      expect(channel.onmessage).toBe(onEvent)
+
+      for (const event of c.events) {
+        channel.send(event)
+      }
+      expect(received).toStrictEqual(c.events)
+    })
+  }
+
+  it('assigns distinct channel ids and binds each callback separately', async () => {
+    const firstEvents: unknown[] = []
+    const secondEvents: unknown[] = []
+    await api.chatSend('conv-1', 'model-1', 'one', null, (e) => firstEvents.push(e))
+    await api.chatSend('conv-1', 'model-1', 'two', null, (e) => secondEvents.push(e))
+    expect(invokeCalls).toHaveLength(2)
+    const first = (invokeCalls[0].args?.onEvent as MockChannel<unknown>)
+    const second = (invokeCalls[1].args?.onEvent as MockChannel<unknown>)
+    expect(first.id).not.toBe(second.id)
+    first.send('only-first')
+    second.send('only-second')
+    expect(firstEvents).toEqual(['only-first'])
+    expect(secondEvents).toEqual(['only-second'])
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Error propagation & coverage guard
+// ---------------------------------------------------------------------------
+
+describe('Tauri API: return values & rejection semantics', () => {
+  it('returns the invoke result untouched (primitive and object)', async () => {
+    invokeResult = { id: 'conv-1', title: 'ok' }
+    await expect(api.conversationRename('conv-1', 'ok')).resolves.toBe(invokeResult)
+
+    invokeResult = 'stored-value'
+    await expect(api.settingsGet('theme')).resolves.toBe('stored-value')
+
+    invokeResult = null
+    await expect(api.artifactRead('art-1', null)).resolves.toBeNull()
+
+    invokeResult = 42
+    await expect(api.memoryClearAll()).resolves.toBe(42)
+
+    expect(invokeCalls.map((c) => c.command)).toEqual([
+      'conversation_rename',
+      'settings_get',
+      'artifact_read',
+      'memory_clear_all',
+    ])
+  })
+
+  it('rejects with the original AppError object', async () => {
+    const appError = { kind: 'notFound', message: 'conversation missing' }
+    invokeError = appError
+    await expect(api.conversationRename('conv-1', 'x')).rejects.toBe(appError)
+    expect(invokeCalls).toHaveLength(1)
+    expect(invokeCalls[0]).toStrictEqual({
+      command: 'conversation_rename',
+      args: { id: 'conv-1', title: 'x' },
+    })
+  })
+
+  it('rejects with the original Error instance for Channel commands too', async () => {
+    const error = new Error('ipc transport failed')
+    invokeError = error
+    const onEvent = mock((_event: unknown) => {})
+    await expect(
+      api.chatSend('conv-1', 'model-1', 'hello', null, onEvent),
+    ).rejects.toBe(error)
+    expect(invokeCalls).toHaveLength(1)
+    expect(invokeCalls[0].command).toBe('chat_send')
+    expect(onEvent).not.toHaveBeenCalled()
+  })
+
+  it('propagates rejection from cancel commands without swallowing', async () => {
+    const appError = { kind: 'invalid', message: 'request already finished' }
+    invokeError = appError
+    await expect(api.chatCancel('req-1')).rejects.toBe(appError)
+    expect(invokeCalls[0]).toStrictEqual({
+      command: 'chat_cancel',
+      args: { requestId: 'req-1' },
+    })
+  })
+
+  it('covers every exported wrapper in src/lib/api.ts', () => {
+    const missing = Object.keys(api).filter((name) => !coveredExports.has(name))
+    expect(missing).toEqual([])
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Desktop guards (src/lib/desktop.ts)
+// ---------------------------------------------------------------------------
+
+type TauriWindow = Window & { __TAURI_INTERNALS__?: unknown }
+
+function deleteTauriInternals() {
+  Reflect.deleteProperty(window, '__TAURI_INTERNALS__')
+}
+
+function dispatchMouseContextMenu(target: EventTarget) {
+  const event = new MouseEvent('contextmenu', { bubbles: true, cancelable: true })
+  target.dispatchEvent(event)
+  return event
+}
+
+function dispatchKey(
+  init: KeyboardEventInit,
+  target: EventTarget = window,
+) {
+  const event = new KeyboardEvent('keydown', {
+    bubbles: true,
+    cancelable: true,
+    ...init,
+  })
+  target.dispatchEvent(event)
+  return event
+}
+
+function createHandlers() {
+  return {
+    onNewConversation: mock(() => {}),
+    onToggleSidebar: mock(() => {}),
+    onToggleSettings: mock(() => {}),
+  }
+}
+
+describe('desktop guards: isTauriDesktop', () => {
+  afterEach(() => {
+    deleteTauriInternals()
+  })
+
+  it('returns false in a browser-like window without Tauri internals', () => {
+    deleteTauriInternals()
+    expect(isTauriDesktop()).toBe(false)
+  })
+
+  it('returns true when window.__TAURI_INTERNALS__ is present', () => {
+    ;(window as TauriWindow).__TAURI_INTERNALS__ = { invoke: () => {} }
+    expect(isTauriDesktop()).toBe(true)
+  })
+
+  it('detects presence via the in operator even for a falsy value', () => {
+    ;(window as TauriWindow).__TAURI_INTERNALS__ = undefined
+    expect(isTauriDesktop()).toBe(true)
+  })
+})
+
+describe('desktop guards: installDesktopGuards', () => {
+  let cleanupGuards: (() => void) | null = null
+
+  afterEach(() => {
+    cleanupGuards?.()
+    cleanupGuards = null
+    document.body.innerHTML = ''
+    window.getSelection()?.removeAllRanges()
+    deleteTauriInternals()
+  })
+
+  it('prevents contextmenu in normal regions', () => {
+    const handlers = createHandlers()
+    cleanupGuards = installDesktopGuards(handlers)
+    const target = document.createElement('div')
+    target.textContent = 'plain area'
+    document.body.appendChild(target)
+
+    const event = dispatchMouseContextMenu(target)
+    expect(event.defaultPrevented).toBe(true)
+  })
+
+  it('does not prevent contextmenu inside input, textarea or contenteditable', () => {
+    const handlers = createHandlers()
+    cleanupGuards = installDesktopGuards(handlers)
+
+    const input = document.createElement('input')
+    const textarea = document.createElement('textarea')
+    const editable = document.createElement('div')
+    editable.setAttribute('contenteditable', 'true')
+    const nestedEditableChild = document.createElement('span')
+    editable.appendChild(nestedEditableChild)
+    document.body.append(input, textarea, editable)
+
+    for (const target of [input, textarea, editable, nestedEditableChild]) {
+      const event = dispatchMouseContextMenu(target)
+      expect(event.defaultPrevented).toBe(false)
+    }
+  })
+
+  it('does not prevent contextmenu while text is selected', () => {
+    const handlers = createHandlers()
+    cleanupGuards = installDesktopGuards(handlers)
+
+    const paragraph = document.createElement('p')
+    paragraph.textContent = 'selectable text'
+    document.body.appendChild(paragraph)
+    const range = document.createRange()
+    range.selectNodeContents(paragraph.firstChild as ChildNode)
+    const selection = window.getSelection()
+    expect(selection).not.toBeNull()
+    selection!.removeAllRanges()
+    selection!.addRange(range)
+    expect(selection!.toString().trim().length).toBeGreaterThan(0)
+
+    const event = dispatchMouseContextMenu(paragraph)
+    expect(event.defaultPrevented).toBe(false)
+  })
+
+  it('still prevents contextmenu for a whitespace-only selection', () => {
+    const handlers = createHandlers()
+    cleanupGuards = installDesktopGuards(handlers)
+
+    const paragraph = document.createElement('p')
+    paragraph.textContent = '   '
+    document.body.appendChild(paragraph)
+    const range = document.createRange()
+    range.selectNodeContents(paragraph.firstChild as ChildNode)
+    const selection = window.getSelection()
+    selection!.removeAllRanges()
+    selection!.addRange(range)
+    expect(selection!.toString().trim()).toBe('')
+
+    const event = dispatchMouseContextMenu(paragraph)
+    expect(event.defaultPrevented).toBe(true)
+  })
+
+  it('prevents dragover and drop navigation', () => {
+    const handlers = createHandlers()
+    cleanupGuards = installDesktopGuards(handlers)
+
+    const target = document.createElement('div')
+    document.body.appendChild(target)
+
+    const dragOver = new DragEvent('dragover', { bubbles: true, cancelable: true })
+    target.dispatchEvent(dragOver)
+    expect(dragOver.defaultPrevented).toBe(true)
+
+    const drop = new DragEvent('drop', { bubbles: true, cancelable: true })
+    target.dispatchEvent(drop)
+    expect(drop.defaultPrevented).toBe(true)
+  })
+
+  it('binds Ctrl+N to onNewConversation and prevents default', () => {
+    const handlers = createHandlers()
+    cleanupGuards = installDesktopGuards(handlers)
+
+    const event = dispatchKey({ key: 'n', ctrlKey: true })
+    expect(event.defaultPrevented).toBe(true)
+    expect(handlers.onNewConversation).toHaveBeenCalledTimes(1)
+    expect(handlers.onToggleSidebar).not.toHaveBeenCalled()
+    expect(handlers.onToggleSettings).not.toHaveBeenCalled()
+  })
+
+  it('binds Cmd/Meta+N, Meta+B and Cmd+, shortcuts', () => {
+    const handlers = createHandlers()
+    cleanupGuards = installDesktopGuards(handlers)
+
+    const newEvent = dispatchKey({ key: 'n', metaKey: true })
+    expect(newEvent.defaultPrevented).toBe(true)
+    expect(handlers.onNewConversation).toHaveBeenCalledTimes(1)
+
+    const sidebarEvent = dispatchKey({ key: 'b', metaKey: true })
+    expect(sidebarEvent.defaultPrevented).toBe(true)
+    expect(handlers.onToggleSidebar).toHaveBeenCalledTimes(1)
+
+    const settingsEvent = dispatchKey({ key: ',', metaKey: true })
+    expect(settingsEvent.defaultPrevented).toBe(true)
+    expect(handlers.onToggleSettings).toHaveBeenCalledTimes(1)
+  })
+
+  it('binds Ctrl+B and Ctrl+, to their handlers', () => {
+    const handlers = createHandlers()
+    cleanupGuards = installDesktopGuards(handlers)
+
+    const sidebarEvent = dispatchKey({ key: 'b', ctrlKey: true })
+    expect(sidebarEvent.defaultPrevented).toBe(true)
+    expect(handlers.onToggleSidebar).toHaveBeenCalledTimes(1)
+
+    const settingsEvent = dispatchKey({ key: ',', ctrlKey: true })
+    expect(settingsEvent.defaultPrevented).toBe(true)
+    expect(handlers.onToggleSettings).toHaveBeenCalledTimes(1)
+
+    expect(handlers.onNewConversation).not.toHaveBeenCalled()
+  })
+
+  it('handles uppercase key values for N/B shortcuts', () => {
+    const handlers = createHandlers()
+    cleanupGuards = installDesktopGuards(handlers)
+
+    const event = dispatchKey({ key: 'N', ctrlKey: true })
+    expect(event.defaultPrevented).toBe(true)
+    expect(handlers.onNewConversation).toHaveBeenCalledTimes(1)
+  })
+
+  it('ignores shortcuts with Alt, Shift, no modifier or active composition', () => {
+    const handlers = createHandlers()
+    cleanupGuards = installDesktopGuards(handlers)
+
+    const combos: KeyboardEventInit[] = [
+      { key: 'n', ctrlKey: true, altKey: true },
+      { key: 'b', metaKey: true, altKey: true },
+      { key: ',', ctrlKey: true, altKey: true },
+      { key: 'n', ctrlKey: true, shiftKey: true },
+      { key: 'b', metaKey: true, shiftKey: true },
+      { key: ',', metaKey: true, shiftKey: true },
+      { key: 'n' },
+      { key: 'b' },
+      { key: ',' },
+      { key: 'n', ctrlKey: true, isComposing: true },
+      { key: 'b', metaKey: true, isComposing: true },
+      { key: ',', ctrlKey: true, isComposing: true },
+      { key: 'x', ctrlKey: true },
+    ]
+
+    for (const init of combos) {
+      const event = dispatchKey(init)
+      expect(event.defaultPrevented).toBe(false)
+    }
+    expect(handlers.onNewConversation).not.toHaveBeenCalled()
+    expect(handlers.onToggleSidebar).not.toHaveBeenCalled()
+    expect(handlers.onToggleSettings).not.toHaveBeenCalled()
+  })
+
+  it('removes all listeners after cleanup', () => {
+    const handlers = createHandlers()
+    const cleanup = installDesktopGuards(handlers)
+    cleanup()
+    cleanupGuards = null
+    // Cleanup is idempotent.
+    expect(() => cleanup()).not.toThrow()
+
+    const target = document.createElement('div')
+    document.body.appendChild(target)
+
+    const contextEvent = dispatchMouseContextMenu(target)
+    expect(contextEvent.defaultPrevented).toBe(false)
+
+    const dragOver = new DragEvent('dragover', { bubbles: true, cancelable: true })
+    target.dispatchEvent(dragOver)
+    expect(dragOver.defaultPrevented).toBe(false)
+
+    const drop = new DragEvent('drop', { bubbles: true, cancelable: true })
+    target.dispatchEvent(drop)
+    expect(drop.defaultPrevented).toBe(false)
+
+    for (const init of [
+      { key: 'n', ctrlKey: true },
+      { key: 'b', metaKey: true },
+      { key: ',', ctrlKey: true },
+    ]) {
+      const event = dispatchKey(init)
+      expect(event.defaultPrevented).toBe(false)
+    }
+    expect(handlers.onNewConversation).not.toHaveBeenCalled()
+    expect(handlers.onToggleSidebar).not.toHaveBeenCalled()
+    expect(handlers.onToggleSettings).not.toHaveBeenCalled()
+  })
+})

@@ -96,3 +96,67 @@ pub(crate) fn test_conn() -> rusqlite::Connection {
     // `db::open` applies the PRAGMAs (incl. foreign_keys) and all migrations.
     crate::db::open(std::path::Path::new(":memory:")).expect("in-memory db")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::{ErrorKind, MessageRole};
+
+    #[test]
+    fn column_helpers_map_corrupt_enum_and_json_values() {
+        let conn = test_conn();
+        let mut stmt = conn.prepare("SELECT 'bogus'").unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        let row = rows.next().unwrap().unwrap();
+        let err = text_enum_col::<MessageRole>(row, 0).unwrap_err();
+        assert!(err.to_string().contains("conversion failure") || matches!(err, rusqlite::Error::FromSqlConversionFailure(..)));
+
+        let mut stmt = conn.prepare("SELECT '{bad json'").unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        let row = rows.next().unwrap().unwrap();
+        let err = json_col::<serde_json::Value>(row, 0).unwrap_err();
+        assert!(matches!(err, rusqlite::Error::FromSqlConversionFailure(..)));
+
+        // NULL JSON remains None.
+        let mut stmt = conn.prepare("SELECT NULL").unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        let row = rows.next().unwrap().unwrap();
+        assert_eq!(json_col::<serde_json::Value>(row, 0).unwrap(), None);
+    }
+
+    #[test]
+    fn constraint_mapping_covers_fk_unique_and_fallback() {
+        let fk = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY),
+            None,
+        );
+        assert_eq!(map_constraint(fk, "parent", "dup").kind, ErrorKind::NotFound);
+
+        let unique = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE),
+            None,
+        );
+        assert_eq!(map_constraint(unique, "parent", "dup").kind, ErrorKind::Invalid);
+
+        let pk = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY),
+            None,
+        );
+        assert_eq!(map_constraint(pk, "parent", "dup").kind, ErrorKind::Invalid);
+
+        let check = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_CHECK),
+            None,
+        );
+        let mapped = map_constraint(check, "parent", "dup");
+        assert_eq!(mapped.kind, ErrorKind::Internal);
+    }
+
+    #[test]
+    fn non_empty_and_expect_affected_behave() {
+        assert_eq!(non_empty("  abc  ", "name").unwrap(), "abc");
+        assert_eq!(non_empty("   ", "name").unwrap_err().kind, ErrorKind::Invalid);
+        assert!(expect_affected(1, "x", "id").is_ok());
+        assert_eq!(expect_affected(0, "x", "id").unwrap_err().kind, ErrorKind::NotFound);
+    }
+}

@@ -296,4 +296,154 @@ mod tests {
         assert_eq!(p.finish(), Some(ev(None, "tail")));
         assert_eq!(p.finish(), None);
     }
+
+    struct DoneHandler;
+
+    impl SseHandler for DoneHandler {
+        fn on_event(&mut self, _ev: SseEvent) -> AppResult<Flow> {
+            Ok(Flow::done())
+        }
+
+        fn on_end(&mut self) -> Vec<StreamChunk> {
+            Vec::new()
+        }
+    }
+
+    struct RecordingHandler {
+        seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl SseHandler for RecordingHandler {
+        fn on_event(&mut self, ev: SseEvent) -> AppResult<Flow> {
+            self.seen.lock().unwrap().push(ev.data);
+            Ok(Flow::default())
+        }
+
+        fn on_end(&mut self) -> Vec<StreamChunk> {
+            Vec::new()
+        }
+    }
+
+    fn raw_sse_response(body: &[u8]) -> String {
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(body);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+            }
+        });
+        format!("http://{addr}/")
+    }
+
+    #[test]
+    fn dispatch_returns_true_after_finished_and_end_is_idempotent() {
+        let body: ByteStream = Box::pin(stream::empty::<reqwest::Result<Vec<u8>>>());
+        let mut state = State {
+            body,
+            parser: SseParser::default(),
+            pending: VecDeque::new(),
+            handler: DoneHandler,
+            cancel: CancellationToken::new(),
+            finished: false,
+        };
+        assert!(state.dispatch(ev(None, "first")));
+        assert!(state.finished);
+        assert!(state.dispatch(ev(None, "second")));
+        state.end();
+        assert!(state.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sse_stream_processes_trailing_event_at_eof() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let url = raw_sse_response(b"data: tail");
+        let resp = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(url)
+            .send()
+            .await
+            .unwrap();
+        let chunks = sse_stream(
+            resp,
+            CancellationToken::new(),
+            RecordingHandler { seen: seen.clone() },
+        )
+        .collect::<Vec<_>>()
+        .await;
+        assert!(chunks.is_empty());
+        assert_eq!(*seen.lock().unwrap(), vec!["tail".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn sse_stream_returns_empty_when_cancelled_before_poll() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let url = raw_sse_response(b"data: ignored\n\n");
+        let resp = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(url)
+            .send()
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let chunks = sse_stream(resp, cancel, RecordingHandler { seen: seen.clone() })
+            .collect::<Vec<_>>()
+            .await;
+        assert!(chunks.is_empty());
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn sse_stream_maps_body_transport_errors_to_network() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let partial = b"data: {\"ok\":true}\n\n";
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 500\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes();
+        response.extend_from_slice(partial);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+            }
+        });
+        let resp = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .unwrap();
+        let chunks = sse_stream(
+            resp,
+            CancellationToken::new(),
+            RecordingHandler { seen: seen.clone() },
+        )
+        .collect::<Vec<_>>()
+        .await;
+        let errors: Vec<_> = chunks.iter().filter_map(|c| c.as_ref().err()).collect();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].kind, crate::contract::ErrorKind::Network);
+    }
 }

@@ -169,4 +169,36 @@ mod tests {
         assert!(!can_transition(ResearchStage::Rejected, ResearchStage::Searching));
         assert!(!can_transition(ResearchStage::Cancelled, ResearchStage::AwaitingConfirm));
     }
+
+    #[test]
+    fn mode_batch_status_and_same_stage_transition_coverage() {
+        assert_eq!(ResearchMode::Manual.as_str(), "manual");
+        assert_eq!(ResearchMode::Model.as_str(), "model");
+        assert_eq!(ResearchMode::Research.as_str(), "research");
+        assert_eq!(ResearchMode::parse("manual"), Some(ResearchMode::Manual));
+        assert_eq!(ResearchMode::parse("model"), Some(ResearchMode::Model));
+        assert_eq!(ResearchMode::parse("research"), Some(ResearchMode::Research));
+        assert_eq!(ResearchMode::parse("unknown"), None);
+        assert!(can_transition(ResearchStage::Searching, ResearchStage::Searching));
+        assert!(!can_transition(ResearchStage::Completed, ResearchStage::Completed));
+        let err = ensure_transition(ResearchStage::Completed, ResearchStage::Draft).unwrap_err();
+        assert!(err.message.contains("cannot transition"));
+
+        let statuses = [
+            (BatchStatus::Pending, "pending"),
+            (BatchStatus::Approved, "approved"),
+            (BatchStatus::Running, "running"),
+            (BatchStatus::Completed, "completed"),
+            (BatchStatus::Reused, "reused"),
+            (BatchStatus::Rejected, "rejected"),
+            (BatchStatus::Cancelled, "cancelled"),
+            (BatchStatus::Failed, "failed"),
+            (BatchStatus::Timeout, "timeout"),
+        ];
+        for (status, raw) in statuses {
+            assert_eq!(status.as_str(), raw);
+            assert_eq!(BatchStatus::parse(raw), Some(status));
+        }
+        assert_eq!(BatchStatus::parse("other"), None);
+    }
 }

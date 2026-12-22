@@ -353,4 +353,135 @@ mod tests {
             "Hello\u{00A0}World\u{2019}s\nNext&End"
         );
     }
+
+    fn make_doc(body: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>{body}</w:body>
+</w:document>"#
+        )
+    }
+
+    #[test]
+    fn docx_heading_styles_tabs_breaks_and_deleted_text_filtering() {
+        let body = r#"
+<w:p><w:pPr><w:pStyle w:val="Title"></w:pStyle></w:pPr><w:r><w:t>Main</w:t></w:r></w:p>
+<w:p><w:pPr><w:pStyle w:val="Subtitle"/></w:pPr><w:r><w:t>Sub</w:t></w:r></w:p>
+<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>H2</w:t></w:r></w:p>
+<w:p><w:pPr><w:pStyle w:val="Heading7"/></w:pPr><w:r><w:t>H7</w:t></w:r></w:p>
+<w:p><w:pPr><w:pStyle/></w:pPr><w:r><w:t>NoVal</w:t><w:tab/><w:t>AfterTab</w:t></w:r></w:p>
+<w:p><w:r><w:t>Line1</w:t><w:br/><w:t>Line2</w:t><w:cr/><w:t>Line3</w:t></w:r></w:p>
+<w:p><w:r><w:t>Keep</w:t><w:del><w:r><w:t>Gone</w:t><w:tab/><w:br/></w:r></w:del></w:r></w:p>
+<w:p><w:tab/><w:br/><w:t>OutsideRun</w:t></w:p>
+<w:p></w:p>"#;
+        let bytes = build_minimal_docx(&make_doc(body));
+        let preview = parse_preview(&bytes, 10, None).unwrap();
+        assert_eq!(preview.total_paragraphs, 8);
+        let levels: Vec<Option<u8>> = preview
+            .sample_paragraphs
+            .iter()
+            .map(|p| p.heading_level)
+            .collect();
+        assert_eq!(levels[0], Some(1));
+        assert_eq!(levels[1], Some(2));
+        assert_eq!(levels[2], Some(2));
+        assert_eq!(levels[3], None);
+        assert_eq!(preview.sample_paragraphs[4].text, "NoVal\tAfterTab");
+        assert_eq!(preview.sample_paragraphs[5].text, "Line1\nLine2\nLine3");
+        assert_eq!(preview.sample_paragraphs[6].text, "Keep");
+        assert!(!preview.sample_paragraphs[6].text.contains("Gone"));
+        assert_eq!(preview.sample_paragraphs[7].text, "OutsideRun");
+        assert_eq!(preview.headings.len(), 3);
+        assert_eq!(preview.table_count, 0);
+    }
+
+    #[test]
+    fn docx_missing_entries_bad_rels_and_malformed_xml_errors() {
+        let ct = br#"<Types/>"#;
+        let doc = make_doc("<w:p><w:t>x</w:t></w:p>").into_bytes();
+
+        let no_doc = build_stored_zip(&[("[Content_Types].xml", ct)]);
+        assert!(parse_preview(&no_doc, 10, None)
+            .unwrap_err()
+            .message
+            .contains("缺少 word/document.xml"));
+
+        let no_ct = build_stored_zip(&[("word/document.xml", doc.as_slice())]);
+        let preview = parse_preview(&no_ct, 10, None).unwrap();
+        assert_eq!(preview.total_paragraphs, 1);
+
+        let bad_rels = build_stored_zip(&[
+            ("[Content_Types].xml", ct),
+            ("word/_rels/document.xml.rels", b"<Relationships></Other>"),
+            ("word/document.xml", doc.as_slice()),
+        ]);
+        assert!(parse_preview(&bad_rels, 10, None).is_err());
+
+        let bad_doc = build_minimal_docx("<w:document><w:body></Other>");
+        assert!(parse_preview(&bad_doc, 10, None)
+            .unwrap_err()
+            .message
+            .contains("document.xml 解析失败"));
+    }
+
+    #[test]
+    fn docx_limits_and_cancellation_trigger_clean_errors() {
+        let tables = format!("<w:tbl></w:tbl>{}", "<w:tbl></w:tbl>".repeat(MAX_DOCX_TABLES));
+        let table_bytes = build_minimal_docx(&make_doc(&tables));
+        assert!(parse_preview(&table_bytes, 10, None)
+            .unwrap_err()
+            .message
+            .contains("表格数量超过安全上限"));
+
+        let cells_body = format!(
+            "<w:tbl>{}</w:tbl>",
+            "<w:tc></w:tc>".repeat(MAX_DOCX_TABLE_CELLS + 1)
+        );
+        let cell_bytes = build_minimal_docx(&make_doc(&cells_body));
+        assert!(parse_preview(&cell_bytes, 10, None)
+            .unwrap_err()
+            .message
+            .contains("表格单元格数量超过安全上限"));
+
+        let paragraphs_body = "<w:p><w:t>x</w:t></w:p>".repeat(MAX_DOCX_PARAGRAPHS + 1);
+        let paragraph_bytes = build_minimal_docx(&make_doc(&paragraphs_body));
+        assert!(parse_preview(&paragraph_bytes, 10, None)
+            .unwrap_err()
+            .message
+            .contains("段落数量超过安全上限"));
+
+        let cancel_body = "<w:p><w:r><w:t>x</w:t></w:r></w:p>".repeat(700);
+        let cancel_bytes = build_minimal_docx(&make_doc(&cancel_body));
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let err = parse_preview(&cancel_bytes, 10, Some(&cancel)).unwrap_err();
+        assert!(err.message.contains("DOCX 解析已取消"));
+    }
+
+    #[test]
+    fn docx_extract_range_validation_empty_docs_and_clamping() {
+        let bytes = build_minimal_docx(&make_doc(
+            "<w:p><w:pPr><w:pStyle w:val=\"Heading1\"/></w:pPr><w:r><w:t>One</w:t></w:r></w:p>\
+             <w:p><w:r><w:t>Two</w:t></w:r></w:p>",
+        ));
+        assert!(extract_paragraph_range(&bytes, 0, 1, None).is_err());
+        assert!(extract_paragraph_range(&bytes, 2, 1, None).is_err());
+        assert!(extract_paragraph_range(&bytes, 3, 5, None)
+            .unwrap_err()
+            .message
+            .contains("超出总段落数"));
+
+        let slice = extract_paragraph_range(&bytes, 1, 99, None).unwrap();
+        assert_eq!(slice.para_start, 1);
+        assert_eq!(slice.para_end, 2);
+        assert_eq!(slice.total_paragraphs, 2);
+        assert_eq!(slice.content, "# One\n\nTwo");
+
+        let empty = build_minimal_docx(&make_doc("<w:p></w:p>"));
+        assert!(extract_paragraph_range(&empty, 1, 1, None)
+            .unwrap_err()
+            .message
+            .contains("未包含可提取正文段落"));
+    }
 }

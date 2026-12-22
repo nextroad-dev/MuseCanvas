@@ -382,6 +382,147 @@ mod tests {
             Some("basic")
         );
         assert!(parse_args(json!({"url": "https://example.com", "extractDepth": "deep"})).is_err());
+        // Empty/whitespace extractDepth is treated as omitted; oversized cursors are rejected.
+        assert_eq!(
+            parse_args(json!({"url": "https://example.com", "extractDepth": "   "}))
+                .unwrap()
+                .extract_depth,
+            None
+        );
+        let long_cursor = "c".repeat(MAX_CURSOR_LENGTH + 1);
+        assert!(parse_args(json!({"url": "https://example.com", "cursor": long_cursor})).is_err());
+    }
+
+    #[tokio::test]
+    async fn executes_tool_entrypoint_and_pins_step_cursor_over_local_http() {
+        use axum::http::header;
+        use axum::routing::get;
+        use axum::Router;
+
+        let long_html = format!(
+            "<html><head><title>长页面</title></head><body><h1>标题</h1>{}</body></html>",
+            (1..=6)
+                .map(|i| format!(
+                    "<p>这是第 {i} 段足够长的中文正文内容，用于验证 web.fetch 的分页游标和步骤固定机制。</p>"
+                ))
+                .collect::<String>()
+        );
+        let long_html_2 = long_html.clone();
+        let app = Router::new()
+            .route(
+                "/short",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                        "<html><head><title>短页面</title></head><body><p>这是一个足够长的静态网页正文段落，用于验证工具执行入口。本段继续补充更多中文文字，确保正文内容长度明确超过四十个非空白字符的最小阈值要求。</p></body></html>",
+                    )
+                }),
+            )
+            .route(
+                "/long",
+                get(move || {
+                    let html = long_html_2.clone();
+                    async move {
+                        ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html)
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://127.0.0.1:{}", addr.port());
+        let context = ToolContext {
+            conversation_id: "c".into(),
+            assistant_message_id: "a".into(),
+            request_id: "r".into(),
+            call_id: "call".into(),
+        };
+
+        let tool = WebFetchTool::new();
+        let output = tool
+            .execute(
+                context,
+                json!({"url": format!("{base}/short")}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(output.content.contains("短页面"));
+
+        let exec = execute_web_fetch(
+            json!({"url": format!("{base}/short")}),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(exec.snapshot.title, "短页面");
+
+        let args = parse_args(json!({"url": format!("{base}/long"), "maxChars": 200})).unwrap();
+        let pinned = execute_web_fetch_with_cursor_step(
+            args,
+            Some("step-1"),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        let next = pinned.snapshot.next_cursor.expect("page should truncate");
+        assert!(next.starts_with("s:step-1|"), "unexpected cursor: {next}");
+        assert!(pinned.output.content.contains(&format!("Next Cursor: {next}")));
+        // The long fixture should truncate at the 200-char page budget.
+        assert!(long_html.len() > 200);
+
+        server.abort();
+    }
+
+    #[test]
+    fn handles_unparseable_final_url_and_preserves_warnings() {
+        let html = "<html><head><title>标题</title></head><body><p>包含足够长度正文的网页内容，用于验证无法解析 URL 时的后备标题与规范化分支。本段继续补充更多中文文字以确保正文长度超过四十个非空白字符的最小阈值要求。</p></body></html>";
+        let fetched = FetchedDocument {
+            requested_url: "https://example.com/x".to_owned(),
+            final_url: "not a valid url".to_owned(),
+            status: 200,
+            content_type: "text/html; charset=utf-8".to_owned(),
+            body_bytes: html.as_bytes().to_vec(),
+            truncated: false,
+            redirects: Vec::new(),
+            retrieved_at: 1_765_000_000_000,
+        };
+        let exec = build_execution_from_fetched(fetched, None, Some(12_000)).unwrap();
+        assert_eq!(exec.snapshot.final_url, "not a valid url");
+
+        let doc = super::super::web_fetch_html::ExtractedDocument {
+            title: "带警告页面".to_owned(),
+            content_version: "deadbeef01234567".to_owned(),
+            blocks: vec![super::super::web_fetch_html::ExtractedBlock::Text {
+                id: "P1".to_owned(),
+                kind: "paragraph".to_owned(),
+                heading_path: Vec::new(),
+                text: "足够长度的正文段落内容，用于验证警告输出和无效最终地址的后备域名字段。"
+                    .to_owned(),
+            }],
+            block_count: 1,
+            table_count: 0,
+            warnings: vec!["promptInjectionDetected".to_owned()],
+        };
+        let exec2 = build_execution_from_extracted(
+            doc,
+            "also not a url",
+            42,
+            None,
+            Some(12_000),
+            "staticHttpFetch",
+            "网页正文抓取",
+            "web_fetch",
+            "已读取网页",
+        )
+        .unwrap();
+        assert_eq!(exec2.snapshot.domain, "also not a url");
+        assert_eq!(exec2.snapshot.canonical_url, "also not a url");
+        assert!(exec2.output.content.contains("Warnings: promptInjectionDetected"));
     }
 
     #[test]

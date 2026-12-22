@@ -260,3 +260,247 @@ where
     }
     result
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_dir(label: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("tmp")
+            .join(format!("musecanvas-path-guard-{label}-{}", uuid::Uuid::now_v7()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn validate_export_path_rejects_malformed_inputs() {
+        assert_eq!(
+            validate_export_path("   ", false).unwrap_err().message,
+            "export target path cannot be empty"
+        );
+        assert_eq!(
+            validate_export_path("C:\\tmp\\bad\0.md", false).unwrap_err().message,
+            "export target path contains a null byte"
+        );
+        assert_eq!(
+            validate_export_path("relative/out.md", false).unwrap_err().message,
+            "export target path must be an absolute path"
+        );
+        let dir = tmp_dir("malformed");
+        let traversal = format!("{}/../escape.md", dir.display());
+        assert_eq!(
+            validate_export_path(&traversal, false).unwrap_err().message,
+            "export target path must not contain '..' traversal"
+        );
+        // Root/prefix-only paths have no parent or file name.
+        assert!(validate_export_path("C:\\", false).is_err());
+        let blocker = dir.join("blocker");
+        fs::write(&blocker, b"file").unwrap();
+        let child = blocker.join("child.md");
+        assert_eq!(
+            validate_export_path(child.to_str().unwrap(), false).unwrap_err().message,
+            "export target parent path is not a directory"
+        );
+        let subdir = dir.join("subdir");
+        fs::create_dir_all(&subdir).unwrap();
+        assert_eq!(
+            validate_export_path(subdir.to_str().unwrap(), true).unwrap_err().message,
+            "export target path points to a directory"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn validate_export_path_handles_existing_files_and_overwrite() {
+        let dir = tmp_dir("overwrite");
+        let target = dir.join("exists.md");
+        fs::write(&target, b"old").unwrap();
+        assert_eq!(
+            validate_export_path(target.to_str().unwrap(), false)
+                .unwrap_err()
+                .message,
+            "export target file already exists; confirm overwrite before saving"
+        );
+        let validated = validate_export_path(target.to_str().unwrap(), true).unwrap();
+        assert_eq!(validated.file_name, "exists.md");
+        assert_eq!(validated.target_path, validated.canonical_parent.join("exists.md"));
+        assert_eq!(validated.canonical_parent, dir.canonicalize().unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn validate_file_name_enforces_windows_safety_rules() {
+        for bad in ["", ".", ".."] {
+            assert_eq!(
+                validate_file_name(bad).unwrap_err().message,
+                "export file name is invalid"
+            );
+        }
+        let long = "a".repeat(241);
+        assert_eq!(
+            validate_file_name(&long).unwrap_err().message,
+            "export file name is too long"
+        );
+        assert_eq!(
+            validate_file_name("trailing.").unwrap_err().message,
+            "export file name must not end with a dot or space"
+        );
+        assert_eq!(
+            validate_file_name("trailing ").unwrap_err().message,
+            "export file name must not end with a dot or space"
+        );
+        for bad in ["a/b.md", "a\\b.md", "a:b.md", "a*b.md", "a?b.md", "a\"b.md", "a<b.md", "a>b.md", "a|b.md", "a\tb.md", "a\nb.md"] {
+            assert_eq!(
+                validate_file_name(bad).unwrap_err().message,
+                "export file name contains disallowed characters",
+                "input {bad:?}"
+            );
+        }
+        for reserved in ["CON", "con.txt", "PRN.md", "aux", "nul", "COM1.log", "com9", "LPT1", "lpt9.tar.gz"] {
+            assert_eq!(
+                validate_file_name(reserved).unwrap_err().message,
+                "export file name uses a reserved system device name",
+                "reserved {reserved}"
+            );
+        }
+        for ok in ["notes.md", "月报-v1.pdf", "CONSOLE.txt", ".hidden", "a.b.c"] {
+            validate_file_name(ok).unwrap();
+        }
+    }
+
+    #[test]
+    fn sanitize_file_stem_replaces_unsafe_truncates_and_handles_reserved() {
+        assert_eq!(sanitize_file_stem("a/b\\c:d*e?f\"g<h>i|j"), "a-b-c-d-e-f-g-h-i-j");
+        assert_eq!(sanitize_file_stem("bad\u{0001}name"), "bad-name");
+        assert_eq!(sanitize_file_stem("  ..  "), "artifact");
+        assert_eq!(sanitize_file_stem(""), "artifact");
+        assert_eq!(sanitize_file_stem("CON"), "artifact-CON");
+        assert_eq!(sanitize_file_stem("aux.txt"), "artifact-aux.txt");
+        let long = "字".repeat(120);
+        let sanitized = sanitize_file_stem(&long);
+        assert_eq!(sanitized.chars().count(), 80);
+        assert_eq!(sanitize_file_stem("报告的 v1"), "报告的 v1");
+    }
+
+    #[test]
+    fn sidecar_path_for_validates_conflicts_and_overwrite() {
+        let dir = tmp_dir("sidecar");
+        let main = dir.join("report.md");
+        let validated = validate_export_path(main.to_str().unwrap(), false).unwrap();
+        let sidecar = sidecar_path_for(&validated, ".sources.md", false).unwrap();
+        assert_eq!(sidecar.file_name, "report.sources.md");
+        assert_eq!(sidecar.canonical_parent, validated.canonical_parent);
+
+        fs::write(dir.join("report.sources.md"), "existing").unwrap();
+        assert_eq!(
+            sidecar_path_for(&validated, ".sources.md", false)
+                .unwrap_err()
+                .message,
+            "export target file already exists; confirm overwrite before saving"
+        );
+        assert!(sidecar_path_for(&validated, ".sources.md", true).is_ok());
+
+        // Extension-less file names use the whole name as stem.
+        let no_ext = dir.join("plain");
+        let v2 = validate_export_path(no_ext.to_str().unwrap(), false).unwrap();
+        assert_eq!(
+            sidecar_path_for(&v2, ".sources.json", false).unwrap().file_name,
+            "plain.sources.json"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn atomic_write_handles_create_overwrite_and_precheck() {
+        let dir = tmp_dir("atomic");
+        let target = dir.join("out.txt");
+        let validated = validate_export_path(target.to_str().unwrap(), true).unwrap();
+        atomic_write_bytes(&validated, b"first", false).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "first");
+
+        // The pre-check catches an existing file even if the ValidatedExportPath allows overwrite.
+        assert_eq!(
+            atomic_write_bytes(&validated, b"second", false)
+                .unwrap_err()
+                .message,
+            "export target file already exists; confirm overwrite before saving"
+        );
+        atomic_write_bytes(&validated, b"second", true).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "second");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn atomic_write_surfaces_temp_create_recheck_and_rename_failures() {
+        let dir = tmp_dir("atomic-failures");
+        // Temp file creation fails when canonical_parent is a regular file.
+        let blocker = dir.join("not-a-dir");
+        fs::write(&blocker, b"x").unwrap();
+        let bad_parent = ValidatedExportPath {
+            canonical_parent: blocker.clone(),
+            file_name: "x.txt".into(),
+            target_path: blocker.join("x.txt"),
+        };
+        assert_eq!(
+            atomic_write_bytes(&bad_parent, b"data", true)
+                .unwrap_err()
+                .message,
+            "export temporary file could not be created"
+        );
+
+        // Post-write recheck rejects a directory that appeared at the target path.
+        let dir_target = dir.join("target-dir");
+        fs::create_dir_all(&dir_target).unwrap();
+        let as_dir = ValidatedExportPath {
+            canonical_parent: dir.clone(),
+            file_name: "target-dir".into(),
+            target_path: dir_target.clone(),
+        };
+        assert_eq!(
+            atomic_write_bytes(&as_dir, b"data", true)
+                .unwrap_err()
+                .message,
+            "export target path is no longer a regular file"
+        );
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        // Race: target created during hook after initial check must abort before rename.
+        let race_target = dir.join("race.txt");
+        let race_validated = validate_export_path(race_target.to_str().unwrap(), false).unwrap();
+        let race_target_clone = race_target.clone();
+        assert_eq!(
+            atomic_write_bytes_with_hook(&race_validated, b"data", false, move |written, total| {
+                assert_eq!(written, 4);
+                assert_eq!(total, 4);
+                fs::write(&race_target_clone, b"race").map_err(|_| AppError::internal("race write"))?;
+                Ok(())
+            })
+            .unwrap_err()
+            .message,
+            "export target file already exists; confirm overwrite before saving"
+        );
+        assert_eq!(fs::read_to_string(&race_target).unwrap(), "race");
+
+        // Rename failure when target's parent directory disappears/mismatches.
+        let missing_parent = dir.join("missing-dir").join("out.txt");
+        let broken = ValidatedExportPath {
+            canonical_parent: dir.clone(),
+            file_name: "out.txt".into(),
+            target_path: missing_parent,
+        };
+        assert_eq!(
+            atomic_write_bytes(&broken, b"data", true)
+                .unwrap_err()
+                .message,
+            "export file could not be atomically committed"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

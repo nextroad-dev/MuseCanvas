@@ -37,27 +37,25 @@ export function BackupSettings({
   const onRestoredRef = useRef(onRestored)
   onRestoredRef.current = onRestored
 
-  const workflowRef = useRef<ReturnType<typeof createBackupWorkflow> | null>(null)
-  if (!workflowRef.current) {
-    workflowRef.current = createBackupWorkflow(api, {
-      onState: setState,
-      onRestored: (result) => onRestoredRef.current?.(result),
-    })
-  }
+  const [workflow, setWorkflow] = useState<ReturnType<typeof createBackupWorkflow> | null>(null)
 
+  // Own the workflow entirely inside the effect lifecycle: StrictMode's
+  // setup → cleanup → setup cycle disposes the first instance and leaves the
+  // second live instance bound to state and handlers. Changing `api` disposes
+  // the old instance and creates a fresh one with synchronized state.
   useEffect(() => {
     const wf = createBackupWorkflow(api, {
       onState: setState,
       onRestored: (result) => onRestoredRef.current?.(result),
     })
-    workflowRef.current = wf
+    setState(wf.getState())
+    setWorkflow(wf)
     return () => {
       wf.dispose()
-      if (workflowRef.current === wf) workflowRef.current = null
     }
   }, [api])
 
-  const wf = workflowRef.current
+  const wf = workflow
   const preview = state.preview
   const previewFileName = preview ? extractFileName(preview.archivePath) : ''
   const previewCounts = preview ? formatBackupCountsSummary(preview.manifest.counts) : ''

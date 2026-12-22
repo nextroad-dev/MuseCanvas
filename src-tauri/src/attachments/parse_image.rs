@@ -208,3 +208,207 @@ fn parse_webp(bytes: &[u8]) -> AppResult<ImageMeta> {
         has_alpha,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_png(width: u32, height: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        out.extend_from_slice(&13u32.to_be_bytes());
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.push(8);
+        ihdr.push(6);
+        ihdr.push(0);
+        ihdr.push(0);
+        ihdr.push(0);
+        let mut h = crc32fast::Hasher::new();
+        h.update(&ihdr);
+        out.extend_from_slice(&ihdr);
+        out.extend_from_slice(&h.finalize().to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(b"IEND\xAE\x42\x60\x82");
+        out
+    }
+
+    fn build_webp_raw(chunk: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&((4 + 8 + payload.len()) as u32).to_le_bytes());
+        out.extend_from_slice(b"WEBP");
+        out.extend_from_slice(chunk);
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn build_webp_vp8x(width: u32, height: u32, alpha: bool) -> Vec<u8> {
+        let wm = width - 1;
+        let hm = height - 1;
+        let mut p = vec![0u8; 10];
+        p[0] = if alpha { 0x10 } else { 0x00 };
+        p[4] = (wm & 0xFF) as u8;
+        p[5] = ((wm >> 8) & 0xFF) as u8;
+        p[6] = ((wm >> 16) & 0xFF) as u8;
+        p[7] = (hm & 0xFF) as u8;
+        p[8] = ((hm >> 8) & 0xFF) as u8;
+        p[9] = ((hm >> 16) & 0xFF) as u8;
+        build_webp_raw(b"VP8X", &p)
+    }
+
+    fn build_webp_vp8(width: u16, height: u16) -> Vec<u8> {
+        let mut p = vec![0u8; 10];
+        p[0] = 0x30;
+        p[3] = 0x9D;
+        p[4] = 0x01;
+        p[5] = 0x2A;
+        p[6..8].copy_from_slice(&width.to_le_bytes());
+        p[8..10].copy_from_slice(&height.to_le_bytes());
+        build_webp_raw(b"VP8 ", &p)
+    }
+
+    fn build_webp_vp8l(width: u32, height: u32) -> Vec<u8> {
+        let wm = width - 1;
+        let hm = height - 1;
+        let payload = [
+            0x2F,
+            (wm & 0xFF) as u8,
+            (((wm >> 8) & 0x3F) | ((hm & 0x03) << 6)) as u8,
+            ((hm >> 2) & 0xFF) as u8,
+            ((hm >> 10) & 0x0F) as u8,
+            0,
+            0,
+            0,
+        ];
+        build_webp_raw(b"VP8L", &payload)
+    }
+
+    #[test]
+    fn png_rejects_zero_dims_bad_ihdr_and_invalid_depth() {
+        assert!(parse_image_meta(&[], AssetKind::Text).is_err());
+        assert!(parse_image_meta(&build_png(4, 4), AssetKind::Png).is_ok());
+
+        let zero = build_png(0, 10);
+        assert!(parse_image_meta(&zero, AssetKind::Png)
+            .unwrap_err()
+            .message
+            .contains("尺寸无效"));
+
+        let mut bad_len = build_png(4, 4);
+        bad_len[8..12].copy_from_slice(&12u32.to_be_bytes());
+        assert!(parse_image_meta(&bad_len, AssetKind::Png).is_err());
+
+        let mut bad_type = build_png(4, 4);
+        bad_type[12..16].copy_from_slice(b"IHXX");
+        assert!(parse_image_meta(&bad_type, AssetKind::Png).is_err());
+
+        let mut bad_depth = build_png(4, 4);
+        bad_depth[25] = 99;
+        assert!(parse_image_meta(&bad_depth, AssetKind::Png)
+            .unwrap_err()
+            .message
+            .contains("位深或色彩模式"));
+    }
+
+    #[test]
+    fn jpeg_rejects_truncated_markers_bad_lengths_and_missing_sof() {
+        assert!(parse_image_meta(&[0xFF, 0xD8, 0xFF], AssetKind::Jpeg).is_err());
+        // Standalone marker (0x00) followed by EOI before SOF.
+        assert!(parse_image_meta(
+            &[0xFF, 0xD8, 0xFF, 0x00, 0xFF, 0xD9, 0xFF, 0xD8],
+            AssetKind::Jpeg
+        )
+        .is_err());
+        // Only fill bytes after SOS -> break.
+        assert!(parse_image_meta(&[0xFF, 0xD8, 0xFF, 0xFF], AssetKind::Jpeg).is_err());
+        // Truncated segment length field.
+        assert!(parse_image_meta(&[0xFF, 0xD8, 0xFF, 0xE1], AssetKind::Jpeg)
+            .unwrap_err()
+            .message
+            .contains("段长度被截断"));
+        // Segment length < 2.
+        assert!(parse_image_meta(
+            &[0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x01],
+            AssetKind::Jpeg
+        )
+        .is_err());
+        // SOF segment shorter than 7 bytes.
+        assert!(parse_image_meta(
+            &[0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x02],
+            AssetKind::Jpeg
+        )
+        .unwrap_err()
+        .message
+        .contains("SOF 段过短"));
+        // Valid segment with no SOF reaches end and errors.
+        assert!(parse_image_meta(
+            &[0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x02],
+            AssetKind::Jpeg
+        )
+        .unwrap_err()
+        .message
+        .contains("未找到合法的尺寸帧"));
+    }
+
+    #[test]
+    fn webp_handles_vp8x_vp8_vp8l_bounds_and_chunk_errors() {
+        assert!(parse_image_meta(&[b'R', b'I', b'F', b'F'], AssetKind::Webp).is_err());
+
+        let vp8l = build_webp_vp8l(8, 6);
+        let meta = parse_image_meta(&vp8l, AssetKind::Webp).unwrap();
+        assert_eq!((meta.width, meta.height, meta.has_alpha), (8, 6, Some(false)));
+
+        let mut short_riff = vp8l.clone();
+        short_riff[4..8].copy_from_slice(&4u32.to_le_bytes());
+        assert!(parse_image_meta(&short_riff, AssetKind::Webp)
+            .unwrap_err()
+            .message
+            .contains("RIFF 长度非法"));
+
+        let mut huge_riff = vp8l.clone();
+        huge_riff[4..8].copy_from_slice(&9999u32.to_le_bytes());
+        assert!(parse_image_meta(&huge_riff, AssetKind::Webp).is_err());
+
+        let mut bad_chunk_size = vp8l.clone();
+        bad_chunk_size[16..20].copy_from_slice(&999u32.to_le_bytes());
+        assert!(parse_image_meta(&bad_chunk_size, AssetKind::Webp)
+            .unwrap_err()
+            .message
+            .contains("数据块长度越界"));
+
+        let vp8x_a = build_webp_vp8x(100, 50, true);
+        let meta = parse_image_meta(&vp8x_a, AssetKind::Webp).unwrap();
+        assert_eq!((meta.width, meta.height, meta.has_alpha), (100, 50, Some(true)));
+        let vp8x_b = build_webp_vp8x(7, 9, false);
+        let meta = parse_image_meta(&vp8x_b, AssetKind::Webp).unwrap();
+        assert_eq!((meta.width, meta.height, meta.has_alpha), (7, 9, Some(false)));
+        assert!(parse_image_meta(&build_webp_raw(b"VP8X", &[0; 4]), AssetKind::Webp)
+            .unwrap_err()
+            .message
+            .contains("VP8X 头过短"));
+
+        assert!(parse_image_meta(&build_webp_raw(b"VP8L", &[0x2F, 1]), AssetKind::Webp).is_err());
+        assert!(parse_image_meta(&build_webp_raw(b"VP8L", &[0, 1, 2, 3, 4]), AssetKind::Webp)
+            .unwrap_err()
+            .message
+            .contains("VP8L 头非法"));
+
+        let vp8 = build_webp_vp8(320, 240);
+        let meta = parse_image_meta(&vp8, AssetKind::Webp).unwrap();
+        assert_eq!((meta.width, meta.height, meta.has_alpha), (320, 240, Some(false)));
+        assert!(parse_image_meta(&build_webp_raw(b"VP8 ", &[0; 10]), AssetKind::Webp)
+            .unwrap_err()
+            .message
+            .contains("VP8 帧签名非法"));
+        assert!(parse_image_meta(&build_webp_raw(b"VP8 ", &[0; 5]), AssetKind::Webp).is_err());
+
+        assert!(parse_image_meta(&build_webp_raw(b"ZZZZ", &[0; 10]), AssetKind::Webp)
+            .unwrap_err()
+            .message
+            .contains("缺少受支持的"));
+    }
+}

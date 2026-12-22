@@ -3344,4 +3344,452 @@ mod tests {
 
         fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn validation_idempotency_and_update_branch_errors_are_enforced() {
+        let conn = test_conn();
+        let conv = conversation::create(&conn, "Validation").unwrap();
+        let root = test_dir("validation");
+        let long_title = "t".repeat(257);
+        assert!(create(&conn, &root, &conv.id, ArtifactType::Markdown, &long_title, "x", None, "user", None, None, None, None)
+            .unwrap_err()
+            .message
+            .contains("exceeds 256"));
+        let long_lang = "l".repeat(65);
+        assert!(create(&conn, &root, &conv.id, ArtifactType::Markdown, "T", "x", Some(&long_lang), "user", None, None, None, None)
+            .unwrap_err()
+            .message
+            .contains("exceeds 64"));
+        assert!(create_with_summary(&conn, &root, &conv.id, ArtifactType::Markdown, "T", "x", None, "user", Some(&"s".repeat(201)), None, None, None, None)
+            .unwrap_err()
+            .message
+            .contains("change summary exceeds"));
+        assert!(create(&conn, &root, &conv.id, ArtifactType::Markdown, "T", "x", None, "robot", None, None, None, None)
+            .unwrap_err()
+            .message
+            .contains("source must be agent or user"));
+        assert!(create(&conn, &root, &conv.id, ArtifactType::Markdown, "T", "x", None, "user", None, Some("req"), None, None)
+            .unwrap_err()
+            .message
+            .contains("idempotency metadata is incomplete"));
+
+        let a = create(&conn, &root, &conv.id, ArtifactType::Markdown, "A", "a", None, "user", None, Some("req-1"), Some("call-1"), Some("hash-1"))
+            .unwrap();
+        let b = create(&conn, &root, &conv.id, ArtifactType::Markdown, "B", "b", None, "user", None, None, None, None)
+            .unwrap();
+        // Idempotent update against a different artifact fails.
+        let err = update(&conn, &root, &b.id, &b.version_id, "b2", "user", None, Some("req-1"), Some("call-1"), Some("hash-1"))
+            .unwrap_err();
+        assert!(err.message.contains("different artifact"));
+        // Idempotent update against the same artifact returns the original version.
+        let replay = update(&conn, &root, &a.id, &a.version_id, "changed", "user", None, Some("req-1"), Some("call-1"), Some("hash-1"))
+            .unwrap();
+        assert_eq!(replay.version_id, a.version_id);
+        assert_eq!(replay.content, "a");
+        // Incomplete idempotency on update.
+        assert!(update(&conn, &root, &b.id, &b.version_id, "b2", "user", None, Some("req-x"), None, None).is_err());
+
+        // Revert metadata with explicit summary None and reverted_from set.
+        let reverted_like = update_with_options(
+            &conn, &root, &b.id, &b.version_id, "b2", None, "user", None, Some(&a.version_id),
+            None, None, None, None,
+        )
+        .unwrap();
+        assert_eq!(reverted_like.change_summary, None);
+        assert_eq!(reverted_like.reverted_from_version_id.as_deref(), Some(a.version_id.as_str()));
+
+        // Title + content change summary.
+        let both = update_with_options(
+            &conn, &root, &b.id, &reverted_like.version_id, "b3", Some("B2"), "user", None,
+            None, None, None, None, None,
+        )
+        .unwrap();
+        assert_eq!(both.change_summary.as_deref(), Some("修改标题与内容"));
+
+        // Revert to the current version is rejected.
+        assert_eq!(
+            revert(&conn, &root, &b.id, &both.version_id, &both.version_id)
+                .unwrap_err()
+                .message,
+            "cannot revert to the current version"
+        );
+
+        // Update transaction detects concurrent pointer change via trigger and cleans up.
+        conn.execute_batch(
+            "CREATE TRIGGER tamper_update AFTER INSERT ON artifact_versions
+             BEGIN UPDATE artifacts SET current_version_id = 'tampered' WHERE id = NEW.artifact_id; END;",
+        )
+        .unwrap();
+        let large = "z".repeat(INLINE_LIMIT + 5);
+        let err = update_with_options(
+            &conn, &root, &b.id, &both.version_id, &large, None, "user", None, None,
+            None, None, None, None,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("artifact changed since it was read"));
+        conn.execute_batch("DROP TRIGGER tamper_update").unwrap();
+        assert_eq!(read(&conn, &root, &b.id, None).unwrap().version_id, both.version_id);
+        if root.join("artifacts").exists() {
+            assert!(fs::read_dir(root.join("artifacts")).unwrap().next().is_none());
+        }
+
+        // Create cleanup when version insert fails inside the transaction.
+        conn.execute_batch(
+            "CREATE TRIGGER fail_version BEFORE INSERT ON artifact_versions
+             BEGIN SELECT RAISE(ABORT, 'version insert blocked'); END;",
+        )
+        .unwrap();
+        assert!(create(&conn, &root, &conv.id, ArtifactType::Code, "LargeFail", &large, Some("rust"), "user", None, None, None, None).is_err());
+        conn.execute_batch("DROP TRIGGER fail_version").unwrap();
+        if root.join("artifacts").exists() {
+            assert!(fs::read_dir(root.join("artifacts")).unwrap().next().is_none());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn idempotency_query_error_and_content_path_edge_cases() {
+        let conn = test_conn();
+        let conv = conversation::create(&conn, "MissingTable").unwrap();
+        conn.execute_batch("DROP TABLE artifact_versions").unwrap();
+        assert!(create(
+            &conn, std::path::Path::new("unused"), &conv.id, ArtifactType::Markdown, "T", "x", None,
+            "user", None, Some("r"), Some("c"), Some("h"),
+        )
+        .is_err());
+    }
+    #[test]
+    fn apply_patch_and_revert_hooks_cover_stale_and_concurrent_paths() {
+        let conn = test_conn();
+        let conv = conversation::create(&conn, "Hooks").unwrap();
+        let root = test_dir("hooks");
+        let v1 = create(
+            &conn, &root, &conv.id, ArtifactType::Markdown, "Doc", "one", None, "user",
+            None, None, None, None,
+        )
+        .unwrap();
+        let large = "y".repeat(INLINE_LIMIT + 7);
+        conn.execute_batch(
+            "CREATE TRIGGER tamper_patch AFTER INSERT ON artifact_versions
+             BEGIN UPDATE artifacts SET current_version_id = 'tampered' WHERE id = NEW.artifact_id; END;",
+        )
+        .unwrap();
+        let err = apply_targeted_patch_with_hook(
+            &conn, &root, &conv.id, &v1.id, &v1.version_id,
+            &PatchTargetSpec::WholeArtifact, &v1.sha256, &large, None, "user", None, None, None, None, None,
+            |_, _, _, _, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("artifact changed concurrently"));
+        conn.execute_batch("DROP TRIGGER tamper_patch").unwrap();
+        assert_eq!(read(&conn, &root, &v1.id, None).unwrap().version_id, v1.version_id);
+        if root.join("artifacts").exists() {
+            assert!(fs::read_dir(root.join("artifacts")).unwrap().next().is_none());
+        }
+
+        // Invalid proposed title is rejected before writing.
+        assert!(apply_targeted_patch_with_hook(
+            &conn, &root, &conv.id, &v1.id, &v1.version_id,
+            &PatchTargetSpec::WholeArtifact, &v1.sha256, "two", Some("   "), "user", None, None, None, None, None,
+            |_, _, _, _, _| Ok(()),
+        )
+        .is_err());
+
+        // Revert hook concurrent and validation paths.
+        let v2 = create(
+            &conn, &root, &conv.id, ArtifactType::Code, "Big", &large, Some("rust"), "user",
+            None, None, None, None,
+        )
+        .unwrap();
+        let v3 = update(&conn, &root, &v2.id, &v2.version_id, "small", "user", None, None, None, None).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER tamper_revert AFTER INSERT ON artifact_versions
+             BEGIN UPDATE artifacts SET current_version_id = 'tampered' WHERE id = NEW.artifact_id; END;",
+        )
+        .unwrap();
+        let err = revert_with_hook(
+            &conn, &root, &conv.id, &v2.id, &v3.version_id, &v2.version_id,
+            |_, _, _, _, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("artifact changed concurrently"));
+        conn.execute_batch("DROP TRIGGER tamper_revert").unwrap();
+        assert_eq!(read(&conn, &root, &v2.id, None).unwrap().version_id, v3.version_id);
+
+        assert_eq!(
+            revert_with_hook(&conn, &root, &conv.id, &v2.id, &v3.version_id, &v3.version_id, |_, _, _, _, _| Ok(()))
+                .unwrap_err()
+                .message,
+            "cannot revert to the current version"
+        );
+        assert!(revert_with_hook(&conn, &root, &conv.id, &v2.id, &v2.version_id, &v3.version_id, |_, _, _, _, _| Ok(()))
+            .unwrap_err()
+            .message
+            .contains("artifact changed since it was read"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn structural_chart_and_contract_diffs_cover_all_kinds() {
+        assert!(compute_composition_diff("{bad", "{}").is_err());
+        assert!(compute_composition_diff("{}", "{bad").is_err());
+        assert!(compute_composition_diff("{}", "{}").unwrap().is_empty());
+
+        let old = r#"{"root":{"id":"root","type":"Page","children":[
+            {"id":"e","type":"Text","text":"same"},
+            {"id":"a","type":"Text","text":"A"},
+            {"id":"b","type":"Section","children":[
+                {"id":"c","type":"Text","text":"C"},
+                {"id":"m","type":"Text","text":"M"}
+            ]}
+        ]}}"#;
+        let new = r#"{"root":{"id":"root","type":"Page","children":[
+            {"id":"e","type":"Text","text":"same"},
+            {"id":"b","type":"Section","children":[
+                {"id":"m","type":"Text","text":"M"},
+                {"id":"c","type":"Text","text":"C"}
+            ]},
+            {"id":"d","type":"Text","text":"D"}
+        ]}}"#;
+        let entries = compute_composition_diff(old, new).unwrap();
+        let by_id = |id: &str| entries.iter().find(|e| e.node_id == id).unwrap();
+        assert_eq!(by_id("e").status, StructuralDiffKind::Unchanged);
+        assert_eq!(by_id("a").status, StructuralDiffKind::Removed);
+        assert_eq!(by_id("d").status, StructuralDiffKind::Added);
+        assert_eq!(by_id("c").status, StructuralDiffKind::Moved);
+        assert_eq!(by_id("b").status, StructuralDiffKind::Modified);
+        assert!(by_id("b").changed_fields.contains(&"childrenOrder".to_owned()));
+        assert!(by_id("b").before_json.is_some());
+        assert_eq!(by_id("root").status, StructuralDiffKind::Modified);
+        let removed = by_id("a");
+        assert!(removed.before_json.is_some());
+        assert!(removed.after_json.is_none());
+        let added = by_id("d");
+        assert!(added.after_json.is_some());
+        assert!(added.before_json.is_none());
+
+        // Same child order and identical values -> unchanged.
+        let same = compute_composition_diff(old, old).unwrap();
+        assert!(same.iter().all(|e| e.status == StructuralDiffKind::Unchanged));
+
+        assert!(compute_chart_diff("{bad", "{}").is_err());
+        assert!(compute_chart_diff("{}", "{bad").is_err());
+        assert!(compute_chart_diff("[]", "{}")
+            .unwrap_err()
+            .message
+            .contains("chart JSON root must be an object"));
+        let chart_diffs = compute_chart_diff(
+            r#"{"a":1,"removed":2}"#,
+            r#"{"a":2,"added":3}"#,
+        )
+        .unwrap();
+        let field = |name: &str| chart_diffs.iter().find(|d| d.field == name).unwrap();
+        assert_eq!(field("a").before_value, "1");
+        assert_eq!(field("a").after_value, "2");
+        assert_eq!(field("removed").after_value, "—");
+        assert_eq!(field("added").before_value, "—");
+
+        // target_to_patch_spec validation branches.
+        let base_target = ArtifactEditTarget {
+            kind: ArtifactTargetKind::WholeDocument,
+            node_id: None,
+            start_line: None,
+            end_line: None,
+            paragraph_index: None,
+            occurrence: None,
+            heading_path: Vec::new(),
+            preview_text: None,
+        };
+        assert!(matches!(target_to_patch_spec(&base_target).unwrap(), PatchTargetSpec::WholeArtifact));
+        let paragraph_missing = ArtifactEditTarget {
+            kind: ArtifactTargetKind::MarkdownParagraph,
+            ..base_target.clone()
+        };
+        assert!(target_to_patch_spec(&paragraph_missing)
+            .unwrap_err()
+            .message
+            .contains("requires startLine"));
+        let paragraph_single = ArtifactEditTarget {
+            kind: ArtifactTargetKind::MarkdownParagraph,
+            start_line: Some(3),
+            heading_path: vec!["A".into(), "B".into()],
+            ..base_target.clone()
+        };
+        match target_to_patch_spec(&paragraph_single).unwrap() {
+            PatchTargetSpec::MarkdownParagraph { start_line, end_line, heading_path, .. } => {
+                assert_eq!((start_line, end_line), (3, 3));
+                assert_eq!(heading_path.as_deref(), Some("A / B"));
+            }
+            _ => panic!("expected markdown paragraph"),
+        }
+        let code_missing = ArtifactEditTarget { kind: ArtifactTargetKind::CodeLines, ..base_target.clone() };
+        assert!(target_to_patch_spec(&code_missing)
+            .unwrap_err()
+            .message
+            .contains("requires startLine"));
+        let code_single = ArtifactEditTarget {
+            kind: ArtifactTargetKind::CodeLines,
+            start_line: Some(2),
+            ..base_target.clone()
+        };
+        assert!(matches!(target_to_patch_spec(&code_single).unwrap(), PatchTargetSpec::CodeLines { start_line: 2, end_line: 2 }));
+        let node_missing = ArtifactEditTarget { kind: ArtifactTargetKind::CompositionNode, ..base_target.clone() };
+        assert!(target_to_patch_spec(&node_missing)
+            .unwrap_err()
+            .message
+            .contains("requires nodeId"));
+        let node_blank = ArtifactEditTarget {
+            kind: ArtifactTargetKind::CompositionNode,
+            node_id: Some("   ".into()),
+            ..base_target.clone()
+        };
+        assert!(target_to_patch_spec(&node_blank).is_err());
+        let node_ok = ArtifactEditTarget {
+            kind: ArtifactTargetKind::CompositionNode,
+            node_id: Some("  trend  ".into()),
+            ..base_target
+        };
+        match target_to_patch_spec(&node_ok).unwrap() {
+            PatchTargetSpec::CompositionNode { node_id } => assert_eq!(node_id, "trend"),
+            _ => panic!("expected composition node"),
+        }
+
+        // Contract diff with composition containing all node kinds.
+        let conn = test_conn();
+        let conv = conversation::create(&conn, "ContractDiff").unwrap();
+        let root = test_dir("contract-diff");
+        let composing = |content: &str| {
+            create(
+                &conn, &root, &conv.id, ArtifactType::Composition, "Composition", content, None,
+                "agent", None, None, None, None,
+            )
+        };
+        let v1_json = r#"{"schemaVersion":1,"root":{"id":"root","type":"Page","children":[
+            {"id":"e","type":"Text","text":"same"},
+            {"id":"a","type":"Text","text":"A"},
+            {"id":"b","type":"Section","children":[
+                {"id":"c","type":"Text","text":"C"},
+                {"id":"m","type":"Text","text":"M"}
+            ]}
+        ]}}"#;
+        let v2_json = r#"{"schemaVersion":1,"root":{"id":"root","type":"Page","children":[
+            {"id":"e","type":"Text","text":"same"},
+            {"id":"b","type":"Section","children":[
+                {"id":"m","type":"Text","text":"M"},
+                {"id":"c","type":"Text","text":"C"}
+            ]},
+            {"id":"d","type":"Text","text":"D"}
+        ]}}"#;
+        let c1 = composing(v1_json).unwrap();
+        let c2 = update(&conn, &root, &c1.id, &c1.version_id, v2_json, "agent", None, None, None, None).unwrap();
+        let contract = diff_versions_contract(&conn, &root, &conv.id, &c1.id, &c1.version_id, &c2.version_id).unwrap();
+        use crate::contract::ArtifactNodeDiffKind;
+        let kinds: Vec<ArtifactNodeDiffKind> = contract.nodes.iter().map(|n| n.kind).collect();
+        assert!(kinds.contains(&ArtifactNodeDiffKind::Unchanged));
+        assert!(kinds.contains(&ArtifactNodeDiffKind::Added));
+        assert!(kinds.contains(&ArtifactNodeDiffKind::Removed));
+        assert!(kinds.contains(&ArtifactNodeDiffKind::Modified));
+        assert!(diff_versions_contract(&conn, &root, &conv.id, &c1.id, &c1.version_id, &c1.version_id).unwrap().identical);
+        let plain = diff_versions(&conn, &root, &conv.id, &c1.id, &c1.version_id, &c2.version_id).unwrap();
+        assert_eq!(plain.node_diffs.len(), contract.nodes.len());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn version_sources_and_locator_summary_cover_all_basis_and_shape_variants() {
+        let conn = test_conn();
+        let conv = conversation::create(&conn, "Sources").unwrap();
+        let root = test_dir("sources");
+        let doc = create(
+            &conn, &root, &conv.id, ArtifactType::Markdown, "Doc", "content", None, "user",
+            None, None, None, None,
+        )
+        .unwrap();
+        let now = now_ms();
+        let bases = [
+            ("snap-link", "linkLeadOnly"),
+            ("snap-attach", "attachmentExcerpt"),
+            ("snap-row", "tableRow"),
+            ("snap-manual", "manualEntry"),
+            ("snap-web", "webPageBody"),
+        ];
+        for (idx, (sid, basis)) in bases.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO source_snapshots (id, kind, title, safe_url, domain, retrieved_at, provider_display_name, snippet, snippet_basis, supports_facts, locator_json, created_at)
+                 VALUES (?1, 'manual', ?2, 'https://example.org', 'example.org', ?3, 'Exa', 'snip', ?4, 1, '{\"sheetName\":\"Sheet1\"}', ?3)",
+                params![sid, format!("Title {idx}"), now, basis],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO artifact_version_sources (id, artifact_id, version_id, source_id, local_label, label_group, position, verification_status, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'manual', ?6, 'verified', ?7)",
+                params![new_id(), doc.id, doc.version_id, sid, format!("L{idx}"), idx as i64, now],
+            )
+            .unwrap();
+        }
+        let entries = load_version_sources(&conn, &doc.id, &doc.version_id).unwrap();
+        assert_eq!(entries.len(), 5);
+        let basis_for = |label: &str| entries.iter().find(|e| e.local_label == label).unwrap().snippet_basis.as_str();
+        assert_eq!(basis_for("L0"), "仅链接线索（无摘要，不作事实支撑）");
+        assert_eq!(basis_for("L1"), "本地附件摘录");
+        assert_eq!(basis_for("L2"), "表格行摘录");
+        assert_eq!(basis_for("L3"), "手动引用");
+        assert_eq!(basis_for("L4"), "webPageBody");
+        assert_eq!(entries[0].locator_summary.as_deref(), Some("工作表 Sheet1"));
+
+        // Corrupted row conversion surfaces errors in load and copy helpers.
+        conn.execute("UPDATE artifact_version_sources SET local_label = X'FF' WHERE local_label = 'L4'", []).unwrap();
+        assert!(load_version_sources(&conn, &doc.id, &doc.version_id).is_err());
+        assert!(copy_version_source_bindings(&conn, &doc.id, &doc.version_id, "new-version").is_err());
+
+        assert_eq!(
+            format_locator_summary(r#"{"sheetName":"Sheet1"}"#).as_deref(),
+            Some("工作表 Sheet1")
+        );
+        assert_eq!(format_locator_summary(r#"{"pageStart":3,"pageEnd":3}"#).as_deref(), Some("第 3 页"));
+        assert_eq!(format_locator_summary(r#"{"pageStart":3,"pageEnd":5}"#).as_deref(), Some("第 3–5 页"));
+        assert_eq!(format_locator_summary(r#"{"page":7}"#).as_deref(), Some("第 7 页"));
+        assert_eq!(format_locator_summary(r#"{"rowStart":2,"rowEnd":2}"#).as_deref(), Some("第 2 行"));
+        assert_eq!(format_locator_summary(r#"{"rowStart":2,"rowEnd":4}"#).as_deref(), Some("第 2–4 行"));
+        assert_eq!(format_locator_summary(r#"{"lineStart":5}"#).as_deref(), Some("第 5 行"));
+        assert_eq!(format_locator_summary(r#"{"lineStart":5,"lineEnd":5}"#).as_deref(), Some("第 5 行"));
+        assert_eq!(format_locator_summary(r#"{"lineStart":5,"lineEnd":8}"#).as_deref(), Some("第 5–8 行"));
+        assert_eq!(
+            format_locator_summary(r#"{"sheetName":"S","pageStart":1,"pageEnd":2,"rowStart":3,"rowEnd":4}"#).as_deref(),
+            Some("工作表 S · 第 1–2 页 · 第 3–4 行")
+        );
+        assert_eq!(format_locator_summary("{}"), None);
+        assert_eq!(format_locator_summary("[]"), None);
+        assert_eq!(format_locator_summary("not-json"), None);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn store_content_failures_clean_temp_files() {
+        let root = test_dir("store-errors");
+        let big = "x".repeat(INLINE_LIMIT + 10);
+        // Subdirectory in version id makes the temp path parent missing.
+        assert_eq!(
+            store_content_with_hook(&root, "bad/sub", &big, || Ok(()))
+                .err()
+                .unwrap()
+                .message,
+            "artifact temporary file could not be created"
+        );
+        fs::create_dir_all(root.join("artifacts")).unwrap();
+        // Existing directory at final path makes rename fail and cleans temp.
+        let vid = "existing-dir";
+        fs::create_dir_all(root.join("artifacts").join(format!("{vid}.txt"))).unwrap();
+        assert_eq!(
+            store_content_with_hook(&root, vid, &big, || Ok(()))
+                .err()
+                .unwrap()
+                .message,
+            "artifact content could not be atomically committed"
+        );
+        let leftovers: Vec<_> = fs::read_dir(root.join("artifacts"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
 }

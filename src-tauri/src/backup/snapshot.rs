@@ -470,3 +470,207 @@ pub fn export_backup_with_overwrite(
         manifest,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::{
+        AssetKind, AssetParseStatus, FetchProviderCreateInput, FetchProviderKind,
+        FetchTestStatus, SearchProviderKind, SearchTestStatus,
+    };
+    use crate::repo;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mc-snapshot-{label}-{}", uuid::Uuid::now_v7()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn counts_metadata_integrity_and_scrub_cover_all_branches() {
+        let conn = repo::test_conn();
+        assert!(table_exists(&conn, "conversations").unwrap());
+        assert!(!table_exists(&conn, "no_such_table").unwrap());
+        assert!(column_exists(&conn, "providers", "base_url").unwrap());
+        assert!(!column_exists(&conn, "providers", "no_such_col").unwrap());
+        assert_eq!(count_table(&conn, "no_such_table").unwrap(), 0);
+        let counts = collect_counts(&conn).unwrap();
+        assert_eq!(counts.conversations, 0);
+        check_sqlite_integrity(&conn).unwrap();
+
+        // Foreign key violation triggers an integrity error.
+        let bad_fk = repo::test_conn();
+        bad_fk
+            .execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 CREATE TABLE fk_child (id TEXT PRIMARY KEY, parent_id TEXT REFERENCES conversations(id));
+                 INSERT INTO fk_child VALUES ('x', 'missing-parent');
+                 PRAGMA foreign_keys = ON;",
+            )
+            .unwrap();
+        let err = check_sqlite_integrity(&bad_fk).unwrap_err();
+        assert!(err.message.contains("foreign key check failed"));
+
+        // Scrub covers provider/search/fetch metadata, excluded settings, MCP cleanup, and assets.
+        let provider = repo::provider::create(&conn, &repo::provider::sample("P")).unwrap();
+        let _ = repo::provider::set_account_meta(
+            &conn,
+            &provider.id,
+            Some(&crate::contract::AccountMeta {
+                email: Some("a@b.com".into()),
+                plan_type: None,
+                account_id: Some("acct".into()),
+                expires_at: None,
+            }),
+        )
+        .unwrap();
+        let search = repo::search::create(&conn, SearchProviderKind::Tavily, "S").unwrap();
+        repo::search::record_test_result(&conn, &search.id, SearchTestStatus::Error, Some("x"))
+            .unwrap();
+        let fetch = repo::fetch::create(
+            &conn,
+            &FetchProviderCreateInput {
+                kind: FetchProviderKind::Firecrawl,
+                name: "F".into(),
+                api_key: None,
+                base_url: None,
+                account_id: None,
+                auth_optional: false,
+                add_to_pipeline: false,
+            },
+        )
+        .unwrap();
+        repo::fetch::record_test_result(&conn, &fetch.id, FetchTestStatus::Error, Some("x"))
+            .unwrap();
+        repo::settings::set(&conn, "secret.api", "do-not-copy").unwrap();
+        repo::settings::set(
+            &conn,
+            "mcp.servers.v1",
+            &serde_json::json!([
+                {
+                    "statusMessage": "running",
+                    "config": {
+                        "id": "s1",
+                        "name": "S1",
+                        "environmentVariables": ["OK", "BAD=SECRET", ""]
+                    }
+                },
+                {"config": {"id": "s2", "name": "S2"}},
+                "not-an-object"
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        repo::asset::upsert_by_sha256(
+            &conn,
+            crate::repo::asset::UpsertAssetInput {
+                sha256: &"c".repeat(64),
+                original_name: "orphan.txt",
+                kind: AssetKind::Text,
+                mime: "text/plain",
+                size_bytes: 1,
+                relative_path: "assets/orphan.txt",
+                parse_status: AssetParseStatus::Parsed,
+                parse_error: None,
+                meta: None,
+                confirmed: false,
+            },
+        )
+        .unwrap();
+        repo::asset::upsert_by_sha256(
+            &conn,
+            crate::repo::asset::UpsertAssetInput {
+                sha256: &"d".repeat(64),
+                original_name: "kept.txt",
+                kind: AssetKind::Text,
+                mime: "text/plain",
+                size_bytes: 1,
+                relative_path: "assets/kept.txt",
+                parse_status: AssetParseStatus::Parsed,
+                parse_error: None,
+                meta: None,
+                confirmed: true,
+            },
+        )
+        .unwrap();
+
+        scrub_snapshot_db(&conn).unwrap();
+        assert_eq!(
+            repo::settings::get(&conn, "secret.api").unwrap(),
+            None
+        );
+        let mcp_raw = repo::settings::get(&conn, "mcp.servers.v1")
+            .unwrap()
+            .unwrap();
+        let mcp: serde_json::Value = serde_json::from_str(&mcp_raw).unwrap();
+        assert!(mcp[0]["statusMessage"].is_null());
+        assert_eq!(mcp[0]["config"]["environmentVariables"], serde_json::json!(["OK"]));
+        assert_eq!(
+            repo::provider::get(&conn, &provider.id).unwrap().account_meta,
+            None
+        );
+        let after_search = repo::search::get(&conn, &search.id).unwrap();
+        assert_eq!(after_search.last_test_at, None);
+        let after_fetch = repo::fetch::get(&conn, &fetch.id).unwrap();
+        assert_eq!(after_fetch.last_test_at, None);
+        let remaining_assets: i64 = conn
+            .query_row("SELECT COUNT(*) FROM assets", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining_assets, 1);
+
+        // Second scrub with cleaned MCP JSON and no changes leaves data intact.
+        scrub_snapshot_db(&conn).unwrap();
+        // Malformed MCP JSON is left untouched without error.
+        repo::settings::set(&conn, "mcp.servers.v1", "not-json").unwrap();
+        scrub_snapshot_db(&conn).unwrap();
+        assert_eq!(
+            repo::settings::get(&conn, "mcp.servers.v1").unwrap().as_deref(),
+            Some("not-json")
+        );
+    }
+
+    #[test]
+    fn resolve_data_rel_file_and_export_destination_validate_safely() {
+        let root = temp_dir("paths");
+        let data_dir = root.join("data");
+        let artifacts = data_dir.join("artifacts");
+        let assets = data_dir.join("assets");
+        fs::create_dir_all(&artifacts).unwrap();
+        fs::create_dir_all(&assets).unwrap();
+        fs::write(artifacts.join("a.txt"), b"hello").unwrap();
+        fs::create_dir_all(artifacts.join("dir")).unwrap();
+
+        let resolved = resolve_data_rel_file(&data_dir, "artifacts/", "artifacts/a.txt").unwrap();
+        assert!(resolved.ends_with("a.txt"));
+        assert!(resolve_data_rel_file(&data_dir, "artifacts/", "assets/x.txt").is_err());
+        assert!(resolve_data_rel_file(&root.join("missing-dir"), "artifacts/", "artifacts/a.txt").is_err());
+        assert!(resolve_data_rel_file(&data_dir, "artifacts/", "artifacts/missing.txt").is_err());
+        assert!(resolve_data_rel_file(&data_dir, "artifacts/", "artifacts/dir").is_err());
+
+        // validate_export_destination branches.
+        assert!(validate_export_destination(Path::new(""), &data_dir, false).is_err());
+        assert!(validate_export_destination(Path::new("a\0b.zip"), &data_dir, false).is_err());
+        assert!(validate_export_destination(Path::new("dir/../b.zip"), &data_dir, false).is_err());
+        assert!(validate_export_destination(Path::new("file.zip"), &data_dir, false).is_err());
+        let dir_target = root.join("existing-dir");
+        fs::create_dir_all(&dir_target).unwrap();
+        assert!(validate_export_destination(&dir_target, &data_dir, false).is_err());
+
+        let existing = root.join("existing.zip");
+        fs::write(&existing, b"x").unwrap();
+        assert!(validate_export_destination(&existing, &data_dir, false).is_err());
+        assert!(validate_export_destination(&existing, &data_dir, true).is_ok());
+
+        for name in ["musecanvas.db", "MuseCanvas.db-wal", "musecanvas.db-shm"] {
+            let db_dest = data_dir.join(name);
+            assert!(
+                validate_export_destination(&db_dest, &data_dir, true).is_err(),
+                "should reject {name}"
+            );
+        }
+        let sibling = data_dir.join("backup.zip");
+        validate_export_destination(&sibling, &data_dir, false).unwrap();
+        validate_export_destination(&root.join("outside.zip"), &data_dir, false).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+}

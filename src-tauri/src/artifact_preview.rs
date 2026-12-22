@@ -411,4 +411,50 @@ mod tests {
             assert!(registry.lookup(id, now).is_some());
         }
     }
+    #[test]
+    fn public_register_static_print_respond_and_release_work_through_global_registry() {
+        let id = register("<p>global preview</p>".to_owned()).unwrap();
+        let response = respond(&request(
+            Method::GET,
+            &preview_url(&id),
+        ));
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.body(), b"<p>global preview</p>");
+        assert_eq!(
+            header_value(&response, "content-security-policy"),
+            ARTIFACT_PREVIEW_CSP
+        );
+        release(&id);
+        let gone = respond(&request(Method::GET, &preview_url(&id)));
+        assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+
+        let print_id = register_static_print("<p>print</p>".to_owned()).unwrap();
+        let print_response = respond(&request(Method::GET, &preview_url(&print_id)));
+        assert_eq!(print_response.status(), StatusCode::OK);
+        assert_eq!(
+            header_value(&print_response, "content-security-policy"),
+            ARTIFACT_STATIC_PRINT_CSP
+        );
+        release(&print_id);
+        assert_eq!(
+            respond(&request(Method::GET, &preview_url(&print_id))).status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[test]
+    fn response_builder_fallback_and_empty_evict_are_safe() {
+        let mut registry = Registry::default();
+        registry.evict_oldest();
+        assert!(registry.entries.is_empty());
+
+        let response = build_response_with_csp(
+            StatusCode::OK,
+            b"body".to_vec(),
+            "text/plain",
+            "invalid\nheader",
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.body().is_empty());
+    }
 }

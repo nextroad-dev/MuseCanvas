@@ -317,3 +317,309 @@ fn context_conflict_modes_and_legacy_null_project_id() {
         Some("MANDATORY TOOL APPROVAL")
     );
 }
+
+#[test]
+fn repo_validation_limits_icons_and_missing_project_errors() {
+    use crate::contract::ProjectStyleOverride;
+
+    let conn = test_conn();
+
+    assert!(repo::create(&conn, "   ", None, None).is_err());
+    assert!(repo::create(&conn, &"名".repeat(repo::MAX_PROJECT_NAME_CHARS + 1), None, None).is_err());
+    assert!(repo::create(
+        &conn,
+        "有效项目",
+        Some(&"d".repeat(repo::MAX_PROJECT_DESCRIPTION_CHARS + 1)),
+        None
+    )
+    .is_err());
+    assert!(repo::create(
+        &conn,
+        "有效项目",
+        None,
+        Some(&"x".repeat(repo::MAX_PROJECT_INSTRUCTIONS_CHARS + 1))
+    )
+    .is_err());
+
+    // Blank initial instructions are ignored rather than creating an empty revision.
+    let blank = repo::create(&conn, " 空白指令 ", Some(" 描述 "), Some("   \n ")).unwrap();
+    assert_eq!(blank.name, "空白指令");
+    assert_eq!(blank.description, " 描述 ");
+    assert_eq!(blank.current_instruction_revision, None);
+    assert!(repo::list_instruction_revisions(&conn, &blank.id).unwrap().is_empty());
+
+    // Icon validation and defaulting.
+    let default_icon =
+        repo::create_with_icon(&conn, "图标1", None, None, Some("   ")).unwrap();
+    assert_eq!(default_icon.icon, repo::DEFAULT_PROJECT_ICON);
+    let custom_icon =
+        repo::create_with_icon(&conn, "图标2", None, None, Some(" folder-2 ")).unwrap();
+    assert_eq!(custom_icon.icon, "folder-2");
+    assert!(repo::create_with_icon(&conn, "图标3", None, None, Some("BAD")).is_err());
+    assert!(repo::create_with_icon(&conn, "图标4", None, None, Some("bad_icon")).is_err());
+    assert!(
+        repo::create_with_icon(&conn, "图标5", None, None, Some(&"a".repeat(33))).is_err()
+    );
+    assert!(repo::update_icon(&conn, &default_icon.id, "BAD").is_err());
+    let updated_icon = repo::update_icon(&conn, &default_icon.id, "briefcase").unwrap();
+    assert_eq!(updated_icon.icon, "briefcase");
+
+    // Missing project updates return NotFound.
+    for err in [
+        repo::update_icon(&conn, "missing", "folder").unwrap_err(),
+        repo::rename(&conn, "missing", "新名字").unwrap_err(),
+        repo::update_description(&conn, "missing", "新描述").unwrap_err(),
+        repo::set_archived(&conn, "missing", true).unwrap_err(),
+        repo::update_style_override(&conn, "missing", None).unwrap_err(),
+        repo::update_instructions(&conn, "missing", "规则").unwrap_err(),
+        repo::delete_impact(&conn, "missing").unwrap_err(),
+        repo::delete(&conn, "missing").unwrap_err(),
+    ] {
+        assert_eq!(err.kind, ErrorKind::NotFound);
+        assert!(err.message.contains("missing"));
+    }
+
+    assert!(repo::rename(&conn, &blank.id, "长".repeat(repo::MAX_PROJECT_NAME_CHARS + 1).as_str()).is_err());
+    assert!(repo::update_description(
+        &conn,
+        &blank.id,
+        &"d".repeat(repo::MAX_PROJECT_DESCRIPTION_CHARS + 1)
+    )
+    .is_err());
+
+    // Instruction revision increments from zero and rejects oversized content.
+    let rev1 = repo::update_instructions(&conn, &blank.id, "第一版").unwrap();
+    assert_eq!(rev1.revision, 1);
+    let rev2 = repo::update_instructions(&conn, &blank.id, "第二版").unwrap();
+    assert_eq!(rev2.revision, 2);
+    assert!(repo::update_instructions(
+        &conn,
+        &blank.id,
+        &"x".repeat(repo::MAX_PROJECT_INSTRUCTIONS_CHARS + 1)
+    )
+    .is_err());
+
+    // Style override round-trip (valid custom and cleared None).
+    let ov = ProjectStyleOverride::Custom {
+        config: Default::default(),
+    };
+    let styled = repo::update_style_override(&conn, &blank.id, Some(&ov)).unwrap();
+    assert_eq!(styled.style_override, Some(ov.clone()));
+    let cleared = repo::update_style_override(&conn, &blank.id, None).unwrap();
+    assert_eq!(cleared.style_override, None);
+
+    // Corrupt style JSON in the row is tolerated as None.
+    conn.execute(
+        "UPDATE projects SET style_override_json = '{bad' WHERE id = ?1",
+        [&blank.id],
+    )
+    .unwrap();
+    assert_eq!(repo::get_project(&conn, &blank.id).unwrap().style_override, None);
+
+    // Archive toggle false is accepted.
+    let archived = repo::set_archived(&conn, &blank.id, true).unwrap();
+    assert!(archived.archived);
+    let unarchived = repo::set_archived(&conn, &blank.id, false).unwrap();
+    assert!(!unarchived.archived);
+}
+
+#[test]
+fn repo_move_conversation_validates_targets_and_decoding_errors() {
+    let conn = test_conn();
+    let p = repo::create(&conn, "移动目标", None, None).unwrap();
+    let conv = conversation::create(&conn, "待移动会话").unwrap();
+
+    let missing_project =
+        repo::move_conversation(&conn, &conv.id, Some("missing-project")).unwrap_err();
+    assert_eq!(missing_project.kind, ErrorKind::NotFound);
+
+    let missing_conv =
+        repo::move_conversation(&conn, "missing-conv", Some(&p.id)).unwrap_err();
+    assert_eq!(missing_conv.kind, ErrorKind::NotFound);
+
+    let moved = repo::move_conversation(&conn, &conv.id, Some(&p.id)).unwrap();
+    assert_eq!(moved.project_id.as_deref(), Some(p.id.as_str()));
+    assert_eq!(repo::list_conversations(&conn, &p.id).unwrap().len(), 1);
+
+    let detached = repo::move_conversation(&conn, &conv.id, None).unwrap();
+    assert_eq!(detached.project_id, None);
+    assert!(repo::list_conversations(&conn, &p.id).unwrap().is_empty());
+
+    // Invalid enum values persisted in conversations surface conversion errors.
+    conn.execute(
+        "UPDATE conversations SET system_prompt_mode = 'bogus' WHERE id = ?1",
+        [&conv.id],
+    )
+    .unwrap();
+    let bad_mode = repo::move_conversation(&conn, &conv.id, None).unwrap_err();
+    assert_eq!(bad_mode.kind, ErrorKind::Internal);
+    conn.execute(
+        "UPDATE conversations SET system_prompt_mode = 'inherit' WHERE id = ?1",
+        [&conv.id],
+    )
+    .unwrap();
+
+    conn.execute(
+        "UPDATE conversations SET tool_approval_policy = 'bogus' WHERE id = ?1",
+        [&conv.id],
+    )
+    .unwrap();
+    let bad_policy = repo::move_conversation(&conn, &conv.id, None).unwrap_err();
+    assert_eq!(bad_policy.kind, ErrorKind::Internal);
+    conn.execute(
+        "UPDATE conversations SET tool_approval_policy = 'ask' WHERE id = ?1",
+        [&conv.id],
+    )
+    .unwrap();
+
+    // Negative context budget decodes as None; web_search/archived flags round-trip.
+    conn.execute(
+        "UPDATE conversations SET context_budget_tokens = -5, web_search_enabled = 1, archived = 1 WHERE id = ?1",
+        [&conv.id],
+    )
+    .unwrap();
+    let adjusted = repo::move_conversation(&conn, &conv.id, Some(&p.id)).unwrap();
+    assert_eq!(adjusted.context_budget_tokens, None);
+    assert!(adjusted.web_search_enabled);
+    assert!(adjusted.archived);
+}
+
+#[test]
+fn project_detail_lists_artifacts_assets_and_surfaces_corrupt_bindings() {
+    use crate::contract::AssetSliceSelector;
+
+    let data_dir = temp_dir("detail");
+    let conn = test_conn();
+    let p = repo::create(&conn, "详情项目", Some("描述"), Some("规则一")).unwrap();
+    let conv = conversation::create(&conn, "详情会话").unwrap();
+    repo::move_conversation(&conn, &conv.id, Some(&p.id)).unwrap();
+
+    let msg = message::insert(
+        &conn,
+        &conv.id,
+        MessageRole::User,
+        "生成报告",
+        MessageStatus::Done,
+        None,
+    )
+    .unwrap();
+    let art = artifact::create(
+        &conn,
+        &data_dir,
+        &conv.id,
+        crate::contract::ArtifactType::Markdown,
+        "详情报告",
+        "# hello",
+        None,
+        "user",
+        Some(&msg.id),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let asset_id = insert_asset(&conn, "sha-detail", "detail.csv", true);
+    let selector = AssetSliceSelector {
+        line_start: Some(1),
+        line_end: Some(2),
+        ..Default::default()
+    };
+    let binding =
+        repo::attach_asset(&conn, &p.id, &asset_id, Some("   "), Some(&selector), true).unwrap();
+    assert_eq!(binding.display_name, "detail.csv");
+    assert_eq!(binding.selected_slice, Some(selector.clone()));
+    assert!(binding.selected_for_context);
+
+    // Re-attaching with None COALESCE preserves display name and slice while updating selection.
+    let rebound =
+        repo::attach_asset(&conn, &p.id, &asset_id, Some("报表"), None, false).unwrap();
+    assert_eq!(rebound.display_name, "报表");
+    assert_eq!(rebound.selected_slice, Some(selector.clone()));
+    assert!(!rebound.selected_for_context);
+
+    let detail = repo::get_detail(&conn, &p.id).unwrap();
+    assert_eq!(detail.project.id, p.id);
+    assert_eq!(detail.current_instructions.as_ref().unwrap().content, "规则一");
+    assert_eq!(detail.instruction_history.len(), 1);
+    assert_eq!(detail.conversations.len(), 1);
+    assert_eq!(detail.artifacts.len(), 1);
+    assert_eq!(detail.artifacts[0].artifact_id, art.id);
+    assert_eq!(detail.artifacts[0].version_count, 1);
+    assert_eq!(detail.artifacts[0].conversation_title, "详情会话");
+    assert_eq!(detail.assets.len(), 1);
+    assert_eq!(detail.assets[0].asset.id, asset_id);
+    assert_eq!(detail.assets[0].display_name, "报表");
+
+    // Missing conversations/assets fail loudly for attach/detach/select.
+    let missing_project =
+        repo::attach_asset(&conn, "missing-project", &asset_id, None, None, false).unwrap_err();
+    assert_eq!(missing_project.kind, ErrorKind::NotFound);
+    let missing_asset = repo::attach_asset(&conn, &p.id, "missing-asset", None, None, false)
+        .unwrap_err();
+    assert_eq!(missing_asset.kind, ErrorKind::NotFound);
+
+    let unconfirmed = insert_asset(&conn, "sha-unconf-detail", "draft.csv", false);
+    repo::attach_asset(&conn, &p.id, &unconfirmed, None, None, false).unwrap();
+    let select_unconf =
+        repo::set_asset_selected(&conn, &p.id, &unconfirmed, true, None).unwrap_err();
+    assert_eq!(select_unconf.kind, ErrorKind::Invalid);
+    let missing_binding =
+        repo::set_asset_selected(&conn, &p.id, "missing-asset", true, None).unwrap_err();
+    assert_eq!(missing_binding.kind, ErrorKind::NotFound);
+
+    // Selection without a slice updates only the flag; selection with a slice persists it.
+    let selected_no_slice =
+        repo::set_asset_selected(&conn, &p.id, &asset_id, true, None).unwrap();
+    assert!(selected_no_slice.selected_for_context);
+    assert_eq!(selected_no_slice.selected_slice, Some(selector));
+    let selector2 = AssetSliceSelector {
+        sheet_name: Some("Sheet1".to_owned()),
+        ..Default::default()
+    };
+    let selected_slice =
+        repo::set_asset_selected(&conn, &p.id, &asset_id, true, Some(&selector2)).unwrap();
+    assert_eq!(selected_slice.selected_slice, Some(selector2));
+
+    // Detach removes binding, keeps asset row, and rejects missing bindings.
+    let remaining = repo::detach_asset(&conn, &p.id, &asset_id).unwrap();
+    assert_eq!(remaining, 0);
+    let asset_row_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM assets WHERE id = ?1", [&asset_id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(asset_row_count, 1);
+    let missing_detach = repo::detach_asset(&conn, &p.id, &asset_id).unwrap_err();
+    assert_eq!(missing_detach.kind, ErrorKind::NotFound);
+
+    // Corrupt enum/JSON columns surface conversion failures from list_assets.
+    repo::attach_asset(&conn, &p.id, &asset_id, None, None, false).unwrap();
+    conn.execute_batch("PRAGMA ignore_check_constraints = ON;").unwrap();
+    conn.execute("UPDATE assets SET kind = 'bogus' WHERE id = ?1", [&asset_id])
+        .unwrap();
+    assert_eq!(repo::list_assets(&conn, &p.id).unwrap_err().kind, ErrorKind::Internal);
+    conn.execute("UPDATE assets SET kind = 'csv' WHERE id = ?1", [&asset_id])
+        .unwrap();
+    conn.execute("UPDATE assets SET parse_status = 'bogus' WHERE id = ?1", [&asset_id])
+        .unwrap();
+    assert_eq!(repo::list_assets(&conn, &p.id).unwrap_err().kind, ErrorKind::Internal);
+    conn.execute(
+        "UPDATE assets SET parse_status = 'parsed' WHERE id = ?1",
+        [&asset_id],
+    )
+    .unwrap();
+    conn.execute("UPDATE assets SET meta_json = '{bad' WHERE id = ?1", [&asset_id])
+        .unwrap();
+    assert_eq!(repo::list_assets(&conn, &p.id).unwrap_err().kind, ErrorKind::Internal);
+    conn.execute("UPDATE assets SET meta_json = NULL WHERE id = ?1", [&asset_id])
+        .unwrap();
+    conn.execute(
+        "UPDATE project_assets SET selected_slice_json = '{bad' WHERE project_id = ?1 AND asset_id = ?2",
+        params![p.id, asset_id],
+    )
+    .unwrap();
+    assert_eq!(repo::list_assets(&conn, &p.id).unwrap_err().kind, ErrorKind::Internal);
+    conn.execute_batch("PRAGMA ignore_check_constraints = OFF;").unwrap();
+
+    let _ = std::fs::remove_dir_all(&data_dir);
+}

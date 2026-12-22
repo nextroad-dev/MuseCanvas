@@ -466,4 +466,260 @@ mod tests {
         assert!(!cfg.direct_conclusion);
         assert_eq!(cfg.extra_note, "");
     }
+    #[test]
+    fn builtin_packs_and_profile_validation_cover_all_branches() {
+        assert_eq!(builtin_pack_config("builtin:balanced"), Some(StyleConfig::default()));
+        let efficient = builtin_pack_config("builtin:efficient").unwrap();
+        assert_eq!(efficient.language_style, LanguageStyle::Direct);
+        assert_eq!(efficient.work_style, WorkStyle::ActionFirst);
+        assert_eq!(efficient.response_length, ResponseLength::Concise);
+        assert!(efficient.direct_conclusion);
+        assert!(!efficient.proactive_critique);
+        assert_eq!(efficient.emoji_policy, EmojiPolicy::Minimal);
+        let advisor = builtin_pack_config("builtin:advisor").unwrap();
+        assert_eq!(advisor.language_style, LanguageStyle::Candid);
+        assert_eq!(advisor.work_style, WorkStyle::Structured);
+        assert!(advisor.proactive_critique);
+        let creative = builtin_pack_config("builtin:creative").unwrap();
+        assert_eq!(creative.language_style, LanguageStyle::Expressive);
+        assert_eq!(creative.work_style, WorkStyle::Exploratory);
+        assert_eq!(creative.emoji_policy, EmojiPolicy::Moderate);
+        let mentor = builtin_pack_config("builtin:mentor").unwrap();
+        assert_eq!(mentor.language_style, LanguageStyle::Warm);
+        assert_eq!(mentor.work_style, WorkStyle::ClarifyFirst);
+        assert_eq!(mentor.response_length, ResponseLength::Detailed);
+        assert_eq!(builtin_pack_config("builtin:missing"), None);
+
+        let conn = test_conn();
+        let base = StyleProfile { active_pack_id: None, config: StyleConfig::default() };
+        let validated = validate_profile(&conn, &base).unwrap();
+        assert_eq!(validated, base);
+        let blank_id = StyleProfile { active_pack_id: Some("   ".into()), config: StyleConfig::default() };
+        assert_eq!(validate_profile(&conn, &blank_id).unwrap().active_pack_id, None);
+
+        let balanced = StyleProfile { active_pack_id: Some("builtin:balanced".into()), config: StyleConfig::default() };
+        assert_eq!(validate_profile(&conn, &balanced).unwrap().active_pack_id.as_deref(), Some("builtin:balanced"));
+        let balanced_mismatch = StyleProfile {
+            active_pack_id: Some("builtin:balanced".into()),
+            config: StyleConfig { direct_conclusion: true, ..Default::default() },
+        };
+        assert_eq!(validate_profile(&conn, &balanced_mismatch).unwrap().active_pack_id, None);
+
+        let mentor_profile = StyleProfile { active_pack_id: Some("builtin:mentor".into()), config: mentor.clone() };
+        assert_eq!(validate_profile(&conn, &mentor_profile).unwrap().active_pack_id.as_deref(), Some("builtin:mentor"));
+        let mentor_mismatch = StyleProfile {
+            active_pack_id: Some("builtin:mentor".into()),
+            config: StyleConfig { direct_conclusion: true, ..mentor.clone() },
+        };
+        assert_eq!(validate_profile(&conn, &mentor_mismatch).unwrap().active_pack_id, None);
+
+        let too_long = StyleProfile { active_pack_id: Some("x".repeat(97)), config: StyleConfig::default() };
+        assert_eq!(validate_profile(&conn, &too_long).unwrap_err().kind, ErrorKind::Invalid);
+        let unknown = StyleProfile { active_pack_id: Some("unknown:pack".into()), config: StyleConfig::default() };
+        assert_eq!(validate_profile(&conn, &unknown).unwrap_err().kind, ErrorKind::Invalid);
+        let empty_custom = StyleProfile { active_pack_id: Some("custom:".into()), config: StyleConfig::default() };
+        assert_eq!(validate_profile(&conn, &empty_custom).unwrap_err().kind, ErrorKind::Invalid);
+        let missing_custom = StyleProfile { active_pack_id: Some("custom:missing".into()), config: StyleConfig::default() };
+        assert_eq!(validate_profile(&conn, &missing_custom).unwrap_err().kind, ErrorKind::NotFound);
+
+        let pack = repo::style::create(
+            &conn,
+            &CustomStylePackInput {
+                name: "自定义".into(),
+                description: "d".into(),
+                config: StyleConfig { language_style: LanguageStyle::Direct, ..Default::default() },
+            },
+        )
+        .unwrap();
+        let matching = StyleProfile {
+            active_pack_id: Some(format!("custom:{}", pack.id)),
+            config: pack.config.clone(),
+        };
+        assert_eq!(validate_profile(&conn, &matching).unwrap().active_pack_id, matching.active_pack_id);
+        let mismatched = StyleProfile {
+            active_pack_id: Some(format!("custom:{}", pack.id)),
+            config: StyleConfig::default(),
+        };
+        assert_eq!(validate_profile(&conn, &mismatched).unwrap().active_pack_id, None);
+    }
+
+    #[test]
+    fn project_override_validation_and_effective_resolution_cover_all_paths() {
+        let conn = test_conn();
+        let pack = repo::style::create(
+            &conn,
+            &CustomStylePackInput {
+                name: "自定义".into(),
+                description: "d".into(),
+                config: StyleConfig { language_style: LanguageStyle::Professional, ..Default::default() },
+            },
+        )
+        .unwrap();
+
+        let builtin = validate_project_override(
+            &conn,
+            &ProjectStyleOverride::Pack { pack_id: "  builtin:creative  ".into(), snapshot: StyleConfig::default() },
+        )
+        .unwrap();
+        match builtin {
+            ProjectStyleOverride::Pack { pack_id, snapshot } => {
+                assert_eq!(pack_id, "builtin:creative");
+                assert_eq!(snapshot, builtin_pack_config("builtin:creative").unwrap());
+            }
+            _ => panic!("expected pack"),
+        }
+        let custom = validate_project_override(
+            &conn,
+            &ProjectStyleOverride::Pack { pack_id: format!("custom:{}", pack.id), snapshot: StyleConfig::default() },
+        )
+        .unwrap();
+        match custom {
+            ProjectStyleOverride::Pack { snapshot, .. } => assert_eq!(snapshot, pack.config),
+            _ => panic!("expected pack"),
+        }
+        let long_pack = "x".repeat(97);
+        for bad in ["", "   ", long_pack.as_str(), "custom:", "unknown:pack"] {
+            assert_eq!(
+                validate_project_override(
+                    &conn,
+                    &ProjectStyleOverride::Pack { pack_id: bad.into(), snapshot: StyleConfig::default() },
+                )
+                .unwrap_err()
+                .kind,
+                ErrorKind::Invalid,
+                "bad pack {bad:?}"
+            );
+        }
+        assert_eq!(
+            validate_project_override(
+                &conn,
+                &ProjectStyleOverride::Pack { pack_id: "custom:missing".into(), snapshot: StyleConfig::default() },
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::NotFound
+        );
+        let custom_cfg = validate_project_override(
+            &conn,
+            &ProjectStyleOverride::Custom {
+                config: StyleConfig { extra_note: "  note  ".into(), ..Default::default() },
+            },
+        )
+        .unwrap();
+        match custom_cfg {
+            ProjectStyleOverride::Custom { config } => assert_eq!(config.extra_note, "note"),
+            _ => panic!("expected custom"),
+        }
+
+        let global = StyleProfile { active_pack_id: None, config: StyleConfig { direct_conclusion: true, ..Default::default() } };
+        let custom_override = ProjectStyleOverride::Custom {
+            config: StyleConfig { language_style: LanguageStyle::Warm, ..Default::default() },
+        };
+        let resolved = resolve_effective_style(&conn, &global, Some(&custom_override));
+        assert_eq!(resolved.scope, StyleScope::Project);
+        assert_eq!(resolved.config.language_style, LanguageStyle::Warm);
+
+        let missing_snapshot = StyleConfig { language_style: LanguageStyle::Candid, ..Default::default() };
+        let missing_pack = ProjectStyleOverride::Pack {
+            pack_id: "custom:missing".into(),
+            snapshot: missing_snapshot.clone(),
+        };
+        assert_eq!(
+            resolve_effective_style(&conn, &global, Some(&missing_pack)).config,
+            missing_snapshot
+        );
+
+        // Global custom/builtin/unknown/missing pack resolution.
+        let custom_global = StyleProfile {
+            active_pack_id: Some(format!("custom:{}", pack.id)),
+            config: StyleConfig::default(),
+        };
+        assert_eq!(
+            resolve_effective_style(&conn, &custom_global, None).config.language_style,
+            LanguageStyle::Professional
+        );
+        let missing_global = StyleProfile { active_pack_id: Some("custom:missing".into()), config: global.config.clone() };
+        let fallback = resolve_effective_style(&conn, &missing_global, None);
+        assert_eq!(fallback.scope, StyleScope::Global);
+        assert_eq!(fallback.config, global.config);
+        let unknown_global = StyleProfile { active_pack_id: Some("weird".into()), config: global.config.clone() };
+        assert_eq!(resolve_effective_style(&conn, &unknown_global, None).config, global.config);
+        let balanced_global = StyleProfile { active_pack_id: Some("builtin:balanced".into()), config: StyleConfig::default() };
+        assert!(is_default(&resolve_effective_style(&conn, &balanced_global, None).config));
+    }
+
+    #[test]
+    fn render_style_instructions_covers_all_dimension_values() {
+        let base = StyleConfig::default();
+        assert_eq!(render_style_instructions(&base, StyleScope::Global), None);
+
+        let cfg = StyleConfig {
+            language_style: LanguageStyle::Warm,
+            work_style: WorkStyle::ClarifyFirst,
+            response_length: ResponseLength::Detailed,
+            reply_language: ReplyLanguage::En,
+            direct_conclusion: false,
+            proactive_critique: false,
+            emoji_policy: EmojiPolicy::Moderate,
+            extra_note: String::new(),
+        };
+        let out = render_style_instructions(&cfg, StyleScope::Project).unwrap();
+        assert!(out.starts_with("## 项目互动风格偏好"));
+        assert!(out.contains("温和亲切"));
+        assert!(out.contains("先对齐再执行"));
+        assert!(out.contains("详尽"));
+        assert!(out.contains("English"));
+        assert!(out.contains("Emoji"));
+        assert!(!out.contains("结论先行"));
+        assert!(!out.contains("主动纠偏"));
+
+        let cfg2 = StyleConfig {
+            language_style: LanguageStyle::Professional,
+            work_style: WorkStyle::Structured,
+            response_length: ResponseLength::Default,
+            reply_language: ReplyLanguage::En,
+            direct_conclusion: false,
+            proactive_critique: false,
+            emoji_policy: EmojiPolicy::Minimal,
+            extra_note: "  \n ".into(),
+        };
+        let out2 = render_style_instructions(&cfg2, StyleScope::Global).unwrap();
+        assert!(out2.contains("专业书面"));
+        assert!(out2.contains("系统拆解"));
+        assert!(out2.contains("尽量不使用 Emoji"));
+        assert!(!out2.contains("补充偏好"));
+
+        let cfg3 = StyleConfig {
+            language_style: LanguageStyle::Candid,
+            work_style: WorkStyle::Exploratory,
+            response_length: ResponseLength::Default,
+            reply_language: ReplyLanguage::ZhCn,
+            direct_conclusion: false,
+            proactive_critique: false,
+            emoji_policy: EmojiPolicy::Default,
+            extra_note: String::new(),
+        };
+        let out3 = render_style_instructions(&cfg3, StyleScope::Global).unwrap();
+        assert!(out3.contains("直率犀利"));
+        assert!(out3.contains("发散共创"));
+        assert!(out3.contains("简体中文"));
+
+        let cfg4 = StyleConfig {
+            language_style: LanguageStyle::Expressive,
+            work_style: WorkStyle::Default,
+            response_length: ResponseLength::Default,
+            reply_language: ReplyLanguage::En,
+            direct_conclusion: false,
+            proactive_critique: false,
+            emoji_policy: EmojiPolicy::Default,
+            extra_note: String::new(),
+        };
+        let out4 = render_style_instructions(&cfg4, StyleScope::Global).unwrap();
+        assert!(out4.contains("生动启发"));
+
+        // Default language style but other non-default dimension still renders.
+        let cfg5 = StyleConfig { language_style: LanguageStyle::Default, ..cfg4.clone() };
+        let out5 = render_style_instructions(&cfg5, StyleScope::Global).unwrap();
+        assert!(!out5.contains("语言风格："));
+    }
 }

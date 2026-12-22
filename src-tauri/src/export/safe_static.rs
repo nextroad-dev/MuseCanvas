@@ -977,3 +977,351 @@ fn wrap_html_with_csp(
         "{doctype_prefix}{notice}<html lang=\"zh-CN\">\n<head>\n{csp_meta}\n{static_btn_style}\n</head>\n<body>\n{body_part}\n</body>\n</html>\n"
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids(values: &[&str]) -> HashSet<String> {
+        values.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn svg_copy_handles_xml_declaration_variants_and_missing_svg() {
+        let with_decl = sanitize_svg_copy(
+            "<?xml version=\"1.0\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"1\" height=\"1\"/></svg>",
+        );
+        assert!(with_decl.content.starts_with("<?xml version=\"1.0\"?>\n<!--"));
+        assert!(with_decl.content.contains("<svg xmlns="));
+
+        let broken_decl = sanitize_svg_copy("<?xml version=\"1.0\" <svg viewBox=\"0 0 1 1\"></svg>");
+        assert!(broken_decl.content.starts_with("<!-- MuseCanvas"));
+
+        let no_svg = sanitize_svg_copy("<div>not svg</div>");
+        assert!(no_svg.content.contains("<div>not svg</div>"));
+
+        let self_closing = sanitize_svg_copy("<svg/>");
+        assert!(self_closing.content.contains("<svg xmlns=\"http://www.w3.org/2000/svg\"/>") || self_closing.content.contains("xmlns=\"http://www.w3.org/2000/svg\""));
+        assert_eq!(ensure_svg_xmlns("plain text"), "plain text");
+        assert!(ensure_svg_xmlns("<?xml version=\"1.0\"?><svg></svg>")
+            .contains("xmlns=\"http://www.w3.org/2000/svg\""));
+    }
+
+    #[test]
+    fn comments_dangerous_elements_and_raw_text_edge_cases() {
+        assert_eq!(strip_comments("a<!-- x -->b"), "ab");
+        assert_eq!(strip_comments("a<!-- unterminated"), "a");
+
+        let mut removed = HashSet::new();
+        let out = strip_dangerous_elements(
+            "<script>a</scriptx>b</script><p>ok</p>",
+            &mut removed,
+        );
+        assert_eq!(out.trim(), "<p>ok</p>");
+        assert!(removed.contains("script"));
+
+        let mut removed = HashSet::new();
+        let out = strip_dangerous_elements("<script>never closed</script", &mut removed);
+        assert!(out.is_empty());
+
+        let mut removed = HashSet::new();
+        let out = strip_dangerous_elements(
+            "<form><form><b>x</b></form></form><p>ok</p>",
+            &mut removed,
+        );
+        assert_eq!(out.trim(), "<p>ok</p>");
+
+        let mut removed = HashSet::new();
+        let out = strip_dangerous_elements("<form>a < b</form><p>ok</p>", &mut removed);
+        assert_eq!(out.trim(), "<p>ok</p>");
+
+        let mut removed = HashSet::new();
+        let out = strip_dangerous_elements("<form>unclosed", &mut removed);
+        assert!(out.is_empty());
+
+        let mut removed = HashSet::new();
+        let out = strip_dangerous_elements("<input disabled><base href=\"/\"><p>keep</p>", &mut removed);
+        assert_eq!(out.trim(), "<p>keep</p>");
+    }
+
+    #[test]
+    fn tag_header_and_attribute_parsers_cover_malformed_inputs() {
+        assert!(parse_tag_header("abc", 0).is_none());
+        assert!(parse_tag_header("<>", 0).is_none());
+        assert!(parse_tag_header("< div>", 0).is_none());
+        assert!(parse_tag_header("<div class=\"x\"", 0).is_none());
+        let (name, closing, end, self_closing) = parse_tag_header("<div   >", 0).unwrap();
+        assert_eq!((name, closing, end, self_closing), ("div", false, 8, false));
+        let parsed = parse_tag_header("<img src=\"a>b\" />", 0).unwrap();
+        assert_eq!(parsed.3, true);
+        let parsed_close = parse_tag_header("</p>", 0).unwrap();
+        assert_eq!(parsed_close.1, true);
+
+        let attrs = parse_attributes(" a = \"one\" b='two' c=three d e= =bad f=\"unterminated");
+        assert_eq!(
+            attrs,
+            vec![
+                ("a".to_owned(), "one".to_owned()),
+                ("b".to_owned(), "two".to_owned()),
+                ("c".to_owned(), "three".to_owned()),
+                ("d".to_owned(), String::new()),
+                ("e".to_owned(), "=bad".to_owned()),
+                ("f".to_owned(), "unterminated".to_owned()),
+            ]
+        );
+        assert_eq!(
+            parse_attributes("=x"),
+            vec![("x".to_owned(), String::new())]
+        );
+        assert_eq!(
+            parse_attributes("a="),
+            vec![("a".to_owned(), String::new())]
+        );
+        assert!(parse_attributes("   ").is_empty());
+        assert!(parse_attributes("a = ").iter().any(|(k, v)| k == "a" && v.is_empty()));
+        assert!(parse_attributes("// =x").iter().any(|(k, _)| k == "x"));
+    }
+
+    #[test]
+    fn entity_decoding_and_scheme_detection_are_complete() {
+        assert_eq!(decode_single_entity("#x41"), Some('A'));
+        assert_eq!(decode_single_entity("#X41"), Some('A'));
+        assert_eq!(decode_single_entity("#65"), Some('A'));
+        assert_eq!(decode_single_entity("colon"), Some(':'));
+        assert_eq!(decode_single_entity("tab"), Some('\t'));
+        assert_eq!(decode_single_entity("newline"), Some('\n'));
+        assert_eq!(decode_single_entity("amp"), Some('&'));
+        assert_eq!(decode_single_entity("lt"), Some('<'));
+        assert_eq!(decode_single_entity("gt"), Some('>'));
+        assert_eq!(decode_single_entity("quot"), Some('"'));
+        assert_eq!(decode_single_entity("apos"), Some('\''));
+        assert_eq!(decode_single_entity("unknown"), None);
+        assert_eq!(decode_single_entity("#notnum"), None);
+        assert_eq!(decode_single_entity("#xzz"), None);
+        assert_eq!(decode_single_entity("#1114112"), None);
+
+        assert_eq!(decode_html_entities("a &amp; b"), "a & b");
+        assert_eq!(decode_html_entities("&unknown;"), "&unknown;");
+        assert_eq!(decode_html_entities("&thisiswaytoolongentity;"), "&thisiswaytoolongentity;");
+        assert_eq!(decode_html_entities("&#106;avascript:"), "javascript:");
+        assert_eq!(decode_html_entities("&#x6a;avascript:"), "javascript:");
+        assert_eq!(decode_html_entities("&#X6a avascript:"), "j avascript:");
+        assert_eq!(decode_html_entities("&#; &#x;"), "&#; &#x;");
+        assert_eq!(decode_html_entities("&#1114112;"), "&#1114112;");
+        assert_eq!(decode_html_entities("&#123456789;"), "&#123456789;");
+        assert_eq!(decode_html_entities("tail &"), "tail &");
+
+        assert!(contains_active_scheme("java&#x73;cript:alert(1)"));
+        assert!(contains_active_scheme("java script\t:alert(1)"));
+        assert!(contains_active_scheme("vbscript:msgbox"));
+        assert!(contains_active_scheme("data:text/html,<script>"));
+        assert!(contains_active_scheme("data:application/xhtml+xml"));
+        assert!(contains_active_scheme("data:image/svg+xml"));
+        assert!(!contains_active_scheme("https://example.org/ok"));
+    }
+
+    #[test]
+    fn data_image_and_id_validation_boundaries() {
+        assert!(is_safe_id("valid_id-1.x:y"));
+        assert!(is_safe_id("_x"));
+        for bad in ["", "1start", "-dash", "has space", "中文"] {
+            assert!(!is_safe_id(bad), "id {bad}");
+        }
+
+        assert!(is_safe_data_image("data:image/png;base64,AAAA", 100));
+        assert!(is_safe_data_image("DATA:IMAGE/JPEG;BASE64,abcd", 100));
+        assert!(is_safe_data_image("data:image/gif;base64,====", 100));
+        assert!(is_safe_data_image("data:image/webp;base64,a+b/", 100));
+        assert!(!is_safe_data_image("data:image/png;base64,AAAA", 5));
+        assert!(!is_safe_data_image("data:image/png;base64,", 100));
+        assert!(!is_safe_data_image("data:image/png;base64,***", 100));
+        assert!(!is_safe_data_image("data:image/svg+xml;base64,AAAA", 100));
+        assert!(!is_safe_data_image("https://example.org/a.png", 100));
+    }
+
+    #[test]
+    fn style_blocks_and_css_sanitization_cover_edge_cases() {
+        let mut refs = 0usize;
+        let out = sanitize_style_blocks("<style>.a{color:red}", &ids(&[]), &mut refs);
+        assert!(out.contains("color:red"));
+
+        let mut refs = 0usize;
+        let out = sanitize_style_blocks(
+            "<style>/* unclosed comment </style><p>x</p>",
+            &ids(&[]),
+            &mut refs,
+        );
+        assert!(out.contains("<p>x</p>"));
+
+        // CSS backslash-newline continuation, hex escape with trailing space, invalid escapes.
+        let css = normalize_css_for_sanitization(
+            ".a{content:\"a\\\nb\";width:\\110000;x:\\71 y;y:\\q;z:\\}",
+        );
+        assert!(css.contains('a') && css.contains('q'));
+        assert!(css.contains('y')); // non-hex escape emits the escaped char
+
+        let mut refs = 0usize;
+        let cleaned = sanitize_css(
+            ".a{background:myurl(https://evil);b:url(#ok);c:url(#missing);d:url(#1bad);e:url(unclosed}",
+            &ids(&["ok"]),
+            &mut refs,
+        );
+        assert!(cleaned.contains("myurl("));
+        assert!(cleaned.contains("url(#ok)"));
+        assert!(cleaned.contains("c:none"));
+        assert!(cleaned.contains("d:none"));
+        assert!(cleaned.contains("e:none"));
+        assert!(refs >= 3);
+
+        let mut refs = 0usize;
+        let cleaned = sanitize_css(
+            ".a{@import url(x); content:expression(alert(1)); -moz-binding:url(x); behavior:url(y); color:red}",
+            &ids(&[]),
+            &mut refs,
+        );
+        assert!(!cleaned.contains("@import"));
+        assert!(!cleaned.contains("expression("));
+        assert!(!cleaned.contains("-moz-binding"));
+        assert!(!cleaned.contains("behavior"));
+        assert!(refs > 0);
+
+        // Property termination variants: ';' before '}', '}' before ';', ';' only, neither.
+        let mut refs = 0usize;
+        let cleaned = sanitize_css(".a{behavior:x;color:red}", &ids(&[]), &mut refs);
+        assert!(cleaned.contains("color:red"));
+        let mut refs = 0usize;
+        let cleaned = sanitize_css(".a{behavior:x}", &ids(&[]), &mut refs);
+        assert!(!cleaned.contains("behavior"));
+        let mut refs = 0usize;
+        let cleaned = sanitize_css(".a{behavior:x;", &ids(&[]), &mut refs);
+        assert!(!cleaned.contains("behavior"));
+        let mut refs = 0usize;
+        let cleaned = sanitize_css(".a{behavior:x", &ids(&[]), &mut refs);
+        assert!(!cleaned.contains("behavior"));
+
+        let mut refs = 0usize;
+        let cleaned = sanitize_css(".a{@import url(x)}", &ids(&[]), &mut refs);
+        assert!(cleaned.contains(".a{"));
+        let mut refs = 0usize;
+        let cleaned = sanitize_css(".a{width:expression(alert(1}", &ids(&[]), &mut refs);
+        assert!(!cleaned.contains("expression("));
+    }
+
+    #[test]
+    fn tag_attribute_sanitization_covers_href_src_style_and_url_functions() {
+        let mut refs = 0usize;
+        let mut handlers = 0usize;
+        let html = r##"<div class="ok" hidden data-empty="" style="" style="color:red" fill="url(#g1)" stroke="url(https://evil/x)" poster="https://evil/p" data="https://evil/d" srcset="a.png" action="">
+<a href="">empty</a><a href="#g1">ok</a><a href="#missing">bad</a><a href="#1bad">bad2</a><a href="https://evil/x">ext</a>
+<img src=""><img src="https://evil/x"><img src="data:image/png;base64,AAAA">
+<p title="a&amp;b&quot;c" data-x="a<b>">text</p>
+<p =malformed a=unquoted></p>
+</div>"##;
+        let valid = ids(&["g1"]);
+        let out = sanitize_tag_attributes(html, &valid, &mut refs, &mut handlers, Some(1_000_000));
+        assert!(out.contains("class=\"ok\""));
+        assert!(out.contains("hidden"));
+        assert!(out.contains("href=\"#g1\""));
+        assert!(!out.contains("href=\"#missing\""));
+        assert!(!out.contains("href=\"#1bad\""));
+        assert!(out.contains("src=\"data:image/png;base64,AAAA\""));
+        assert!(!out.contains("https://evil/x"));
+        assert!(out.contains("stroke=\"none\"") || !out.contains("stroke="));
+        assert!(refs >= 5);
+        assert_eq!(handlers, 0);
+
+        let mut refs = 0usize;
+        let mut handlers = 0usize;
+        let svg = r#"<svg><image src="foo"/><image src=""/><rect fill="url(#g1)"/><rect fill="url(https://evil)"/><rect onload="x()"/></svg>"#;
+        let out = sanitize_tag_attributes(svg, &valid, &mut refs, &mut handlers, None);
+        assert!(!out.contains("src=\"foo\""));
+        assert!(!out.contains("onload"));
+        assert!(out.contains("<rect fill=\"url(#g1)\""));
+        assert!(refs >= 2);
+        assert_eq!(handlers, 1);
+
+        assert_eq!(escape_attr("a&b\"<>"), "a&amp;b&quot;&lt;&gt;");
+    }
+
+    #[test]
+    fn button_downgrade_and_collect_ids_cover_edge_cases() {
+        let out = downgrade_buttons("<button class=\"x\" onclick=\"bad()\">Go</button>");
+        assert!(out.contains("<span class=\"mc-static-btn\" role=\"presentation\">"));
+        assert!(!out.to_ascii_lowercase().contains("<button"));
+        assert!(!out.contains("onclick"));
+        assert!(downgrade_buttons("<p>plain</p>").contains("<p>plain</p>"));
+
+        let collected = collect_ids(
+            "<svg id=\"root\"><g id=\"bad id\"></g><g id=\"1bad\"></g><g id=\"good-id\"></g><rect id=\"CON\"/></svg>",
+        );
+        assert!(collected.contains("root"));
+        assert!(collected.contains("good-id"));
+        assert!(!collected.contains("bad id"));
+        assert!(!collected.contains("1bad"));
+        // collect_ids skips malformed '<' sequences.
+        let none = collect_ids("< <div x=\"unterminated");
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn html_copy_wraps_doctype_head_and_malformed_document_variants() {
+        let no_doctype = sanitize_html_copy("<p>hello</p>");
+        assert!(no_doctype.content.starts_with("<!doctype html>\n"));
+        assert!(no_doctype.content.contains("Content-Security-Policy"));
+        assert!(no_doctype.content.contains("<body>"));
+
+        let broken_doctype = sanitize_html_copy("<!doctype html");
+        assert!(broken_doctype.content.starts_with("<!doctype html>\n"));
+        assert!(broken_doctype.content.contains("<!doctype html>"));
+
+        let html_without_head = sanitize_html_copy("<!doctype html><html lang=\"en\"><body><p>x</p></body></html>");
+        assert!(html_without_head.content.starts_with("<!doctype html>\n"));
+        assert!(html_without_head.content.contains("<head>\n<meta charset=\"utf-8\">"));
+        assert!(html_without_head.content.contains("<html lang=\"en\">"));
+
+        let unclosed_head = sanitize_html_copy("<head");
+        assert!(unclosed_head.content.contains("Content-Security-Policy"));
+        let unclosed_html = sanitize_html_copy("<html");
+        assert!(unclosed_html.content.contains("Content-Security-Policy"));
+
+        let with_head = sanitize_html_copy("<!doctype html><html><head><title>t</title></head><body>x</body></html>");
+        assert!(with_head.content.contains("<head>\n<meta charset=\"utf-8\">"));
+        assert!(with_head.content.contains("<title>t</title>"));
+
+        // No doctype: comment stripped before doctype line placement.
+        let comment_first = sanitize_html_copy("<!-- hi --><p>x</p>");
+        assert!(comment_first.content.starts_with("<!doctype html>\n"));
+    }
+
+    #[test]
+    fn html_copy_strips_malformed_tags_comments_and_unclosed_blocks() {
+        let dirty = r#"<div><!-- broken --><p>ok</p><!-- unclosed comment"#;
+        let out = sanitize_html_copy(dirty);
+        assert!(out.content.contains("<p>ok</p>"));
+        assert!(!out.content.contains("unclosed"));
+
+        let malformed = sanitize_html_copy("<p x=\"1\">ok</p>< div>text</div><br><div =bad a = \"v\" hidden>x</div>");
+        assert!(malformed.content.contains("ok"));
+        assert!(malformed.content.contains("text"));
+
+        let raw = sanitize_html_copy("<script>closed</script><textarea>t</textarea><noscript>n</noscript><iframe>f</iframe><p>after</p>");
+        assert!(!raw.content.to_ascii_lowercase().contains("<script"));
+        assert!(!raw.content.to_ascii_lowercase().contains("<textarea"));
+        assert!(!raw.content.to_ascii_lowercase().contains("<noscript"));
+        assert!(!raw.content.to_ascii_lowercase().contains("<iframe"));
+        assert!(raw.content.contains("after"));
+        assert!(raw.content.contains("after"));
+    }
+
+    #[test]
+    fn html_print_mode_allows_large_data_images_and_rejects_unsafe_variants() {
+        let big = "A".repeat(200_000);
+        let html = format!(
+            "<!doctype html><!doctype html><html><body><img src=\"data:image/png;base64,{big}\"><img src=\"data:image/svg+xml;base64,AAAA\"><img src=\"data:image/png;base64,***\"></body></html>"
+        );
+        let out = sanitize_print_html(&html);
+        assert!(out.content.contains(&big));
+        assert!(!out.content.contains("data:image/svg+xml"));
+        assert!(!out.content.contains("***"));
+    }
+}

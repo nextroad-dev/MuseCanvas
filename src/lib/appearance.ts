@@ -1,5 +1,13 @@
 import { useSyncExternalStore } from 'react'
-import { api } from '@/lib/backend'
+import { api as defaultApi, type Api } from '@/lib/backend'
+
+type AppearanceApi = Pick<Api, 'settingsGet' | 'settingsSet'>
+let api: AppearanceApi = defaultApi
+
+/** @internal Test hook to override backend appearance persistence without global module mocks. */
+export function __setAppearanceApiForTest(override: Partial<AppearanceApi> | null) {
+  api = override ? { ...defaultApi, ...override } : defaultApi
+}
 
 export type ThemeMode = 'system' | 'light' | 'dark'
 export type PalettePreset = 'paper' | 'slate' | 'warm'
@@ -114,6 +122,14 @@ function writeLocalCache(settings: AppearanceSettings) {
 let current: AppearanceSettings = readLocalCache() ?? { ...DEFAULT_APPEARANCE }
 const listeners = new Set<() => void>()
 let mediaListenerAttached = false
+
+/** @internal Test-only reset for appearance module-level state and listener attachment. */
+export function __resetAppearanceForTest() {
+  current = { ...DEFAULT_APPEARANCE }
+  listeners.clear()
+  mediaListenerAttached = false
+  applyToDom(current)
+}
 
 function emit() {
   for (const l of listeners) l()

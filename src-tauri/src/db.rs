@@ -1284,4 +1284,25 @@ mod tests {
         assert_eq!(archived2, 1);
         assert_eq!(archived_at2, Some(999));
     }
+    #[test]
+    fn foreign_key_violation_aborts_flagged_migration() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        for (i, sql) in MIGRATIONS[..16].iter().enumerate() {
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(sql).unwrap();
+            tx.pragma_update(None, "user_version", (i + 1) as i64).unwrap();
+            tx.commit().unwrap();
+        }
+        conn.execute(
+            "INSERT INTO artifacts (id, conversation_id, type, title, current_version_id, created_at, updated_at)
+             VALUES ('orphan', 'missing-conversation', 'markdown', 'Orphan', NULL, 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        let err = migrate(&mut conn).unwrap_err().to_string();
+        assert!(err.contains("foreign key check failed on table artifacts"), "{err}");
+        assert_eq!(schema_version(&conn).unwrap(), 16);
+    }
 }

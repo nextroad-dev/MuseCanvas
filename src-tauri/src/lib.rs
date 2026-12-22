@@ -137,6 +137,10 @@ impl AppState {
 /// Reports the schema version so the frontend can confirm the database is ready.
 #[tauri::command]
 fn db_status(state: tauri::State<'_, AppState>) -> Result<i64, String> {
+    db_status_impl(&state)
+}
+
+fn db_status_impl(state: &AppState) -> Result<i64, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     db::schema_version(&conn).map_err(|e| e.to_string())
 }
@@ -358,5 +362,127 @@ pub fn run() {
         let message = windows_launch::format_startup_error_message(&err.to_string());
         windows_launch::report_fatal_startup_error("MuseCanvas 启动失败", &message);
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::InMemoryCredentialStore;
+    use crate::tools::web_browser::{BrowserBackend, BrowserLoadRequest, BrowserRenderedPage};
+    use crate::contract::AppResult;
+    use async_trait::async_trait;
+
+    struct StubBrowser;
+
+    #[async_trait]
+    impl BrowserBackend for StubBrowser {
+        async fn load_page(
+            &self,
+            _request: BrowserLoadRequest,
+            _cancel: CancellationToken,
+        ) -> AppResult<BrowserRenderedPage> {
+            unreachable!("test browser is never invoked")
+        }
+    }
+
+    #[test]
+    fn with_clock_and_with_browser_replace_state_dependencies() {
+        let state = AppState::new(
+            repo::test_conn(),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        assert!(state.browser.is_none());
+        let fixed = Arc::new(clock::FixedClock::new(
+            clock::LocalDateTimeSnapshot::from_parts(
+                2026,
+                12,
+                22,
+                9,
+                30,
+                0,
+                8 * 3600,
+                Some("Asia/Shanghai".into()),
+            ),
+        ));
+        let state = state
+            .with_clock(fixed.clone())
+            .with_browser(Arc::new(StubBrowser));
+        assert!(state.browser.is_some());
+        assert_eq!(state.clock.now().time, "09:30:00");
+        assert_eq!(state.clock.now().date, "2026-12-22");
+    }
+
+    #[test]
+    fn db_status_impl_reports_schema_version_and_lock_poisoning() {
+        let state = AppState::new(
+            repo::test_conn(),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        let version = db_status_impl(&state).expect("schema version");
+        assert!(version > 0);
+
+        let db = state.db.clone();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = db.lock().unwrap();
+            panic!("poison db lock");
+        }));
+        assert!(db_status_impl(&state).is_err());
+    }
+
+    #[test]
+    fn new_with_data_dir_registers_builtins_and_purges_orphan_blobs() {
+        let dir = std::env::temp_dir().join(format!(
+            "musecanvas-lib-state-{}",
+            repo::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = repo::test_conn();
+        let stored = attachments::store::store_bytes(
+            &dir,
+            b"orphan-unconfirmed",
+            attachments::sniff::AssetKind::Text,
+        )
+        .unwrap();
+        let asset = repo::asset::upsert_by_sha256(
+            &conn,
+            repo::asset::UpsertAssetInput {
+                sha256: &stored.sha256,
+                original_name: "orphan.txt",
+                kind: contract::AssetKind::Text,
+                mime: "text/plain",
+                size_bytes: 18,
+                relative_path: &stored.relative_path,
+                parse_status: contract::AssetParseStatus::Parsed,
+                parse_error: None,
+                meta: None,
+                confirmed: false,
+            },
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE assets SET updated_at = 0 WHERE id = ?1",
+            [&asset.id],
+        )
+        .unwrap();
+        let blob_path = dir.join(&stored.relative_path);
+        assert!(blob_path.is_file());
+
+        let state = AppState::new_with_data_dir(
+            conn,
+            Arc::new(InMemoryCredentialStore::new()),
+            dir.clone(),
+        )
+        .unwrap();
+        assert!(!blob_path.exists(), "orphan blob should be removed at startup");
+        assert!(state
+            .tools
+            .list()
+            .unwrap()
+            .iter()
+            .any(|tool| tool.name == "artifact.create"));
+        assert!(state.tools.list().unwrap().iter().any(|tool| tool.name == "web.search"));
+        assert!(db_status_impl(&state).unwrap() > 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

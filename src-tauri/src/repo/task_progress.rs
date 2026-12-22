@@ -1257,4 +1257,659 @@ mod tests {
         assert_eq!(finished.steps[0].status, TaskStepStatus::Completed);
         assert_eq!(finished.steps[1].status, TaskStepStatus::Pending);
     }
+
+    fn status_steps(statuses: &[TaskStepStatus]) -> Vec<TaskProgressStep> {
+        statuses
+            .iter()
+            .enumerate()
+            .map(|(i, status)| TaskProgressStep {
+                id: format!("s{i}"),
+                seq: (i + 1) as u32,
+                title: "t".into(),
+                status: *status,
+                detail: None,
+                tool_call_id: None,
+                side_effect_committed: false,
+                updated_at: 0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn validation_status_aggregation_and_missing_task_paths() {
+        use crate::contract::{ErrorKind, TaskStepStatus as S};
+
+        let conn = test_conn();
+        assert_eq!(compute_aggregate_status(&[]), S::Pending);
+        assert_eq!(
+            compute_aggregate_status(&status_steps(&[S::Pending, S::Pending])),
+            S::Pending
+        );
+        assert_eq!(
+            compute_aggregate_status(&status_steps(&[S::Pending, S::Completed])),
+            S::Running
+        );
+        assert_eq!(
+            compute_aggregate_status(&status_steps(&[S::Running, S::Pending])),
+            S::Running
+        );
+        assert_eq!(
+            compute_aggregate_status(&status_steps(&[S::Interrupted, S::Completed])),
+            S::Interrupted
+        );
+        assert_eq!(
+            compute_aggregate_status(&status_steps(&[S::Failed, S::Completed])),
+            S::Failed
+        );
+        assert_eq!(
+            compute_aggregate_status(&status_steps(&[S::Completed, S::Completed])),
+            S::Completed
+        );
+        assert_eq!(
+            compute_aggregate_status(&status_steps(&[S::Cancelled, S::Cancelled])),
+            S::Cancelled
+        );
+
+        let conv = conversation::create(&conn, "Validation").unwrap();
+        let other = conversation::create(&conn, "Other").unwrap();
+
+        // Label validation for plan title and step titles.
+        assert_eq!(
+            create_or_replace_plan(&conn, &conv.id, None, None, "   ", &steps(&["a"]), None)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        );
+        assert_eq!(
+            create_or_replace_plan(
+                &conn,
+                &conv.id,
+                None,
+                None,
+                &"t".repeat(MAX_TITLE_CHARS + 1),
+                &steps(&["a"]),
+                None
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::Invalid
+        );
+        assert_eq!(
+            create_or_replace_plan(&conn, &conv.id, None, None, "plan", &[], None)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        );
+        let too_many: Vec<String> = (0..=MAX_STEPS).map(|i| format!("step {i}")).collect();
+        assert_eq!(
+            create_or_replace_plan(&conn, &conv.id, None, None, "plan", &too_many, None)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        );
+        assert_eq!(
+            create_or_replace_plan(&conn, &conv.id, None, None, "plan", &steps(&["   "]), None)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        );
+        assert_eq!(
+            create_or_replace_plan(
+                &conn,
+                &conv.id,
+                None,
+                None,
+                "plan",
+                &[("s").repeat(MAX_STEP_CHARS + 1)],
+                None
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::Invalid
+        );
+
+        // FK failure maps to NotFound for a missing conversation.
+        assert_eq!(
+            create_or_replace_plan(&conn, "missing-conv", None, None, "plan", &steps(&["a"]), None)
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            get(&conn, "missing-task").unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+
+        // Active task lookup: None before creation, Some while active, None once cancelled.
+        let conv_active = conversation::create(&conn, "Active lookup").unwrap();
+        assert_eq!(
+            get_active_for_conversation(&conn, &conv_active.id)
+                .unwrap()
+                .map(|t| t.id),
+            None
+        );
+        let active = create_or_replace_plan(
+            &conn,
+            &conv_active.id,
+            Some("req"),
+            None,
+            "Active fallback",
+            &steps(&["一", "二"]),
+            Some(1),
+        )
+        .unwrap();
+        let found = get_active_for_conversation(&conn, &conv_active.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.id, active.id);
+        cancel_task(&conn, &conv_active.id, &active.id).unwrap();
+        assert!(get_active_for_conversation(&conn, &conv_active.id)
+            .unwrap()
+            .is_none());
+
+        // update_steps input validation.
+        let empty_conv = conversation::create(&conn, "No task").unwrap();
+        assert_eq!(
+            update_steps(&conn, &empty_conv.id, None, None, &[])
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        );
+        let too_many_updates = vec![
+            StepStatusUpdate {
+                seq: 1,
+                status: S::Pending,
+                detail: None,
+                side_effect_committed: None,
+            };
+            MAX_STEPS + 1
+        ];
+        assert_eq!(
+            update_steps(&conn, &empty_conv.id, None, None, &too_many_updates)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        );
+        assert_eq!(
+            update_steps(
+                &conn,
+                &empty_conv.id,
+                None,
+                Some("   "),
+                &[StepStatusUpdate {
+                    seq: 1,
+                    status: S::Pending,
+                    detail: None,
+                    side_effect_committed: None,
+                }]
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::Invalid
+        );
+        assert_eq!(
+            update_steps(
+                &conn,
+                &empty_conv.id,
+                None,
+                None,
+                &[StepStatusUpdate {
+                    seq: 1,
+                    status: S::Pending,
+                    detail: None,
+                    side_effect_committed: None,
+                }]
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::Invalid
+        );
+        assert_eq!(
+            update_steps(
+                &conn,
+                &empty_conv.id,
+                None,
+                Some("missing"),
+                &[StepStatusUpdate {
+                    seq: 1,
+                    status: S::Pending,
+                    detail: None,
+                    side_effect_committed: None,
+                }]
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::NotFound
+        );
+
+        let task = create_or_replace_plan(
+            &conn,
+            &conv.id,
+            Some("req"),
+            None,
+            "三步骤",
+            &steps(&["step1", "step2", "step3"]),
+            None,
+        )
+        .unwrap();
+        // Task id belonging to another conversation is NotFound.
+        assert_eq!(
+            update_steps(
+                &conn,
+                &other.id,
+                None,
+                Some(&task.id),
+                &[StepStatusUpdate {
+                    seq: 1,
+                    status: S::Running,
+                    detail: None,
+                    side_effect_committed: None,
+                }]
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::NotFound
+        );
+
+        // Detail longer than MAX_DETAIL_CHARS is truncated.
+        let long_detail = "d".repeat(MAX_DETAIL_CHARS + 25);
+        let updated = update_steps(
+            &conn,
+            &conv.id,
+            None,
+            Some(&task.id),
+            &[StepStatusUpdate {
+                seq: 1,
+                status: S::Running,
+                detail: Some(long_detail),
+                side_effect_committed: None,
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            updated.steps[0].detail.as_deref().unwrap().chars().count(),
+            MAX_DETAIL_CHARS
+        );
+
+        // Removing a step row creates a gap; updating the missing in-range seq is rejected.
+        conn.execute(
+            "DELETE FROM conversation_task_steps WHERE task_id = ?1 AND seq = 2",
+            [&task.id],
+        )
+        .unwrap();
+        let gap_err = update_steps(
+            &conn,
+            &conv.id,
+            None,
+            Some(&task.id),
+            &[StepStatusUpdate {
+                seq: 2,
+                status: S::Completed,
+                detail: None,
+                side_effect_committed: None,
+            }],
+        )
+        .unwrap_err();
+        assert_eq!(gap_err.kind, ErrorKind::Invalid);
+
+        // Completed tasks reject further updates when addressed by id.
+        let final_task = create_or_replace_plan(
+            &conn,
+            &conv.id,
+            None,
+            None,
+            "done",
+            &steps(&["only"]),
+            None,
+        )
+        .unwrap();
+        update_steps(
+            &conn,
+            &conv.id,
+            None,
+            Some(&final_task.id),
+            &[StepStatusUpdate {
+                seq: 1,
+                status: S::Completed,
+                detail: None,
+                side_effect_committed: None,
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            update_steps(
+                &conn,
+                &conv.id,
+                None,
+                Some(&final_task.id),
+                &[StepStatusUpdate {
+                    seq: 1,
+                    status: S::Running,
+                    detail: None,
+                    side_effect_committed: None,
+                }]
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::Invalid
+        );
+    }
+
+    #[test]
+    fn request_finish_branches_and_running_research_guard() {
+        use crate::contract::ErrorKind;
+        use crate::contract::TaskStepStatus as S;
+
+        let conn = test_conn();
+        // No matching task for request id returns None.
+        let no_task_conv = conversation::create(&conn, "No task finish").unwrap();
+        assert!(mark_request_finished(&conn, &no_task_conv.id, "req-x", false, false)
+            .unwrap()
+            .is_none());
+
+        let conv_cancel = conversation::create(&conn, "Cancel branch").unwrap();
+        let task_cancel = create_or_replace_plan(
+            &conn,
+            &conv_cancel.id,
+            Some("req-cancel"),
+            None,
+            "cancel",
+            &steps(&["a", "b"]),
+            Some(1),
+        )
+        .unwrap();
+        let cancelled = mark_request_finished(&conn, &conv_cancel.id, "req-cancel", true, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cancelled.id, task_cancel.id);
+        assert_eq!(cancelled.status, S::Cancelled);
+        assert_eq!(cancelled.steps[0].status, S::Cancelled);
+        assert_eq!(cancelled.steps[1].status, S::Pending);
+
+        let conv_fail = conversation::create(&conn, "Fail branch").unwrap();
+        let task_fail = create_or_replace_plan(
+            &conn,
+            &conv_fail.id,
+            Some("req-fail"),
+            None,
+            "fail",
+            &steps(&["a", "b"]),
+            Some(1),
+        )
+        .unwrap();
+        let failed = mark_request_finished(&conn, &conv_fail.id, "req-fail", false, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(failed.id, task_fail.id);
+        assert_eq!(failed.status, S::Failed);
+        assert_eq!(failed.steps[0].status, S::Failed);
+        assert_eq!(failed.steps[1].status, S::Pending);
+
+        // Terminal failed task: cancel_task is an idempotent no-op.
+        let same = cancel_task(&conn, &conv_fail.id, &task_fail.id).unwrap();
+        assert_eq!(same.status, S::Failed);
+        assert_eq!(
+            cancel_task(&conn, &conv_cancel.id, "missing").unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            cancel_task(&conn, "other-conv", &task_fail.id)
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+
+        // All steps already completed but task still marked active -> settles as Completed.
+        let conv_done = conversation::create(&conn, "Completed branch").unwrap();
+        let task_done = create_or_replace_plan(
+            &conn,
+            &conv_done.id,
+            Some("req-done"),
+            None,
+            "done",
+            &steps(&["a"]),
+            None,
+        )
+        .unwrap();
+        update_steps(
+            &conn,
+            &conv_done.id,
+            None,
+            Some(&task_done.id),
+            &[StepStatusUpdate {
+                seq: 1,
+                status: S::Completed,
+                detail: None,
+                side_effect_committed: None,
+            }],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE conversation_tasks SET status = 'running' WHERE id = ?1",
+            [&task_done.id],
+        )
+        .unwrap();
+        let settled = mark_request_finished(&conn, &conv_done.id, "req-done", false, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled.status, S::Completed);
+
+        // Running research guard checks only active execution stages.
+        assert!(!has_running_research_run(&conn, &conv_fail.id).unwrap());
+        conn.execute(
+            "INSERT INTO research_runs (id, conversation_id, mode, stage, created_at, updated_at)
+             VALUES (?1, ?2, 'research', 'synthesizing', 1, 1)",
+            params![new_id(), conv_fail.id],
+        )
+        .unwrap();
+        assert!(has_running_research_run(&conn, &conv_fail.id).unwrap());
+        conn.execute(
+            "UPDATE research_runs SET stage = 'completed' WHERE conversation_id = ?1",
+            [&conv_fail.id],
+        )
+        .unwrap();
+        assert!(!has_running_research_run(&conn, &conv_fail.id).unwrap());
+
+        // Completed task id passed to cancel_task is rejected.
+        assert_eq!(
+            cancel_task(&conn, &conv_done.id, &task_done.id)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        );
+    }
+
+    #[test]
+    fn resume_prompt_committed_warnings_edge_cases_and_cleanup() {
+        use crate::contract::{ErrorKind, TaskStepStatus as S};
+        use crate::repo::message;
+
+        let conn = test_conn();
+        let conv = conversation::create(&conn, "Resume variants").unwrap();
+        let other = conversation::create(&conn, "Resume other").unwrap();
+        let task = create_or_replace_plan(
+            &conn,
+            &conv.id,
+            Some("req-1"),
+            None,
+            "发布方案",
+            &steps(&["步骤一", "步骤二", "步骤三"]),
+            Some(1),
+        )
+        .unwrap();
+
+        update_steps(
+            &conn,
+            &conv.id,
+            Some("req-1"),
+            None,
+            &[
+                StepStatusUpdate {
+                    seq: 1,
+                    status: S::Completed,
+                    detail: None,
+                    side_effect_committed: None,
+                },
+                StepStatusUpdate {
+                    seq: 2,
+                    status: S::Running,
+                    detail: None,
+                    side_effect_committed: Some(true),
+                },
+            ],
+        )
+        .unwrap();
+        mark_running_interrupted_on_restart(&conn).unwrap();
+
+        assert_eq!(
+            prepare_resume(&conn, &other.id, &task.id)
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+        let resumed = prepare_resume(&conn, &conv.id, &task.id).unwrap();
+        assert!(resumed.resume_prompt.contains("已完成步骤"));
+        assert!(resumed.resume_prompt.contains("步骤一"));
+        assert!(!resumed.resume_prompt.contains("步骤一 [已产生外部副作用"));
+        assert!(resumed.resume_prompt.contains("警告：以下步骤已记录副作用提交"));
+        assert!(resumed.resume_prompt.contains("步骤二"));
+        assert!(resumed.resume_prompt.contains("待继续步骤"));
+        assert!(resumed.resume_prompt.contains("步骤三"));
+
+        // Running task cannot be resumed; completed task is also rejected.
+        let running = create_or_replace_plan(
+            &conn,
+            &conv.id,
+            Some("req-running"),
+            None,
+            "运行中",
+            &steps(&["步骤"]),
+            Some(1),
+        )
+        .unwrap();
+        assert_eq!(
+            prepare_resume(&conn, &conv.id, &running.id)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        );
+        let completed = create_or_replace_plan(
+            &conn,
+            &conv.id,
+            Some("req-completed"),
+            None,
+            "已完成",
+            &steps(&["步骤"]),
+            None,
+        )
+        .unwrap();
+        update_steps(
+            &conn,
+            &conv.id,
+            None,
+            Some(&completed.id),
+            &[StepStatusUpdate {
+                seq: 1,
+                status: S::Completed,
+                detail: None,
+                side_effect_committed: Some(true),
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            prepare_resume(&conn, &conv.id, &completed.id)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        );
+
+        // Cancelled task with all steps completed has no remaining section and no warning block.
+        conn.execute(
+            "UPDATE conversation_tasks SET status = 'cancelled' WHERE id = ?1",
+            [&completed.id],
+        )
+        .unwrap();
+        let done_resume = prepare_resume(&conn, &conv.id, &completed.id).unwrap();
+        assert!(!done_resume.resume_prompt.contains("待继续步骤"));
+        assert!(!done_resume.resume_prompt.contains("警告：以下步骤"));
+
+        // delete_for_assistant_messages: empty is no-op, matching task is removed.
+        let msg = message::insert(
+            &conn,
+            &conv.id,
+            crate::contract::MessageRole::Assistant,
+            "reply",
+            crate::contract::MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        let linked = create_or_replace_plan(
+            &conn,
+            &conv.id,
+            None,
+            Some(&msg.id),
+            "关联消息",
+            &steps(&["步骤"]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            delete_for_assistant_messages(&conn, &conv.id, &[]).unwrap(),
+            0
+        );
+        assert_eq!(
+            delete_for_assistant_messages(&conn, &conv.id, &[msg.id.clone()]).unwrap(),
+            1
+        );
+        assert_eq!(
+            get(&conn, &linked.id).unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            dismiss_task(&conn, &conv.id, &linked.id).unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn corrupt_task_and_step_rows_surface_errors() {
+        use crate::contract::ErrorKind;
+
+        let conn = test_conn();
+        let conv = conversation::create(&conn, "Corrupt task").unwrap();
+        let task = create_or_replace_plan(
+            &conn,
+            &conv.id,
+            None,
+            None,
+            "损坏",
+            &steps(&["one"]),
+            None,
+        )
+        .unwrap();
+
+        conn.pragma_update(None, "ignore_check_constraints", "ON").unwrap();
+        conn.execute(
+            "UPDATE conversation_tasks SET status = 'bogus' WHERE id = ?1",
+            [&task.id],
+        )
+        .unwrap();
+        assert_eq!(get(&conn, &task.id).unwrap_err().kind, ErrorKind::Internal);
+        conn.execute(
+            "UPDATE conversation_tasks SET status = 'running' WHERE id = ?1",
+            [&task.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE conversation_task_steps SET status = 'bogus' WHERE task_id = ?1",
+            [&task.id],
+        )
+        .unwrap();
+        conn.pragma_update(None, "ignore_check_constraints", "OFF").unwrap();
+        assert_eq!(get(&conn, &task.id).unwrap_err().kind, ErrorKind::Internal);
+        assert_eq!(
+            list_for_conversation(&conn, &conv.id).unwrap_err().kind,
+            ErrorKind::Internal
+        );
+    }
 }

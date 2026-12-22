@@ -357,3 +357,255 @@ pub fn validate_pdf_bytes(bytes: &[u8]) -> AppResult<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::{ArtifactDocument, ArtifactType};
+
+    fn doc(artifact_type: ArtifactType, content: &str) -> ArtifactDocument {
+        ArtifactDocument {
+            id: "a1".into(),
+            conversation_id: "c1".into(),
+            r#type: artifact_type,
+            title: "标题".into(),
+            version_id: "v1".into(),
+            version_number: 2,
+            parent_version_id: Some("v0".into()),
+            source: "agent".into(),
+            message_id: None,
+            language: Some("rust".into()),
+            content: content.into(),
+            sha256: "abc".into(),
+            change_summary: None,
+            reverted_from_version_id: Some("vr".into()),
+            created_at: 1,
+        }
+    }
+
+    fn source(label: &str) -> SourceAttributionEntry {
+        SourceAttributionEntry {
+            local_label: label.into(),
+            source_id: "s1".into(),
+            title: "来源标题".into(),
+            domain: Some("example.org".into()),
+            safe_url: Some("https://example.org/x".into()),
+            published_at: Some("2026-01-02".into()),
+            retrieved_at: 1,
+            provider_name: Some("Exa".into()),
+            snippet_basis: "根据搜索摘要".into(),
+            locator_summary: Some("第 2 行".into()),
+            missing_attachment: false,
+        }
+    }
+
+    fn minimal_png_with(width: u32, height: u32, ihdr_tag: [u8; 4], ihdr_len: u32) -> Vec<u8> {
+        let mut bytes = vec![0u8; 33];
+        bytes[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        bytes[8..12].copy_from_slice(&ihdr_len.to_be_bytes());
+        bytes[12..16].copy_from_slice(&ihdr_tag);
+        bytes[16..20].copy_from_slice(&width.to_be_bytes());
+        bytes[20..24].copy_from_slice(&height.to_be_bytes());
+        bytes
+    }
+
+    #[test]
+    fn extensions_cover_all_types_and_language_aliases() {
+        assert_eq!(raw_extension(ArtifactType::Markdown, None), "md");
+        assert_eq!(raw_extension(ArtifactType::Html, None), "html");
+        assert_eq!(raw_extension(ArtifactType::Svg, None), "svg");
+        assert_eq!(raw_extension(ArtifactType::Chart, None), "json");
+        assert_eq!(raw_extension(ArtifactType::Composition, None), "json");
+        assert_eq!(raw_extension(ArtifactType::Code, None), "txt");
+        assert_eq!(raw_extension(ArtifactType::Code, Some(" TS ")), "ts");
+
+        let expectations = [
+            ("ts", "ts"),
+            ("typescript", "ts"),
+            ("tsx", "tsx"),
+            ("js", "js"),
+            ("javascript", "js"),
+            ("mjs", "js"),
+            ("cjs", "js"),
+            ("jsx", "jsx"),
+            ("py", "py"),
+            ("python", "py"),
+            ("rs", "rs"),
+            ("rust", "rs"),
+            ("sql", "sql"),
+            ("json", "json"),
+            ("md", "md"),
+            ("markdown", "md"),
+            ("html", "html"),
+            ("htm", "html"),
+            ("css", "css"),
+            ("svg", "svg"),
+            ("xml", "xml"),
+            ("yaml", "yaml"),
+            ("yml", "yaml"),
+            ("toml", "toml"),
+            ("sh", "sh"),
+            ("bash", "sh"),
+            ("zsh", "sh"),
+            ("ps1", "ps1"),
+            ("powershell", "ps1"),
+            ("go", "go"),
+            ("golang", "go"),
+            ("java", "java"),
+            ("kt", "kt"),
+            ("kotlin", "kt"),
+            ("c", "c"),
+            ("cpp", "cpp"),
+            ("cc", "cpp"),
+            ("cxx", "cpp"),
+            ("c++", "cpp"),
+            ("h", "h"),
+            ("hpp", "h"),
+            ("cs", "cs"),
+            ("csharp", "cs"),
+            ("rb", "rb"),
+            ("ruby", "rb"),
+            ("php", "php"),
+            ("swift", "swift"),
+            ("csv", "csv"),
+            ("unknown-lang", "txt"),
+        ];
+        for (input, expected) in expectations {
+            assert_eq!(language_extension(Some(input)), expected, "lang {input}");
+        }
+        assert_eq!(language_extension(None), "txt");
+        assert_eq!(language_extension(Some("   ")), "txt");
+    }
+
+    #[test]
+    fn markdown_export_handles_external_footnotes_sources_and_missing_attachments() {
+        let d = doc(ArtifactType::Markdown, "正文无换行");
+        let external = format_markdown_export(&d, Some("脚注一\n脚注二  \n"), &[]);
+        assert_eq!(external, "正文无换行\n\n脚注一\n脚注二\n");
+
+        let with_newline = doc(ArtifactType::Markdown, "正文\n");
+        assert_eq!(
+            format_markdown_export(&with_newline, Some("  脚注  "), &[]),
+            "正文\n\n  脚注\n"
+        );
+        // Whitespace-only external footnotes fall through to sources.
+        assert_eq!(format_markdown_export(&d, Some("   "), &[]), "正文无换行");
+        assert_eq!(format_markdown_export(&d, None, &[]), "正文无换行");
+
+        let mut rich = source("A1");
+        rich.locator_summary = Some("第 3 页".into());
+        rich.missing_attachment = true;
+        let mut minimal = source("F1");
+        minimal.domain = None;
+        minimal.provider_name = None;
+        minimal.published_at = None;
+        minimal.locator_summary = None;
+        minimal.safe_url = None;
+        minimal.missing_attachment = false;
+        let out = format_markdown_export(&d, None, &[rich, minimal]);
+        assert!(out.contains("[^A1] 来源标题 <https://example.org/x>"));
+        assert!(out.contains("本地附件已移除或缺失"));
+        assert!(out.contains("第 3 页"));
+        assert!(out.contains("发布时间：未知"));
+        assert!(out.contains("[^F1] 来源标题（"));
+        // Content already ending with a newline does not get an extra blank line before separator.
+        let with_nl = format_markdown_export(&with_newline, None, &[source("B2")]);
+        assert!(with_nl.starts_with("正文\n\n---\n\n## 来源与引用"));
+    }
+    #[test]
+    fn attribution_markdown_covers_empty_sources_revert_and_missing_files() {
+        let mut d = doc(ArtifactType::Markdown, "content");
+        d.reverted_from_version_id = Some("rv-1".into());
+        let empty = format_attribution_markdown(&d, &[], "安全静态 HTML 副本");
+        assert!(empty.contains("# 标题（v2）来源说明"));
+        assert!(empty.contains("恢复来源版本 ID：`rv-1`"));
+        assert!(empty.contains("此版本暂无已绑定的外部或附件来源。"));
+
+        let mut src = source("A1");
+        src.missing_attachment = true;
+        src.published_at = None;
+        src.safe_url = None;
+        let out = format_attribution_markdown(&d, &[src], "PNG 图片");
+        assert!(out.contains("**[A1]** 来源标题"));
+        assert!(out.contains("依据：根据搜索摘要"));
+        assert!(out.contains("发布：未知"));
+        assert!(out.contains("位置：第 2 行"));
+        assert!(out.contains("本地附件已删除或不可用"));
+    }
+
+    #[test]
+    fn png_validation_rejects_all_invalid_shapes() {
+        assert_eq!(validate_png_bytes(&[]).unwrap_err().message, "PNG payload cannot be empty");
+        assert_eq!(
+            validate_png_bytes(&vec![0u8; MAX_PNG_BYTES + 1])
+                .unwrap_err()
+                .message,
+            "PNG payload exceeds 20 MiB limit"
+        );
+        assert_eq!(
+            validate_png_bytes(b"short").unwrap_err().message,
+            "invalid PNG header signature"
+        );
+        assert_eq!(
+            validate_png_bytes(&minimal_png_with(1, 1, *b"IDAT", 13))
+                .unwrap_err()
+                .message,
+            "invalid PNG IHDR chunk"
+        );
+        assert_eq!(
+            validate_png_bytes(&minimal_png_with(1, 1, *b"IHDR", 12))
+                .unwrap_err()
+                .message,
+            "invalid PNG IHDR chunk"
+        );
+        assert_eq!(
+            validate_png_bytes(&minimal_png_with(0, 1, *b"IHDR", 13))
+                .unwrap_err()
+                .message,
+            "PNG dimensions must be positive"
+        );
+        assert_eq!(
+            validate_png_bytes(&minimal_png_with(1, 0, *b"IHDR", 13))
+                .unwrap_err()
+                .message,
+            "PNG dimensions must be positive"
+        );
+        assert!(validate_png_bytes(&minimal_png_with(MAX_PNG_DIMENSION + 1, 1, *b"IHDR", 13))
+            .unwrap_err()
+            .message
+            .contains("exceed maximum"));
+        assert!(validate_png_bytes(&minimal_png_with(1, MAX_PNG_DIMENSION + 1, *b"IHDR", 13))
+            .unwrap_err()
+            .message
+            .contains("exceed maximum"));
+        let ok = validate_png_bytes(&minimal_png_with(2, 3, *b"IHDR", 13)).unwrap();
+        assert_eq!((ok.width, ok.height), (2, 3));
+    }
+
+    #[test]
+    fn pdf_validation_rejects_empty_oversized_bad_header_and_missing_eof() {
+        assert_eq!(validate_pdf_bytes(&[]).unwrap_err().message, "PDF payload cannot be empty");
+        assert_eq!(
+            validate_pdf_bytes(&vec![b'A'; MAX_PDF_BYTES + 1])
+                .unwrap_err()
+                .message,
+            "PDF payload exceeds 50 MiB limit"
+        );
+        assert_eq!(
+            validate_pdf_bytes(b"not a pdf document").unwrap_err().message,
+            "invalid PDF header signature"
+        );
+        assert_eq!(
+            validate_pdf_bytes(b"%PDF-1.4\ntruncated").unwrap_err().message,
+            "PDF payload is truncated (missing %%EOF)"
+        );
+        // EOF marker beyond the trailing 1024-byte window is not accepted.
+        let mut far_eof = b"%PDF-1.4\n%%EOF\n\n".to_vec();
+        far_eof.extend(std::iter::repeat_n(b'x', 1100));
+        assert_eq!(
+            validate_pdf_bytes(&far_eof).unwrap_err().message,
+            "PDF payload is truncated (missing %%EOF)"
+        );
+        validate_pdf_bytes(b"%PDF-1.4\n%%EOF\n\n").unwrap();
+    }
+}

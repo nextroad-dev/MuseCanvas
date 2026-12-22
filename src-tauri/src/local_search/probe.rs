@@ -354,4 +354,71 @@ mod tests {
         assert!(snippet.contains("毛利率"));
         assert!(snippet.chars().count() <= 26); // 24 + possible leading/trailing ellipsis
     }
+
+    #[test]
+    fn backend_mode_labels_and_like_fallback_plan_are_covered() {
+        assert_eq!(SearchBackendMode::Fts5Trigram.as_str(), "fts5Trigram");
+        assert_eq!(SearchBackendMode::Fts5Unicode.as_str(), "fts5Unicode");
+        assert_eq!(SearchBackendMode::LikeFallback.as_str(), "likeFallback");
+
+        let fallback = FtsCapability {
+            fts5_available: false,
+            trigram_available: false,
+            mode: SearchBackendMode::LikeFallback,
+        };
+        match plan_query(fallback, "100%_A\\b") {
+            QueryPlan::LikeFallback { patterns, terms } => {
+                assert_eq!(patterns, vec!["%100\\%\\_A\\\\b%".to_owned()]);
+                assert_eq!(terms, vec!["100%_a\\b".to_owned()]);
+            }
+            other => panic!("expected like fallback, got {other:?}"),
+        }
+        assert_eq!(plan_query(fallback, "   \t "), QueryPlan::Empty);
+        assert_eq!(split_terms("  a  b c "), vec!["a", "b", "c"]);
+        assert_eq!(split_terms(&(0..12).map(|i| format!("t{i}")).collect::<Vec<_>>().join(" ")).len(), 8);
+    }
+
+    #[test]
+    fn snippet_handles_short_unmatched_middle_and_tail_matches() {
+        assert_eq!(build_snippet("short text", &["missing".to_owned()], 40), "short text");
+
+        // Match in the middle: both leading and trailing ellipses appear.
+        let middle = build_snippet(
+            "alpha beta GAMMA delta epsilon zeta",
+            &["gamma".to_owned()],
+            10,
+        );
+        assert!(middle.contains("GAMMA"));
+        assert!(middle.starts_with('…'));
+        assert!(middle.ends_with('…'));
+
+        // Match near the end where the window clamps to end of text (no trailing ellipsis).
+        let text = "0123456789ABCDEFGHIJKLMNO";
+        let tail = build_snippet(text, &["klmno".to_owned()], 10);
+        assert!(tail.ends_with("KLMNO"));
+        assert!(tail.starts_with('…'));
+        assert!(!tail.ends_with('…'));
+
+        // Match at beginning: no leading ellipsis, trailing ellipsis present.
+        let head = build_snippet(
+            "ABCDE fghij klmno pqrst uvwxy z",
+            &["abcde".to_owned()],
+            10,
+        );
+        assert!(head.starts_with("ABCDE"));
+        assert!(head.ends_with('…'));
+
+        // Unmatched long text centers at start and truncates with trailing ellipsis.
+        let no_match = build_snippet("ABCDEFGHIJKLMNOPQRSTUVWXYZ", &["zz".to_owned()], 8);
+        assert!(no_match.ends_with('…'));
+        assert!(!no_match.starts_with('…'));
+
+        // Empty or too-long search terms are skipped without panicking.
+        let skipped = build_snippet(
+            "ABCDEFGHIJ",
+            &[String::new(), "much-longer-than-text".to_owned()],
+            5,
+        );
+        assert!(skipped.ends_with('…'));
+    }
 }

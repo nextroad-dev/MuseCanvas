@@ -772,4 +772,360 @@ mod tests {
 
         handle.abort();
     }
+
+    #[test]
+    fn validates_url_edges_and_classifies_ipv6_private_ranges() {
+        assert!(parse_and_validate_url("").is_err());
+        assert!(parse_and_validate_url(&"h".repeat(MAX_URL_BYTES + 1)).is_err());
+        assert!(parse_and_validate_url("https://example.com/a\nb").is_err());
+        assert!(parse_and_validate_url("https://example.com/a\u{0007}b").is_err());
+        assert!(parse_and_validate_url("http://user@example.com/").is_err());
+        assert!(parse_and_validate_url("mailto:user@example.com").is_err());
+        assert!(parse_and_validate_url("data:text/plain,hello").is_err());
+
+        assert!(!is_local_or_private_url("not a url"));
+        assert!(!is_local_or_private_url("mailto:user@example.com"));
+        assert!(is_local_or_private_url("http://[::]/"));
+        assert!(is_local_or_private_url("http://[ff02::1]/"));
+        assert!(is_local_or_private_url("http://[fd00::1]/"));
+        assert!(is_local_or_private_url("http://[fe80::1]/"));
+        assert!(is_local_or_private_url("http://[::ffff:10.0.0.1]/"));
+        assert!(!is_local_or_private_url("http://[2001:4860:4860::8888]/"));
+        assert!(!is_local_or_private_url("https://example.com."));
+    }
+
+    #[test]
+    fn decodes_bounded_bodies_and_reports_codec_errors() {
+        assert_eq!(
+            decode_body_bounded(b"hello", "", 10).unwrap(),
+            b"hello".to_vec()
+        );
+        assert_eq!(
+            decode_body_bounded(b"hello", "identity", 10).unwrap(),
+            b"hello".to_vec()
+        );
+        let too_large = decode_body_bounded(b"hello", "", 2).unwrap_err();
+        assert_eq!(too_large.kind, ErrorKind::Invalid);
+        assert!(too_large.message.contains("网页正文大小超过限制"));
+        assert!(decode_body_bounded(b"hello", "identity", 2).is_err());
+
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(b"decoded gzip payload").unwrap();
+        let gz = gz.finish().unwrap();
+        assert_eq!(
+            decode_body_bounded(&gz, "gzip", 1024).unwrap(),
+            b"decoded gzip payload".to_vec()
+        );
+        assert_eq!(
+            decode_body_bounded(&gz, "x-gzip", 1024).unwrap(),
+            b"decoded gzip payload".to_vec()
+        );
+
+        let mut zl = flate2::write::ZlibEncoder::new(Vec::new(), Compression::default());
+        zl.write_all(b"decoded zlib payload").unwrap();
+        let zl = zl.finish().unwrap();
+        assert_eq!(
+            decode_body_bounded(&zl, "deflate", 1024).unwrap(),
+            b"decoded zlib payload".to_vec()
+        );
+
+        let bad_gzip = decode_body_bounded(b"not gzip", "gzip", 1024).unwrap_err();
+        assert_eq!(bad_gzip.kind, ErrorKind::Network);
+        assert!(bad_gzip.message.contains("解压失败"));
+
+        let unsupported = decode_body_bounded(b"data", "br", 1024).unwrap_err();
+        assert_eq!(unsupported.kind, ErrorKind::Invalid);
+        assert!(unsupported.message.contains("不支持的响应压缩格式: br"));
+    }
+
+    #[tokio::test]
+    async fn reports_redirect_location_and_http_status_errors() {
+        use futures_util::StreamExt as _;
+
+        let app = Router::new()
+            .route(
+                "/noloc",
+                get(|| async {
+                    Response::builder()
+                        .status(AxumStatus::FOUND)
+                        .body(Body::empty())
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/badloc",
+                get(|| async {
+                    Response::builder()
+                        .status(AxumStatus::FOUND)
+                        .header(header::LOCATION, "http://[::1")
+                        .body(Body::empty())
+                        .unwrap()
+                }),
+            )
+            .route("/429", get(|| async { AxumStatus::TOO_MANY_REQUESTS }))
+            .route(
+                "/500",
+                get(|| async { AxumStatus::INTERNAL_SERVER_ERROR }),
+            )
+            .route(
+                "/chunked-huge",
+                get(|| async {
+                    let chunks = vec![
+                        Ok::<_, std::io::Error>(axum::body::Bytes::from(vec![b'X'; 1024 * 1024])),
+                        Ok::<_, std::io::Error>(axum::body::Bytes::from(vec![b'Y'; 1024 * 1024])),
+                        Ok::<_, std::io::Error>(axum::body::Bytes::from(vec![b'Z'; 1024 * 1024])),
+                    ];
+                    Response::builder()
+                        .header(header::CONTENT_TYPE, "text/plain")
+                        .body(Body::from_stream(futures_util::stream::iter(chunks)))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/stream-pending",
+                get(|| async {
+                    let stream = futures_util::stream::once(async {
+                        Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"partial"))
+                    })
+                    .chain(futures_util::stream::pending());
+                    Response::builder()
+                        .header(header::CONTENT_TYPE, "text/plain")
+                        .body(Body::from_stream(stream))
+                        .unwrap()
+                }),
+            );
+        let (base, handle) = spawn_server(app).await;
+
+        let noloc = fetch_with_policy(
+            &format!("{base}/noloc"),
+            CancellationToken::new(),
+            None,
+            test_policy(),
+        )
+        .await
+        .unwrap_err();
+        assert!(noloc.message.contains("缺少 Location 头"));
+
+        let badloc = fetch_with_policy(
+            &format!("{base}/badloc"),
+            CancellationToken::new(),
+            None,
+            test_policy(),
+        )
+        .await
+        .unwrap_err();
+        assert!(badloc.message.contains("重定向目标 URL 无效"));
+
+        let rate = fetch_with_policy(
+            &format!("{base}/429"),
+            CancellationToken::new(),
+            None,
+            test_policy(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(rate.kind, ErrorKind::RateLimit);
+        assert!(rate.message.contains("429"));
+
+        let server_err = fetch_with_policy(
+            &format!("{base}/500"),
+            CancellationToken::new(),
+            None,
+            test_policy(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(server_err.kind, ErrorKind::Network);
+        assert!(server_err.message.contains("HTTP 500"));
+
+        let chunked = fetch_with_policy(
+            &format!("{base}/chunked-huge"),
+            CancellationToken::new(),
+            None,
+            test_policy(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(chunked.kind, ErrorKind::Invalid);
+        assert!(chunked.message.contains("响应大小超过限制"));
+
+        let short_policy = FetchPolicy {
+            request_timeout: Duration::from_millis(80),
+            ..FetchPolicy::default()
+        };
+        let timed_out = fetch_with_policy(
+            &format!("{base}/stream-pending"),
+            CancellationToken::new(),
+            None,
+            short_policy,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(timed_out.kind, ErrorKind::Network);
+        assert!(timed_out.message.contains("超时"));
+
+        let cancel = CancellationToken::new();
+        let cancel_token = cancel.clone();
+        let url = format!("{base}/stream-pending");
+        let task = tokio::spawn(async move {
+            fetch_with_policy(&url, cancel_token, None, test_policy()).await
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        cancel.cancel();
+        let cancelled = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("cancel during body must not hang")
+            .unwrap()
+            .unwrap_err();
+        assert!(cancelled.message.contains("网页读取已取消"));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn cross_origin_without_guard_and_guard_cancel_or_timeout() {
+        let (target_base, target_handle) = spawn_server(Router::new().route(
+            "/dest",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                    "Cross-origin target body content for redirect tests.",
+                )
+            }),
+        ))
+        .await;
+        let redirect_target = format!("{target_base}/dest");
+        let (src_base, src_handle) = spawn_server(Router::new().route(
+            "/go",
+            get(move || {
+                let loc = redirect_target.clone();
+                async move {
+                    Response::builder()
+                        .status(AxumStatus::FOUND)
+                        .header(header::LOCATION, loc)
+                        .body(Body::empty())
+                        .unwrap()
+                }
+            }),
+        ))
+        .await;
+
+        let doc = fetch_with_policy(
+            &format!("{src_base}/go"),
+            CancellationToken::new(),
+            None,
+            test_policy(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(doc.final_url, format!("{target_base}/dest"));
+
+        let pending_guard: CrossOriginGuard = Arc::new(|_from, _to| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok(())
+            })
+        });
+        let short_policy = FetchPolicy {
+            request_timeout: Duration::from_millis(80),
+            ..FetchPolicy::default()
+        };
+        let guard_timeout = fetch_with_policy(
+            &format!("{src_base}/go"),
+            CancellationToken::new(),
+            Some(pending_guard.clone()),
+            short_policy,
+        )
+        .await
+        .unwrap_err();
+        assert!(guard_timeout.message.contains("网页读取超时"));
+
+        let cancel = CancellationToken::new();
+        let cancel_token = cancel.clone();
+        let url = format!("{src_base}/go");
+        let guard_task = tokio::spawn(async move {
+            fetch_with_policy(&url, cancel_token, Some(pending_guard), test_policy()).await
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        cancel.cancel();
+        let guard_cancel = tokio::time::timeout(Duration::from_secs(2), guard_task)
+            .await
+            .expect("cancel during guard must not hang")
+            .unwrap()
+            .unwrap_err();
+        assert!(guard_cancel.message.contains("网页读取已取消"));
+
+        src_handle.abort();
+        target_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn cancel_while_waiting_for_response_headers() {
+        let app = Router::new().route(
+            "/hang",
+            get(|| async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                ([(header::CONTENT_TYPE, "text/plain")], "late")
+            }),
+        );
+        let (base, handle) = spawn_server(app).await;
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        let url = format!("{base}/hang");
+        let task = tokio::spawn(async move {
+            fetch_with_policy(&url, token, None, test_policy()).await
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        cancel.cancel();
+        let err = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("cancel during send must not hang")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Network);
+        assert!(err.message.contains("网页读取已取消"));
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn classifies_reqwest_timeout_and_transport_failures() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let holder = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                drop(stream);
+            }
+        });
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(60))
+            .build()
+            .unwrap();
+        let timeout_err = client
+            .get(format!("http://127.0.0.1:{}/", addr.port()))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(classify_reqwest_error(&timeout_err)
+            .message
+            .contains("网页请求超时"));
+        holder.abort();
+
+        let transport_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let transport_addr = transport_listener.local_addr().unwrap();
+        let transport_peer = tokio::spawn(async move {
+            if let Ok((socket, _)) = transport_listener.accept().await {
+                drop(socket);
+            }
+        });
+        let transport_err = client
+            .get(format!("http://127.0.0.1:{}/", transport_addr.port()))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(classify_reqwest_error(&transport_err)
+            .message
+            .contains("网页请求失败"));
+        transport_peer.abort();
+    }
 }

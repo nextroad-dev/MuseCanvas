@@ -991,4 +991,480 @@ mod tests {
         let proto = r#"{"schemaVersion":1,"root":{"id":"r","type":"Page","children":[{"id":"x","type":"Text","text":"ok","__proto__":{"polluted":true}}]}}"#;
         assert!(validate_composition_json(proto).unwrap_err().message.contains("__proto__"));
     }
+    fn page_with(children: Value) -> String {
+        serde_json::json!({
+            "schemaVersion": 1,
+            "root": {"id": "root", "type": "Page", "children": children}
+        })
+        .to_string()
+    }
+
+    fn bar_chart() -> Value {
+        serde_json::json!({
+            "schemaVersion": 1,
+            "kind": "bar",
+            "categories": ["A"],
+            "series": [{"name": "S", "values": [1]}]
+        })
+    }
+
+    #[test]
+    fn parse_and_top_level_validation_errors_are_reported() {
+        let mut ctx = Context::new();
+        assert!(ctx.record_points(MAX_TOTAL_POINTS + 1, "$.points").is_err());
+        assert!(validate_chart_json(&"x".repeat(MAX_ARTIFACT_SPEC_BYTES + 1)).is_err());
+        assert!(validate_chart_json("   ").unwrap_err().message.contains("cannot be empty"));
+        assert!(validate_chart_json("{not json").unwrap_err().message.contains("invalid JSON syntax"));
+        assert!(validate_chart_json("[]").unwrap_err().message.contains("expected JSON object"));
+        assert!(validate_chart_json("{}").unwrap_err().message.contains("missing required field"));
+        assert!(validate_composition_json(r#"{"schemaVersion":3,"root":{}}"#)
+            .unwrap_err()
+            .message
+            .contains("unsupported schemaVersion"));
+        assert!(validate_composition_json(r#"{"schemaVersion":"1","root":{}}"#)
+            .unwrap_err()
+            .message
+            .contains("expected non-negative integer"));
+        assert!(validate_composition_json(r#"{"schemaVersion":1,"root":[]}"#)
+            .unwrap_err()
+            .message
+            .contains("$.root: expected JSON object"));
+        assert!(validate_composition_json(r#"{"schemaVersion":1,"root":{"id":"r","type":"Section","children":[]}}"#)
+            .unwrap_err()
+            .message
+            .contains("root node must have type"));
+        assert!(validate_chart_json(r#"{"schemaVersion":1,"kind":"bar","title":null,"subtitle":null,"unit":null,"showLegend":true,"showZoom":false,"categories":["A"],"series":[{"name":"S","values":[1]}]}"#).is_ok());
+        assert!(validate_chart_json(r#"{"schemaVersion":1,"kind":"bar","extra":1,"categories":["A"],"series":[{"name":"S","values":[1]}]}"#)
+            .unwrap_err()
+            .message
+            .contains("unknown property"));
+        assert!(validate_chart_json(r#"{"schemaVersion":1,"kind":"bar","showLegend":"yes","categories":["A"],"series":[{"name":"S","values":[1]}]}"#)
+            .unwrap_err()
+            .message
+            .contains("expected boolean"));
+        assert!(validate_chart_json(r#"{"schemaVersion":1,"kind":"","categories":["A"],"series":[{"name":"S","values":[1]}]}"#)
+            .unwrap_err()
+            .message
+            .contains("string must not be empty"));
+        assert!(validate_chart_json(r#"{"schemaVersion":1,"kind":"bar","title":"a\u0000b","categories":["A"],"series":[{"name":"S","values":[1]}]}"#)
+            .unwrap_err()
+            .message
+            .contains("null byte"));
+        let long_title = "字".repeat(121);
+        let long_chart = serde_json::json!({"schemaVersion":1,"kind":"bar","title":long_title,"categories":["A"],"series":[{"name":"S","values":[1]}]});
+        assert!(validate_chart_json(&long_chart.to_string())
+            .unwrap_err()
+            .message
+            .contains("exceeds 120 characters"));
+    }
+
+    #[test]
+    fn bar_and_pie_chart_validation_covers_boundaries() {
+        let mut empty_categories = bar_chart();
+        empty_categories["categories"] = serde_json::json!([]);
+        assert!(validate_chart_json(&empty_categories.to_string())
+            .unwrap_err()
+            .message
+            .contains("must contain 1 to"));
+        let mut too_many_categories = bar_chart();
+        too_many_categories["categories"] = serde_json::json!(vec!["x"; MAX_CATEGORIES + 1]);
+        assert!(validate_chart_json(&too_many_categories.to_string()).is_err());
+        let mut bad_categories = bar_chart();
+        bad_categories["categories"] = serde_json::json!("not-array");
+        assert!(validate_chart_json(&bad_categories.to_string())
+            .unwrap_err()
+            .message
+            .contains("expected JSON array"));
+        let mut empty_series = bar_chart();
+        empty_series["series"] = serde_json::json!([]);
+        assert!(validate_chart_json(&empty_series.to_string())
+            .unwrap_err()
+            .message
+            .contains("must contain 1 to"));
+        let mut too_many_series = bar_chart();
+        too_many_series["series"] = serde_json::json!(vec![serde_json::json!({"name":"S","values":[1]}); MAX_SERIES + 1]);
+        assert!(validate_chart_json(&too_many_series.to_string()).is_err());
+        let mut bad_series_item = bar_chart();
+        bad_series_item["series"] = serde_json::json!(["oops"]);
+        assert!(validate_chart_json(&bad_series_item.to_string())
+            .unwrap_err()
+            .message
+            .contains("expected JSON object"));
+        let mut bad_values = bar_chart();
+        bad_values["series"][0]["values"] = serde_json::json!([1, 2]);
+        assert!(validate_chart_json(&bad_values.to_string())
+            .unwrap_err()
+            .message
+            .contains("expected 1 items to match categories"));
+        let mut non_numeric = bar_chart();
+        non_numeric["series"][0]["values"] = serde_json::json!(["x"]);
+        assert!(validate_chart_json(&non_numeric.to_string())
+            .unwrap_err()
+            .message
+            .contains("expected finite number"));
+        let mut null_value = bar_chart();
+        null_value["series"][0]["values"] = serde_json::json!([null]);
+        assert!(validate_chart_json(&null_value.to_string()).is_ok());
+
+        let pie = serde_json::json!({
+            "schemaVersion": 1,
+            "kind": "pie",
+            "data": [{"name": "A", "value": 1.5}]
+        });
+        validate_chart_json(&pie.to_string()).unwrap();
+        assert!(validate_chart_json(r#"{"schemaVersion":1,"kind":"pie"}"#)
+            .unwrap_err()
+            .message
+            .contains("missing required field"));
+        let mut empty_pie = pie.clone();
+        empty_pie["data"] = serde_json::json!([]);
+        assert!(validate_chart_json(&empty_pie.to_string())
+            .unwrap_err()
+            .message
+            .contains("must contain 1 to"));
+        let mut too_many_pie = pie.clone();
+        too_many_pie["data"] = serde_json::json!(vec![serde_json::json!({"name":"A","value":1}); MAX_PIE_ITEMS + 1]);
+        assert!(validate_chart_json(&too_many_pie.to_string()).is_err());
+        let mut bad_pie_item = pie.clone();
+        bad_pie_item["data"] = serde_json::json!(["x"]);
+        assert!(validate_chart_json(&bad_pie_item.to_string()).is_err());
+        let mut negative_pie = pie.clone();
+        negative_pie["data"][0]["value"] = serde_json::json!(-1);
+        assert!(validate_chart_json(&negative_pie.to_string())
+            .unwrap_err()
+            .message
+            .contains("must be >= 0"));
+        let mut bad_pie_value = pie.clone();
+        bad_pie_value["data"][0]["value"] = serde_json::json!("x");
+        assert!(validate_chart_json(&bad_pie_value.to_string()).is_err());
+    }
+
+    #[test]
+    fn scatter_radar_and_heatmap_chart_validation_covers_boundaries() {
+        let scatter = serde_json::json!({
+            "schemaVersion": 1,
+            "kind": "scatter",
+            "xAxisLabel": "X",
+            "yAxisLabel": null,
+            "series": [{"name": "S", "points": [[1.0, 2.0]]}]
+        });
+        validate_chart_json(&scatter.to_string()).unwrap();
+        assert!(validate_chart_json(r#"{"schemaVersion":1,"kind":"scatter"}"#)
+            .unwrap_err()
+            .message
+            .contains("missing required field"));
+        let mut empty_scatter_series = scatter.clone();
+        empty_scatter_series["series"] = serde_json::json!([]);
+        assert!(validate_chart_json(&empty_scatter_series.to_string())
+            .unwrap_err()
+            .message
+            .contains("must contain 1 to"));
+        let mut too_many_scatter = scatter.clone();
+        too_many_scatter["series"] = serde_json::json!(vec![serde_json::json!({"name":"S","points":[[1,2]]}); MAX_SERIES + 1]);
+        assert!(validate_chart_json(&too_many_scatter.to_string()).is_err());
+        let mut bad_series = scatter.clone();
+        bad_series["series"] = serde_json::json!(["x"]);
+        assert!(validate_chart_json(&bad_series.to_string()).is_err());
+        let mut empty_points = scatter.clone();
+        empty_points["series"][0]["points"] = serde_json::json!([]);
+        assert!(validate_chart_json(&empty_points.to_string())
+            .unwrap_err()
+            .message
+            .contains("must contain at least 1 point"));
+        let mut bad_pair = scatter.clone();
+        bad_pair["series"][0]["points"] = serde_json::json!([[1]]);
+        assert!(validate_chart_json(&bad_pair.to_string())
+            .unwrap_err()
+            .message
+            .contains("expected [x, y] coordinate pair"));
+        let mut bad_point_value = scatter.clone();
+        bad_point_value["series"][0]["points"] = serde_json::json!([["x", 1]]);
+        assert!(validate_chart_json(&bad_point_value.to_string()).is_err());
+        let mut point_not_array = scatter.clone();
+        point_not_array["series"][0]["points"] = serde_json::json!([1]);
+        assert!(validate_chart_json(&point_not_array.to_string()).is_err());
+
+        let radar = serde_json::json!({
+            "schemaVersion": 1,
+            "kind": "radar",
+            "indicators": [
+                {"name": "A", "max": 10},
+                {"name": "B", "max": 10},
+                {"name": "C", "max": 10}
+            ],
+            "series": [{"name": "S", "values": [1, 2, 3]}]
+        });
+        validate_chart_json(&radar.to_string()).unwrap();
+        assert!(validate_chart_json(r#"{"schemaVersion":1,"kind":"radar"}"#)
+            .unwrap_err()
+            .message
+            .contains("missing required field"));
+        let mut few_radar = radar.clone();
+        few_radar["indicators"] = serde_json::json!([{"name":"A","max":1}]);
+        assert!(validate_chart_json(&few_radar.to_string())
+            .unwrap_err()
+            .message
+            .contains("must contain 3 to"));
+        let mut bad_indicator = radar.clone();
+        bad_indicator["indicators"] = serde_json::json!(["x", "y", "z"]);
+        assert!(validate_chart_json(&bad_indicator.to_string()).is_err());
+        let mut zero_max = radar.clone();
+        zero_max["indicators"][0]["max"] = serde_json::json!(0);
+        assert!(validate_chart_json(&zero_max.to_string())
+            .unwrap_err()
+            .message
+            .contains("indicator max must be > 0"));
+        let mut empty_radar_series = radar.clone();
+        empty_radar_series["series"] = serde_json::json!([]);
+        assert!(validate_chart_json(&empty_radar_series.to_string())
+            .unwrap_err()
+            .message
+            .contains("must contain 1 to"));
+        let mut too_many_radar_series = radar.clone();
+        too_many_radar_series["series"] = serde_json::json!(vec![serde_json::json!({"name":"S","values":[1,2,3]}); MAX_RADAR_SERIES + 1]);
+        assert!(validate_chart_json(&too_many_radar_series.to_string()).is_err());
+        let mut bad_radar_values = radar.clone();
+        bad_radar_values["series"][0]["values"] = serde_json::json!([1, 2]);
+        assert!(validate_chart_json(&bad_radar_values.to_string())
+            .unwrap_err()
+            .message
+            .contains("expected 3 values to match indicators"));
+        let mut negative_radar = radar.clone();
+        negative_radar["series"][0]["values"] = serde_json::json!([1, -2, 3]);
+        assert!(validate_chart_json(&negative_radar.to_string())
+            .unwrap_err()
+            .message
+            .contains("radar value must be >= 0"));
+        let mut bad_radar_series_item = radar.clone();
+        bad_radar_series_item["series"] = serde_json::json!(["x"]);
+        assert!(validate_chart_json(&bad_radar_series_item.to_string()).is_err());
+
+        let heatmap = serde_json::json!({
+            "schemaVersion": 1,
+            "kind": "heatmap",
+            "xCategories": ["A", "B"],
+            "yCategories": ["C"],
+            "values": [[0, 0, 1.5], [1, 0, null]]
+        });
+        validate_chart_json(&heatmap.to_string()).unwrap();
+        assert!(validate_chart_json(r#"{"schemaVersion":1,"kind":"heatmap"}"#)
+            .unwrap_err()
+            .message
+            .contains("missing required field"));
+        let mut empty_x = heatmap.clone();
+        empty_x["xCategories"] = serde_json::json!([]);
+        assert!(validate_chart_json(&empty_x.to_string())
+            .unwrap_err()
+            .message
+            .contains("must contain 1 to"));
+        let mut too_many_x = heatmap.clone();
+        too_many_x["xCategories"] = serde_json::json!(vec!["x"; MAX_HEATMAP_AXIS + 1]);
+        assert!(validate_chart_json(&too_many_x.to_string()).is_err());
+        let mut empty_y = heatmap.clone();
+        empty_y["yCategories"] = serde_json::json!([]);
+        assert!(validate_chart_json(&empty_y.to_string())
+            .unwrap_err()
+            .message
+            .contains("must contain 1 to"));
+        let mut too_many_y = heatmap.clone();
+        too_many_y["yCategories"] = serde_json::json!(vec!["y"; MAX_HEATMAP_AXIS + 1]);
+        assert!(validate_chart_json(&too_many_y.to_string()).is_err());
+        let mut bad_triple = heatmap.clone();
+        bad_triple["values"] = serde_json::json!([[0, 0]]);
+        assert!(validate_chart_json(&bad_triple.to_string())
+            .unwrap_err()
+            .message
+            .contains("expected [xIndex, yIndex, value] triple"));
+        let mut bad_x_index = heatmap.clone();
+        bad_x_index["values"] = serde_json::json!([["x", 0, 1]]);
+        assert!(validate_chart_json(&bad_x_index.to_string())
+            .unwrap_err()
+            .message
+            .contains("expected non-negative integer"));
+        let mut bad_y_index = heatmap.clone();
+        bad_y_index["values"] = serde_json::json!([[0, -1, 1]]);
+        assert!(validate_chart_json(&bad_y_index.to_string())
+            .unwrap_err()
+            .message
+            .contains("expected non-negative integer"));
+        let mut x_oob = heatmap.clone();
+        x_oob["values"] = serde_json::json!([[5, 0, 1]]);
+        assert!(validate_chart_json(&x_oob.to_string())
+            .unwrap_err()
+            .message
+            .contains("x index out of bounds"));
+        let mut y_oob = heatmap.clone();
+        y_oob["values"] = serde_json::json!([[0, 5, 1]]);
+        assert!(validate_chart_json(&y_oob.to_string())
+            .unwrap_err()
+            .message
+            .contains("y index out of bounds"));
+        let mut bad_value = heatmap.clone();
+        bad_value["values"] = serde_json::json!([[0, 0, "x"]]);
+        assert!(validate_chart_json(&bad_value.to_string()).is_err());
+        let mut bad_triple_item = heatmap.clone();
+        bad_triple_item["values"] = serde_json::json!([1]);
+        assert!(validate_chart_json(&bad_triple_item.to_string()).is_err());
+
+        assert!(validate_chart_json(r#"{"schemaVersion":1,"kind":"bubble"}"#)
+            .unwrap_err()
+            .message
+            .contains("unsupported chart kind"));
+    }
+
+    #[test]
+    fn composition_validates_every_component_type_and_positive_value_shapes() {
+        let bar_spec = bar_chart();
+        let nodes: Vec<Value> = vec![
+            serde_json::json!({"id": "grid", "type": "Grid", "columns": 2, "gap": "md", "children": []}),
+            serde_json::json!({"id": "stack", "type": "Stack", "direction": "horizontal", "gap": "sm", "align": "center", "children": []}),
+            serde_json::json!({"id": "divider", "type": "Divider", "label": "Break"}),
+            serde_json::json!({"id": "heading", "type": "Heading", "text": "Title", "level": 3}),
+            serde_json::json!({"id": "text", "type": "Text", "text": "Body", "tone": "accent", "size": "lg"}),
+            serde_json::json!({"id": "html", "type": "Html", "content": "<p>x</p>"}),
+            serde_json::json!({"id": "chat", "type": "Chat", "title": "Ask"}),
+            serde_json::json!({"id": "snap", "type": "ChatSnapshot", "messages": [
+                {"role": "user", "text": "q"},
+                {"role": "assistant", "text": "a"}
+            ]}),
+            serde_json::json!({"id": "md", "type": "Markdown", "content": "# hi"}),
+            serde_json::json!({"id": "callout", "type": "Callout", "tone": "info", "title": "T", "text": "X", "icon": "check-circle"}),
+            serde_json::json!({"id": "quote", "type": "Quote", "text": "Q", "author": "A"}),
+            serde_json::json!({"id": "code", "type": "Code", "code": "fn main(){}", "language": "rust", "title": "main"}),
+            serde_json::json!({"id": "icon", "type": "Icon", "name": "star", "label": "星", "size": "md", "tone": "accent"}),
+            serde_json::json!({"id": "badge", "type": "Badge", "text": "New", "tone": "success", "icon": "star"}),
+            serde_json::json!({"id": "list", "type": "List", "ordered": true, "items": ["a", {"text": "b", "icon": "star", "detail": "d"}]}),
+            serde_json::json!({"id": "timeline", "type": "Timeline", "items": [
+                {"time": "09:00", "title": "Kickoff", "description": "D", "status": "done", "icon": "star"}
+            ]}),
+            serde_json::json!({"id": "steps", "type": "Steps", "items": [
+                {"title": "Step", "description": "D", "status": "done"}
+            ]}),
+            serde_json::json!({"id": "metric", "type": "Metric", "label": "MRR", "value": "10k", "unit": "元", "delta": "+1", "deltaTone": "positive", "description": "D", "icon": "star"}),
+            serde_json::json!({"id": "progress", "type": "Progress", "label": "Done", "value": 50, "max": 100, "unit": "%", "tone": "accent", "showValue": true}),
+            serde_json::json!({"id": "table", "type": "Table", "caption": "C", "columns": [
+                {"key": "a", "label": "A", "align": "left"},
+                {"key": "b", "label": "B", "align": "right"}
+            ], "rows": [
+                {"a": "x", "b": 1},
+                {"a": true, "b": null},
+                {"a": 2.5, "b": "y"}
+            ]}),
+            serde_json::json!({"id": "chart", "type": "Chart", "spec": bar_spec}),
+            serde_json::json!({"id": "svg", "type": "Svg", "content": "<svg viewBox=\"0 0 10 10\"></svg>", "title": "Vec", "height": 120}),
+        ];
+        let composition = serde_json::json!({
+            "schemaVersion": 1,
+            "root": {
+                "id": "root",
+                "type": "Page",
+                "title": "Report",
+                "subtitle": "Sub",
+                "children": [
+                    {"id": "sec", "type": "Section", "title": "S", "description": "D", "children": nodes}
+                ]
+            }
+        });
+        validate_composition_json(&composition.to_string()).unwrap();
+    }
+    #[test]
+    fn composition_rejects_invalid_component_fields_and_boundaries() {
+        let invalid_cases: Vec<(String, &str)> = vec![
+            (page_with(serde_json::json!([{"id": "bad id", "type": "Text", "text": "x"}])), "id must contain only"),
+            (page_with(serde_json::json!([
+                {"id": "dup", "type": "Text", "text": "x"},
+                {"id": "dup", "type": "Text", "text": "y"}
+            ])), "duplicate node id"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Section"}])), "missing required field"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Section", "children": "bad"}])), "expected JSON array"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Grid", "columns": 5, "children": []}])), "must be an integer between 1 and 4"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Grid", "columns": 1, "gap": "huge", "children": []}])), "must be one of"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Stack", "direction": "diagonal", "children": []}])), "must be one of"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Stack", "align": "baseline", "children": []}])), "must be one of"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Divider", "label": 5}])), "expected string"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Heading", "text": "T", "level": "1"}])), "must be 1, 2, 3, or 4"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Heading", "text": "T", "level": 5}])), "must be 1, 2, 3, or 4"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Text", "text": "T", "tone": "loud"}])), "must be one of"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Text", "text": "T", "size": "huge"}])), "must be one of"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Html", "content": ""}])), "string must not be empty"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Chat", "title": ""}])), "string must not be empty"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "ChatSnapshot"}])), "missing required field"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "ChatSnapshot", "messages": []}])), "invalid message count"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "ChatSnapshot", "messages": ["x"]}])), "expected JSON object"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "ChatSnapshot", "messages": [{"role": "system", "text": "x"}]}])), "invalid role"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "ChatSnapshot", "messages": [{"role": "user", "text": "x", "extra": 1}]}])), "unknown property"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Markdown", "content": ""}])), "string must not be empty"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Callout", "text": "X", "tone": "loud"}])), "must be one of"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Callout", "text": "X", "icon": "BadIcon"}])), "icon key must contain"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Quote", "text": "Q", "author": 1}])), "expected string"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Code", "code": "x", "language": 1}])), "expected string"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Icon", "name": "Star"}])), "icon name must contain"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Icon", "name": "star", "size": "xl"}])), "must be one of"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Badge", "text": "B", "icon": "Bad"}])), "icon key must contain"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Badge", "text": "B", "tone": "loud"}])), "must be one of"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "List"}])), "missing required field"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "List", "items": []}])), "must contain 1 to"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "List", "items": [1]}])), "expected JSON object"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "List", "items": [{"text": "x", "icon": "BAD"}]}])), "icon key must contain"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Timeline"}])), "missing required field"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Timeline", "items": []}])), "must contain 1 to"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Timeline", "items": [1]}])), "expected JSON object"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Timeline", "items": [{"time": "t", "title": "x", "status": "bad"}]}])), "must be one of"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Timeline", "items": [{"time": "t", "title": "x", "icon": "BAD"}]}])), "icon key must contain"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Steps"}])), "missing required field"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Steps", "items": []}])), "must contain 1 to 24 steps"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Steps", "items": [1]}])), "expected JSON object"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Steps", "items": [{"title": "x", "status": "bad"}]}])), "must be one of"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Metric", "label": "L", "value": "v", "deltaTone": "bad"}])), "must be one of"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Metric", "label": "L", "value": "v", "icon": "BAD"}])), "icon key must contain"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Metric", "label": "L", "value": {}}])), "expected finite number"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Progress", "label": "L", "value": -1}])), "progress value must be >= 0"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Progress", "label": "L", "value": 1, "max": 0}])), "progress max must be > 0"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Progress", "label": "L", "value": 1, "tone": "bad"}])), "must be one of"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Table"}])), "missing required field"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Table", "columns": [], "rows": []}])), "must contain 1 to"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Table", "columns": ["x"], "rows": []}])), "expected JSON object"),
+
+            (page_with(serde_json::json!([{"id": "n1", "type": "Table", "columns": [{"key": "__proto__", "label": "A"}], "rows": []}])), "forbidden column key"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Table", "columns": [{"key": "a", "label": "A"}, {"key": "a", "label": "B"}], "rows": []}])), "duplicate column key"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Table", "columns": [{"key": "a", "label": "A", "align": "justify"}], "rows": []}])), "must be one of"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Table", "columns": [{"key": "a", "label": "A"}], "rows": [{"b": 1}]}])), "unknown column key"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Table", "columns": [{"key": "a", "label": "A"}], "rows": [{"__proto__": 1}]}])), "forbidden key"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Table", "columns": [{"key": "a", "label": "A"}], "rows": [{"a": [1]}]}])), "cell must be string"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Chart", "spec": {"schemaVersion": 1, "kind": "bubble"}}])), "unsupported chart kind"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Svg", "content": "<div>x</div>"}])), "expected <svg> root element"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Svg", "content": "<svg></svg>", "height": 10}])), "height must be between 40 and 1600"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Svg", "content": "<svg></svg>", "height": "tall"}])), "expected finite number"),
+            (page_with(serde_json::json!([{"id": "n1", "type": "Unknown"}])), "unsupported component type"),
+        ];
+        for (doc, needle) in invalid_cases {
+            let err = validate_composition_json(&doc).unwrap_err();
+            assert!(
+                err.message.contains(needle),
+                "expected message to contain {needle:?}, got {}",
+                err.message
+            );
+        }
+        // Row and column count upper bounds.
+        let columns: Vec<Value> = (0..(MAX_TABLE_COLS + 1))
+            .map(|i| serde_json::json!({"key": format!("c{i}"), "label": "C"}))
+            .collect();
+        let too_many_cols = page_with(serde_json::json!([{"id": "t", "type": "Table", "columns": columns, "rows": []}]));
+        assert!(validate_composition_json(&too_many_cols).is_err());
+        let rows: Vec<Value> = (0..(MAX_TABLE_ROWS + 1)).map(|_| serde_json::json!({"a": "x"})).collect();
+        let too_many_rows = page_with(serde_json::json!([{"id": "t", "type": "Table", "columns": [{"key": "a", "label": "A"}], "rows": rows}]));
+        assert!(validate_composition_json(&too_many_rows).unwrap_err().message.contains("must contain at most 500 rows"));
+        let long_cell = page_with(serde_json::json!([{"id": "t", "type": "Table", "columns": [{"key": "a", "label": "A"}], "rows": [{"a": "字".repeat(501)}]}]));
+        assert!(validate_composition_json(&long_cell).unwrap_err().message.contains("cell exceeds 500"));
+        // SVG byte-size cap with fewer characters.
+        let big_svg = format!("<svg>{}</svg>", "界".repeat(180_000));
+        let huge_svg = page_with(serde_json::json!([{"id": "s", "type": "Svg", "content": big_svg}]));
+        assert!(validate_composition_json(&huge_svg).unwrap_err().message.contains("SVG exceeds 512 KiB"));
+        // Snapshot row upper bound.
+        let messages: Vec<Value> = (0..101).map(|_| serde_json::json!({"role": "user", "text": "x"})).collect();
+        let too_many_messages = page_with(serde_json::json!([{"id": "s", "type": "ChatSnapshot", "messages": messages}]));
+        assert!(validate_composition_json(&too_many_messages).unwrap_err().message.contains("invalid message count"));
+        let too_many_list = page_with(serde_json::json!([{"id": "l", "type": "List", "items": vec!["x"; MAX_LIST_ITEMS + 1]}]));
+        assert!(validate_composition_json(&too_many_list).is_err());
+    }
 }

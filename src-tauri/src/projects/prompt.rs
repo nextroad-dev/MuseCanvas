@@ -269,4 +269,74 @@ mod tests {
         assert_eq!(res.project_instruction_revision, None);
         assert!(!res.overrode_project_instructions);
     }
+
+    #[test]
+    fn blank_builtin_rules_and_style_blocks_are_omitted_from_composition() {
+        assert_eq!(
+            attach_builtin_rules(Some("   ".to_owned()), &[" ", "RULE"]).as_deref(),
+            Some("RULE")
+        );
+        assert_eq!(attach_builtin_rules(None, &[" ", ""]), None);
+        assert_eq!(
+            attach_builtin_rules(Some("USER".to_owned()), &[]).as_deref(),
+            Some("USER")
+        );
+
+        let p = proj(5, "PROJECT");
+        let inherit = compose_user_instructions_with_style(
+            Some("  GLOBAL STYLE  "),
+            "GLOBAL",
+            Some("   "),
+            Some(&p),
+            SystemPromptMode::Inherit,
+            Some("ignored"),
+        );
+        assert_eq!(
+            inherit.text.as_deref(),
+            Some("  GLOBAL STYLE  \n\nGLOBAL\n\nPROJECT")
+        );
+        assert_eq!(inherit.project_instruction_revision_id.as_deref(), Some("rev-5"));
+        assert!(!inherit.overrode_project_instructions);
+
+        let append = compose_user_instructions_with_style(
+            None,
+            "GLOBAL",
+            Some("PROJECT STYLE"),
+            Some(&p),
+            SystemPromptMode::Append,
+            Some("CONV"),
+        );
+        assert_eq!(
+            append.text.as_deref(),
+            Some("GLOBAL\n\nPROJECT STYLE\n\nPROJECT\n\nCONV")
+        );
+
+        let replace = compose_user_instructions_with_style(
+            Some("GS"),
+            "GLOBAL",
+            Some("PS"),
+            Some(&p),
+            SystemPromptMode::Replace,
+            None,
+        );
+        assert_eq!(replace.text, None);
+        assert!(replace.overrode_project_instructions);
+
+        let empty = compose_user_instructions_with_style(
+            Some("GS"),
+            "GLOBAL",
+            Some("PS"),
+            None,
+            SystemPromptMode::Empty,
+            Some("CONV"),
+        );
+        assert_eq!(empty.text, None);
+        assert!(!empty.overrode_project_instructions);
+
+        assert_eq!(
+            project_ref_if_active(None, Some("ghost")),
+            (None, None)
+        );
+        assert_eq!(project_ref_if_active(Some(&p), None), (None, None));
+    }
 }

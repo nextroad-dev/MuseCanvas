@@ -380,4 +380,152 @@ mod tests {
         assert_eq!(api_models.len(), 1);
         assert_eq!(api_models[0].remote_id, "gpt-5.1-codex-mini");
     }
+
+    fn spawn_raw_server(response: Vec<u8>) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+            }
+        });
+        format!("http://{addr}/")
+    }
+
+    fn client() -> reqwest::Client {
+        reqwest::Client::builder().no_proxy().build().unwrap()
+    }
+
+    #[test]
+    fn error_message_handles_string_missing_message_and_non_object() {
+        assert_eq!(error_message(&serde_json::json!("plain error")), "plain error");
+        assert_eq!(
+            error_message(&serde_json::json!({"code": 42})),
+            "{\"code\":42}"
+        );
+        assert_eq!(error_message(&serde_json::json!(42)), "42");
+    }
+
+    #[test]
+    fn parse_remote_models_errors_and_edge_cases() {
+        let err = parse_remote_models(&serde_json::json!({"object": "list"})).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Provider);
+        assert!(err.message.contains("no `data` or `models` array"));
+
+        let payload = serde_json::json!({
+            "models": [
+                {"display_name": "no identifier"},
+                {"id": "dup", "display_name": "First"},
+                {"id": "dup", "display_name": "Second"},
+                {"id": "embedding-1", "context_window": 0, "max_output_tokens": 10},
+                {"id": "ctx-model", "context_window": 1000, "max_input_tokens": 1000, "max_output_tokens": 2000},
+                {"id": "ctx-model-2", "context_window": 1000, "max_input_tokens": 5000, "max_output_tokens": 500},
+                {"id": "bad-levels", "supported_reasoning_levels": [123, null, {"effort": 7}, {"effort": "high"}, "high"]}
+            ]
+        });
+        let models = parse_remote_models(&payload).unwrap();
+        let ids: Vec<_> = models.iter().map(|m| m.remote_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["dup", "embedding-1", "ctx-model", "ctx-model-2", "bad-levels"]
+        );
+        assert_eq!(models[1].context_tokens, None);
+        assert_eq!(models[1].max_output_tokens, Some(10));
+        assert_eq!(models[1].is_chat_model, Some(false));
+        assert_eq!(models[2].max_input_tokens, Some(1000));
+        assert_eq!(models[2].max_output_tokens, None);
+        assert_eq!(models[3].max_input_tokens, None);
+        assert_eq!(models[3].max_output_tokens, Some(500));
+        assert_eq!(models[4].reasoning_levels, vec!["high"]);
+    }
+
+    #[test]
+    fn bad_chunk_reports_malformed_event_with_truncation() {
+        let err = serde_json::from_str::<Value>("{bad").unwrap_err();
+        let long = "x".repeat(400);
+        let mapped = bad_chunk(&err, &long);
+        assert_eq!(mapped.kind, ErrorKind::Provider);
+        assert!(mapped.message.starts_with("malformed stream event:"));
+        assert!(mapped.message.ends_with('…'));
+    }
+
+    #[tokio::test]
+    async fn network_error_classifies_builder_connect_timeout_and_other_failures() {
+        // Builder error from an invalid URL.
+        let err = client()
+            .get("http://[::1")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(err.is_builder());
+        let mapped = network_error(&err);
+        assert_eq!(mapped.kind, ErrorKind::Invalid);
+        assert!(mapped.message.starts_with("invalid request:"));
+
+        // Connection refused (connect classification).
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let err = client()
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .unwrap_err();
+        let mapped = network_error(&err);
+        assert_eq!(mapped.kind, ErrorKind::Network);
+        if err.is_connect() {
+            assert!(mapped.message.starts_with("connection failed:"));
+        }
+
+        // Timeout classification against a silent local listener.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                std::thread::sleep(std::time::Duration::from_millis(800));
+            }
+        });
+        let quick = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_millis(40))
+            .build()
+            .unwrap();
+        let err = quick
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(err.is_timeout());
+        let mapped = network_error(&err);
+        assert_eq!(mapped.kind, ErrorKind::Network);
+        assert!(mapped.message.starts_with("request timed out:"));
+
+        // Other transport failure (truncated body).
+        let url = spawn_raw_server(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\nConnection: close\r\n\r\nabc".to_vec(),
+        );
+        let resp = client().get(url).send().await.unwrap();
+        let err = resp.text().await.unwrap_err();
+        assert!(!err.is_builder());
+        assert!(!err.is_timeout());
+        assert!(!err.is_connect());
+        let mapped = network_error(&err);
+        assert_eq!(mapped.kind, ErrorKind::Network);
+        assert!(mapped.message.starts_with("network error:"));
+    }
+
+    #[tokio::test]
+    async fn get_json_reports_invalid_json_body() {
+        let url = spawn_raw_server(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot json!"
+                .to_vec(),
+        );
+        let err = get_json(client().get(url)).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Provider);
+        assert!(err.message.starts_with("invalid JSON response:"));
+    }
 }

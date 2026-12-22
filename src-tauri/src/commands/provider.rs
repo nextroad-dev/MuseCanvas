@@ -277,9 +277,27 @@ async fn fetch_models(state: &AppState, id: &str) -> AppResult<Vec<RemoteModel>>
 
 #[tauri::command]
 pub fn model_list(state: State<'_, AppState>, provider_id: String) -> AppResult<Vec<Model>> {
-    let conn = lock_db(&state)?;
-    repo::provider::get(&conn, &provider_id)?;
-    repo::model::list_for_provider(&conn, &provider_id)
+    model_list_impl(&state, &provider_id)
+}
+
+fn model_list_impl(state: &AppState, provider_id: &str) -> AppResult<Vec<Model>> {
+    let conn = lock_db(state)?;
+    repo::provider::get(&conn, provider_id)?;
+    repo::model::list_for_provider(&conn, provider_id)
+}
+
+fn model_add_impl(
+    state: &AppState,
+    provider_id: &str,
+    remote_id: &str,
+    name: Option<&str>,
+) -> AppResult<Model> {
+    repo::model::add(
+        &*lock_db(state)?,
+        provider_id,
+        remote_id,
+        name.unwrap_or(""),
+    )
 }
 
 /// `name` defaults to `remote_id`.
@@ -290,12 +308,7 @@ pub fn model_add(
     remote_id: String,
     name: Option<String>,
 ) -> AppResult<Model> {
-    repo::model::add(
-        &*lock_db(&state)?,
-        &provider_id,
-        &remote_id,
-        name.as_deref().unwrap_or(""),
-    )
+    model_add_impl(&state, &provider_id, &remote_id, name.as_deref())
 }
 
 #[tauri::command]
@@ -322,11 +335,28 @@ fn capabilities_for(state: &AppState, model_id: &str) -> AppResult<ModelCapabili
     provider::capabilities::for_model_with_caches(&conn, &state.model_meta_cache, model_id)
 }
 
+fn catalog_status_impl(state: &AppState) -> AppResult<CapabilityCatalogStatus> {
+    let conn = lock_db(state)?;
+    provider::catalog::catalog_status(&conn, provider::catalog::CATALOG_SOURCE_MODELS_DEV)
+}
+
 #[tauri::command]
 pub fn capability_catalog_status(
     state: State<'_, AppState>,
 ) -> AppResult<CapabilityCatalogStatus> {
-    let conn = lock_db(&state)?;
+    catalog_status_impl(&state)
+}
+
+fn sync_catalog_entries(
+    state: &AppState,
+    entries: &[provider::catalog::CatalogModelEntry],
+) -> AppResult<CapabilityCatalogStatus> {
+    let conn = lock_db(state)?;
+    provider::catalog::replace_catalog(
+        &conn,
+        provider::catalog::CATALOG_SOURCE_MODELS_DEV,
+        entries,
+    )?;
     provider::catalog::catalog_status(&conn, provider::catalog::CATALOG_SOURCE_MODELS_DEV)
 }
 
@@ -335,13 +365,7 @@ pub async fn capability_catalog_sync(
     state: State<'_, AppState>,
 ) -> AppResult<CapabilityCatalogStatus> {
     let entries = provider::catalog::fetch_models_dev(&state.http).await?;
-    let conn = lock_db(&state)?;
-    provider::catalog::replace_catalog(
-        &conn,
-        provider::catalog::CATALOG_SOURCE_MODELS_DEV,
-        &entries,
-    )?;
-    provider::catalog::catalog_status(&conn, provider::catalog::CATALOG_SOURCE_MODELS_DEV)
+    sync_catalog_entries(&state, &entries)
 }
 
 #[tauri::command]
@@ -399,36 +423,10 @@ async fn probe_model(
     };
     let started = std::time::Instant::now();
     let check = async {
-        let mut stream = adapter
+        let stream = adapter
             .stream(request, tokio_util::sync::CancellationToken::new())
             .await?;
-        let mut response_text_observed = false;
-        let mut output_bytes = 0usize;
-        while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
-            match chunk? {
-                crate::provider::StreamChunk::Delta(text) => {
-                    response_text_observed |= !text.trim().is_empty();
-                    output_bytes = output_bytes.saturating_add(text.len());
-                    if output_bytes > 4096 {
-                        return Err(AppError::new(
-                            crate::contract::ErrorKind::Provider,
-                            "capability probe response exceeded 4 KiB",
-                        ));
-                    }
-                }
-                crate::provider::StreamChunk::ReasoningDelta(_)
-                | crate::provider::StreamChunk::ToolCallStart { .. }
-                | crate::provider::StreamChunk::Usage(_) => {}
-                crate::provider::StreamChunk::ToolCall(_) => {
-                    return Err(AppError::new(
-                        crate::contract::ErrorKind::Provider,
-                        "tool-free capability probe unexpectedly returned a tool call",
-                    ));
-                }
-                crate::provider::StreamChunk::TurnComplete(_) => {}
-            }
-        }
-        Ok::<bool, AppError>(response_text_observed)
+        consume_probe_stream(stream).await
     };
     let response_text_observed = tokio::time::timeout(std::time::Duration::from_secs(20), check)
         .await
@@ -446,6 +444,41 @@ async fn probe_model(
     })
 }
 
+async fn consume_probe_stream(
+    mut stream: futures_util::stream::BoxStream<
+        'static,
+        AppResult<crate::provider::StreamChunk>,
+    >,
+) -> AppResult<bool> {
+    let mut response_text_observed = false;
+    let mut output_bytes = 0usize;
+    while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+        match chunk? {
+            crate::provider::StreamChunk::Delta(text) => {
+                response_text_observed |= !text.trim().is_empty();
+                output_bytes = output_bytes.saturating_add(text.len());
+                if output_bytes > 4096 {
+                    return Err(AppError::new(
+                        crate::contract::ErrorKind::Provider,
+                        "capability probe response exceeded 4 KiB",
+                    ));
+                }
+            }
+            crate::provider::StreamChunk::ReasoningDelta(_)
+            | crate::provider::StreamChunk::ToolCallStart { .. }
+            | crate::provider::StreamChunk::Usage(_) => {}
+            crate::provider::StreamChunk::ToolCall(_) => {
+                return Err(AppError::new(
+                    crate::contract::ErrorKind::Provider,
+                    "tool-free capability probe unexpectedly returned a tool call",
+                ));
+            }
+            crate::provider::StreamChunk::TurnComplete(_) => {}
+        }
+    }
+    Ok(response_text_observed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -454,6 +487,7 @@ mod tests {
     };
     use axum::extract::State as AxumState;
     use axum::http::header::CONTENT_TYPE;
+    use axum::http::StatusCode;
     use axum::response::IntoResponse;
     use axum::routing::post;
     use axum::{Json, Router};
@@ -1372,5 +1406,223 @@ mod tests {
         assert_eq!(ev_count, 0, "backup restore must scrub legacy model_capability_evidence rows");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[derive(Default)]
+    struct FailingStore {
+        inner: InMemoryCredentialStore,
+        fail_set: bool,
+    }
+
+    impl CredentialStore for FailingStore {
+        fn set(&self, provider_id: &str, secret: &str) -> AppResult<()> {
+            if self.fail_set {
+                return Err(AppError::internal("store set failed"));
+            }
+            self.inner.set(provider_id, secret)
+        }
+        fn get(&self, provider_id: &str) -> AppResult<Option<String>> {
+            self.inner.get(provider_id)
+        }
+        fn delete(&self, provider_id: &str) -> AppResult<()> {
+            self.inner.delete(provider_id)
+        }
+    }
+
+    #[test]
+    fn create_rolls_back_when_credential_store_fails() {
+        let store = Arc::new(FailingStore {
+            fail_set: true,
+            ..Default::default()
+        });
+        let state = AppState::new(repo::test_conn(), store);
+        let mut input = repo::provider::sample("Failing");
+        input.api_key = Some("sk-secret".into());
+        assert_eq!(create(&state, input).unwrap_err().kind, ErrorKind::Internal);
+        assert!(list(&state).unwrap().is_empty());
+        assert!(repo::provider::list(&*lock_db(&state).unwrap())
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn model_list_add_delete_sync_status_and_catalog_helpers() {
+        let (state, _) = state();
+        let provider = create(&state, repo::provider::sample("Local")).unwrap();
+        assert!(model_list_impl(&state, &provider.id).unwrap().is_empty());
+        assert_eq!(
+            model_list_impl(&state, "missing").unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+
+        let unnamed = model_add_impl(&state, &provider.id, "remote-1", None).unwrap();
+        assert_eq!(unnamed.name, "remote-1");
+        let named = model_add_impl(&state, &provider.id, "remote-2", Some("Named")).unwrap();
+        assert_eq!(named.name, "Named");
+        assert_eq!(model_list_impl(&state, &provider.id).unwrap().len(), 2);
+        assert!(capabilities_for(&state, &named.id).is_ok());
+
+        let status = sync_status(&state, &provider.id).unwrap();
+        assert!(status.last_attempt_at.is_none());
+        assert_eq!(
+            sync_status(&state, "missing").unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+
+        delete_model(&state, &unnamed.id).unwrap();
+        assert_eq!(model_list_impl(&state, &provider.id).unwrap().len(), 1);
+        assert_eq!(
+            delete_model(&state, "missing").unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+
+        let before = catalog_status_impl(&state).unwrap();
+        assert_eq!(before.entry_count, 0);
+        let entry = provider::catalog::CatalogModelEntry {
+            catalog_source: provider::catalog::CATALOG_SOURCE_MODELS_DEV.into(),
+            provider_key: "openai".into(),
+            model_id: "gpt-test".into(),
+            normalized_id: "gpt-test".into(),
+            display_name: Some("GPT Test".into()),
+            tool_call: Some(true),
+            vision: Some(false),
+            reasoning: Some(true),
+            temperature: Some(true),
+            context_tokens: Some(128_000),
+            max_input_tokens: None,
+            max_output_tokens: Some(8192),
+            fetched_at: 123,
+        };
+        let synced = sync_catalog_entries(&state, std::slice::from_ref(&entry)).unwrap();
+        assert_eq!(synced.entry_count, 1);
+        assert_eq!(catalog_status_impl(&state).unwrap().entry_count, 1);
+    }
+
+    #[tokio::test]
+    async fn fetch_models_success_and_failure_record_sync_status() {
+        let app = Router::new()
+            .route(
+                "/ok/v1/models",
+                axum::routing::get(|| async {
+                    Json(serde_json::json!({
+                        "data": [ { "id": "m-ok", "name": "Model OK", "context_length": 8192 } ]
+                    }))
+                }),
+            )
+            .route(
+                "/bad/v1/models",
+                axum::routing::get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+
+        let (state, _) = state();
+        let mut ok_input = repo::provider::sample("OK");
+        ok_input.base_url = format!("{base}/ok/v1");
+        ok_input.api_key = Some("sk-ok".into());
+        let ok_provider = create(&state, ok_input).unwrap();
+        let models = fetch_models(&state, &ok_provider.id).await.unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].remote_id, "m-ok");
+        assert_eq!(sync_status(&state, &ok_provider.id).unwrap().last_error, None);
+
+        let mut bad_input = repo::provider::sample("Bad");
+        bad_input.base_url = format!("{base}/bad/v1");
+        bad_input.api_key = Some("sk-bad".into());
+        let bad_provider = create(&state, bad_input).unwrap();
+        assert!(fetch_models(&state, &bad_provider.id).await.is_err());
+        let failed = sync_status(&state, &bad_provider.id).unwrap();
+        assert!(failed.last_error.is_some());
+        server.abort();
+    }
+
+    #[test]
+    fn codex_provider_config_reads_account_meta_and_stored_token() {
+        let (state, creds) = state();
+        let oauth = create(
+            &state,
+            NewProvider {
+                name: "Codex".into(),
+                protocol: Protocol::OpenAiResponses,
+                base_url: "https://chatgpt.com/backend-api/codex".into(),
+                preset_id: Some("openai-codex".into()),
+                api_key: None,
+                auth_mode: Some(AuthMode::CodexOAuth),
+            },
+        )
+        .unwrap();
+        {
+            let conn = lock_db(&state).unwrap();
+            repo::provider::set_account_meta(
+                &conn,
+                &oauth.id,
+                Some(&crate::contract::AccountMeta {
+                    email: Some("a@b.com".into()),
+                    plan_type: Some("plus".into()),
+                    account_id: Some("acct_1".into()),
+                    expires_at: None,
+                }),
+            )
+            .unwrap();
+        }
+        creds
+            .set(&codex::codex_access_key(&oauth.id), "access-token")
+            .unwrap();
+        let cfg = provider_config(&state, &oauth.id).unwrap();
+        assert_eq!(cfg.api_key, "access-token");
+        assert_eq!(cfg.account_id.as_deref(), Some("acct_1"));
+        assert_eq!(cfg.auth_mode, AuthMode::CodexOAuth);
+        // OAuth providers with no stored token still report has_key false/true correctly.
+        let listed = list(&state).unwrap();
+        assert!(listed[0].has_key);
+    }
+
+    #[tokio::test]
+    async fn consume_probe_stream_handles_chunks_errors_and_size_cap() {
+        use crate::provider::{StreamChunk, ToolCall, TurnFinishReason};
+        let stream_of = |chunks: Vec<AppResult<StreamChunk>>| {
+            Box::pin(futures_util::stream::iter(chunks))
+        };
+        assert!(!consume_probe_stream(stream_of(vec![])).await.unwrap());
+        assert!(!consume_probe_stream(stream_of(vec![
+            Ok(StreamChunk::Delta("  ".into())),
+            Ok(StreamChunk::ReasoningDelta("thinking".into())),
+            Ok(StreamChunk::ToolCallStart {
+                id: "1".into(),
+                name: "n".into(),
+            }),
+            Ok(StreamChunk::Usage(Default::default())),
+            Ok(StreamChunk::TurnComplete(TurnFinishReason::Stop)),
+        ]))
+        .await
+        .unwrap());
+        assert!(consume_probe_stream(stream_of(vec![Ok(StreamChunk::Delta("OK".into()))]))
+            .await
+            .unwrap());
+        let err = consume_probe_stream(stream_of(vec![Ok(StreamChunk::Delta("x".repeat(4097)))]))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Provider);
+        let tool_err = consume_probe_stream(stream_of(vec![Ok(StreamChunk::ToolCall(
+            ToolCall {
+                id: "1".into(),
+                name: "n".into(),
+                arguments: "{}".into(),
+            },
+        ))]))
+        .await
+        .unwrap_err();
+        assert_eq!(tool_err.kind, ErrorKind::Provider);
+        let stream_err = consume_probe_stream(stream_of(vec![Err(AppError::new(
+            ErrorKind::Network,
+            "broken",
+        ))]))
+        .await
+        .unwrap_err();
+        assert_eq!(stream_err.kind, ErrorKind::Network);
     }
 }

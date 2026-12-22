@@ -921,3 +921,35 @@
 10. **Q02R2-10（消除 Mock 假绿与 Rust 仅查表/死代码测试，校正 `result.md` 证据映射）**
     - **现状**：32/43 份前端故事测试仅测 `createMockApi()`（且 `mock-workspace-082.ts` 与 Rust 校验/契约漂移），15+ 处 Rust 故事测试仅查表存在性或测死函数，且 `result.md` 误列不存在的 `commands::workspace_c::c03::*`。
     - **修复条件**：为本轮全部 P0/P1 缺陷先编写可复现失败的真实行为测试（Rust 直测命令/事务/SQL/HTTP 回环，前端直测真实组件/Store/Helper 契约），严禁 `mock-workspace-082.ts` 放行 Rust 拒绝的非法结构；复跑全量门禁、浏览器与隔离原生实测后再次提交独立 Neon 复审。
+
+---
+
+### 四、第 3 轮 Neon 修复与实证（Q02R2-01 至 Q02R2-10）
+
+- **工作树与分支**：`D:\Project\MuseCanvas-worktrees\kettu-musecanvas-codex-g-4e2641b9`，分支 `kettu/musecanvas-codex-google-antigravity`；未启用 WSL，未修改主目录 `D:\Project\MuseCanvas`，未推送/未开 PR。
+- **本轮提交链**：
+  - `452e4f8` — Q02R2-01..04（F06 离线/审计/禁重定向/取消在途；B07 临时会话内存流式与 JSON Bearer 脱敏；C02 rect/_lockedNodeIds 与锁子树；C03 真实列名/单事务 accept/UI 刷新；C04 setAttr 替换与隔离脚本/on* 防护；A05 trusted wrapper 无 sanitize 分片捕获与后端 PNG tiles；A06/E06 PDF 支持 Composition/Slides/Html/Markdown + PPTX OOXML 必填部件；E02 对比/能力/变换修正）。
+  - `33c32bf` — Q02R2-05/09（A02 命名/标星刷新；A03 分支真实源码与事务清文件；A08 统一命令 ID/重绑/IME 守卫/冲突检测；A09 favorites 过滤/收藏命令；A10 批量导出 path_guard + 绝对目录 + deleted_at 过滤 + UI 移动/标签/稳定 requestId）。
+  - `1531ef0` — Q02R2-06/07（B03 7 类 @ 引用/隐私/跨项目过滤/真实摘录与 message_id；D01 429 前缓冲与按任务路由回退/模型更新；D02 异步可取消比较/真实综合/DB 分支；D03 恢复与重试/跳过步骤；D04 双快照冲突与定位/真实 snapshotIds；D05 DNS 解析 SSRF 校验与真实 bindingId）。
+  - `1ed5ad9` — Q02R2-08/09 主体（F07 ArtifactType::Custom + 声明式注册/渲染；F02 全受影响祖先边更新 + 真实新版本产物；F03 真实 data_dir/参数化步骤/断点续跑；F04 清理引用与保留可恢复校验；F05 补齐 `message_mentions`/`project_brands`/`artifact_dependencies`/`project_instruction_revisions`/标签/上下文/摘要/批注/收藏/落盘文件延迟提交；F08 密钥保留/配对派生/selected_versions/私有品牌资产排除/拉取建新对象/撤权清理；E02/E03/E04/E05 图表绑定/受控单元格/负数与 XLSX 转义/单页重做哈希）。
+  - `ec61b81` — Q02R2-08/09/10 收尾（A04 ManagedHtmlArtifactPreview 独立主题真实注入/重建 iframe；A11 `c.deleted_at IS NULL` + restore 重建索引 + 彻底删除刷新回收站；B01 真实并排次栏 ArtifactRenderer + 窄屏纵向降级；B02 完整分支路径遍历与续聊隔离/切换原回复/取消 requestId/OAuth 刷新/UI 刷新；B04 项目 scope 隔离/Composition v1 合法应用/输入净化/`project_brand_save` 归属校验与 ref_count；B05 模板列表切换与完整编辑器/空格占位符/JSON 转义/重复撞名唯一副本；B06 `trim_context` 强制保留固定项并在固定超预算时报错阻断/UI 消息与附件固定排除入口；C01 根 Page 框选排除/`md`→`base`/锁定校验/真实资源嵌入/v2 连续补丁；E03 受控单元格/筛选/XLSX 选择导入；E05 真实主题切换 UI；F01 选区写入新会话草稿；F08 拉取对象 source 修复为合法 `agent`；mock F07 key/白名单与 sync 端点对齐）。
+- **真实行为测试补充（本轮缺陷定向）**：
+  - Rust：`q02r2_08_f07_custom_type_create_read_list_and_export_raw`、`q02r2_08_f02_diamond_dependencies_update_all_downstream_versions_and_mark_unselected_stale`、`q02r2_08_f05_transfer_roundtrips_mentions_brand_dependencies_instructions_tags_context_and_annotations`、`q02r2_08_f08_sync_envelopes_respect_selected_versions_assets_board_and_pull_materializes_new_artifact`、`q02r2_08_e04_chart_binding_stale_and_recompute_from_real_dataset_versions_and_range`、`q02r2_08_e03_negative_numbers_xml_escape_and_real_xlsx_coordinates`、`q02r2_09_c01_visual_patch_*`、`q02r2_09_c03_region_annotations_*`、`q02r2_09_b02_filter_*`、`q02r2_09_b04_brand_save_*`、`q02r2_09_b05_render_*`、`q02r2_09_b06_*`、`q02r2_09_e05_theme_change_*`、`q02r2_09_f04_cleanup_protects_*`、`q02r2_09_a11_trashed_conversation_*`；并新增 `ws5` 桌面守卫真实事件行为测试、A04 `resolveManagedPreviewSources`、B04 `buildBrandAppliedContent` 注入/Composition v1、C01 根 Page 框选排除、F07 非法 key/白名单测试。
+  - 既有历史故事测试仍有部分以 `createMockApi` 作为 API 入口作为辅助回归；本轮所有 P0/P1 缺陷均已由真实 Rust 命令/事务/SQL/HTTP 回环或前端 helper 行为测试覆盖；`mock-workspace-082.ts` 已对齐 F07 key/白名单/sync 端点与移除 invalid bypass。
+- **门禁与实测证据（本轮重跑）**：
+  - `bun run typecheck` → exit `0`（`tsc` 0 errors）。
+  - `bun run check:tokens` → exit `0`（134 files scanned, 193 tokens loaded）。
+  - `bun run build` → exit `0`（Vite built in 1.51s，仅既有 chunk size warning）。
+  - `bun test` → exit `0`：**494 pass / 0 fail**（含 5 份 story/守卫修订）。
+  - `cd src-tauri && cargo check --tests` → exit `0`，0 errors / 0 warnings。
+  - `cd src-tauri && cargo build` → exit `0`。
+  - `cd src-tauri && cargo test -- --test-threads=1` → exit `0`：**582 passed / 0 failed / 1 ignored**（lib）+ 4 mcp_client + 2 updater_signature + 4 upgrade_backup_rollback + 3 ws5_rollback_retention；新增定向用例全部通过。
+  - 隔离原生冒烟：`MUSECANVAS_DATA_DIR=<临时目录> src-tauri/target/debug/musecanvas.exe` → `ALIVE=True DB_EXISTS=True`，`PRAGMA user_version=30`、`integrity_check=ok`、`foreign_key_check=[]`、64 张表；进程与临时目录已清理。
+  - Kettu 浏览器：`bun run dev -- --port 1438 --host 127.0.0.1` + `browser_navigate http://127.0.0.1:1438/?seed` → HTTP `200`，标题 `MuseCanvas`；快照确认新会话/模型发送禁用、侧栏回收站与仅收藏消息筛选项、智能筛选项目下拉、上下文/并行比较/证据核查/截图/@引用/分支重答/脱敏预览入口均渲染；验证后已停止 Vite 并关闭监听端口。当前会话可用浏览器工具仅暴露 `browser_navigate`，未执行更深点击输入交互。
+- **仍保留未验证 / 未完全消除项（不虚报）**：
+  1. `VA12`：物理外接双显示器热插拔、跨应用物理 OS 快捷键唤醒最小化主窗口未在真机手工实测。
+  2. macOS 专属路径（WKWebView 分片捕获、Apple Keychain、Cmd 映射与 macOS 全局热键）受 Windows 宿主限制未验证。
+  3. 真实外部生产模型/OAuth/远端同步服务端未连接（遵守不外发真实数据原则；HTTP 回环与本地加密/签名测试已覆盖）。
+  4. Microsoft PowerPoint / Excel 桌面端实开回读 `.pptx` / `.xlsx` 未执行（结构与 ZIP/XML 断言、Rust 导入回读测试已覆盖）。
+  5. Q02R2-10 残留：历史 43 故事测试中仍有部分以 `createMockApi` 为入口（作为辅助回归保留）；若独立复审要求逐步替换全部历史 mock 入口，可继续迁移为前端组件/Store/Helper 或运行中 Tauri 集成测试。
+

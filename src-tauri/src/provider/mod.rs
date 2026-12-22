@@ -10,6 +10,7 @@ pub mod capabilities;
 pub mod catalog;
 pub mod gemini;
 mod http;
+pub mod image;
 pub mod openai_chat;
 pub mod openai_responses;
 mod sse;

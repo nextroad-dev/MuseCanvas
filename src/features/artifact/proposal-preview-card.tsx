@@ -11,7 +11,11 @@ import { CheckIcon, WarningCircleIcon, XIcon } from '@/components/icons/muse'
 import { buttonClass } from '@/components/ui/button'
 import { SegmentedControl } from '@/components/ui/segmented-control'
 import { iconSize } from '@/components/ui/size'
-import type { ArtifactDocument, ArtifactEditProposal } from '@/lib/contract'
+import type {
+  ArtifactDocument,
+  ArtifactEditProposal,
+  ProposalDecisionEntry,
+} from '@/lib/contract'
 import { ArtifactRenderer } from './artifact-renderer'
 import type { CompositionNode, CompositionSpec } from './spec'
 
@@ -21,6 +25,8 @@ export interface ProposalPreviewCardProps {
   busy: boolean
   onApprove: (proposalId: string) => Promise<void>
   onReject: (proposalId: string) => Promise<void>
+  batchProposals?: ArtifactEditProposal[]
+  onResolveBatch?: (decisions: ProposalDecisionEntry[]) => Promise<void>
 }
 
 function replaceCompositionNodeInTree(
@@ -141,8 +147,19 @@ export function ProposalPreviewCard({
   busy,
   onApprove,
   onReject,
+  batchProposals,
+  onResolveBatch,
 }: ProposalPreviewCardProps) {
   const isStale = proposal.baseVersionId !== currentDoc.versionId || proposal.status === 'stale'
+  const [decisions, setDecisions] = useState<Record<string, 'accept' | 'reject' | 'keep'>>({})
+  const commitBatch = async () => {
+    if (!batchProposals || !onResolveBatch || isStale) return
+    const entries: ProposalDecisionEntry[] = batchProposals.map((item) => ({
+      proposalId: item.id,
+      decision: decisions[item.id] ?? 'keep',
+    }))
+    await onResolveBatch(entries)
+  }
   const afterDoc = useMemo(
     () => (isStale ? null : buildPreviewAfterDoc(currentDoc, proposal)),
     [currentDoc, proposal, isStale],
@@ -210,6 +227,44 @@ export function ProposalPreviewCard({
         <div role="alert" className="flex items-center gap-1.5 rounded-control border border-warning-border bg-warning-soft px-2.5 py-1.5 text-warning">
           <WarningCircleIcon className={iconSize.xs} aria-hidden="true" />
           基准版本已过期，已禁止覆盖当前版本；请重新选择目标后再发起修改。
+        </div>
+      )}
+
+      {batchProposals && batchProposals.length > 1 && onResolveBatch && (
+        <div className="flex flex-col gap-1.5 rounded-control border border-border bg-surface p-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-medium text-foreground">批量提案逐项取舍 ({batchProposals.length} 项)</span>
+            <button
+              type="button"
+              disabled={busy || isStale}
+              onClick={() => void commitBatch()}
+              className={buttonClass('primary', 'sm')}
+            >
+              提交批量取舍
+            </button>
+          </div>
+          <ul className="m-0 flex list-none flex-col gap-1 p-0">
+            {batchProposals.map((item) => {
+              const choice = decisions[item.id] ?? 'keep'
+              return (
+                <li key={item.id} className="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-border/60 px-2 py-1">
+                  <span className="truncate text-foreground">{describeTarget(item)}</span>
+                  <div className="flex items-center gap-1">
+                    {(['accept', 'reject', 'keep'] as const).map((opt) => (
+                      <button
+                        key={opt}
+                        type="button"
+                        onClick={() => setDecisions((prev) => ({ ...prev, [item.id]: opt }))}
+                        className={buttonClass(choice === opt ? 'primary' : 'ghost', 'sm')}
+                      >
+                        {opt === 'accept' ? '接受' : opt === 'reject' ? '拒绝' : '保留'}
+                      </button>
+                    ))}
+                  </div>
+                </li>
+              )
+            })}
+          </ul>
         </div>
       )}
 

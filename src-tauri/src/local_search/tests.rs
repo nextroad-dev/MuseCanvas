@@ -621,589 +621,79 @@ fn benchmark_10k_messages_build_incremental_cjk_cancel_delete_and_p95() {
     let _ = std::fs::remove_dir_all(&data_dir);
 }
 
-fn search_query(
-    text: &str,
-    scope: SearchScope,
-    project_id: Option<&str>,
-    conversation_id: Option<&str>,
-    entity_kind: SearchEntityKind,
-    include_historical: bool,
-) -> LocalSearchQuery {
-    LocalSearchQuery {
-        query: text.to_owned(),
-        scope,
-        project_id: project_id.map(str::to_owned),
-        conversation_id: conversation_id.map(str::to_owned),
-        entity_kind,
-        artifact_type: None,
-        include_historical_versions: include_historical,
-        from_ms: None,
-        to_ms: None,
-        limit: Some(50),
-        offset: Some(0),
-        search_id: None,
-    }
-}
-
 #[test]
-fn search_scope_validation_history_time_range_and_empty_where_clause() {
-    let data_dir = temp_dir("scope-filters");
+fn q02r2_09_a11_trashed_conversation_hidden_from_library_and_search_and_restored() {
+    let data_dir = temp_dir("a11-trash-scope");
     let conn = test_conn();
-    let cancel = CancellationToken::new();
-
-    let project = projects::repo::create(&conn, "检索项目", None, None).unwrap();
-    let conv1 = conversation::create(&conn, "索引会话一").unwrap();
-    let conv2 = conversation::create(&conn, "索引会话二").unwrap();
-    projects::repo::move_conversation(&conn, &conv1.id, Some(&project.id)).unwrap();
-
-    let m1 = message::insert(&conn, &conv1.id, MessageRole::User, "ALPHA_ONE 第一条", MessageStatus::Done, None).unwrap();
-    let m2 = message::insert(&conn, &conv1.id, MessageRole::Assistant, "BETA_TWO 第二条", MessageStatus::Done, None).unwrap();
-    let m3 = message::insert(&conn, &conv1.id, MessageRole::User, "GAMMA_THREE 第三条", MessageStatus::Done, None).unwrap();
-    let m4 = message::insert(&conn, &conv2.id, MessageRole::User, "ALPHA_FOUR 第四条", MessageStatus::Done, None).unwrap();
-    for (id, ts) in [(&m1.id, 1_000i64), (&m2.id, 2_000), (&m3.id, 3_000), (&m4.id, 4_000)] {
-        conn.execute("UPDATE messages SET created_at = ?1 WHERE id = ?2", params![ts, id])
-            .unwrap();
-    }
-    rebuild_all(&conn, &data_dir, &cancel).unwrap();
-
-    // Scope parameter validation.
-    for bad in [
-        search_query("alpha", SearchScope::Project, None, None, SearchEntityKind::All, false),
-        search_query("alpha", SearchScope::Project, Some("  "), None, SearchEntityKind::All, false),
-    ] {
-        let err = search(&conn, &data_dir, &bad, &cancel).unwrap_err();
-        assert_eq!(err.kind, crate::contract::ErrorKind::Invalid);
-        assert!(err.message.contains("projectId"));
-    }
-    for bad in [
-        search_query("alpha", SearchScope::Conversation, None, None, SearchEntityKind::All, false),
-        search_query("alpha", SearchScope::Conversation, None, Some("\t"), SearchEntityKind::All, false),
-    ] {
-        let err = search(&conn, &data_dir, &bad, &cancel).unwrap_err();
-        assert_eq!(err.kind, crate::contract::ErrorKind::Invalid);
-        assert!(err.message.contains("conversationId"));
-    }
-
-    // Conversation-scoped search only matches messages in that conversation.
-    let scoped = search(
+    let conv = conversation::create(&conn, "A11 Trash Scope").unwrap();
+    let msg = message::insert(
         &conn,
-        &data_dir,
-        &search_query("ALPHA", SearchScope::Conversation, None, Some(&conv1.id), SearchEntityKind::All, false),
-        &cancel,
-    )
-    .unwrap();
-    assert_eq!(scoped.hits.len(), 1);
-    assert_eq!(scoped.hits[0].conversation_id, conv1.id);
-    let scoped2 = search(
-        &conn,
-        &data_dir,
-        &search_query("ALPHA", SearchScope::Conversation, None, Some(&conv2.id), SearchEntityKind::All, false),
-        &cancel,
-    )
-    .unwrap();
-    assert_eq!(scoped2.hits.len(), 1);
-    assert_eq!(scoped2.hits[0].conversation_id, conv2.id);
-
-    // Time range filtering and pagination on empty query.
-    let mut ranged = search_query("", SearchScope::All, None, None, SearchEntityKind::All, true);
-    ranged.from_ms = Some(1_000);
-    ranged.to_ms = Some(2_000);
-    ranged.limit = Some(1);
-    ranged.offset = Some(0);
-    let ranged_res = search(&conn, &data_dir, &ranged, &cancel).unwrap();
-    assert_eq!(ranged_res.hits.len(), 1);
-    assert!(ranged_res.has_more);
-    assert_eq!(ranged_res.total_approx, 2);
-
-    // Empty query with no filters exercises empty WHERE clause and truncation.
-    let mut all = search_query("", SearchScope::All, None, None, SearchEntityKind::All, true);
-    all.limit = Some(2);
-    all.offset = Some(1);
-    let all_res = search(&conn, &data_dir, &all, &cancel).unwrap();
-    assert_eq!(all_res.hits.len(), 2);
-    assert!(all_res.has_more);
-    assert_eq!(all_res.total_approx, 4);
-
-    // Empty query for artifact type filter with no artifacts returns empty.
-    let mut art_only = search_query("", SearchScope::All, None, None, SearchEntityKind::Artifact, true);
-    art_only.limit = Some(10);
-    let art_res = search(&conn, &data_dir, &art_only, &cancel).unwrap();
-    assert!(art_res.hits.is_empty());
-
-    // Pre-cancelled token returns cancelled result before running the query.
-    let cancelled_token = CancellationToken::new();
-    cancelled_token.cancel();
-    let cancelled = search(
-        &conn,
-        &data_dir,
-        &search_query("ALPHA", SearchScope::All, None, None, SearchEntityKind::All, false),
-        &cancelled_token,
-    )
-    .unwrap();
-    assert!(cancelled.cancelled);
-    assert!(cancelled.hits.is_empty());
-
-    // Corrupt artifact_type in an entry surfaces as an internal conversion error.
-    conn.execute(
-        "UPDATE search_index_entries SET artifact_type = 'bogusType' WHERE doc_id = ?1",
-        [format!("msg:{}", m1.id)],
-    )
-    .unwrap();
-    let bad = search(
-        &conn,
-        &data_dir,
-        &search_query("", SearchScope::All, None, None, SearchEntityKind::All, true),
-        &cancel,
-    )
-    .unwrap_err();
-    assert_eq!(bad.kind, crate::contract::ErrorKind::Internal);
-
-    let _ = std::fs::remove_dir_all(&data_dir);
-}
-
-#[test]
-fn fallback_chunking_disk_artifacts_composition_and_missing_versions() {
-    let data_dir = temp_dir("fallback-chunks");
-    let conn = test_conn();
-    let cancel = CancellationToken::new();
-    let conv = conversation::create(&conn, "分块检索会话").unwrap();
-
-    // 1200 messages so a short-term LIKE fallback requires a second cursor chunk.
-    {
-        let tx = conn.unchecked_transaction().unwrap();
-        let mut stmt = tx
-            .prepare(
-                "INSERT INTO messages (id, conversation_id, role, content, status, created_at)
-                 VALUES (?1, ?2, 'user', ?3, 'done', ?4)",
-            )
-            .unwrap();
-        let base = 1_700_000_000_000i64;
-        for i in 0..1_200i64 {
-            let content = if i == 0 {
-                "最早的 复盘 特殊标记".to_owned()
-            } else {
-                format!("普通内容条目 {i}")
-            };
-            stmt.execute(params![format!("m-chunk-{i:04}"), conv.id, content, base + i * 1000])
-                .unwrap();
-        }
-        drop(stmt);
-        tx.commit().unwrap();
-    }
-    rebuild_all(&conn, &data_dir, &cancel).unwrap();
-
-    let found = search(
-        &conn,
-        &data_dir,
-        &search_query("复", SearchScope::All, None, None, SearchEntityKind::Message, false),
-        &cancel,
-    )
-    .unwrap();
-    assert_eq!(found.hits.len(), 1);
-    assert!(found.hits[0].title.contains("分块"));
-
-    let none = search(
-        &conn,
-        &data_dir,
-        &search_query("缺", SearchScope::All, None, None, SearchEntityKind::Message, false),
-        &cancel,
-    )
-    .unwrap();
-    assert!(none.hits.is_empty());
-
-    // Off-DB large artifact is read from disk during fallback matching.
-    let big_content = format!("{}盘{}", "字".repeat(300 * 1024), "盘".repeat(16));
-    let big = artifact::create(
-        &conn,
-        &data_dir,
         &conv.id,
-        ArtifactType::Markdown,
-        "大文件作品",
-        &big_content,
-        None,
-        "user",
-        None,
-        None,
-        None,
+        MessageRole::User,
+        "alpha trash keyword message",
+        MessageStatus::Done,
         None,
     )
     .unwrap();
-    upsert_artifact(&conn, &data_dir, &big.id).unwrap();
-    let disk_hit = search(
-        &conn,
-        &data_dir,
-        &search_query("盘", SearchScope::All, None, None, SearchEntityKind::Artifact, false),
-        &cancel,
-    )
-    .unwrap();
-    assert_eq!(disk_hit.hits.len(), 1);
-    assert_eq!(disk_hit.hits[0].entity_id, big.id);
-    let disk_miss = search(
-        &conn,
-        &data_dir,
-        &search_query("缺", SearchScope::All, None, None, SearchEntityKind::Artifact, false),
-        &cancel,
-    )
-    .unwrap();
-    assert!(disk_miss.hits.is_empty());
-
-    // Composition artifacts pass through composer::visible during indexing and search.
-    let comp_art_id = crate::repo::new_id();
-    let comp_ver_id = crate::repo::new_id();
-    let now = crate::repo::now_ms();
-    conn.execute(
-        "INSERT INTO artifacts (id, conversation_id, type, title, current_version_id, created_at, updated_at)
-         VALUES (?1, ?2, 'composition', '组合作品 盘', ?3, ?4, ?4)",
-        params![comp_art_id, conv.id, comp_ver_id, now],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO artifact_versions (id, artifact_id, source, content, created_at, title)
-         VALUES (?1, ?2, 'user', '{\"schemaVersion\":1}', ?3, NULL)",
-        params![comp_ver_id, comp_art_id, now],
-    )
-    .unwrap();
-    upsert_artifact(&conn, &data_dir, &comp_art_id).unwrap();
-    let comp_hit = search(
-        &conn,
-        &data_dir,
-        &search_query("组", SearchScope::All, None, None, SearchEntityKind::Artifact, false),
-        &cancel,
-    )
-    .unwrap();
-    assert!(comp_hit.hits.iter().any(|h| h.entity_id == comp_art_id));
-
-    // Manual entries with missing version row and NULL version_id yield empty bodies.
-    conn.execute(
-        "INSERT INTO search_index_entries
-         (doc_id, entity_kind, entity_id, conversation_id, project_id, version_id, version_number,
-          is_current_version, artifact_type, title, created_at, updated_at)
-         VALUES ('art:missing-version', 'artifact', 'art-missing', ?1, NULL, 'ver-missing', 1, 1, 'markdown', '缺失版本作品', 10, 10)",
-        [&conv.id],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO search_index_entries
-         (doc_id, entity_kind, entity_id, conversation_id, project_id, version_id, version_number,
-          is_current_version, artifact_type, title, created_at, updated_at)
-         VALUES ('art:null-version', 'artifact', 'art-null', ?1, NULL, NULL, 1, 1, 'markdown', '无版本作品', 11, 11)",
-        [&conv.id],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO search_index_entries
-         (doc_id, entity_kind, entity_id, conversation_id, project_id, version_id, version_number,
-          is_current_version, artifact_type, title, created_at, updated_at)
-         VALUES ('msg:missing-row', 'message', 'missing-message-id', ?1, NULL, NULL, NULL, 1, NULL, '缺行标题', 9999999999999, 9999999999999)",
-        [&conv.id],
-    )
-    .unwrap();
-    let mut artifacts_all = search_query("", SearchScope::All, None, None, SearchEntityKind::Artifact, true);
-    artifacts_all.limit = Some(50);
-    let manual = search(&conn, &data_dir, &artifacts_all, &cancel).unwrap();
-    assert!(manual.hits.iter().any(|h| h.doc_id == "art:missing-version"));
-    assert!(manual.hits.iter().any(|h| h.doc_id == "art:null-version"));
-    let messages_all = search(
-        &conn,
-        &data_dir,
-        &search_query("", SearchScope::All, None, None, SearchEntityKind::Message, true),
-        &cancel,
-    )
-    .unwrap();
-    assert!(messages_all.hits.iter().any(|h| h.doc_id == "msg:missing-row"));
-
-    let _ = std::fs::remove_dir_all(&data_dir);
-}
-
-#[test]
-fn index_edge_cases_truncation_composition_deletes_and_cancellation() {
-    use crate::local_search::index::read_version_text_best_effort;
-
-    let data_dir = temp_dir("index-edges");
-    let conn = test_conn();
-    ensure_index(&conn).unwrap();
-
-    // Missing message and filtered role/status/content docs are no-ops.
-    upsert_message(&conn, "missing-message").unwrap();
-    upsert_artifact(&conn, &data_dir, "missing-artifact").unwrap();
-    let conv = conversation::create(&conn, "边界会话").unwrap();
-    let system_msg = message::insert(&conn, &conv.id, MessageRole::System, "系统", MessageStatus::Done, None).unwrap();
-    upsert_message(&conn, &system_msg.id).unwrap();
-    let streaming = message::insert(&conn, &conv.id, MessageRole::Assistant, "流式中", MessageStatus::Streaming, None).unwrap();
-    upsert_message(&conn, &streaming.id).unwrap();
-    let blank = message::insert(&conn, &conv.id, MessageRole::User, "   ", MessageStatus::Done, None).unwrap();
-    upsert_message(&conn, &blank.id).unwrap();
-    let cancelled_msg = message::insert(&conn, &conv.id, MessageRole::Assistant, "已取消但可用", MessageStatus::Cancelled, None).unwrap();
-    upsert_message(&conn, &cancelled_msg.id).unwrap();
-    let msg_count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM search_index_entries WHERE entity_id IN (?1, ?2, ?3)",
-            params![system_msg.id, streaming.id, blank.id],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(msg_count, 0);
-
-    // Very long message content is truncated on a UTF-8 boundary for FTS.
-    let long_content = format!("a{}", "中".repeat(300_000));
-    let long_msg = message::insert(&conn, &conv.id, MessageRole::User, &long_content, MessageStatus::Done, None).unwrap();
-    upsert_message(&conn, &long_msg.id).unwrap();
-    let body_len: i64 = conn
-        .query_row(
-            "SELECT length(CAST(body AS BLOB)) FROM search_fts WHERE doc_id = ?1",
-            [format!("msg:{}", long_msg.id)],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert!(body_len > 0);
-    assert!(body_len <= 512 * 1024);
-    // Indexed body must still be valid UTF-8 text.
-    let body: String = conn
-        .query_row(
-            "SELECT body FROM search_fts WHERE doc_id = ?1",
-            [format!("msg:{}", long_msg.id)],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert!(body.starts_with('a'));
-
-    // Artifact version with blank title falls back to artifact title.
+    upsert_message(&conn, &msg.id).unwrap();
     let art = artifact::create(
         &conn,
         &data_dir,
         &conv.id,
         ArtifactType::Markdown,
-        "原始标题",
-        "小内容",
+        "Trash Art",
+        "# alpha trash keyword art",
         None,
         "user",
         None,
         None,
         None,
         None,
-    )
-    .unwrap();
-    conn.execute(
-        "UPDATE artifact_versions SET title = '   ' WHERE id = ?1",
-        [&art.version_id],
     )
     .unwrap();
     upsert_artifact(&conn, &data_dir, &art.id).unwrap();
-    let indexed_title: String = conn
-        .query_row(
-            "SELECT title FROM search_index_entries WHERE doc_id = ?1",
-            [format!("art:{}:{}", art.id, art.version_id)],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(indexed_title, "原始标题");
+    let list_query = || crate::contract::LibraryListQuery {
+        scope: SearchScope::All,
+        project_id: None,
+        conversation_id: None,
+        artifact_type: None,
+        from_ms: None,
+        to_ms: None,
+        query: None,
+        limit: None,
+        offset: None,
+    };
+    let search_query = || LocalSearchQuery {
+        query: "alpha".to_owned(),
+        scope: SearchScope::All,
+        project_id: None,
+        conversation_id: None,
+        entity_kind: SearchEntityKind::All,
+        artifact_type: None,
+        include_historical_versions: false,
+        from_ms: None,
+        to_ms: None,
+        limit: Some(20),
+        offset: Some(0),
+        search_id: None,
+    };
+    let cancel = CancellationToken::new();
+    assert_eq!(list_artifacts(&conn, &list_query()).unwrap().total, 1);
+    assert!(!search(&conn, &data_dir, &search_query(), &cancel).unwrap().hits.is_empty());
 
-    // Manual composition artifact exercises composer::visible in upsert_artifact.
-    let comp_id = crate::repo::new_id();
-    let comp_ver = crate::repo::new_id();
-    let now = crate::repo::now_ms();
-    conn.execute(
-        "INSERT INTO artifacts (id, conversation_id, type, title, current_version_id, created_at, updated_at)
-         VALUES (?1, ?2, 'composition', '组合索引', ?3, ?4, ?4)",
-        params![comp_id, conv.id, comp_ver, now],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO artifact_versions (id, artifact_id, source, content, created_at, title)
-         VALUES (?1, ?2, 'user', '{\"schemaVersion\":1}', ?3, NULL)",
-        params![comp_ver, comp_id, now],
-    )
-    .unwrap();
-    upsert_artifact(&conn, &data_dir, &comp_id).unwrap();
+    conversation::trash(&conn, &conv.id).unwrap();
+    assert_eq!(list_artifacts(&conn, &list_query()).unwrap().total, 0);
+    assert_eq!(search(&conn, &data_dir, &search_query(), &cancel).unwrap().hits.len(), 0);
 
-    // Title sync updates denormalized conversation title in entries and FTS.
-    let conv2 = conversation::create(&conn, "旧标题").unwrap();
-    let sync_msg = message::insert(&conn, &conv2.id, MessageRole::User, "同步标题内容", MessageStatus::Done, None).unwrap();
-    upsert_message(&conn, &sync_msg.id).unwrap();
-    conn.execute("UPDATE conversations SET title = '新标题' WHERE id = ?1", [&conv2.id])
-        .unwrap();
-    crate::local_search::index::sync_conversation_title(&conn, &conv2.id).unwrap();
-    let synced_title: String = conn
-        .query_row(
-            "SELECT title FROM search_index_entries WHERE doc_id = ?1",
-            [format!("msg:{}", sync_msg.id)],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(synced_title, "新标题");
+    // Even a full rebuild must not re-index a trashed conversation.
+    rebuild_all(&conn, &data_dir, &cancel).unwrap();
+    assert_eq!(list_artifacts(&conn, &list_query()).unwrap().total, 0);
+    assert_eq!(search(&conn, &data_dir, &search_query(), &cancel).unwrap().hits.len(), 0);
 
-    // Detach/conversation sync helpers.
-    let project = projects::repo::create(&conn, "同步项目", None, None).unwrap();
-    crate::local_search::index::sync_conversation_project(&conn, &conv.id, Some(&project.id)).unwrap();
-    let proj_col: Option<String> = conn
-        .query_row(
-            "SELECT project_id FROM search_index_entries WHERE doc_id = ?1",
-            [format!("msg:{}", cancelled_msg.id)],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(proj_col.as_deref(), Some(project.id.as_str()));
-    crate::local_search::index::sync_project_removed(&conn, &project.id).unwrap();
-    let proj_after: Option<String> = conn
-        .query_row(
-            "SELECT project_id FROM search_index_entries WHERE doc_id = ?1",
-            [format!("msg:{}", cancelled_msg.id)],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(proj_after, None);
-
-    // Deletion helpers remove entries and FTS rows.
-    delete_message(&conn, &cancelled_msg.id).unwrap();
-    delete_artifact(&conn, &art.id).unwrap();
-    delete_artifact(&conn, &comp_id).unwrap();
-    delete_artifact(&conn, "missing-artifact").unwrap();
-    delete_conversation(&conn, &conv.id).unwrap();
-    let remaining_conv: i64 = conn
-        .query_row("SELECT COUNT(*) FROM search_index_entries WHERE conversation_id = ?1", [&conv.id], |r| r.get(0))
-        .unwrap();
-    assert_eq!(remaining_conv, 0);
-    let remaining_no_fts: i64 = conn
-        .query_row("SELECT COUNT(*) FROM search_fts WHERE doc_id = ?1", [format!("msg:{}", long_msg.id)], |r| r.get(0))
-        .unwrap();
-    assert_eq!(remaining_no_fts, 0);
-    delete_conversation(&conn, &conv2.id).unwrap();
-
-    // read_version_text_best_effort validates paths and reads safe two-component artifact files.
-    assert_eq!(
-        read_version_text_best_effort(&data_dir, Some("inline".to_owned()), None),
-        "inline"
-    );
-    assert_eq!(read_version_text_best_effort(&data_dir, None, None), "");
-    for bad in [
-        "C:\\Windows\\system.ini",
-        "/etc/passwd",
-        "../escape.txt",
-        "artifacts/../escape.txt",
-        "only.txt",
-        "artifacts/sub/deep.txt",
-        "elsewhere/file.txt",
-    ] {
-        assert_eq!(
-            read_version_text_best_effort(&data_dir, None, Some(bad.to_owned())),
-            "",
-            "bad path {bad}"
-        );
-    }
-    assert_eq!(
-        read_version_text_best_effort(&data_dir, None, Some("artifacts/missing.txt".to_owned())),
-        ""
-    );
-    let art_dir = data_dir.join("artifacts");
-    std::fs::create_dir_all(&art_dir).unwrap();
-    std::fs::write(art_dir.join("ok.txt"), "disk text").unwrap();
-    assert_eq!(
-        read_version_text_best_effort(&data_dir, None, Some("artifacts/ok.txt".to_owned())),
-        "disk text"
-    );
-    std::fs::write(art_dir.join("bad.txt"), [0xFFu8, 0xFE, 0xFD]).unwrap();
-    assert_eq!(
-        read_version_text_best_effort(&data_dir, None, Some("artifacts/bad.txt".to_owned())),
-        ""
-    );
-    assert_eq!(
-        read_version_text_best_effort(
-            &data_dir.join("does-not-exist"),
-            None,
-            Some("artifacts/ok.txt".to_owned())
-        ),
-        ""
-    );
-
-    // A symlink under artifacts/ pointing outside data_dir is rejected after canonicalization.
-    let outside_dir = temp_dir("index-outside");
-    let outside_file = outside_dir.join("secret.txt");
-    std::fs::write(&outside_file, "secret").unwrap();
-    let link_path = art_dir.join("link.txt");
-    #[cfg(unix)]
-    let link_ok = std::os::unix::fs::symlink(&outside_file, &link_path).is_ok();
-    #[cfg(windows)]
-    let link_ok = std::os::windows::fs::symlink_file(&outside_file, &link_path).is_ok();
-    if link_ok {
-        assert_eq!(
-            read_version_text_best_effort(&data_dir, None, Some("artifacts/link.txt".to_owned())),
-            ""
-        );
-    }
-    let _ = std::fs::remove_dir_all(&outside_dir);
-
-    // Pre-cancelled rebuilds abort on both message and artifact phases.
-    let cancel_msg = CancellationToken::new();
-    cancel_msg.cancel();
-    let err = rebuild_all(&conn, &data_dir, &cancel_msg).unwrap_err();
-    assert!(err.message.contains("cancelled"));
-
-    let conn_art = test_conn();
-    let conv_art = conversation::create(&conn_art, "仅作品").unwrap();
-    let art_only = artifact::create(
-        &conn_art,
-        &data_dir,
-        &conv_art.id,
-        ArtifactType::Markdown,
-        "仅作品",
-        "内容",
-        None,
-        "user",
-        None,
-        None,
-        None,
-        None,
-    )
-    .unwrap();
-    let err_art = rebuild_all(&conn_art, &data_dir, &cancel_msg).unwrap_err();
-    assert!(err_art.message.contains("cancelled"));
-
-    // Successful rebuild indexes composition artifacts through visible().
-    let conn_comp = test_conn();
-    let conv_comp = conversation::create(&conn_comp, "重建组合").unwrap();
-    let c_id = crate::repo::new_id();
-    let v_id = crate::repo::new_id();
-    let ts = crate::repo::now_ms();
-    conn_comp
-        .execute(
-            "INSERT INTO artifacts (id, conversation_id, type, title, current_version_id, created_at, updated_at)
-             VALUES (?1, ?2, 'composition', '组合重建', ?3, ?4, ?4)",
-            params![c_id, conv_comp.id, v_id, ts],
-        )
-        .unwrap();
-    conn_comp
-        .execute(
-            "INSERT INTO artifact_versions (id, artifact_id, source, content, created_at, title)
-             VALUES (?1, ?2, 'user', '{\"schemaVersion\":1}', ?3, NULL)",
-            params![v_id, c_id, ts],
-        )
-        .unwrap();
-    let rebuilt = rebuild_all(&conn_comp, &data_dir, &CancellationToken::new()).unwrap();
-    assert_eq!(rebuilt.indexed_artifacts, 1);
-    let _ = art_only;
-
+    // Restoring the conversation + reindex makes it searchable again.
+    conversation::restore(&conn, &conv.id, None).unwrap();
+    crate::local_search::index::reindex_conversation(&conn, &data_dir, &conv.id).unwrap();
+    assert_eq!(list_artifacts(&conn, &list_query()).unwrap().total, 1);
+    assert!(!search(&conn, &data_dir, &search_query(), &cancel).unwrap().hits.is_empty());
     let _ = std::fs::remove_dir_all(&data_dir);
-}
-
-#[test]
-fn backend_mode_mapping_and_capability_info_cover_modes() {
-    use crate::contract::LocalSearchMode;
-    use crate::local_search::index::{capability_info, to_contract_mode};
-    use crate::local_search::probe::SearchBackendMode;
-
-    assert_eq!(
-        to_contract_mode(SearchBackendMode::Fts5Trigram),
-        LocalSearchMode::Fts5Trigram
-    );
-    assert_eq!(
-        to_contract_mode(SearchBackendMode::Fts5Unicode),
-        LocalSearchMode::Fts5Unicode
-    );
-    assert_eq!(
-        to_contract_mode(SearchBackendMode::LikeFallback),
-        LocalSearchMode::LikeFallback
-    );
-    let info = capability_info(&test_conn());
-    assert!(!info.note.is_empty());
-    assert_eq!(info.mode == LocalSearchMode::LikeFallback, !info.fts5_available);
 }

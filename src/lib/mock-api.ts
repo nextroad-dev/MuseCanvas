@@ -10,6 +10,7 @@ import { monthlyReportJson, monthlyReportBarJson } from './monthly-report-demo'
 import chartAllKindsRaw from '../../src-tauri/tests/fixtures/artifact/chart_all_kinds.json?raw'
 import mockSvgInfographic from '../../src-tauri/tests/fixtures/artifact/architecture_infographic.svg?raw'
 import type { Api } from './backend'
+import { createWorkspace082Mock } from './mock-workspace-082'
 import type {
   ActiveArtifactContext,
   AgentToolInfo,
@@ -21,8 +22,11 @@ import type {
   ArtifactEditProposalCreateInput,
   ArtifactEditTarget,
   ArtifactExportInput,
+  ArtifactExportMode,
   ArtifactExportPathSelection,
+  ArtifactExportPreview,
   ArtifactExportResult,
+  ArtifactMultiCompareResult,
   ArtifactPreviewRegistration,
   ArtifactSummary,
   ArtifactTargetResolved,
@@ -68,6 +72,7 @@ import type {
   FetchProviderUpdateInput,
   FetchReusableCandidate,
   FetchStepTarget,
+  HtmlCaptureMetrics,
   LibraryListQuery,
   LibraryListResult,
   LocalSearchCapability,
@@ -85,6 +90,8 @@ import type {
   McpServerInfo,
   McpServerInput,
   NewProvider,
+  OfflineZipManifest,
+  OutboundAuditEntry,
   Project,
   ProjectAssetBinding,
   ProjectDeleteImpact,
@@ -202,6 +209,8 @@ export function createMockApi(): Api {
     globalInstructions: '',
     contextBudgetTokens: null,
     defaultModelId: null,
+    manualModelId: null,
+    strictOffline: false,
     toolsEnabled: true,
     allowedTools: ['artifact.list', 'artifact.read', 'artifact.create', 'artifact.update', 'artifact.patch', 'web.search'],
     artifactEnabled: true,
@@ -242,6 +251,7 @@ export function createMockApi(): Api {
   const inflight = new Map<string, { cancelled: boolean }>()
   const pendingApprovals = new Map<string, (decision: ToolApprovalDecision) => void>()
   const settings = new Map<string, string>()
+  const outboundAudit: OutboundAuditEntry[] = []
   const mcpServers: McpServerInfo[] = []
   const mcpCredentials = new Map<string, string>()
   const searchProviders: SearchProviderInfo[] = []
@@ -448,7 +458,35 @@ export function createMockApi(): Api {
 
   let learning = false
   const privateSessions = new Set<string>()
-  const mock: Omit<Api, keyof typeof extendedMock | 'memoryList' | 'memoryCreate' | 'memoryUpdate' | 'memoryDelete' | 'memoryClearAll' | 'memoryProposalList' | 'memoryProposalConfirm' | 'memoryProposalReject' | 'taskProgressList' | 'taskProgressCancel' | 'taskProgressPrepareResume' | 'taskProgressDismiss' | 'attachmentListConversation' | 'attachmentRevokeConversation' | 'attachmentPickFiles' | 'computePlatformStatus'> = {
+  const chatRequestDebug = new Map<string, { taskKind: string | null; editTargetArtifactId: string | null }>()
+  const workspace082MockWithBridge = createWorkspace082Mock({
+    conversations,
+    messages,
+    newId: id,
+    later,
+    fail,
+    readArtifactDoc: (artifactId) => artifacts.get(artifactId),
+    commitArtifactVersion: (artifactId, content, title, summary) => {
+      const existing = artifacts.get(artifactId)
+      if (!existing) return null
+      return updateArtifactSync(artifactId, content, title ?? existing.title, 'user', summary ?? '更新作品', null, null)
+    },
+    isStrictOffline: () => Boolean(runtimePrefs.strictOffline),
+    recordOutboundAudit: (entry) => {
+      outboundAudit.unshift({
+        id: id(),
+        timestamp: Date.now(),
+        destination: entry.destination,
+        category: entry.category,
+        bytes: entry.bytes,
+        outcome: entry.outcome,
+        conversationId: entry.conversationId ?? null,
+        requestId: entry.requestId ?? null,
+      })
+    },
+  })
+  const { __ephemeralBridge: ephemeralBridge, ...workspace082Mock } = workspace082MockWithBridge
+  const mock: Omit<Api, keyof typeof extendedMock | keyof typeof workspace082Mock | 'memoryList' | 'memoryCreate' | 'memoryUpdate' | 'memoryDelete' | 'memoryClearAll' | 'memoryProposalList' | 'memoryProposalConfirm' | 'memoryProposalReject' | 'taskProgressList' | 'taskProgressCancel' | 'taskProgressPrepareResume' | 'taskProgressDismiss' | 'attachmentListConversation' | 'attachmentRevokeConversation' | 'attachmentPickFiles' | 'computePlatformStatus' | 'strictOfflineSet' | 'outboundAuditList' | 'outboundAuditClear' | 'artifactSetVersionMeta' | 'artifactBranch' | 'artifactCompareMulti' | 'artifactPreviewMeasure' | 'artifactExportPreview' | 'artifactExportZip'> = {
     smartSettings: async (session, value) => {
       if (value != null) {
         if (!session) learning = value
@@ -554,6 +592,12 @@ export function createMockApi(): Api {
       const conversation = findConv(conversationId)
       if (!conversation) return fail(err('notFound', '会话不存在'))
       conversation.webSearchEnabled = enabled
+      return later(conversation)
+    },
+    conversationSetPreferredModel: (conversationId, modelId) => {
+      const conversation = findConv(conversationId)
+      if (!conversation) return fail(err('notFound', '会话不存在'))
+      conversation.preferredModelId = modelId?.trim() || null
       return later(conversation)
     },
     messageList: (cid) => later(messages.filter((m) => m.conversationId === cid)),
@@ -1013,7 +1057,46 @@ export function createMockApi(): Api {
       })
     },
 
-    chatSend: (cid, modelId, content, _thinking, onEvent, activeArtifact = null, sources: AttachedSearchSource[] = [], _searchProviderId = null, _attachments: SendPreviewSliceInput[] = [], toolApprovalPolicy = null, _webSearchEnabled = null) => {
+    chatSend: (cid, modelId, content, _thinking, onEvent, activeArtifact = null, sources: AttachedSearchSource[] = [], _searchProviderId = null, attachments: SendPreviewSliceInput[] = [], toolApprovalPolicy = null, _webSearchEnabled = null, editTarget = null, taskKind = null) => {
+      if (ephemeralBridge.isSession(cid)) {
+        if (attachments.length > 0 || sources.length > 0 || editTarget !== null || activeArtifact !== null) {
+          return fail(err('invalid', '临时会话不支持附件、来源、作品或编辑目标引用，请移除后再发送'))
+        }
+        const model = requireModel(modelId)
+        if ('kind' in model) return fail(model)
+        const now = Date.now()
+        const user: Message = {
+          id: id(), conversationId: cid, role: 'user', content, status: 'done',
+          modelId: null, usage: null, error: null, toolCalls: [], sources: [], createdAt: now,
+        }
+        const assistant: Message = {
+          id: id(), conversationId: cid, role: 'assistant', content: '', status: 'pending',
+          modelId, usage: null, error: null, toolCalls: [], sources: [], createdAt: now + 1,
+        }
+        ephemeralBridge.pushMessage(cid, user)
+        const requestId = id()
+        chatRequestDebug.set(requestId, {
+          taskKind,
+          editTargetArtifactId: null,
+        })
+        const result: ChatSendResult = { requestId, userMessageId: user.id, assistantMessageId: assistant.id }
+        // Ephemeral history lives only in memory: the assistant message becomes visible to
+        // get_ephemeral_messages/getMessages once the stream reaches a terminal state.
+        let assistantStored = false
+        const storeAssistant = () => {
+          if (assistantStored) return
+          assistantStored = true
+          ephemeralBridge.pushMessage(cid, assistant)
+        }
+        stream(assistant, content, (ev) => {
+          if (ev.type === 'done' || ev.type === 'error') storeAssistant()
+          onEvent(ev)
+        }, requestId, content.includes('/error'))
+        return later(result, 30)
+      }
+      if (cid.startsWith('ephemeral-')) {
+        return fail(err('notFound', '临时会话不存在或已关闭'))
+      }
       const c = findConv(cid)
       if (!c) return fail(err('notFound', '会话不存在'))
       const model = requireModel(modelId)
@@ -1032,6 +1115,10 @@ export function createMockApi(): Api {
       c.archived = false
       c.archivedAt = null
       const requestId = id()
+      chatRequestDebug.set(requestId, {
+        taskKind,
+        editTargetArtifactId: editTarget?.artifactId ?? null,
+      })
       const result: ChatSendResult = { requestId, userMessageId: user.id, assistantMessageId: assistant.id }
       const provider = findProvider(model.providerId)
       const effectivePolicy = toolApprovalPolicy ?? c.toolApprovalPolicy
@@ -1044,7 +1131,10 @@ export function createMockApi(): Api {
       }
       return later(result, 30)
     },
-    chatRetry: (assistantMessageId, modelId, _thinking, onEvent, _activeArtifact = null, _searchProviderId = null, _toolApprovalPolicy = null, _webSearchEnabled = null) => {
+    chatRetry: (assistantMessageId, modelId, _thinking, onEvent, _activeArtifact = null, _searchProviderId = null, _toolApprovalPolicy = null, _webSearchEnabled = null, taskKind = null) => {
+      if (ephemeralBridge.hasMessage(assistantMessageId)) {
+        return fail(err('invalid', '临时会话消息不支持重试'))
+      }
       const msg = messages.find((m) => m.id === assistantMessageId)
       if (!msg) return fail(err('notFound', '消息不存在'))
       const model = requireModel(modelId)
@@ -1059,6 +1149,7 @@ export function createMockApi(): Api {
       }
       Object.assign(msg, { content: '', status: 'pending', error: null, usage: null, modelId })
       const requestId = id()
+      chatRequestDebug.set(requestId, { taskKind, editTargetArtifactId: null })
       stream(msg, prevUser?.content ?? '', onEvent, requestId, false)
       return later({ requestId, userMessageId: prevUser?.id ?? '', assistantMessageId: msg.id }, 30)
     },
@@ -1087,7 +1178,14 @@ export function createMockApi(): Api {
       }
       return later(res, 20)
     },
-    chatEditResend: (conversationId, userMessageId, content, modelId, _thinking, onEvent, activeArtifact = null, _searchProviderId = null, toolApprovalPolicy = null, _webSearchEnabled = null) => {
+    chatEditResend: (conversationId, userMessageId, content, modelId, _thinking, onEvent, activeArtifact = null, _searchProviderId = null, toolApprovalPolicy = null, _webSearchEnabled = null, taskKind = null) => {
+      if (
+        ephemeralBridge.isSession(conversationId) ||
+        ephemeralBridge.hasMessage(userMessageId) ||
+        conversationId.startsWith('ephemeral-')
+      ) {
+        return fail(err('invalid', '临时会话不支持编辑重发'))
+      }
       const c = findConv(conversationId)
       if (!c) return fail(err('notFound', '会话不存在'))
       const model = requireModel(modelId)
@@ -1114,6 +1212,7 @@ export function createMockApi(): Api {
       c.archived = false
       c.archivedAt = null
       const requestId = id()
+      chatRequestDebug.set(requestId, { taskKind, editTargetArtifactId: null })
       const result: ChatSendResult = { requestId, userMessageId: target.id, assistantMessageId: assistant.id }
       const provider = findProvider(model.providerId)
       const effectivePolicy = toolApprovalPolicy ?? c.toolApprovalPolicy
@@ -1154,6 +1253,9 @@ export function createMockApi(): Api {
       else if (patch.contextBudgetTokens !== undefined) runtimePrefs.contextBudgetTokens = patch.contextBudgetTokens
       if (patch.clearDefaultModel) runtimePrefs.defaultModelId = null
       else if (patch.defaultModelId !== undefined) runtimePrefs.defaultModelId = patch.defaultModelId
+      if (patch.clearManualModel) runtimePrefs.manualModelId = null
+      else if (patch.manualModelId !== undefined) runtimePrefs.manualModelId = patch.manualModelId
+      if (patch.strictOffline !== undefined) runtimePrefs.strictOffline = patch.strictOffline
       if (patch.toolsEnabled !== undefined) runtimePrefs.toolsEnabled = patch.toolsEnabled
       if (patch.allowedTools !== undefined) {
         const nonArtifact = patch.allowedTools.filter((t) => !ARTIFACT_TOOLS.includes(t))
@@ -3152,6 +3254,7 @@ export function createMockApi(): Api {
   const completeMock: Api = {
     ...mock,
     ...extendedMock,
+    ...workspace082Mock,
     memoryList: async () => [...mockMemories],
     memoryCreate: async (input: UserMemoryInput, sourceConversationId?: string | null) => {
       const nowMs = Date.now()
@@ -3253,6 +3356,172 @@ export function createMockApi(): Api {
       runtimeVersion: null,
       reason: '浏览器预览模式不支持隔离 Python 计算',
     }),
+    strictOfflineSet: (offline: boolean) => {
+      runtimePrefs.strictOffline = offline
+      if (offline) {
+        for (const flag of inflight.values()) flag.cancelled = true
+      }
+      return later(structuredClone(runtimePrefs), 15)
+    },
+    outboundAuditList: (limit = 200) => {
+      const cap = Math.max(1, Math.min(limit ?? 200, 1000))
+      return later(structuredClone(outboundAudit.slice(0, cap)), 15)
+    },
+    outboundAuditClear: () => {
+      const count = outboundAudit.length
+      outboundAudit.length = 0
+      return later(count, 15)
+    },
+    artifactSetVersionMeta: (_conversationId, artifactId, versionId, label = null, clearLabel = false, milestone = null) => {
+      const hist = artifactHistory.get(artifactId) ?? []
+      const target = hist.find((v) => v.id === versionId)
+      if (!target) return fail(err('notFound', '作品版本不存在'))
+      if (clearLabel) target.label = null
+      else if (label !== null) target.label = label.trim() || null
+      if (milestone !== null) target.milestone = milestone
+      return later({ ...target }, 15)
+    },
+    artifactBranch: (conversationId, artifactId, fromVersionId, content, branchLabel = null, title = null) => {
+      const base = artifactVersions.get(fromVersionId) ?? artifacts.get(artifactId)
+      if (!base || base.id !== artifactId || base.conversationId !== conversationId) {
+        return fail(err('notFound', '源版本不存在'))
+      }
+      const hist = artifactHistory.get(artifactId) ?? []
+      const nextNum = hist.length + 1
+      const versionId = id()
+      const branchId = id()
+      const now = Date.now()
+      const doc: ArtifactDocument = {
+        ...base,
+        title: title?.trim() || base.title,
+        versionId,
+        versionNumber: nextNum,
+        parentVersionId: fromVersionId,
+        source: 'user',
+        content,
+        sha256: `mock-sha-${versionId}`,
+        changeSummary: branchLabel ? `从 v${base.versionNumber} 分支：${branchLabel}` : `从 v${base.versionNumber} 派生新方案`,
+        revertedFromVersionId: null,
+        createdAt: now,
+      }
+      artifactVersions.set(versionId, doc)
+      hist.push({
+        id: versionId,
+        versionNumber: nextNum,
+        parentId: fromVersionId,
+        source: 'user',
+        messageId: null,
+        language: base.language,
+        title: doc.title,
+        changeSummary: doc.changeSummary,
+        revertedFromVersionId: null,
+        sha256: doc.sha256,
+        label: branchLabel,
+        milestone: false,
+        branchId,
+        createdAt: now,
+      })
+      artifactHistory.set(artifactId, hist)
+      return later(doc, 15)
+    },
+    artifactCompareMulti: async (conversationId, artifactId, baseVersionId, compareIds): Promise<ArtifactMultiCompareResult> => {
+      const diffs = await Promise.all(
+        compareIds.map((cid) => extendedMock.artifactDiff(conversationId, artifactId, baseVersionId, cid)),
+      )
+      return { artifactId, baseVersionId, compareIds: [...compareIds], diffs }
+    },
+    artifactPreviewMeasure: (html, viewportWidth, viewportHeight, maxSingleHeight = 4096): Promise<HtmlCaptureMetrics> => {
+      const safeW = Math.max(1, viewportWidth)
+      const safeH = Math.max(1, viewportHeight)
+      const maxH = Math.max(safeH, maxSingleHeight ?? 4096)
+      const overflowRects: HtmlCaptureMetrics['overflowRects'] = []
+      const widthRe = /width\s*:\s*(\d+(?:\.\d+)?)px/gi
+      let m: RegExpExecArray | null
+      while ((m = widthRe.exec(html)) !== null) {
+        const w = Number(m[1])
+        if (w > safeW) {
+          overflowRects.push({ selector: `style@${m.index}`, left: 0, right: w, top: 0, height: 40, overflowPx: Math.round(w - safeW) })
+        }
+      }
+      let fullHeight = safeH
+      const heightRe = /height\s*:\s*(\d+(?:\.\d+)?)px/gi
+      while ((m = heightRe.exec(html)) !== null) {
+        const h = Math.ceil(Number(m[1]))
+        if (h > fullHeight) fullHeight = h
+      }
+      const requiresTiling = fullHeight > maxH
+      return later({
+        viewportWidth: safeW,
+        viewportHeight: safeH,
+        fullHeight,
+        requiresTiling,
+        tileCount: requiresTiling ? Math.ceil(fullHeight / maxH) : 1,
+        overflowRects,
+      }, 15)
+    },
+    artifactExportPreview: (_conversationId, artifactId, mode: ArtifactExportMode, versionId = null, pageBreaks = null, knownLocalPaths = null, pdfHtml: string | null = null): Promise<ArtifactExportPreview> => {
+      const doc = (versionId ? artifactVersions.get(versionId) : null) ?? artifacts.get(artifactId)
+      if (!doc) return fail(err('notFound', '作品版本不存在'))
+      if (mode === 'pdf' && !pdfHtml?.trim()) {
+        return fail(err('invalid', 'PDF 导出预览缺少打印页面内容（pdfHtml），无法签发绑定打印载荷的预览摘要'))
+      }
+      const lower = doc.content.toLowerCase()
+      const hasInlineScripts = lower.includes('<script') || /on[a-z]+\s*=/.test(lower)
+      const known = new Set(knownLocalPaths ?? [])
+      const externalLinks: string[] = []
+      const missingImages: string[] = []
+      const manifest: ArtifactExportPreview['manifest'] = []
+      if (hasInlineScripts) {
+        manifest.push({ kind: 'inlineScript', detail: '包含内联脚本或事件处理器', severity: 'warning' })
+      }
+      const attrRe = /(?:src|href)\s*=\s*["']([^"']+)["']/gi
+      let m: RegExpExecArray | null
+      while ((m = attrRe.exec(doc.content)) !== null) {
+        const val = m[1].trim()
+        if (/^https?:\/\//i.test(val) || val.startsWith('//')) {
+          if (!externalLinks.includes(val)) {
+            externalLinks.push(val)
+            manifest.push({ kind: 'externalLink', detail: `外链资源：${val}`, severity: 'warning' })
+          }
+        } else if (m[0].toLowerCase().startsWith('src') && !val.startsWith('data:') && !val.startsWith('blob:') && !known.has(val)) {
+          if (!missingImages.includes(val)) {
+            missingImages.push(val)
+            manifest.push({ kind: 'missingImage', detail: `本地引用缺失：${val}`, severity: 'error' })
+          }
+        }
+      }
+      const breaks = [...new Set((pageBreaks ?? []).filter((n) => n > 0))].sort((a, b) => a - b)
+      const pdfHash = (() => {
+        let h = 2166136261
+        for (let i = 0; i < (pdfHtml ?? '').length; i++) {
+          h ^= (pdfHtml ?? '').charCodeAt(i)
+          h = Math.imul(h, 16777619)
+        }
+        return (h >>> 0).toString(16).padStart(8, '0')
+      })()
+      return later({
+        artifactId: doc.id,
+        versionId: doc.versionId,
+        mode,
+        pageBreaks: breaks,
+        pageCount: breaks.length + 1,
+        manifest,
+        digest: `${doc.versionId}:${doc.sha256}:${mode}:${breaks.join(',')}:${pdfHash}`,
+        hasInlineScripts,
+        missingImages,
+        externalLinks,
+      }, 15)
+    },
+    artifactExportZip: (_conversationId, artifactId, targetPath, versionId = null): Promise<OfflineZipManifest> => {
+      const doc = (versionId ? artifactVersions.get(versionId) : null) ?? artifacts.get(artifactId)
+      if (!doc) return fail(err('notFound', '作品版本不存在'))
+      return later({
+        writtenPath: targetPath,
+        entries: [{ relativePath: 'index.html', sha256: doc.sha256, bytes: doc.content.length, sourceRef: null }],
+        blocked: [],
+        sha256: doc.sha256,
+      }, 15)
+    },
   }
   return completeMock
 }

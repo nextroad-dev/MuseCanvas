@@ -272,6 +272,8 @@ describe('013 · US2 & US3: archived view, sidebar, titlebar, and conversation s
     expect(chatPane).toContain("case 'conversation.search':")
     expect(chatPane).toContain("case 'conversation.read':")
 
-    expect(projectsView).toContain('api.conversationCreate(undefined, detail.project.id)')
+    // F01: project conversation creation goes through the shared store (not a raw API bypass).
+    expect(projectsView).toContain('createConversation(undefined, detail.project.id)')
+    expect(projectsView).not.toContain('api.conversationCreate')
   })
 })

@@ -155,11 +155,19 @@ impl AgentTool for WebFetchTool {
 
     async fn execute(
         &self,
-        _context: ToolContext,
+        context: ToolContext,
         arguments: Value,
         cancel: CancellationToken,
     ) -> AppResult<ToolOutput> {
-        let execution = execute_web_fetch(arguments, cancel, None).await?;
+        let execution = execute_web_fetch_inner(
+            arguments,
+            cancel,
+            None,
+            None,
+            Some(&context.conversation_id),
+            Some(&context.request_id),
+        )
+        .await?;
         Ok(execution.output)
     }
 }
@@ -171,8 +179,28 @@ pub async fn execute_web_fetch(
     cancel: CancellationToken,
     cross_origin_guard: Option<CrossOriginGuard>,
 ) -> AppResult<WebFetchExecution> {
+    execute_web_fetch_inner(arguments, cancel, cross_origin_guard, None, None, None).await
+}
+
+pub(crate) async fn execute_web_fetch_inner(
+    arguments: Value,
+    cancel: CancellationToken,
+    cross_origin_guard: Option<CrossOriginGuard>,
+    db: Option<&Arc<std::sync::Mutex<rusqlite::Connection>>>,
+    conversation_id: Option<&str>,
+    request_id: Option<&str>,
+) -> AppResult<WebFetchExecution> {
     let args = parse_args(arguments)?;
-    execute_web_fetch_with_cursor_step(args, None, cancel, cross_origin_guard).await
+    execute_web_fetch_with_cursor_step_inner(
+        args,
+        None,
+        cancel,
+        cross_origin_guard,
+        db,
+        conversation_id,
+        request_id,
+    )
+    .await
 }
 
 /// Executes static HTTP `web.fetch` with an optional step ID encoded into `nextCursor`
@@ -183,7 +211,83 @@ pub async fn execute_web_fetch_with_cursor_step(
     cancel: CancellationToken,
     cross_origin_guard: Option<CrossOriginGuard>,
 ) -> AppResult<WebFetchExecution> {
-    let fetched = fetch_public_webpage(&args.url, cancel, cross_origin_guard).await?;
+    execute_web_fetch_with_cursor_step_inner(
+        args,
+        cursor_step_id,
+        cancel,
+        cross_origin_guard,
+        None,
+        None,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn execute_web_fetch_with_cursor_step_inner(
+    args: WebFetchArgs,
+    cursor_step_id: Option<&str>,
+    cancel: CancellationToken,
+    cross_origin_guard: Option<CrossOriginGuard>,
+    db: Option<&Arc<std::sync::Mutex<rusqlite::Connection>>>,
+    conversation_id: Option<&str>,
+    request_id: Option<&str>,
+) -> AppResult<WebFetchExecution> {
+    let destination = args.url.trim().to_owned();
+    if cancel.is_cancelled() {
+        crate::commands::settings::record_outbound_audit_shared(
+            db,
+            &destination,
+            "fetch",
+            0,
+            "cancelled",
+            conversation_id,
+            request_id,
+        );
+        return Err(AppError::new(
+            crate::contract::ErrorKind::Network,
+            "网页读取已取消",
+        ));
+    }
+    crate::commands::settings::ensure_outbound_allowed_shared(
+        db,
+        &destination,
+        "fetch",
+        conversation_id,
+        request_id,
+    )?;
+    let fetched = match fetch_public_webpage(&args.url, cancel.clone(), cross_origin_guard).await {
+        Ok(fetched) => {
+            crate::commands::settings::record_outbound_audit_shared(
+                db,
+                &destination,
+                "fetch",
+                fetched.body_bytes.len() as u64,
+                "allowed",
+                conversation_id,
+                request_id,
+            );
+            fetched
+        }
+        Err(err) => {
+            let outcome = if cancel.is_cancelled() {
+                "cancelled"
+            } else if err.message.contains("严格离线") {
+                "blocked_offline"
+            } else {
+                "error"
+            };
+            crate::commands::settings::record_outbound_audit_shared(
+                db,
+                &destination,
+                "fetch",
+                0,
+                outcome,
+                conversation_id,
+                request_id,
+            );
+            return Err(err);
+        }
+    };
     let mut exec = build_execution_from_fetched(fetched, args.cursor.as_deref(), args.max_chars)?;
     if let (Some(step_id), Some(raw_next)) = (cursor_step_id, exec.snapshot.next_cursor.take()) {
         let wrapped = super::web_fetch_pipeline::encode_step_cursor(step_id, &raw_next);
@@ -559,5 +663,112 @@ mod tests {
         assert!(exec.output.content.contains("<<<UNTRUSTED_WEB_PAGE_DATA>>>"));
         assert!(exec.output.content.contains("版本=1.0 | 日期=2025-12-01 | 状态=已发布"));
         assert!(exec.output.compute_result.is_none());
+    }
+
+    struct ResetOffline;
+    impl Drop for ResetOffline {
+        fn drop(&mut self) {
+            crate::runtime::set_strict_offline_active(false);
+        }
+    }
+
+    #[tokio::test]
+    async fn web_fetch_checks_db_offline_audits_blocked_allowed_and_cancelled() {
+        use axum::{routing::get, Router};
+        let _guard = ResetOffline;
+        crate::runtime::set_strict_offline_active(false);
+        let conn = crate::repo::test_conn();
+        let db = Arc::new(std::sync::Mutex::new(conn));
+        {
+            let conn = db.lock().unwrap();
+            crate::repo::settings::set_strict_offline(&conn, true).unwrap();
+        }
+        let blocked_url = "https://api.fetch.example.test:9443/private";
+        let err = execute_web_fetch_inner(
+            json!({"url": blocked_url}),
+            CancellationToken::new(),
+            None,
+            Some(&db),
+            Some("conv-fetch"),
+            Some("req-blocked"),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("离线"));
+        {
+            let conn = db.lock().unwrap();
+            let logs = crate::repo::settings::list_outbound_audit(&conn, Some(10)).unwrap();
+            assert_eq!(logs.len(), 1);
+            assert_eq!(logs[0].destination, "api.fetch.example.test:9443");
+            assert_eq!(logs[0].category, "fetch");
+            assert_eq!(logs[0].outcome, "blocked_offline");
+            assert_eq!(logs[0].bytes, 0);
+            assert_eq!(logs[0].conversation_id.as_deref(), Some("conv-fetch"));
+            assert_eq!(logs[0].request_id.as_deref(), Some("req-blocked"));
+            crate::repo::settings::set_strict_offline(&conn, false).unwrap();
+        }
+
+        let html = "<html><head><title>Fetch Audit</title></head><body><p>hello loopback fetch audit content body. This page contains enough static text to satisfy the extractor minimum body length for the web fetch audit regression test, ensuring that paragraph extraction succeeds and real response bytes are recorded in the local outbound audit log.</p></body></html>";
+        let app = Router::new().route(
+            "/page",
+            get({
+                let html = html.to_owned();
+                move || {
+                    let html = html.clone();
+                    async move { axum::response::Html(html) }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let url = format!("http://{addr}/page");
+        let exec = execute_web_fetch_inner(
+            json!({"url": url}),
+            CancellationToken::new(),
+            None,
+            Some(&db),
+            Some("conv-fetch"),
+            Some("req-allowed"),
+        )
+        .await
+        .unwrap();
+        assert!(exec.output.content.contains("hello loopback fetch audit"));
+        let expected_dest = format!("127.0.0.1:{}", addr.port());
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let err = execute_web_fetch_inner(
+            json!({"url": format!("http://{addr}/page")}),
+            cancelled,
+            None,
+            Some(&db),
+            Some("conv-fetch"),
+            Some("req-cancelled"),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("取消") || err.message.contains("取消"));
+
+        server.abort();
+        let conn = db.lock().unwrap();
+        let logs = crate::repo::settings::list_outbound_audit(&conn, Some(20)).unwrap();
+        let allowed = logs
+            .iter()
+            .find(|l| l.request_id.as_deref() == Some("req-allowed"))
+            .unwrap();
+        assert_eq!(allowed.destination, expected_dest);
+        assert_eq!(allowed.category, "fetch");
+        assert_eq!(allowed.outcome, "allowed");
+        assert_eq!(allowed.bytes, html.len() as u64);
+        let cancelled_row = logs
+            .iter()
+            .find(|l| l.request_id.as_deref() == Some("req-cancelled"))
+            .unwrap();
+        assert_eq!(cancelled_row.outcome, "cancelled");
+        assert_eq!(cancelled_row.bytes, 0);
+        assert_eq!(cancelled_row.destination, expected_dest);
     }
 }

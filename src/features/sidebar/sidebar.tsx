@@ -27,14 +27,16 @@ import {
 } from '@/components/ui/selection-classes'
 import { controlSquare, iconSize } from '@/components/ui/size'
 import { ThemeToggle } from '@/components/ui/theme-toggle'
+import { api } from '@/lib/backend'
 import { cn } from '@/lib/cn'
 import { dialogPanelVariants, menuPanelVariants } from '@/lib/motion'
-import type { Conversation, ProjectSummary, SystemPromptMode } from '@/lib/contract'
+import type { Conversation, ProjectSummary, SmartFilter, SystemPromptMode } from '@/lib/contract'
 import {
   archiveConversation,
   configureConversation,
   deleteConversation,
   isStreaming,
+  loadConversations,
   newConversation,
   openSettings,
   renameConversation,
@@ -42,6 +44,11 @@ import {
   useStore,
 } from '@/state/store'
 import { resolveSidebarScrollTarget } from './sidebar-helpers'
+import {
+  createFavoritesRefreshGate,
+  runFavoritesRefresh,
+  subscribeFavoritesChanged,
+} from './favorites-sync'
 
 export type SidebarView = 'chat' | 'search' | 'library' | 'projects' | 'archived'
 
@@ -53,6 +60,7 @@ interface SidebarProps {
   onNewConversation?: () => void
   scrollToActiveSeq?: number
   projects?: ProjectSummary[]
+  selectedProjectId?: string | null
   onMoveConversationToProject?: (conversationId: string, projectId: string | null) => Promise<void>
 }
 
@@ -75,10 +83,171 @@ export function Sidebar({
   onNewConversation,
   scrollToActiveSeq = 0,
   projects = [],
+  selectedProjectId = null,
   onMoveConversationToProject,
 }: SidebarProps) {
   const conversations = useStore((s) => s.conversations)
-  const activeConversations = conversations.filter((c) => !c.archived)
+  const activeConversations = conversations.filter((c) => !c.archived).filter((c) => !c.deletedAt)
+  const [trashedConversations, setTrashedConversations] = useState<Conversation[]>([])
+  const [restoreProjectMap, setRestoreProjectMap] = useState<Record<string, string>>({})
+  const [smartFilters, setSmartFilters] = useState<SmartFilter[]>([])
+  const [activeSmartFilterId, setActiveSmartFilterId] = useState<string | null>(null)
+  const [newFilterName, setNewFilterName] = useState('')
+  const [newFilterFavoriteOnly, setNewFilterFavoriteOnly] = useState(false)
+  const [favoriteConversationIds, setFavoriteConversationIds] = useState<Set<string>>(new Set())
+  const [batchMode, setBatchMode] = useState(false)
+  const [selectedBatchIds, setSelectedBatchIds] = useState<string[]>([])
+  const [batchStatus, setBatchStatus] = useState<string | null>(null)
+  const [batchTag, setBatchTag] = useState('')
+  const [batchMoveTarget, setBatchMoveTarget] = useState('')
+  const [batchExportDir, setBatchExportDir] = useState('')
+  const batchRequestIdRef = useRef<string>('')
+  const [trashOpen, setTrashOpen] = useState(false)
+  const [purgeTarget, setPurgeTarget] = useState<Conversation | null>(null)
+  const activeSmartFilter = smartFilters.find((f) => f.id === activeSmartFilterId) ?? null
+
+  const refreshTrashList = useCallback(() => {
+    void api
+      .conversationListTrash()
+      .then(setTrashedConversations)
+      .catch(() => {})
+  }, [])
+
+  const [favoriteRefreshGate] = useState(createFavoritesRefreshGate)
+  const refreshFavorites = useCallback(() => {
+    void runFavoritesRefresh({
+      gate: favoriteRefreshGate,
+      listFavorites: () => api.messageListFavorites(selectedProjectId),
+      apply: setFavoriteConversationIds,
+    })
+  }, [favoriteRefreshGate, selectedProjectId])
+
+  useEffect(() => {
+    void api
+      .smartFilterList(selectedProjectId)
+      .then((filters) => {
+        setSmartFilters(filters)
+        setActiveSmartFilterId((cur) => (filters.some((f) => f.id === cur) ? cur : null))
+      })
+      .catch(() => {})
+    refreshFavorites()
+    refreshTrashList()
+  }, [refreshFavorites, refreshTrashList, selectedProjectId])
+
+  // A09: favorite toggles happen in other panes/windows; refresh the favorite-only filter immediately.
+  useEffect(() => {
+    const unsubscribe = subscribeFavoritesChanged(() => refreshFavorites())
+    const onWindowFocus = () => refreshFavorites()
+    window.addEventListener('focus', onWindowFocus)
+    return () => {
+      unsubscribe()
+      window.removeEventListener('focus', onWindowFocus)
+    }
+  }, [refreshFavorites])
+
+  useEffect(() => {
+    if (trashOpen) refreshTrashList()
+  }, [trashOpen, refreshTrashList])
+
+  const [newFilterProjectId, setNewFilterProjectId] = useState('')
+  const [newFilterTag, setNewFilterTag] = useState('')
+
+  const filteredConversations = activeSmartFilter
+    ? activeConversations.filter((c) => {
+        const ast = activeSmartFilter.filterAst as {
+          projectId?: string
+          tag?: string
+          query?: string
+          favoriteOnly?: boolean
+        }
+        if (ast.projectId && c.projectId !== ast.projectId) return false
+        if (ast.tag && !(c.tags ?? []).includes(ast.tag)) return false
+        if (ast.query && !c.title.toLowerCase().includes(ast.query.toLowerCase())) return false
+        if (ast.favoriteOnly && !favoriteConversationIds.has(c.id)) return false
+        return true
+      })
+    : activeConversations
+
+  const handleSaveSmartFilter = useCallback(async () => {
+    const name = newFilterName.trim()
+    if (!name) return
+    const filterProjectId = selectedProjectId ?? (newFilterProjectId || null)
+    const ast: Record<string, unknown> = {
+      ...(newFilterFavoriteOnly ? { favoriteOnly: true } : {}),
+      ...(filterProjectId ? { projectId: filterProjectId } : {}),
+      ...(newFilterTag.trim() ? { tag: newFilterTag.trim() } : {}),
+    }
+    const saved = await api.smartFilterSave(name, ast, filterProjectId)
+    setSmartFilters((prev) => [saved, ...prev.filter((f) => f.id !== saved.id)])
+    setActiveSmartFilterId(saved.id)
+    setNewFilterName('')
+    setNewFilterTag('')
+    setNewFilterFavoriteOnly(false)
+    setNewFilterProjectId('')
+  }, [newFilterName, newFilterProjectId, newFilterTag, newFilterFavoriteOnly, selectedProjectId])
+
+  const runBatchAction = useCallback(
+    async (action: 'archive' | 'unarchive' | 'move' | 'tag' | 'untag' | 'export', target: string | null = null) => {
+      if (selectedBatchIds.length === 0) return null
+      if (action === 'tag' && !target?.trim()) return null
+      if (action === 'move' && target) {
+        const crossProject = conversations.filter(
+          (c) => selectedBatchIds.includes(c.id) && (c.projectId ?? '') !== target,
+        )
+        if (
+          crossProject.length > 0 &&
+          typeof window.confirm === 'function' &&
+          !window.confirm(`所选会话中有 ${crossProject.length} 个属于其他项目，确认跨项目移动到目标项目？`)
+        ) {
+          return null
+        }
+      }
+      setBatchStatus(null)
+      if (!batchRequestIdRef.current) {
+        batchRequestIdRef.current =
+          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? `batch-${crypto.randomUUID()}`
+            : `batch-${Date.now()}`
+      }
+      try {
+        const res = await api.conversationBatchAction({
+          ids: selectedBatchIds,
+          action,
+          target,
+          requestId: batchRequestIdRef.current,
+        })
+        const okCount = res.itemResults.filter((r) => r.ok).length
+        const failCount = res.itemResults.length - okCount
+        const rejected = res.itemResults
+          .filter((r) => !r.ok && r.error)
+          .slice(0, 2)
+          .map((r) => r.error)
+          .join('；')
+        setBatchStatus(
+          `批量操作完成：成功 ${okCount} 项${failCount > 0 ? `，拒绝 ${failCount} 项${rejected ? `（${rejected}）` : ''}` : ''}${action === 'move' && target ? '，目标项目已预检' : ''}`,
+        )
+        setSelectedBatchIds([])
+        void loadConversations()
+        return res
+      } catch (e) {
+        setBatchStatus(
+          `批量操作失败：${e instanceof Error ? e.message : typeof e === 'object' && e !== null && 'message' in e ? String((e as { message?: unknown }).message ?? '未知错误') : '未知错误'}`,
+        )
+        return null
+      } finally {
+        // Always release the idempotency key so a failed request can be retried with a fresh one.
+        batchRequestIdRef.current = ''
+      }
+    },
+    [conversations, selectedBatchIds],
+  )
+
+  const moveConversationToTrash = useCallback(async (conversationId: string) => {
+    const res = await api.conversationTrash(conversationId)
+    void loadConversations()
+    refreshTrashList()
+    return res
+  }, [refreshTrashList])
   const activeId = useStore((s) => s.activeId)
   const settingsOpen = useStore((s) => s.settingsOpen)
   const loadError = useStore((s) => s.loadError)
@@ -124,7 +293,7 @@ export function Sidebar({
   }, [scrollToActiveSeq, activeId, activeConversations, collapsed])
 
   const projectNames = new Map(projects.map((p) => [p.project.id, p.project.name]))
-  const groupedConversations = groupConversationsByTime(activeConversations)
+  const groupedConversations = groupConversationsByTime(filteredConversations)
 
   return (
     <aside
@@ -201,7 +370,290 @@ export function Sidebar({
       </nav>
 
       <nav ref={listNavRef} aria-label="会话列表" className="scroll-fade-y min-h-0 flex-1 overflow-y-auto px-2 py-2.5">
-        {!collapsed && loaded && activeConversations.length === 0 && (
+        {!collapsed && (
+          <div className="mb-2 flex flex-col gap-1.5 rounded-control border border-workspace-divider/80 bg-surface/60 p-2 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setBatchMode((v) => !v)
+                  setSelectedBatchIds([])
+                  setBatchStatus(null)
+                }}
+                className={buttonClass(batchMode ? 'primary' : 'ghost', 'sm')}
+              >
+                {batchMode ? '退出批量' : '批量管理'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setTrashOpen((v) => !v)}
+                className={buttonClass(trashOpen ? 'tonal' : 'ghost', 'sm')}
+              >
+                回收站 ({trashedConversations.length})
+              </button>
+            </div>
+            <div className="flex flex-col gap-1">
+              <div className="flex items-center gap-1">
+                <input
+                  type="text"
+                  value={newFilterName}
+                  onChange={(e) => setNewFilterName(e.target.value)}
+                  placeholder="保存智能筛选…"
+                  aria-label="智能筛选名称"
+                  className="min-w-0 flex-1 rounded-control border border-border bg-surface px-2 py-1 text-xs text-foreground"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleSaveSmartFilter()}
+                  className={buttonClass('tonal', 'sm')}
+                >
+                  存筛选
+                </button>
+              </div>
+              <div className="flex items-center gap-1">
+                <select
+                  aria-label="筛选所属项目"
+                  value={newFilterProjectId}
+                  onChange={(e) => setNewFilterProjectId(e.target.value)}
+                  className="min-w-0 flex-1 rounded-control border border-border bg-surface px-1.5 py-0.5 text-2xs text-foreground"
+                >
+                  <option value="">全部项目</option>
+                  {projects.map((p) => (
+                    <option key={p.project.id} value={p.project.id}>
+                      {p.project.name}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  value={newFilterTag}
+                  onChange={(e) => setNewFilterTag(e.target.value)}
+                  placeholder="标签交集"
+                  aria-label="智能筛选标签"
+                  className="w-20 rounded-control border border-border bg-surface px-1.5 py-0.5 text-2xs text-foreground"
+                />
+                <label className="inline-flex items-center gap-1 text-2xs text-muted-foreground">
+                  <input
+                    type="checkbox"
+                    checked={newFilterFavoriteOnly}
+                    onChange={(e) => setNewFilterFavoriteOnly(e.target.checked)}
+                  />
+                  仅收藏消息会话
+                </label>
+              </div>
+            </div>
+            {smartFilters.length > 0 && (
+              <div className="flex flex-wrap gap-1">
+                <button
+                  type="button"
+                  onClick={() => setActiveSmartFilterId(null)}
+                  className={buttonClass(activeSmartFilterId === null ? 'tonal' : 'ghost', 'sm')}
+                >
+                  全部
+                </button>
+                {smartFilters.map((sf) => (
+                  <span key={sf.id} className="inline-flex items-center gap-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setActiveSmartFilterId(sf.id === activeSmartFilterId ? null : sf.id)}
+                      className={buttonClass(activeSmartFilterId === sf.id ? 'primary' : 'ghost', 'sm')}
+                    >
+                      {sf.name}
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`删除筛选 ${sf.name}`}
+                      onClick={() => {
+                        void api.smartFilterDelete(sf.id).then(() => {
+                          setSmartFilters((prev) => prev.filter((item) => item.id !== sf.id))
+                          if (activeSmartFilterId === sf.id) setActiveSmartFilterId(null)
+                        })
+                      }}
+                      className="rounded-sm px-1 text-xs text-muted-foreground hover:bg-tonal-hover hover:text-danger"
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+            {batchMode && (
+              <div className="flex flex-col gap-1.5 border-t border-workspace-divider pt-1.5">
+                <span className="text-muted-foreground">已选 {selectedBatchIds.length} 项</span>
+                <div className="flex flex-wrap gap-1">
+                  <button
+                    type="button"
+                    disabled={selectedBatchIds.length === 0}
+                    onClick={() => void runBatchAction('archive')}
+                    className={buttonClass('tonal', 'sm')}
+                  >
+                    批量归档
+                  </button>
+                  <button
+                    type="button"
+                    disabled={selectedBatchIds.length === 0}
+                    onClick={() => void runBatchAction('unarchive')}
+                    className={buttonClass('ghost', 'sm')}
+                  >
+                    取消归档
+                  </button>
+                </div>
+                <div className="flex items-center gap-1">
+                  <input
+                    type="text"
+                    value={batchTag}
+                    onChange={(e) => setBatchTag(e.target.value)}
+                    placeholder="标签名"
+                    aria-label="批量标签名称"
+                    className="min-w-0 flex-1 rounded-control border border-border bg-surface px-1.5 py-0.5 text-2xs text-foreground"
+                  />
+                  <button
+                    type="button"
+                    disabled={selectedBatchIds.length === 0 || !batchTag.trim()}
+                    onClick={() => void runBatchAction('tag', batchTag.trim())}
+                    className={buttonClass('tonal', 'sm')}
+                  >
+                    打标签
+                  </button>
+                </div>
+                <div className="flex items-center gap-1">
+                  <select
+                    aria-label="批量移动目标项目"
+                    value={batchMoveTarget}
+                    onChange={(e) => setBatchMoveTarget(e.target.value)}
+                    className="min-w-0 flex-1 rounded-control border border-border bg-surface px-1.5 py-0.5 text-2xs text-foreground"
+                  >
+                    <option value="">选择目标项目…</option>
+                    {projects.map((p) => (
+                      <option key={p.project.id} value={p.project.id}>
+                        {p.project.name}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={selectedBatchIds.length === 0 || !batchMoveTarget}
+                    onClick={() => void runBatchAction('move', batchMoveTarget)}
+                    className={buttonClass('tonal', 'sm')}
+                  >
+                    批量移动
+                  </button>
+                </div>
+                <div className="flex items-center gap-1">
+                  <input
+                    type="text"
+                    readOnly
+                    value={batchExportDir}
+                    placeholder="尚未选择导出目录"
+                    aria-label="批量导出目录"
+                    className="min-w-0 flex-1 rounded-control border border-border bg-surface px-1.5 py-0.5 text-2xs text-foreground"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void api
+                        .conversationPickExportDir()
+                        .then((dir) => {
+                          if (dir) setBatchExportDir(dir)
+                        })
+                        .catch((e) => setBatchStatus(e instanceof Error ? e.message : '选择导出目录失败'))
+                    }}
+                    className={buttonClass('ghost', 'sm')}
+                  >
+                    选目录
+                  </button>
+                  <button
+                    type="button"
+                    disabled={selectedBatchIds.length === 0}
+                    onClick={() => {
+                      void (async () => {
+                        let dir = batchExportDir
+                        if (!dir) {
+                          try {
+                            const picked = await api.conversationPickExportDir()
+                            if (!picked) return
+                            dir = picked
+                            setBatchExportDir(picked)
+                          } catch (e) {
+                            setBatchStatus(e instanceof Error ? e.message : '选择导出目录失败')
+                            return
+                          }
+                        }
+                        await runBatchAction('export', dir)
+                      })()
+                    }}
+                    className={buttonClass('tonal', 'sm')}
+                  >
+                    批量导出
+                  </button>
+                </div>
+                {batchStatus && <p className="m-0 text-muted-foreground">{batchStatus}</p>}
+              </div>
+            )}
+            {trashOpen && (
+              <div aria-label="回收站列表" className="flex flex-col gap-1 border-t border-workspace-divider pt-1.5">
+                {trashedConversations.length === 0 ? (
+                  <p className="m-0 text-muted-foreground">回收站为空</p>
+                ) : (
+                  trashedConversations.map((tc) => {
+                    const origMissing =
+                      Boolean(tc.originalProjectId) &&
+                      !projects.some((p) => p.project.id === tc.originalProjectId)
+                    const chosenTarget = restoreProjectMap[tc.id] ?? ''
+                    return (
+                      <div key={tc.id} className="flex flex-col gap-1 rounded-sm bg-tonal/50 px-1.5 py-1">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="truncate text-foreground">{tc.title}</span>
+                          <div className="flex shrink-0 items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void api
+                                  .conversationRestore(tc.id, origMissing ? (chosenTarget || null) : null)
+                                  .then(() => {
+                                    void loadConversations()
+                                    refreshTrashList()
+                                  })
+                              }
+                              className={buttonClass('ghost', 'sm')}
+                            >
+                              恢复
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setPurgeTarget(tc)}
+                              className={buttonClass('danger', 'sm')}
+                            >
+                              彻底删除
+                            </button>
+                          </div>
+                        </div>
+                        {origMissing && (
+                          <select
+                            aria-label="原项目已删除，选择恢复目标项目"
+                            value={chosenTarget}
+                            onChange={(e) =>
+                              setRestoreProjectMap((prev) => ({ ...prev, [tc.id]: e.target.value }))
+                            }
+                            className="rounded-control border border-border bg-surface px-1.5 py-0.5 text-2xs text-foreground"
+                          >
+                            <option value="">恢复到无所属项目</option>
+                            {projects.map((p) => (
+                              <option key={p.project.id} value={p.project.id}>
+                                恢复到项目：{p.project.name}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                      </div>
+                    )
+                  })
+                )}
+              </div>
+            )}
+          </div>
+        )}
+        {!collapsed && loaded && filteredConversations.length === 0 && (
           <p className="px-2.5 py-2 text-xs text-muted-foreground">暂无会话</p>
         )}
         {!collapsed && loadError && (
@@ -245,28 +697,43 @@ export function Sidebar({
                 </div>
                 <ul className="flex flex-col gap-0.5">
                   {group.items.map((c) => (
-                    <ConversationRow
-                      key={c.id}
-                      conversation={c}
-                      projectName={c.projectId ? (projectNames.get(c.projectId) ?? null) : null}
-                      active={activeView === 'chat' && c.id === activeId}
-                      collapsed={false}
-                      editing={editingId === c.id}
-                      menuOpen={menuFor?.conversation.id === c.id}
-                      onRowRef={setRowRef}
-                      onSelect={() => {
-                        onChangeView?.('chat')
-                        selectConversation(c.id)
-                      }}
-                      onEdit={() => setEditingId(c.id)}
-                      onEditDone={(title) => {
-                        setEditingId(null)
-                        if (title !== null && title.trim() && title.trim() !== c.title) void renameConversation(c.id, title)
-                      }}
-                      onOpenMenu={(anchor) =>
-                        setMenuFor((cur) => (cur?.conversation.id === c.id ? null : { conversation: c, anchor }))
-                      }
-                    />
+                    <div key={c.id} className="flex items-center gap-1">
+                      {batchMode && (
+                        <input
+                          type="checkbox"
+                          aria-label={`选择会话 ${c.title}`}
+                          checked={selectedBatchIds.includes(c.id)}
+                          onChange={(e) => {
+                            setSelectedBatchIds((prev) =>
+                              e.target.checked ? [...prev, c.id] : prev.filter((id) => id !== c.id),
+                            )
+                          }}
+                        />
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <ConversationRow
+                          conversation={c}
+                          projectName={c.projectId ? (projectNames.get(c.projectId) ?? null) : null}
+                          active={activeView === 'chat' && c.id === activeId}
+                          collapsed={false}
+                          editing={editingId === c.id}
+                          menuOpen={menuFor?.conversation.id === c.id}
+                          onRowRef={setRowRef}
+                          onSelect={() => {
+                            onChangeView?.('chat')
+                            selectConversation(c.id)
+                          }}
+                          onEdit={() => setEditingId(c.id)}
+                          onEditDone={(title) => {
+                            setEditingId(null)
+                            if (title !== null && title.trim() && title.trim() !== c.title) void renameConversation(c.id, title)
+                          }}
+                          onOpenMenu={(anchor) =>
+                            setMenuFor((cur) => (cur?.conversation.id === c.id ? null : { conversation: c, anchor }))
+                          }
+                        />
+                      </div>
+                    </div>
                   ))}
                 </ul>
               </div>
@@ -318,6 +785,10 @@ export function Sidebar({
           setMenuFor(null)
           void archiveConversation(target.id)
         }}
+        onTrash={(target) => {
+          setMenuFor(null)
+          void moveConversationToTrash(target.id)
+        }}
         onDelete={(target) => {
           setMenuFor(null)
           setDeleting(target)
@@ -349,6 +820,26 @@ export function Sidebar({
         onConfirm={() => {
           if (deleting) void deleteConversation(deleting.id)
           setDeleting(null)
+        }}
+      />
+
+      <ConfirmDialog
+        open={!!purgeTarget}
+        title="彻底清除回收站会话？"
+        description={purgeTarget ? `二次确认：将永久销毁「${purgeTarget.title}」及关联记录，无法恢复。` : undefined}
+        confirmLabel="确认永久清除"
+        confirmVariant="danger"
+        onCancel={() => setPurgeTarget(null)}
+        onConfirm={() => {
+          if (purgeTarget) {
+            void api
+              .conversationPurge({ conversationId: purgeTarget.id, purgeConfirmed: true })
+              .then(() => {
+                void loadConversations()
+                refreshTrashList()
+              })
+          }
+          setPurgeTarget(null)
         }}
       />
     </aside>
@@ -490,6 +981,7 @@ function ConversationActionMenu({
   onMoveProject,
   onRename,
   onArchive,
+  onTrash,
   onDelete,
 }: {
   menuFor: { conversation: Conversation; anchor: DOMRect } | null
@@ -499,6 +991,7 @@ function ConversationActionMenu({
   onMoveProject: (conversation: Conversation) => void
   onRename: (id: string) => void
   onArchive: (conversation: Conversation) => void
+  onTrash: (conversation: Conversation) => void
   onDelete: (conversation: Conversation) => void
 }) {
   const menuRef = useRef<HTMLDivElement>(null)
@@ -590,6 +1083,19 @@ function ConversationActionMenu({
           >
             <ArchiveIcon className={iconSize.sm} aria-hidden="true" />
             <span>归档</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            disabled={currentStreaming}
+            onClick={() => onTrash(current.conversation)}
+            className={cn(
+              MENU_OPTION_BASE,
+              'hover:bg-tonal-hover disabled:cursor-not-allowed disabled:opacity-50',
+            )}
+          >
+            <TrashIcon className={iconSize.sm} aria-hidden="true" />
+            <span>移入回收站</span>
           </button>
           <div className="my-0.5 border-t border-border" />
           <button

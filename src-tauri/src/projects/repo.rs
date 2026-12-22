@@ -124,6 +124,10 @@ fn conversation_from_row(row: &Row<'_>) -> rusqlite::Result<Conversation> {
         web_search_enabled: web_search_raw != 0,
         archived: archived_raw != 0,
         archived_at: row.get(10)?,
+        tags: Vec::new(),
+        deleted_at: None,
+        original_project_id: None,
+        ephemeral: false,
         created_at: row.get(11)?,
         updated_at: row.get(12)?,
     })
@@ -804,4 +808,34 @@ fn recompute_asset_ref_count(conn: &Connection, asset_id: &str) -> AppResult<u32
         params![total, now_ms(), asset_id],
     )?;
     Ok(u32::try_from(total.max(0)).unwrap_or(u32::MAX))
+}
+
+#[cfg(test)]
+mod f01 {
+    use super::*;
+    use crate::repo::test_conn;
+
+    #[test]
+    fn regression_project_create_and_get_detail() {
+        let conn = test_conn();
+        let p = create(&conn, "自由画布项目", Some("描述"), None).unwrap();
+        let detail = get_detail(&conn, &p.id).unwrap();
+        assert_eq!(detail.project.name, "自由画布项目");
+    }
+
+    #[test]
+    fn gap_project_freeform_board_nodes_and_edges_tables() {
+        let conn = test_conn();
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_boards')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            exists,
+            "RF01 gap: 缺少 project_boards 表保存世界坐标节点 (nodes)、连线 (edges)、视口变换 (transform) 与框选交 AI 预览"
+        );
+    }
 }

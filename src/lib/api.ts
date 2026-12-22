@@ -13,10 +13,17 @@ import type {
   ArtifactEditTarget,
   ArtifactEditTargetRef,
   ArtifactExportInput,
+  ArtifactExportMode,
   ArtifactExportPathSelection,
+  ArtifactExportPreview,
   ArtifactExportResult,
+  ArtifactMultiCompareResult,
   ArtifactPreviewRegistration,
+  ArtifactProposalBatchDecisionInput,
+  ArtifactProposalBatchDecisionResult,
+  ArtifactRegionAnnotation,
   ArtifactSummary,
+  ArtifactTabLayout,
   ArtifactTargetResolved,
   ArtifactType,
   ArtifactVersion,
@@ -33,19 +40,35 @@ import type {
   BackupExportResult,
   BackupPreview,
   BackupRestoreResult,
+  BackupRetentionPolicy,
   BackupSavePathSelection,
   CapabilityCatalogStatus,
+  ChartDataBinding,
   ChatEvent,
   ChatRollbackResult,
   ChatSendResult,
+  ClaimVerifyInput,
   CodexAuthStart,
   CodexAuthStatus,
+  CompositionVisualPatch,
   ComputePlatformStatus,
+  ContextPlan,
   Conversation,
   ConversationAssetItem,
+  ConversationBatchInput,
+  ConversationBatchResult,
+  ConversationPurgeInput,
   ConversationTask,
+  CustomArtifactTypeDefinition,
   CustomStylePack,
   CustomStylePackInput,
+  DependencyImpactPreview,
+  DependencyUpdateInput,
+  DependencyUpdateResult,
+  ErrorKind,
+  EvidenceClaimCheck,
+  EvidenceLocateScope,
+  EvidenceRange,
   ExportedSourceManifest,
   FetchOverview,
   FetchPipelineConfig,
@@ -55,14 +78,25 @@ import type {
   FetchProviderTestResult,
   FetchProviderUpdateInput,
   FetchStepTarget,
+  GlobalShortcutConfig,
+  HtmlCaptureMetrics,
+  ImageCapabilities,
+  ImageEditInput,
+  ImageGenerateInput,
+  ImageGenerateResult,
+  IsolatedNodeSelection,
+  IsolatedVisualEditInput,
   LibraryListQuery,
   LibraryListResult,
   LocalSearchCapability,
   LocalSearchQuery,
   LocalSearchRebuildResult,
   LocalSearchResult,
+  LocalTemplate,
   MemoryCategory, MemoryChange, SmartSettings,
   MemoryProposal,
+  MentionKind,
+  MentionReference,
   Message,
   MessageCursor,
   MessagePage,
@@ -73,22 +107,40 @@ import type {
   McpServerInfo,
   McpServerInput,
   NewProvider,
+  OfflineZipManifest,
+  OutboundAuditEntry,
+  ParallelCompareBranch,
+  ParallelCompareRun,
   Project,
   ProjectAssetBinding,
+  ProjectBoardSelectionPayload,
+  ProjectBoardState,
+  ProjectBrandDiffPreview,
+  ProjectBrandProfile,
   ProjectDeleteImpact,
   ProjectDeleteResult,
   ProjectDetail,
   ProjectInstructionRevision,
   ProjectStyleOverride,
   ProjectSummary,
+  ProjectTransferImportResult,
+  ProjectTransferManifest,
+  ProjectWorkflow,
   Provider,
   ProviderPatch,
+  RedactedRequestPreview,
+  RegionAnnotationDraft,
   RemoteModel,
   ResearchRun,
   ResearchRunDetail,
   ResearchStage,
+  RoutingFallbackDecision,
   RuntimePreferences,
   RuntimePreferencesPatch,
+  ScreenCaptureAnnotation,
+  ScreenCaptureCommitResult,
+  ScreenCaptureRequest,
+  ScreenCaptureStageResult,
   SearchProviderCreateInput,
   SearchProviderInfo,
   SearchProviderTestPreview,
@@ -96,11 +148,33 @@ import type {
   SearchProviderUpdateInput,
   SendPreviewSliceInput,
   SettingEntry,
+  SheetQueryInput,
+  SheetQueryResult,
+  SheetWorkbookSpec,
+  ShortcutBinding,
+  SlidePageSpec,
+  SlidesExportOptions,
+  SourceRefreshPreview,
+  StorageBlobEntry,
+  StorageCleanupPreview,
+  SyncConfig,
+  SyncProjectScopeInput,
+  SyncScopePreview,
+  SyncState,
+  SyncTombstone,
+  TaskRoutingRule,
+  WorkflowParamDef,
+  WorkflowRunInput,
+  WorkflowRunState,
+  WorkflowStepDef,
+  SmartFilter,
   SourceBindingView,
   StylePackDeleteImpact,
   StylePackDeleteResult,
   SystemPromptMode,
   TaskResumeContext,
+  TemplateRenderResult,
+  TemplateSaveInput,
   ThinkingSetting,
   ToolApprovalDecision,
   ToolApprovalPolicy,
@@ -108,7 +182,10 @@ import type {
   UserMemoryInput,
   UserMemoryPatch,
   VisionTarget,
+  VisualNodeOperation,
   WebSearchResult,
+  WindowBounds,
+  WindowWorkspaceState,
 } from './contract'
 
 // ---- conversations
@@ -156,6 +233,15 @@ export const conversationSetWebSearchEnabled = (
   invoke<Conversation>('conversation_set_web_search_enabled', {
     conversationId,
     enabled,
+  })
+
+export const conversationSetPreferredModel = (
+  conversationId: string,
+  modelId: string | null,
+) =>
+  invoke<Conversation>('conversation_set_preferred_model', {
+    conversationId,
+    modelId,
   })
 
 export const messageList = (conversationId: string) =>
@@ -556,6 +642,7 @@ export const chatSend = (
   toolApprovalPolicy: ToolApprovalPolicy | null = null,
   webSearchEnabled: boolean | null = null,
   editTarget: ArtifactEditTargetRef | null = null,
+  taskKind: string | null = null,
 ) =>
   invoke<ChatSendResult>('chat_send', {
     conversationId,
@@ -569,6 +656,7 @@ export const chatSend = (
     toolApprovalPolicy,
     webSearchEnabled,
     editTarget,
+    taskKind,
     onEvent: channel(onEvent),
   })
 
@@ -582,6 +670,7 @@ export const chatRetry = (
   searchProviderId: string | null = null,
   toolApprovalPolicy: ToolApprovalPolicy | null = null,
   webSearchEnabled: boolean | null = null,
+  taskKind: string | null = null,
 ) =>
   invoke<ChatSendResult>('chat_retry', {
     assistantMessageId,
@@ -591,6 +680,7 @@ export const chatRetry = (
     searchProviderId,
     toolApprovalPolicy,
     webSearchEnabled,
+    taskKind,
     onEvent: channel(onEvent),
   })
 
@@ -610,6 +700,7 @@ export const chatEditResend = (
   searchProviderId: string | null = null,
   toolApprovalPolicy: ToolApprovalPolicy | null = null,
   webSearchEnabled: boolean | null = null,
+  taskKind: string | null = null,
 ) =>
   invoke<ChatSendResult>('chat_edit_resend', {
     conversationId,
@@ -621,6 +712,7 @@ export const chatEditResend = (
     searchProviderId,
     toolApprovalPolicy,
     webSearchEnabled,
+    taskKind,
     onEvent: channel(onEvent),
   })
 
@@ -1006,3 +1098,959 @@ export const attachmentPickFiles = () => invoke<string[]>('attachment_pick_files
 
 export const computePlatformStatus = () =>
   invoke<ComputePlatformStatus>('compute_platform_status')
+
+// ---- privacy, strict offline & outbound audit (F06)
+
+export const strictOfflineSet = (offline: boolean) =>
+  invoke<RuntimePreferences>('strict_offline_set', { offline })
+
+export const outboundAuditList = (limit: number | null = null) =>
+  invoke<OutboundAuditEntry[]>('outbound_audit_list', { limit })
+
+export const outboundAuditClear = () =>
+  invoke<number>('outbound_audit_clear')
+
+// ---- artifact version meta, branching, multi-compare, preview measure, export preview & offline zip (A02-A07)
+
+export const artifactSetVersionMeta = (
+  conversationId: string,
+  artifactId: string,
+  versionId: string,
+  label: string | null = null,
+  clearLabel = false,
+  milestone: boolean | null = null,
+) =>
+  invoke<ArtifactVersion>('artifact_set_version_meta', {
+    conversationId,
+    artifactId,
+    versionId,
+    label,
+    clearLabel,
+    milestone,
+  })
+
+export const artifactBranch = (
+  conversationId: string,
+  artifactId: string,
+  fromVersionId: string,
+  content: string,
+  branchLabel: string | null = null,
+  title: string | null = null,
+) =>
+  invoke<ArtifactDocument>('artifact_branch', {
+    conversationId,
+    artifactId,
+    fromVersionId,
+    branchLabel,
+    content,
+    title,
+  })
+
+export const artifactCompareMulti = (
+  conversationId: string,
+  artifactId: string,
+  baseVersionId: string,
+  compareIds: string[],
+) =>
+  invoke<ArtifactMultiCompareResult>('artifact_compare_multi', {
+    conversationId,
+    artifactId,
+    baseVersionId,
+    compareIds,
+  })
+
+export const artifactPreviewMeasure = (
+  html: string,
+  viewportWidth: number,
+  viewportHeight: number,
+  maxSingleHeight: number | null = null,
+) =>
+  invoke<HtmlCaptureMetrics>('artifact_preview_measure', {
+    html,
+    viewportWidth,
+    viewportHeight,
+    maxSingleHeight,
+  })
+
+export const artifactExportPreview = (
+  conversationId: string,
+  artifactId: string,
+  mode: ArtifactExportMode,
+  versionId: string | null = null,
+  pageBreaks: number[] | null = null,
+  knownLocalPaths: string[] | null = null,
+  pdfHtml: string | null = null,
+) =>
+  invoke<ArtifactExportPreview>('artifact_export_preview', {
+    conversationId,
+    artifactId,
+    versionId,
+    mode,
+    pageBreaks,
+    knownLocalPaths,
+    pdfHtml,
+  })
+
+export const artifactExportZip = (
+  conversationId: string,
+  artifactId: string,
+  targetPath: string,
+  versionId: string | null = null,
+  allowOverwrite = false,
+  localAssets: Array<[string, string]> | null = null,
+) =>
+  invoke<OfflineZipManifest>('artifact_export_zip', {
+    conversationId,
+    artifactId,
+    versionId,
+    targetPath,
+    allowOverwrite,
+    localAssets,
+  })
+
+// ---- shortcuts, favorites, smart filters, batch ops, trash, detached windows & screen capture (A08-A13)
+
+export const shortcutBindingsGet = () =>
+  invoke<ShortcutBinding[]>('shortcut_bindings_get')
+
+export const shortcutBindingsSet = (bindings: ShortcutBinding[]) =>
+  invoke<ShortcutBinding[]>('shortcut_bindings_set', { bindings })
+
+export const messageSetFavorite = (messageId: string, favorite: boolean) =>
+  invoke<Message>('message_set_favorite', { messageId, favorite })
+
+export const messageListFavorites = (projectId: string | null = null) =>
+  invoke<Message[]>('message_list_favorites', { projectId })
+
+export const smartFilterList = (projectId: string | null = null) =>
+  invoke<SmartFilter[]>('smart_filter_list', { projectId })
+
+export const smartFilterSave = (
+  name: string,
+  filterAst: Record<string, unknown>,
+  projectId: string | null = null,
+  id: string | null = null,
+) =>
+  invoke<SmartFilter>('smart_filter_save', { id, name, projectId, filterAst })
+
+export const smartFilterDelete = (id: string) =>
+  invoke<void>('smart_filter_delete', { id })
+
+export const conversationBatchAction = (input: ConversationBatchInput) =>
+  invoke<ConversationBatchResult>('conversation_batch_action', { input })
+
+export const conversationPickExportDir = () =>
+  invoke<string | null>('conversation_pick_export_dir')
+
+export const conversationListTrash = () =>
+  invoke<Conversation[]>('conversation_list_trash')
+
+export const conversationTrash = (conversationId: string) =>
+  invoke<Conversation>('conversation_trash', { conversationId })
+
+export const conversationRestore = (
+  conversationId: string,
+  fallbackProjectId: string | null = null,
+) =>
+  invoke<Conversation>('conversation_restore', { conversationId, fallbackProjectId })
+
+export const conversationPurge = (input: ConversationPurgeInput) =>
+  invoke<void>('conversation_purge', { input })
+
+export const windowDetachConversation = (
+  conversationId: string,
+  viewMode: string | null = null,
+  bounds: WindowBounds | null = null,
+) =>
+  invoke<WindowWorkspaceState>('window_detach_conversation', {
+    conversationId,
+    viewMode,
+    bounds,
+  })
+
+export const windowReclaimBounds = (
+  windowId: string,
+  bounds: WindowBounds,
+  screenWidth: number | null = null,
+  screenHeight: number | null = null,
+) =>
+  invoke<WindowWorkspaceState>('window_reclaim_bounds', {
+    windowId,
+    bounds,
+    screenWidth,
+    screenHeight,
+  })
+
+export const windowSummonMain = () =>
+  invoke<WindowWorkspaceState>('window_summon_main')
+
+export const windowGlobalShortcutGet = () =>
+  invoke<GlobalShortcutConfig>('window_global_shortcut_get')
+
+export const windowGlobalShortcutSet = (enabled: boolean, chord: string) =>
+  invoke<GlobalShortcutConfig>('window_global_shortcut_set', { enabled, chord })
+
+export const captureScreenRegion = (request: ScreenCaptureRequest) =>
+  invoke<ScreenCaptureStageResult>('capture_screen_region', { request })
+
+export const captureCommitAnnotated = (
+  annotation: ScreenCaptureAnnotation,
+  flattenedPngBase64: string | null = null,
+) =>
+  invoke<ScreenCaptureCommitResult>('capture_commit_annotated', {
+    annotation,
+    flattenedPngBase64,
+  })
+
+export const captureCancelTemp = (tempId: string) =>
+  invoke<boolean>('capture_cancel_temp', { tempId })
+
+// ---- creative assets: tabs, message branching, @-mentions, brands, templates, context & ephemeral (B01-B07)
+
+export const artifactTabsGet = (conversationId: string) =>
+  invoke<ArtifactTabLayout>('artifact_tabs_get', { conversationId })
+
+export const artifactTabsSave = (layout: ArtifactTabLayout) =>
+  invoke<ArtifactTabLayout>('artifact_tabs_save', { layout })
+
+export const chatBranchRetry = (
+  conversationId: string,
+  parentMessageId: string,
+  modelId: string,
+  content: string | null = null,
+  requestId: string | null = null,
+) =>
+  invoke<Message>('chat_branch_retry', {
+    conversationId,
+    parentMessageId,
+    modelId,
+    content,
+    requestId,
+  })
+
+export const messageSelectVariant = (
+  conversationId: string,
+  parentMessageId: string,
+  variantId: string,
+) =>
+  invoke<Message>('message_select_variant', {
+    conversationId,
+    parentMessageId,
+    variantId,
+  })
+
+export const mentionSearchCandidates = (
+  conversationId: string,
+  query: string,
+  kind: MentionKind | null = null,
+) =>
+  invoke<MentionReference[]>('mention_search_candidates', {
+    conversationId,
+    query,
+    kind,
+  })
+
+export const mentionResolveAndVerify = (
+  conversationId: string,
+  mentions: MentionReference[],
+) =>
+  invoke<MentionReference[]>('mention_resolve_and_verify', {
+    conversationId,
+    mentions,
+  })
+
+export const projectBrandGet = (projectId: string) =>
+  invoke<ProjectBrandProfile>('project_brand_get', { projectId })
+
+export const projectBrandSave = (
+  projectId: string,
+  palette: Record<string, unknown>,
+  fontRefs: string[],
+  assetIds: string[],
+) =>
+  invoke<ProjectBrandProfile>('project_brand_save', {
+    projectId,
+    palette,
+    fontRefs,
+    assetIds,
+  })
+
+export const projectBrandPreviewDiff = (
+  projectId: string,
+  palette: Record<string, unknown>,
+  fontRefs: string[],
+  assetIds: string[],
+) =>
+  invoke<ProjectBrandDiffPreview>('project_brand_preview_diff', {
+    projectId,
+    palette,
+    fontRefs,
+    assetIds,
+  })
+
+export const templateList = () => invoke<LocalTemplate[]>('template_list')
+
+export const templateSave = (input: TemplateSaveInput) =>
+  invoke<LocalTemplate>('template_save', { input })
+
+export const templateRender = (id: string, values: Record<string, string>) =>
+  invoke<TemplateRenderResult>('template_render', { id, values })
+
+export const templateExport = (id: string) =>
+  invoke<string>('template_export', { id })
+
+export const templateImport = (rawJson: string) =>
+  invoke<LocalTemplate>('template_import', { rawJson })
+
+export const contextPlanInspect = (conversationId: string, modelId: string | null = null) =>
+  invoke<ContextPlan>('context_plan_inspect', { conversationId, modelId })
+
+export const contextItemSetPolicy = (
+  conversationId: string,
+  itemId: string,
+  itemKind: string,
+  pinned: boolean,
+  excluded: boolean,
+  tokenEstimate: number | null = null,
+  modelId: string | null = null,
+) =>
+  invoke<ContextPlan>('context_item_set_policy', {
+    conversationId,
+    itemId,
+    itemKind,
+    pinned,
+    excluded,
+    tokenEstimate,
+    modelId,
+  })
+
+export const contextSummaryUpdate = (
+  conversationId: string,
+  summaryText: string,
+  undo = false,
+  modelId: string | null = null,
+) =>
+  invoke<ContextPlan>('context_summary_update', {
+    conversationId,
+    summaryText,
+    undo,
+    modelId,
+  })
+
+export const ephemeralSessionCreate = (title: string | null = null) =>
+  invoke<Conversation>('ephemeral_session_create', { title })
+
+export const ephemeralSessionClose = (conversationId: string) =>
+  invoke<boolean>('ephemeral_session_close', { conversationId })
+
+export const chatPreviewRedactedRequest = (
+  conversationId: string,
+  modelId: string,
+  draftContent: string,
+  ephemeral = false,
+  attachments: SendPreviewSliceInput[] = [],
+  sources: AttachedSearchSource[] = [],
+  editTarget: ArtifactEditTargetRef | null = null,
+  activeArtifact: ActiveArtifactContext | null = null,
+  searchProviderId: string | null = null,
+  webSearchEnabled: boolean | null = null,
+  toolApprovalPolicy: ToolApprovalPolicy | null = null,
+) =>
+  invoke<RedactedRequestPreview>('chat_preview_redacted_request', {
+    conversationId,
+    modelId,
+    draftContent,
+    ephemeral,
+    attachments,
+    sources,
+    editTarget,
+    activeArtifact,
+    searchProviderId,
+    webSearchEnabled,
+    toolApprovalPolicy,
+  })
+
+// ---- visual editing: Composition, node ops, region annotations/batch proposals & isolated HTML/SVG (C01-C04)
+
+export const artifactApplyVisualPatch = (
+  conversationId: string,
+  artifactId: string,
+  baseVersionId: string,
+  patch: CompositionVisualPatch,
+) =>
+  invoke<ArtifactDocument>('artifact_apply_visual_patch', {
+    conversationId,
+    artifactId,
+    baseVersionId,
+    patch,
+  })
+
+export const artifactApplyNodeOps = (
+  conversationId: string,
+  artifactId: string,
+  baseVersionId: string,
+  operations: VisualNodeOperation[],
+) =>
+  invoke<ArtifactDocument>('artifact_apply_node_ops', {
+    conversationId,
+    artifactId,
+    baseVersionId,
+    operations,
+  })
+
+export const artifactRegionAnnotationsBatch = (
+  conversationId: string,
+  artifactId: string,
+  baseVersionId: string,
+  items: RegionAnnotationDraft[],
+) =>
+  invoke<ArtifactRegionAnnotation[]>('artifact_region_annotations_batch', {
+    conversationId,
+    artifactId,
+    baseVersionId,
+    items,
+  })
+
+export const artifactProposalResolveBatch = (input: ArtifactProposalBatchDecisionInput) =>
+  invoke<ArtifactProposalBatchDecisionResult>('artifact_proposal_resolve_batch', { input })
+
+export const artifactIsolatedInspectTree = (
+  conversationId: string,
+  artifactId: string,
+  versionId: string | null = null,
+) =>
+  invoke<IsolatedNodeSelection[]>('artifact_isolated_inspect_tree', {
+    conversationId,
+    artifactId,
+    versionId,
+  })
+
+export const artifactIsolatedIssueNonce = () =>
+  invoke<string>('artifact_isolated_issue_nonce')
+
+export const artifactIsolatedApplyEdits = (input: IsolatedVisualEditInput) =>
+  invoke<ArtifactDocument>('artifact_isolated_apply_edits', { input })
+
+// ---- agent routing, parallel compare, task control & evidence (D01-D05)
+
+export const routingRulesGet = () => invoke<TaskRoutingRule[]>('routing_rules_get')
+
+export const routingRulesSave = (rules: TaskRoutingRule[]) =>
+  invoke<TaskRoutingRule[]>('routing_rules_save', { rules })
+
+export const routingResolveFallback = (
+  taskKind: string,
+  errorKind: ErrorKind,
+  availableModelIds: string[],
+) =>
+  invoke<RoutingFallbackDecision>('routing_resolve_fallback', {
+    taskKind,
+    errorKind,
+    availableModelIds,
+  })
+
+export const compareRunStart = (
+  conversationId: string,
+  modelIds: string[],
+  budgetTokens: number,
+  perRunEstimate: number | null = null,
+  synthesisReserve: number | null = null,
+  projectId: string | null = null,
+) =>
+  invoke<ParallelCompareRun>('compare_run_start', {
+    conversationId,
+    modelIds,
+    budgetTokens,
+    perRunEstimate,
+    synthesisReserve,
+    projectId,
+  })
+
+export const compareRunGet = (
+  compareId: string,
+  conversationId: string | null = null,
+  projectId: string | null = null,
+) =>
+  invoke<ParallelCompareRun>('compare_run_get', {
+    compareId,
+    conversationId,
+    projectId,
+  })
+
+export const compareRunList = (
+  conversationId: string,
+  projectId: string | null = null,
+) =>
+  invoke<ParallelCompareRun[]>('compare_run_list', {
+    conversationId,
+    projectId,
+  })
+
+export const compareRunSynthesize = (
+  compareId: string,
+  branchResults: ParallelCompareBranch[],
+  synthesisTokens: number | null = null,
+  conversationId: string | null = null,
+  projectId: string | null = null,
+) =>
+  invoke<ParallelCompareRun>('compare_run_synthesize', {
+    compareId,
+    branchResults,
+    synthesisTokens,
+    conversationId,
+    projectId,
+  })
+
+export const compareRunCancel = (
+  compareId: string,
+  conversationId: string | null = null,
+  projectId: string | null = null,
+) =>
+  invoke<ParallelCompareRun>('compare_run_cancel', {
+    compareId,
+    conversationId,
+    projectId,
+  })
+
+export const taskProgressPause = (
+  conversationId: string,
+  taskId: string,
+  checkpoint: string | null = null,
+  outputVersionId: string | null = null,
+) =>
+  invoke<ConversationTask>('task_progress_pause', {
+    conversationId,
+    taskId,
+    checkpoint,
+    outputVersionId,
+  })
+
+export const taskProgressResume = (conversationId: string, taskId: string) =>
+  invoke<ConversationTask>('task_progress_resume', { conversationId, taskId })
+
+export const taskProgressSkipStep = (
+  conversationId: string,
+  taskId: string,
+  stepId: string,
+) =>
+  invoke<ConversationTask>('task_progress_skip_step', {
+    conversationId,
+    taskId,
+    stepId,
+  })
+
+export const taskProgressRetryStep = (
+  conversationId: string,
+  taskId: string,
+  stepId: string,
+) =>
+  invoke<ConversationTask>('task_progress_retry_step', {
+    conversationId,
+    taskId,
+    stepId,
+  })
+
+export const taskProgressEditSteps = (
+  conversationId: string,
+  taskId: string,
+  edits: Array<[string, string]>,
+) =>
+  invoke<ConversationTask>('task_progress_edit_steps', {
+    conversationId,
+    taskId,
+    edits,
+  })
+
+export const taskProgressSupplement = (
+  conversationId: string,
+  taskId: string,
+  note: string,
+) =>
+  invoke<ConversationTask>('task_progress_supplement', {
+    conversationId,
+    taskId,
+    note,
+  })
+
+export const evidenceVerifyClaims = (
+  conversationId: string,
+  claims: ClaimVerifyInput[],
+) =>
+  invoke<EvidenceClaimCheck[]>('evidence_verify_claims', {
+    conversationId,
+    claims,
+  })
+
+export const evidenceLocateQuote = (
+  snapshotId: string,
+  quote: string,
+  scope: EvidenceLocateScope = {},
+) =>
+  invoke<EvidenceRange>('evidence_locate_quote', {
+    snapshotId,
+    quote,
+    conversationId: scope.conversationId ?? null,
+    projectId: scope.projectId ?? null,
+    bindingId: scope.bindingId ?? null,
+    messageId: scope.messageId ?? null,
+    artifactId: scope.artifactId ?? null,
+    versionId: scope.versionId ?? null,
+  })
+
+export const sourceSnapshotRefresh = (
+  bindingId: string,
+  oldSnapshotId: string,
+  fetchedContent: string | null = null,
+  conversationId: string | null = null,
+) =>
+  invoke<SourceRefreshPreview>('source_snapshot_refresh', {
+    bindingId,
+    oldSnapshotId,
+    fetchedContent,
+    conversationId,
+  })
+
+export const sourceBindingConfirmUpdate = (refreshId: string, confirm: boolean) =>
+  invoke<SourceRefreshPreview>('source_binding_confirm_update', {
+    refreshId,
+    confirm,
+  })
+
+// ---- new artifact types: Image, Sheet, Chart Data Binding, Slides & PPTX (E01-E06)
+
+export const imageGenerateCandidates = (input: ImageGenerateInput) =>
+  invoke<ImageGenerateResult>('image_generate_candidates', { input })
+
+export const imageCommitCandidate = (
+  conversationId: string,
+  candidateId: string,
+  title: string | null = null,
+) =>
+  invoke<ArtifactDocument>('image_commit_candidate', {
+    conversationId,
+    candidateId,
+    title,
+  })
+
+export const imageEditApply = (input: ImageEditInput) =>
+  invoke<ArtifactDocument>('image_edit_apply', { input })
+
+export const imageCapabilitiesGet = (modelId: string | null = null) =>
+  invoke<ImageCapabilities>('image_capabilities_get', { modelId })
+
+export const sheetImportFile = (
+  conversationId: string,
+  title: string,
+  format: string,
+  rawContent: string,
+) =>
+  invoke<ArtifactDocument>('sheet_import_file', {
+    conversationId,
+    title,
+    format,
+    rawContent,
+  })
+
+export const sheetUpdateCells = (
+  conversationId: string,
+  artifactId: string,
+  baseVersionId: string,
+  workbook: SheetWorkbookSpec,
+) =>
+  invoke<ArtifactDocument>('sheet_update_cells', {
+    conversationId,
+    artifactId,
+    baseVersionId,
+    workbook,
+  })
+
+export const sheetQueryPivot = (
+  conversationId: string,
+  artifactId: string,
+  query: SheetQueryInput,
+  versionId: string | null = null,
+) =>
+  invoke<SheetQueryResult>('sheet_query_pivot', {
+    conversationId,
+    artifactId,
+    versionId,
+    query,
+  })
+
+export const sheetExportFile = (
+  conversationId: string,
+  artifactId: string,
+  targetPath: string,
+  format: 'csv' | 'xlsx',
+  allowOverwrite = false,
+) =>
+  invoke<{ path: string; format: string; warnings: string[] }>('sheet_export_file', {
+    conversationId,
+    artifactId,
+    targetPath,
+    format,
+    allowOverwrite,
+  })
+
+export const sheetRunPythonAnalysis = (
+  conversationId: string,
+  datasetArtifactId: string,
+  range: string,
+  script: string,
+  query: SheetQueryInput,
+) =>
+  invoke<Record<string, unknown>>('sheet_run_python_analysis', {
+    conversationId,
+    datasetArtifactId,
+    range,
+    script,
+    query,
+  })
+
+export const chartBindDataset = (
+  artifactId: string,
+  datasetArtifactId: string | null,
+  datasetVersion: string,
+  range: string,
+  scriptHash: string,
+  seriesMap: Record<string, unknown>,
+) =>
+  invoke<ChartDataBinding>('chart_bind_dataset', {
+    artifactId,
+    datasetArtifactId,
+    datasetVersion,
+    range,
+    scriptHash,
+    seriesMap,
+  })
+
+export const chartDataBindingGet = (bindingId: string) =>
+  invoke<ChartDataBinding>('chart_data_binding_get', { bindingId })
+
+export const chartRecomputeBinding = (
+  bindingId: string,
+  newDatasetVersion: string | null = null,
+  newSeriesMap: Record<string, unknown> | null = null,
+) =>
+  invoke<ChartDataBinding>('chart_recompute_binding', {
+    bindingId,
+    newDatasetVersion,
+    newSeriesMap,
+  })
+
+export const slidesReorder = (
+  conversationId: string,
+  artifactId: string,
+  baseVersionId: string,
+  slideIds: string[],
+) =>
+  invoke<ArtifactDocument>('slides_reorder', {
+    conversationId,
+    artifactId,
+    baseVersionId,
+    slideIds,
+  })
+
+export const slidesUpdatePage = (
+  conversationId: string,
+  artifactId: string,
+  baseVersionId: string,
+  page: SlidePageSpec,
+  theme: string | null = null,
+) =>
+  invoke<ArtifactDocument>('slides_update_page', {
+    conversationId,
+    artifactId,
+    baseVersionId,
+    page,
+    theme,
+  })
+
+export const slidesRedoSinglePage = (
+  conversationId: string,
+  artifactId: string,
+  baseVersionId: string,
+  slideId: string,
+  newTitle: string,
+  newNotes: string | null = null,
+) =>
+  invoke<ArtifactDocument>('slides_redo_single_page', {
+    conversationId,
+    artifactId,
+    baseVersionId,
+    slideId,
+    newTitle,
+    newNotes,
+  })
+
+export const artifactExportPptx = (
+  conversationId: string,
+  artifactId: string,
+  targetPath: string,
+  options: SlidesExportOptions,
+  versionId: string | null = null,
+  allowOverwrite = false,
+) =>
+  invoke<ArtifactExportResult>('artifact_export_pptx', {
+    conversationId,
+    artifactId,
+    versionId,
+    targetPath,
+    options,
+    allowOverwrite,
+  })
+
+// ---- project board, dependencies, workflows, storage, transfer, custom types & sync (F01-F08)
+
+export const projectBoardGet = (projectId: string) =>
+  invoke<ProjectBoardState>('project_board_get', { projectId })
+
+export const projectBoardSave = (board: ProjectBoardState) =>
+  invoke<ProjectBoardState>('project_board_save', { board })
+
+export const projectBoardBuildAiPreview = (projectId: string, selection: string[]) =>
+  invoke<ProjectBoardSelectionPayload>('project_board_build_ai_preview', {
+    projectId,
+    selection,
+  })
+
+export const artifactDependencyLink = (
+  sourceArtifactId: string,
+  targetArtifactId: string,
+  pinnedVersionId: string | null = null,
+) =>
+  invoke<boolean>('artifact_dependency_link', {
+    sourceArtifactId,
+    targetArtifactId,
+    pinnedVersionId,
+  })
+
+export const artifactDependencyImpact = (
+  sourceArtifactId: string,
+  fromVersion: string,
+  toVersion: string,
+) =>
+  invoke<DependencyImpactPreview>('artifact_dependency_impact', {
+    sourceArtifactId,
+    fromVersion,
+    toVersion,
+  })
+
+export const artifactDependencyUpdateSelected = (input: DependencyUpdateInput) =>
+  invoke<DependencyUpdateResult>('artifact_dependency_update_selected', { input })
+
+export const workflowSaveFromSession = (
+  projectId: string | null,
+  name: string,
+  steps: WorkflowStepDef[],
+  paramsDef: WorkflowParamDef[],
+) =>
+  invoke<ProjectWorkflow>('workflow_save_from_session', {
+    projectId,
+    name,
+    steps,
+    paramsDef,
+  })
+
+export const workflowList = (projectId: string | null = null) =>
+  invoke<ProjectWorkflow[]>('workflow_list', { projectId })
+
+export const workflowRunStart = (input: WorkflowRunInput) =>
+  invoke<WorkflowRunState>('workflow_run_start', { input })
+
+export const workflowRunResume = (runId: string, toolAuthorized: boolean) =>
+  invoke<WorkflowRunState>('workflow_run_resume', { runId, toolAuthorized })
+
+export const storageUsageReport = () => invoke<StorageBlobEntry[]>('storage_usage_report')
+
+export const storageCleanupPreview = () =>
+  invoke<StorageCleanupPreview>('storage_cleanup_preview')
+
+export const storageCleanupCommit = (previewId: string) =>
+  invoke<StorageCleanupPreview>('storage_cleanup_commit', { previewId })
+
+export const backupRetentionApply = (policy: BackupRetentionPolicy) =>
+  invoke<string[]>('backup_retention_apply', { policy })
+
+export const projectTransferExport = (
+  projectId: string,
+  targetPath: string,
+  allowOverwrite = false,
+) =>
+  invoke<ProjectTransferManifest>('project_transfer_export', {
+    projectId,
+    targetPath,
+    allowOverwrite,
+  })
+
+export const projectTransferInspect = (archivePath: string) =>
+  invoke<ProjectTransferManifest>('project_transfer_inspect', { archivePath })
+
+export const projectTransferImport = (archivePath: string) =>
+  invoke<ProjectTransferImportResult>('project_transfer_import', { archivePath })
+
+export const customArtifactTypeRegister = (definition: CustomArtifactTypeDefinition) =>
+  invoke<CustomArtifactTypeDefinition>('custom_artifact_type_register', {
+    definition: { ...definition, typeKey: definition.typeKey.trim() },
+  })
+
+export const customArtifactTypeList = () =>
+  invoke<CustomArtifactTypeDefinition[]>('custom_artifact_type_list')
+
+export const customArtifactTypeUnregister = (typeKey: string) =>
+  invoke<boolean>('custom_artifact_type_unregister', { typeKey: typeKey.trim() })
+
+export const syncConfigGet = () => invoke<SyncConfig>('sync_config_get')
+
+export const syncPreviewScope = (
+  projectId: string,
+  selectedVersionIds: string[],
+  includeBoard = false,
+  includeAssets = false,
+) =>
+  invoke<SyncScopePreview>('sync_preview_scope', {
+    projectId,
+    selectedVersionIds,
+    includeBoard,
+    includeAssets,
+  })
+
+export const syncEnable = (
+  endpoint: string,
+  projectIds: string[],
+  pairedDeviceId: string,
+  selectedVersionIds: string[] | null = null,
+  includeAssets = false,
+  includeBoard = false,
+  pairingSecret: string | null = null,
+  projectScopes: SyncProjectScopeInput[] | null = null,
+) =>
+  invoke<SyncConfig>('sync_enable', {
+    endpoint,
+    projectIds,
+    pairedDeviceId,
+    selectedVersionIds,
+    includeAssets,
+    includeBoard,
+    pairingSecret,
+    projectScopes,
+  })
+
+export const syncRunOnce = () =>
+  invoke<SyncState>('sync_run_once', {})
+
+export const syncDisableAndRevoke = () => invoke<SyncConfig>('sync_disable_and_revoke')
+
+export const syncConfirmRemoteDelete = (
+  projectId: string,
+  objectId: string,
+  confirmed: boolean,
+) =>
+  // Never forward a client-provided receipt: remote deletion is only "verified" when the
+  // backend's own DELETE request succeeds and it returns the server receipt id.
+  invoke<SyncTombstone>('sync_confirm_remote_delete', {
+    projectId,
+    objectId,
+    confirmed,
+    remoteReceiptId: null,
+  })

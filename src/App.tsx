@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { getCurrentWindow } from '@tauri-apps/api/window'
 import { AnimatePresence, MotionConfig, motion } from 'motion/react'
 import { Titlebar } from '@/components/layout/titlebar'
 import { ErrorBoundary } from '@/components/ui/error-boundary'
@@ -15,6 +16,7 @@ import {
 import { sanitizeArtifact } from '@/features/artifact/sanitize'
 import { ArchivedView } from '@/features/archive/archived-view'
 import { ChatPane } from '@/features/chat/chat-pane'
+import { CommandPalette, formatKeyEventChord, type CommandPaletteAction } from '@/features/commands/command-palette'
 import { LibraryView } from '@/features/library/library-view'
 import { SearchView } from '@/features/library/search-view'
 import { ProjectsView } from '@/features/projects/projects-view'
@@ -24,6 +26,7 @@ import { SourcePanel } from '@/features/sources/source-panel'
 import { initAppearance } from '@/lib/appearance'
 import { installDesktopGuards, isTauriDesktop } from '@/lib/desktop'
 import { api } from '@/lib/backend'
+import { escapeLayerTransition } from '@/lib/escape-layers'
 import { SPRING_PANEL, TRANSITION_EXIT, viewFadeVariants } from '@/lib/motion'
 import type {
   ActiveArtifactContext,
@@ -33,6 +36,7 @@ import type {
   ArtifactExportInput,
   ArtifactSummary,
   ArtifactVersion,
+  ShortcutBinding,
   SourceBindingView,
 } from '@/lib/contract'
 import {
@@ -57,9 +61,31 @@ import {
 const SPLIT_STORAGE_KEY = 'muse-split'
 const ARTIFACT_UI_KEY = 'muse-artifact-ui'
 const SIDEBAR_UI_KEY = 'muse-sidebar-ui'
+const WINDOW_SYNC_KEY = 'muse-window-artifact-sync'
 const DEFAULT_RATIO = 0.5
 const MIN_CHAT_PX = 360
 const MIN_PANEL_PX = 320
+const DEFAULT_COMMAND_CHORDS: Record<string, string> = {
+  'command.palette': 'Mod+K',
+  'chat.new': 'Mod+N',
+  'sidebar.toggle': 'Mod+B',
+  'view.focus': 'Mod+Shift+F',
+  'view.fullscreen': 'F11',
+  'window.detachConversation': 'Mod+Shift+D',
+  'window.reclaimBounds': 'Mod+Shift+R',
+  'window.summonMain': 'Ctrl+Alt+M',
+  'settings.open': 'Mod+,',
+}
+
+function readDetachedConversationId(): string | null {
+  try {
+    const params = new URLSearchParams(window.location.search)
+    const id = params.get('detachedConversationId')?.trim()
+    return id ? id : null
+  } catch {
+    return null
+  }
+}
 
 interface ArtifactUiState {
   panelOpen: Record<string, boolean>
@@ -136,6 +162,157 @@ export function App() {
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(initialSidebarUi.selectedProjectId)
   const [collapsed, setCollapsed] = useState(initialSidebarUi.collapsed)
   const [expanded, setExpanded] = useState(false)
+  const [detachedConversationId] = useState<string | null>(readDetachedConversationId)
+  const isDetachedWindow = detachedConversationId !== null
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false)
+  const [focusMode, setFocusMode] = useState(false)
+  const [viewMode, setViewMode] = useState<'normal' | 'focus' | 'fullscreen'>('normal')
+  const [windowConflict, setWindowConflict] = useState<{
+    conversationId: string
+    artifactId: string
+    message: string
+  } | null>(null)
+
+  const syncNativeFullscreen = useCallback((wantFullscreen: boolean) => {
+    if (isTauriDesktop()) {
+      void getCurrentWindow().setFullscreen(wantFullscreen).catch(() => {})
+      return
+    }
+    if (wantFullscreen) {
+      void document.documentElement.requestFullscreen?.().catch(() => {})
+    } else if (document.fullscreenElement) {
+      void document.exitFullscreen?.().catch(() => {})
+    }
+  }, [])
+
+  useEffect(() => {
+    syncNativeFullscreen(viewMode === 'fullscreen')
+  }, [viewMode, syncNativeFullscreen])
+
+  const reclaimCurrentWindowBounds = useCallback(() => {
+    const winId = isDetachedWindow && detachedConversationId ? `detached-${detachedConversationId}` : 'main'
+    const bounds = {
+      x: Math.round(window.screenX || 0),
+      y: Math.round(window.screenY || 0),
+      width: Math.round(window.outerWidth || 1280),
+      height: Math.round(window.outerHeight || 820),
+    }
+    void api.windowReclaimBounds(winId, bounds).catch(() => {})
+  }, [detachedConversationId, isDetachedWindow])
+
+  // Auto-reclaim off-screen window coordinates (e.g. after monitor hot-unplug)
+  useEffect(() => {
+    const checkOffscreen = () => {
+      const availW = window.screen?.availWidth || 1920
+      const availH = window.screen?.availHeight || 1080
+      const sx = window.screenX ?? 0
+      const sy = window.screenY ?? 0
+      const ow = window.outerWidth || 1280
+      const oh = window.outerHeight || 820
+      if (sx + ow < 120 || sx > availW - 120 || sy + oh < 80 || sy > availH - 80) {
+        reclaimCurrentWindowBounds()
+      }
+    }
+    checkOffscreen()
+    window.addEventListener('resize', checkOffscreen)
+    return () => window.removeEventListener('resize', checkOffscreen)
+  }, [reclaimCurrentWindowBounds])
+
+  // Detect concurrent edits from another window (detached <-> main) via localStorage sync event
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== WINDOW_SYNC_KEY || !e.newValue) return
+      try {
+        const payload = JSON.parse(e.newValue) as {
+          conversationId?: string
+          artifactId?: string
+          versionId?: string
+        }
+        if (
+          payload.conversationId &&
+          payload.conversationId === activeIdRef.current &&
+          payload.artifactId &&
+          currentArtifactRef.current?.id === payload.artifactId &&
+          payload.versionId &&
+          currentArtifactRef.current?.versionId !== payload.versionId
+        ) {
+          setWindowConflict({
+            conversationId: payload.conversationId,
+            artifactId: payload.artifactId,
+            message: '检测到另一窗口已更新当前作品，为避免覆盖请先重新加载最新版本。',
+          })
+        }
+      } catch {
+        // ignore malformed cross-window sync payload
+      }
+    }
+    window.addEventListener('storage', onStorage)
+    return () => window.removeEventListener('storage', onStorage)
+  }, [])
+
+  const [shortcutBindings, setShortcutBindings] = useState<ShortcutBinding[]>([])
+  const shortcutBindingsRef = useRef<ShortcutBinding[]>([])
+  const commandHandlersRef = useRef<Record<string, () => void>>({})
+  shortcutBindingsRef.current = shortcutBindings
+
+  useEffect(() => {
+    void api.shortcutBindingsGet().then(setShortcutBindings).catch(() => {})
+    const onUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<ShortcutBinding[]>).detail
+      if (Array.isArray(detail)) setShortcutBindings(detail)
+    }
+    window.addEventListener('muse:shortcuts-updated', onUpdated)
+    return () => window.removeEventListener('muse:shortcuts-updated', onUpdated)
+  }, [])
+
+  useEffect(() => {
+    const effectiveChord = (commandId: string) => {
+      const saved = shortcutBindings.find((b) => b.commandId === commandId)
+      return (saved?.chord ?? DEFAULT_COMMAND_CHORDS[commandId] ?? '').toLowerCase()
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return
+      const chord = formatKeyEventChord(e)
+      if (chord && chord.toLowerCase() === (effectiveChord('command.palette') || 'mod+k')) {
+        e.preventDefault()
+        setCommandPaletteOpen((v) => !v)
+        return
+      }
+      if (chord) {
+        const matched = Object.keys(DEFAULT_COMMAND_CHORDS).find(
+          (id) => id !== 'command.palette' && effectiveChord(id) === chord.toLowerCase(),
+        )
+        if (matched) {
+          // chat.new / sidebar.toggle / settings.open are dispatched by installDesktopGuards
+          // with the same persisted binding table to avoid duplicate invocation.
+          if (matched === 'chat.new' || matched === 'sidebar.toggle' || matched === 'settings.open') {
+            return
+          }
+          e.preventDefault()
+          commandHandlersRef.current[matched]?.()
+          return
+        }
+      }
+      if (e.key === 'Escape' && !commandPaletteOpen) {
+        // A12: Esc exits exactly one layer. An expanded artifact panel owns its
+        // own Esc handler (and calls preventDefault); skip App modes while expanded.
+        const transition = escapeLayerTransition({
+          defaultPrevented: e.defaultPrevented,
+          dialogOpen: Boolean(document.querySelector('[role="dialog"], [role="alertdialog"]')),
+          artifactPanelExpanded: expanded && sidebarView === 'chat',
+          viewMode,
+          focusMode,
+        })
+        if (transition.handledByApp) {
+          e.preventDefault()
+          setViewMode(transition.nextViewMode)
+          setFocusMode(transition.nextFocusMode)
+        }
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [commandPaletteOpen, expanded, focusMode, shortcutBindings, sidebarView, viewMode])
   const [isResizing, setIsResizing] = useState(false)
   const [artifactUi, setArtifactUi] = useState<ArtifactUiState>(loadArtifactUi)
   const [unreadUpdates, setUnreadUpdates] = useState<Record<string, boolean>>({})
@@ -286,11 +463,16 @@ export function App() {
 
   useEffect(() => {
     void initAppearance()
-    void loadConversations()
+    void loadConversations().then(() => {
+      if (detachedConversationId) {
+        setSidebarView('chat')
+        void selectConversation(detachedConversationId)
+      }
+    })
     void loadRuntimePreferences()
     void loadProviders()
     void refreshProjects()
-  }, [])
+  }, [detachedConversationId])
 
   const scheduleComposerFocus = useCallback((expectedOp: number) => {
     if (focusRafRef.current !== null) {
@@ -332,8 +514,9 @@ export function App() {
       onNewConversation: () => void handleNewConversation(),
       onToggleSidebar: () => setCollapsed((v) => !v),
       onToggleSettings: toggleSettings,
+      getBindings: () => shortcutBindingsRef.current,
     })
-  }, [handleNewConversation])
+  }, [handleNewConversation, toggleSettings])
 
   useEffect(() => {
     if (isResizing) return
@@ -538,7 +721,34 @@ export function App() {
       throw new Error('当前没有可保存的作品')
     }
     setActionError(null)
-    const updated = await api.artifactUpdate(currentArtifact.id, baseVersionId, content, title, null)
+    let updated: ArtifactDocument
+    try {
+      updated = await api.artifactUpdate(currentArtifact.id, baseVersionId, content, title, null)
+    } catch (err) {
+      const appErr = toAppError(err)
+      if (appErr.kind === 'invalid' && /版本|冲突|过期|conflict|stale/i.test(appErr.message)) {
+        setWindowConflict({
+          conversationId: activeId,
+          artifactId: currentArtifact.id,
+          message: `保存发生并发冲突：${appErr.message}。请重新加载最新版本避免覆盖。`,
+        })
+      }
+      throw err
+    }
+    setWindowConflict(null)
+    try {
+      localStorage.setItem(
+        WINDOW_SYNC_KEY,
+        JSON.stringify({
+          conversationId: activeId,
+          artifactId: updated.id,
+          versionId: updated.versionId,
+          ts: Date.now(),
+        }),
+      )
+    } catch {
+      // ignore storage quota errors
+    }
     docsByResultRef.current.set(updated, updated)
     const [list, history] = await Promise.all([
       api.artifactList(activeId),
@@ -648,6 +858,34 @@ export function App() {
   const handleExportArtifact = useCallback(async (input: ArtifactExportInput) => {
     if (input.mode === 'pdf') return api.artifactExportPdf(input)
     if (input.mode === 'png') return api.artifactExportPng(input)
+    if (input.mode === 'zip') {
+      const manifest = await api.artifactExportZip(
+        input.conversationId,
+        input.artifactId,
+        input.targetPath,
+        input.versionId ?? null,
+        input.allowOverwrite ?? false,
+        null,
+      )
+      return {
+        path: manifest.writtenPath,
+        bytesWritten: manifest.entries.reduce((acc, e) => acc + e.bytes, 0),
+        sha256: manifest.sha256,
+        mode: 'zip' as const,
+        sidecarPath: null,
+        warnings: manifest.blocked.map((u) => `已拦截外链：${u}`),
+      }
+    }
+    if (input.mode === 'pptx') {
+      return api.artifactExportPptx(
+        input.conversationId,
+        input.artifactId,
+        input.targetPath,
+        { pageSize: '16:9', shapes: [], notesMode: 'speaker', fontMap: {} },
+        input.versionId ?? null,
+        input.allowOverwrite ?? false,
+      )
+    }
     return api.artifactExport(input)
   }, [])
 
@@ -742,9 +980,41 @@ export function App() {
     }
   }, [recoverySnap, getController])
 
+  commandHandlersRef.current = {
+    'view.focus': () =>
+      setFocusMode((prev) => {
+        const next = !prev
+        setViewMode(next ? 'focus' : 'normal')
+        return next
+      }),
+    'view.fullscreen': () =>
+      setViewMode((cur) => (cur === 'fullscreen' ? (focusMode ? 'focus' : 'normal') : 'fullscreen')),
+    'chat.new': () => void handleNewConversation(),
+    'sidebar.toggle': () => setCollapsed((v) => !v),
+    'settings.open': () => toggleSettings(),
+    'window.detachConversation': () => {
+      if (!activeId) return
+      void api
+        .windowDetachConversation(activeId, 'detached', {
+          x: Math.round((window.screenX || 40) + 40),
+          y: Math.round((window.screenY || 40) + 40),
+          width: 1080,
+          height: 760,
+        })
+        .catch((err) => setActionError(toAppError(err).message))
+    },
+    'window.reclaimBounds': () => reclaimCurrentWindowBounds(),
+    'window.summonMain': () => void api.windowSummonMain().catch(() => {}),
+  }
+
   return (
     <MotionConfig reducedMotion="user">
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-workspace-bg text-foreground select-none">
+    <div
+      data-view-mode={viewMode}
+      data-focus-mode={focusMode ? 'true' : 'false'}
+      data-detached-window={isDetachedWindow ? 'true' : 'false'}
+      className="flex h-screen w-screen flex-col overflow-hidden bg-workspace-bg text-foreground select-none"
+    >
       <Titlebar
         collapsed={collapsed}
         onToggleCollapse={() => setCollapsed((v) => !v)}
@@ -757,6 +1027,36 @@ export function App() {
         onOpenWorkspace={openWorkspace}
         conversationArchived={Boolean(activeConversation?.archived)}
         conversationStreaming={activeStreaming}
+        detachedMode={isDetachedWindow}
+        focusMode={focusMode}
+        onToggleFocus={() => {
+          setFocusMode((prev) => {
+            const next = !prev
+            setViewMode((cur) => (cur === 'fullscreen' ? 'fullscreen' : next ? 'focus' : 'normal'))
+            return next
+          })
+        }}
+        onDetachConversation={
+          activeConversation && !isDetachedWindow
+            ? () => {
+                void api
+                  .windowDetachConversation(activeConversation.id, 'detached', {
+                    x: Math.round((window.screenX || 40) + 40),
+                    y: Math.round((window.screenY || 40) + 40),
+                    width: 1080,
+                    height: 760,
+                  })
+                  .catch((err) => setActionError(toAppError(err).message))
+              }
+            : undefined
+        }
+        onSummonMain={
+          isDetachedWindow
+            ? () => {
+                void api.windowSummonMain().catch(() => {})
+              }
+            : undefined
+        }
         onToggleArchive={
           activeConversation
             ? () => {
@@ -769,17 +1069,48 @@ export function App() {
             : undefined
         }
       />
+      {windowConflict && (
+        <div
+          role="alert"
+          className="mx-(--workspace-outer-gap) mt-1 flex items-center justify-between gap-3 rounded-control border border-warning-border bg-warning-soft px-3 py-1.5 text-xs text-warning"
+        >
+          <span>{windowConflict.message}</span>
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                const target = windowConflict
+                setWindowConflict(null)
+                void loadArtifacts(target.conversationId, { preferredId: target.artifactId })
+              }}
+              className="rounded-control border border-warning-border bg-surface px-2 py-0.5 font-medium text-foreground hover:bg-tonal"
+            >
+              重新加载最新
+            </button>
+            <button
+              type="button"
+              onClick={() => setWindowConflict(null)}
+              className="rounded-control px-1.5 py-0.5 text-muted-foreground hover:text-foreground"
+            >
+              忽略
+            </button>
+          </div>
+        </div>
+      )}
       <div className="flex min-h-0 flex-1 gap-(--workspace-pane-gap) overflow-hidden px-(--workspace-outer-gap) pt-(--workspace-top-gap) pb-(--workspace-outer-gap)">
-        <Sidebar
-          collapsed={collapsed}
-          onToggleCollapse={() => setCollapsed((v) => !v)}
-          activeView={sidebarView}
-          onChangeView={setSidebarView}
-          onNewConversation={() => void handleNewConversation()}
-          scrollToActiveSeq={sidebarScrollSeq}
-          projects={projects}
-          onMoveConversationToProject={(cid, pid) => moveConversationToProject(cid, pid)}
-        />
+        {!focusMode && !isDetachedWindow && (
+          <Sidebar
+            collapsed={collapsed}
+            onToggleCollapse={() => setCollapsed((v) => !v)}
+            activeView={sidebarView}
+            onChangeView={setSidebarView}
+            onNewConversation={() => void handleNewConversation()}
+            scrollToActiveSeq={sidebarScrollSeq}
+            projects={projects}
+            selectedProjectId={selectedProjectId}
+            onMoveConversationToProject={(cid, pid) => moveConversationToProject(cid, pid)}
+          />
+        )}
         <div ref={mainRef} className="flex min-w-0 flex-1 overflow-hidden">
           <AnimatePresence mode="wait" initial={false}>
             {sidebarView === 'projects' && (
@@ -1025,6 +1356,86 @@ export function App() {
         </div>
       </div>
       <SettingsModal />
+      <CommandPalette
+        open={commandPaletteOpen}
+        artifacts={artifacts}
+        actions={[
+          {
+            id: 'chat.new',
+            label: '新建会话',
+            category: '会话',
+            defaultChord: DEFAULT_COMMAND_CHORDS['chat.new'],
+            onRun: () => void handleNewConversation(),
+          },
+          {
+            id: 'sidebar.toggle',
+            label: '切换侧栏显示',
+            category: '视图',
+            defaultChord: DEFAULT_COMMAND_CHORDS['sidebar.toggle'],
+            onRun: () => setCollapsed((v) => !v),
+          },
+          {
+            id: 'view.focus',
+            label: focusMode ? '退出专注模式' : '进入专注模式',
+            category: '视图',
+            defaultChord: DEFAULT_COMMAND_CHORDS['view.focus'],
+            onRun: () => {
+              setFocusMode((prev) => {
+                const next = !prev
+                setViewMode(next ? 'focus' : 'normal')
+                return next
+              })
+            },
+          },
+          {
+            id: 'view.fullscreen',
+            label: viewMode === 'fullscreen' ? '退出全屏' : '进入全屏',
+            category: '视图',
+            defaultChord: DEFAULT_COMMAND_CHORDS['view.fullscreen'],
+            onRun: () => setViewMode((cur) => (cur === 'fullscreen' ? (focusMode ? 'focus' : 'normal') : 'fullscreen')),
+          },
+          {
+            id: 'window.detachConversation',
+            label: '在独立窗口打开当前会话',
+            category: '窗口',
+            defaultChord: DEFAULT_COMMAND_CHORDS['window.detachConversation'],
+            onRun: () => {
+              if (!activeId) return
+              void api
+                .windowDetachConversation(activeId, 'detached', {
+                  x: Math.round((window.screenX || 40) + 40),
+                  y: Math.round((window.screenY || 40) + 40),
+                  width: 1080,
+                  height: 760,
+                })
+                .catch((err) => setActionError(toAppError(err).message))
+            },
+          },
+          {
+            id: 'window.reclaimBounds',
+            label: '找回窗口可见位置（多屏复位）',
+            category: '窗口',
+            defaultChord: DEFAULT_COMMAND_CHORDS['window.reclaimBounds'],
+            onRun: () => reclaimCurrentWindowBounds(),
+          },
+          {
+            id: 'window.summonMain',
+            label: '唤起并聚焦主窗口',
+            category: '窗口',
+            defaultChord: DEFAULT_COMMAND_CHORDS['window.summonMain'],
+            onRun: () => void api.windowSummonMain().catch(() => {}),
+          },
+          {
+            id: 'settings.open',
+            label: '打开设置',
+            category: '应用',
+            defaultChord: DEFAULT_COMMAND_CHORDS['settings.open'],
+            onRun: () => toggleSettings(),
+          },
+        ] satisfies CommandPaletteAction[]}
+        onOpenArtifact={(artId) => selectArtifact(artId)}
+        onClose={() => setCommandPaletteOpen(false)}
+      />
     </div>
     </MotionConfig>
   )

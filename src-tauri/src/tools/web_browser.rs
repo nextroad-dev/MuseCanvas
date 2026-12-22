@@ -364,6 +364,12 @@ pub async fn execute_web_browse(
     arguments: Value,
     cancel: CancellationToken,
 ) -> AppResult<WebBrowserExecution> {
+    if crate::runtime::is_strict_offline_active() {
+        return Err(AppError::new(
+            ErrorKind::Network,
+            "严格离线模式已开启，已阻止内部浏览器访问外部网络",
+        ));
+    }
     let target = parse_args(arguments)?;
     match target {
         ParsedBrowseTarget::Url {
@@ -407,6 +413,12 @@ pub async fn execute_web_browse_fallback(
     fetch_args: &WebFetchArgs,
     cancel: CancellationToken,
 ) -> AppResult<WebBrowserExecution> {
+    if crate::runtime::is_strict_offline_active() {
+        return Err(AppError::new(
+            ErrorKind::Network,
+            "严格离线模式已开启，已阻止内部浏览器回退抓取",
+        ));
+    }
     let validated = parse_and_validate_url(&fetch_args.url)?;
     let page = backend
         .load_page(

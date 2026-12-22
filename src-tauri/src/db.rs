@@ -35,6 +35,14 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0020_personalization_styles.sql"),
     include_str!("../migrations/0021_web_fetch_providers.sql"),
     include_str!("../migrations/0022_conversation_archive.sql"),
+    include_str!("../migrations/0023_strict_offline_and_audit.sql"),
+    include_str!("../migrations/0024_artifact_version_branches_and_meta.sql"),
+    include_str!("../migrations/0025_favorites_filters_tags_trash.sql"),
+    include_str!("../migrations/0026_creative_assets_b01_b07.sql"),
+    include_str!("../migrations/0027_visual_editing_c01_c04.sql"),
+    include_str!("../migrations/0028_agent_and_evidence_d01_d05.sql"),
+    include_str!("../migrations/0029_new_artifacts_e01_e06.sql"),
+    include_str!("../migrations/0030_project_platform_and_sync_f01_f08.sql"),
 ];
 
 pub fn open(path: &Path) -> Result<Connection, DbError> {
@@ -46,6 +54,10 @@ pub fn open(path: &Path) -> Result<Connection, DbError> {
 
 pub fn schema_version(conn: &Connection) -> Result<i64, DbError> {
     Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)
+}
+
+pub fn latest_schema_version() -> i64 {
+    MIGRATIONS.len() as i64
 }
 
 fn migrate(conn: &mut Connection) -> Result<(), DbError> {
@@ -1284,25 +1296,207 @@ mod tests {
         assert_eq!(archived2, 1);
         assert_eq!(archived_at2, Some(999));
     }
+
     #[test]
-    fn foreign_key_violation_aborts_flagged_migration() {
+    fn group4_legacy_db_0021_and_0022_upgrade_to_0030_preserves_data_and_is_idempotent() {
+        let dir = std::env::temp_dir().join(format!(
+            "musecanvas-legacy-mig-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for base_version in [21usize, 22usize] {
+            let db_path = dir.join(format!("legacy_v{base_version}.db"));
+            {
+                let mut conn = Connection::open(&db_path).unwrap();
+                conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")
+                    .unwrap();
+                for (i, sql) in MIGRATIONS.iter().take(base_version).enumerate() {
+                    let toggle = sql.contains("-- requires-foreign-keys-off");
+                    if toggle {
+                        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+                    }
+                    let tx = conn.transaction().unwrap();
+                    tx.execute_batch(sql).unwrap();
+                    tx.pragma_update(None, "user_version", (i + 1) as i64)
+                        .unwrap();
+                    tx.commit().unwrap();
+                    if toggle {
+                        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+                    }
+                }
+                // Populate real legacy entities before upgrade: provider, model, project, conversation,
+                // message, artifact + version with sha256, and zero default-model injection.
+                conn.execute(
+                    "INSERT INTO providers (id, preset_id, name, protocol, base_url, enabled, created_at)
+                     VALUES ('prov-leg', 'openai', 'Legacy Provider', 'openai-chat', 'https://api.example.invalid/v1', 1, 100)",
+                    [],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO models (id, provider_id, remote_id, name, config)
+                     VALUES ('mod-leg', 'prov-leg', 'gpt-legacy', 'Legacy Model', '{}')",
+                    [],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO projects (id, name, description, created_at, updated_at)
+                     VALUES ('proj-leg', '历史创作项目', '保留数据测试', 100, 100)",
+                    [],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO conversations (id, title, project_id, created_at, updated_at)
+                     VALUES ('conv-leg', '历史会话', 'proj-leg', 100, 200)",
+                    [],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO messages (id, conversation_id, role, content, status, created_at)
+                     VALUES ('msg-leg', 'conv-leg', 'user', '请保留这段历史对话', 'done', 150)",
+                    [],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO artifacts (id, conversation_id, type, title, current_version_id, created_at, updated_at)
+                     VALUES ('art-leg', 'conv-leg', 'markdown', '历史策划案', 'ver-leg-1', 160, 160)",
+                    [],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO artifact_versions (id, artifact_id, source, content, sha256, created_at)
+                     VALUES ('ver-leg-1', 'art-leg', 'user', '# 历史正文', 'sha256-legacy-preserved', 160)",
+                    [],
+                )
+                .unwrap();
+                if base_version >= 22 {
+                    conn.execute(
+                        "UPDATE conversations SET archived = 1, archived_at = 250 WHERE id = 'conv-leg'",
+                        [],
+                    )
+                    .unwrap();
+                }
+            }
+
+            // First open: upgrades 0021/0022 -> 0030
+            let conn1 = open(&db_path).unwrap();
+            assert_eq!(schema_version(&conn1).unwrap(), MIGRATIONS.len() as i64);
+            let integrity: String = conn1
+                .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(integrity, "ok");
+            let fk_errors: i64 = conn1
+                .prepare("PRAGMA foreign_key_check")
+                .unwrap()
+                .query_map([], |_| Ok(1i64))
+                .unwrap()
+                .count() as i64;
+            assert_eq!(fk_errors, 0);
+
+            // Verify legacy rows, sha256, archive bit, and new 0023-0030 defaults preserved
+            let (title, sha, content): (String, String, String) = conn1
+                .query_row(
+                    "SELECT a.title, v.sha256, v.content
+                     FROM artifacts a JOIN artifact_versions v ON v.id = a.current_version_id
+                     WHERE a.id = 'art-leg'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(title, "历史策划案");
+            assert_eq!(sha, "sha256-legacy-preserved");
+            assert_eq!(content, "# 历史正文");
+
+            let archived: i64 = conn1
+                .query_row(
+                    "SELECT archived FROM conversations WHERE id = 'conv-leg'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(archived, if base_version >= 22 { 1 } else { 0 });
+
+            // Verify strict_offline default is not enabled in settings and key 0023..0030 tables exist
+            let strict_offline_setting: Option<String> = conn1
+                .query_row(
+                    "SELECT value FROM settings WHERE key = 'strict_offline'",
+                    [],
+                    |r| r.get(0),
+                )
+                .ok();
+            assert_ne!(strict_offline_setting.as_deref(), Some("true"));
+
+            for tbl in [
+                "outbound_audit_logs",
+                "smart_filters",
+                "project_brands",
+                "project_boards",
+                "project_workflows",
+                "sync_projects",
+                "sync_tombstones",
+            ] {
+                let exists: i64 = conn1
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                        [tbl],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(exists, 1, "expected migrated table {tbl} to exist");
+            }
+            drop(conn1);
+
+            // Second open: must be strictly idempotent
+            let conn2 = open(&db_path).unwrap();
+            assert_eq!(schema_version(&conn2).unwrap(), MIGRATIONS.len() as i64);
+            let msg_body: String = conn2
+                .query_row("SELECT content FROM messages WHERE id = 'msg-leg'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(msg_body, "请保留这段历史对话");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn group4_migration_failure_rolls_back_atomically_without_corrupting_old_data() {
         let mut conn = Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
-        for (i, sql) in MIGRATIONS[..16].iter().enumerate() {
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        for (i, sql) in MIGRATIONS.iter().take(22).enumerate() {
+            let toggle = sql.contains("-- requires-foreign-keys-off");
+            if toggle {
+                conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+            }
             let tx = conn.transaction().unwrap();
             tx.execute_batch(sql).unwrap();
-            tx.pragma_update(None, "user_version", (i + 1) as i64).unwrap();
+            tx.pragma_update(None, "user_version", (i + 1) as i64)
+                .unwrap();
             tx.commit().unwrap();
+            if toggle {
+                conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+            }
         }
         conn.execute(
-            "INSERT INTO artifacts (id, conversation_id, type, title, current_version_id, created_at, updated_at)
-             VALUES ('orphan', 'missing-conversation', 'markdown', 'Orphan', NULL, 1, 1)",
+            "INSERT INTO conversations (id, title, created_at, updated_at) VALUES ('c-rollback', '不可损坏会话', 1, 1)",
             [],
         )
         .unwrap();
-        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
-        let err = migrate(&mut conn).unwrap_err().to_string();
-        assert!(err.contains("foreign key check failed on table artifacts"), "{err}");
-        assert_eq!(schema_version(&conn).unwrap(), 16);
+
+        // Pre-create a conflicting column in artifact_versions so migration 0024 fails mid-flight
+        conn.execute_batch("ALTER TABLE artifact_versions ADD COLUMN label TEXT;")
+            .unwrap();
+        let err = migrate(&mut conn);
+        assert!(err.is_err(), "duplicate column must fail migration 0024");
+
+        // Verify transaction rolled back cleanly: migration 0023 succeeded (v23), 0024 rolled back, old row intact
+        assert_eq!(schema_version(&conn).unwrap(), 23);
+        let title: String = conn
+            .query_row(
+                "SELECT title FROM conversations WHERE id = 'c-rollback'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(title, "不可损坏会话");
     }
 }

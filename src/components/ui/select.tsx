@@ -431,7 +431,7 @@ export function Select<T extends string = string>({
         />
       </button>
 
-      {createPortal(
+      {open && container && typeof document !== 'undefined' && createPortal(
         <AnimatePresence>
           {open && (
             <motion.div

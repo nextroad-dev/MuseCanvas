@@ -45,6 +45,7 @@ import { Select } from '@/components/ui/select'
 import { FLOATING_MENU_PANEL, MENU_OPTION_BASE } from '@/components/ui/selection-classes'
 import { controlSquare, iconSize } from '@/components/ui/size'
 import { api } from '@/lib/backend'
+import { notifyFavoritesChanged } from '@/features/sidebar/favorites-sync'
 import { cn } from '@/lib/cn'
 import {
   messageEnterVariants,
@@ -60,12 +61,17 @@ import type {
   AssetSliceSelector,
   AttachedSearchSource,
   ErrorKind,
+  EvidenceClaimCheck,
   Message,
   ModelCapabilities,
+  ParallelCompareRun,
   ReasoningSummaryMode,
+  RedactedRequestPreview,
+  ScreenCaptureStageResult,
   SearchProviderInfo,
   SendPreviewSliceInput,
   SourceBindingView,
+  SourceRefreshPreview,
   ThinkingOption,
   ToolApprovalPolicy,
   ToolAvailability,
@@ -80,6 +86,22 @@ import {
   type TargetModelSummary,
 } from '@/features/attachments'
 import { ResearchProgressWidget } from '@/features/sources/research-progress-widget'
+import { EvidencePanel } from '@/features/sources/evidence'
+import { ContextControlPanel } from './context'
+import { ParallelComparePanel } from './compare'
+import { TaskEditor } from './task-editor'
+import { classifyChatTaskKind } from './task-kind'
+import {
+  buildScreenCaptureRegion,
+  createEmptyCaptureOverlayState,
+  drawCaptureOverlays,
+  pushCaptureRedaction,
+  pushCaptureStroke,
+  resolveCaptureBackdropColor,
+  resolveCaptureStrokeColor,
+  undoLastCaptureOverlay,
+  type CaptureOverlayState,
+} from './capture-helpers'
 import {
   approveTool,
   availableModels,
@@ -94,6 +116,7 @@ import {
   effectiveModelId,
   EMPTY_DRAFT,
   getStableMessageKey,
+  loadConversationTasks,
   loadLatestMessages,
   loadMessages,
   loadNewerMessages,
@@ -240,7 +263,27 @@ export function ChatPane({
   focusRequestSeq = 0,
 }: ChatPaneProps = {}) {
   const activeId = useStore((s) => s.activeId)
-  const draftKey = activeId ?? NEW_DRAFT_KEY
+  const [ephemeralMode, setEphemeralMode] = useState(false)
+  const [ephemeralSessionId, setEphemeralSessionId] = useState<string | null>(null)
+  const [ephemeralMessages, setEphemeralMessages] = useState<Message[]>([])
+  const [ephemeralStreaming, setEphemeralStreaming] = useState(false)
+  const [ephemeralRequestId, setEphemeralRequestId] = useState<string | null>(null)
+  // Sentinel stored when ephemeral mode starts without an active conversation. Using a
+  // non-empty string keeps the "switch conversation auto-closes ephemeral" effect armed.
+  const EPHEMERAL_NO_CONVERSATION = '__ephemeral_no_conversation__'
+  const ephemeralHomeRef = useRef<string | null>(null)
+  const ephemeralSessionIdRef = useRef<string | null>(null)
+  const ephemeralRequestIdRef = useRef<string | null>(null)
+  const ephemeralModeRef = useRef(false)
+  const ephemeralGenRef = useRef(0)
+  const ephemeralDraftKeyRef = useRef('')
+  const branchRequestIdRef = useRef<string | null>(null)
+  ephemeralSessionIdRef.current = ephemeralSessionId
+  ephemeralRequestIdRef.current = ephemeralRequestId
+  ephemeralModeRef.current = ephemeralMode
+  const ephemeralDraftKey = `__ephemeral__:${ephemeralSessionId ?? 'pending'}`
+  ephemeralDraftKeyRef.current = ephemeralDraftKey
+  const draftKey = ephemeralMode ? ephemeralDraftKey : (activeId ?? NEW_DRAFT_KEY)
   const draft = useStore((s) => s.drafts[draftKey] ?? EMPTY_DRAFT)
   const pendingArtifactTarget = useStore((s) => s.pendingArtifactTarget)
   const scopedTarget = scopedPendingTarget(pendingArtifactTarget, activeId)
@@ -286,7 +329,10 @@ export function ChatPane({
   const activeConversation = useStore((s) => s.conversations.find((c) => c.id === s.activeId) ?? null)
   const projects = useStore((s) => s.projects)
   const toolApprovalPolicy = useStore((s) => s.toolApprovalPolicy)
-  const webSearchEnabled: boolean = activeConversation?.webSearchEnabled ?? draft.webSearchEnabled
+  // Ephemeral sessions never read or write the active conversation's DB-backed settings.
+  const webSearchEnabled: boolean = ephemeralMode
+    ? draft.webSearchEnabled
+    : (activeConversation?.webSearchEnabled ?? draft.webSearchEnabled)
   const providersLoaded = useStore((s) => s.providersLoaded)
   const settingsOpen = useStore((s) => s.settingsOpen)
   const capabilitiesRevision = useStore((s) => s.capabilitiesRevision)
@@ -374,6 +420,445 @@ export function ChatPane({
   const activeProject = activeConversation?.projectId
     ? projects.find((item) => item.project.id === activeConversation.projectId) ?? null
     : null
+  const [workspaceToolDrawer, setWorkspaceToolDrawer] = useState<
+    null | 'context' | 'compare' | 'evidence' | 'capture' | 'mentions' | 'redacted' | 'branch'
+  >(null)
+  const [taskEditorOpen, setTaskEditorOpen] = useState(false)
+  const [compareRun, setCompareRun] = useState<ParallelCompareRun | null>(null)
+  const [compareSelectedModels, setCompareSelectedModels] = useState<string[]>([])
+  const [compareBudget, setCompareBudget] = useState(8000)
+  const [evidenceChecks, setEvidenceChecks] = useState<EvidenceClaimCheck[]>([])
+  const [refreshPreview, setRefreshPreview] = useState<SourceRefreshPreview | null>(null)
+  const [stagedCapture, setStagedCapture] = useState<ScreenCaptureStageResult | null>(null)
+  const [captureNotice, setCaptureNotice] = useState<string | null>(null)
+  const [mentionQuery, setMentionQuery] = useState('')
+  const [mentionResults, setMentionResults] = useState<Awaited<ReturnType<typeof api.mentionSearchCandidates>>>([])
+  const [redactedPreview, setRedactedPreview] = useState<Record<string, unknown> | null>(null)
+  const [redactedPreviewMeta, setRedactedPreviewMeta] = useState<RedactedRequestPreview | null>(null)
+  const redactedPreviewRequestSeqRef = useRef(0)
+  const [branchModelId, setBranchModelId] = useState<string>('')
+  const [branchRequestId, setBranchRequestId] = useState<string | null>(null)
+  const [favoriteMessageIds, setFavoriteMessageIds] = useState<Record<string, boolean>>({})
+  const [workspaceToolNotice, setWorkspaceToolNotice] = useState<string | null>(null)
+  const availableModelList = useMemo(() => groups.flatMap((g) => g.models), [groups])
+
+  const [captureMonitorId, setCaptureMonitorId] = useState<'primary' | 'secondary'>('primary')
+  const [captureRegionInput, setCaptureRegionInput] = useState({ x: 0, y: 0, width: 800, height: 480 })
+  const [captureToolMode, setCaptureToolMode] = useState<'redact' | 'draw'>('redact')
+  const [captureOverlay, setCaptureOverlay] = useState<CaptureOverlayState>(() => createEmptyCaptureOverlayState())
+  const captureCanvasRef = useRef<HTMLCanvasElement | null>(null)
+  const captureDragRef = useRef<{
+    active: boolean
+    startX: number
+    startY: number
+    points: Array<[number, number]>
+  }>({ active: false, startX: 0, startY: 0, points: [] })
+
+  const handleStartScreenCapture = useCallback(
+    async () => {
+      setCaptureNotice(null)
+      if (ephemeralMode) {
+        setCaptureNotice('临时会话不支持截屏暂存或提交附件（不会写入本地磁盘）')
+        return null
+      }
+      try {
+        const region = buildScreenCaptureRegion({
+          displayId: captureMonitorId,
+          x: captureRegionInput.x,
+          y: captureRegionInput.y,
+          width: captureRegionInput.width,
+          height: captureRegionInput.height,
+        })
+        const staged = await api.captureScreenRegion({
+          region,
+          includeCursor: false,
+        })
+        setCaptureOverlay(createEmptyCaptureOverlayState())
+        setStagedCapture(staged)
+        return staged
+      } catch (e) {
+        setCaptureNotice(e instanceof Error ? e.message : '区域截屏失败')
+        return null
+      }
+    },
+    [captureMonitorId, captureRegionInput, ephemeralMode],
+  )
+
+  useEffect(() => {
+    const canvas = captureCanvasRef.current
+    if (!canvas || !stagedCapture) return
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+    const drawAll = (img?: HTMLImageElement) => {
+      ctx.clearRect(0, 0, canvas.width, canvas.height)
+      if (img) {
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+      } else {
+        ctx.fillStyle = resolveCaptureBackdropColor()
+        ctx.fillRect(0, 0, canvas.width, canvas.height)
+      }
+      drawCaptureOverlays(ctx, captureOverlay)
+    }
+    if (stagedCapture.previewBase64) {
+      const img = new Image()
+      img.onload = () => drawAll(img)
+      img.onerror = () => drawAll()
+      img.src = `data:image/png;base64,${stagedCapture.previewBase64}`
+    } else {
+      drawAll()
+    }
+  }, [stagedCapture, captureOverlay])
+  const handleBranchRetryWithModel = useCallback(
+    async (parentMessageId: string, nextModelId: string) => {
+      if (ephemeralMode) {
+        setWorkspaceToolNotice('临时会话不支持分支重答（不会写入本地数据库）')
+        return null
+      }
+      if (!activeId) return null
+      const requestId =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `branch-${Date.now()}-${Math.random().toString(36).slice(2)}`
+      branchRequestIdRef.current = requestId
+      setBranchRequestId(requestId)
+      try {
+        const res = await api.chatBranchRetry(activeId, parentMessageId, nextModelId, null, requestId)
+        await loadMessages(activeId)
+        setWorkspaceToolNotice(`已基于消息创建分支变体（模型：${nextModelId}），未改动全局手选模型`)
+        return res
+      } catch (e) {
+        await loadMessages(activeId).catch(() => {})
+        setWorkspaceToolNotice(e instanceof Error ? e.message : '分支重答失败')
+        return null
+      } finally {
+        if (branchRequestIdRef.current === requestId) branchRequestIdRef.current = null
+        setBranchRequestId((current) => (current === requestId ? null : current))
+      }
+    },
+    [activeId, ephemeralMode],
+  )
+  const handleSearchMentions = useCallback(
+    async (query: string) => {
+      if (!activeId) return []
+      const items = await api.mentionSearchCandidates(activeId, query)
+      setMentionResults(items)
+      return items
+    },
+    [activeId],
+  )
+  const teardownEphemeralSession = useCallback(
+    async (notice?: string) => {
+      // Invalidate every in-flight ephemeral callback/result before awaiting backend teardown.
+      const teardownGen = ++ephemeralGenRef.current
+      const req = ephemeralRequestIdRef.current
+      if (req) await api.chatCancel(req).catch(() => {})
+      const sid = ephemeralSessionIdRef.current
+      if (sid) await api.ephemeralSessionClose(sid).catch(() => {})
+      // A newer ephemeral session was created while teardown was awaiting: leave its state intact.
+      if (ephemeralGenRef.current !== teardownGen) return
+      const draftKeyToClear = ephemeralDraftKeyRef.current || `__ephemeral__:${sid ?? 'pending'}`
+      const clearKey = draftKeyToClear.startsWith('__ephemeral__:')
+        ? draftKeyToClear
+        : `__ephemeral__:${sid ?? 'pending'}`
+      updateDraftText(clearKey, '')
+      updateDraftSources(clearKey, [])
+      updateDraftTempSearchProvider(clearKey, null)
+      updateDraftWebSearchEnabled(clearKey, false)
+      setStagedAssetsByDraft((prev) => {
+        let changed = false
+        const next: Record<string, StagedAttachment[]> = {}
+        for (const [draftKeyName, items] of Object.entries(prev)) {
+          if (draftKeyName.startsWith('__ephemeral__:')) {
+            changed = true
+            continue
+          }
+          next[draftKeyName] = items
+        }
+        return changed ? next : prev
+      })
+      ephemeralHomeRef.current = null
+      setEphemeralSessionId(null)
+      setEphemeralMessages([])
+      setEphemeralStreaming(false)
+      setEphemeralRequestId(null)
+      setEphemeralMode(false)
+      setRedactedPreview(null)
+      setRedactedPreviewMeta(null)
+      setThinkingOptionId(null)
+      setThinkingFallbackNotice(false)
+      setPreviewLocalId(null)
+      setSendPreview(null)
+      setAttachmentNotice(null)
+      if (notice) setWorkspaceToolNotice(notice)
+    },
+    [],
+  )
+
+  const handleToggleEphemeralMode = useCallback(
+    async (enabled: boolean) => {
+      if (enabled) {
+        const gen = ++ephemeralGenRef.current
+        try {
+          const created = await api.ephemeralSessionCreate(null)
+          if (ephemeralGenRef.current !== gen) {
+            void api.ephemeralSessionClose(created.id).catch(() => {})
+            return
+          }
+          ephemeralHomeRef.current = activeId ?? EPHEMERAL_NO_CONVERSATION
+          setEphemeralSessionId(created.id)
+          setEphemeralMessages([])
+          setEphemeralStreaming(false)
+          setEphemeralRequestId(null)
+          setEphemeralMode(true)
+          setWorkspaceToolNotice(`已开启临时会话 (${created.id.slice(0, 8)})，消息仅保存在内存，关闭后零落盘`)
+        } catch (e) {
+          if (ephemeralGenRef.current === gen) {
+            setWorkspaceToolNotice(e instanceof Error ? e.message : '开启临时会话失败')
+          }
+        }
+      } else {
+        await teardownEphemeralSession('已关闭并清空临时会话内存')
+      }
+    },
+    [activeId, teardownEphemeralSession],
+  )
+
+  useEffect(() => {
+    if (!ephemeralMode) return
+    const home = ephemeralHomeRef.current
+    if (home === null) return
+    const currentHome = activeId ?? EPHEMERAL_NO_CONVERSATION
+    if (currentHome === home) return
+    // Switching away from the home conversation (including from the no-conversation state)
+    // cancels in-flight ephemeral requests, closes the session and clears ephemeral state.
+    void teardownEphemeralSession('切换会话已自动关闭临时会话并取消在途请求')
+  }, [activeId, ephemeralMode, teardownEphemeralSession])
+
+  useEffect(
+    () => () => {
+      // Unmount / view switch: cancel in-flight ephemeral & branch requests, close the ephemeral
+      // session and wipe its in-memory draft so nothing survives.
+      ephemeralGenRef.current += 1
+      const req = ephemeralRequestIdRef.current
+      if (req) void api.chatCancel(req).catch(() => {})
+      const branchReq = branchRequestIdRef.current
+      if (branchReq) void api.chatCancel(branchReq).catch(() => {})
+      const sid = ephemeralSessionIdRef.current
+      if (sid) void api.ephemeralSessionClose(sid).catch(() => {})
+      if (ephemeralModeRef.current || sid) {
+        const key = `__ephemeral__:${sid ?? 'pending'}`
+        updateDraftText(key, '')
+        updateDraftSources(key, [])
+        updateDraftTempSearchProvider(key, null)
+        updateDraftWebSearchEnabled(key, false)
+      }
+      // Ignore any in-flight redacted preview response after unmount.
+      redactedPreviewRequestSeqRef.current += 1
+    },
+    [],
+  )
+  const handleToggleMessageFavorite = useCallback(async (messageId: string, nextFav: boolean) => {
+    if (ephemeralMode) {
+      setWorkspaceToolNotice('临时会话不支持消息收藏（不会写入本地数据库）')
+      return
+    }
+    await api.messageSetFavorite(messageId, nextFav)
+    setFavoriteMessageIds((prev) => ({ ...prev, [messageId]: nextFav }))
+    notifyFavoritesChanged({ conversationId: activeId, messageId, favorite: nextFav })
+    setWorkspaceToolNotice(nextFav ? '已收藏该消息' : '已取消消息收藏')
+  }, [activeId, ephemeralMode])
+
+  const handleSelectMessageVariant = useCallback(
+    async (parentMessageId: string, variantId: string) => {
+      if (ephemeralMode) {
+        setWorkspaceToolNotice('临时会话不支持切换分支（不会写入本地数据库）')
+        return
+      }
+      if (!activeId) return
+      await api.messageSelectVariant(activeId, parentMessageId, variantId)
+      await loadMessages(activeId)
+      setWorkspaceToolNotice(
+        variantId === '__original__'
+          ? '已切换回原回复分支'
+          : `已切换至对话分支变体 ${variantId.slice(0, 8)}`,
+      )
+    },
+    [activeId, ephemeralMode],
+  )
+
+  const handleVerifyAndInsertMention = useCallback(
+    async (cand: Awaited<ReturnType<typeof api.mentionSearchCandidates>>[number]) => {
+      if (ephemeralMode) {
+        setWorkspaceToolNotice('临时会话不支持 @ 引用（不会读取或写入当前会话绑定）')
+        return
+      }
+      if (!activeId) return
+      const verified = await api.mentionResolveAndVerify(activeId, [cand])
+      const checked = verified[0]
+      if (!checked || !checked.valid) {
+        setWorkspaceToolNotice(`引用校验拦截：${checked?.error ?? '无权限或已过期'}`)
+        return
+      }
+      const versionSuffix = checked.versionId ? `@${checked.versionId}` : ''
+      updateDraftText(draftKey, `${draft.text} @[${checked.label}](${checked.kind}:${checked.id}${versionSuffix}) `)
+      setWorkspaceToolNotice(`已校验并插入 @ 引用：${checked.label}`)
+    },
+    [activeId, draft.text, draftKey, ephemeralMode],
+  )
+
+  const handleInspectRedactedPreview = useCallback(
+    async (draftContent: string, ephemeral = ephemeralMode) => {
+      const targetConvId = ephemeral ? ephemeralSessionId : activeId
+      if (!targetConvId || !modelId) return null
+      const requestSeq = ++redactedPreviewRequestSeqRef.current
+      setRedactedPreview(null)
+      setRedactedPreviewMeta(null)
+      try {
+        const selectedSlices: SendPreviewSliceInput[] = stagedAssets
+          .filter(
+            (item): item is StagedAttachment & {
+              asset: NonNullable<StagedAttachment['asset']>
+              selectedSlice: AssetSliceSelector
+            } =>
+              item.status === 'ready' &&
+              item.selectedForSend &&
+              item.selectedSlice !== null &&
+              item.asset !== null,
+          )
+          .map((item) => ({ assetId: item.asset.id, slice: item.selectedSlice }))
+        const preview = await api.chatPreviewRedactedRequest(
+          targetConvId,
+          modelId,
+          draftContent,
+          ephemeral,
+          ephemeral ? [] : selectedSlices,
+          ephemeral ? [] : draft.sources,
+          ephemeral ? null : scopedTarget,
+          ephemeral ? null : activeArtifactContext,
+          ephemeral ? null : draft.tempSearchProviderId,
+          ephemeral ? null : webSearchEnabled,
+          ephemeral ? null : toolApprovalPolicy,
+        )
+        if (redactedPreviewRequestSeqRef.current !== requestSeq) return null
+        setRedactedPreview(preview.redactedPreview)
+        setRedactedPreviewMeta(preview)
+        const notice = preview.blockedReason
+          ? `上下文预算已阻断发送：${preview.blockedReason}`
+          : preview.trimmed
+            ? '上下文已按预算裁剪后生成请求预览'
+            : null
+        setWorkspaceToolNotice(notice)
+        return preview.redactedPreview
+      } catch (e) {
+        if (redactedPreviewRequestSeqRef.current === requestSeq) {
+          const message =
+            e instanceof Error
+              ? e.message
+              : e && typeof e === 'object' && 'message' in e
+                ? String((e as { message?: unknown }).message ?? '脱敏预览失败')
+                : '脱敏预览失败'
+          setWorkspaceToolNotice(message)
+        }
+        return null
+      }
+    },
+    [
+      activeId,
+      ephemeralSessionId,
+      modelId,
+      ephemeralMode,
+      stagedAssets,
+      draft.sources,
+      draft.tempSearchProviderId,
+      scopedTarget,
+      activeArtifactContext,
+      webSearchEnabled,
+      toolApprovalPolicy,
+    ],
+  )
+  const handleStartParallelCompare = useCallback(async () => {
+    if (ephemeralMode) {
+      setWorkspaceToolNotice('临时会话不支持并行比较（不会写入本地数据库）')
+      return
+    }
+    if (!activeId) return
+    const chosen = compareSelectedModels.length >= 2
+      ? compareSelectedModels
+      : availableModelList.slice(0, 2).map((m) => m.id)
+    if (chosen.length < 2) {
+      setWorkspaceToolNotice('并行比较至少需要 2 个可用模型')
+      return
+    }
+    try {
+      const projectId = activeConversation?.projectId ?? null
+      const run = await api.compareRunStart(
+        activeId,
+        chosen,
+        compareBudget,
+        null,
+        null,
+        projectId,
+      )
+      setCompareRun(run)
+      setWorkspaceToolNotice(null)
+    } catch (err) {
+      setWorkspaceToolNotice(toAppError(err).message)
+    }
+  }, [activeId, activeConversation?.projectId, compareSelectedModels, compareBudget, availableModelList, ephemeralMode])
+
+  // Restore the latest persisted/background compare run when switching conversations so
+  // results produced after the initial `compare_run_start` response are recoverable.
+  useEffect(() => {
+    setCompareRun(null)
+    if (!activeId) return
+    let cancelled = false
+    void api
+      .compareRunList(activeId, activeConversation?.projectId ?? null)
+      .then((runs) => {
+        if (cancelled) return
+        const latest = runs[0] ?? null
+        setCompareRun(latest && latest.conversationId === activeId ? latest : null)
+      })
+      .catch(() => {
+        if (!cancelled) setCompareRun(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [activeId, activeConversation?.projectId])
+  const handleRunEvidenceVerify = useCallback(async () => {
+    if (!activeId) return
+    const latestAssistant = [...messages].reverse().find((m) => m.role === 'assistant')
+    const claimText = latestAssistant?.content.slice(0, 120) || '当前回答主张'
+    let snapshotIds: string[] = []
+    if (latestAssistant) {
+      try {
+        const views = await api.sourcesForMessage(latestAssistant.id)
+        snapshotIds = Array.from(
+          new Set(
+            views
+              .map((v) => v.snapshot.id)
+              .filter((id): id is string => typeof id === 'string' && id.length > 0),
+          ),
+        ).slice(0, 8)
+      } catch {
+        snapshotIds = []
+      }
+      if (snapshotIds.length === 0) {
+        snapshotIds = (latestAssistant.sources ?? [])
+          .map((s) => s.id)
+          .filter((id): id is string => typeof id === 'string' && id.length > 0)
+          .slice(0, 8)
+      }
+    }
+    const checks = await api.evidenceVerifyClaims(activeId, [
+      { claimId: `claim-${Date.now()}`, claimText, snapshotIds },
+    ])
+    setEvidenceChecks(checks)
+    if (snapshotIds.length === 0) {
+      setWorkspaceToolNotice('当前回答没有可核查的来源快照，已标记为未核实')
+    }
+  }, [activeId, messages])
   const instructionScopes =
     activeConversation && capabilities?.systemInstruction && capabilities.systemInstruction !== 'supported'
       ? activeInstructionScopes({
@@ -436,12 +921,16 @@ export function ChatPane({
       setThinkingOptionId(null)
       return
     }
+    if (ephemeralMode) {
+      setThinkingOptionId(null)
+      return
+    }
     try {
       setThinkingOptionId(localStorage.getItem(`muse-thinking:${activeId}:${modelId}`))
     } catch {
       setThinkingOptionId(null)
     }
-  }, [activeId, modelId])
+  }, [activeId, modelId, ephemeralMode])
 
   // If a previously saved thinking level is no longer valid after capability refresh, fall back to default and notify.
   useEffect(() => {
@@ -499,17 +988,19 @@ export function ChatPane({
           : `「${activeSearchProvider.name}」缺少 API Key，配置密钥后即可生效。`,
       )
     }
-    if (activeId) {
-      void setConversationWebSearchEnabled(activeId, next)
-    } else {
+    if (ephemeralMode || !activeId) {
+      // B07: never mutate the active conversation row in ephemeral mode; keep the toggle in
+      // the in-memory draft only.
       updateDraftWebSearchEnabled(draftKey, next)
+    } else {
+      void setConversationWebSearchEnabled(activeId, next)
     }
-  }, [activeId, activeSearchProvider, draftKey, webSearchEnabled])
+  }, [activeId, activeSearchProvider, draftKey, ephemeralMode, webSearchEnabled])
 
   const updateThinkingOption = (id: string | null) => {
     setThinkingFallbackNotice(false)
     setThinkingOptionId(id)
-    if (!activeId || !modelId) return
+    if (!activeId || !modelId || ephemeralMode) return
     const key = `muse-thinking:${activeId}:${modelId}`
     try {
       if (id) localStorage.setItem(key, id)
@@ -939,6 +1430,12 @@ export function ChatPane({
 
   const handleFilesSelected = useCallback(async (files: File[]) => {
     if (files.length === 0) return
+    if (ephemeralMode) {
+      // B07: importing attachment bytes writes assets to disk, so ephemeral sessions reject it
+      // before touching the attachment pipeline/storage.
+      setAttachmentNotice('临时会话不支持导入附件（附件不会写入本地磁盘）')
+      return
+    }
     setAttachmentNotice(null)
     try {
       const encoded = await Promise.all(
@@ -996,7 +1493,7 @@ export function ChatPane({
     } catch (error) {
       setAttachmentNotice(toAppError(error).message)
     }
-  }, [setStagedAssets])
+  }, [ephemeralMode, setStagedAssets])
 
   const targetModelSummary = useMemo<TargetModelSummary | null>(() => {
     if (!modelId) return null
@@ -1055,6 +1552,10 @@ export function ChatPane({
 
   const handleStartResearch = useCallback(async () => {
     setToolMenuOpen(false)
+    if (ephemeralMode) {
+      setSendError('临时会话不支持创建专题研究（不会写入本地数据库）')
+      return
+    }
     if (!activeId) {
       setSendError('请先打开或创建一个会话后再发起专题研究。')
       return
@@ -1087,7 +1588,7 @@ export function ChatPane({
     } catch (error) {
       setSendError(toAppError(error).message)
     }
-  }, [activeId, activeSearchProvider?.id, draft.text])
+  }, [activeId, activeSearchProvider?.id, draft.text, ephemeralMode])
 
   const refreshResearchCard = useCallback(
     async (runId: string) => {
@@ -1113,6 +1614,10 @@ export function ChatPane({
   const executeResearch = useCallback(
     async (runId: string) => {
       if (executingRef.current) return
+      if (ephemeralMode) {
+        setSendError('临时会话不支持执行专题研究（不会写入本地数据库）')
+        return
+      }
       if (!activeId) return
       if (!modelId) {
         setSendError('请先选择可用模型后再发起专题研究。')
@@ -1151,12 +1656,156 @@ export function ChatPane({
         setExecuting(false)
       }
     },
-    [activeId, modelId, selectedThinkingOption, draft.text, draftKey, updateDraftText, refreshResearchCard],
+    [activeId, modelId, selectedThinkingOption, draft.text, draftKey, updateDraftText, refreshResearchCard, ephemeralMode],
   )
 
   const onSend = useCallback(async () => {
     const text = draft.text.trim()
-    if (!text || !modelId || streaming || submittingRef.current) return
+    if (!text || !modelId || streaming || ephemeralStreaming || submittingRef.current) return
+    // B07: Ephemeral sessions MUST route exclusively through ephemeralSessionId in memory (zero DB/localStorage writes)
+    if (ephemeralMode && ephemeralSessionId) {
+      if (
+        stagedAssets.some(
+          (item) =>
+            item.status === 'ready' &&
+            item.selectedForSend &&
+            item.selectedSlice !== null &&
+            item.asset !== null,
+        ) ||
+        draft.sources.length > 0 ||
+        scopedTarget !== null
+      ) {
+        setSendError('临时会话不支持附件、来源引用或编辑目标，请移除后再发送')
+        return
+      }
+      submittingRef.current = true
+      setSubmitting(true)
+      setSendError(null)
+      setEphemeralStreaming(true)
+      const sendGen = ephemeralGenRef.current
+      const sendSessionId = ephemeralSessionId
+      const isCurrentEphemeralSend = () =>
+        ephemeralGenRef.current === sendGen &&
+        ephemeralModeRef.current &&
+        ephemeralSessionIdRef.current === sendSessionId
+      const now = Date.now()
+      const userTmpId = `eph-u-${now}`
+      const asstTmpId = `eph-a-${now}`
+      const userMsg: Message = {
+        id: userTmpId,
+        conversationId: ephemeralSessionId,
+        role: 'user',
+        content: text,
+        reasoningContent: null,
+        status: 'done',
+        modelId: null,
+        usage: null,
+        error: null,
+        toolCalls: [],
+        blocks: [],
+        sources: [],
+        attachments: [],
+        createdAt: now,
+      }
+      const asstMsg: Message = {
+        id: asstTmpId,
+        conversationId: ephemeralSessionId,
+        role: 'assistant',
+        content: '',
+        reasoningContent: null,
+        status: 'streaming',
+        modelId,
+        usage: null,
+        error: null,
+        toolCalls: [],
+        blocks: [],
+        sources: [],
+        attachments: [],
+        createdAt: now + 1,
+      }
+      setEphemeralMessages((prev) => [...prev, userMsg, asstMsg])
+      updateDraftText(draftKey, '')
+      try {
+        const res = await api.chatSend(
+          ephemeralSessionId,
+          modelId,
+          text,
+          selectedThinkingOption?.setting ?? null,
+          (ev) => {
+            if (!isCurrentEphemeralSend()) return
+            if (ev.type === 'delta') {
+              setEphemeralMessages((prev) =>
+                prev.map((m) => (m.id === asstTmpId ? { ...m, content: m.content + ev.text } : m)),
+              )
+            } else if (ev.type === 'reasoningDelta') {
+              setEphemeralMessages((prev) =>
+                prev.map((m) =>
+                  m.id === asstTmpId
+                    ? { ...m, reasoningContent: (m.reasoningContent ?? '') + ev.text }
+                    : m,
+                ),
+              )
+            } else if (ev.type === 'usage') {
+              setEphemeralMessages((prev) =>
+                prev.map((m) =>
+                  m.id === asstTmpId
+                    ? {
+                        ...m,
+                        usage: {
+                          inputTokens: ev.inputTokens,
+                          outputTokens: ev.outputTokens,
+                          reasoningTokens: ev.reasoningTokens ?? null,
+                          durationMs: ev.durationMs ?? null,
+                          tps: ev.tps ?? null,
+                        },
+                      }
+                    : m,
+                ),
+              )
+            } else if (ev.type === 'error') {
+              setEphemeralMessages((prev) =>
+                prev.map((m) =>
+                  m.id === asstTmpId ? { ...m, status: 'error', error: ev.error } : m,
+                ),
+              )
+              setEphemeralStreaming(false)
+              setEphemeralRequestId(null)
+            } else if (ev.type === 'done') {
+              setEphemeralMessages((prev) =>
+                prev.map((m) =>
+                  m.id === asstTmpId && m.status === 'streaming' ? { ...m, status: 'done' } : m,
+                ),
+              )
+              setEphemeralStreaming(false)
+              setEphemeralRequestId(null)
+            }
+          },
+          null,
+          [],
+          null,
+          [],
+          toolApprovalPolicy,
+          webSearchEnabled,
+          null,
+          classifyChatTaskKind(text),
+        )
+        if (!isCurrentEphemeralSend()) return
+        setEphemeralRequestId(res.requestId)
+      } catch (err) {
+        if (!isCurrentEphemeralSend()) return
+        const appErr = toAppError(err)
+        setSendError(appErr.message)
+        setEphemeralMessages((prev) =>
+          prev.map((m) => (m.id === asstTmpId ? { ...m, status: 'error', error: appErr } : m)),
+        )
+        setEphemeralStreaming(false)
+        setEphemeralRequestId(null)
+      } finally {
+        submittingRef.current = false
+        setSubmitting(false)
+      }
+      return
+    }
     submittingRef.current = true
     setSubmitting(true)
     setSendError(null)
@@ -1209,7 +1858,7 @@ export function ChatPane({
         }
       })
     }
-  }, [draft, draftKey, modelId, streaming, selectedThinkingOption, activeArtifactContext, stagedAssets, toolApprovalPolicy, webSearchEnabled, scopedTarget])
+  }, [draft, draftKey, modelId, streaming, ephemeralStreaming, ephemeralMode, ephemeralSessionId, selectedThinkingOption, activeArtifactContext, stagedAssets, toolApprovalPolicy, webSearchEnabled, scopedTarget])
 
   const handleRetryMessage = useCallback(
     (conversationId: string, messageId: string) => {
@@ -1449,7 +2098,7 @@ export function ChatPane({
 
   return (
     <AttachmentDropzone
-      disabled={!modelId || streaming}
+      disabled={!modelId || streaming || ephemeralMode}
       onFilesAccepted={(files, rejected, batchError) => {
         if (batchError) {
           setAttachmentNotice(batchError)
@@ -1462,27 +2111,102 @@ export function ChatPane({
     >
       <section aria-label="对话" className="flex h-full min-w-0 flex-1 flex-col bg-workspace-panel">
       {activeTask && activeId && (
-        <div className="mx-auto w-full max-w-reading shrink-0 px-6 pt-3 pb-1">
-          <TaskProgressCard
-            key={activeTask.id}
-            task={activeTask}
-            defaultExpanded={false}
-            onCancel={(taskId) => {
-              void cancelConversationTask(activeId, taskId).catch((err) =>
-                setSendError(toAppError(err).message),
-              )
-            }}
-            onResume={(taskId) => {
-              void resumeConversationTask(activeId, taskId).catch((err) =>
-                setSendError(toAppError(err).message),
-              )
-            }}
-            onDismiss={(taskId) => {
-              void dismissConversationTask(activeId, taskId).catch((err) =>
-                setSendError(toAppError(err).message),
-              )
-            }}
-          />
+        <div className="mx-auto flex w-full max-w-reading shrink-0 flex-col gap-2 px-6 pt-3 pb-1">
+          <div className="flex items-center justify-end">
+            <button
+              type="button"
+              onClick={() => setTaskEditorOpen((v) => !v)}
+              className={buttonClass(taskEditorOpen ? 'tonal' : 'ghost', 'sm')}
+            >
+              {taskEditorOpen ? '收起步骤控制' : '任务步骤控制'}
+            </button>
+          </div>
+          {taskEditorOpen ? (
+            <TaskEditor
+              task={activeTask}
+              onUpdated={() => {
+                void loadConversationTasks(activeId)
+                setWorkspaceToolNotice('已更新任务步骤状态并同步运行上下文')
+              }}
+              onResumeExecute={async (taskId) => {
+                try {
+                  await resumeConversationTask(activeId, taskId)
+                  await loadConversationTasks(activeId)
+                } catch (err) {
+                  setSendError(toAppError(err).message)
+                }
+              }}
+              onOpenArtifactVersion={(versionId) => {
+                setWorkspaceToolNotice(`已定位保存的中间产物版本 ${versionId.slice(0, 8)}`)
+                onOpenWorkspace?.()
+              }}
+            />
+          ) : (
+            <TaskProgressCard
+              key={activeTask.id}
+              task={activeTask}
+              defaultExpanded={false}
+              onCancel={(taskId) => {
+                void cancelConversationTask(activeId, taskId).catch((err) =>
+                  setSendError(toAppError(err).message),
+                )
+              }}
+              onResume={(taskId) => {
+                void resumeConversationTask(activeId, taskId).catch((err) =>
+                  setSendError(toAppError(err).message),
+                )
+              }}
+              onDismiss={(taskId) => {
+                void dismissConversationTask(activeId, taskId).catch((err) =>
+                  setSendError(toAppError(err).message),
+                )
+              }}
+            />
+          )}
+        </div>
+      )}
+      {ephemeralMode && ephemeralSessionId && (
+        <div
+          data-testid="ephemeral-session-banner"
+          className="mx-auto flex w-full max-w-reading flex-col gap-2 px-6 pb-2"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-card border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-foreground">
+            <span>
+              临时会话进行中（{ephemeralSessionId.slice(0, 12)}）· 仅内存留存，不写入本地数据库 / 搜索 / 记忆 / 备份
+            </span>
+            <div className="flex items-center gap-1.5">
+              {ephemeralStreaming && ephemeralRequestId && (
+                <button
+                  type="button"
+                  onClick={() => void api.chatCancel(ephemeralRequestId).catch(() => {})}
+                  className={buttonClass('danger', 'sm')}
+                >
+                  停止生成
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void handleToggleEphemeralMode(false)}
+                className={buttonClass('tonal', 'sm')}
+              >
+                关闭并清空临时会话
+              </button>
+            </div>
+          </div>
+          {ephemeralMessages.length > 0 && (
+            <div className="flex max-h-60 flex-col gap-1.5 overflow-y-auto rounded-card border border-border bg-surface p-3 text-xs">
+              {ephemeralMessages.map((em) => (
+                <div key={em.id} className="flex flex-col gap-0.5 rounded-sm bg-tonal/40 px-2.5 py-1.5">
+                  <span className="font-medium text-muted-foreground">
+                    {em.role === 'user' ? '你（临时）' : `助手（临时 · ${em.status}）`}
+                  </span>
+                  <div className="whitespace-pre-wrap text-foreground">
+                    {em.content || (em.error ? em.error.message : '生成中…')}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
       <div className="relative flex min-h-0 flex-1 flex-col">
@@ -1915,7 +2639,7 @@ export function ChatPane({
             <AttachmentPickerButton
               size="composer"
               className="-ml-1.5"
-              disabled={!modelId || streaming}
+              disabled={!modelId || streaming || ephemeralMode}
               onFilesSelected={(files) => void handleFilesSelected(files)}
             />
             <ComposerToolMenu
@@ -1956,6 +2680,533 @@ export function ChatPane({
         ) : <span />}
         focusKey={`${activeId ?? ''}:${composerFocusSeq}:${focusRequestSeq}`}
       />
+      {workspaceToolDrawer && (
+        <div
+          aria-label="创作工作区抽屉"
+          className="mx-auto mb-2 flex w-full max-w-reading shrink-0 flex-col gap-2 px-6"
+        >
+          {workspaceToolNotice && (
+            <div role="status" className="rounded-control bg-tonal px-3 py-1.5 text-xs text-foreground">
+              {workspaceToolNotice}
+            </div>
+          )}
+          {workspaceToolDrawer === 'context' && activeId && (
+            <ContextControlPanel conversationId={activeId} messages={messages} />
+          )}
+          {workspaceToolDrawer === 'compare' && (
+            <div className="flex flex-col gap-2 rounded-card border border-border bg-surface p-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium text-foreground">多模型并行比较</span>
+                <div className="flex items-center gap-2">
+                  <label className="text-muted-foreground">
+                    预算 Tokens
+                    <input
+                      type="number"
+                      min={1000}
+                      step={500}
+                      value={compareBudget}
+                      onChange={(e) => setCompareBudget(Number(e.target.value) || 4000)}
+                      className="ml-1.5 w-24 rounded-control border border-border bg-tonal/50 px-2 py-0.5 text-foreground"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => void handleStartParallelCompare()}
+                    className={buttonClass('primary', 'sm')}
+                  >
+                    发起并行比较
+                  </button>
+                </div>
+              </div>
+              {availableModelList.length > 0 && (
+                <div className="flex flex-wrap gap-1">
+                  {availableModelList.slice(0, 6).map((m) => {
+                    const picked = compareSelectedModels.includes(m.id)
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() =>
+                          setCompareSelectedModels((prev) =>
+                            picked ? prev.filter((id) => id !== m.id) : [...prev, m.id],
+                          )
+                        }
+                        className={buttonClass(picked ? 'primary' : 'ghost', 'sm')}
+                      >
+                        {m.name}
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
+              {compareRun && (
+                <ParallelComparePanel
+              run={compareRun}
+              projectId={activeConversation?.projectId ?? null}
+              onUpdate={setCompareRun}
+            />
+              )}
+            </div>
+          )}
+          {workspaceToolDrawer === 'evidence' && (
+            <div className="flex flex-col gap-2">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-medium text-foreground">来源证据与核查</span>
+                <button
+                  type="button"
+                  onClick={() => void handleRunEvidenceVerify()}
+                  className={buttonClass('tonal', 'sm')}
+                >
+                  核查当前回答依据
+                </button>
+              </div>
+              <EvidencePanel
+                checks={evidenceChecks}
+                scope={{
+                  conversationId: activeId,
+                  projectId: activeConversation?.projectId ?? null,
+                }}
+                refreshPreview={refreshPreview}
+                onRefreshUpdated={setRefreshPreview}
+                onJumpToSnapshot={(snapshotId, start, end) => {
+                  const latestAssistant = [...messages].reverse().find((m) => m.role === 'assistant')
+                  if (latestAssistant) {
+                    void api
+                      .sourcesForMessage(latestAssistant.id)
+                      .then((views) => {
+                        const hit = views.filter((v) => v.snapshot.id === snapshotId)
+                        if (hit.length > 0) onOpenSources?.(hit, hit[0].localLabel)
+                      })
+                      .catch(() => {})
+                    setWorkspaceToolNotice(
+                      `已定位来源快照 ${snapshotId.slice(0, 8)}${
+                        start != null ? `（字符 ${start}-${end ?? start}）` : ''
+                      }`,
+                    )
+                  }
+                }}
+              />
+            </div>
+          )}
+          {workspaceToolDrawer === 'capture' && (
+            <div className="flex flex-col gap-2 rounded-card border border-border bg-surface p-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium text-foreground">主动双屏区域截图标注与打码</span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <select
+                    aria-label="截屏显示器"
+                    value={captureMonitorId}
+                    onChange={(e) => {
+                      const next = e.target.value === 'secondary' ? 'secondary' : 'primary'
+                      setCaptureMonitorId(next)
+                      setCaptureRegionInput((prev) => ({ ...prev, x: next === 'secondary' ? 1920 : 0 }))
+                    }}
+                    className="rounded-control border border-border bg-tonal px-2 py-1 text-foreground"
+                  >
+                    <option value="primary">主显示器</option>
+                    <option value="secondary">副显示器（扩展屏）</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => void handleStartScreenCapture()}
+                    className={buttonClass('primary', 'sm')}
+                  >
+                    捕获选定区域
+                  </button>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 text-muted-foreground">
+                <label className="flex items-center gap-1">
+                  X
+                  <input
+                    type="number"
+                    aria-label="截屏区域 X"
+                    value={captureRegionInput.x}
+                    onChange={(e) => setCaptureRegionInput((p) => ({ ...p, x: Number(e.target.value) || 0 }))}
+                    className="w-16 rounded-control border border-border bg-tonal px-1.5 py-0.5 text-foreground"
+                  />
+                </label>
+                <label className="flex items-center gap-1">
+                  Y
+                  <input
+                    type="number"
+                    aria-label="截屏区域 Y"
+                    value={captureRegionInput.y}
+                    onChange={(e) => setCaptureRegionInput((p) => ({ ...p, y: Number(e.target.value) || 0 }))}
+                    className="w-16 rounded-control border border-border bg-tonal px-1.5 py-0.5 text-foreground"
+                  />
+                </label>
+                <label className="flex items-center gap-1">
+                  宽
+                  <input
+                    type="number"
+                    min={16}
+                    aria-label="截屏区域宽度"
+                    value={captureRegionInput.width}
+                    onChange={(e) => setCaptureRegionInput((p) => ({ ...p, width: Math.max(16, Number(e.target.value) || 16) }))}
+                    className="w-16 rounded-control border border-border bg-tonal px-1.5 py-0.5 text-foreground"
+                  />
+                </label>
+                <label className="flex items-center gap-1">
+                  高
+                  <input
+                    type="number"
+                    min={16}
+                    aria-label="截屏区域高度"
+                    value={captureRegionInput.height}
+                    onChange={(e) => setCaptureRegionInput((p) => ({ ...p, height: Math.max(16, Number(e.target.value) || 16) }))}
+                    className="w-16 rounded-control border border-border bg-tonal px-1.5 py-0.5 text-foreground"
+                  />
+                </label>
+              </div>
+              {captureNotice && <p className="m-0 text-muted-foreground">{captureNotice}</p>}
+              {stagedCapture && (
+                <div className="flex flex-col gap-2 rounded-control border border-border bg-tonal/40 p-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-muted-foreground">
+                    <span>
+                      暂存截图：{stagedCapture.width}×{stagedCapture.height} · 标注 {captureOverlay.strokes.length} 笔 · 打码 {captureOverlay.redactions.length} 处
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setCaptureToolMode('redact')}
+                        className={buttonClass(captureToolMode === 'redact' ? 'primary' : 'tonal', 'sm')}
+                      >
+                        矩形打码
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCaptureToolMode('draw')}
+                        className={buttonClass(captureToolMode === 'draw' ? 'primary' : 'tonal', 'sm')}
+                      >
+                        画笔标注
+                      </button>
+                      <button
+                        type="button"
+                        disabled={captureOverlay.history.length === 0}
+                        onClick={() => setCaptureOverlay((prev) => undoLastCaptureOverlay(prev))}
+                        className={buttonClass('ghost', 'sm')}
+                      >
+                        撤销
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (ephemeralMode) {
+                            setCaptureNotice('临时会话不支持提交截图附件（不会写入本地磁盘）')
+                            return
+                          }
+                          const canvas = captureCanvasRef.current
+                          const flattenedPngBase64 = canvas
+                            ? canvas.toDataURL('image/png').split(',')[1] ?? null
+                            : null
+                          void api
+                            .captureCommitAnnotated(
+                              {
+                                tempId: stagedCapture.tempId,
+                                strokes: captureOverlay.strokes,
+                                redactions: captureOverlay.redactions,
+                              },
+                              flattenedPngBase64,
+                            )
+                            .then((res) => {
+                              const attachedItem: StagedAttachment = {
+                                localId: res.attachmentId,
+                                asset: {
+                                  id: res.attachmentId,
+                                  sha256: res.sha256,
+                                  originalName: `capture-${res.width}x${res.height}.png`,
+                                  kind: 'image',
+                                  mime: 'image/png',
+                                  sizeBytes: Math.max(1, res.width * res.height),
+                                  parseStatus: 'parsed',
+                                  parseError: null,
+                                  meta: { width: res.width, height: res.height },
+                                  refCount: 1,
+                                  confirmed: true,
+                                  createdAt: Date.now(),
+                                  updatedAt: Date.now(),
+                                },
+                                fileName: `capture-${res.width}x${res.height}.png`,
+                                sizeBytes: Math.max(1, res.width * res.height),
+                                kindHint: 'image',
+                                status: 'ready',
+                                error: null,
+                                preview: null,
+                                warnings: [],
+                                selectedSlice: null,
+                                selectedForSend: true,
+                              }
+                              setStagedAssets((prev) => [...prev.filter((a) => a.localId !== res.attachmentId), attachedItem])
+                              setStagedCapture(null)
+                              setCaptureOverlay(createEmptyCaptureOverlayState())
+                              setCaptureNotice(`已打码扁平化并附加到发送队列（仅发送合成图，附件 ${res.attachmentId.slice(0, 8)}）`)
+                            })
+                            .catch((e) => setCaptureNotice(e instanceof Error ? e.message : '提交截图标注失败'))
+                        }}
+                        className={buttonClass('primary', 'sm')}
+                      >
+                        确认打码并附加
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void api.captureCancelTemp(stagedCapture.tempId).then(() => {
+                            setStagedCapture(null)
+                            setCaptureOverlay(createEmptyCaptureOverlayState())
+                            setCaptureNotice('已取消并彻底清理临时截图')
+                          })
+                        }
+                        className={buttonClass('tonal', 'sm')}
+                      >
+                        取消并清理
+                      </button>
+                    </div>
+                  </div>
+                  <canvas
+                    ref={captureCanvasRef}
+                    width={Math.min(560, Math.max(240, stagedCapture.width))}
+                    height={Math.min(320, Math.max(140, stagedCapture.height))}
+                    aria-label="截图标注与打码画布"
+                    onMouseDown={(e) => {
+                      const rect = e.currentTarget.getBoundingClientRect()
+                      const x = Math.round(((e.clientX - rect.left) / Math.max(1, rect.width)) * e.currentTarget.width)
+                      const y = Math.round(((e.clientY - rect.top) / Math.max(1, rect.height)) * e.currentTarget.height)
+                      captureDragRef.current = { active: true, startX: x, startY: y, points: [[x, y]] }
+                    }}
+                    onMouseMove={(e) => {
+                      if (!captureDragRef.current.active || captureToolMode !== 'draw') return
+                      const rect = e.currentTarget.getBoundingClientRect()
+                      const x = Math.round(((e.clientX - rect.left) / Math.max(1, rect.width)) * e.currentTarget.width)
+                      const y = Math.round(((e.clientY - rect.top) / Math.max(1, rect.height)) * e.currentTarget.height)
+                      captureDragRef.current.points.push([x, y])
+                    }}
+                    onMouseUp={(e) => {
+                      if (!captureDragRef.current.active) return
+                      const rect = e.currentTarget.getBoundingClientRect()
+                      const endX = Math.round(((e.clientX - rect.left) / Math.max(1, rect.width)) * e.currentTarget.width)
+                      const endY = Math.round(((e.clientY - rect.top) / Math.max(1, rect.height)) * e.currentTarget.height)
+                      const { startX, startY, points } = captureDragRef.current
+                      captureDragRef.current = { active: false, startX: 0, startY: 0, points: [] }
+                      if (captureToolMode === 'redact') {
+                        setCaptureOverlay((prev) =>
+                          pushCaptureRedaction(prev, {
+                            x: startX,
+                            y: startY,
+                            width: endX - startX,
+                            height: endY - startY,
+                          }),
+                        )
+                      } else {
+                        setCaptureOverlay((prev) =>
+                          pushCaptureStroke(prev, {
+                            points: [...points, [endX, endY]],
+                            color: resolveCaptureStrokeColor(),
+                            width: 3,
+                          }),
+                        )
+                      }
+                    }}
+                    className="w-full max-w-[560px] cursor-crosshair rounded-control border border-border bg-surface"
+                  />
+                </div>
+              )}
+            </div>
+          )}
+          {workspaceToolDrawer === 'mentions' && (
+            <div className="flex flex-col gap-2 rounded-card border border-border bg-surface p-3 text-xs">
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={mentionQuery}
+                  onChange={(e) => setMentionQuery(e.target.value)}
+                  placeholder="输入关键词检索作品/文件/会话/项目/消息/来源/记忆…"
+                  className="min-w-0 flex-1 rounded-control border border-border bg-tonal/50 px-2.5 py-1 text-foreground"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleSearchMentions(mentionQuery)}
+                  className={buttonClass('primary', 'sm')}
+                >
+                  检索 @ 引用
+                </button>
+              </div>
+              {mentionResults.length > 0 && (
+                <ul className="m-0 flex list-none flex-col gap-1 p-0">
+                  {mentionResults.map((cand) => {
+                    const label = cand.label ?? cand.id
+                    const blocked = cand.valid === false
+                    return (
+                      <li key={`${cand.kind}-${cand.id}`} className="flex items-center justify-between gap-2 rounded-sm bg-tonal/50 px-2 py-1">
+                        <span className="truncate text-foreground">
+                          [{cand.kind}] {label} ({cand.id.slice(0, 8)})
+                        </span>
+                        <button
+                          type="button"
+                          disabled={blocked}
+                          onClick={() => void handleVerifyAndInsertMention(cand)}
+                          className={buttonClass('tonal', 'sm')}
+                        >
+                          {blocked ? (cand.error ?? '不可用') : '校验并插入'}
+                        </button>
+                      </li>
+                    )
+                  })}
+                </ul>
+              )}
+            </div>
+          )}
+          {workspaceToolDrawer === 'redacted' && (
+            <div className="flex flex-col gap-2 rounded-card border border-border bg-surface p-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="inline-flex items-center gap-1.5 text-foreground">
+                  <input
+                    type="checkbox"
+                    checked={ephemeralMode}
+                    onChange={(e) => void handleToggleEphemeralMode(e.target.checked)}
+                  />
+                  临时会话模式（关闭后零落盘）
+                </label>
+                <button
+                  type="button"
+                  onClick={() => void handleInspectRedactedPreview(draft.text || '预览当前请求', ephemeralMode)}
+                  className={buttonClass('primary', 'sm')}
+                >
+                  查看脱敏请求载荷
+                </button>
+              </div>
+              {redactedPreviewMeta?.blockedReason && (
+                <div role="alert" className="rounded-control bg-danger-soft px-2.5 py-1.5 text-danger">
+                  上下文预算阻断：{redactedPreviewMeta.blockedReason}
+                </div>
+              )}
+              {redactedPreviewMeta?.trimmed && !redactedPreviewMeta.blockedReason && (
+                <div role="status" className="rounded-control bg-tonal/60 px-2.5 py-1.5 text-muted-foreground">
+                  上下文已按预算裁剪{typeof redactedPreviewMeta.budgetTokens === 'number' ? `（预算 ${redactedPreviewMeta.budgetTokens} tokens）` : ''}。
+                </div>
+              )}
+              {redactedPreview && (
+                <pre className="m-0 max-h-36 overflow-auto rounded-sm border border-border bg-tonal/40 p-2 font-mono text-xs text-foreground">
+                  {JSON.stringify(redactedPreview, null, 2)}
+                </pre>
+              )}
+            </div>
+          )}
+          {workspaceToolDrawer === 'branch' && (
+            <div className="flex flex-col gap-2 rounded-card border border-border bg-surface p-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium text-foreground">分支对话与消息收藏（不改全局手选）</span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <select
+                    aria-label="选择分支重答模型"
+                    value={branchModelId || modelId || ''}
+                    onChange={(e) => setBranchModelId(e.target.value)}
+                    className="rounded-control border border-border bg-tonal/50 px-2 py-1 text-foreground"
+                  >
+                    {availableModelList.map((m) => (
+                      <option key={m.id} value={m.id}>{m.name}</option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={messages.length === 0 || !(branchModelId || modelId) || branchRequestId !== null}
+                    onClick={() => {
+                      const lastUser = [...messages].reverse().find((m) => m.role === 'user') ?? messages[messages.length - 1]
+                      if (lastUser) void handleBranchRetryWithModel(lastUser.id, branchModelId || modelId || '')
+                    }}
+                    className={buttonClass('primary', 'sm')}
+                  >
+                    以此模型分支重答
+                  </button>
+                  {branchRequestId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (branchRequestId) void api.chatCancel(branchRequestId).catch(() => {})
+                      }}
+                      className={buttonClass('ghost', 'sm')}
+                    >
+                      取消分支重答
+                    </button>
+                  )}
+                  {messages.length > 0 && (
+                    <div className="flex w-full flex-col gap-1 rounded-control border border-border bg-tonal/30 p-2">
+                      <span className="text-muted-foreground">逐条消息收藏（跨项目智能筛选取并集）</span>
+                      {messages.slice(-12).reverse().map((msg) => {
+                        const curFav = favoriteMessageIds[msg.id] ?? Boolean(msg.favorite)
+                        return (
+                          <div key={msg.id} className="flex items-center justify-between gap-2">
+                            <span className="truncate text-foreground">
+                              {msg.role === 'user' ? '你' : '助手'}：{msg.content.slice(0, 40) || '（空）'}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => void handleToggleMessageFavorite(msg.id, !curFav)}
+                              className={buttonClass(curFav ? 'tonal' : 'ghost', 'sm')}
+                            >
+                              {curFav ? '取消收藏' : '收藏'}
+                            </button>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
+                  {Array.from(
+                    new Set(
+                      messages
+                        .filter((m) => m.variantId && m.parentMessageId)
+                        .map((m) => m.parentMessageId!),
+                    ),
+                  ).map((parentId) => (
+                    <button
+                      key={`orig:${parentId}`}
+                      type="button"
+                      onClick={() => void handleSelectMessageVariant(parentId, '__original__')}
+                      className={buttonClass('ghost', 'sm')}
+                    >
+                      切回原回复 {parentId.slice(0, 6)}
+                    </button>
+                  ))}
+                  {messages.filter((m) => m.variantId && m.parentMessageId).map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => void handleSelectMessageVariant(m.parentMessageId!, m.variantId!)}
+                      className={buttonClass('ghost', 'sm')}
+                    >
+                      切分支 {m.variantId!.slice(0, 6)}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      <div className="mx-auto flex w-full max-w-reading shrink-0 flex-wrap items-center gap-1 px-6 pb-1 text-xs">
+        {(
+          [
+            { id: 'context' as const, label: '上下文' },
+            { id: 'compare' as const, label: '并行比较' },
+            { id: 'evidence' as const, label: '证据核查' },
+            { id: 'capture' as const, label: '截图标注' },
+            { id: 'mentions' as const, label: '@引用' },
+            { id: 'branch' as const, label: '分支重答' },
+            { id: 'redacted' as const, label: ephemeralMode ? '临时·脱敏' : '脱敏预览' },
+          ] as const
+        ).map((tool) => (
+          <button
+            key={tool.id}
+            type="button"
+            onClick={() => setWorkspaceToolDrawer((cur) => (cur === tool.id ? null : tool.id))}
+            className={buttonClass(workspaceToolDrawer === tool.id ? 'tonal' : 'ghost', 'sm')}
+          >
+            {tool.label}
+          </button>
+        ))}
+      </div>
+
       <AttachmentPreviewModal
         open={previewLocalId !== null}
         item={stagedAssets.find((a) => a.localId === previewLocalId) ?? null}
@@ -3010,6 +4261,9 @@ export function artifactTypeShortLabel(type: Message['toolCalls'][number]['artif
     case 'svg': return 'SVG 图形'
     case 'chart': return '数据图表'
     case 'composition': return '组合页面'
+    case 'image': return '图片作品'
+    case 'sheet': return '表格工作簿'
+    case 'slides': return '演示文稿'
     default: return '作品'
   }
 }

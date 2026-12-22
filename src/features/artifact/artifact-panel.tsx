@@ -21,6 +21,7 @@ import {
   RobotIcon,
   ShieldCheckIcon,
   SparkleIcon,
+  StarIcon,
   UserIcon,
   WarningCircleIcon,
   XIcon,
@@ -47,7 +48,10 @@ import type {
   ArtifactSummary,
   ArtifactVersion,
   SourceBindingView,
+  VisualNodeOperation,
 } from '@/lib/contract'
+import { subscribeArtifactDataChanged } from './artifact-data-events'
+import { requestFreshExportPreview } from './export-preview'
 import { ArtifactRenderer, type ManagedPreviewState } from './artifact-renderer'
 import {
   collectChatNodeIds,
@@ -60,7 +64,16 @@ import {
   suggestedExportFileName,
   type ExportSubmitPayload,
 } from './export-dialog'
-import { renderChartToPngBase64, renderSvgToPngBase64 } from './export-client'
+import {
+  buildPaginatedPrintableHtml,
+  collectLocalAssetRefs,
+  detectHorizontalOverflow,
+  measureHtmlLayoutWithDom,
+  planFullPageCaptureTiles,
+  renderChartToPngBase64,
+  renderHtmlLongScreenshotToPngBase64,
+  renderSvgToPngBase64,
+} from './export-client'
 import { artifactTypeLabel } from './extract-blocks'
 import { ArtifactTypeGlyph } from './icon-map'
 import type { PreviewRecoverySnapshot, PreviewTargetIdentity } from './preview-recovery'
@@ -128,9 +141,13 @@ export interface ArtifactPanelProps {
   onExportArtifact?: (input: ArtifactExportInput) => Promise<ArtifactExportResult>
   onPickSavePath?: (defaultName: string, extension: string) => Promise<ArtifactExportPathSelection | null>
   onOpenSource?: (localLabel: string) => void
+  /** Optional host override for refreshing the list and selecting a newly created artifact. */
+  onSelectArtifact?: (doc: ArtifactDocument) => void
   agentStreaming?: boolean
   recovery?: PreviewRecoveryBinding
 }
+
+import { reorderTabIds, shouldShowNarrowPane } from './tab-order'
 
 export function ArtifactPanel({
   loading,
@@ -160,10 +177,139 @@ export function ArtifactPanel({
   onExportArtifact,
   onPickSavePath,
   onOpenSource,
+  onSelectArtifact,
   agentStreaming = false,
   recovery,
 }: ArtifactPanelProps) {
   const [sourceMode, setSourceMode] = useState(false)
+  // B01: Collapsible artifact tab strip (default collapsed per spec) with pin/reorder/split persistence.
+  const [tabStripExpanded, setTabStripExpanded] = useState(false)
+  const [tabIds, setTabIds] = useState<string[]>([])
+  const [pinnedTabs, setPinnedTabs] = useState<string[]>([])
+  const [splitTabs, setSplitTabs] = useState(false)
+  const [dragTabId, setDragTabId] = useState<string | null>(null)
+  const [narrowViewport, setNarrowViewport] = useState(false)
+  const [narrowPane, setNarrowPane] = useState<'primary' | 'secondary'>('primary')
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 1279px)')
+    const sync = () => setNarrowViewport(mq.matches)
+    sync()
+    mq.addEventListener('change', sync)
+    return () => mq.removeEventListener('change', sync)
+  }, [])
+  const [branchNotice, setBranchNotice] = useState<string | null>(null)
+  useEffect(() => {
+    if (!conversationId) return
+    void api.artifactTabsGet(conversationId).then((layout) => {
+      setTabIds(layout.tabIds)
+      setPinnedTabs(layout.pinned)
+      setSplitTabs(layout.split)
+      setTabStripExpanded(Boolean(layout.expanded))
+    }).catch(() => {})
+  }, [conversationId])
+
+  const effectiveTabIds = useMemo(() => {
+    const existing = tabIds.length > 0 ? tabIds : artifacts.map((a) => a.id)
+    const missing = artifacts.map((a) => a.id).filter((id) => !existing.includes(id))
+    return [...existing, ...missing]
+  }, [tabIds, artifacts])
+
+  const secondaryTabId = useMemo(
+    () => effectiveTabIds.find((id) => id !== activeId) ?? null,
+    [effectiveTabIds, activeId],
+  )
+  const secondaryArtifact = useMemo(
+    () => artifacts.find((a) => a.id === secondaryTabId) ?? null,
+    [artifacts, secondaryTabId],
+  )
+  useEffect(() => {
+    if (!splitTabs || !secondaryArtifact) setNarrowPane('primary')
+  }, [splitTabs, secondaryArtifact])
+  const hasSecondaryPane = splitTabs && Boolean(secondaryArtifact)
+  const showPrimaryPane = shouldShowNarrowPane(narrowViewport, splitTabs, Boolean(secondaryArtifact), narrowPane, 'primary')
+  const showSecondaryPane = shouldShowNarrowPane(narrowViewport, splitTabs, Boolean(secondaryArtifact), narrowPane, 'secondary')
+  const [splitDoc, setSplitDoc] = useState<ArtifactDocument | null>(null)
+  const [splitError, setSplitError] = useState<string | null>(null)
+  const [splitReloadSeq, setSplitReloadSeq] = useState(0)
+  useEffect(() => {
+    if (!splitTabs || !secondaryTabId) {
+      setSplitDoc(null)
+      setSplitError(null)
+      return
+    }
+    let cancelled = false
+    setSplitError(null)
+    void api
+      .artifactRead(secondaryTabId)
+      .then((doc) => {
+        if (!cancelled) setSplitDoc(doc)
+      })
+      .catch((e) => {
+        if (cancelled) return
+        setSplitDoc(null)
+        setSplitError(e instanceof Error ? e.message : '次栏作品加载失败')
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [splitTabs, secondaryTabId, artifacts, splitReloadSeq])
+
+  // Secondary pane refreshes independently when its own artifact content changes.
+  useEffect(() => {
+    if (!splitTabs || !secondaryTabId) return
+    return subscribeArtifactDataChanged((detail) => {
+      if (detail.kind !== 'artifactUpdated') return
+      if (!detail.artifactId || detail.artifactId !== secondaryTabId) return
+      setSplitReloadSeq((seq) => seq + 1)
+    })
+  }, [splitTabs, secondaryTabId])
+
+  // Primary pane picks up cross-pane updates (e.g. sheet binding updates a bound chart artifact).
+  useEffect(() => {
+    const activeArtifactId = current?.id
+    if (!activeArtifactId) return
+    return subscribeArtifactDataChanged((detail) => {
+      if (detail.kind !== 'artifactUpdated' || detail.artifactId !== activeArtifactId) return
+      if (splitTabs && secondaryTabId && detail.artifactId === secondaryTabId) return
+      onRetryLoad()
+    })
+  }, [current?.id, splitTabs, secondaryTabId, onRetryLoad])
+
+  /**
+   * Creation flows (sheet import / image candidate commit) return a brand-new artifact.
+   * Selecting its id refreshes the list and reads the new document; hosts can override.
+   */
+  const handleSelectArtifact = useCallback(
+    (doc: ArtifactDocument) => {
+      if (onSelectArtifact) {
+        onSelectArtifact(doc)
+        return
+      }
+      onSelect(doc.id)
+    },
+    [onSelect, onSelectArtifact],
+  )
+
+  const persistTabLayout = useCallback(
+    (nextIds: string[], nextPinned: string[], nextSplit: boolean, nextExpanded: boolean) => {
+      setTabIds(nextIds)
+      setPinnedTabs(nextPinned)
+      setSplitTabs(nextSplit)
+      setTabStripExpanded(nextExpanded)
+      if (!conversationId) return
+      void api
+        .artifactTabsSave({
+          conversationId,
+          tabIds: nextIds,
+          pinned: nextPinned,
+          split: nextSplit,
+          activeId: activeId ?? null,
+          expanded: nextExpanded,
+        })
+        .catch(() => {})
+    },
+    [conversationId, activeId],
+  )
   const [titleMenuOpen, setTitleMenuOpen] = useState(false)
   const [historyMenuOpen, setHistoryMenuOpen] = useState(false)
   const [exportMenuOpen, setExportMenuOpen] = useState(false)
@@ -206,6 +352,11 @@ export function ArtifactPanel({
   }, [quickExportNotice])
   const [titleFocusIdx, setTitleFocusIdx] = useState(0)
   const [historyFocusIdx, setHistoryFocusIdx] = useState(0)
+  const [versionLabelDraft, setVersionLabelDraft] = useState('')
+  useEffect(() => {
+    const activeVer = versions.find((v) => v.id === displayed?.versionId)
+    setVersionLabelDraft(activeVer?.label ?? '')
+  }, [displayed?.versionId, versions])
 
   const [draftContent, setDraftContent] = useState('')
   const [draftTitle, setDraftTitle] = useState('')
@@ -236,6 +387,147 @@ export function ArtifactPanel({
   const [exportError, setExportError] = useState<string | null>(null)
   const [exportResult, setExportResult] = useState<ArtifactExportResult | null>(null)
   const [proposalBusyId, setProposalBusyId] = useState<string | null>(null)
+  const [visualEditOpen, setVisualEditOpen] = useState(false)
+  const [visualNodeId, setVisualNodeId] = useState('')
+  const [selectedNodeIds, setSelectedNodeIds] = useState<string[]>([])
+  const [visualTextPatch, setVisualTextPatch] = useState('')
+  const [visualTone, setVisualTone] = useState('')
+  const [visualSize, setVisualSize] = useState('')
+  const [visualAssetId, setVisualAssetId] = useState('')
+  const [regionNote, setRegionNote] = useState('')
+  const [regionProposedFragment, setRegionProposedFragment] = useState('')
+  const [regionRect, setRegionRect] = useState({ x: 0, y: 0, width: 320, height: 120 })
+  const [undoVersionStack, setUndoVersionStack] = useState<string[]>([])
+  const [redoVersionStack, setRedoVersionStack] = useState<string[]>([])
+  const [isolatedNodes, setIsolatedNodes] = useState<Awaited<ReturnType<typeof api.artifactIsolatedInspectTree>>>([])
+  const [selectedIsolatedNode, setSelectedIsolatedNode] = useState<
+    Awaited<ReturnType<typeof api.artifactIsolatedInspectTree>>[number] | null
+  >(null)
+  const [isolatedOverlayNonce, setIsolatedOverlayNonce] = useState<string | null>(null)
+  const [customArtifactTypes, setCustomArtifactTypes] = useState<
+    Awaited<ReturnType<typeof api.customArtifactTypeList>>
+  >([])
+  const [visualStatus, setVisualStatus] = useState<string | null>(null)
+
+  useEffect(() => {
+    let cancelled = false
+    void api
+      .customArtifactTypeList()
+      .then((list) => {
+        if (!cancelled) setCustomArtifactTypes(list)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [current?.id, current?.type, displayed?.type, secondaryArtifact?.type, splitDoc?.type])
+
+  useEffect(() => {
+    setIsolatedNodes([])
+    setSelectedIsolatedNode(null)
+    setIsolatedOverlayNonce(null)
+  }, [current?.id, current?.versionId, conversationId])
+
+  const activeCustomArtifactType = useMemo(() => {
+    const typeName = displayed?.type ?? current?.type ?? ''
+    if (!typeName.startsWith('custom:')) return null
+    const key = typeName.slice('custom:'.length)
+    return customArtifactTypes.find((t) => t.typeKey === key) ?? null
+  }, [customArtifactTypes, current?.type, displayed?.type])
+
+  const secondaryCustomArtifactType = useMemo(() => {
+    const typeName = splitDoc?.type ?? secondaryArtifact?.type ?? ''
+    if (!typeName.startsWith('custom:')) return null
+    const key = typeName.slice('custom:'.length)
+    return customArtifactTypes.find((t) => t.typeKey === key) ?? null
+  }, [customArtifactTypes, splitDoc?.type, secondaryArtifact?.type])
+
+  const lockedNodeIds = useMemo(() => {
+    if (!current || current.type !== 'composition') return [] as string[]
+    try {
+      const parsed = JSON.parse(current.content) as { nodes?: unknown[]; root?: unknown }
+      const out: string[] = []
+      const walk = (node: unknown) => {
+        if (!node || typeof node !== 'object') return
+        const rec = node as Record<string, unknown>
+        if (rec.locked === true && typeof rec.id === 'string') {
+          out.push(rec.id)
+        }
+        if (Array.isArray(rec.children)) {
+          for (const child of rec.children) walk(child)
+        }
+        if (Array.isArray(rec.nodes)) {
+          for (const child of rec.nodes) walk(child)
+        }
+      }
+      if (Array.isArray(parsed.nodes)) {
+        for (const n of parsed.nodes) walk(n)
+      }
+      if (parsed.root) walk(parsed.root)
+      return out
+    } catch {
+      return [] as string[]
+    }
+  }, [current])
+
+  const effectiveVisualNodeIds = useMemo(() => {
+    if (selectedNodeIds.length > 0) return selectedNodeIds
+    return visualNodeId.trim() ? [visualNodeId.trim()] : []
+  }, [selectedNodeIds, visualNodeId])
+
+  const handleCompositionSelectionChange = useCallback((ids: string[]) => {
+    setSelectedNodeIds(ids)
+    if (ids.length > 0) {
+      setVisualNodeId(ids[0])
+    }
+  }, [])
+
+  const handleCompositionNodeOp = useCallback(
+    async (op: VisualNodeOperation) => {
+      if (!current || !conversationId) return
+      const prevVersionId = current.versionId
+      try {
+        const updated = await api.artifactApplyNodeOps(conversationId, current.id, current.versionId, [op])
+        setUndoVersionStack((prev) => [...prev.slice(-19), prevVersionId])
+        setRedoVersionStack([])
+        onRetryLoad()
+        setVisualStatus(`已执行节点操作 ${op.op}（${op.nodeId}）-> v${updated.versionNumber}`)
+      } catch (e) {
+        setVisualStatus(e instanceof Error ? e.message : '节点操作失败')
+      }
+    },
+    [conversationId, current, onRetryLoad],
+  )
+
+  const handleVisualUndo = useCallback(async () => {
+    if (!current || undoVersionStack.length === 0) return
+    const targetVersionId = undoVersionStack[undoVersionStack.length - 1]
+    const currentVersionId = current.versionId
+    try {
+      const reverted = await api.artifactRevert(current.id, current.versionId, targetVersionId)
+      setUndoVersionStack((prev) => prev.slice(0, -1))
+      setRedoVersionStack((prev) => [...prev.slice(-19), currentVersionId])
+      onRetryLoad()
+      setVisualStatus(`已撤销至版本 v${reverted.versionNumber}`)
+    } catch (e) {
+      setVisualStatus(e instanceof Error ? e.message : '撤销失败')
+    }
+  }, [current, onRetryLoad, undoVersionStack])
+
+  const handleVisualRedo = useCallback(async () => {
+    if (!current || redoVersionStack.length === 0) return
+    const targetVersionId = redoVersionStack[redoVersionStack.length - 1]
+    const currentVersionId = current.versionId
+    try {
+      const reverted = await api.artifactRevert(current.id, current.versionId, targetVersionId)
+      setRedoVersionStack((prev) => prev.slice(0, -1))
+      setUndoVersionStack((prev) => [...prev.slice(-19), currentVersionId])
+      onRetryLoad()
+      setVisualStatus(`已重做至版本 v${reverted.versionNumber}`)
+    } catch (e) {
+      setVisualStatus(e instanceof Error ? e.message : '重做失败')
+    }
+  }, [current, onRetryLoad, redoVersionStack])
 
   const titleWrapRef = useRef<HTMLDivElement>(null)
   const titleBtnRef = useRef<HTMLButtonElement>(null)
@@ -594,29 +886,12 @@ export function ArtifactPanel({
     void loadComparison(fromDefault, toDefault)
   }
 
-  const executeExportPayload = useCallback(
-    async (doc: ArtifactDocument, payload: ExportSubmitPayload): Promise<ArtifactExportResult> => {
-      if (!onExportArtifact) {
-        throw new Error('当前环境尚未接入导出服务')
-      }
-      let pngBase64: string | null = null
-      let pdfHtml: string | null = null
-      if (payload.mode === 'png') {
-        if (doc.type === 'svg') {
-          pngBase64 = await renderSvgToPngBase64(doc.content, 2)
-        } else if (doc.type === 'chart') {
-          const parsed = parseChartSpec(doc.content)
-          if (!parsed.ok) {
-            throw new Error(`图表配置校验失败：${parsed.error}`)
-          }
-          pngBase64 = await renderChartToPngBase64(parsed.value, 960, 540, 2)
-        } else {
-          throw new Error('PNG 导出仅支持独立的 SVG 或图表作品')
-        }
-      } else if (payload.mode === 'pdf') {
-        if (doc.type !== 'composition') {
-          throw new Error('PDF 导出仅适用于组合页面作品')
-        }
+  const buildPdfHtmlForDoc = useCallback(
+    async (
+      doc: Pick<ArtifactDocument, 'type' | 'title' | 'content' | 'versionNumber' | 'id' | 'versionId'>,
+      pageBreaks: number[],
+    ): Promise<string> => {
+      if (doc.type === 'composition') {
         const parsed = parseCompositionSpec(doc.content)
         if (!parsed.ok) {
           throw new Error(`组合页面配置校验失败：${parsed.error}`)
@@ -638,12 +913,80 @@ export function ArtifactPanel({
             }),
           )
         }
-        pdfHtml = await renderCompositionToPrintHtml(parsed.value, {
+        return renderCompositionToPrintHtml(parsed.value, {
           title: doc.title,
           versionNumber: doc.versionNumber,
           sources,
           chatHistories,
         })
+      }
+      if (doc.type === 'slides' || doc.type === 'html' || doc.type === 'markdown') {
+        const built = buildPaginatedPrintableHtml(
+          { type: doc.type, title: doc.title, content: doc.content },
+          pageBreaks,
+        )
+        setVisualStatus(`已按预览分页生成 ${built.pageCount} 页 PDF 内容`)
+        return built.html
+      }
+      throw new Error('PDF 导出仅适用于组合页面、演示文稿、Markdown 或 HTML 作品')
+    },
+    [sources],
+  )
+
+  const executeExportPayload = useCallback(
+    async (doc: ArtifactDocument, payload: ExportSubmitPayload): Promise<ArtifactExportResult> => {
+      if (!onExportArtifact) {
+        throw new Error('当前环境尚未接入导出服务')
+      }
+      if (payload.mode === 'pdf' && !payload.previewDigest?.trim()) {
+        throw new Error('PDF 导出缺少有效的预览摘要，请先执行导出预检后再导出')
+      }
+      let pngBase64: string | null = null
+      let pngTilesBase64: string[] = []
+      let pdfHtml: string | null = null
+      if (payload.mode === 'png') {
+        if (doc.type === 'svg') {
+          pngBase64 = await renderSvgToPngBase64(doc.content, 2)
+        } else if (doc.type === 'chart') {
+          const parsed = parseChartSpec(doc.content)
+          if (!parsed.ok) {
+            throw new Error(`图表配置校验失败：${parsed.error}`)
+          }
+          pngBase64 = await renderChartToPngBase64(parsed.value, 960, 540, 2)
+        } else if (doc.type === 'image') {
+          try {
+            const parsed = JSON.parse(doc.content) as { pngBase64?: string }
+            if (!parsed.pngBase64) throw new Error('图片作品缺少 PNG 像素数据')
+            pngBase64 = parsed.pngBase64
+          } catch (e) {
+            throw new Error(e instanceof Error ? e.message : '图片作品内容无效，无法导出 PNG')
+          }
+        } else if (doc.type === 'html') {
+          const domMeasured = await measureHtmlLayoutWithDom(doc.content, 390, 844)
+          const metrics = await api.artifactPreviewMeasure(doc.content, 390, 844, 4096)
+          const effectiveHeight = Math.max(domMeasured.fullHeight, metrics.fullHeight)
+          const rendered = await renderHtmlLongScreenshotToPngBase64(
+            doc.content,
+            { width: metrics.viewportWidth, height: metrics.viewportHeight },
+            effectiveHeight,
+            {
+              maxSingleHeight: 4096,
+              allowTiled: Boolean(payload.allowTiledLongScreenshot),
+            },
+          )
+          if (rendered.tiledWarning) {
+            setVisualStatus(rendered.tiledWarning)
+          }
+          pngBase64 = rendered.pngBase64
+          pngTilesBase64 = rendered.pngTilesBase64
+        } else {
+          throw new Error('PNG 导出仅支持 SVG、图表、图片或 HTML 作品')
+        }
+      } else if (payload.mode === 'pdf') {
+        pdfHtml =
+          payload.pdfHtml && payload.pdfHtml.trim()
+            ? payload.pdfHtml
+            : await buildPdfHtmlForDoc(doc, payload.pageBreaks ?? [])
       }
       return onExportArtifact({
         conversationId: conversationId ?? doc.conversationId,
@@ -655,10 +998,14 @@ export function ArtifactPanel({
         sourcesFormat: payload.sourcesFormat,
         acknowledgeRawUntrusted: payload.acknowledgeRawUntrusted,
         pngBase64,
+        pngTilesBase64,
         pdfHtml,
+        previewDigest: payload.previewDigest ?? null,
+        previewPageBreaks: payload.pageBreaks ?? [],
+        knownLocalPaths: collectLocalAssetRefs(doc.content),
       })
     },
-    [conversationId, onExportArtifact, sources],
+    [buildPdfHtmlForDoc, conversationId, onExportArtifact],
   )
 
   const openExportDialogWithMode = useCallback((initialMode: ArtifactExportMode | null = null) => {
@@ -684,12 +1031,26 @@ export function ArtifactPanel({
       setQuickExporting(true)
       setQuickExportNotice(null)
       try {
+        let pageBreaks: number[] = []
+        let previewDigest: string | null = null
+        let pdfHtml: string | null = null
+        if (mode === 'pdf') {
+          // Quick PDF export must generate the printable HTML first, obtain a fresh preview
+          // digest bound to that exact HTML/breaks, and submit the same HTML for export.
+          pdfHtml = await buildPdfHtmlForDoc(displayed, [])
+          const preview = await requestFreshExportPreview(api, displayed, 'pdf', [], pdfHtml)
+          pageBreaks = preview.pageBreaks
+          previewDigest = preview.digest
+        }
         const res = await executeExportPayload(displayed, {
           mode,
           targetPath: selection.path,
           allowOverwrite: selection.overwriteConfirmed,
           sourcesFormat: 'none',
           acknowledgeRawUntrusted: false,
+          pageBreaks,
+          previewDigest,
+          pdfHtml,
         })
         setQuickExportNotice({ kind: 'success', message: `已导出至 ${res.path}` })
       } catch (err) {
@@ -701,7 +1062,15 @@ export function ArtifactPanel({
         setQuickExporting(false)
       }
     },
-    [displayed, draftDirty, executeExportPayload, onExportArtifact, onPickSavePath, openExportDialogWithMode],
+    [
+      buildPdfHtmlForDoc,
+      displayed,
+      draftDirty,
+      executeExportPayload,
+      onExportArtifact,
+      onPickSavePath,
+      openExportDialogWithMode,
+    ],
   )
 
   const handleCopyArtifactSource = useCallback(() => {
@@ -751,7 +1120,9 @@ export function ArtifactPanel({
   const retryDisabled = Boolean(snap?.retryDisabled)
   const previewRetryDisabled = Boolean(retryDisabled || isDataPhase)
   const previewAttemptKey = previewDoc
-    ? `${conversationId ?? 'none'}:${previewDoc.id}:${previewDoc.versionId}:${snap?.iframeGeneration ?? 0}`
+    ? `${conversationId ?? 'none'}:${previewDoc.id}:${
+        previewDoc.type === 'image' ? 'image' : previewDoc.versionId
+      }:${snap?.iframeGeneration ?? 0}`
     : null
   const errorBoundaryResetKey = snap?.errorBoundaryResetKey ?? previewAttemptKey
 
@@ -780,6 +1151,7 @@ export function ArtifactPanel({
         errorMessage: recovery.snapshot.errorMessage,
         previewSrc: recovery.snapshot.previewSrc,
         previewSrcDoc: recovery.snapshot.previewSrcDoc,
+        displayedContent: recovery.snapshot.displayedContent,
         canContinueWaiting: recovery.snapshot.canContinueWaiting,
         retryDisabled: recovery.snapshot.retryDisabled,
         currentAttempt: recovery.snapshot.currentAttempt,
@@ -956,9 +1328,118 @@ export function ArtifactPanel({
                             {ver.source === 'agent'
                               ? <RobotIcon className={cn(iconSize.xs, 'text-muted-foreground')} aria-label="Agent" />
                               : <UserIcon className={cn(iconSize.xs, 'text-accent')} aria-label="用户手动修改" />}
-                            v{ver.versionNumber} · {isCurrent ? '当前版本' : ver.source === 'agent' ? 'Agent' : '用户'}
+                            v{ver.versionNumber}{ver.label ? ` · ${ver.label}` : ''} · {isCurrent ? '当前版本' : ver.source === 'agent' ? 'Agent' : '用户'}
+                            {ver.milestone && (
+                              <StarIcon className={cn(iconSize.xs, 'text-warning')} aria-label="里程碑版本" />
+                            )}
                           </span>
                           <span className="flex items-center gap-1 text-muted-foreground tabular-nums">
+                            {conversationId && displayed && (
+                              <>
+                                <span
+                                  role="button"
+                                  tabIndex={0}
+                                  aria-label="从此版本派生分支"
+                                  title="从此版本派生新方案分支"
+                                  onClick={(ev) => {
+                                    ev.stopPropagation()
+                                    if (!conversationId) return
+                                    void api
+                                      .artifactRead(displayed.id, ver.id)
+                                      .then((sourceDoc) =>
+                                        api.artifactBranch(
+                                          conversationId,
+                                          displayed.id,
+                                          ver.id,
+                                          sourceDoc.content,
+                                          `v${ver.versionNumber}-分支`,
+                                        ),
+                                      )
+                                      .then((b) => {
+                                        setBranchNotice(`已从 v${ver.versionNumber} 派生分支 v${b.versionNumber}`)
+                                        onRetryLoad()
+                                      })
+                                      .catch((e) =>
+                                        setBranchNotice(e instanceof Error ? e.message : '派生分支失败'),
+                                      )
+                                  }}
+                                  onKeyDown={(ev) => {
+                                    if (ev.key === 'Enter' || ev.key === ' ') {
+                                      ev.preventDefault()
+                                      ev.stopPropagation()
+                                      if (!conversationId) return
+                                      void api
+                                        .artifactRead(displayed.id, ver.id)
+                                        .then((sourceDoc) =>
+                                          api.artifactBranch(
+                                            conversationId,
+                                            displayed.id,
+                                            ver.id,
+                                            sourceDoc.content,
+                                            `v${ver.versionNumber}-分支`,
+                                          ),
+                                        )
+                                        .then((b) => {
+                                          setBranchNotice(`已从 v${ver.versionNumber} 派生分支 v${b.versionNumber}`)
+                                          onRetryLoad()
+                                        })
+                                        .catch((e) =>
+                                          setBranchNotice(e instanceof Error ? e.message : '派生分支失败'),
+                                        )
+                                    }
+                                  }}
+                                  className="inline-flex items-center rounded-sm px-1 text-muted-foreground hover:bg-tonal-hover hover:text-foreground"
+                                >
+                                  分支
+                                </span>
+                                <span
+                                  role="button"
+                                  tabIndex={0}
+                                  aria-label={ver.milestone ? '取消里程碑标星' : '标记为里程碑'}
+                                  onClick={(ev) => {
+                                    ev.stopPropagation()
+                                    void api
+                                      .artifactSetVersionMeta(
+                                        conversationId,
+                                        displayed.id,
+                                        ver.id,
+                                        null,
+                                        false,
+                                        !ver.milestone,
+                                      )
+                                      .then(() => onRetryLoad())
+                                      .catch((e) =>
+                                        setBranchNotice(e instanceof Error ? e.message : '里程碑更新失败'),
+                                      )
+                                  }}
+                                  onKeyDown={(ev) => {
+                                    if (ev.key === 'Enter' || ev.key === ' ') {
+                                      ev.preventDefault()
+                                      ev.stopPropagation()
+                                      void api
+                                        .artifactSetVersionMeta(
+                                          conversationId,
+                                          displayed.id,
+                                          ver.id,
+                                          null,
+                                          false,
+                                          !ver.milestone,
+                                        )
+                                        .then(() => onRetryLoad())
+                                        .catch((e) =>
+                                          setBranchNotice(e instanceof Error ? e.message : '里程碑更新失败'),
+                                        )
+                                    }
+                                  }}
+                                  className="inline-flex items-center rounded-sm p-0.5 hover:bg-tonal-hover"
+                                >
+                                  <StarIcon
+                                    className={cn(iconSize.xs, ver.milestone ? 'text-warning' : 'text-muted-foreground')}
+                                    aria-hidden="true"
+                                  />
+                                </span>
+                              </>
+                            )}
                             {new Date(ver.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                             {isSelected && <CheckIcon className={iconSize.xs} aria-hidden="true" />}
                           </span>
@@ -975,6 +1456,68 @@ export function ArtifactPanel({
                     <p className="px-3 py-2 text-xs text-muted-foreground">
                       当前为你手动保存的 v{current?.versionNumber}，Agent 续改将基于此版本。
                     </p>
+                  )}
+                  {conversationId && displayed && (
+                    <div className="flex items-center gap-1.5 border-t border-border px-3 py-2">
+                      <input
+                        type="text"
+                        value={versionLabelDraft}
+                        onChange={(e) => setVersionLabelDraft(e.target.value)}
+                        placeholder={`为 v${displayed.versionNumber} 命名版本…`}
+                        aria-label="版本命名"
+                        className="min-w-0 flex-1 rounded-control border border-border bg-surface px-2 py-1 text-xs text-foreground"
+                      />
+                      <button
+                        type="button"
+                        disabled={!versionLabelDraft.trim()}
+                        onClick={() => {
+                          if (!conversationId) return
+                          void api
+                            .artifactSetVersionMeta(
+                              conversationId,
+                              displayed.id,
+                              displayed.versionId,
+                              versionLabelDraft.trim(),
+                              false,
+                              null,
+                            )
+                            .then(() => {
+                              setBranchNotice(`已命名 v${displayed.versionNumber}`)
+                              onRetryLoad()
+                            })
+                            .catch((e) =>
+                              setBranchNotice(e instanceof Error ? e.message : '版本命名失败'),
+                            )
+                        }}
+                        className={buttonClass('tonal', 'sm')}
+                      >
+                        保存命名
+                      </button>
+                      {versions.find((v) => v.id === displayed.versionId)?.label && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!conversationId) return
+                            void api
+                              .artifactSetVersionMeta(
+                                conversationId,
+                                displayed.id,
+                                displayed.versionId,
+                                null,
+                                true,
+                                null,
+                              )
+                              .then(() => onRetryLoad())
+                              .catch((e) =>
+                                setBranchNotice(e instanceof Error ? e.message : '清除命名失败'),
+                              )
+                          }}
+                          className={buttonClass('ghost', 'sm')}
+                        >
+                          清除
+                        </button>
+                      )}
+                    </div>
                   )}
                 </AnimatedPopoverMenu>
               </div>
@@ -1252,6 +1795,20 @@ export function ArtifactPanel({
 
               <button
                 type="button"
+                onClick={() => persistTabLayout(effectiveTabIds, pinnedTabs, splitTabs, !tabStripExpanded)}
+                aria-label={tabStripExpanded ? '收起画布标签栏' : '展开画布标签栏'}
+                aria-expanded={tabStripExpanded}
+                title={tabStripExpanded ? '收起画布标签栏' : '展开画布标签栏'}
+                className={cn(
+                  'artifact-compact-text-btn inline-flex h-(--control-xs) items-center gap-1 rounded-control px-2 text-xs motion-press hover:bg-tonal-hover',
+                  tabStripExpanded ? 'bg-tonal-selected text-foreground' : 'text-muted-foreground',
+                )}
+              >
+                <span>标签({effectiveTabIds.length})</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={onToggleExpand}
                 aria-label={expanded ? '退出全屏展开' : '全屏展开面板'}
                 title={expanded ? '退出全屏展开' : '全屏展开面板'}
@@ -1277,6 +1834,137 @@ export function ArtifactPanel({
           </button>
         </div>
       </header>
+
+      {/* B01: Collapsible Canvas Tab Strip (default collapsed per spec) */}
+      {tabStripExpanded && !isEmptyCanvas && (
+        <div
+          role="tablist"
+          aria-label="画布标签栏"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-b border-workspace-divider bg-tonal/40 px-3 py-1.5 text-xs"
+        >
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
+            {effectiveTabIds.map((tid, idx) => {
+              const item = artifacts.find((a) => a.id === tid)
+              const isPinned = pinnedTabs.includes(tid)
+              const isActive = tid === activeId
+              return (
+                <div
+                  key={tid}
+                  role="tab"
+                  aria-selected={isActive}
+                  draggable
+                  onDragStart={(e) => { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', tid); setDragTabId(tid) }}
+                  onDragOver={(e) => { if (dragTabId) e.preventDefault() }}
+                  onDrop={(e) => { e.preventDefault(); const source = e.dataTransfer.getData('text/plain') || dragTabId || ''; if (source && source !== tid) { persistTabLayout(reorderTabIds(effectiveTabIds, source, tid), pinnedTabs, splitTabs, true) } setDragTabId(null) }}
+                  onDragEnd={() => setDragTabId(null)}
+                  className={cn(
+                    'inline-flex items-center gap-1 rounded-control border px-2 py-1',
+                    isActive
+                      ? 'border-accent bg-surface font-medium text-foreground'
+                      : 'border-border bg-tonal/60 text-muted-foreground hover:text-foreground',
+                  )}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (item && item.id !== activeId) requestLeave(() => onSelect(item.id))
+                    }}
+                    className="max-w-32 truncate text-left"
+                  >
+                    {isPinned ? '★ ' : ''}
+                    {item ? item.title : `已缺失(${tid.slice(0, 6)})`}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={isPinned ? '取消固定标签' : '固定标签'}
+                    title={isPinned ? '取消固定' : '固定标签'}
+                    onClick={() => {
+                      const nextPinned = isPinned
+                        ? pinnedTabs.filter((id) => id !== tid)
+                        : [...pinnedTabs, tid]
+                      persistTabLayout(effectiveTabIds, nextPinned, splitTabs, true)
+                    }}
+                    className="rounded-sm px-0.5 text-muted-foreground hover:text-foreground"
+                  >
+                    {isPinned ? '解固' : '固定'}
+                  </button>
+                  {idx > 0 && (
+                    <button
+                      type="button"
+                      aria-label="左移标签"
+                      onClick={() => {
+                        const next = [...effectiveTabIds]
+                        ;[next[idx - 1], next[idx]] = [next[idx], next[idx - 1]]
+                        persistTabLayout(next, pinnedTabs, splitTabs, true)
+                      }}
+                      className="rounded-sm px-0.5 text-muted-foreground hover:text-foreground"
+                    >
+                      ←
+                    </button>
+                  )}
+                  {!item && (
+                    <button
+                      type="button"
+                      aria-label="关闭缺失标签"
+                      onClick={() => {
+                        const next = effectiveTabIds.filter((id) => id !== tid)
+                        persistTabLayout(next, pinnedTabs.filter((id) => id !== tid), splitTabs, true)
+                      }}
+                      className="rounded-sm px-0.5 text-danger hover:bg-danger-soft"
+                    >
+                      ×
+                    </button>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+          <button
+            type="button"
+            onClick={() => persistTabLayout(effectiveTabIds, pinnedTabs, !splitTabs, true)}
+            className={buttonClass(splitTabs ? 'primary' : 'ghost', 'sm')}
+          >
+            {splitTabs ? '退出并排' : '并排对比'}
+          </button>
+        </div>
+      )}
+
+      {splitTabs && effectiveTabIds.length >= 2 && (
+        <div
+          aria-label="并排画布次栏"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-tonal/40 px-3 py-1.5 text-2xs text-foreground"
+        >
+          {(() => {
+            const secondaryId = effectiveTabIds.find((id) => id !== activeId) ?? effectiveTabIds[0]
+            const secondary = artifacts.find((a) => a.id === secondaryId)
+            return secondary ? (
+              <>
+                <span className="truncate font-medium">
+                  并排作品：{secondary.title} ({artifactTypeLabel(secondary.type)})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onSelect(secondary.id)}
+                  className={buttonClass('ghost', 'sm')}
+                >
+                  切换至主视图
+                </button>
+              </>
+            ) : (
+              <span className="text-muted-foreground">次栏作品已删除，可点击标签关闭</span>
+            )
+          })()}
+        </div>
+      )}
+
+      {branchNotice && (
+        <div role="status" className="flex items-center justify-between gap-2 border-b border-border bg-tonal px-3 py-1 text-xs text-foreground">
+          <span>{branchNotice}</span>
+          <button type="button" onClick={() => setBranchNotice(null)} className="text-muted-foreground hover:text-foreground">
+            关闭
+          </button>
+        </div>
+      )}
 
       {/* Truly blank canvas when confirmed empty */}
       {isEmptyCanvas ? (
@@ -1470,6 +2158,379 @@ export function ArtifactPanel({
             </div>
           )}
 
+          {/* Collapsible C01-C04 Visual Editing & Region Annotation Studio */}
+          {editingCurrent && current && conversationId && (
+            <div className="border-b border-border bg-tonal/40 px-4 py-1.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setVisualEditOpen((v) => !v)}
+                  className="font-medium text-muted-foreground hover:text-foreground"
+                >
+                  {visualEditOpen ? '收起可视化编辑与批注' : '可视化编辑与区域批注'}
+                </button>
+                {visualStatus && <span className="truncate text-muted-foreground">{visualStatus}</span>}
+              </div>
+              {visualEditOpen && (
+                <div className="mt-2 flex flex-col gap-2">
+                  {current.type === 'composition' && (
+                    <div className="flex flex-col gap-1.5">
+                      {effectiveVisualNodeIds.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1 text-xs">
+                          <span className="text-muted-foreground">已选节点：</span>
+                          {effectiveVisualNodeIds.map((nid) => (
+                            <span
+                              key={nid}
+                              className="rounded-chip bg-accent-soft px-1.5 py-0.5 font-mono text-accent-strong"
+                            >
+                              {nid}{lockedNodeIds.includes(nid) ? ' · 已锁定' : ''}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={visualNodeId}
+                          onChange={(e) => setVisualNodeId(e.target.value)}
+                          placeholder="节点 ID（可点选/框选画布）"
+                          className="w-36 rounded-control border border-border bg-surface px-2 py-1 text-foreground"
+                        />
+                        <input
+                          type="text"
+                          value={visualTextPatch}
+                          onChange={(e) => setVisualTextPatch(e.target.value)}
+                          placeholder="修改文案"
+                          className="min-w-0 flex-1 rounded-control border border-border bg-surface px-2 py-1 text-foreground"
+                        />
+                        <select
+                          aria-label="节点色调"
+                          value={visualTone}
+                          onChange={(e) => setVisualTone(e.target.value)}
+                          className="rounded-control border border-border bg-surface px-2 py-1 text-foreground"
+                        >
+                          <option value="">默认色调</option>
+                          <option value="accent">强调 (accent)</option>
+                          <option value="muted">次要 (muted)</option>
+                          <option value="success">成功 (success)</option>
+                          <option value="warning">警告 (warning)</option>
+                          <option value="danger">警示 (danger)</option>
+                        </select>
+                        <select
+                          aria-label="节点尺寸"
+                          value={visualSize}
+                          onChange={(e) => setVisualSize(e.target.value)}
+                          className="rounded-control border border-border bg-surface px-2 py-1 text-foreground"
+                        >
+                          <option value="">默认尺寸</option>
+                          <option value="sm">紧凑 (sm)</option>
+                          <option value="base">标准 (base)</option>
+                          <option value="lg">放大 (lg)</option>
+                        </select>
+                        <input
+                          type="text"
+                          value={visualAssetId}
+                          onChange={(e) => setVisualAssetId(e.target.value)}
+                          placeholder="替换图片 assetId（可选）"
+                          className="w-36 rounded-control border border-border bg-surface px-2 py-1 text-foreground"
+                        />
+                        <button
+                          type="button"
+                          disabled={
+                            effectiveVisualNodeIds.length === 0 ||
+                            effectiveVisualNodeIds.some((id) => lockedNodeIds.includes(id))
+                          }
+                          onClick={() => {
+                            const stylePatch: Record<string, unknown> = {}
+                            if (visualTone) stylePatch.tone = visualTone
+                            if (visualSize) stylePatch.size = visualSize
+                            const prevVersionId = current.versionId
+                            void api
+                              .artifactApplyVisualPatch(
+                                conversationId,
+                                current.id,
+                                current.versionId,
+                                {
+                                  nodeIds: effectiveVisualNodeIds,
+                                  text: visualTextPatch.trim() ? visualTextPatch : null,
+                                  stylePatch,
+                                  assetId: visualAssetId.trim() ? visualAssetId.trim() : null,
+                                },
+                              )
+                              .then((updated) => {
+                                setUndoVersionStack((prev) => [...prev.slice(-19), prevVersionId])
+                                setRedoVersionStack([])
+                                onRetryLoad()
+                                setVisualStatus(
+                                  `已应用 ${effectiveVisualNodeIds.join(', ')} 样式/文案/图片补丁 -> v${updated.versionNumber}`,
+                                )
+                              })
+                              .catch((e) => setVisualStatus(e instanceof Error ? e.message : '补丁失败'))
+                          }}
+                          className={buttonClass('tonal', 'sm')}
+                        >
+                          应用属性补丁
+                        </button>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={effectiveVisualNodeIds.length === 0}
+                          onClick={() => {
+                            const targetId = effectiveVisualNodeIds[0]
+                            void handleCompositionNodeOp({
+                              op: 'duplicate',
+                              nodeId: targetId,
+                              parentId: null,
+                              index: null,
+                              rect: null,
+                              locked: null,
+                            })
+                          }}
+                          className={buttonClass('ghost', 'sm')}
+                        >
+                          复制节点
+                        </button>
+                        <button
+                          type="button"
+                          disabled={effectiveVisualNodeIds.length === 0}
+                          onClick={() => {
+                            const targetId = effectiveVisualNodeIds[0]
+                            const isLocked = lockedNodeIds.includes(targetId)
+                            void handleCompositionNodeOp({
+                              op: 'lock',
+                              nodeId: targetId,
+                              parentId: null,
+                              index: null,
+                              rect: null,
+                              locked: !isLocked,
+                            })
+                          }}
+                          className={buttonClass('ghost', 'sm')}
+                        >
+                          {effectiveVisualNodeIds[0] && lockedNodeIds.includes(effectiveVisualNodeIds[0]) ? '解锁节点' : '锁定节点'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={effectiveVisualNodeIds.length === 0 || lockedNodeIds.includes(effectiveVisualNodeIds[0])}
+                          onClick={() => {
+                            const targetId = effectiveVisualNodeIds[0]
+                            void handleCompositionNodeOp({
+                              op: 'resize',
+                              nodeId: targetId,
+                              parentId: null,
+                              index: null,
+                              rect: { x: 0, y: 0, width: 520, height: 180 },
+                              locked: null,
+                            })
+                          }}
+                          className={buttonClass('ghost', 'sm')}
+                        >
+                          调整尺寸
+                        </button>
+                        <button
+                          type="button"
+                          disabled={effectiveVisualNodeIds.length === 0 || lockedNodeIds.includes(effectiveVisualNodeIds[0])}
+                          onClick={() => {
+                            const targetId = effectiveVisualNodeIds[0]
+                            void handleCompositionNodeOp({
+                              op: 'delete',
+                              nodeId: targetId,
+                              parentId: null,
+                              index: null,
+                              rect: null,
+                              locked: null,
+                            })
+                          }}
+                          className={buttonClass('ghost', 'sm')}
+                        >
+                          删除节点
+                        </button>
+                        <button
+                          type="button"
+                          disabled={undoVersionStack.length === 0}
+                          onClick={() => void handleVisualUndo()}
+                          className={buttonClass('ghost', 'sm')}
+                        >
+                          撤销 ({undoVersionStack.length})
+                        </button>
+                        <button
+                          type="button"
+                          disabled={redoVersionStack.length === 0}
+                          onClick={() => void handleVisualRedo()}
+                          className={buttonClass('ghost', 'sm')}
+                        >
+                          重做 ({redoVersionStack.length})
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  {(current.type === 'html' || current.type === 'svg') && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void api
+                            .artifactIsolatedInspectTree(conversationId, current.id, current.versionId)
+                            .then((nodes) => {
+                              setIsolatedNodes(nodes)
+                              setSelectedIsolatedNode(null)
+                              void api
+                                .artifactIsolatedIssueNonce()
+                                .then((nonce) => setIsolatedOverlayNonce(nonce))
+                                .catch(() => setIsolatedOverlayNonce(null))
+                              setVisualStatus(`解析到 ${nodes.length} 个隔离源码节点`)
+                            })
+                            .catch((e) => setVisualStatus(e instanceof Error ? e.message : '解析失败'))
+                        }}
+                        className={buttonClass('tonal', 'sm')}
+                      >
+                        解析隔离节点树
+                      </button>
+                      {current.type === 'html' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void (async () => {
+                              const localMeasured = await measureHtmlLayoutWithDom(current.content, 390, 844)
+                              const localOverflows = detectHorizontalOverflow(390, localMeasured.elements)
+                              try {
+                                const m = await api.artifactPreviewMeasure(current.content, 390, 844, 4096)
+                                const plan = planFullPageCaptureTiles(
+                                  { width: 390, height: 844 },
+                                  Math.max(localMeasured.fullHeight, m.fullHeight),
+                                  4096,
+                                )
+                                const overflowSummary =
+                                  localOverflows.length > 0
+                                    ? localOverflows
+                                        .map((ov) => `${ov.selector} 超出 +${ov.overflowPx}px`)
+                                        .join('；')
+                                    : m.overflowRects.length > 0
+                                      ? m.overflowRects
+                                          .map((ov) => `${ov.selector} 超出 +${ov.overflowPx}px`)
+                                          .join('；')
+                                      : '无横向溢出'
+                                setVisualStatus(
+                                  `长图检测：总高 ${plan.totalHeight}px（${plan.requiresTiling ? `需分 ${plan.tiles.length} 片` : '单图完整'}）· ${overflowSummary}`,
+                                )
+                              } catch (e) {
+                                setVisualStatus(e instanceof Error ? e.message : '溢出检测失败')
+                              }
+                            })()
+                          }}
+                          className={buttonClass('tonal', 'sm')}
+                        >
+                          检测溢出与长图
+                        </button>
+                      )}
+                      {isolatedNodes.slice(0, 3).map((node) => (
+                        <button
+                          key={node.nodeFingerprint}
+                          type="button"
+                          disabled={node.dynamicReadonly}
+                          onClick={() => {
+                            setSelectedIsolatedNode(node)
+                            void api
+                              .artifactIsolatedIssueNonce()
+                              .then((nonce) => {
+                                setIsolatedOverlayNonce(nonce)
+                                return api.artifactIsolatedApplyEdits({
+                                  conversationId,
+                                  artifactId: current.id,
+                                  baseVersionId: current.versionId,
+                                  sourceRange: node.sourceRange,
+                                  nodeFingerprint: node.nodeFingerprint,
+                                  nonce,
+                                  operations: [{ op: 'setText', text: visualTextPatch || node.tag }],
+                                })
+                              })
+                              .then((updated) => {
+                                onRetryLoad()
+                                setVisualStatus(`已安全更新隔离节点 ${node.tag}（v${updated.versionNumber}）`)
+                              })
+                              .catch((e) => setVisualStatus(e instanceof Error ? e.message : '隔离编辑失败'))
+                          }}
+                          className={buttonClass('ghost', 'sm')}
+                        >
+                          编辑 &lt;{node.tag}&gt;{node.dynamicReadonly ? ' (只读)' : ''}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <input
+                      type="number"
+                      aria-label="批注区域 X"
+                      value={regionRect.x}
+                      onChange={(e) => setRegionRect((r) => ({ ...r, x: Number(e.target.value) || 0 }))}
+                      className="w-16 rounded-control border border-border bg-surface px-1.5 py-1 text-foreground"
+                    />
+                    <input
+                      type="number"
+                      aria-label="批注区域 Y"
+                      value={regionRect.y}
+                      onChange={(e) => setRegionRect((r) => ({ ...r, y: Number(e.target.value) || 0 }))}
+                      className="w-16 rounded-control border border-border bg-surface px-1.5 py-1 text-foreground"
+                    />
+                    <input
+                      type="number"
+                      aria-label="批注区域宽"
+                      value={regionRect.width}
+                      onChange={(e) => setRegionRect((r) => ({ ...r, width: Math.max(16, Number(e.target.value) || 16) }))}
+                      className="w-16 rounded-control border border-border bg-surface px-1.5 py-1 text-foreground"
+                    />
+                    <input
+                      type="number"
+                      aria-label="批注区域高"
+                      value={regionRect.height}
+                      onChange={(e) => setRegionRect((r) => ({ ...r, height: Math.max(16, Number(e.target.value) || 16) }))}
+                      className="w-16 rounded-control border border-border bg-surface px-1.5 py-1 text-foreground"
+                    />
+                    <input
+                      type="text"
+                      value={regionNote}
+                      onChange={(e) => setRegionNote(e.target.value)}
+                      placeholder="输入区域批注生成批量修改提案…"
+                      className="min-w-0 flex-1 rounded-control border border-border bg-surface px-2 py-1 text-foreground"
+                    />
+                    <input
+                      type="text"
+                      value={regionProposedFragment}
+                      onChange={(e) => setRegionProposedFragment(e.target.value)}
+                      placeholder="建议替换片段（可选）"
+                      className="w-40 rounded-control border border-border bg-surface px-2 py-1 text-foreground"
+                    />
+                    <button
+                      type="button"
+                      disabled={!regionNote.trim()}
+                      onClick={() => {
+                        void api
+                          .artifactRegionAnnotationsBatch(conversationId, current.id, current.versionId, [
+                            {
+                              region: regionRect,
+                              note: regionNote.trim(),
+                              proposedFragment: regionProposedFragment.trim() || null,
+                            },
+                          ])
+                          .then((created) => {
+                            setRegionNote('')
+                            setRegionProposedFragment('')
+                            onRetryLoad()
+                            setVisualStatus(`已生成 ${created.length} 条批注提案`)
+                          })
+                          .catch((e) => setVisualStatus(e instanceof Error ? e.message : '创建批注提案失败'))
+                      }}
+                      className={buttonClass('primary', 'sm')}
+                    >
+                      提交区域批注
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Pending targeted edit proposals (require explicit single approval);
               multiple consecutive proposals are stacked so each can be approved or rejected. */}
           <AnimatePresence initial={false}>
@@ -1487,6 +2548,31 @@ export function ArtifactPanel({
                       proposal={proposal}
                       currentDoc={current}
                       busy={proposalBusyId !== null}
+                      batchProposals={pendingProposals}
+                      onResolveBatch={
+                        conversationId
+                          ? async (decisions) => {
+                              setProposalBusyId(proposal.id)
+                              try {
+                                const batchResult = await api.artifactProposalResolveBatch({
+                                  conversationId,
+                                  artifactId: current.id,
+                                  baseVersionId: current.versionId,
+                                  proposalIds: decisions.map((d) => d.proposalId),
+                                  decisions,
+                                })
+                                setVisualStatus(
+                                  `已完成批量提案逐项取舍（接受 ${batchResult.acceptedIds.length} / 拒绝 ${batchResult.rejectedIds.length} / 保留 ${batchResult.keptIds.length}）`,
+                                )
+                                onRetryLoad()
+                              } catch (e) {
+                                setVisualStatus(e instanceof Error ? e.message : '批量提案提交失败')
+                              } finally {
+                                setProposalBusyId(null)
+                              }
+                            }
+                          : undefined
+                      }
                       onApprove={async (id) => {
                         setProposalBusyId(id)
                         try {
@@ -1511,7 +2597,18 @@ export function ArtifactPanel({
           </AnimatePresence>
 
           {/* Body: either unified ArtifactRenderer preview OR editable source/title view */}
-          <div className="min-h-0 flex-1 overflow-hidden bg-surface select-text">
+          {narrowViewport && hasSecondaryPane && (
+          <div role="group" aria-label="Narrow single-pane switch" className="flex shrink-0 items-center gap-1 border-b border-border bg-tonal/40 px-3 py-1 text-2xs">
+            <button type="button" aria-pressed={narrowPane === 'primary'} onClick={() => setNarrowPane('primary')} className={buttonClass(narrowPane === 'primary' ? 'primary' : 'ghost', 'sm')}>
+              Main window
+            </button>
+            <button type="button" aria-pressed={narrowPane === 'secondary'} onClick={() => setNarrowPane('secondary')} className={buttonClass(narrowPane === 'secondary' ? 'primary' : 'ghost', 'sm')}>
+              Secondary window
+            </button>
+          </div>
+        )}
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col xl:flex-row">
+          <div className={cn('min-h-0 flex-1 overflow-hidden bg-surface select-text min-w-0', !showPrimaryPane && 'hidden')}>
             <AnimatePresence mode="wait" initial={false}>
               {!sourceMode && previewDoc ? (
                 <motion.div
@@ -1556,6 +2653,7 @@ export function ArtifactPanel({
                     <ArtifactRenderer
                       key={previewAttemptKey ?? undefined}
                       artifact={previewDoc}
+                      customArtifactType={activeCustomArtifactType}
                       previewAttemptKey={previewAttemptKey ?? undefined}
                       live={editingCurrent && !draftDirty && !staleConflict && saveState !== 'saving'}
                       onSelectTarget={editingCurrent ? onSelectTarget : undefined}
@@ -1564,6 +2662,21 @@ export function ArtifactPanel({
                       onRetryPreview={canManualRetryPreview && recovery && !previewRetryDisabled ? handleRequestPreviewRetry : undefined}
                       onViewSource={() => setSourceMode(true)}
                       managedPreview={managedPreview}
+                      selectedIsolatedNode={selectedIsolatedNode}
+                      overlayNonce={isolatedOverlayNonce}
+                      isolatedNodes={isolatedNodes}
+                      onSelectIsolatedNode={(selection) => {
+                        setSelectedIsolatedNode(selection)
+                        setVisualStatus(`已选择隔离节点 ${selection.tag}`)
+                      }}
+                      selectedNodeIds={selectedNodeIds}
+                      lockedNodeIds={lockedNodeIds}
+                      onSelectionChange={editingCurrent ? handleCompositionSelectionChange : undefined}
+                      onNodeOp={editingCurrent ? (op) => void handleCompositionNodeOp(op) : undefined}
+                      onDocumentUpdated={(doc) => {
+                        if (doc.id === current?.id) onRetryLoad()
+                      }}
+                      onSelectArtifact={handleSelectArtifact}
                     />
                   </ErrorBoundary>
                 </motion.div>
@@ -1631,6 +2744,49 @@ export function ArtifactPanel({
                 </motion.div>
               ) : null}
             </AnimatePresence>
+          </div>
+          {splitTabs && secondaryArtifact && (
+            <aside
+              aria-label="并排次栏作品"
+              className={cn('flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden border-t border-workspace-divider bg-surface xl:border-t-0 xl:border-l', !showSecondaryPane && 'hidden')}
+            >
+              <div className="flex h-(--control-xs) shrink-0 items-center justify-between gap-2 border-b border-border px-3 text-xs">
+                <span className="truncate font-medium text-foreground">
+                  {secondaryArtifact.title}
+                </span>
+                <span className="shrink-0 text-muted-foreground">
+                  {artifactTypeLabel(secondaryArtifact.type)} · 并排对比
+                </span>
+              </div>
+              <div className="min-h-0 flex-1 overflow-hidden">
+                {splitError ? (
+                  <p role="alert" className="p-4 text-xs text-danger">
+                    {splitError}
+                  </p>
+                ) : splitDoc ? (
+                  <ArtifactRenderer
+                    key={`split:${splitDoc.id}:${splitDoc.versionId}`}
+                    artifact={splitDoc}
+                    customArtifactType={secondaryCustomArtifactType}
+                    onDocumentUpdated={(doc) => {
+                      if (doc.id !== splitDoc.id) return
+                      if (doc.versionId !== splitDoc.versionId) {
+                        setSplitDoc(doc)
+                      } else {
+                        // Chart recompute signals reload with the current version; refetch secondary independently.
+                        setSplitReloadSeq((seq) => seq + 1)
+                      }
+                    }}
+                    onSelectArtifact={handleSelectArtifact}
+                  />
+                ) : (
+                  <div className="flex h-full items-center justify-center text-xs text-muted-foreground" aria-busy="true">
+                    正在加载次栏作品…
+                  </div>
+                )}
+              </div>
+            </aside>
+          )}
           </div>
         </>
       )}
@@ -1717,6 +2873,7 @@ export function ArtifactPanel({
         onSaveDraftFirst={() => flushSave(false)}
         onPickSavePath={onPickSavePath}
         onSubmit={handleExportSubmit}
+        buildPdfHtml={buildPdfHtmlForDoc}
         onClose={() => {
           setExportOpen(false)
           setExportInitialMode(null)

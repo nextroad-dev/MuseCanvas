@@ -5,8 +5,12 @@ pub mod format;
 pub mod path_guard;
 pub mod pdf;
 pub mod safe_static;
+pub mod slides;
 
-use crate::contract::{AppError, AppResult, ArtifactDocument, ArtifactType};
+use crate::contract::{
+    AppError, AppResult, ArtifactDocument, ArtifactExportMode, ArtifactExportPreview,
+    ArtifactType, ExportRiskItem,
+};
 use format::{
     format_attribution_markdown, format_markdown_export, format_source_manifest_json,
     format_structured_json_export, raw_extension, validate_pdf_bytes, validate_png_bytes,
@@ -171,6 +175,22 @@ pub fn export_artifact_with_override(
             format_structured_json_export(doc, sources_manifest.clone(), sources)?,
             "组合页面 JSON（含许可来源清单）".to_owned(),
         ),
+        (ExportMode::Raw, ArtifactType::Image) => (
+            doc.content.clone(),
+            "图片元数据 JSON".to_owned(),
+        ),
+        (ExportMode::Raw, ArtifactType::Sheet) => (
+            doc.content.clone(),
+            "表格数据导出".to_owned(),
+        ),
+        (ExportMode::Raw, ArtifactType::Slides) => (
+            format_structured_json_export(doc, sources_manifest.clone(), sources)?,
+            "演示文稿 JSON".to_owned(),
+        ),
+        (ExportMode::Raw, ArtifactType::Custom(_)) => (
+            format_structured_json_export(doc, sources_manifest.clone(), sources)?,
+            "自定义作品 JSON（含来源清单）".to_owned(),
+        ),
     };
 
     // Prepare all sidecar contents before committing any file.
@@ -223,8 +243,11 @@ pub fn export_png(
     sources_manifest: Option<serde_json::Value>,
     sources: &[SourceAttributionEntry],
 ) -> AppResult<ExportOutcome> {
-    if !matches!(doc.r#type, ArtifactType::Svg | ArtifactType::Chart) {
-        return Err(AppError::invalid("PNG 导出仅支持独立的 SVG 或图表作品"));
+    if !matches!(
+        doc.r#type,
+        ArtifactType::Svg | ArtifactType::Chart | ArtifactType::Html | ArtifactType::Image
+    ) {
+        return Err(AppError::invalid("PNG 导出仅支持 SVG、图表或 HTML 作品"));
     }
     let png_info = validate_png_bytes(png_bytes)?;
     let validated = validate_export_path(target_path, allow_overwrite)?;
@@ -304,8 +327,11 @@ pub fn export_pdf(
     sources_manifest: Option<serde_json::Value>,
     sources: &[SourceAttributionEntry],
 ) -> AppResult<ExportOutcome> {
-    if doc.r#type != ArtifactType::Composition {
-        return Err(AppError::invalid("PDF 导出仅适用于组合页面作品"));
+    if !matches!(
+        doc.r#type,
+        ArtifactType::Composition | ArtifactType::Slides | ArtifactType::Html | ArtifactType::Markdown
+    ) {
+        return Err(AppError::invalid("PDF 导出仅支持组合页面、演示文稿、HTML 或 Markdown 作品"));
     }
     validate_pdf_bytes(pdf_bytes)?;
     let validated = validate_export_path(target_path, allow_overwrite)?;
@@ -354,6 +380,142 @@ pub fn export_pdf(
         removed_external_refs: 0,
         removed_handlers: 0,
     })
+}
+
+/// Builds a real export preflight preview: inspects pagination breaks, inline scripts/handlers,
+/// missing local image references, and external URLs, and returns a version-bound digest.
+pub fn inspect_export_preview(
+    doc: &ArtifactDocument,
+    mode: ArtifactExportMode,
+    page_breaks: &[u32],
+    known_local_paths: &[String],
+) -> ArtifactExportPreview {
+    inspect_export_preview_with_print_payload(doc, mode, page_breaks, known_local_paths, None)
+}
+
+/// Variant of [`inspect_export_preview`] that also binds the exact PDF print HTML payload
+/// (`print_payload`) into the digest, so a different/tampered `pdfHtml` cannot pass validation
+/// against a preview issued for other content.
+pub fn inspect_export_preview_with_print_payload(
+    doc: &ArtifactDocument,
+    mode: ArtifactExportMode,
+    page_breaks: &[u32],
+    known_local_paths: &[String],
+    print_payload: Option<&str>,
+) -> ArtifactExportPreview {
+    let mut manifest: Vec<ExportRiskItem> = Vec::new();
+    let mut missing_images: Vec<String> = Vec::new();
+    let mut external_links: Vec<String> = Vec::new();
+    let mut has_inline_scripts = false;
+
+    let lower = doc.content.to_ascii_lowercase();
+    if lower.contains("<script") || lower.contains("onload=") || lower.contains("onclick=") || lower.contains("onerror=") {
+        has_inline_scripts = true;
+        manifest.push(ExportRiskItem {
+            kind: "inlineScript".into(),
+            detail: "文档包含内联脚本或事件处理器，安全静态/离线导出将自动移除".into(),
+            severity: "warning".into(),
+        });
+    }
+
+    // Extract src="..." / href="..." references for external link & missing local image detection.
+    let known_set: std::collections::HashSet<&str> =
+        known_local_paths.iter().map(String::as_str).collect();
+    for attr in ["src=", "href="] {
+        let mut cursor = 0usize;
+        while let Some(rel) = lower[cursor..].find(attr) {
+            let start = cursor + rel + attr.len();
+            let rest = &doc.content[start..];
+            let trimmed = rest.trim_start();
+            let quote = trimmed.as_bytes().first().copied();
+            let value = if matches!(quote, Some(b'"') | Some(b'\'')) {
+                let q = quote.unwrap() as char;
+                trimmed[1..].split(q).next().unwrap_or("").trim()
+            } else {
+                trimmed.split_whitespace().next().unwrap_or("").trim()
+            };
+            if value.starts_with("http://") || value.starts_with("https://") || value.starts_with("//") {
+                if !external_links.iter().any(|x| x == value) {
+                    external_links.push(value.to_owned());
+                    manifest.push(ExportRiskItem {
+                        kind: "externalLink".into(),
+                        detail: format!("外链资源：{value}"),
+                        severity: "warning".into(),
+                    });
+                }
+            } else if attr == "src="
+                && !value.is_empty()
+                && !value.starts_with("data:")
+                && !value.starts_with("blob:")
+                && !value.starts_with('#')
+                && !known_set.contains(value)
+            {
+                if !missing_images.iter().any(|x| x == value) {
+                    missing_images.push(value.to_owned());
+                    manifest.push(ExportRiskItem {
+                        kind: "missingImage".into(),
+                        detail: format!("本地引用缺失：{value}"),
+                        severity: "error".into(),
+                    });
+                }
+            }
+            cursor = start + 1;
+            if cursor >= lower.len() {
+                break;
+            }
+        }
+    }
+
+    let mut sorted_breaks: Vec<u32> = page_breaks.iter().copied().filter(|&b| b > 0).collect();
+    sorted_breaks.sort_unstable();
+    sorted_breaks.dedup();
+    let page_count = if doc.r#type == ArtifactType::Slides && sorted_breaks.is_empty() {
+        serde_json::from_str::<serde_json::Value>(&doc.content)
+            .ok()
+            .and_then(|v| {
+                v.get("pages")
+                    .and_then(|p| p.as_array())
+                    .or_else(|| v.get("slides").and_then(|s| s.as_array()))
+                    .map(|arr| arr.len().max(1) as u32)
+            })
+            .unwrap_or(1)
+    } else {
+        let embedded_breaks = lower.matches("page-break-after:always").count()
+            .max(lower.matches("break-after:page").count()) as u32;
+        (sorted_breaks.len() as u32)
+            .max(embedded_breaks)
+            .saturating_add(1)
+    };
+
+    let mut sorted_known: Vec<String> = known_local_paths.iter().cloned().collect();
+    sorted_known.sort();
+    sorted_known.dedup();
+    let print_payload_hash = if mode == ArtifactExportMode::Pdf {
+        print_payload
+            .filter(|html| !html.trim().is_empty())
+            .map(|html| sha256_hex(html.as_bytes()))
+            .unwrap_or_else(|| "missing-print-payload".to_owned())
+    } else {
+        "n/a".to_owned()
+    };
+    let digest_input = format!(
+        "{}|{}|{:?}|{:?}|{:?}|pdfHtml:{}",
+        doc.version_id, doc.sha256, mode, sorted_breaks, sorted_known, print_payload_hash
+    );
+    let digest = sha256_hex(digest_input.as_bytes());
+
+    ArtifactExportPreview {
+        artifact_id: doc.id.clone(),
+        version_id: doc.version_id.clone(),
+        mode,
+        page_breaks: sorted_breaks,
+        page_count,
+        manifest,
+        digest,
+        has_inline_scripts,
+        missing_images,
+        external_links,
+    }
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -899,10 +1061,36 @@ mod tests {
         let md_doc = sample_doc(ArtifactType::Markdown, "文档", "# hi", None);
         let valid_pdf = b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n";
 
-        // Rejects non-composition artifacts and malformed PDF bytes.
-        assert!(export_pdf(
+        // Markdown/HTML/Slides/Composition are supported PDF targets; unsupported types are rejected.
+        let md_pdf = export_pdf(
             &md_doc,
             &dir.join("md.pdf").to_string_lossy(),
+            valid_pdf,
+            false,
+            false,
+            false,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(std::path::Path::new(&md_pdf.written_path).is_file());
+        let html_doc = sample_doc(ArtifactType::Html, "网页", "<html><body>hi</body></html>", None);
+        let html_pdf = export_pdf(
+            &html_doc,
+            &dir.join("html.pdf").to_string_lossy(),
+            valid_pdf,
+            false,
+            false,
+            false,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(std::path::Path::new(&html_pdf.written_path).is_file());
+        let chart_doc = sample_doc(ArtifactType::Chart, "图表", "{}", None);
+        assert!(export_pdf(
+            &chart_doc,
+            &dir.join("chart.pdf").to_string_lossy(),
             valid_pdf,
             false,
             false,
@@ -1217,5 +1405,79 @@ mod tests {
         .unwrap();
         assert!(none.sidecar_paths.is_empty());
         fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod a06 {
+    use super::*;
+
+    #[test]
+    fn regression_safe_static_html_detects_scripts_handlers_and_external_refs() {
+        let html = "<!doctype html><html><body onload='x()'><img src='https://cdn.example.invalid/a.png'><script>alert(1)</script></body></html>";
+        let res = safe_static::sanitize_html_copy(html);
+        assert!(res.removed_tags.contains(&"script".to_owned()));
+        assert!(res.removed_external_refs >= 1);
+        assert!(res.removed_handlers >= 1);
+    }
+
+    #[test]
+    fn gap_real_export_preview_manifest_page_breaks_and_digest_reuse() {
+        // 行为核验：分页、内联脚本、缺图、外链、版本变化失效 digest
+        let doc1 = ArtifactDocument {
+            id: "a-prev".into(),
+            conversation_id: "c-prev".into(),
+            r#type: ArtifactType::Html,
+            title: "预检".into(),
+            version_id: "v1".into(),
+            version_number: 1,
+            parent_version_id: None,
+            source: "user".into(),
+            message_id: None,
+            language: None,
+            content: r#"<html><body><script>1</script><img src="missing/a.png"><img src="https://cdn.invalid/x.png"></body></html>"#.into(),
+            sha256: "a".repeat(64),
+            change_summary: None,
+            reverted_from_version_id: None,
+            created_at: 1,
+        };
+        let p1 = inspect_export_preview_with_print_payload(
+            &doc1,
+            ArtifactExportMode::Pdf,
+            &[800, 1600],
+            &[],
+            Some("<html><body>print payload</body></html>"),
+        );
+        assert_eq!(p1.page_count, 3);
+        assert!(p1.has_inline_scripts);
+        assert_eq!(p1.missing_images, vec!["missing/a.png"]);
+        assert_eq!(p1.external_links, vec!["https://cdn.invalid/x.png"]);
+        let mut doc2 = doc1.clone();
+        doc2.version_id = "v2".into();
+        let p2 = inspect_export_preview_with_print_payload(
+            &doc2,
+            ArtifactExportMode::Pdf,
+            &[800, 1600],
+            &[],
+            Some("<html><body>print payload</body></html>"),
+        );
+        assert_ne!(p1.digest, p2.digest);
+        // Same document version but a tampered/different print HTML must change the digest.
+        let tampered = inspect_export_preview_with_print_payload(
+            &doc1,
+            ArtifactExportMode::Pdf,
+            &[800, 1600],
+            &[],
+            Some("<html><body>tampered print payload</body></html>"),
+        );
+        assert_ne!(p1.digest, tampered.digest);
+        let missing_payload = inspect_export_preview_with_print_payload(
+            &doc1,
+            ArtifactExportMode::Pdf,
+            &[800, 1600],
+            &[],
+            None,
+        );
+        assert_ne!(p1.digest, missing_payload.digest);
     }
 }

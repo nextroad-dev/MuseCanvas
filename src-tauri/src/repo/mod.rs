@@ -19,6 +19,7 @@ pub mod search;
 pub mod settings;
 pub mod style;
 pub mod task_progress;
+pub mod templates;
 
 use crate::contract::{AppError, AppResult};
 use rusqlite::types::Type;

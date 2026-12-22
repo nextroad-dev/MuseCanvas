@@ -154,8 +154,19 @@ mod win_browser {
 }
 
 #[tauri::command]
-pub async fn open_external_url(app: AppHandle, url: String) -> AppResult<()> {
+pub async fn open_external_url(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    url: String,
+) -> AppResult<()> {
     let validated = validate_external_http_url(&url)?;
+    {
+        let conn = state
+            .db
+            .lock()
+            .map_err(|_| AppError::internal("database lock poisoned"))?;
+        crate::runtime::ensure_outbound_allowed(&conn, &validated, "external_browser", None, None)?;
+    }
 
     #[cfg(windows)]
     {
@@ -227,6 +238,13 @@ pub async fn codex_login_start(
     state: State<'_, AppState>,
     provider_id: Option<String>,
 ) -> AppResult<CodexAuthStart> {
+    {
+        let conn = state
+            .db
+            .lock()
+            .map_err(|_| AppError::internal("database lock poisoned"))?;
+        crate::runtime::ensure_outbound_allowed(&conn, "auth.openai.com", "oauth", None, None)?;
+    }
     let (started, listener, cancel) =
         codex::start_login(&state, CodexOAuthConfig::default(), provider_id).await?;
     if let Some(listener) = listener {

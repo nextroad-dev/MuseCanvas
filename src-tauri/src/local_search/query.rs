@@ -292,7 +292,7 @@ fn run_empty_query(
     limit: usize,
     offset: usize,
 ) -> AppResult<(Vec<EntryMeta>, u64, bool)> {
-    let mut clauses = Vec::new();
+    let mut clauses = vec!["c.deleted_at IS NULL".to_owned()];
     let mut params = Vec::new();
     push_common_filters(
         &mut clauses,
@@ -310,7 +310,11 @@ fn run_empty_query(
     } else {
         format!("WHERE {}", clauses.join(" AND "))
     };
-    let count_sql = format!("SELECT COUNT(*) FROM search_index_entries e {where_sql}");
+    let count_sql = format!(
+        "SELECT COUNT(*) FROM search_index_entries e
+         JOIN conversations c ON c.id = e.conversation_id
+         {where_sql}"
+    );
     let total: i64 = conn.query_row(&count_sql, params_from_iter(params.iter()), |r| r.get(0))?;
 
     let mut page_params = params;
@@ -355,7 +359,7 @@ fn run_fts_query(
     offset: usize,
     cancel: &CancellationToken,
 ) -> AppResult<(Vec<EntryMeta>, u64, bool, bool)> {
-    let mut clauses = vec!["search_fts MATCH ?".to_owned()];
+    let mut clauses = vec!["search_fts MATCH ?".to_owned(), "c.deleted_at IS NULL".to_owned()];
     let mut params = vec![SqlValue::Text(match_expr.to_owned())];
     push_common_filters(
         &mut clauses,
@@ -375,6 +379,7 @@ fn run_fts_query(
             "SELECT COUNT(*)
              FROM search_fts
              JOIN search_index_entries e ON e.doc_id = search_fts.doc_id
+             JOIN conversations c ON c.id = e.conversation_id
              {where_sql}"
         );
         let total: i64 =
@@ -479,7 +484,7 @@ fn run_like_fallback(
     offset: usize,
     cancel: &CancellationToken,
 ) -> AppResult<(Vec<EntryMeta>, u64, bool, bool)> {
-    let mut base_clauses = Vec::new();
+    let mut base_clauses = vec!["c.deleted_at IS NULL".to_owned()];
     let mut base_params = Vec::new();
     push_common_filters(
         &mut base_clauses,

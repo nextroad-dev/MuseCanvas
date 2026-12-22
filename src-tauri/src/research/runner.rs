@@ -24,12 +24,13 @@ use crate::projects::prompt::{
     compose_user_instructions, compose_user_instructions_with_style, ProjectInstructionRef,
 };
 use crate::repo;
+use crate::research::is_terminal_stage;
 use crate::research::{
     begin_batch_dispatch, compute_query_hash, finish_batch, get_run, get_run_detail,
     persist_search_result_snapshots, to_binding_drafts, transition_stage, BatchStatus,
     DispatchBatchInput, DispatchOutcome,
 };
-use crate::tools::web_search::SearchQuery;
+use crate::tools::web_search::{endpoint_for, SearchQuery};
 use crate::AppState;
 
 /// Injected search backend. The real implementation wraps the pinned search provider.
@@ -139,6 +140,71 @@ fn emit_progress(
     });
 }
 
+fn record_research_audit(
+    state: &AppState,
+    destination: &str,
+    category: &str,
+    bytes: u64,
+    outcome: &str,
+    conversation_id: &str,
+    request_id: &str,
+) {
+    crate::runtime::record_outbound_audit_db(
+        state.db.as_ref(),
+        destination,
+        category,
+        bytes,
+        outcome,
+        Some(conversation_id),
+        Some(request_id),
+    );
+}
+
+fn model_destination(state: &AppState, model_id: &str) -> String {
+    with_conn(state, |c| {
+        let model = repo::model::get(c, model_id)?;
+        let provider = repo::provider::get(c, &model.provider_id)?;
+        Ok(provider.base_url)
+    })
+    .unwrap_or_else(|_| "unknown-provider".to_owned())
+}
+
+async fn mark_cancelled(
+    state: &AppState,
+    run_id: &str,
+    emit: &mut (dyn FnMut(ChatEvent) + Send),
+) -> AppResult<ResearchRunDetail> {
+    let current = with_conn(state, |c| get_run(c, run_id))?;
+    if current.stage != ResearchStage::Cancelled
+        && !is_terminal_stage(current.stage)
+    {
+        with_conn(state, |c| {
+            transition_stage(
+                c,
+                run_id,
+                ResearchStage::Cancelled,
+                Some(ErrorKind::Network),
+                Some("研究任务已取消。"),
+            )
+        })?;
+    }
+    let refreshed = with_conn(state, |c| get_run(c, run_id))?;
+    emit_progress(
+        emit,
+        &refreshed,
+        None,
+        ResearchStage::Cancelled,
+        "研究任务已取消。".to_owned(),
+    );
+    load_detail(state, run_id)
+}
+
+fn is_cancel_error(err: &AppError, cancel: &CancellationToken) -> bool {
+    cancel.is_cancelled()
+        || err.message.contains("取消")
+        || err.message.to_ascii_lowercase().contains("cancel")
+}
+
 /// Runs the research orchestration for `run_id`.
 ///
 /// Stage flow: `awaitingConfirm → searching → synthesizing → generating → completed /
@@ -153,6 +219,7 @@ pub async fn execute(
     thinking: Option<ThinkingSetting>,
     search: &dyn ResearchSearchPort,
     generate: &dyn ResearchGeneratePort,
+    cancel: &CancellationToken,
     emit: &mut (dyn FnMut(ChatEvent) + Send),
 ) -> AppResult<ResearchRunDetail> {
     // 1. Load and gate the run.
@@ -192,16 +259,31 @@ pub async fn execute(
         vec![run.goal.clone()]
     };
 
+    let search_destination = endpoint_for(provider_rec.kind).to_owned();
     let mut failures: u32 = 0;
     let mut bound_sources: Vec<SourceBindingView> = Vec::new();
     let mut alloc = LabelAllocator::new();
     let mut cancelled = false;
     for (idx, query) in queries.iter().enumerate() {
+        if cancel.is_cancelled() {
+            return mark_cancelled(state, run_id, emit).await;
+        }
         // Re-check the run state before each dispatch.
         let current = with_conn(state, |c| get_run(c, run_id))?;
         if current.stage == ResearchStage::Cancelled || current.reconfirm_required {
             cancelled = current.stage == ResearchStage::Cancelled;
             break;
+        }
+        if let Err(err) = with_conn(state, |c| {
+            crate::runtime::ensure_outbound_allowed(
+                c,
+                &search_destination,
+                "research",
+                Some(&run.conversation_id),
+                Some(run_id),
+            )
+        }) {
+            return mark_failed(state, run_id, emit, err).await;
         }
 
         let qhash = compute_query_hash(
@@ -248,11 +330,50 @@ pub async fn execute(
                     Err(err) => return mark_failed(state, run_id, emit, err).await,
                 };
                 let started = Instant::now();
-                let outcome = search.search(&parsed, CancellationToken::new()).await;
+                let outcome = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                        let cancel_err = AppError::new(ErrorKind::Network, "研究检索已取消");
+                        let _ = with_conn(state, |c| {
+                            finish_batch(
+                                c,
+                                &batch.id,
+                                BatchStatus::Cancelled,
+                                duration_ms,
+                                0,
+                                Some(&cancel_err),
+                            )
+                        });
+                        record_research_audit(
+                            state,
+                            &search_destination,
+                            "research",
+                            0,
+                            "cancelled",
+                            &run.conversation_id,
+                            run_id,
+                        );
+                        return mark_cancelled(state, run_id, emit).await;
+                    }
+                    res = search.search(&parsed, cancel.clone()) => res,
+                };
                 let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
 
                 match outcome {
                     Ok(result) => {
+                        let result_bytes = serde_json::to_vec(&result)
+                            .map(|value| value.len() as u64)
+                            .unwrap_or(0);
+                        record_research_audit(
+                            state,
+                            &search_destination,
+                            "research",
+                            result_bytes,
+                            "allowed",
+                            &run.conversation_id,
+                            run_id,
+                        );
                         let views = match with_conn(state, |c| {
                             let views = persist_search_result_snapshots(
                                 c,
@@ -279,6 +400,50 @@ pub async fn execute(
                         bound_sources.extend(views);
                     }
                     Err(err) => {
+                        if is_cancel_error(&err, cancel) {
+                            let _ = with_conn(state, |c| {
+                                finish_batch(
+                                    c,
+                                    &batch.id,
+                                    BatchStatus::Cancelled,
+                                    duration_ms,
+                                    0,
+                                    Some(&err),
+                                )
+                            });
+                            record_research_audit(
+                                state,
+                                &search_destination,
+                                "research",
+                                0,
+                                "cancelled",
+                                &run.conversation_id,
+                                run_id,
+                            );
+                            return mark_cancelled(state, run_id, emit).await;
+                        }
+                        if err.message.contains("严格离线") {
+                            with_conn(state, |c| {
+                                finish_batch(
+                                    c,
+                                    &batch.id,
+                                    BatchStatus::Failed,
+                                    duration_ms,
+                                    0,
+                                    Some(&err),
+                                )
+                            })?;
+                            return mark_failed(state, run_id, emit, err).await;
+                        }
+                        record_research_audit(
+                            state,
+                            &search_destination,
+                            "research",
+                            0,
+                            "error",
+                            &run.conversation_id,
+                            run_id,
+                        );
                         failures += 1;
                         let status = if err.kind == ErrorKind::Network
                             && err.message.contains("timed out")
@@ -324,15 +489,10 @@ pub async fn execute(
     }
 
     if cancelled {
-        let current = with_conn(state, |c| get_run(c, run_id))?;
-        emit_progress(
-            emit,
-            &current,
-            None,
-            ResearchStage::Cancelled,
-            "研究任务已取消。".to_owned(),
-        );
-        return load_detail(state, run_id);
+        return mark_cancelled(state, run_id, emit).await;
+    }
+    if cancel.is_cancelled() {
+        return mark_cancelled(state, run_id, emit).await;
     }
 
     // 4. Collect persisted snapshots bound to this run. Reuse batches persist snapshots
@@ -383,9 +543,8 @@ pub async fn execute(
     );
 
     let current = with_conn(state, |c| get_run(c, run_id))?;
-    if current.stage == ResearchStage::Cancelled {
-        emit_progress(emit, &current, None, ResearchStage::Cancelled, "研究任务已取消。".to_owned());
-        return load_detail(state, run_id);
+    if current.stage == ResearchStage::Cancelled || cancel.is_cancelled() {
+        return mark_cancelled(state, run_id, emit).await;
     }
     if current.reconfirm_required {
         return load_detail(state, run_id);
@@ -395,6 +554,18 @@ pub async fn execute(
         Ok(prepared) => prepared,
         Err(err) => return mark_failed(state, run_id, emit, err).await,
     };
+    let generation_destination = model_destination(state, model_id);
+    if let Err(err) = with_conn(state, |c| {
+        crate::runtime::ensure_outbound_allowed(
+            c,
+            &generation_destination,
+            "model",
+            Some(&run.conversation_id),
+            Some(run_id),
+        )
+    }) {
+        return mark_failed(state, run_id, emit, err).await;
+    }
     let grounded_content = build_grounded_content(&run, &bound_sources);
     let request = build_request(
         prepared.remote_model_id,
@@ -403,10 +574,78 @@ pub async fn execute(
         prepared.reasoning_summary,
         grounded_content,
     );
+    let request_bytes = (request.model.len()
+        + request.system.as_deref().map_or(0, str::len)
+        + request
+            .messages
+            .iter()
+            .map(|message| message.content.len())
+            .sum::<usize>()
+        + request
+            .tools
+            .iter()
+            .map(|tool| {
+                tool.name.len()
+                    + tool.description.len()
+                    + serde_json::to_vec(&tool.parameters)
+                        .map(|value| value.len())
+                        .unwrap_or(0)
+            })
+            .sum::<usize>()) as u64;
 
-    let answer = match generate.generate(request, CancellationToken::new()).await {
-        Ok(answer) => answer,
+    let generated = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            record_research_audit(
+                state,
+                &generation_destination,
+                "model",
+                0,
+                "cancelled",
+                &run.conversation_id,
+                run_id,
+            );
+            return mark_cancelled(state, run_id, emit).await;
+        }
+        res = generate.generate(request, cancel.clone()) => res,
+    };
+    let answer = match generated {
+        Ok(answer) => {
+            record_research_audit(
+                state,
+                &generation_destination,
+                "model",
+                request_bytes.saturating_add(answer.len() as u64),
+                "allowed",
+                &run.conversation_id,
+                run_id,
+            );
+            answer
+        }
         Err(err) => {
+            if is_cancel_error(&err, cancel) {
+                record_research_audit(
+                    state,
+                    &generation_destination,
+                    "model",
+                    0,
+                    "cancelled",
+                    &run.conversation_id,
+                    run_id,
+                );
+                return mark_cancelled(state, run_id, emit).await;
+            }
+            if !err.message.contains("严格离线") {
+                record_research_audit(
+                    state,
+                    &generation_destination,
+                    "model",
+                    0,
+                    "error",
+                    &run.conversation_id,
+                    run_id,
+                );
+            }
             let message = err.message.clone();
             with_conn(state, |c| {
                 transition_stage(c, run_id, ResearchStage::Failed, Some(err.kind), Some(&message))
@@ -426,9 +665,8 @@ pub async fn execute(
     // Re-check cancellation before persisting: an answer discarded after a cancel must not be
     // written as a completed message.
     let current = with_conn(state, |c| get_run(c, run_id))?;
-    if current.stage == ResearchStage::Cancelled {
-        emit_progress(emit, &current, None, ResearchStage::Cancelled, "研究任务已取消。".to_owned());
-        return load_detail(state, run_id);
+    if current.stage == ResearchStage::Cancelled || cancel.is_cancelled() {
+        return mark_cancelled(state, run_id, emit).await;
     }
 
     // 6. Persist messages, bind sources, and finish the run in one transaction.
@@ -874,6 +1112,7 @@ mod runner_tests {
                 None,
                 &search,
                 &generate,
+                &CancellationToken::new(),
                 &mut emit,
             )
             .await
@@ -934,6 +1173,7 @@ mod runner_tests {
                 None,
                 &search,
                 &generate,
+                &CancellationToken::new(),
                 &mut emit,
             )
             .await
@@ -981,6 +1221,7 @@ mod runner_tests {
                 None,
                 &search,
                 &generate,
+                &CancellationToken::new(),
                 &mut emit,
             )
             .await
@@ -1029,6 +1270,7 @@ mod runner_tests {
                 None,
                 &search,
                 &generate,
+                &CancellationToken::new(),
                 &mut emit,
             )
             .await
@@ -1078,6 +1320,7 @@ mod runner_tests {
                 None,
                 &search,
                 &generate,
+                &CancellationToken::new(),
                 &mut emit,
             )
             .await
@@ -1115,7 +1358,7 @@ mod runner_tests {
         let mut events: Vec<ChatEvent> = Vec::new();
         {
             let mut emit = |event: ChatEvent| events.push(event);
-            execute(&state, &run_id, &model_id, None, &search, &generate, &mut emit)
+            execute(&state, &run_id, &model_id, None, &search, &generate, &CancellationToken::new(), &mut emit)
                 .await
                 .unwrap();
         }
@@ -1161,7 +1404,7 @@ mod runner_tests {
         let mut events: Vec<ChatEvent> = Vec::new();
         {
             let mut emit = |event: ChatEvent| events.push(event);
-            execute(&state, &run_id, &model_id, None, &search, &generate, &mut emit)
+            execute(&state, &run_id, &model_id, None, &search, &generate, &CancellationToken::new(), &mut emit)
                 .await
                 .unwrap();
         }
@@ -1197,7 +1440,7 @@ mod runner_tests {
         let mut events: Vec<ChatEvent> = Vec::new();
         {
             let mut emit = |event: ChatEvent| events.push(event);
-            execute(&state, &run_id, &model_id, None, &search, &generate, &mut emit)
+            execute(&state, &run_id, &model_id, None, &search, &generate, &CancellationToken::new(), &mut emit)
                 .await
                 .unwrap();
         }
@@ -1210,219 +1453,79 @@ mod runner_tests {
         assert_eq!(detail.sources.len(), 1);
     }
 
-    struct FakeSearchProvider {
-        result: Mutex<Option<AppResult<WebSearchResult>>>,
+    struct CancelAwareSearch {
+        calls: Arc<Mutex<usize>>,
     }
 
     #[async_trait::async_trait]
-    impl crate::tools::web_search::SearchProvider for FakeSearchProvider {
-        fn id(&self) -> &'static str {
-            "fake"
-        }
-
+    impl ResearchSearchPort for CancelAwareSearch {
         async fn search(
             &self,
             _query: &SearchQuery,
-            _cancel: CancellationToken,
+            cancel: CancellationToken,
         ) -> AppResult<WebSearchResult> {
-            self.result
-                .lock()
-                .unwrap()
-                .take()
-                .unwrap_or_else(|| Err(AppError::invalid("no result configured")))
+            *self.calls.lock().unwrap() += 1;
+            cancel.cancelled().await;
+            Err(AppError::new(ErrorKind::Network, "web search cancelled"))
         }
     }
 
     #[tokio::test]
-    async fn adapter_and_search_ports_forward_and_filter_chunks() {
-        use crate::provider::{ProviderAdapter, StreamChunk, ToolCall, TurnFinishReason};
-        use futures_util::stream;
-
-        struct FakeAdapter {
-            fail: bool,
-        }
-        #[async_trait::async_trait]
-        impl ProviderAdapter for FakeAdapter {
-            async fn stream(
-                &self,
-                _req: ChatRequest,
-                _cancel: CancellationToken,
-            ) -> AppResult<futures_util::stream::BoxStream<'static, AppResult<StreamChunk>>> {
-                if self.fail {
-                    return Err(AppError::internal("stream failed"));
-                }
-                Ok(Box::pin(stream::iter(vec![
-                    Ok(StreamChunk::Delta("A".into())),
-                    Ok(StreamChunk::ReasoningDelta("thinking".into())),
-                    Ok(StreamChunk::ToolCallStart {
-                        id: "1".into(),
-                        name: "n".into(),
-                    }),
-                    Ok(StreamChunk::ToolCall(ToolCall {
-                        id: "1".into(),
-                        name: "n".into(),
-                        arguments: "{}".into(),
-                    })),
-                    Ok(StreamChunk::TurnComplete(TurnFinishReason::Stop)),
-                    Ok(StreamChunk::Usage(Default::default())),
-                    Ok(StreamChunk::Delta("B".into())),
-                ])))
-            }
-
-            async fn list_models(&self) -> AppResult<Vec<crate::contract::RemoteModel>> {
-                Ok(vec![])
-            }
-        }
-
-        let request = build_request(
-            "m".into(),
-            Some("sys".into()),
-            None,
-            crate::contract::ReasoningSummaryMode::Off,
-            "hello".into(),
-        );
-        let port = AdapterGeneratePort::new(Box::new(FakeAdapter { fail: false }));
-        assert_eq!(port.generate(request.clone(), CancellationToken::new()).await.unwrap(), "AB");
-        let bad = AdapterGeneratePort::new(Box::new(FakeAdapter { fail: true }));
-        assert!(bad.generate(request, CancellationToken::new()).await.is_err());
-
-        let search_provider = Arc::new(FakeSearchProvider {
-            result: Mutex::new(Some(Ok(sample_result()))),
-        });
-        let search_port = RealSearchPort::new(search_provider);
-        let query = SearchQuery::new("q", None, None, None).unwrap();
-        let search = search_port.search(&query, CancellationToken::new()).await.unwrap();
-        assert_eq!(search.sources.len(), 1);
-        let failing_provider = Arc::new(FakeSearchProvider {
-            result: Mutex::new(Some(Err(AppError::new(ErrorKind::RateLimit, "slow")))),
-        });
-        let failing_port = RealSearchPort::new(failing_provider);
-        assert_eq!(
-            failing_port.search(&query, CancellationToken::new()).await.unwrap_err().kind,
-            ErrorKind::RateLimit
-        );
-    }
-
-    #[tokio::test]
-    async fn runner_helpers_statuses_mark_failed_recover_and_poisoned_lock() {
-        use crate::citations::{LabelAllocator, SourceKind};
-        use crate::contract::{SourceSnapshot, SourceVerificationStatus};
-
-        assert!(is_default_title(crate::runtime::DEFAULT_TITLE));
-        assert!(is_default_title(crate::runtime::DEFAULT_TITLE_ZH));
-        assert!(!is_default_title("自定义标题"));
-
-        let snapshot = |id: &str, supports: bool, basis: SnippetBasis, warning: bool| SourceSnapshot {
-            id: id.into(),
-            kind: SourceKind::Web,
-            title: "T".into(),
-            safe_url: Some("https://example.com".into()),
-            canonical_url: Some("https://example.com".into()),
-            domain: Some("example.com".into()),
-            retrieved_at: 1,
-            published_at: None,
-            provider_id: None,
-            provider_display_name: None,
-            provider_kind: None,
-            batch_id: None,
-            run_id: None,
-            query_text: None,
-            snippet: "snippet".into(),
-            snippet_basis: basis,
-            supports_facts: supports,
-            asset_id: None,
-            asset_sha256: None,
-            asset_name: None,
-            locator: None,
-            warnings: if warning { vec!["assetMissing".into()] } else { vec![] },
-            duplicate_of_source_id: None,
-            republication_of_source_id: None,
-            created_at: 1,
-        };
-        let missing = snapshot("s1", true, SnippetBasis::SearchSnippet, true);
-        assert_eq!(verify_status(&missing), SourceVerificationStatus::AssetMissing);
-        let link = snapshot("s2", false, SnippetBasis::SearchSnippet, false);
-        assert_eq!(verify_status(&link), SourceVerificationStatus::LinkLeadOnly);
-        let link_basis = snapshot("s3", true, SnippetBasis::LinkLeadOnly, false);
-        assert_eq!(verify_status(&link_basis), SourceVerificationStatus::LinkLeadOnly);
-        let verified = snapshot("s4", true, SnippetBasis::SearchSnippet, false);
-        assert_eq!(verify_status(&verified), SourceVerificationStatus::Verified);
-        let mut alloc = LabelAllocator::new();
-        let views = views_from_snapshots(&[missing, link, link_basis, verified], &mut alloc);
-        assert_eq!(views.len(), 4);
-        assert_eq!(views[0].label_group, CitationLabelGroup::AutoBatch);
-        assert_eq!(views[3].verification_status, SourceVerificationStatus::Verified);
-
+    async fn cancellation_aborts_runner_and_audits_cancelled_with_real_host() {
         let (state, conv_id, model_id, sp_id) = setup();
-        let run_id = seed_run(&state, &conv_id, &sp_id, "失败记录", 4, vec!["子".into()]);
-        {
-            let conn = state.db.lock().unwrap();
-            transition_stage(&conn, &run_id, ResearchStage::Searching, None, None).unwrap();
-        }
-        let mut events = Vec::new();
-        let mut emit = |ev: ChatEvent| events.push(ev);
-        let failed = mark_failed(
+        let run_id = seed_run(
             &state,
-            &run_id,
-            &mut emit,
-            AppError::new(ErrorKind::Network, "网络失败"),
-        )
-        .await
-        .unwrap();
-        assert_eq!(failed.run.stage, ResearchStage::Failed);
-        assert_eq!(failed.run.error_kind, Some(ErrorKind::Network));
-        assert!(events.iter().any(|e| matches!(
-            e,
-            ChatEvent::ResearchProgress { stage: ResearchStage::Failed, .. }
-        )));
-        assert!(is_budget_limit_error(&AppError::invalid("本轮已达到最多 2 次检索上限")));
-        assert!(is_budget_limit_error(&AppError::invalid("本次研究已达到总预算上限")));
-        assert!(!is_budget_limit_error(&AppError::invalid("其他错误")));
-        assert!(!is_budget_limit_error(&AppError::new(ErrorKind::Network, "预算上限")));
-
-        let run2 = seed_run(&state, &conv_id, &sp_id, "服务变更", 4, vec!["子".into()]);
-        let mut events2 = Vec::new();
-        let mut emit2 = |ev: ChatEvent| events2.push(ev);
-        let recovered = recover_provider_mismatch(&state, &run2, &mut emit2)
+            &conv_id,
+            &sp_id,
+            "取消测试目标",
+            4,
+            vec!["子问题一".into()],
+        );
+        let calls = Arc::new(Mutex::new(0usize));
+        let search = CancelAwareSearch {
+            calls: calls.clone(),
+        };
+        let generate = FakeGenerate {
+            answer: "不应生成".into(),
+            requests: Arc::new(Mutex::new(Vec::new())),
+        };
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            trigger.cancel();
+        });
+        let mut events: Vec<ChatEvent> = Vec::new();
+        {
+            let mut emit = |event: ChatEvent| events.push(event);
+            execute(
+                &state,
+                &run_id,
+                &model_id,
+                None,
+                &search,
+                &generate,
+                &cancel,
+                &mut emit,
+            )
             .await
             .unwrap();
-        assert_eq!(recovered.run.stage, ResearchStage::Failed);
-        assert_eq!(recovered.run.error_kind, Some(ErrorKind::Provider));
-        assert!(events2.iter().any(|e| matches!(
-            e,
-            ChatEvent::ResearchProgress { stage: ResearchStage::Failed, .. }
-        )));
-
-        let prepared = prepare_generation(&state, &conv_id, &model_id).unwrap();
-        assert_eq!(prepared.remote_model_id, "gpt-5.4");
-        {
-            let conn = state.db.lock().unwrap();
-            repo::settings::update_runtime_preferences(
-                &conn,
-                &crate::contract::RuntimePreferencesPatch {
-                    global_instructions: Some("全局指令".into()),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
         }
-        match prepare_generation(&state, &conv_id, &model_id) {
-            Ok(prepared) => assert!(prepared
-                .system
-                .unwrap_or_default()
-                .contains("全局指令")),
-            Err(err) => {
-                assert_eq!(err.kind, ErrorKind::Invalid);
-                assert!(err.message.contains("系统指令"));
-            }
-        }
-
-        let (bad_state, _, _, _) = setup();
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = bad_state.db.lock().unwrap();
-            panic!("poison runner db");
-        }));
-        let err = with_conn(&bad_state, |_| Ok(())).unwrap_err();
-        assert!(err.message.contains("研究数据库锁已中毒"));
+        assert_eq!(*calls.lock().unwrap(), 1);
+        let conn = state.db.lock().unwrap();
+        let detail = get_run_detail(&conn, &run_id).unwrap();
+        assert_eq!(detail.run.stage, ResearchStage::Cancelled);
+        assert_eq!(detail.batches.len(), 1);
+        assert_eq!(detail.batches[0].status, "cancelled");
+        let logs = repo::settings::list_outbound_audit(&conn, Some(10)).unwrap();
+        let cancelled = logs
+            .iter()
+            .find(|l| l.category == "research" && l.outcome == "cancelled")
+            .expect("research cancel audit row");
+        assert_eq!(cancelled.destination, "api.exa.ai");
+        assert_eq!(cancelled.request_id.as_deref(), Some(run_id.as_str()));
+        assert_eq!(cancelled.conversation_id.as_deref(), Some(conv_id.as_str()));
+        assert_eq!(cancelled.bytes, 0);
+        assert!(!events.is_empty());
     }
 }

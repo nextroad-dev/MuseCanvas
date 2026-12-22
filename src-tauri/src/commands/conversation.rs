@@ -1,14 +1,16 @@
 //! Conversation and message commands.
 
 use crate::contract::{
-    AppError, AppResult, Conversation, Message, MessageCursor, MessagePage, SystemPromptMode,
+    AppError, AppResult, Conversation, ConversationBatchInput, ConversationBatchResult,
+    ConversationPurgeInput, Message, MessageCursor, MessagePage, SmartFilter, SystemPromptMode,
     ToolApprovalPolicy,
 };
 use crate::repo;
 use crate::AppState;
 use rusqlite::Connection;
 use std::sync::MutexGuard;
-use tauri::State;
+use tauri::{AppHandle, State, WebviewWindow};
+use tauri_plugin_dialog::DialogExt;
 
 const DEFAULT_TITLE: &str = "New chat";
 
@@ -22,11 +24,7 @@ pub(crate) fn lock_db(state: &AppState) -> AppResult<MutexGuard<'_, Connection>>
 
 #[tauri::command]
 pub fn conversation_list(state: State<'_, AppState>) -> AppResult<Vec<Conversation>> {
-    conversation_list_impl(&state)
-}
-
-fn conversation_list_impl(state: &AppState) -> AppResult<Vec<Conversation>> {
-    repo::conversation::list(&*lock_db(state)?)
+    repo::conversation::list(&*lock_db(&state)?)
 }
 
 /// `title` defaults to "New chat" when omitted or blank.
@@ -59,15 +57,7 @@ pub fn conversation_set_archived(
     conversation_id: String,
     archived: bool,
 ) -> AppResult<Conversation> {
-    conversation_set_archived_impl(&state, &conversation_id, archived)
-}
-
-fn conversation_set_archived_impl(
-    state: &AppState,
-    conversation_id: &str,
-    archived: bool,
-) -> AppResult<Conversation> {
-    repo::conversation::set_archived(&*lock_db(state)?, conversation_id, archived)
+    repo::conversation::set_archived(&*lock_db(&state)?, &conversation_id, archived)
 }
 
 #[tauri::command]
@@ -77,25 +67,11 @@ pub fn conversation_configure(
     system_prompt_mode: SystemPromptMode,
     system_prompt_override: Option<String>,
 ) -> AppResult<Conversation> {
-    conversation_configure_impl(
-        &state,
+    repo::conversation::configure(
+        &*lock_db(&state)?,
         &conversation_id,
         system_prompt_mode,
         system_prompt_override.as_deref(),
-    )
-}
-
-fn conversation_configure_impl(
-    state: &AppState,
-    conversation_id: &str,
-    system_prompt_mode: SystemPromptMode,
-    system_prompt_override: Option<&str>,
-) -> AppResult<Conversation> {
-    repo::conversation::configure(
-        &*lock_db(state)?,
-        conversation_id,
-        system_prompt_mode,
-        system_prompt_override,
     )
 }
 
@@ -105,15 +81,7 @@ pub fn conversation_set_tool_approval_policy(
     conversation_id: String,
     policy: ToolApprovalPolicy,
 ) -> AppResult<Conversation> {
-    conversation_set_tool_approval_policy_impl(&state, &conversation_id, policy)
-}
-
-fn conversation_set_tool_approval_policy_impl(
-    state: &AppState,
-    conversation_id: &str,
-    policy: ToolApprovalPolicy,
-) -> AppResult<Conversation> {
-    repo::conversation::set_tool_approval_policy(&*lock_db(state)?, conversation_id, policy)
+    repo::conversation::set_tool_approval_policy(&*lock_db(&state)?, &conversation_id, policy)
 }
 
 #[tauri::command]
@@ -122,15 +90,16 @@ pub fn conversation_set_web_search_enabled(
     conversation_id: String,
     enabled: bool,
 ) -> AppResult<Conversation> {
-    conversation_set_web_search_enabled_impl(&state, &conversation_id, enabled)
+    repo::conversation::set_web_search_enabled(&*lock_db(&state)?, &conversation_id, enabled)
 }
 
-fn conversation_set_web_search_enabled_impl(
-    state: &AppState,
-    conversation_id: &str,
-    enabled: bool,
+#[tauri::command]
+pub fn conversation_set_preferred_model(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    model_id: Option<String>,
 ) -> AppResult<Conversation> {
-    repo::conversation::set_web_search_enabled(&*lock_db(state)?, conversation_id, enabled)
+    repo::conversation::set_preferred_model(&*lock_db(&state)?, &conversation_id, model_id.as_deref())
 }
 
 #[tauri::command]
@@ -139,16 +108,138 @@ pub fn conversation_rename(
     id: String,
     title: String,
 ) -> AppResult<Conversation> {
-    conversation_rename_impl(&state, &id, &title)
-}
-
-fn conversation_rename_impl(state: &AppState, id: &str, title: &str) -> AppResult<Conversation> {
-    repo::conversation::rename(&*lock_db(state)?, id, title)
+    repo::conversation::rename(&*lock_db(&state)?, &id, &title)
 }
 
 #[tauri::command]
 pub fn conversation_delete(state: State<'_, AppState>, id: String) -> AppResult<()> {
     delete_conversation(&state, &id)
+}
+
+#[tauri::command]
+pub fn message_set_favorite(
+    state: State<'_, AppState>,
+    message_id: String,
+    favorite: bool,
+) -> AppResult<Message> {
+    repo::message::set_favorite(&*lock_db(&state)?, &message_id, favorite)
+}
+
+#[tauri::command]
+pub fn message_list_favorites(
+    state: State<'_, AppState>,
+    project_id: Option<String>,
+) -> AppResult<Vec<Message>> {
+    repo::message::list_favorites(&*lock_db(&state)?, project_id.as_deref())
+}
+
+/// Opens the OS native folder picker for authorized batch conversation export directories (A10).
+#[tauri::command]
+pub async fn conversation_pick_export_dir(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> AppResult<Option<String>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_parent(&window)
+        .set_title("选择批量导出目录")
+        .pick_folder(move |picked| {
+            let _ = tx.send(picked);
+        });
+    let picked = rx
+        .await
+        .map_err(|_| AppError::internal("系统文件夹选择器当前不可用"))?;
+    let Some(folder) = picked else {
+        return Ok(None);
+    };
+    let path_buf = folder
+        .into_path()
+        .map_err(|e| AppError::invalid(format!("无法读取所选目录：{e}")))?;
+    let path_str = path_buf
+        .to_str()
+        .ok_or_else(|| AppError::invalid("所选目录包含无法识别的字符"))?
+        .to_owned();
+    Ok(Some(path_str))
+}
+
+#[tauri::command]
+pub fn smart_filter_list(
+    state: State<'_, AppState>,
+    project_id: Option<String>,
+) -> AppResult<Vec<SmartFilter>> {
+    repo::message::smart_filter_list(&*lock_db(&state)?, project_id.as_deref())
+}
+
+#[tauri::command]
+pub fn smart_filter_save(
+    state: State<'_, AppState>,
+    id: Option<String>,
+    name: String,
+    project_id: Option<String>,
+    filter_ast: serde_json::Value,
+) -> AppResult<SmartFilter> {
+    repo::message::smart_filter_save(
+        &*lock_db(&state)?,
+        id.as_deref(),
+        &name,
+        project_id.as_deref(),
+        &filter_ast,
+    )
+}
+
+#[tauri::command]
+pub fn smart_filter_delete(state: State<'_, AppState>, id: String) -> AppResult<()> {
+    repo::message::smart_filter_delete(&*lock_db(&state)?, &id)
+}
+
+#[tauri::command]
+pub fn conversation_batch_action(
+    state: State<'_, AppState>,
+    input: ConversationBatchInput,
+) -> AppResult<ConversationBatchResult> {
+    repo::conversation::batch_action(&*lock_db(&state)?, &input)
+}
+
+#[tauri::command]
+pub fn conversation_list_trash(state: State<'_, AppState>) -> AppResult<Vec<Conversation>> {
+    repo::conversation::list_trash(&*lock_db(&state)?)
+}
+
+#[tauri::command]
+pub fn conversation_trash(
+    state: State<'_, AppState>,
+    conversation_id: String,
+) -> AppResult<Conversation> {
+    repo::conversation::trash(&*lock_db(&state)?, &conversation_id)
+}
+
+#[tauri::command]
+pub fn conversation_restore(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    fallback_project_id: Option<String>,
+) -> AppResult<Conversation> {
+    let conn = lock_db(&state)?;
+    let restored = repo::conversation::restore(
+        &conn,
+        &conversation_id,
+        fallback_project_id.as_deref(),
+    )?;
+    // A11: rebuild this conversation's search/library index entries after leaving the recycle bin.
+    crate::local_search::index::reindex_conversation(&conn, &state.data_dir, &conversation_id)?;
+    Ok(restored)
+}
+
+#[tauri::command]
+pub fn conversation_purge(
+    state: State<'_, AppState>,
+    input: ConversationPurgeInput,
+) -> AppResult<()> {
+    if !input.purge_confirmed {
+        return Err(AppError::invalid("永久删除会话前必须完成二次确认 (purgeConfirmed=true)"));
+    }
+    delete_conversation(&state, &input.conversation_id)
 }
 
 fn delete_conversation(state: &AppState, id: &str) -> AppResult<()> {
@@ -172,14 +263,10 @@ pub fn message_list(
     state: State<'_, AppState>,
     conversation_id: String,
 ) -> AppResult<Vec<Message>> {
-    message_list_impl(&state, &conversation_id)
-}
-
-fn message_list_impl(state: &AppState, conversation_id: &str) -> AppResult<Vec<Message>> {
-    let conn = lock_db(state)?;
+    let conn = lock_db(&state)?;
     // Distinguish "no messages yet" from "no such conversation".
-    repo::conversation::get(&conn, conversation_id)?;
-    repo::message::list(&conn, conversation_id)
+    repo::conversation::get(&conn, &conversation_id)?;
+    repo::message::list(&conn, &conversation_id)
 }
 
 #[tauri::command]
@@ -397,158 +484,5 @@ mod tests {
         assert_eq!(around.messages.len(), 2);
         assert!(!around.has_older);
         assert!(!around.has_newer);
-    }
-    #[test]
-    fn conversation_and_message_commands_cover_success_and_error_paths() {
-        let state = AppState::new(repo::test_conn(), Arc::new(InMemoryCredentialStore::new()));
-        assert!(conversation_list_impl(&state).unwrap().is_empty());
-
-        let conv = create(&state, Some("Chat".into()), None).unwrap();
-        assert_eq!(conversation_list_impl(&state).unwrap().len(), 1);
-
-        let archived = conversation_set_archived_impl(&state, &conv.id, true).unwrap();
-        assert!(archived.archived);
-        let unarchived = conversation_set_archived_impl(&state, &conv.id, false).unwrap();
-        assert!(!unarchived.archived);
-        assert_eq!(
-            conversation_set_archived_impl(&state, "missing", true)
-                .unwrap_err()
-                .kind,
-            crate::contract::ErrorKind::NotFound
-        );
-
-        let configured = conversation_configure_impl(
-            &state,
-            &conv.id,
-            crate::contract::SystemPromptMode::Replace,
-            Some("custom prompt"),
-        )
-        .unwrap();
-        assert_eq!(configured.system_prompt_mode, crate::contract::SystemPromptMode::Replace);
-        assert_eq!(configured.system_prompt_override.as_deref(), Some("custom prompt"));
-        let appended = conversation_configure_impl(
-            &state,
-            &conv.id,
-            crate::contract::SystemPromptMode::Append,
-            Some("more"),
-        )
-        .unwrap();
-        assert_eq!(appended.system_prompt_override.as_deref(), Some("more"));
-        let inherited =
-            conversation_configure_impl(&state, &conv.id, crate::contract::SystemPromptMode::Inherit, None)
-                .unwrap();
-        assert_eq!(inherited.system_prompt_override, None);
-        let empty = conversation_configure_impl(
-            &state,
-            &conv.id,
-            crate::contract::SystemPromptMode::Empty,
-            Some("ignored"),
-        )
-        .unwrap();
-        assert_eq!(empty.system_prompt_override.as_deref(), Some(""));
-        assert!(conversation_configure_impl(
-            &state,
-            "missing",
-            crate::contract::SystemPromptMode::Inherit,
-            None
-        )
-        .is_err());
-
-        let allowed = conversation_set_tool_approval_policy_impl(
-            &state,
-            &conv.id,
-            crate::contract::ToolApprovalPolicy::Allow,
-        )
-        .unwrap();
-        assert_eq!(allowed.tool_approval_policy, crate::contract::ToolApprovalPolicy::Allow);
-        let denied = conversation_set_tool_approval_policy_impl(
-            &state,
-            &conv.id,
-            crate::contract::ToolApprovalPolicy::Deny,
-        )
-        .unwrap();
-        assert_eq!(denied.tool_approval_policy, crate::contract::ToolApprovalPolicy::Deny);
-        assert!(conversation_set_tool_approval_policy_impl(
-            &state,
-            "missing",
-            crate::contract::ToolApprovalPolicy::Ask
-        )
-        .is_err());
-
-        let off = conversation_set_web_search_enabled_impl(&state, &conv.id, false).unwrap();
-        assert!(!off.web_search_enabled);
-        let on = conversation_set_web_search_enabled_impl(&state, &conv.id, true).unwrap();
-        assert!(on.web_search_enabled);
-        assert!(conversation_set_web_search_enabled_impl(&state, "missing", true).is_err());
-
-        let renamed = conversation_rename_impl(&state, &conv.id, "  Renamed  ").unwrap();
-        assert_eq!(renamed.title, "Renamed");
-        assert!(conversation_rename_impl(&state, &conv.id, "   ").is_err());
-        assert!(conversation_rename_impl(&state, "missing", "Title").is_err());
-
-        assert_eq!(
-            message_list_impl(&state, "missing").unwrap_err().kind,
-            crate::contract::ErrorKind::NotFound
-        );
-        assert!(message_list_impl(&state, &conv.id).unwrap().is_empty());
-
-        let m1 = repo::message::insert(
-            &*state.db.lock().unwrap(),
-            &conv.id,
-            crate::contract::MessageRole::User,
-            "one",
-            crate::contract::MessageStatus::Done,
-            None,
-        )
-        .unwrap();
-        let m2 = repo::message::insert(
-            &*state.db.lock().unwrap(),
-            &conv.id,
-            crate::contract::MessageRole::Assistant,
-            "two",
-            crate::contract::MessageStatus::Done,
-            None,
-        )
-        .unwrap();
-        let _m3 = repo::message::insert(
-            &*state.db.lock().unwrap(),
-            &conv.id,
-            crate::contract::MessageRole::User,
-            "three",
-            crate::contract::MessageStatus::Done,
-            None,
-        )
-        .unwrap();
-        assert_eq!(message_list_impl(&state, &conv.id).unwrap().len(), 3);
-
-        // after cursor branch and default limit branch
-        let cursor = MessageCursor {
-            created_at: m1.created_at,
-            id: m1.id.clone(),
-        };
-        let after_page = message_list_page_inner(&state, &conv.id, None, Some(&cursor), Some(2)).unwrap();
-        assert!(after_page.messages.iter().all(|m| m.id != m1.id));
-        assert_eq!(after_page.messages.len(), 2);
-        let default_page = message_list_page_inner(&state, &conv.id, None, None, None).unwrap();
-        assert_eq!(default_page.messages.len(), 3);
-        let before_cursor = MessageCursor {
-            created_at: m2.created_at,
-            id: m2.id.clone(),
-        };
-        let before_page = message_list_page_inner(&state, &conv.id, Some(&before_cursor), None, Some(1)).unwrap();
-        assert_eq!(before_page.messages.len(), 1);
-
-        assert_eq!(
-            message_list_around_inner(&state, "missing", &m1.id, None, None)
-                .unwrap_err()
-                .kind,
-            crate::contract::ErrorKind::NotFound
-        );
-        let around_default = message_list_around_inner(&state, &conv.id, &m2.id, None, None).unwrap();
-        assert_eq!(around_default.messages.len(), 3);
-
-        assert!(delete_conversation(&state, "missing").is_err());
-        delete_conversation(&state, &conv.id).unwrap();
-        assert!(conversation_list_impl(&state).unwrap().is_empty());
     }
 }

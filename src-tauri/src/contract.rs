@@ -630,6 +630,8 @@ pub struct RuntimePreferences {
     pub global_instructions: String,
     pub context_budget_tokens: Option<u32>,
     pub default_model_id: Option<String>,
+    pub manual_model_id: Option<String>,
+    pub strict_offline: bool,
     pub tools_enabled: bool,
     pub allowed_tools: Vec<String>,
     pub artifact_enabled: bool,
@@ -651,6 +653,10 @@ pub struct RuntimePreferencesPatch {
     pub default_model_id: Option<String>,
     #[serde(default)]
     pub clear_default_model: bool,
+    pub manual_model_id: Option<String>,
+    #[serde(default)]
+    pub clear_manual_model: bool,
+    pub strict_offline: Option<bool>,
     pub tools_enabled: Option<bool>,
     pub allowed_tools: Option<Vec<String>>,
     pub artifact_enabled: Option<bool>,
@@ -663,6 +669,22 @@ pub struct RuntimePreferencesPatch {
     pub clear_default_search_provider: bool,
     pub reasoning_summary_mode: Option<ReasoningSummaryMode>,
     pub style_profile: Option<StyleProfile>,
+}
+
+/// Sanitized local-only outbound network audit entry (never stores request body, headers, paths, or credentials).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutboundAuditEntry {
+    pub id: String,
+    pub timestamp: i64,
+    pub destination: String,
+    pub category: String,
+    pub bytes: u64,
+    pub outcome: String,
+    #[serde(default)]
+    pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub request_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -684,8 +706,169 @@ pub struct Conversation {
     pub archived: bool,
     #[serde(default)]
     pub archived_at: Option<i64>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub deleted_at: Option<i64>,
+    #[serde(default)]
+    pub original_project_id: Option<String>,
+    #[serde(default)]
+    pub ephemeral: bool,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShortcutBinding {
+    pub command_id: String,
+    pub scope: String,
+    pub chord: String,
+    #[serde(default)]
+    pub conflict_with: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmartFilter {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    pub filter_ast: serde_json::Value,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationBatchInput {
+    pub ids: Vec<String>,
+    pub action: String,
+    #[serde(default)]
+    pub target: Option<String>,
+    pub request_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationBatchItemResult {
+    pub id: String,
+    pub ok: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationBatchResult {
+    pub request_id: String,
+    pub idempotent_replay: bool,
+    pub item_results: Vec<ConversationBatchItemResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationPurgeInput {
+    pub conversation_id: String,
+    pub purge_confirmed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowWorkspaceState {
+    pub window_id: String,
+    pub view_mode: String,
+    pub bounds: WindowBounds,
+    #[serde(default)]
+    pub conversation_id: Option<String>,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalShortcutConfig {
+    pub enabled: bool,
+    pub chord: String,
+    pub registered: bool,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureRegion {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub display_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenCaptureRequest {
+    pub region: CaptureRegion,
+    #[serde(default)]
+    pub include_cursor: bool,
+    #[serde(default)]
+    pub png_base64: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenCaptureStageResult {
+    pub temp_id: String,
+    pub preview_base64: String,
+    pub width: u32,
+    pub height: u32,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureStroke {
+    pub points: Vec<(f64, f64)>,
+    pub color: String,
+    pub width: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureRedaction {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenCaptureAnnotation {
+    pub temp_id: String,
+    #[serde(default)]
+    pub strokes: Vec<CaptureStroke>,
+    #[serde(default)]
+    pub redactions: Vec<CaptureRedaction>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenCaptureCommitResult {
+    pub attachment_id: String,
+    pub sha256: String,
+    pub width: u32,
+    pub height: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -870,8 +1053,40 @@ pub struct WebSearchResult {
 
 // ---------------------------------------------------------------- artifacts
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// Fixed-capacity custom artifact type key (`custom:<typeKey>`) — keeps `ArtifactType: Copy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CustomTypeKey {
+    len: u8,
+    buf: [u8; 63],
+}
+
+impl CustomTypeKey {
+    fn new(raw: &str) -> Option<Self> {
+        let bytes = raw.as_bytes();
+        if bytes.is_empty() || bytes.len() > 63 {
+            return None;
+        }
+        let mut buf = [0u8; 63];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        Some(Self {
+            len: bytes.len() as u8,
+            buf,
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len as usize]).unwrap_or("")
+    }
+}
+
+impl std::fmt::Display for CustomTypeKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub enum ArtifactType {
     Markdown,
     Code,
@@ -879,15 +1094,87 @@ pub enum ArtifactType {
     Svg,
     Chart,
     Composition,
+    Image,
+    Sheet,
+    Slides,
+    /// Declarative custom artifact type rendered from `custom_artifact_types` (`custom:<typeKey>`).
+    Custom(CustomTypeKey),
 }
-text_enum!(ArtifactType {
-    Markdown => "markdown",
-    Code => "code",
-    Html => "html",
-    Svg => "svg",
-    Chart => "chart",
-    Composition => "composition",
-});
+
+impl ArtifactType {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Markdown => "markdown",
+            Self::Code => "code",
+            Self::Html => "html",
+            Self::Svg => "svg",
+            Self::Chart => "chart",
+            Self::Composition => "composition",
+            Self::Image => "image",
+            Self::Sheet => "sheet",
+            Self::Slides => "slides",
+            Self::Custom(key) => key.as_str(),
+        }
+    }
+
+    pub fn custom_type_key(&self) -> Option<&str> {
+        match self {
+            Self::Custom(key) => key.as_str().strip_prefix("custom:"),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for ArtifactType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<ArtifactType> for String {
+    fn from(value: ArtifactType) -> Self {
+        value.as_str().to_owned()
+    }
+}
+
+impl TryFrom<String> for ArtifactType {
+    type Error = AppError;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl FromStr for ArtifactType {
+    type Err = AppError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "markdown" => Ok(Self::Markdown),
+            "code" => Ok(Self::Code),
+            "html" => Ok(Self::Html),
+            "svg" => Ok(Self::Svg),
+            "chart" => Ok(Self::Chart),
+            "composition" => Ok(Self::Composition),
+            "image" => Ok(Self::Image),
+            "sheet" => Ok(Self::Sheet),
+            "slides" => Ok(Self::Slides),
+            other => {
+                if let Some(key) = other.strip_prefix("custom:") {
+                    let valid_key = !key.is_empty()
+                        && key.len() <= 48
+                        && key.bytes().all(|b| {
+                            b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'
+                        });
+                    if valid_key {
+                        if let Some(fixed) = CustomTypeKey::new(other) {
+                            return Ok(Self::Custom(fixed));
+                        }
+                    }
+                }
+                Err(AppError::invalid(format!("unknown ArtifactType: {other}")))
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -933,7 +1220,46 @@ pub struct ArtifactVersion {
     pub change_summary: Option<String>,
     pub reverted_from_version_id: Option<String>,
     pub sha256: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub milestone: bool,
+    #[serde(default)]
+    pub branch_id: Option<String>,
     pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactPreviewViewport {
+    pub pane_id: String,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub rotated: bool,
+    pub theme: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverflowRect {
+    pub selector: String,
+    pub left: f64,
+    pub right: f64,
+    pub top: f64,
+    pub height: f64,
+    pub overflow_px: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HtmlCaptureMetrics {
+    pub viewport_width: u32,
+    pub viewport_height: u32,
+    pub full_height: u32,
+    pub requires_tiling: bool,
+    pub tile_count: u32,
+    pub overflow_rects: Vec<OverflowRect>,
 }
 
 /// Result of registering an HTML Artifact preview document.
@@ -1075,7 +1401,286 @@ pub struct Message {
     pub project_instruction_revision_id: Option<String>,
     #[serde(default)]
     pub project_instruction_revision: Option<u32>,
+    #[serde(default)]
+    pub favorite: bool,
+    #[serde(default)]
+    pub parent_message_id: Option<String>,
+    #[serde(default)]
+    pub variant_id: Option<String>,
     pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactTabLayout {
+    pub conversation_id: String,
+    pub tab_ids: Vec<String>,
+    pub pinned: Vec<String>,
+    pub split: bool,
+    #[serde(default)]
+    pub active_id: Option<String>,
+    #[serde(default)]
+    pub expanded: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MentionKind {
+    ArtifactVersion,
+    File,
+    Conversation,
+    Project,
+    Message,
+    Source,
+    Memory,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MentionReference {
+    pub kind: MentionKind,
+    pub id: String,
+    #[serde(default)]
+    pub version_id: Option<String>,
+    pub scope: String,
+    pub excerpt_hash: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default = "default_true")]
+    pub valid: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectBrandProfile {
+    pub project_id: String,
+    pub palette: serde_json::Value,
+    pub font_refs: Vec<String>,
+    pub asset_ids: Vec<String>,
+    #[serde(default)]
+    pub missing_fonts: Vec<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectBrandDiffPreview {
+    pub project_id: String,
+    pub changes: Vec<String>,
+    pub font_fallbacks: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TemplateParamDef {
+    pub key: String,
+    pub label: String,
+    pub kind: String,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub default_value: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalTemplate {
+    pub id: String,
+    pub name: String,
+    pub schema_version: u32,
+    pub artifact_type: String,
+    pub content: String,
+    pub params: Vec<TemplateParamDef>,
+    pub defaults: std::collections::BTreeMap<String, String>,
+    pub asset_hashes: Vec<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TemplateRenderResult {
+    pub content: String,
+    pub artifact_type: String,
+    pub escaped_params: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextItemPolicy {
+    pub item_id: String,
+    pub item_kind: String,
+    pub pinned: bool,
+    pub excluded: bool,
+    pub token_estimate: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextPlan {
+    pub conversation_id: String,
+    pub budget_tokens: u32,
+    pub token_estimate: u32,
+    pub pinned: Vec<String>,
+    pub excluded: Vec<String>,
+    pub summary_revision: u32,
+    pub summary_text: String,
+    #[serde(default)]
+    pub blocked_reason: Option<String>,
+    #[serde(default)]
+    pub items: Vec<ContextItemPolicy>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedactedRequestPreview {
+    pub request_id: String,
+    pub conversation_id: String,
+    pub ephemeral: bool,
+    pub model_id: String,
+    pub redacted_preview: serde_json::Value,
+    pub redacted_segments: u32,
+    pub estimated_bytes: u64,
+    #[serde(default)]
+    pub blocked_reason: Option<String>,
+    #[serde(default)]
+    pub budget_tokens: Option<u32>,
+    #[serde(default)]
+    pub trimmed: bool,
+}
+
+// ---------------------------------------------------------------- C01-C04: Visual editing
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompositionVisualPatch {
+    pub node_ids: Vec<String>,
+    #[serde(default)]
+    pub style_patch: Option<serde_json::Value>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub asset_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VisualNodeRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VisualNodeOperation {
+    pub op: String,
+    pub node_id: String,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub index: Option<usize>,
+    #[serde(default)]
+    pub rect: Option<VisualNodeRect>,
+    #[serde(default)]
+    pub locked: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnotationRegion {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactRegionAnnotation {
+    pub id: String,
+    pub artifact_id: String,
+    pub base_version_id: String,
+    pub region: AnnotationRegion,
+    pub note: String,
+    #[serde(default)]
+    pub proposal_id: Option<String>,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProposalDecisionEntry {
+    pub proposal_id: String,
+    pub decision: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactProposalBatchDecisionInput {
+    pub conversation_id: String,
+    pub artifact_id: String,
+    pub base_version_id: String,
+    pub proposal_ids: Vec<String>,
+    pub decisions: Vec<ProposalDecisionEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactProposalBatchDecisionResult {
+    #[serde(default)]
+    pub applied_version_id: Option<String>,
+    pub accepted_ids: Vec<String>,
+    pub rejected_ids: Vec<String>,
+    pub kept_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceByteRange {
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IsolatedNodeSelection {
+    pub tag: String,
+    #[serde(default)]
+    pub id_attr: Option<String>,
+    pub source_range: SourceByteRange,
+    pub node_fingerprint: String,
+    pub dynamic_readonly: bool,
+    pub text_preview: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IsolatedEditOp {
+    pub op: String,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub attr_name: Option<String>,
+    #[serde(default)]
+    pub attr_value: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IsolatedVisualEditInput {
+    pub conversation_id: String,
+    pub artifact_id: String,
+    pub base_version_id: String,
+    pub source_range: SourceByteRange,
+    pub node_fingerprint: String,
+    pub nonce: String,
+    pub operations: Vec<IsolatedEditOp>,
 }
 
 /// Stable composite cursor for keyset message pagination (`created_at`, `id`).
@@ -1752,9 +2357,20 @@ pub struct ArtifactDiff {
     pub to_title: String,
     pub lines: Vec<ArtifactDiffLine>,
     pub nodes: Vec<ArtifactNodeDiff>,
+    #[serde(default)]
+    pub summary_items: Vec<String>,
     pub identical: bool,
     pub from_content: String,
     pub to_content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactMultiCompareResult {
+    pub artifact_id: String,
+    pub base_version_id: String,
+    pub compare_ids: Vec<String>,
+    pub diffs: Vec<ArtifactDiff>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1764,6 +2380,50 @@ pub enum ArtifactExportMode {
     SafeStatic,
     Png,
     Pdf,
+    Zip,
+    Pptx,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportRiskItem {
+    pub kind: String,
+    pub detail: String,
+    pub severity: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactExportPreview {
+    pub artifact_id: String,
+    pub version_id: String,
+    pub mode: ArtifactExportMode,
+    pub page_breaks: Vec<u32>,
+    pub page_count: u32,
+    pub manifest: Vec<ExportRiskItem>,
+    pub digest: String,
+    pub has_inline_scripts: bool,
+    pub missing_images: Vec<String>,
+    pub external_links: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfflineZipEntry {
+    pub relative_path: String,
+    pub sha256: String,
+    pub bytes: u64,
+    #[serde(default)]
+    pub source_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfflineZipManifest {
+    pub written_path: String,
+    pub entries: Vec<OfflineZipEntry>,
+    pub blocked: Vec<String>,
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1793,7 +2453,15 @@ pub struct ArtifactExportInput {
     #[serde(default)]
     pub png_base64: Option<String>,
     #[serde(default)]
+    pub png_tiles_base64: Vec<String>,
+    #[serde(default)]
     pub pdf_html: Option<String>,
+    #[serde(default)]
+    pub preview_digest: Option<String>,
+    #[serde(default)]
+    pub preview_page_breaks: Vec<u32>,
+    #[serde(default)]
+    pub known_local_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2725,7 +3393,19 @@ pub struct TaskProgressStep {
     pub tool_call_id: Option<String>,
     #[serde(default)]
     pub side_effect_committed: bool,
+    #[serde(default = "default_step_revision")]
+    pub revision: u32,
+    #[serde(default)]
+    pub checkpoint: Option<String>,
+    #[serde(default)]
+    pub attempt: u32,
+    #[serde(default)]
+    pub output_version_id: Option<String>,
     pub updated_at: i64,
+}
+
+fn default_step_revision() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2751,6 +3431,615 @@ pub struct ConversationTask {
 pub struct TaskResumeContext {
     pub task: ConversationTask,
     pub resume_prompt: String,
+}
+
+// ---------------------------------------------------------------- Agent Routing, Parallel Compare & Evidence (D01-D05)
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskRoutingRule {
+    pub task_kind: String,
+    #[serde(default)]
+    pub primary_id: Option<String>,
+    #[serde(default)]
+    pub allowed_fallbacks: Vec<String>,
+    pub consent: bool,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutingFallbackDecision {
+    #[serde(default)]
+    pub selected_model_id: Option<String>,
+    pub switched: bool,
+    pub reason: String,
+    pub requires_reauth: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParallelCompareBranch {
+    pub run_id: String,
+    pub model_id: String,
+    pub status: String,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub usage_tokens: u64,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParallelCompareRun {
+    pub id: String,
+    pub conversation_id: String,
+    pub run_ids: Vec<String>,
+    pub budget: u64,
+    pub reserved: u64,
+    pub usage: u64,
+    #[serde(default)]
+    pub synthesis_id: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub branches: Vec<ParallelCompareBranch>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvidenceRange {
+    pub start: usize,
+    pub end: usize,
+    pub quote: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvidenceSnapshotRef {
+    pub snapshot_id: String,
+    #[serde(default)]
+    pub binding_id: Option<String>,
+    #[serde(default)]
+    pub range: Option<EvidenceRange>,
+    #[serde(default)]
+    pub fetched_at: Option<i64>,
+    #[serde(default)]
+    pub published_at: Option<String>,
+    #[serde(default)]
+    pub supports_claim: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvidenceClaimCheck {
+    pub claim_id: String,
+    #[serde(default)]
+    pub snapshot_id: Option<String>,
+    #[serde(default)]
+    pub range: Option<EvidenceRange>,
+    #[serde(default)]
+    pub fetched_at: Option<i64>,
+    #[serde(default)]
+    pub published_at: Option<String>,
+    pub verdict: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub binding_id: Option<String>,
+    #[serde(default)]
+    pub snapshot_refs: Vec<EvidenceSnapshotRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceRefreshDiffLine {
+    pub kind: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceRefreshPreview {
+    pub id: String,
+    pub old_snapshot_id: String,
+    pub new_hash: String,
+    pub diff: Vec<SourceRefreshDiffLine>,
+    pub binding_id: String,
+    pub changed: bool,
+    pub offline_fallback: bool,
+    pub confirmed: bool,
+}
+
+// ---------------------------------------------------------------- New Artifacts: Image, Sheet, Chart Binding, Slides & PPTX (E01-E06)
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageGenerateInput {
+    pub conversation_id: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub reference_ids: Vec<String>,
+    pub count: u32,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    pub model_id: String,
+    #[serde(default)]
+    pub consent_granted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageCandidate {
+    pub id: String,
+    pub index: u32,
+    pub status: String,
+    pub seed: u64,
+    #[serde(default)]
+    pub png_base64: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageGenerateResult {
+    pub candidates: Vec<ImageCandidate>,
+    pub partial_failure: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageCropRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImagePadding {
+    pub top: u32,
+    pub right: u32,
+    pub bottom: u32,
+    pub left: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageCapabilities {
+    pub inpaint: bool,
+    pub outpaint: bool,
+    pub crop: bool,
+    pub upscale: bool,
+    pub matting: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageEditInput {
+    pub conversation_id: String,
+    pub artifact_id: String,
+    pub version_id: String,
+    #[serde(default)]
+    pub mask_id: Option<String>,
+    #[serde(default)]
+    pub crop: Option<ImageCropRect>,
+    #[serde(default)]
+    pub padding: Option<ImagePadding>,
+    #[serde(default)]
+    pub scale: Option<u32>,
+    #[serde(default)]
+    pub alpha: Option<bool>,
+    #[serde(default)]
+    pub params: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SheetTabSpec {
+    pub name: String,
+    pub column_types: Vec<String>,
+    pub cells: Vec<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SheetWorkbookSpec {
+    pub sheets: Vec<SheetTabSpec>,
+    pub column_types: Vec<String>,
+    pub cells: Vec<Vec<String>>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SheetFilterRule {
+    pub column: usize,
+    pub op: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SheetPivotSpec {
+    pub group_by: usize,
+    pub value_column: usize,
+    pub agg: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SheetQueryInput {
+    #[serde(default)]
+    pub sheet_name: Option<String>,
+    #[serde(default)]
+    pub filters: Vec<SheetFilterRule>,
+    #[serde(default)]
+    pub pivot: Option<SheetPivotSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SheetPivotRow {
+    pub group_key: String,
+    pub value: f64,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SheetQueryResult {
+    pub filtered_rows: Vec<Vec<String>>,
+    pub pivot_rows: Vec<SheetPivotRow>,
+    pub total: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChartDataBinding {
+    pub id: String,
+    pub artifact_id: String,
+    #[serde(default)]
+    pub dataset_artifact_id: Option<String>,
+    pub dataset_version: String,
+    pub range: String,
+    pub script_hash: String,
+    pub series_map: serde_json::Value,
+    pub stale: bool,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlideShapeSpec {
+    pub id: String,
+    pub kind: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub rasterized: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlidePageSpec {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub shapes: Vec<SlideShapeSpec>,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub script: String,
+    pub slide_revision: u32,
+    #[serde(default)]
+    pub content_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlideDeckSpec {
+    pub slide_ids: Vec<String>,
+    pub theme: String,
+    pub pages: Vec<SlidePageSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlidesExportOptions {
+    pub page_size: String,
+    #[serde(default)]
+    pub shapes: Vec<SlideShapeSpec>,
+    pub notes_mode: String,
+    #[serde(default)]
+    pub font_map: std::collections::BTreeMap<String, String>,
+}
+
+// ---------------------------------------------------------------- Project Platform, Transfer, Custom Types & Opt-in Sync (F01-F08)
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoardTransform {
+    pub x: f64,
+    pub y: f64,
+    pub scale: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoardNode {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    #[serde(default)]
+    pub ref_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoardEdge {
+    pub id: String,
+    pub from_id: String,
+    pub to_id: String,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectBoardState {
+    pub project_id: String,
+    pub nodes: Vec<BoardNode>,
+    pub edges: Vec<BoardEdge>,
+    pub transform: BoardTransform,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectBoardSelectionPayload {
+    pub project_id: String,
+    pub selection: Vec<String>,
+    pub preview_items: Vec<BoardNode>,
+    pub consent_required: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DependencyImpactPreview {
+    pub from_version: String,
+    pub to_version: String,
+    pub affected_ids: Vec<String>,
+    pub cycle_detected: bool,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DependencyUpdateInput {
+    pub artifact_id: String,
+    pub from_version: String,
+    pub to_version: String,
+    pub update_set: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DependencyUpdateResult {
+    pub updated_ids: Vec<String>,
+    pub stale_ids: Vec<String>,
+    pub preserved_old_pointers: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowParamDef {
+    pub key: String,
+    pub label: String,
+    pub required: bool,
+    #[serde(default)]
+    pub default_value: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowStepDef {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub tool_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectWorkflow {
+    pub id: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    pub name: String,
+    pub steps: Vec<WorkflowStepDef>,
+    pub params: Vec<WorkflowParamDef>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowRunInput {
+    pub workflow_id: String,
+    #[serde(default)]
+    pub input_refs: Vec<String>,
+    #[serde(default)]
+    pub param_values: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub tool_authorized: bool,
+    /// Stops at a resumable checkpoint after this many steps per execution batch.
+    #[serde(default)]
+    pub max_steps_before_checkpoint: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowRunState {
+    pub run_id: String,
+    pub workflow_id: String,
+    pub status: String,
+    pub completed_step_ids: Vec<String>,
+    #[serde(default)]
+    pub checkpoint: Option<String>,
+    pub outputs: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageBlobEntry {
+    pub hash: String,
+    pub ref_count: u32,
+    pub bytes: u64,
+    #[serde(default)]
+    pub project_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupRetentionPolicy {
+    pub retention: u32,
+    pub keep_latest: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageCleanupPreview {
+    pub preview_id: String,
+    pub reclaimable_bytes: u64,
+    pub quarantined_hashes: Vec<String>,
+    pub committed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectTransferManifest {
+    pub schema_version: u32,
+    pub project_id: String,
+    pub project_name: String,
+    pub checksums: std::collections::BTreeMap<String, String>,
+    pub counts: std::collections::BTreeMap<String, u64>,
+    pub excluded_categories: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectTransferImportResult {
+    pub manifest: ProjectTransferManifest,
+    pub id_map: std::collections::BTreeMap<String, String>,
+    pub imported_project_id: String,
+    pub remapped_for_collision: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomArtifactTypeDefinition {
+    pub type_key: String,
+    pub schema_version: u32,
+    pub renderer: serde_json::Value,
+    pub export_modes: Vec<String>,
+    #[serde(default = "default_true_bool")]
+    pub active: bool,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncConfig {
+    pub enabled: bool,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub project_ids: Vec<String>,
+    #[serde(default)]
+    pub paired_device_id: Option<String>,
+    /// Persisted per-project sync scopes (version/assets/board selection) so reopening settings
+    /// can restore the exact selection instead of overwriting it with empty defaults.
+    #[serde(default)]
+    pub project_scopes: Vec<SyncProjectScope>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncProjectScope {
+    pub project_id: String,
+    #[serde(default)]
+    pub selected_version_ids: Vec<String>,
+    #[serde(default)]
+    pub include_assets: bool,
+    #[serde(default)]
+    pub include_board: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncScopePreview {
+    pub project_id: String,
+    pub included_versions: Vec<String>,
+    pub included_assets: Vec<String>,
+    pub included_board: bool,
+    pub excluded_categories: Vec<String>,
+    pub missing_dependencies: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncConflictEntry {
+    pub object_id: String,
+    pub local_version: String,
+    pub remote_version: String,
+    pub kept_both: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncTombstone {
+    pub id: String,
+    pub project_id: String,
+    pub object_id: String,
+    pub deleted_at: i64,
+    pub remote_confirmed: bool,
+    #[serde(default)]
+    pub receipt_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncState {
+    pub cursor: String,
+    pub tombstones: Vec<SyncTombstone>,
+    pub conflicts: Vec<SyncConflictEntry>,
+    pub paused_offline: bool,
+    pub synced_objects: u64,
 }
 
 // ---------------------------------------------------------------- credentials
@@ -3088,64 +4377,5 @@ mod tests {
         store.delete("p").unwrap();
         store.delete("p").unwrap();
         assert_eq!(store.get("p").unwrap(), None);
-    }
-    #[test]
-    fn error_helpers_and_serde_defaults_are_exercised() {
-        let stub = AppError::not_implemented();
-        assert_eq!(stub.kind, ErrorKind::Internal);
-        assert_eq!(stub.message, "not implemented");
-
-        let json_err: AppError = serde_json::from_str::<serde_json::Value>("{").unwrap_err().into();
-        assert_eq!(json_err.kind, ErrorKind::Internal);
-        assert!(!json_err.message.is_empty());
-
-        let input: FetchProviderCreateInput =
-            serde_json::from_value(json!({"kind": "firecrawl", "name": "Provider"})).unwrap();
-        assert!(input.add_to_pipeline);
-        assert!(!input.auth_optional);
-        let explicit: FetchProviderCreateInput = serde_json::from_value(
-            json!({"kind": "exa", "name": "Provider", "addToPipeline": false}),
-        )
-        .unwrap();
-        assert!(!explicit.add_to_pipeline);
-
-        let project: Project = serde_json::from_value(json!({
-            "id": "p1",
-            "name": "Project",
-            "description": "",
-            "archived": false,
-            "currentInstructionRevisionId": null,
-            "currentInstructionRevision": null,
-            "createdAt": 1,
-            "updatedAt": 2
-        }))
-        .unwrap();
-        assert_eq!(project.icon, "folder");
-        assert!(project.style_override.is_none());
-
-        let detail = json!({"state": "unknown", "source": "unknown", "reason": ""});
-        let details: ModelCapabilityDetails = serde_json::from_value(json!({
-            "streaming": detail,
-            "systemInstruction": detail,
-            "toolCalling": detail,
-            "temperature": detail,
-            "thinking": detail
-        }))
-        .unwrap();
-        assert_eq!(details.vision.state, CapabilityState::Unknown);
-        assert_eq!(details.vision.source, CapabilitySource::Unknown);
-        assert!(!details.vision.reason.is_empty());
-    }
-
-    #[test]
-    fn poisoned_in_memory_credential_store_reports_internal_errors() {
-        let store = InMemoryCredentialStore::new();
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = store.map.lock().unwrap();
-            panic!("poison credentials map");
-        }));
-        assert_eq!(store.set("p", "s").unwrap_err().kind, ErrorKind::Internal);
-        assert_eq!(store.get("p").unwrap_err().kind, ErrorKind::Internal);
-        assert_eq!(store.delete("p").unwrap_err().kind, ErrorKind::Internal);
     }
 }

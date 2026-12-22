@@ -36,8 +36,11 @@ pub fn raw_extension(artifact_type: ArtifactType, language: Option<&str>) -> &'s
         ArtifactType::Markdown => "md",
         ArtifactType::Html => "html",
         ArtifactType::Svg => "svg",
-        ArtifactType::Chart | ArtifactType::Composition => "json",
+        ArtifactType::Chart | ArtifactType::Composition | ArtifactType::Slides => "json",
+        ArtifactType::Image => "png",
+        ArtifactType::Sheet => "csv",
         ArtifactType::Code => language_extension(language),
+        ArtifactType::Custom(_) => "json",
     }
 }
 

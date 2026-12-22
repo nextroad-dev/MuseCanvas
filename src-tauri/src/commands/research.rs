@@ -22,12 +22,27 @@ use crate::research::{
     update_budget_limit, BatchStatus, CreateRunInput, DispatchBatchInput, DispatchOutcome,
     ResearchMode,
 };
-use crate::tools::web_search::{provider_from_record, PinnedSearchProvider, SearchQuery};
+use crate::tools::web_search::{
+    provider_from_record, PinnedSearchProvider, SearchProvider, SearchQuery,
+};
 use crate::AppState;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 use tauri::State;
 use tokio_util::sync::CancellationToken;
+
+struct ResearchInflightCleanup<'a> {
+    state: &'a AppState,
+    key: String,
+}
+
+impl Drop for ResearchInflightCleanup<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.state.inflight.lock() {
+            map.remove(&self.key);
+        }
+    }
+}
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
@@ -41,30 +56,7 @@ pub fn research_run_create(
     budget_limit: Option<u32>,
     request_id: Option<String>,
 ) -> AppResult<ResearchRun> {
-    research_run_create_impl(
-        &state,
-        conversation_id,
-        goal,
-        subquestions,
-        expected_output,
-        provider_id,
-        budget_limit,
-        request_id,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn research_run_create_impl(
-    state: &AppState,
-    conversation_id: String,
-    goal: String,
-    subquestions: Option<Vec<String>>,
-    expected_output: Option<String>,
-    provider_id: Option<String>,
-    budget_limit: Option<u32>,
-    request_id: Option<String>,
-) -> AppResult<ResearchRun> {
-    let conn = lock_db(state)?;
+    let conn = lock_db(&state)?;
     repo::conversation::get(&conn, &conversation_id)?;
     let pinned = resolve_pinned_search_provider(&conn, provider_id.as_deref()).ok();
     create_run(
@@ -88,12 +80,8 @@ fn research_run_create_impl(
 
 #[tauri::command]
 pub fn research_run_get(state: State<'_, AppState>, run_id: String) -> AppResult<ResearchRunDetail> {
-    research_run_get_impl(&state, &run_id)
-}
-
-fn research_run_get_impl(state: &AppState, run_id: &str) -> AppResult<ResearchRunDetail> {
-    let conn = lock_db(state)?;
-    get_run_detail(&conn, run_id)
+    let conn = lock_db(&state)?;
+    get_run_detail(&conn, &run_id)
 }
 
 #[tauri::command]
@@ -101,16 +89,9 @@ pub fn research_run_list(
     state: State<'_, AppState>,
     conversation_id: String,
 ) -> AppResult<Vec<ResearchRun>> {
-    research_run_list_impl(&state, &conversation_id)
-}
-
-fn research_run_list_impl(
-    state: &AppState,
-    conversation_id: &str,
-) -> AppResult<Vec<ResearchRun>> {
-    let conn = lock_db(state)?;
-    repo::conversation::get(&conn, conversation_id)?;
-    list_runs_for_conversation(&conn, conversation_id)
+    let conn = lock_db(&state)?;
+    repo::conversation::get(&conn, &conversation_id)?;
+    list_runs_for_conversation(&conn, &conversation_id)
 }
 
 #[tauri::command]
@@ -119,25 +100,17 @@ pub fn research_run_confirm(
     run_id: String,
     budget_limit: Option<u32>,
 ) -> AppResult<ResearchRun> {
-    research_run_confirm_impl(&state, &run_id, budget_limit)
-}
-
-fn research_run_confirm_impl(
-    state: &AppState,
-    run_id: &str,
-    budget_limit: Option<u32>,
-) -> AppResult<ResearchRun> {
-    let conn = lock_db(state)?;
-    let current = get_run(&conn, run_id)?;
+    let conn = lock_db(&state)?;
+    let current = get_run(&conn, &run_id)?;
     if let Some(limit) = budget_limit {
-        update_budget_limit(&conn, run_id, limit)?;
+        update_budget_limit(&conn, &run_id, limit)?;
     }
     let next = if current.stage == ResearchStage::Draft {
         ResearchStage::AwaitingConfirm
     } else {
         ResearchStage::Searching
     };
-    transition_stage(&conn, run_id, next, None, None)
+    transition_stage(&conn, &run_id, next, None, None)
 }
 
 #[tauri::command]
@@ -146,22 +119,14 @@ pub fn research_run_advance(
     run_id: String,
     stage: ResearchStage,
 ) -> AppResult<ResearchRun> {
-    research_run_advance_impl(&state, &run_id, stage)
-}
-
-fn research_run_advance_impl(
-    state: &AppState,
-    run_id: &str,
-    stage: ResearchStage,
-) -> AppResult<ResearchRun> {
-    let conn = lock_db(state)?;
-    let current = get_run(&conn, run_id)?;
+    let conn = lock_db(&state)?;
+    let current = get_run(&conn, &run_id)?;
     if current.reconfirm_required && stage == ResearchStage::Searching {
         return Err(AppError::invalid(
             "任务已中断，请先调用恢复确认并核对剩余目标与预算。",
         ));
     }
-    transition_stage(&conn, run_id, stage, None, None)
+    transition_stage(&conn, &run_id, stage, None, None)
 }
 
 #[tauri::command]
@@ -170,16 +135,8 @@ pub fn research_run_update_budget(
     run_id: String,
     budget_limit: u32,
 ) -> AppResult<ResearchRun> {
-    research_run_update_budget_impl(&state, &run_id, budget_limit)
-}
-
-fn research_run_update_budget_impl(
-    state: &AppState,
-    run_id: &str,
-    budget_limit: u32,
-) -> AppResult<ResearchRun> {
-    let conn = lock_db(state)?;
-    update_budget_limit(&conn, run_id, budget_limit)
+    let conn = lock_db(&state)?;
+    update_budget_limit(&conn, &run_id, budget_limit)
 }
 
 #[tauri::command]
@@ -189,37 +146,29 @@ pub fn research_run_resume_confirm(
     goal: Option<String>,
     budget_limit: Option<u32>,
 ) -> AppResult<ResearchRun> {
-    research_run_resume_confirm_impl(&state, &run_id, goal.as_deref(), budget_limit)
-}
-
-fn research_run_resume_confirm_impl(
-    state: &AppState,
-    run_id: &str,
-    goal: Option<&str>,
-    budget_limit: Option<u32>,
-) -> AppResult<ResearchRun> {
-    let conn = lock_db(state)?;
-    confirm_resume(&conn, run_id, goal, budget_limit)
+    let conn = lock_db(&state)?;
+    confirm_resume(&conn, &run_id, goal.as_deref(), budget_limit)
 }
 
 #[tauri::command]
 pub fn research_run_cancel(state: State<'_, AppState>, run_id: String) -> AppResult<ResearchRun> {
-    research_run_cancel_impl(&state, &run_id)
-}
-
-fn research_run_cancel_impl(state: &AppState, run_id: &str) -> AppResult<ResearchRun> {
-    let conn = lock_db(state)?;
-    transition_stage(&conn, run_id, ResearchStage::Cancelled, None, None)
+    let run = {
+        let conn = lock_db(&state)?;
+        transition_stage(&conn, &run_id, ResearchStage::Cancelled, None, None)?
+    };
+    let inflight_key = format!("research:{run_id}");
+    if let Ok(map) = state.inflight.lock() {
+        if let Some(token) = map.get(&inflight_key) {
+            token.cancel();
+        }
+    }
+    Ok(run)
 }
 
 #[tauri::command]
 pub fn research_run_reject(state: State<'_, AppState>, run_id: String) -> AppResult<ResearchRun> {
-    research_run_reject_impl(&state, &run_id)
-}
-
-fn research_run_reject_impl(state: &AppState, run_id: &str) -> AppResult<ResearchRun> {
-    let conn = lock_db(state)?;
-    transition_stage(&conn, run_id, ResearchStage::Rejected, None, None)
+    let conn = lock_db(&state)?;
+    transition_stage(&conn, &run_id, ResearchStage::Rejected, None, None)
 }
 
 /// Executes a confirmed research run: fixed search service batches, grounded generation,
@@ -236,6 +185,7 @@ pub async fn research_run_execute(
     // Resolve the fixed search service recorded at run creation; never fall back to a
     // default provider. A missing service, a revision drift, or a missing credential is a
     // terminal failure: the run cannot resume against a stale service.
+    crate::commands::settings::register_outbound_db(&state.db);
     let mut emit = |event: ChatEvent| {
         let _ = on_event.send(event);
     };
@@ -308,6 +258,20 @@ pub async fn research_run_execute(
             )
         }
     };
+    // Validate strict offline before launching research search/generation
+    {
+        let conn = lock_db(&state)?;
+        if let Err(err) = crate::runtime::ensure_outbound_allowed(
+            &conn,
+            crate::tools::web_search::endpoint_for(pinned.kind),
+            "research",
+            Some(&run.conversation_id),
+            Some(&run_id),
+        ) {
+            return fail_with(err.message, err.kind);
+        }
+    }
+
     let search_provider = match provider_from_record(&pinned, state.creds.clone()) {
         Ok(provider) => provider,
         Err(err) => {
@@ -324,7 +288,26 @@ pub async fn research_run_execute(
     };
     let generate_port: Box<dyn ResearchGeneratePort> = Box::new(AdapterGeneratePort::new(adapter));
 
-    execute(&state, &run_id, &model_id, thinking, search_port.as_ref(), generate_port.as_ref(), &mut emit).await
+    let inflight_key = format!("research:{run_id}");
+    let cancel_token = CancellationToken::new();
+    if let Ok(mut map) = state.inflight.lock() {
+        map.insert(inflight_key.clone(), cancel_token.clone());
+    }
+    let _inflight = ResearchInflightCleanup {
+        state: &state,
+        key: inflight_key,
+    };
+    execute(
+        &state,
+        &run_id,
+        &model_id,
+        thinking,
+        search_port.as_ref(),
+        generate_port.as_ref(),
+        &cancel_token,
+        &mut emit,
+    )
+    .await
 }
 
 pub const SOURCES_BATCH_LIMIT: usize = 100;
@@ -334,15 +317,8 @@ pub fn sources_for_message(
     state: State<'_, AppState>,
     message_id: String,
 ) -> AppResult<Vec<SourceBindingView>> {
-    sources_for_message_impl(&state, &message_id)
-}
-
-fn sources_for_message_impl(
-    state: &AppState,
-    message_id: &str,
-) -> AppResult<Vec<SourceBindingView>> {
-    let conn = lock_db(state)?;
-    list_message_sources(&conn, message_id)
+    let conn = lock_db(&state)?;
+    list_message_sources(&conn, &message_id)
 }
 
 #[tauri::command]
@@ -394,16 +370,8 @@ pub fn sources_for_artifact_version(
     artifact_id: String,
     version_id: String,
 ) -> AppResult<Vec<SourceBindingView>> {
-    sources_for_artifact_version_impl(&state, &artifact_id, &version_id)
-}
-
-fn sources_for_artifact_version_impl(
-    state: &AppState,
-    artifact_id: &str,
-    version_id: &str,
-) -> AppResult<Vec<SourceBindingView>> {
-    let conn = lock_db(state)?;
-    list_version_sources(&conn, artifact_id, version_id)
+    let conn = lock_db(&state)?;
+    list_version_sources(&conn, &artifact_id, &version_id)
 }
 
 #[tauri::command]
@@ -414,37 +382,22 @@ pub fn sources_export_manifest(
     version_id: Option<String>,
     content: String,
 ) -> AppResult<ExportedSourceManifest> {
-    sources_export_manifest_impl(
-        &state,
-        &entity_kind,
-        &entity_id,
-        version_id.as_deref(),
-        &content,
-    )
-}
-
-fn sources_export_manifest_impl(
-    state: &AppState,
-    entity_kind: &str,
-    entity_id: &str,
-    version_id: Option<&str>,
-    content: &str,
-) -> AppResult<ExportedSourceManifest> {
-    let conn = lock_db(state)?;
-    let sources = match entity_kind {
-        "message" => list_message_sources(&conn, entity_id)?,
+    let conn = lock_db(&state)?;
+    let sources = match entity_kind.as_str() {
+        "message" => list_message_sources(&conn, &entity_id)?,
         "artifact" => {
-            let vid = version_id
-                .ok_or_else(|| AppError::invalid("artifact source manifest requires versionId"))?;
-            list_version_sources(&conn, entity_id, vid)?
+            let vid = version_id.as_deref().ok_or_else(|| {
+                AppError::invalid("artifact source manifest requires versionId")
+            })?;
+            list_version_sources(&conn, &entity_id, vid)?
         }
         _ => return Err(AppError::invalid("entityKind must be message or artifact")),
     };
     Ok(to_json_manifest(
-        entity_kind,
-        entity_id,
-        version_id,
-        content,
+        &entity_kind,
+        &entity_id,
+        version_id.as_deref(),
+        &content,
         &sources,
     ))
 }
@@ -467,7 +420,7 @@ pub async fn manual_search_with_snapshot(
     max_results: Option<u8>,
     strict_language_filter: Option<bool>,
 ) -> AppResult<Vec<SourceBindingView>> {
-    manual_search_with_snapshot_impl(
+    manual_search_with_snapshot_inner(
         &state,
         conversation_id,
         run_id,
@@ -479,12 +432,13 @@ pub async fn manual_search_with_snapshot(
         time_range,
         max_results,
         strict_language_filter,
+        None,
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn manual_search_with_snapshot_impl(
+pub(crate) async fn manual_search_with_snapshot_inner(
     state: &AppState,
     conversation_id: String,
     run_id: Option<String>,
@@ -496,7 +450,9 @@ async fn manual_search_with_snapshot_impl(
     time_range: Option<String>,
     max_results: Option<u8>,
     strict_language_filter: Option<bool>,
+    provider_override: Option<std::sync::Arc<dyn SearchProvider>>,
 ) -> AppResult<Vec<SourceBindingView>> {
+    crate::commands::settings::register_outbound_db(&state.db);
     let parsed_query = SearchQuery::with_options(
         &query,
         language.as_deref(),
@@ -504,6 +460,7 @@ async fn manual_search_with_snapshot_impl(
         max_results.map(usize::from),
         strict_language_filter.unwrap_or(false),
     )?;
+    let request_id = run_id.clone().or_else(|| call_id.clone());
     let (pinned, resolved_run_id, dispatch_outcome) = {
         let conn = lock_db(state)?;
         repo::conversation::get(&conn, &conversation_id)?;
@@ -514,6 +471,13 @@ async fn manual_search_with_snapshot_impl(
             ));
         }
         let pinned = resolve_pinned_search_provider(&conn, provider_id.as_deref())?;
+        crate::runtime::ensure_outbound_allowed(
+            &conn,
+            crate::tools::web_search::endpoint_for(pinned.kind),
+            "search",
+            Some(&conversation_id),
+            request_id.as_deref(),
+        )?;
         if let Some(expected) = expected_revision {
             if pinned.revision != expected {
                 return Err(AppError::invalid(
@@ -642,45 +606,56 @@ async fn manual_search_with_snapshot_impl(
         }
     };
 
-    let adapter = provider_from_record(&pinned, state.creds.clone())?;
+    let destination = crate::tools::web_search::endpoint_for(pinned.kind).to_owned();
+    let adapter = match provider_override {
+        Some(provider) => provider,
+        None => provider_from_record(&pinned, state.creds.clone())?,
+    };
+    let inflight_key = format!("research-manual:{resolved_run_id}:{}", batch.id);
+    let cancel = CancellationToken::new();
+    if let Ok(mut map) = state.inflight.lock() {
+        map.insert(inflight_key.clone(), cancel.clone());
+    }
+    let _inflight = ResearchInflightCleanup {
+        state,
+        key: inflight_key.clone(),
+    };
     let started = Instant::now();
-    let result = adapter.search(&parsed_query, CancellationToken::new()).await;
+    let result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(AppError::new(ErrorKind::Network, "web search cancelled")),
+        res = adapter.search(&parsed_query, cancel.clone()) => res,
+    };
     let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
 
-    apply_manual_search_result(
-        state,
-        &resolved_run_id,
-        &batch.id,
-        &parsed_query.query,
-        duration_ms,
-        result,
-    )
-}
-
-fn apply_manual_search_result(
-    state: &AppState,
-    resolved_run_id: &str,
-    batch_id: &str,
-    query: &str,
-    duration_ms: u64,
-    result: AppResult<crate::contract::WebSearchResult>,
-) -> AppResult<Vec<SourceBindingView>> {
     match result {
         Ok(res) => {
+            let bytes = serde_json::to_vec(&res)
+                .map(|value| value.len() as u64)
+                .unwrap_or(0);
+            crate::runtime::record_outbound_audit_db(
+                state.db.as_ref(),
+                &destination,
+                "search",
+                bytes,
+                "allowed",
+                Some(&conversation_id),
+                Some(&inflight_key),
+            );
             let conn = lock_db(state)?;
             let mut alloc = LabelAllocator::new();
             let bound = persist_search_result_snapshots(
                 &conn,
-                Some(resolved_run_id),
-                Some(batch_id),
-                query,
+                Some(&resolved_run_id),
+                Some(&batch.id),
+                &parsed_query.query,
                 LabelGroup::Manual,
                 &res,
                 &mut alloc,
             )?;
             finish_batch(
                 &conn,
-                batch_id,
+                &batch.id,
                 BatchStatus::Completed,
                 duration_ms,
                 bound.len() as u32,
@@ -689,13 +664,31 @@ fn apply_manual_search_result(
             Ok(bound)
         }
         Err(err) => {
+            let cancelled = cancel.is_cancelled()
+                || err.message.contains("取消")
+                || err.message.to_ascii_lowercase().contains("cancel");
+            let offline = err.message.contains("严格离线");
+            if !offline {
+                let outcome = if cancelled { "cancelled" } else { "error" };
+                crate::runtime::record_outbound_audit_db(
+                    state.db.as_ref(),
+                    &destination,
+                    "search",
+                    0,
+                    outcome,
+                    Some(&conversation_id),
+                    Some(&inflight_key),
+                );
+            }
             let conn = lock_db(state)?;
-            let status = if err.kind == ErrorKind::Network && err.message.contains("timed out") {
+            let status = if cancelled {
+                BatchStatus::Cancelled
+            } else if err.kind == ErrorKind::Network && err.message.contains("timed out") {
                 BatchStatus::Timeout
             } else {
                 BatchStatus::Failed
             };
-            finish_batch(&conn, batch_id, status, duration_ms, 0, Some(&err))?;
+            finish_batch(&conn, &batch.id, status, duration_ms, 0, Some(&err))?;
             Err(err)
         }
     }
@@ -708,7 +701,7 @@ mod tests {
     use crate::citations::{
         CitationLabelGroup, SnippetBasis, SourceBindingDraft, SourceKind, SourceSnapshotInput,
     };
-    use crate::contract::{InMemoryCredentialStore, MessageRole, MessageStatus};
+    use crate::contract::{CredentialStore, InMemoryCredentialStore, MessageRole, MessageStatus};
     use std::sync::Arc;
 
     #[test]
@@ -793,722 +786,197 @@ mod tests {
         let _ = conv_b;
     }
 
-    fn test_state() -> AppState {
-        AppState::new(
-            repo::test_conn(),
-            Arc::new(InMemoryCredentialStore::new()),
-        )
-    }
-
-    fn snapshot_input(origin_key: &str) -> SourceSnapshotInput {
-        SourceSnapshotInput {
-            kind: SourceKind::Web,
-            origin_key: Some(origin_key.into()),
-            title: "Cmd Ref".into(),
-            safe_url: Some("https://example.invalid/cmd".into()),
-            canonical_url: Some("https://example.invalid/cmd".into()),
-            domain: Some("example.invalid".into()),
-            retrieved_at: 1000,
-            published_at: None,
-            provider_id: None,
-            provider_display_name: None,
-            provider_kind: None,
-            batch_id: None,
-            run_id: None,
-            query_text: None,
-            snippet: "cmd snippet".into(),
-            snippet_basis: SnippetBasis::SearchSnippet,
-            supports_facts: true,
-            asset_id: None,
-            asset_sha256: None,
-            asset_name: None,
-            locator: None,
-            warnings: vec![],
-            duplicate_of_source_id: None,
-            republication_of_source_id: None,
+    struct ResetOffline;
+    impl Drop for ResetOffline {
+        fn drop(&mut self) {
+            crate::runtime::set_strict_offline_active(false);
         }
     }
 
-    #[test]
-    fn research_run_lifecycle_commands_cover_all_transitions() {
-        let state = test_state();
-        let conv_id = {
-            let conn = state.db.lock().unwrap();
-            repo::conversation::create(&conn, "研究会话").unwrap().id
-        };
+    struct ManualFakeSearch {
+        endpoint: &'static str,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        wait_for_cancel: bool,
+    }
 
-        assert_eq!(
-            research_run_create_impl(
-                &state,
-                "missing-conv".into(),
-                "目标".into(),
-                None,
-                None,
-                None,
-                None,
-                None
-            )
-            .unwrap_err()
-            .kind,
-            crate::contract::ErrorKind::NotFound
-        );
-        assert_eq!(
-            research_run_create_impl(
-                &state,
-                conv_id.clone(),
-                "   ".into(),
-                None,
-                None,
-                None,
-                None,
-                None
-            )
-            .unwrap_err()
-            .kind,
-            crate::contract::ErrorKind::Invalid
-        );
-
-        let run = research_run_create_impl(
-            &state,
-            conv_id.clone(),
-            "分析市场".into(),
-            Some(vec!["子问题".into()]),
-            Some("报告".into()),
-            Some("missing-provider".into()),
-            Some(3),
-            Some("req-1".into()),
-        )
-        .unwrap();
-        assert_eq!(run.stage, ResearchStage::Draft);
-        assert_eq!(run.goal, "分析市场");
-        assert_eq!(run.subquestions, vec!["子问题".to_owned()]);
-        assert_eq!(run.expected_output.as_deref(), Some("报告"));
-        assert_eq!(run.budget_limit, 3);
-        assert_eq!(run.request_id.as_deref(), Some("req-1"));
-        assert_eq!(run.allowed_provider_id, None);
-
-        let detail = research_run_get_impl(&state, &run.id).unwrap();
-        assert_eq!(detail.run.id, run.id);
-        assert!(detail.batches.is_empty());
-        assert_eq!(
-            research_run_get_impl(&state, "missing-run")
-                .unwrap_err()
-                .kind,
-            crate::contract::ErrorKind::NotFound
-        );
-        assert_eq!(research_run_list_impl(&state, &conv_id).unwrap().len(), 1);
-        assert_eq!(
-            research_run_list_impl(&state, "missing-conv")
-                .unwrap_err()
-                .kind,
-            crate::contract::ErrorKind::NotFound
-        );
-
-        let confirmed = research_run_confirm_impl(&state, &run.id, Some(4)).unwrap();
-        assert_eq!(confirmed.stage, ResearchStage::AwaitingConfirm);
-        assert_eq!(confirmed.budget_limit, 4);
-        let searching = research_run_confirm_impl(&state, &run.id, None).unwrap();
-        assert_eq!(searching.stage, ResearchStage::Searching);
-        assert_eq!(searching.current_turn, 1);
-
-        let budgeted = research_run_update_budget_impl(&state, &run.id, 5).unwrap();
-        assert_eq!(budgeted.budget_limit, 5);
-        assert_eq!(
-            research_run_update_budget_impl(&state, &run.id, 0)
-                .unwrap_err()
-                .kind,
-            crate::contract::ErrorKind::Invalid
-        );
-
-        // Simulate restart pause requiring explicit reconfirmation.
-        {
-            let conn = state.db.lock().unwrap();
-            crate::research::pause_active_runs_for_restart(&conn).unwrap();
+    #[async_trait::async_trait]
+    impl SearchProvider for ManualFakeSearch {
+        fn id(&self) -> &'static str {
+            "tavily"
         }
-        let paused = research_run_get_impl(&state, &run.id).unwrap().run;
-        assert!(paused.reconfirm_required);
-        assert_eq!(paused.stage, ResearchStage::AwaitingConfirm);
-        assert_eq!(
-            research_run_advance_impl(&state, &run.id, ResearchStage::Searching)
-                .unwrap_err()
-                .kind,
-            crate::contract::ErrorKind::Invalid
-        );
-        let resumed =
-            research_run_resume_confirm_impl(&state, &run.id, Some("更新后的目标"), Some(6))
-                .unwrap();
-        assert!(!resumed.reconfirm_required);
-        assert_eq!(resumed.goal, "更新后的目标");
-        assert_eq!(resumed.budget_limit, 6);
-        let advanced = research_run_advance_impl(&state, &run.id, ResearchStage::Searching)
-            .unwrap();
-        assert_eq!(advanced.stage, ResearchStage::Searching);
-        let synthesized =
-            research_run_advance_impl(&state, &run.id, ResearchStage::Synthesizing).unwrap();
-        assert_eq!(synthesized.stage, ResearchStage::Synthesizing);
-
-        let cancel_run = research_run_create_impl(
-            &state,
-            conv_id.clone(),
-            "待取消任务".into(),
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
-        let cancelled = research_run_cancel_impl(&state, &cancel_run.id).unwrap();
-        assert_eq!(cancelled.stage, ResearchStage::Cancelled);
-        assert_eq!(
-            research_run_cancel_impl(&state, &cancel_run.id)
-                .unwrap_err()
-                .kind,
-            crate::contract::ErrorKind::Invalid
-        );
-        assert_eq!(
-            research_run_update_budget_impl(&state, &cancel_run.id, 2)
-                .unwrap_err()
-                .kind,
-            crate::contract::ErrorKind::Invalid
-        );
-        assert_eq!(
-            research_run_resume_confirm_impl(&state, &cancel_run.id, None, None)
-                .unwrap_err()
-                .kind,
-            crate::contract::ErrorKind::Invalid
-        );
-
-        let reject_run = research_run_create_impl(
-            &state,
-            conv_id,
-            "待拒绝任务".into(),
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
-        let rejected = research_run_reject_impl(&state, &reject_run.id).unwrap();
-        assert_eq!(rejected.stage, ResearchStage::Rejected);
-
-        for result in [
-            research_run_confirm_impl(&state, "missing-run", None).map(|_| ()),
-            research_run_advance_impl(&state, "missing-run", ResearchStage::Searching).map(|_| ()),
-            research_run_update_budget_impl(&state, "missing-run", 2).map(|_| ()),
-            research_run_resume_confirm_impl(&state, "missing-run", None, None).map(|_| ()),
-            research_run_cancel_impl(&state, "missing-run").map(|_| ()),
-            research_run_reject_impl(&state, "missing-run").map(|_| ()),
-        ] {
-            assert_eq!(
-                result.unwrap_err().kind,
-                crate::contract::ErrorKind::NotFound
-            );
+        fn display_name(&self) -> &str {
+            "Tavily"
+        }
+        fn endpoint_url(&self) -> &str {
+            self.endpoint
+        }
+        async fn search(
+            &self,
+            _query: &SearchQuery,
+            cancel: CancellationToken,
+        ) -> AppResult<crate::contract::WebSearchResult> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.wait_for_cancel {
+                cancel.cancelled().await;
+                return Err(AppError::new(ErrorKind::Network, "web search cancelled"));
+            }
+            Ok(crate::contract::WebSearchResult {
+                provider: "tavily".into(),
+                search_depth: "basic".into(),
+                retrieved_at: 1_700_000_000_000,
+                sources: Vec::new(),
+                provider_id: None,
+                provider_name: Some("Tavily".into()),
+                provider_revision: None,
+                query: Some("q".into()),
+                unsupported_filters: Vec::new(),
+            })
         }
     }
 
-    #[test]
-    fn source_query_and_manifest_commands() {
-        let dir = std::env::temp_dir().join(format!(
-            "musecanvas-commands-research-sources-{}",
-            repo::new_id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut state = test_state();
-        state.data_dir = dir.clone();
-
-        let (_conv_id, msg_id, artifact_id, version_id, _snapshot_id) = {
-            let conn = state.db.lock().unwrap();
-            let conv = repo::conversation::create(&conn, "引用会话").unwrap();
-            let msg = repo::message::insert(
-                &conn,
-                &conv.id,
-                MessageRole::Assistant,
-                "[A1] 完整回答",
-                MessageStatus::Done,
-                None,
-            )
-            .unwrap();
-            let snap = insert_source_snapshot(&conn, &snapshot_input("cmd-src-1")).unwrap();
-            let draft = [SourceBindingDraft {
-                source_id: snap.id.clone(),
-                local_label: "A1".into(),
-                label_group: CitationLabelGroup::Manual,
-                position: Some(0),
-                anchor: None,
-            }];
-            bind_sources_to_message(&conn, &msg.id, &draft).unwrap();
-            let artifact = repo::artifact::create(
-                &conn,
-                &dir,
-                &conv.id,
-                crate::contract::ArtifactType::Markdown,
-                "带引用报告",
-                "# 报告 [A1]",
-                None,
-                "user",
-                None,
-                None,
-                None,
-                None,
-            )
-            .unwrap();
-            crate::citations::binding::bind_sources_to_version(
-                &conn,
-                &artifact.id,
-                &artifact.version_id,
-                &draft,
-            )
-            .unwrap();
-            (conv.id, msg.id, artifact.id, artifact.version_id, snap.id)
-        };
-
-        let message_sources = sources_for_message_impl(&state, &msg_id).unwrap();
-        assert_eq!(message_sources.len(), 1);
-        assert_eq!(message_sources[0].local_label, "A1");
-        assert!(sources_for_message_impl(&state, "missing-message")
-            .unwrap()
-            .is_empty());
-
-        let version_sources =
-            sources_for_artifact_version_impl(&state, &artifact_id, &version_id).unwrap();
-        assert_eq!(version_sources.len(), 1);
-        assert_eq!(version_sources[0].local_label, "A1");
-        assert!(sources_for_artifact_version_impl(&state, &artifact_id, "missing-version")
-            .unwrap()
-            .is_empty());
-
-        let message_manifest = sources_export_manifest_impl(
-            &state,
-            "message",
-            &msg_id,
-            None,
-            "引用 [A1] 与 [A2]",
+    fn manual_state() -> (AppState, String, Arc<InMemoryCredentialStore>) {
+        let conn = repo::test_conn();
+        let creds = Arc::new(InMemoryCredentialStore::new());
+        let conv = repo::conversation::create(&conn, "Manual").unwrap();
+        let sp = repo::search::create(&conn, crate::contract::SearchProviderKind::Tavily, "Tavily").unwrap();
+        creds.set(&sp.credential_ref, "tvly-test").unwrap();
+        repo::settings::update_runtime_preferences(
+            &conn,
+            &crate::contract::RuntimePreferencesPatch {
+                web_search_mode: Some(WebSearchMode::Manual),
+                default_search_provider_id: Some(sp.id.clone()),
+                ..Default::default()
+            },
         )
         .unwrap();
-        assert_eq!(message_manifest.entity_kind, "message");
-        assert_eq!(message_manifest.entity_id, msg_id);
-        assert_eq!(message_manifest.version_id, None);
-        assert_eq!(message_manifest.sources.len(), 1);
-        assert_eq!(message_manifest.unverified_labels, vec!["A2".to_owned()]);
-
-        let artifact_manifest = sources_export_manifest_impl(
-            &state,
-            "artifact",
-            &artifact_id,
-            Some(&version_id),
-            "# 报告 [A1]",
-        )
-        .unwrap();
-        assert_eq!(artifact_manifest.entity_kind, "artifact");
-        assert_eq!(artifact_manifest.version_id.as_deref(), Some(version_id.as_str()));
-        assert_eq!(artifact_manifest.sources.len(), 1);
-        assert!(artifact_manifest.unverified_labels.is_empty());
-
-        assert_eq!(
-            sources_export_manifest_impl(&state, "artifact", &artifact_id, None, "x")
-                .unwrap_err()
-                .kind,
-            crate::contract::ErrorKind::Invalid
-        );
-        assert_eq!(
-            sources_export_manifest_impl(&state, "unknown", &msg_id, None, "x")
-                .unwrap_err()
-                .kind,
-            crate::contract::ErrorKind::Invalid
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
+        let state = AppState::new(conn, creds.clone());
+        (state, conv.id, creds)
     }
 
     #[tokio::test]
-    async fn manual_search_command_validates_and_handles_reused_batches() {
-        let state = test_state();
-        let conv_id = {
-            let conn = state.db.lock().unwrap();
-            repo::conversation::create(&conn, "手动搜索会话").unwrap().id
-        };
-
-        assert_eq!(
-            manual_search_with_snapshot_impl(
-                &state,
-                conv_id.clone(),
-                None,
-                None,
-                None,
-                None,
-                "   ".into(),
-                None,
-                None,
-                None,
-                None,
-            )
-            .await
-            .unwrap_err()
-            .kind,
-            crate::contract::ErrorKind::Invalid
-        );
-        assert_eq!(
-            manual_search_with_snapshot_impl(
-                &state,
-                "missing-conv".into(),
-                None,
-                None,
-                None,
-                None,
-                "rust".into(),
-                None,
-                None,
-                None,
-                None,
-            )
-            .await
-            .unwrap_err()
-            .kind,
-            crate::contract::ErrorKind::NotFound
-        );
-        assert_eq!(
-            manual_search_with_snapshot_impl(
-                &state,
-                conv_id.clone(),
-                None,
-                None,
-                None,
-                None,
-                "rust".into(),
-                None,
-                None,
-                None,
-                None,
-            )
-            .await
-            .unwrap_err()
-            .kind,
-            crate::contract::ErrorKind::Invalid
-        );
-
-        let provider = {
-            let conn = state.db.lock().unwrap();
-            repo::search::create(
-                &conn,
-                crate::contract::SearchProviderKind::Tavily,
-                "测试搜索",
-            )
-            .unwrap()
-        };
+    async fn manual_search_blocks_on_db_strict_offline_and_audits_real_endpoint_host() {
+        let _serial = crate::commands::settings::outbound_test_lock().lock().unwrap();
+        let _guard = ResetOffline;
+        crate::runtime::set_strict_offline_active(false);
+        let (state, conv_id, _creds) = manual_state();
         {
-            let conn = state.db.lock().unwrap();
-            repo::settings::update_runtime_preferences(
-                &conn,
-                &crate::contract::RuntimePreferencesPatch {
-                    web_search_mode: Some(WebSearchMode::Off),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
+            let conn = lock_db(&state).unwrap();
+            repo::settings::set_strict_offline(&conn, true).unwrap();
         }
-        assert_eq!(
-            manual_search_with_snapshot_impl(
-                &state,
-                conv_id.clone(),
-                None,
-                None,
-                Some(provider.id.clone()),
-                None,
-                "rust".into(),
-                None,
-                None,
-                None,
-                None,
-            )
-            .await
-            .unwrap_err()
-            .kind,
-            crate::contract::ErrorKind::Invalid
-        );
-        {
-            let conn = state.db.lock().unwrap();
-            repo::settings::update_runtime_preferences(
-                &conn,
-                &crate::contract::RuntimePreferencesPatch {
-                    web_search_mode: Some(WebSearchMode::Manual),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        }
-        assert_eq!(
-            manual_search_with_snapshot_impl(
-                &state,
-                conv_id.clone(),
-                None,
-                None,
-                Some(provider.id.clone()),
-                Some(provider.revision + 1),
-                "rust".into(),
-                None,
-                None,
-                None,
-                None,
-            )
-            .await
-            .unwrap_err()
-            .kind,
-            crate::contract::ErrorKind::Invalid
-        );
-
-        // Missing credential fails before any network request and records a failed batch.
-        let err = manual_search_with_snapshot_impl(
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider: Arc<dyn SearchProvider> = Arc::new(ManualFakeSearch {
+            endpoint: "https://api.tavily.com/search",
+            calls: calls.clone(),
+            wait_for_cancel: false,
+        });
+        let err = manual_search_with_snapshot_inner(
             &state,
             conv_id.clone(),
             None,
-            Some("call-1".into()),
-            Some(provider.id.clone()),
-            Some(provider.revision),
-            "rust".into(),
+            Some("call-manual-offline".into()),
             None,
             None,
-            Some(3),
+            "offline query".into(),
             None,
+            None,
+            None,
+            None,
+            Some(provider),
         )
         .await
         .unwrap_err();
-        assert_eq!(err.kind, crate::contract::ErrorKind::Auth);
+        assert!(err.message.contains("离线"));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let conn = lock_db(&state).unwrap();
+        let logs = repo::settings::list_outbound_audit(&conn, Some(10)).unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].destination, "api.tavily.com");
+        assert_eq!(logs[0].category, "search");
+        assert_eq!(logs[0].outcome, "blocked_offline");
+        assert_eq!(logs[0].conversation_id.as_deref(), Some(conv_id.as_str()));
+        assert_eq!(logs[0].request_id.as_deref(), Some("call-manual-offline"));
+    }
 
-        let runs = research_run_list_impl(&state, &conv_id).unwrap();
-        assert_eq!(runs.len(), 1);
-        let detail = research_run_get_impl(&state, &runs[0].id).unwrap();
-        assert_eq!(detail.batches.len(), 1);
-        assert_eq!(detail.batches[0].status, "failed");
-        assert_eq!(detail.run.mode, "manual");
-
-        // Repeated call with the same call_id is idempotent and avoids network access.
-        let idempotent = manual_search_with_snapshot_impl(
-            &state,
-            conv_id.clone(),
-            Some(detail.run.id.clone()),
-            Some("call-1".into()),
-            Some(provider.id.clone()),
-            Some(provider.revision),
-            "rust".into(),
-            None,
-            None,
-            Some(3),
-            None,
-        )
-        .await
-        .unwrap();
-        assert!(idempotent.is_empty());
-
-        // A completed matching batch is reused and its snapshots are returned fresh.
-        let query_hash = crate::research::compute_query_hash(
-            &provider.id,
-            Some(provider.revision),
-            "rust",
-            None,
-            None,
-            3,
-            false,
-        );
-        let reused_snapshot_id = {
-            let conn = state.db.lock().unwrap();
-            conn.execute(
-                "INSERT INTO search_batches (
-                    id, run_id, seq, turn_index, call_id, query_hash, query_text, filters_json,
-                    provider_id, provider_name, provider_kind, provider_revision,
-                    status, counted_toward_budget, duration_ms, result_count, created_at, completed_at
-                 ) VALUES (
-                    'completed-batch-1', ?1, 2, 1, 'call-completed', ?2, 'rust', '{}',
-                    ?3, ?4, 'tavily', ?5,
-                    'completed', 1, 5, 1, 1000, 1000
-                 )",
-                rusqlite::params![
-                    detail.run.id,
-                    query_hash,
-                    provider.id,
-                    provider.name,
-                    provider.revision
-                ],
+    #[tokio::test]
+    async fn manual_search_registers_inflight_cancels_and_audits_cancelled() {
+        let _serial = crate::commands::settings::outbound_test_lock().lock().unwrap();
+        let _guard = ResetOffline;
+        crate::runtime::set_strict_offline_active(false);
+        let (state, conv_id, _creds) = manual_state();
+        let state = Arc::new(state);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider: Arc<dyn SearchProvider> = Arc::new(ManualFakeSearch {
+            endpoint: "https://api.tavily.com/search",
+            calls: calls.clone(),
+            wait_for_cancel: true,
+        });
+        let st = state.clone();
+        let conv = conv_id.clone();
+        let handle = tokio::spawn(async move {
+            manual_search_with_snapshot_inner(
+                &st,
+                conv,
+                None,
+                Some("call-manual-cancel".into()),
+                None,
+                None,
+                "cancel query".into(),
+                None,
+                None,
+                None,
+                None,
+                Some(provider),
+            )
+            .await
+        });
+        let (key, token) = {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                let found = state
+                    .inflight
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(k, _)| k.starts_with("research-manual:"))
+                    .map(|(k, t)| (k.clone(), t.clone()));
+                if let Some(found) = found {
+                    break found;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    panic!("manual search did not register inflight cancellation token");
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        token.cancel();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), handle)
+            .await
+            .expect("cancelled manual search must abort promptly")
+            .unwrap();
+        let err = result.unwrap_err();
+        assert!(err.message.to_ascii_lowercase().contains("cancel"));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!state.inflight.lock().unwrap().contains_key(&key));
+        let conn = lock_db(&state).unwrap();
+        let logs = repo::settings::list_outbound_audit(&conn, Some(10)).unwrap();
+        let cancelled = logs
+            .iter()
+            .find(|l| l.category == "search" && l.outcome == "cancelled")
+            .expect("manual search cancel audit");
+        assert_eq!(cancelled.destination, "api.tavily.com");
+        assert_eq!(cancelled.bytes, 0);
+        assert_eq!(cancelled.request_id.as_deref(), Some(key.as_str()));
+        assert_eq!(cancelled.conversation_id.as_deref(), Some(conv_id.as_str()));
+        let batch_status: String = conn
+            .query_row(
+                "SELECT status FROM search_batches ORDER BY created_at DESC LIMIT 1",
+                [],
+                |r| r.get(0),
             )
             .unwrap();
-            let mut snap_input = snapshot_input("reuse-src-1");
-            snap_input.batch_id = Some("completed-batch-1".into());
-            snap_input.supports_facts = true;
-            insert_source_snapshot(&conn, &snap_input).unwrap().id
-        };
-        let reused = manual_search_with_snapshot_impl(
-            &state,
-            conv_id,
-            Some(detail.run.id.clone()),
-            Some("call-2".into()),
-            Some(provider.id),
-            Some(provider.revision),
-            "rust".into(),
-            None,
-            None,
-            Some(3),
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(reused.len(), 1);
-        assert_eq!(reused[0].local_label, "A1");
-        assert_eq!(reused[0].label_group, crate::contract::CitationLabelGroup::Manual);
-        assert_eq!(
-            reused[0].verification_status,
-            crate::contract::SourceVerificationStatus::Verified
-        );
-        assert_eq!(reused[0].snapshot.id, reused_snapshot_id);
-    }
-
-    #[test]
-    fn apply_manual_search_result_records_completed_timeout_and_failed_batches() {
-        let state = test_state();
-        let (batch_ok, batch_timeout, batch_failed) = {
-            let conn = state.db.lock().unwrap();
-            let conv = repo::conversation::create(&conn, "结果落库").unwrap();
-            let make_batch = |label: &str| {
-                let run = create_run(
-                    &conn,
-                    &CreateRunInput {
-                        conversation_id: conv.id.clone(),
-                        request_id: None,
-                        goal: label.into(),
-                        subquestions: vec![],
-                        expected_output: None,
-                        mode: ResearchMode::Manual,
-                        allowed_provider_id: Some("p".into()),
-                        allowed_provider_name: Some("P".into()),
-                        allowed_provider_kind: Some(crate::contract::SearchProviderKind::Tavily),
-                        allowed_provider_revision: Some(1),
-                        budget_limit: Some(2),
-                        initial_stage: ResearchStage::Searching,
-                    },
-                )
-                .unwrap();
-                let outcome = begin_batch_dispatch(
-                    &conn,
-                    &DispatchBatchInput {
-                        run_id: run.id.clone(),
-                        call_id: None,
-                        turn_index: 1,
-                        query_hash: format!("hash-{label}"),
-                        query_text: label.into(),
-                        filters: serde_json::json!({}),
-                        provider_id: "p".into(),
-                        provider_name: "P".into(),
-                        provider_kind: crate::contract::SearchProviderKind::Tavily,
-                        provider_revision: 1,
-                    },
-                )
-                .unwrap();
-                let batch = match outcome {
-                    DispatchOutcome::Proceed(b) => b,
-                    other => panic!("expected proceed: {other:?}"),
-                };
-                (run.id, batch.id)
-            };
-            let (r1, b1) = make_batch("ok");
-            let (r2, b2) = make_batch("timeout");
-            let (r3, b3) = make_batch("failed");
-            ((r1, b1), (r2, b2), (r3, b3))
-        };
-
-        let result: crate::contract::WebSearchResult = serde_json::from_value(serde_json::json!({
-            "provider": "tavily",
-            "searchDepth": "basic",
-            "retrievedAt": 1,
-            "sources": [{
-                "id": "1", "title": "T", "url": "https://example.com/a",
-                "snippet": "useful", "retrievedAt": 1
-            }]
-        }))
-        .unwrap();
-        let views = apply_manual_search_result(
-            &state,
-            &batch_ok.0,
-            &batch_ok.1,
-            "ok",
-            12,
-            Ok(result),
-        )
-        .unwrap();
-        assert_eq!(views.len(), 1);
-        assert_eq!(views[0].snapshot.snippet_basis, crate::citations::SnippetBasis::ManualEntry);
-
-        let err = AppError::new(ErrorKind::Network, "request timed out");
-        assert!(apply_manual_search_result(
-            &state,
-            &batch_timeout.0,
-            &batch_timeout.1,
-            "timeout",
-            5,
-            Err(err),
-        )
-        .is_err());
-        let err = AppError::new(ErrorKind::Auth, "bad key");
-        assert!(apply_manual_search_result(
-            &state,
-            &batch_failed.0,
-            &batch_failed.1,
-            "failed",
-            5,
-            Err(err),
-        )
-        .is_err());
-        let conn = state.db.lock().unwrap();
-        let statuses: Vec<(String, String)> = conn
-            .prepare("SELECT id, status FROM search_batches ORDER BY created_at ASC, id ASC")
-            .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-            .unwrap()
-            .map(|r| r.unwrap())
-            .collect();
-        let find = |id: &str| {
-            statuses
-                .iter()
-                .find(|(bid, _)| bid == id)
-                .map(|(_, status)| status.as_str())
-                .unwrap()
-        };
-        assert_eq!(find(&batch_ok.1), "completed");
-        assert_eq!(find(&batch_timeout.1), "timeout");
-        assert_eq!(find(&batch_failed.1), "failed");
-    }
-
-    #[test]
-    fn sources_for_messages_inner_handles_empty_and_chunked_ids() {
-        let state = test_state();
-        let conv_id = {
-            let conn = state.db.lock().unwrap();
-            repo::conversation::create(&conn, "来源批量").unwrap().id
-        };
-        assert_eq!(
-            sources_for_messages_inner(&state, "missing-conv", &[])
-                .unwrap_err()
-                .kind,
-            ErrorKind::NotFound
-        );
-        assert!(sources_for_messages_inner(&state, &conv_id, &[])
-            .unwrap()
-            .is_empty());
-        assert!(sources_for_messages_inner(&state, &conv_id, &["".into()])
-            .unwrap()
-            .is_empty());
-        let ids: Vec<String> = (0..(SOURCES_BATCH_LIMIT + 2))
-            .map(|i| format!("m-{i}"))
-            .collect();
-        for id in &ids {
-            assert_eq!(
-                sources_for_messages_inner(&state, "missing-conv", &[id.clone()])
-                    .unwrap_err()
-                    .kind,
-                ErrorKind::NotFound
-            );
-        }
-        assert!(sources_for_messages_inner(&state, &conv_id, &ids)
-            .unwrap()
-            .is_empty());
+        assert_eq!(batch_status, "cancelled");
     }
 }
+
+

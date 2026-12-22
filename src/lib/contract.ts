@@ -245,6 +245,8 @@ export interface RuntimePreferences {
   globalInstructions: string
   contextBudgetTokens: number | null
   defaultModelId: string | null
+  manualModelId?: string | null
+  strictOffline?: boolean
   toolsEnabled: boolean
   allowedTools: string[]
   artifactEnabled: boolean
@@ -262,6 +264,9 @@ export interface RuntimePreferencesPatch {
   clearContextBudget?: boolean
   defaultModelId?: string | null
   clearDefaultModel?: boolean
+  manualModelId?: string | null
+  clearManualModel?: boolean
+  strictOffline?: boolean
   toolsEnabled?: boolean
   allowedTools?: string[]
   artifactEnabled?: boolean
@@ -272,6 +277,17 @@ export interface RuntimePreferencesPatch {
   clearDefaultSearchProvider?: boolean
   reasoningSummaryMode?: ReasoningSummaryMode
   styleProfile?: StyleProfile
+}
+
+export interface OutboundAuditEntry {
+  id: string
+  timestamp: number
+  destination: string
+  category: string
+  bytes: number
+  outcome: string
+  conversationId?: string | null
+  requestId?: string | null
 }
 
 export interface Conversation {
@@ -287,8 +303,122 @@ export interface Conversation {
   webSearchEnabled: boolean
   archived: boolean
   archivedAt: number | null
+  tags?: string[]
+  deletedAt?: number | null
+  originalProjectId?: string | null
+  ephemeral?: boolean
   createdAt: number
   updatedAt: number
+}
+
+export interface ShortcutBinding {
+  commandId: string
+  scope: string
+  chord: string
+  conflictWith?: string | null
+}
+
+export interface SmartFilter {
+  id: string
+  name: string
+  projectId?: string | null
+  filterAst: Record<string, unknown>
+  createdAt: number
+  updatedAt: number
+}
+
+export interface ConversationBatchInput {
+  ids: string[]
+  action: 'archive' | 'unarchive' | 'move' | 'tag' | 'untag' | 'export' | string
+  target?: string | null
+  requestId: string
+}
+
+export interface ConversationBatchItemResult {
+  id: string
+  ok: boolean
+  error?: string | null
+}
+
+export interface ConversationBatchResult {
+  requestId: string
+  idempotentReplay: boolean
+  itemResults: ConversationBatchItemResult[]
+}
+
+export interface ConversationPurgeInput {
+  conversationId: string
+  purgeConfirmed: boolean
+}
+
+export interface WindowBounds {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export interface WindowWorkspaceState {
+  windowId: string
+  viewMode: 'normal' | 'focus' | 'fullscreen' | 'detached' | string
+  bounds: WindowBounds
+  conversationId?: string | null
+  revision: number
+}
+
+export interface GlobalShortcutConfig {
+  enabled: boolean
+  chord: string
+  registered: boolean
+  lastError?: string | null
+}
+
+export interface CaptureRegion {
+  x: number
+  y: number
+  width: number
+  height: number
+  displayId?: string | null
+}
+
+export interface ScreenCaptureRequest {
+  region: CaptureRegion
+  includeCursor?: boolean
+  pngBase64?: string | null
+}
+
+export interface ScreenCaptureStageResult {
+  tempId: string
+  previewBase64: string
+  width: number
+  height: number
+  sha256: string
+}
+
+export interface CaptureStroke {
+  points: Array<[number, number]>
+  color: string
+  width: number
+}
+
+export interface CaptureRedaction {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export interface ScreenCaptureAnnotation {
+  tempId: string
+  strokes: CaptureStroke[]
+  redactions: CaptureRedaction[]
+}
+
+export interface ScreenCaptureCommitResult {
+  attachmentId: string
+  sha256: string
+  width: number
+  height: number
 }
 
 export interface AgentConfig {
@@ -402,7 +532,17 @@ export interface WebSearchResult {
   unsupportedFilters?: string[]
 }
 
-export type ArtifactType = 'markdown' | 'code' | 'html' | 'svg' | 'chart' | 'composition'
+export type ArtifactType =
+  | 'markdown'
+  | 'code'
+  | 'html'
+  | 'svg'
+  | 'chart'
+  | 'composition'
+  | 'image'
+  | 'sheet'
+  | 'slides'
+  | `custom:${string}`
 
 export interface ArtifactSummary {
   id: string
@@ -451,7 +591,36 @@ export interface ArtifactVersion {
   changeSummary: string | null
   revertedFromVersionId: string | null
   sha256: string
+  label?: string | null
+  milestone?: boolean
+  branchId?: string | null
   createdAt: number
+}
+
+export interface ArtifactPreviewViewport {
+  paneId: string
+  width: number
+  height: number
+  rotated?: boolean
+  theme: 'light' | 'dark' | 'system' | string
+}
+
+export interface OverflowRect {
+  selector: string
+  left: number
+  right: number
+  top: number
+  height: number
+  overflowPx: number
+}
+
+export interface HtmlCaptureMetrics {
+  viewportWidth: number
+  viewportHeight: number
+  fullHeight: number
+  requiresTiling: boolean
+  tileCount: number
+  overflowRects: OverflowRect[]
 }
 
 export interface ActiveArtifactContext {
@@ -511,7 +680,127 @@ export interface Message {
   attachments?: MessageAssetSummary[]
   projectInstructionRevisionId?: string | null
   projectInstructionRevision?: number | null
+  favorite?: boolean
+  parentMessageId?: string | null
+  variantId?: string | null
   createdAt: number
+}
+
+export interface ArtifactTabLayout {
+  conversationId: string
+  tabIds: string[]
+  pinned: string[]
+  split: boolean
+  activeId?: string | null
+  expanded?: boolean
+}
+
+export type MentionKind =
+  | 'artifactVersion'
+  | 'file'
+  | 'conversation'
+  | 'project'
+  | 'message'
+  | 'source'
+  | 'memory'
+
+export interface MentionReference {
+  kind: MentionKind
+  id: string
+  versionId?: string | null
+  scope: string
+  excerptHash: string
+  label?: string
+  valid?: boolean
+  error?: string | null
+}
+
+export interface ProjectBrandProfile {
+  projectId: string
+  palette: Record<string, unknown>
+  fontRefs: string[]
+  assetIds: string[]
+  missingFonts?: string[]
+  updatedAt: number
+}
+
+export interface ProjectBrandDiffPreview {
+  projectId: string
+  changes: string[]
+  fontFallbacks: string[]
+}
+
+export interface TemplateParamDef {
+  key: string
+  label: string
+  kind: string
+  required?: boolean
+  defaultValue?: string | null
+}
+
+export interface LocalTemplate {
+  id: string
+  name: string
+  schemaVersion: number
+  artifactType: string
+  content: string
+  params: TemplateParamDef[]
+  defaults: Record<string, string>
+  assetHashes: string[]
+  createdAt: number
+  updatedAt: number
+}
+
+export interface TemplateSaveInput {
+  id?: string | null
+  name: string
+  artifactType: string
+  content: string
+  params?: TemplateParamDef[]
+  defaults?: Record<string, string>
+  assetHashes?: string[]
+}
+
+export interface TemplateRenderResult {
+  content: string
+  artifactType: string
+  escapedParams: Record<string, string>
+}
+
+export interface ContextItemPolicy {
+  itemId: string
+  itemKind: string
+  pinned: boolean
+  excluded: boolean
+  tokenEstimate: number
+}
+
+export interface ContextPlan {
+  conversationId: string
+  budgetTokens: number
+  tokenEstimate: number
+  pinned: string[]
+  excluded: string[]
+  summaryRevision: number
+  summaryText: string
+  blockedReason?: string | null
+  items: ContextItemPolicy[]
+}
+
+export interface RedactedRequestPreview {
+  requestId: string
+  conversationId: string
+  ephemeral: boolean
+  modelId: string
+  redactedPreview: Record<string, unknown>
+  redactedSegments: number
+  estimatedBytes: number
+  /** Context-plan/budget block reason mirrored from the real send gate, when applicable. */
+  blockedReason?: string | null
+  /** Effective context budget used for trimming, when the backend reports it. */
+  budgetTokens?: number | null
+  /** Whether context trimming was applied to produce this preview. */
+  trimmed?: boolean
 }
 
 export interface MessageCursor {
@@ -924,12 +1213,53 @@ export interface ArtifactDiff {
   toTitle: string
   lines: ArtifactDiffLine[]
   nodes: ArtifactNodeDiff[]
+  summaryItems?: string[]
   identical: boolean
   fromContent: string
   toContent: string
 }
 
-export type ArtifactExportMode = 'raw' | 'safeStatic' | 'png' | 'pdf'
+export interface ArtifactMultiCompareResult {
+  artifactId: string
+  baseVersionId: string
+  compareIds: string[]
+  diffs: ArtifactDiff[]
+}
+
+export type ArtifactExportMode = 'raw' | 'safeStatic' | 'png' | 'pdf' | 'zip' | 'pptx'
+
+export interface ExportRiskItem {
+  kind: string
+  detail: string
+  severity: string
+}
+
+export interface ArtifactExportPreview {
+  artifactId: string
+  versionId: string
+  mode: ArtifactExportMode
+  pageBreaks: number[]
+  pageCount: number
+  manifest: ExportRiskItem[]
+  digest: string
+  hasInlineScripts: boolean
+  missingImages: string[]
+  externalLinks: string[]
+}
+
+export interface OfflineZipEntry {
+  relativePath: string
+  sha256: string
+  bytes: number
+  sourceRef?: string | null
+}
+
+export interface OfflineZipManifest {
+  writtenPath: string
+  entries: OfflineZipEntry[]
+  blocked: string[]
+  sha256: string
+}
 
 export type ArtifactExportSourcesFormat = 'none' | 'markdown' | 'json'
 
@@ -943,7 +1273,11 @@ export interface ArtifactExportInput {
   sourcesFormat?: ArtifactExportSourcesFormat
   acknowledgeRawUntrusted?: boolean
   pngBase64?: string | null
+  pngTilesBase64?: string[]
   pdfHtml?: string | null
+  previewDigest?: string | null
+  previewPageBreaks?: number[]
+  knownLocalPaths?: string[]
 }
 
 export interface ArtifactExportResult {
@@ -1635,6 +1969,10 @@ export interface TaskProgressStep {
   detail?: string | null
   toolCallId?: string | null
   sideEffectCommitted?: boolean
+  revision?: number
+  checkpoint?: string | null
+  attempt?: number
+  outputVersionId?: string | null
   updatedAt: number
 }
 
@@ -1655,6 +1993,550 @@ export interface ConversationTask {
 export interface TaskResumeContext {
   task: ConversationTask
   resumePrompt: string
+}
+
+// ---------------------------------------------------------------- Visual Editing (C01-C04)
+
+export interface CompositionVisualPatch {
+  nodeIds: string[]
+  stylePatch?: Record<string, unknown> | null
+  text?: string | null
+  assetId?: string | null
+}
+
+export interface VisualNodeRect {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export interface VisualNodeOperation {
+  op: 'move' | 'resize' | 'duplicate' | 'delete' | 'lock' | 'unlock'
+  nodeId: string
+  parentId?: string | null
+  index?: number | null
+  rect?: VisualNodeRect | null
+  locked?: boolean | null
+}
+
+export interface AnnotationRegion {
+  x: number
+  y: number
+  width: number
+  height: number
+  label?: string | null
+}
+
+export interface RegionAnnotationDraft {
+  region: AnnotationRegion
+  note: string
+  proposedFragment?: string | null
+}
+
+export interface ArtifactRegionAnnotation {
+  id: string
+  artifactId: string
+  baseVersionId: string
+  region: AnnotationRegion
+  note: string
+  proposalId?: string | null
+  status: string
+}
+
+export interface ProposalDecisionEntry {
+  proposalId: string
+  decision: 'accept' | 'reject' | 'keep'
+}
+
+export interface ArtifactProposalBatchDecisionInput {
+  conversationId: string
+  artifactId: string
+  baseVersionId: string
+  proposalIds: string[]
+  decisions: ProposalDecisionEntry[]
+}
+
+export interface ArtifactProposalBatchDecisionResult {
+  appliedVersionId?: string | null
+  acceptedIds: string[]
+  rejectedIds: string[]
+  keptIds: string[]
+}
+
+export interface SourceByteRange {
+  start: number
+  end: number
+}
+
+export interface IsolatedNodeSelection {
+  tag: string
+  idAttr?: string | null
+  sourceRange: SourceByteRange
+  nodeFingerprint: string
+  dynamicReadonly: boolean
+  textPreview: string
+}
+
+export interface IsolatedEditOp {
+  op: 'setText' | 'setAttr'
+  text?: string | null
+  attrName?: string | null
+  attrValue?: string | null
+}
+
+export interface IsolatedVisualEditInput {
+  conversationId: string
+  artifactId: string
+  baseVersionId: string
+  sourceRange: SourceByteRange
+  nodeFingerprint: string
+  nonce: string
+  operations: IsolatedEditOp[]
+}
+
+// ---------------------------------------------------------------- Agent Routing, Parallel Compare & Evidence (D01-D05)
+
+export interface TaskRoutingRule {
+  taskKind: string
+  primaryId?: string | null
+  allowedFallbacks: string[]
+  consent: boolean
+  updatedAt?: number
+}
+
+export interface RoutingFallbackDecision {
+  selectedModelId?: string | null
+  switched: boolean
+  reason: string
+  requiresReauth: boolean
+}
+
+export interface ParallelCompareBranch {
+  runId: string
+  modelId: string
+  status: 'running' | 'done' | 'failed' | 'cancelled'
+  content?: string | null
+  usageTokens: number
+  error?: string | null
+}
+
+export interface ParallelCompareRun {
+  id: string
+  conversationId: string
+  runIds: string[]
+  budget: number
+  reserved: number
+  usage: number
+  synthesisId?: string | null
+  status: 'running' | 'awaiting_synthesis' | 'completed' | 'cancelled' | 'failed'
+  branches: ParallelCompareBranch[]
+  createdAt: number
+  updatedAt: number
+}
+
+export interface EvidenceLocateScope {
+  conversationId?: string | null
+  projectId?: string | null
+  bindingId?: string | null
+  messageId?: string | null
+  artifactId?: string | null
+  versionId?: string | null
+}
+
+export interface EvidenceRange {
+  start: number
+  end: number
+  quote: string
+}
+
+export interface ClaimVerifyInput {
+  claimId: string
+  claimText: string
+  snapshotIds: string[]
+  maxAgeDays?: number | null
+}
+
+export interface EvidenceSnapshotRef {
+  snapshotId: string
+  bindingId?: string | null
+  range?: EvidenceRange | null
+  fetchedAt?: number | null
+  publishedAt?: string | null
+  supportsClaim: boolean
+}
+
+export interface EvidenceClaimCheck {
+  claimId: string
+  snapshotId?: string | null
+  bindingId?: string | null
+  range?: EvidenceRange | null
+  fetchedAt?: number | null
+  publishedAt?: string | null
+  verdict: 'verified' | 'conflicting' | 'stale' | 'unverified'
+  detail: string
+  snapshotRefs?: EvidenceSnapshotRef[]
+}
+
+export interface SourceRefreshDiffLine {
+  kind: 'added' | 'removed' | 'context'
+  text: string
+}
+
+export interface SourceRefreshPreview {
+  id: string
+  oldSnapshotId: string
+  newHash: string
+  diff: SourceRefreshDiffLine[]
+  bindingId: string
+  changed: boolean
+  offlineFallback: boolean
+  confirmed: boolean
+}
+
+// ---------------------------------------------------------------- New Artifacts: Image, Sheet, Chart Binding, Slides & PPTX (E01-E06)
+
+export interface ImageGenerateInput {
+  conversationId: string
+  prompt: string
+  referenceIds: string[]
+  count: number
+  seed?: number | null
+  modelId: string
+  consentGranted?: boolean
+}
+
+export interface ImageCandidate {
+  id: string
+  index: number
+  status: 'ready' | 'failed'
+  seed: number
+  pngBase64?: string | null
+  width?: number | null
+  height?: number | null
+  error?: string | null
+}
+
+export interface ImageGenerateResult {
+  candidates: ImageCandidate[]
+  partialFailure: boolean
+}
+
+export interface ImageCropRect {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export interface ImagePadding {
+  top: number
+  right: number
+  bottom: number
+  left: number
+}
+
+export interface ImageCapabilities {
+  inpaint: boolean
+  outpaint: boolean
+  crop: boolean
+  upscale: boolean
+  matting: boolean
+}
+
+export interface ImageEditInput {
+  conversationId: string
+  artifactId: string
+  versionId: string
+  maskId?: string | null
+  crop?: ImageCropRect | null
+  padding?: ImagePadding | null
+  scale?: number | null
+  alpha?: boolean | null
+  params: Record<string, unknown>
+}
+
+export interface SheetTabSpec {
+  name: string
+  columnTypes: string[]
+  cells: string[][]
+}
+
+export interface SheetWorkbookSpec {
+  sheets: SheetTabSpec[]
+  columnTypes: string[]
+  cells: string[][]
+  warnings?: string[]
+}
+
+export interface SheetFilterRule {
+  column: number
+  op: 'eq' | 'neq' | 'contains' | 'gt' | 'gte'
+  value: string
+}
+
+export interface SheetPivotSpec {
+  groupBy: number
+  valueColumn: number
+  agg: 'sum' | 'avg' | 'count'
+}
+
+export interface SheetQueryInput {
+  sheetName?: string | null
+  filters: SheetFilterRule[]
+  pivot?: SheetPivotSpec | null
+}
+
+export interface SheetPivotRow {
+  groupKey: string
+  value: number
+  count: number
+}
+
+export interface SheetQueryResult {
+  filteredRows: string[][]
+  pivotRows: SheetPivotRow[]
+  total: number
+}
+
+export interface ChartDataBinding {
+  id: string
+  artifactId: string
+  datasetArtifactId?: string | null
+  datasetVersion: string
+  range: string
+  scriptHash: string
+  seriesMap: Record<string, unknown>
+  stale: boolean
+  updatedAt: number
+}
+
+export interface SlideShapeSpec {
+  id: string
+  kind: string
+  x: number
+  y: number
+  width: number
+  height: number
+  text?: string | null
+  rasterized?: boolean
+}
+
+export interface SlidePageSpec {
+  id: string
+  title: string
+  shapes: SlideShapeSpec[]
+  notes: string
+  script: string
+  slideRevision: number
+  contentHash?: string
+}
+
+export interface SlideDeckSpec {
+  slideIds: string[]
+  theme: string
+  pages: SlidePageSpec[]
+}
+
+export interface SlidesExportOptions {
+  pageSize: '16:9' | '4:3'
+  shapes: SlideShapeSpec[]
+  notesMode: 'speaker' | 'none'
+  fontMap: Record<string, string>
+}
+
+// ---------------------------------------------------------------- Project Platform, Transfer, Custom Types & Opt-in Sync (F01-F08)
+
+export interface BoardTransform {
+  x: number
+  y: number
+  scale: number
+}
+
+export interface BoardNode {
+  id: string
+  kind: 'note' | 'asset' | 'artifact'
+  label: string
+  x: number
+  y: number
+  width: number
+  height: number
+  refId?: string | null
+}
+
+export interface BoardEdge {
+  id: string
+  fromId: string
+  toId: string
+  label?: string | null
+}
+
+export interface ProjectBoardState {
+  projectId: string
+  nodes: BoardNode[]
+  edges: BoardEdge[]
+  transform: BoardTransform
+  updatedAt?: number
+}
+
+export interface ProjectBoardSelectionPayload {
+  projectId: string
+  selection: string[]
+  previewItems: BoardNode[]
+  consentRequired: boolean
+}
+
+export interface DependencyImpactPreview {
+  fromVersion: string
+  toVersion: string
+  affectedIds: string[]
+  cycleDetected: boolean
+  warnings?: string[]
+}
+
+export interface DependencyUpdateInput {
+  artifactId: string
+  fromVersion: string
+  toVersion: string
+  updateSet: string[]
+}
+
+export interface DependencyUpdateResult {
+  updatedIds: string[]
+  staleIds: string[]
+  preservedOldPointers: string[]
+}
+
+export interface WorkflowParamDef {
+  key: string
+  label: string
+  required: boolean
+  defaultValue?: string | null
+}
+
+export interface WorkflowStepDef {
+  id: string
+  title: string
+  toolName?: string | null
+}
+
+export interface ProjectWorkflow {
+  id: string
+  projectId?: string | null
+  name: string
+  steps: WorkflowStepDef[]
+  params: WorkflowParamDef[]
+  createdAt: number
+  updatedAt: number
+}
+
+export interface WorkflowRunInput {
+  workflowId: string
+  inputRefs: string[]
+  paramValues: Record<string, string>
+  toolAuthorized: boolean
+  maxStepsBeforeCheckpoint?: number | null
+}
+
+export interface WorkflowRunState {
+  runId: string
+  workflowId: string
+  status: string
+  completedStepIds: string[]
+  checkpoint?: string | null
+  outputs: Record<string, unknown>
+}
+
+export interface StorageBlobEntry {
+  hash: string
+  refCount: number
+  bytes: number
+  projectIds: string[]
+}
+
+export interface BackupRetentionPolicy {
+  retention: number
+  keepLatest: boolean
+}
+
+export interface StorageCleanupPreview {
+  previewId: string
+  reclaimableBytes: number
+  quarantinedHashes: string[]
+  committed: boolean
+}
+
+export interface ProjectTransferManifest {
+  schemaVersion: number
+  projectId: string
+  projectName: string
+  checksums: Record<string, string>
+  counts: Record<string, number>
+  excludedCategories: string[]
+}
+
+export interface ProjectTransferImportResult {
+  manifest: ProjectTransferManifest
+  idMap: Record<string, string>
+  importedProjectId: string
+  remappedForCollision: boolean
+}
+
+export interface CustomArtifactTypeDefinition {
+  typeKey: string
+  schemaVersion: number
+  renderer: Record<string, unknown>
+  exportModes: string[]
+  active?: boolean
+}
+
+export interface SyncConfig {
+  enabled: boolean
+  endpoint?: string | null
+  projectIds: string[]
+  pairedDeviceId?: string | null
+  /** Persisted per-project sync scopes (versions/assets/board) so reopening settings restores them. */
+  projectScopes?: SyncProjectScopeInput[]
+}
+
+export interface SyncProjectScopeInput {
+  projectId: string
+  selectedVersionIds: string[]
+  includeAssets: boolean
+  includeBoard: boolean
+}
+
+export interface SyncScopePreview {
+  projectId: string
+  includedVersions: string[]
+  includedAssets: string[]
+  includedBoard: boolean
+  excludedCategories: string[]
+  missingDependencies: string[]
+}
+
+export interface SyncConflictEntry {
+  objectId: string
+  localVersion: string
+  remoteVersion: string
+  keptBoth: boolean
+}
+
+export interface SyncTombstone {
+  id: string
+  projectId: string
+  objectId: string
+  deletedAt: number
+  remoteConfirmed: boolean
+  receiptId?: string | null
+}
+
+export interface SyncState {
+  cursor: string
+  tombstones: SyncTombstone[]
+  conflicts: SyncConflictEntry[]
+  pausedOffline: boolean
+  syncedObjects: number
 }
 
 export function isAppError(e: unknown): e is AppError {

@@ -41,7 +41,7 @@ import type {
   ProjectSummary,
   StyleConfig,
 } from '@/lib/contract'
-import { useStore } from '@/state/store'
+import { createConversation, useStore } from '@/state/store'
 import {
   BUILTIN_STYLE_PRESETS,
   DEFAULT_STYLE_CONFIG,
@@ -75,8 +75,28 @@ import {
   validateAttachmentBatch,
 } from '@/features/attachments/attachment-helpers'
 import { ProjectAssetList } from '@/features/attachments'
+import { ProjectBoardView } from './board'
+import { ProjectBrandPanel } from './brand'
+import { ProjectWorkflowPanel } from './workflow'
+import {
+  DependencyImpactPanel,
+  resolveImpactVersionPair,
+  type ImpactVersionOption,
+} from './impact'
+import { ProjectTransferPanel } from './transfer'
+import { createBoardSelectionConversation } from './project-conversation'
+import type { DependencyImpactPreview } from '@/lib/contract'
 
-type ProjectTab = 'conversations' | 'artifacts' | 'assets' | 'instructions'
+type ProjectTab =
+  | 'conversations'
+  | 'artifacts'
+  | 'assets'
+  | 'instructions'
+  | 'board'
+  | 'brand'
+  | 'workflow'
+  | 'impact'
+  | 'transfer'
 
 export interface ProjectsViewProps {
   allConversations: Conversation[]
@@ -129,9 +149,110 @@ export function ProjectsView({
   const [moreMenuOpen, setMoreMenuOpen] = useState(false)
   const [cardMenuProjectId, setCardMenuProjectId] = useState<string | null>(null)
   const [importingAsset, setImportingAsset] = useState(false)
+  const [impactArtifactId, setImpactArtifactId] = useState<string>('')
+  const [impactPreview, setImpactPreview] = useState<DependencyImpactPreview | null>(null)
+  const [impactVersions, setImpactVersions] = useState<ImpactVersionOption[]>([])
+  const [impactFromVersion, setImpactFromVersion] = useState('')
+  const [impactToVersion, setImpactToVersion] = useState('')
+  const [impactLoadingVersions, setImpactLoadingVersions] = useState(false)
+  const [impactBusy, setImpactBusy] = useState(false)
+  const impactSeqRef = useRef(0)
+  const detailProjectIdRef = useRef<string | null>(null)
+  detailProjectIdRef.current = detail?.project.id ?? null
+  const detailArtifactsRef = useRef<ProjectDetail['artifacts']>([])
+  detailArtifactsRef.current = detail?.artifacts ?? []
   const assetInputRef = useRef<HTMLInputElement | null>(null)
   const moreMenuRef = useRef<HTMLDivElement | null>(null)
   const activeCardMenuRef = useRef<HTMLDivElement | null>(null)
+
+  // Project switch invalidates any in-flight impact analysis and clears previous selections.
+  useEffect(() => {
+    impactSeqRef.current += 1
+    setImpactArtifactId('')
+    setImpactPreview(null)
+    setImpactVersions([])
+    setImpactFromVersion('')
+    setImpactToVersion('')
+    setImpactLoadingVersions(false)
+    setImpactBusy(false)
+  }, [detail?.project.id])
+
+  const loadImpactVersions = async (artifactId: string, projectId: string | null) => {
+    const seq = ++impactSeqRef.current
+    setImpactArtifactId(artifactId)
+    setImpactPreview(null)
+    setImpactVersions([])
+    setImpactFromVersion('')
+    setImpactToVersion('')
+    if (!artifactId) {
+      setImpactLoadingVersions(false)
+      return
+    }
+    setImpactLoadingVersions(true)
+    try {
+      const history = await api.artifactHistory(artifactId)
+      if (seq !== impactSeqRef.current || detailProjectIdRef.current !== projectId) return
+      const currentVersionId =
+        detailArtifactsRef.current.find((item) => item.artifactId === artifactId)?.currentVersionId ?? null
+      const pair = resolveImpactVersionPair(
+        history.map((version) => ({ id: version.id, versionNumber: version.versionNumber })),
+        currentVersionId,
+      )
+      setImpactVersions(pair.versions)
+      setImpactFromVersion(pair.fromVersion)
+      setImpactToVersion(pair.toVersion)
+    } catch (err) {
+      if (seq === impactSeqRef.current && detailProjectIdRef.current === projectId) {
+        setError(err instanceof Error ? err.message : '加载作品版本历史失败')
+      }
+    } finally {
+      if (seq === impactSeqRef.current) setImpactLoadingVersions(false)
+    }
+  }
+
+  const handleAnalyzeImpact = async () => {
+    if (impactBusy) return
+    const projectId = detail?.project.id ?? null
+    const artifacts = detailArtifactsRef.current
+    const chosen =
+      artifacts.find((a) => a.artifactId === impactArtifactId) ?? artifacts[0]
+    if (!chosen) return
+    if (!impactFromVersion || !impactToVersion) {
+      setError('请先选择真实的起始版本与目标版本后再分析依赖影响')
+      return
+    }
+    if (impactFromVersion === impactToVersion) {
+      setError('起始版本与目标版本不能相同，请选择两个不同版本')
+      return
+    }
+    const seq = ++impactSeqRef.current
+    setImpactBusy(true)
+    setError(null)
+    try {
+      const preview = await api.artifactDependencyImpact(
+        chosen.artifactId,
+        impactFromVersion,
+        impactToVersion,
+      )
+      if (seq !== impactSeqRef.current || detailProjectIdRef.current !== projectId) return
+      setImpactPreview(preview)
+    } catch (err) {
+      if (seq === impactSeqRef.current && detailProjectIdRef.current === projectId) {
+        setError(err instanceof Error ? err.message : '分析依赖影响失败')
+      }
+    } finally {
+      if (seq === impactSeqRef.current) setImpactBusy(false)
+    }
+  }
+
+  useEffect(() => {
+    if (tab !== 'impact') return
+    const artifacts = detailArtifactsRef.current
+    if (artifacts.length === 0) return
+    if (impactArtifactId && artifacts.some((item) => item.artifactId === impactArtifactId)) return
+    const first = artifacts[0]
+    if (first) void loadImpactVersions(first.artifactId, detail?.project.id ?? null)
+  }, [tab, detail?.project.id, detail?.artifacts.length, impactArtifactId])
 
   useEffect(() => {
     if (!moreMenuOpen) return
@@ -523,8 +644,13 @@ export function ProjectsView({
     setCreatingConversation(true)
     setError(null)
     try {
-      const conv = await api.conversationCreate(undefined, detail.project.id)
-      onProjectsChanged?.()
+      // F01: create through the store so the sidebar and project lists include the new conversation.
+      const conv = await createConversation(undefined, detail.project.id)
+      if (!conv) {
+        setError('新建会话失败。')
+        return
+      }
+      await refreshAll(detail.project.id)
       onOpenConversation(conv.id)
     } catch (err) {
       setError(err instanceof Error ? err.message : '新建会话失败。')
@@ -970,7 +1096,7 @@ export function ProjectsView({
                   <div
                     role="tablist"
                     aria-label="项目内容视图"
-                    className="-mb-px flex items-center gap-5"
+                    className="-mb-px flex flex-wrap items-center gap-4"
                   >
                     {(
                       [
@@ -978,6 +1104,11 @@ export function ProjectsView({
                         { value: 'artifacts', label: '作品' },
                         { value: 'assets', label: '资料' },
                         { value: 'instructions', label: '指令与风格' },
+                        { value: 'board', label: '自由画布' },
+                        { value: 'brand', label: '品牌规范' },
+                        { value: 'workflow', label: '流程' },
+                        { value: 'impact', label: '依赖影响' },
+                        { value: 'transfer', label: '迁移导出' },
                       ] as const
                     ).map((item) => {
                       const selected = tab === item.value
@@ -1393,6 +1524,157 @@ export function ProjectsView({
                             )}
                           </div>
                         </div>
+                      )}
+
+                      {tab === 'board' && (
+                        <ProjectBoardView
+                          key={detail.project.id}
+                          projectId={detail.project.id}
+                          onSendSelectionToAi={(payload) => {
+                            const projectId = detail.project.id
+                            const projectName = detail.project.name
+                            void (async () => {
+                              try {
+                                const result = await createBoardSelectionConversation({
+                                  projectId,
+                                  projectName,
+                                  items: payload.previewItems,
+                                })
+                                if (!result) {
+                                  setStatusNote('交 AI 创建会话失败')
+                                  return
+                                }
+                                const selectedSummary = payload.previewItems
+                                  .map((it) => `- [${it.kind}] ${it.label} (${it.id})`)
+                                  .join('\n')
+                                setStatusNote(
+                                  `已将获准框选的 ${payload.previewItems.length} 项画布元素写入项目会话「${result.conversation.title}」草稿：\n${selectedSummary}`,
+                                )
+                                await refreshAll(projectId)
+                                onOpenConversation(result.conversation.id)
+                              } catch (e) {
+                                setStatusNote(e instanceof Error ? e.message : '交 AI 创建会话失败')
+                              }
+                            })()
+                          }}
+                        />
+                      )}
+
+                      {tab === 'brand' && (
+                        <ProjectBrandPanel
+                          key={detail.project.id}
+                          projectId={detail.project.id}
+                          projectName={detail.project.name}
+                        />
+                      )}
+
+                      {tab === 'workflow' && (
+                        <ProjectWorkflowPanel
+                          key={detail.project.id}
+                          projectId={detail.project.id}
+                          conversationId={detail.conversations[0]?.id ?? null}
+                        />
+                      )}
+
+                      {tab === 'impact' && (
+                        <div className="flex flex-col gap-3">
+                          <div className="flex flex-wrap items-center gap-2 text-xs">
+                            <select
+                              aria-label="选择要分析依赖影响的作品"
+                              value={impactArtifactId || detail.artifacts[0]?.artifactId || ''}
+                              onChange={(e) =>
+                                void loadImpactVersions(e.target.value, detail.project.id)
+                              }
+                              className="rounded-control border border-border bg-surface px-2.5 py-1.5 text-foreground"
+                            >
+                              {detail.artifacts.length === 0 ? (
+                                <option value="">当前项目暂无作品</option>
+                              ) : (
+                                detail.artifacts.map((art) => (
+                                  <option key={art.artifactId} value={art.artifactId}>
+                                    {art.title}
+                                  </option>
+                                ))
+                              )}
+                            </select>
+                            <select
+                              aria-label="选择起始版本"
+                              value={impactFromVersion}
+                              disabled={impactLoadingVersions || impactVersions.length === 0}
+                              onChange={(e) => {
+                                setImpactFromVersion(e.target.value)
+                                setImpactPreview(null)
+                              }}
+                              className="rounded-control border border-border bg-surface px-2 py-1.5 text-foreground"
+                            >
+                              {impactVersions.length === 0 ? (
+                                <option value="">{impactLoadingVersions ? '加载版本中…' : '暂无版本'}</option>
+                              ) : (
+                                impactVersions.map((version) => (
+                                  <option key={`from-${version.id}`} value={version.id}>
+                                    v{version.versionNumber} ({version.id.slice(0, 8)})
+                                  </option>
+                                ))
+                              )}
+                            </select>
+                            <span className="text-muted-foreground">→</span>
+                            <select
+                              aria-label="选择目标版本"
+                              value={impactToVersion}
+                              disabled={impactLoadingVersions || impactVersions.length === 0}
+                              onChange={(e) => {
+                                setImpactToVersion(e.target.value)
+                                setImpactPreview(null)
+                              }}
+                              className="rounded-control border border-border bg-surface px-2 py-1.5 text-foreground"
+                            >
+                              {impactVersions.length === 0 ? (
+                                <option value="">{impactLoadingVersions ? '加载版本中…' : '暂无版本'}</option>
+                              ) : (
+                                impactVersions.map((version) => (
+                                  <option key={`to-${version.id}`} value={version.id}>
+                                    v{version.versionNumber} ({version.id.slice(0, 8)})
+                                  </option>
+                                ))
+                              )}
+                            </select>
+                            <button
+                              type="button"
+                              disabled={
+                                detail.artifacts.length === 0 ||
+                                impactBusy ||
+                                impactLoadingVersions ||
+                                !impactFromVersion ||
+                                !impactToVersion ||
+                                impactFromVersion === impactToVersion
+                              }
+                              onClick={() => void handleAnalyzeImpact()}
+                              className={buttonClass('primary', 'sm')}
+                            >
+                              {impactBusy ? '分析中…' : '分析依赖影响'}
+                            </button>
+                          </div>
+                          {impactVersions.length < 2 && !impactLoadingVersions && impactArtifactId && (
+                            <p className="m-0 text-xs text-muted-foreground">
+                              该作品仅有一个版本，无法选择不同的起始/目标版本进行影响分析。
+                            </p>
+                          )}
+                          {impactPreview ? (
+                            <DependencyImpactPanel
+                              key={`${detail.project.id}:${impactArtifactId}:${impactPreview.fromVersion}:${impactPreview.toVersion}`}
+                              artifactId={impactArtifactId || detail.artifacts[0]?.artifactId || ''}
+                              preview={impactPreview}
+                            />
+                          ) : (
+                            <p className="m-0 text-xs text-muted-foreground">
+                              选择作品与真实版本范围后点击「分析依赖影响」，可预览下游受影响范围并按需勾选更新。
+                            </p>
+                          )}
+                        </div>
+                      )}
+
+                      {tab === 'transfer' && (
+                        <ProjectTransferPanel projectId={detail.project.id} />
                       )}
                     </motion.div>
                   </AnimatePresence>

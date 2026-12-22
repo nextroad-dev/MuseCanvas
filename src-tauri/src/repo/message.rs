@@ -3,7 +3,7 @@
 use super::{expect_affected, json_col, map_constraint, new_id, now_ms, text_enum_col};
 use crate::contract::{
     AppError, AppResult, AttachedSearchSource, Message, MessageBlock, MessageCursor, MessagePage,
-    MessageRole, MessageStatus, ToolCallSummary, Usage,
+    MessageRole, MessageStatus, SmartFilter, ToolCallSummary, Usage,
 };
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
@@ -11,10 +11,11 @@ pub const DEFAULT_MESSAGE_PAGE_LIMIT: usize = 100;
 pub const MAX_MESSAGE_PAGE_LIMIT: usize = 500;
 
 const COLS: &str =
-    "id, conversation_id, role, content, reasoning_content, status, model_id, usage, error, tool_calls, blocks, sources, project_instruction_revision_id, project_instruction_revision, created_at";
+    "id, conversation_id, role, content, reasoning_content, status, model_id, usage, error, tool_calls, blocks, sources, project_instruction_revision_id, project_instruction_revision, COALESCE(favorite, 0), parent_message_id, variant_id, created_at";
 
 fn from_row(row: &Row<'_>) -> rusqlite::Result<Message> {
     let rev: Option<i64> = row.get(13)?;
+    let fav_raw: i64 = row.get(14)?;
     Ok(Message {
         id: row.get(0)?,
         conversation_id: row.get(1)?,
@@ -31,7 +32,10 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<Message> {
         attachments: Vec::new(),
         project_instruction_revision_id: row.get(12)?,
         project_instruction_revision: rev.and_then(|v| u32::try_from(v).ok()),
-        created_at: row.get(14)?,
+        favorite: fav_raw != 0,
+        parent_message_id: row.get(15)?,
+        variant_id: row.get(16)?,
+        created_at: row.get(17)?,
     })
 }
 
@@ -311,6 +315,9 @@ pub fn insert_with_sources(
         attachments: Vec::new(),
         project_instruction_revision_id: None,
         project_instruction_revision: None,
+        favorite: false,
+        parent_message_id: None,
+        variant_id: None,
         created_at: now_ms(),
     };
     conn.execute(
@@ -458,6 +465,9 @@ pub fn insert_at_min_ts(
         attachments: Vec::new(),
         project_instruction_revision_id: None,
         project_instruction_revision: None,
+        favorite: false,
+        parent_message_id: None,
+        variant_id: None,
         created_at: now_ms().max(min_created_at),
     };
     conn.execute(
@@ -502,6 +512,154 @@ pub fn delete_many(conn: &Connection, ids: &[String]) -> AppResult<usize> {
             conn.execute(&sql, rusqlite::params_from_iter(chunk.iter().map(String::as_str)))?;
     }
     Ok(total_affected)
+}
+
+/// Marks or unmarks a message as favorite (A09).
+pub fn set_parent_message_id(conn: &Connection, message_id: &str, parent_message_id: &str) -> AppResult<()> {
+    conn.execute(
+        "UPDATE messages SET parent_message_id = ?1 WHERE id = ?2",
+        params![parent_message_id, message_id],
+    )?;
+    Ok(())
+}
+
+pub fn set_favorite(conn: &Connection, message_id: &str, favorite: bool) -> AppResult<Message> {
+    let n = conn.execute(
+        "UPDATE messages SET favorite = ?1 WHERE id = ?2",
+        params![if favorite { 1i64 } else { 0i64 }, message_id],
+    )?;
+    expect_affected(n, "message", message_id)?;
+    get(conn, message_id)
+}
+
+pub fn list_favorites(conn: &Connection, project_id: Option<&str>) -> AppResult<Vec<Message>> {
+    let mut messages: Vec<Message> = match project_id {
+        Some(pid) => {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT m.id, m.conversation_id, m.role, m.content, m.reasoning_content, m.status, m.model_id,
+                        m.usage, m.error, m.tool_calls, m.blocks, m.sources,
+                        m.project_instruction_revision_id, m.project_instruction_revision,
+                        COALESCE(m.favorite, 0), m.parent_message_id, m.variant_id, m.created_at
+                 FROM messages m
+                 JOIN conversations c ON c.id = m.conversation_id
+                 WHERE COALESCE(m.favorite, 0) = 1
+                   AND c.deleted_at IS NULL
+                   AND c.project_id = ?1
+                 ORDER BY m.created_at DESC, m.id DESC"
+            ))?;
+            let rows = stmt.query_map([pid], from_row)?;
+            rows.collect::<rusqlite::Result<_>>()?
+        }
+        None => {
+            let mut stmt = conn.prepare(
+                "SELECT m.id, m.conversation_id, m.role, m.content, m.reasoning_content, m.status, m.model_id,
+                        m.usage, m.error, m.tool_calls, m.blocks, m.sources,
+                        m.project_instruction_revision_id, m.project_instruction_revision,
+                        COALESCE(m.favorite, 0), m.parent_message_id, m.variant_id, m.created_at
+                 FROM messages m
+                 JOIN conversations c ON c.id = m.conversation_id
+                 WHERE COALESCE(m.favorite, 0) = 1
+                   AND c.deleted_at IS NULL
+                 ORDER BY m.created_at DESC, m.id DESC",
+            )?;
+            let rows = stmt.query_map([], from_row)?;
+            rows.collect::<rusqlite::Result<_>>()?
+        }
+    };
+    hydrate_attachments(conn, &mut messages)?;
+    Ok(messages)
+}
+
+pub fn smart_filter_list(conn: &Connection, project_id: Option<&str>) -> AppResult<Vec<SmartFilter>> {
+    let mut out = Vec::new();
+    match project_id {
+        Some(pid) => {
+            let mut stmt = conn.prepare(
+                "SELECT id, name, project_id, filter_ast, created_at, updated_at
+                 FROM smart_filters
+                 WHERE project_id = ?1
+                 ORDER BY updated_at DESC, id DESC",
+            )?;
+            let rows = stmt.query_map([pid], |r| {
+                let raw: String = r.get(3)?;
+                let ast: serde_json::Value = serde_json::from_str(&raw).unwrap_or(serde_json::json!({}));
+                Ok(SmartFilter {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    project_id: r.get(2)?,
+                    filter_ast: ast,
+                    created_at: r.get(4)?,
+                    updated_at: r.get(5)?,
+                })
+            })?;
+            for item in rows {
+                out.push(item?);
+            }
+        }
+        None => {
+            let mut stmt = conn.prepare(
+                "SELECT id, name, project_id, filter_ast, created_at, updated_at
+                 FROM smart_filters
+                 ORDER BY updated_at DESC, id DESC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                let raw: String = r.get(3)?;
+                let ast: serde_json::Value = serde_json::from_str(&raw).unwrap_or(serde_json::json!({}));
+                Ok(SmartFilter {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    project_id: r.get(2)?,
+                    filter_ast: ast,
+                    created_at: r.get(4)?,
+                    updated_at: r.get(5)?,
+                })
+            })?;
+            for item in rows {
+                out.push(item?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn smart_filter_save(
+    conn: &Connection,
+    id: Option<&str>,
+    name: &str,
+    project_id: Option<&str>,
+    filter_ast: &serde_json::Value,
+) -> AppResult<SmartFilter> {
+    let clean_name = name.trim();
+    if clean_name.is_empty() || clean_name.chars().count() > 80 {
+        return Err(AppError::invalid("智能筛选名称须为 1–80 个字符"));
+    }
+    let now = now_ms();
+    let filter_id = id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(new_id);
+    let ast_json = serde_json::to_string(filter_ast)?;
+    conn.execute(
+        "INSERT INTO smart_filters (id, name, project_id, filter_ast, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+         ON CONFLICT(id) DO UPDATE SET name = excluded.name, project_id = excluded.project_id,
+                                       filter_ast = excluded.filter_ast, updated_at = excluded.updated_at",
+        params![filter_id, clean_name, project_id, ast_json, now],
+    )?;
+    Ok(SmartFilter {
+        id: filter_id,
+        name: clean_name.to_owned(),
+        project_id: project_id.map(ToOwned::to_owned),
+        filter_ast: filter_ast.clone(),
+        created_at: now,
+        updated_at: now,
+    })
+}
+
+pub fn smart_filter_delete(conn: &Connection, id: &str) -> AppResult<()> {
+    let n = conn.execute("DELETE FROM smart_filters WHERE id = ?1", [id])?;
+    expect_affected(n, "smart_filter", id)
 }
 
 #[cfg(test)]
@@ -990,5 +1148,67 @@ mod tests {
         .unwrap();
         insert_corrupt(&c3.id, "bad-new", 20);
         assert!(list_page_around(&conn, &c3.id, &target_new.id, 5, 5).is_err());
+    }
+}
+
+#[cfg(test)]
+mod a09 {
+    use super::*;
+    use crate::repo::{conversation, test_conn};
+
+    #[test]
+    fn regression_message_insert_and_get_preserves_content() {
+        let conn = test_conn();
+        let c = conversation::create(&conn, "收藏回归").unwrap();
+        let m = insert(&conn, &c.id, MessageRole::Assistant, "重点结论", MessageStatus::Done, None).unwrap();
+        assert_eq!(get(&conn, &m.id).unwrap().content, "重点结论");
+    }
+
+    #[test]
+    fn gap_message_favorite_column_and_smart_filters_table() {
+        let conn = test_conn();
+        let cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(messages)")
+            .unwrap()
+            .query_map([], |r| r.get(1))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            cols.iter().any(|c| c == "favorite"),
+            "RA09 gap: messages 表缺少 favorite 收藏列，实际列为 {cols:?}"
+        );
+        let filters_table: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='smart_filters')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            filters_table,
+            "RA09 gap: 缺少 smart_filters 表保存项目+标签+收藏交集 filterAst"
+        );
+    }
+}
+
+#[cfg(test)]
+mod b02 {
+    use crate::repo::test_conn;
+
+    #[test]
+    fn gap_message_branching_parent_and_variant_columns() {
+        let conn = test_conn();
+        let cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(messages)")
+            .unwrap()
+            .query_map([], |r| r.get(1))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            cols.iter().any(|c| c == "parent_message_id") && cols.iter().any(|c| c == "variant_id"),
+            "RB02 gap: messages 表缺少 parent_message_id / variant_id 字段以支持分支兄弟回复与路径隔离续聊，实际列为 {cols:?}"
+        );
     }
 }

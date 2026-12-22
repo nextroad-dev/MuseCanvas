@@ -13,7 +13,7 @@ export const SOURCE_UNAVAILABLE_MESSAGE = '源码暂不可用'
 export const PREVIEW_LOADING_LABEL = '正在加载'
 export const PREVIEW_WAITING_LABEL = '仍在等待'
 
-export type PreviewKind = 'html' | 'svg' | 'markdown' | 'code' | 'chart' | 'composition'
+export type PreviewKind = 'html' | 'svg' | 'markdown' | 'code' | 'chart' | 'composition' | 'image' | 'sheet' | 'slides' | `custom:${string}`
 
 export type PreviewStage = 'idle' | 'empty' | 'loading' | 'slow' | 'ready' | 'error'
 
@@ -708,6 +708,7 @@ export function createPreviewRecoveryController(deps: PreviewRecoveryDeps): Prev
 
   async function selectArtifact(artifactId: string): Promise<void> {
     if (disposed || !snapshot.conversationId) return
+    const conversationId = snapshot.conversationId
     snapshot.panelOpen = true
     snapshot.latestVersionId = null
     snapshot.failedVersionId = null
@@ -717,7 +718,18 @@ export function createPreviewRecoveryController(deps: PreviewRecoveryDeps): Prev
     snapshot.displayedReadOnly = false
     snapshot.sourceMode = false
     snapshot.sourceVisible = false
-    await readAndDisplay(snapshot.conversationId, artifactId, undefined, false, false)
+    // Refresh the artifact list so newly created artifacts (sheet import/image commit)
+    // appear in the host list and get selected together with the content read.
+    const listRefresh = deps
+      .listArtifacts(conversationId)
+      .then((list) => {
+        if (disposed || snapshot.conversationId !== conversationId) return
+        if (snapshot.activeArtifactId !== artifactId) return
+        deps.onListAccepted?.(conversationId, list, artifactId)
+      })
+      .catch(() => {})
+    await readAndDisplay(conversationId, artifactId, undefined, false, false)
+    await listRefresh
   }
 
   async function selectVersion(versionId: string): Promise<void> {

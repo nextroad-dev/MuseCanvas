@@ -86,3 +86,92 @@ export function injectPreviewStyle(html: string, css: string): string {
   }
   return `${css}${html}`
 }
+
+export interface PreviewViewportSize {
+  id?: string
+  label?: string
+  width: number
+  height: number
+  rotated?: boolean
+}
+
+export const DEVICE_VIEWPORT_PRESETS: Record<'mobile' | 'tablet' | 'desktop', PreviewViewportSize> = {
+  mobile: { id: 'mobile', label: '手机 390×844', width: 390, height: 844, rotated: false },
+  tablet: { id: 'tablet', label: '平板 768×1024', width: 768, height: 1024, rotated: false },
+  desktop: { id: 'desktop', label: '桌面 1280×800', width: 1280, height: 800, rotated: false },
+}
+
+export type PreviewPaneTheme = 'light' | 'dark' | 'system'
+
+export interface PreviewPaneState {
+  paneId: string
+  width: number
+  height: number
+  rotated: boolean
+  theme: PreviewPaneTheme
+}
+
+/** Swaps viewport width and height and toggles rotation flag without mutating input. */
+export function rotateViewport(v: { width: number; height: number; rotated?: boolean }): {
+  width: number
+  height: number
+  rotated: boolean
+} {
+  return {
+    width: v.height,
+    height: v.width,
+    rotated: !v.rotated,
+  }
+}
+
+/** Creates an isolated per-pane viewport & theme state that never mutates app theme. */
+export function createPreviewPaneState(
+  paneId: string,
+  preset: 'mobile' | 'tablet' | 'desktop' = 'desktop',
+  theme: PreviewPaneTheme = 'light',
+): PreviewPaneState {
+  const base = DEVICE_VIEWPORT_PRESETS[preset]
+  return {
+    paneId,
+    width: base.width,
+    height: base.height,
+    rotated: false,
+    theme,
+  }
+}
+
+/** Generates preview-scoped CSS variables targeting only the preview iframe document. */
+export function buildScopedThemeStyle(theme: PreviewPaneTheme, paneId?: string): string {
+  if (theme === 'system') return ''
+  const scheme = theme === 'dark' ? 'dark' : 'light'
+  const marker = paneId ? `/* pane:${paneId} */` : ''
+  return `<style data-muse-preview-theme="${scheme}">${marker}:root{color-scheme:${scheme};--preview-bg:Canvas;--preview-fg:CanvasText;}html,body{background-color:Canvas;color:CanvasText;}</style>`
+}
+
+/**
+ * Resolves the iframe source for a managed preview under an independent pane theme.
+ * Desktop previews register a themed copy through the preview protocol (separate origin/CSP);
+ * browser previews inject scoped theme CSS into `srcDoc`. Switching the theme therefore always
+ * rebuilds/reloads the iframe rather than only painting the outer wrapper.
+ */
+export function resolveManagedPreviewSources(input: {
+  desktop: boolean
+  theme: PreviewPaneTheme
+  paneId: string
+  rawHtml: string | null
+  previewSrc: string | null
+  previewSrcDoc: string | null
+  themedSrc: string | null
+}): { src: string | null; srcDoc: string | null } {
+  const css = buildScopedThemeStyle(input.theme, input.paneId)
+  if (!css) {
+    return { src: input.previewSrc, srcDoc: input.previewSrcDoc }
+  }
+  const raw = input.rawHtml ?? input.previewSrcDoc
+  if (input.desktop) {
+    if (!raw) return { src: input.previewSrc, srcDoc: null }
+    return { src: input.themedSrc, srcDoc: null }
+  }
+  if (!raw) return { src: input.previewSrc, srcDoc: input.previewSrcDoc }
+  return { src: null, srcDoc: injectPreviewStyle(raw, css) }
+}

@@ -55,11 +55,18 @@ mock.module('react-dom/server', () => ({
   ...actualReactDomServer,
   renderToStaticMarkup(element: Parameters<typeof actualRenderToStaticMarkup>[0]): string {
     const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'document')
-    Reflect.deleteProperty(globalThis, 'document')
+    // Legacy SSR tests expect client-only portals to render their null fallback when no
+    // browser Document exists. Newer tests may intentionally install a lightweight fake
+    // document (with createPortal stubbed) and expect it to stay visible during SSR.
+    const hasBrowserDocument =
+      typeof globalThis.document !== 'undefined' &&
+      typeof (globalThis.document as { createElement?: unknown }).createElement === 'function' &&
+      typeof (globalThis.document as { nodeType?: unknown }).nodeType === 'number'
+    if (hasBrowserDocument) Reflect.deleteProperty(globalThis, 'document')
     try {
       return actualRenderToStaticMarkup(element)
     } finally {
-      if (descriptor) Object.defineProperty(globalThis, 'document', descriptor)
+      if (hasBrowserDocument && descriptor) Object.defineProperty(globalThis, 'document', descriptor)
     }
   },
 }))

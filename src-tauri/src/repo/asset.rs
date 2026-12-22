@@ -199,12 +199,29 @@ pub fn recompute_ref_count(conn: &Connection, asset_id: &str) -> AppResult<Asset
         [asset_id],
         |r| r.get(0),
     )?;
+    // B04: Protect assets referenced by project brand profiles (`project_brands.asset_ids_json`)
+    let brand_refs: i64 = {
+        let mut stmt = conn.prepare("SELECT asset_ids_json FROM project_brands")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut count = 0i64;
+        for row in rows {
+            if let Ok(raw) = row {
+                if let Ok(ids) = serde_json::from_str::<Vec<String>>(&raw) {
+                    if ids.iter().any(|id| id == asset_id) {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        count
+    };
     let source_snapshot_refs: i64 = conn.query_row(
         "SELECT COUNT(*) FROM source_snapshots WHERE asset_id = ?1",
         [asset_id],
         |r| r.get(0),
     )?;
-    let total = message_refs + project_refs + source_snapshot_refs;
+    let total_project_refs = project_refs + brand_refs;
+    let total = message_refs + total_project_refs + source_snapshot_refs;
     let now = now_ms();
     conn.execute(
         "UPDATE assets SET ref_count = ?1, confirmed = CASE WHEN ?1 > 0 THEN 1 ELSE confirmed END, updated_at = ?2 WHERE id = ?3",
@@ -213,7 +230,7 @@ pub fn recompute_ref_count(conn: &Connection, asset_id: &str) -> AppResult<Asset
     Ok(AssetReferenceImpact {
         asset_id: asset_id.to_owned(),
         message_ref_count: message_refs.max(0) as u32,
-        project_ref_count: project_refs.max(0) as u32,
+        project_ref_count: total_project_refs.max(0) as u32,
         source_snapshot_count: source_snapshot_refs.max(0) as u32,
         total_refs: total.max(0) as u32,
         can_delete_file: total == 0,
@@ -1647,5 +1664,107 @@ mod tests {
         assert!(list_authorized_for_conversation(&conn, "missing-conv")
             .unwrap()
             .is_empty());
+    }
+}
+
+#[cfg(test)]
+mod b04 {
+    use super::*;
+    use crate::repo::test_conn;
+
+    #[test]
+    fn regression_referenced_asset_cannot_be_deleted_while_bound() {
+        let conn = test_conn();
+        let asset = upsert_by_sha256(
+            &conn,
+            UpsertAssetInput {
+                sha256: "b04_logo_hash_001",
+                original_name: "logo.png",
+                kind: AssetKind::Image,
+                mime: "image/png",
+                size_bytes: 128,
+                relative_path: "objects/b04_logo_001.png",
+                parse_status: AssetParseStatus::Parsed,
+                parse_error: None,
+                meta: None,
+                confirmed: true,
+            },
+        )
+        .unwrap();
+        let project = crate::projects::repo::create(&conn, "品牌项目甲", None, None).unwrap();
+        crate::projects::repo::attach_asset(&conn, &project.id, &asset.id, Some("logo.png"), None, true).unwrap();
+        let impact = get_reference_impact(&conn, &asset.id).unwrap();
+        assert!(!impact.can_delete_file);
+        assert_eq!(impact.project_ref_count, 1);
+    }
+
+    #[test]
+    fn gap_project_brand_profiles_table_and_font_fallback_schema() {
+        let conn = test_conn();
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_brands')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            exists,
+            "RB04 gap: 缺少 project_brands 表以隔离项目级品牌色板 (palette)、字体引用 (fontRefs) 与品牌资源库 (assetIds)"
+        );
+    }
+
+    #[test]
+    fn b04_brand_referenced_asset_cannot_be_deleted_even_without_project_assets_binding() {
+        let conn = test_conn();
+        let asset = upsert_by_sha256(
+            &conn,
+            UpsertAssetInput {
+                sha256: "b04_brand_only_logo_hash",
+                original_name: "brand-mark.png",
+                kind: AssetKind::Image,
+                mime: "image/png",
+                size_bytes: 256,
+                relative_path: "objects/b04_brand_mark.png",
+                parse_status: AssetParseStatus::Parsed,
+                parse_error: None,
+                meta: None,
+                confirmed: true,
+            },
+        )
+        .unwrap();
+        let project = crate::projects::repo::create(&conn, "品牌保护测试项目", None, None).unwrap();
+
+        // Bind asset ONLY in project_brands.asset_ids_json (not in project_assets)
+        let asset_ids_json = serde_json::to_string(&vec![&asset.id]).unwrap();
+        conn.execute(
+            "INSERT INTO project_brands (project_id, palette_json, font_refs_json, asset_ids_json, updated_at)
+             VALUES (?1, '{\"primary\":\"#1E3A8A\"}', '[\"Google Sans\"]', ?2, 100)",
+            params![project.id, asset_ids_json],
+        )
+        .unwrap();
+
+        // Recomputing reference count MUST detect brand reference and block deletion
+        let total = recompute_ref_count(&conn, &asset.id).unwrap();
+        assert!(total.total_refs >= 1, "brand-referenced asset must have ref_count >= 1");
+        let impact = get_reference_impact(&conn, &asset.id).unwrap();
+        assert!(!impact.can_delete_file, "brand-referenced asset must not be deletable");
+        assert_eq!(impact.project_ref_count, 1);
+        assert!(
+            remove_row_if_unreferenced(&conn, &asset.id).unwrap().is_none(),
+            "remove_row_if_unreferenced must refuse to delete a brand-referenced asset"
+        );
+
+        // Once brand profile clears the asset reference, cleanup becomes allowed
+        conn.execute(
+            "UPDATE project_brands SET asset_ids_json = '[]' WHERE project_id = ?1",
+            [&project.id],
+        )
+        .unwrap();
+        let after_clear = recompute_ref_count(&conn, &asset.id).unwrap();
+        assert_eq!(after_clear.total_refs, 0);
+        let impact_after = get_reference_impact(&conn, &asset.id).unwrap();
+        assert!(impact_after.can_delete_file);
+        assert!(remove_row_if_unreferenced(&conn, &asset.id).unwrap().is_some());
     }
 }

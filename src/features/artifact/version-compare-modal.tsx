@@ -7,7 +7,7 @@
  *   `ArtifactRenderer` (preserving empty `sandbox=""` + strict CSP — never hoisting untrusted DOM).
  * - Restoring an old version always creates a new version (history remains read-only).
  */
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { motion } from 'motion/react'
 import { ArrowCounterClockwiseIcon, ColumnsIcon, SwapIcon, XIcon } from '@/components/icons/muse'
 import { cn } from '@/lib/cn'
@@ -18,13 +18,20 @@ import { OverlayPortalProvider } from '@/components/ui/overlay-portal'
 import { SegmentedControl } from '@/components/ui/segmented-control'
 import { Select } from '@/components/ui/select'
 import { controlSquare, iconSize } from '@/components/ui/size'
+import { api } from '@/lib/backend'
 import type {
   ArtifactDiff,
   ArtifactDocument,
+  ArtifactMultiCompareResult,
   ArtifactNodeDiff,
   ArtifactVersion,
 } from '@/lib/contract'
 import { ArtifactRenderer } from './artifact-renderer'
+import {
+  buildMultiCompareScope,
+  isMultiCompareCurrent,
+  multiCompareScopeKey,
+} from './version-compare-helpers'
 
 export type CompareViewMode = 'visual' | 'structure' | 'lines'
 
@@ -34,6 +41,7 @@ export interface VersionCompareModalProps {
   versions: ArtifactVersion[]
   fromVersionId: string
   toVersionId: string
+  compareIds?: string[]
   fromDoc: ArtifactDocument | null
   toDoc: ArtifactDocument | null
   diff: ArtifactDiff | null
@@ -86,6 +94,7 @@ export function VersionCompareModal({
   versions,
   fromVersionId,
   toVersionId,
+  compareIds,
   fromDoc,
   toDoc,
   diff,
@@ -112,6 +121,44 @@ export function VersionCompareModal({
   const [visualLayout, setVisualLayout] = useState<'sideBySide' | 'toggle'>('sideBySide')
   const [toggleSide, setToggleSide] = useState<'from' | 'to'>('to')
   const [showUnchangedNodes, setShowUnchangedNodes] = useState(false)
+  const [multiCompare, setMultiCompare] = useState<ArtifactMultiCompareResult | null>(null)
+  const [multiBusy, setMultiBusy] = useState(false)
+  const multiRequestSeqRef = useRef(0)
+
+  const artifactId = toDoc?.id ?? fromDoc?.id ?? null
+  const multiScope = useMemo(
+    () => buildMultiCompareScope({ artifactId, baseVersionId: fromVersionId, versions }),
+    [artifactId, fromVersionId, versions],
+  )
+  const multiScopeKey = multiCompareScopeKey(multiScope)
+
+  // A03: multi-compare results are tied to one artifact + base version. Changing
+  // the base artifact/version (or closing the modal) invalidates old results and
+  // cancels any in-flight response from the previous base.
+  useEffect(() => {
+    multiRequestSeqRef.current += 1
+    setMultiCompare(null)
+    setMultiBusy(false)
+  }, [multiScopeKey, open])
+
+  const visibleMultiCompare = isMultiCompareCurrent(multiCompare, multiScope) ? multiCompare : null
+
+  const handleRunMultiCompare = async () => {
+    const scope = multiScope
+    const convId = toDoc?.conversationId ?? fromDoc?.conversationId
+    if (!scope || !convId) return
+    const seq = ++multiRequestSeqRef.current
+    setMultiBusy(true)
+    try {
+      const res = await api.artifactCompareMulti(convId, scope.artifactId, scope.baseVersionId, scope.targets)
+      if (seq !== multiRequestSeqRef.current) return
+      setMultiCompare(isMultiCompareCurrent(res, scope) ? res : null)
+    } catch {
+      if (seq === multiRequestSeqRef.current) setMultiCompare(null)
+    } finally {
+      if (seq === multiRequestSeqRef.current) setMultiBusy(false)
+    }
+  }
 
   useEffect(() => {
     if (open) {
@@ -161,6 +208,10 @@ export function VersionCompareModal({
     return computeChartFieldDiffs(diff.fromContent, diff.toContent)
   }, [diff, artifactType])
 
+  const activeCompareIds = useMemo(
+    () => (compareIds && compareIds.length > 0 ? compareIds : [toVersionId]),
+    [compareIds, toVersionId],
+  )
   const fromVer = versions.find((v) => v.id === fromVersionId)
   const toVer = versions.find((v) => v.id === toVersionId)
   const canRestoreFrom = !!fromVer && fromVer.id !== currentVersionId
@@ -195,10 +246,15 @@ export function VersionCompareModal({
                 onChange={onChangeFromVersion}
                 options={versions.map((v) => ({
                   value: v.id,
-                  label: `v${v.versionNumber}${v.id === currentVersionId ? ' (当前)' : ''}`,
+                  label: `v${v.versionNumber}${v.label ? ` · ${v.label}` : ''}${v.branchId ? ' [分支]' : ''}${v.id === currentVersionId ? ' (当前)' : ''}`,
                 }))}
               />
             </div>
+            {activeCompareIds.length > 1 && (
+              <span className="rounded-pill bg-tonal px-2 py-0.5 text-xs text-muted-foreground">
+                多方案对比 ({activeCompareIds.length})
+              </span>
+            )}
             <span className="text-xs text-muted-foreground">→</span>
             <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
               <span>目标</span>
@@ -209,10 +265,20 @@ export function VersionCompareModal({
                 onChange={onChangeToVersion}
                 options={versions.map((v) => ({
                   value: v.id,
-                  label: `v${v.versionNumber}${v.id === currentVersionId ? ' (当前)' : ''}`,
+                  label: `v${v.versionNumber}${v.label ? ` · ${v.label}` : ''}${v.branchId ? ' [分支]' : ''}${v.id === currentVersionId ? ' (当前)' : ''}`,
                 }))}
               />
             </div>
+            {versions.length >= 2 && (
+              <button
+                type="button"
+                disabled={multiBusy}
+                onClick={() => void handleRunMultiCompare()}
+                className={buttonClass('tonal', 'sm')}
+              >
+                {multiBusy ? '对比中…' : '多方案对比'}
+              </button>
+            )}
             <SegmentedControl<CompareViewMode>
               aria-label="对比视图模式"
               value={viewMode}
@@ -249,6 +315,33 @@ export function VersionCompareModal({
             标题变化：<span className="line-through text-muted-foreground">{diff.fromTitle}</span>
             {' → '}
             <span className="font-medium">{diff.toTitle}</span>
+          </div>
+        )}
+
+        {visibleMultiCompare && visibleMultiCompare.diffs.length > 0 && (
+          <div className="shrink-0 border-b border-border bg-tonal/60 px-4 py-2 text-xs">
+            <div className="mb-1 flex items-center justify-between">
+              <span className="font-medium text-foreground">
+                多方案同看结果（基准 {visibleMultiCompare.baseVersionId} · 共 {visibleMultiCompare.diffs.length} 案）
+              </span>
+              <button
+                type="button"
+                onClick={() => setMultiCompare(null)}
+                className="text-muted-foreground hover:text-foreground"
+              >
+                收起
+              </button>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {visibleMultiCompare.diffs.map((cmp, idx) => (
+                <div key={idx} className="rounded-control border border-border bg-surface px-2.5 py-1 text-foreground">
+                  <span className="font-medium">{cmp.toTitle}</span>
+                  <span className="ml-1.5 text-muted-foreground">
+                    {cmp.identical ? '一致' : `${cmp.lines.filter((l) => l.kind !== 'context').length} 行变更`}
+                  </span>
+                </div>
+              ))}
+            </div>
           </div>
         )}
 

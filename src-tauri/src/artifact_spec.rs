@@ -67,7 +67,14 @@ pub fn validate_composition_json(content: &str) -> AppResult<()> {
     let value = parse_json(content)?;
     let obj = expect_object(&value, "$")?;
     if value["schemaVersion"] == 2 { return composer::validate(&value); }
-    check_keys(obj, &["schemaVersion", "root"], "$")?;
+    check_keys(
+        obj,
+        &["schemaVersion", "root", "_lockedNodeIds"],
+        "$",
+    )?;
+    if let Some(locked) = obj.get("_lockedNodeIds") {
+        validate_locked_node_ids_value(locked, "$._lockedNodeIds")?;
+    }
     let schema_version = require_u64(obj, "schemaVersion", "$")?;
     if schema_version != 1 {
         return Err(err(
@@ -119,6 +126,68 @@ fn check_keys(obj: &Map<String, Value>, allowed: &[&str], path: &str) -> AppResu
         }
         if !allowed.contains(&key.as_str()) {
             return Err(err(path, &format!("unknown property \"{key}\"")));
+        }
+    }
+    Ok(())
+}
+
+/// Composition node keys additionally accept the restricted visual-editing metadata
+/// `rect` (bounded finite box) and `locked` (boolean legacy inline marker).
+fn check_node_keys(obj: &Map<String, Value>, allowed: &[&str], path: &str) -> AppResult<()> {
+    for key in obj.keys() {
+        if DANGEROUS_KEYS.contains(&key.as_str()) {
+            return Err(err(path, &format!("forbidden object key \"{key}\"")));
+        }
+        if !allowed.contains(&key.as_str()) && key != "rect" && key != "locked" {
+            return Err(err(path, &format!("unknown property \"{key}\"")));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_node_rect(value: &Value, path: &str) -> AppResult<()> {
+    let obj = expect_object(value, path)?;
+    check_keys(obj, &["x", "y", "width", "height"], path)?;
+    for key in ["x", "y", "width", "height"] {
+        let n = require_finite_f64(require_field(obj, key, path)?, &format!("{path}.{key}"))?;
+        if !(-1_000_000.0..=1_000_000.0).contains(&n) {
+            return Err(err(
+                &format!("{path}.{key}"),
+                "rect coordinate must be within ±1,000,000",
+            ));
+        }
+    }
+    let width = require_finite_f64(require_field(obj, "width", path)?, &format!("{path}.width"))?;
+    let height = require_finite_f64(require_field(obj, "height", path)?, &format!("{path}.height"))?;
+    if width <= 0.0 || height <= 0.0 {
+        return Err(err(path, "rect width and height must be greater than 0"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_locked_node_ids_value(value: &Value, path: &str) -> AppResult<()> {
+    let arr = expect_array(value, path)?;
+    if arr.len() > MAX_NODES {
+        return Err(err(path, &format!("at most {MAX_NODES} locked node ids")));
+    }
+    let mut seen = HashSet::new();
+    for (i, item) in arr.iter().enumerate() {
+        let s = item
+            .as_str()
+            .ok_or_else(|| err(&format!("{path}[{i}]"), "locked node id must be a string"))?;
+        if s.is_empty()
+            || s.len() > 64
+            || !s
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(err(
+                &format!("{path}[{i}]"),
+                "locked node id must contain only ASCII letters, digits, underscores, or hyphens",
+            ));
+        }
+        if !seen.insert(s) {
+            return Err(err(&format!("{path}[{i}]"), "duplicate locked node id"));
         }
     }
     Ok(())
@@ -242,6 +311,16 @@ fn check_icon_key(obj: &Map<String, Value>, key: &str, path: &str) -> AppResult<
     Ok(())
 }
 
+/// Chart specs may carry an optional validated `datasetBindingId` linking them to a sheet dataset.
+fn check_chart_keys(obj: &Map<String, Value>, allowed: &[&str], path: &str) -> AppResult<()> {
+    if let Some(binding) = obj.get("datasetBindingId") {
+        let _ = check_str(binding, &format!("{path}.datasetBindingId"), 128, false)?;
+    }
+    let mut rest = obj.clone();
+    rest.remove("datasetBindingId");
+    check_keys(&rest, allowed, path)
+}
+
 fn validate_chart_value(value: &Value, path: &str, ctx: &mut Context) -> AppResult<()> {
     ctx.charts += 1;
     if ctx.charts > MAX_CHARTS {
@@ -264,7 +343,7 @@ fn validate_chart_value(value: &Value, path: &str, ctx: &mut Context) -> AppResu
 
     match kind {
         "line" | "area" | "bar" | "stackedBar" => {
-            check_keys(
+            check_chart_keys(
                 obj,
                 &[
                     "schemaVersion",
@@ -305,7 +384,7 @@ fn validate_chart_value(value: &Value, path: &str, ctx: &mut Context) -> AppResu
             for (i, item) in series.iter().enumerate() {
                 let s_path = format!("{path}.series[{i}]");
                 let s_obj = expect_object(item, &s_path)?;
-                check_keys(s_obj, &["name", "values"], &s_path)?;
+                check_chart_keys(s_obj, &["name", "values"], &s_path)?;
                 require_str(s_obj, "name", &s_path, 80, false)?;
                 let values = expect_array(
                     require_field(s_obj, "values", &s_path)?,
@@ -326,7 +405,7 @@ fn validate_chart_value(value: &Value, path: &str, ctx: &mut Context) -> AppResu
             }
         }
         "pie" | "donut" => {
-            check_keys(
+            check_chart_keys(
                 obj,
                 &[
                     "schemaVersion",
@@ -353,7 +432,7 @@ fn validate_chart_value(value: &Value, path: &str, ctx: &mut Context) -> AppResu
             for (i, item) in data.iter().enumerate() {
                 let d_path = format!("{path}.data[{i}]");
                 let d_obj = expect_object(item, &d_path)?;
-                check_keys(d_obj, &["name", "value"], &d_path)?;
+                check_chart_keys(d_obj, &["name", "value"], &d_path)?;
                 require_str(d_obj, "name", &d_path, 80, false)?;
                 let v = require_finite_f64(require_field(d_obj, "value", &d_path)?, &format!("{d_path}.value"))?;
                 if v < 0.0 {
@@ -363,7 +442,7 @@ fn validate_chart_value(value: &Value, path: &str, ctx: &mut Context) -> AppResu
             ctx.record_points(data.len(), &format!("{path}.data"))?;
         }
         "scatter" => {
-            check_keys(
+            check_chart_keys(
                 obj,
                 &[
                     "schemaVersion",
@@ -394,7 +473,7 @@ fn validate_chart_value(value: &Value, path: &str, ctx: &mut Context) -> AppResu
             for (i, item) in series.iter().enumerate() {
                 let s_path = format!("{path}.series[{i}]");
                 let s_obj = expect_object(item, &s_path)?;
-                check_keys(s_obj, &["name", "points"], &s_path)?;
+                check_chart_keys(s_obj, &["name", "points"], &s_path)?;
                 require_str(s_obj, "name", &s_path, 80, false)?;
                 let points = expect_array(
                     require_field(s_obj, "points", &s_path)?,
@@ -416,7 +495,7 @@ fn validate_chart_value(value: &Value, path: &str, ctx: &mut Context) -> AppResu
             }
         }
         "radar" => {
-            check_keys(
+            check_chart_keys(
                 obj,
                 &[
                     "schemaVersion",
@@ -444,7 +523,7 @@ fn validate_chart_value(value: &Value, path: &str, ctx: &mut Context) -> AppResu
             for (i, item) in indicators.iter().enumerate() {
                 let i_path = format!("{path}.indicators[{i}]");
                 let i_obj = expect_object(item, &i_path)?;
-                check_keys(i_obj, &["name", "max"], &i_path)?;
+                check_chart_keys(i_obj, &["name", "max"], &i_path)?;
                 require_str(i_obj, "name", &i_path, 80, false)?;
                 let max_val = require_finite_f64(require_field(i_obj, "max", &i_path)?, &format!("{i_path}.max"))?;
                 if max_val <= 0.0 {
@@ -464,7 +543,7 @@ fn validate_chart_value(value: &Value, path: &str, ctx: &mut Context) -> AppResu
             for (i, item) in series.iter().enumerate() {
                 let s_path = format!("{path}.series[{i}]");
                 let s_obj = expect_object(item, &s_path)?;
-                check_keys(s_obj, &["name", "values"], &s_path)?;
+                check_chart_keys(s_obj, &["name", "values"], &s_path)?;
                 require_str(s_obj, "name", &s_path, 80, false)?;
                 let values = expect_array(
                     require_field(s_obj, "values", &s_path)?,
@@ -486,7 +565,7 @@ fn validate_chart_value(value: &Value, path: &str, ctx: &mut Context) -> AppResu
             }
         }
         "heatmap" => {
-            check_keys(
+            check_chart_keys(
                 obj,
                 &[
                     "schemaVersion",
@@ -600,23 +679,31 @@ fn validate_node(value: &Value, path: &str, depth: usize, ctx: &mut Context) -> 
     if !ctx.ids.insert(id.to_owned()) {
         return Err(err(&format!("{path}.id"), &format!("duplicate node id \"{id}\"")));
     }
+    if let Some(rect) = obj.get("rect") {
+        validate_node_rect(rect, &format!("{path}.rect"))?;
+    }
+    if let Some(locked) = obj.get("locked") {
+        if !locked.is_boolean() {
+            return Err(err(&format!("{path}.locked"), "must be a boolean"));
+        }
+    }
 
     let node_type = require_str(obj, "type", path, 40, false)?;
     match node_type {
         "Page" => {
-            check_keys(obj, &["id", "type", "title", "subtitle", "children"], path)?;
+            check_node_keys(obj, &["id", "type", "title", "subtitle", "children"], path)?;
             let _ = opt_str(obj, "title", path, 160, true)?;
             let _ = opt_str(obj, "subtitle", path, 280, true)?;
             validate_children(obj, path, depth, ctx)?;
         }
         "Section" => {
-            check_keys(obj, &["id", "type", "title", "description", "children"], path)?;
+            check_node_keys(obj, &["id", "type", "title", "description", "children"], path)?;
             let _ = opt_str(obj, "title", path, 160, true)?;
             let _ = opt_str(obj, "description", path, 400, true)?;
             validate_children(obj, path, depth, ctx)?;
         }
         "Grid" => {
-            check_keys(obj, &["id", "type", "columns", "gap", "children"], path)?;
+            check_node_keys(obj, &["id", "type", "columns", "gap", "children"], path)?;
             let cols = require_u64(obj, "columns", path)?;
             if !(1..=4).contains(&cols) {
                 return Err(err(&format!("{path}.columns"), "must be an integer between 1 and 4"));
@@ -625,18 +712,18 @@ fn validate_node(value: &Value, path: &str, depth: usize, ctx: &mut Context) -> 
             validate_children(obj, path, depth, ctx)?;
         }
         "Stack" => {
-            check_keys(obj, &["id", "type", "direction", "gap", "align", "children"], path)?;
+            check_node_keys(obj, &["id", "type", "direction", "gap", "align", "children"], path)?;
             opt_enum(obj, "direction", path, &["vertical", "horizontal"])?;
             opt_enum(obj, "gap", path, &["sm", "md", "lg"])?;
             opt_enum(obj, "align", path, &["start", "center", "end", "stretch"])?;
             validate_children(obj, path, depth, ctx)?;
         }
         "Divider" => {
-            check_keys(obj, &["id", "type", "label"], path)?;
+            check_node_keys(obj, &["id", "type", "label"], path)?;
             let _ = opt_str(obj, "label", path, 80, true)?;
         }
         "Heading" => {
-            check_keys(obj, &["id", "type", "text", "level"], path)?;
+            check_node_keys(obj, &["id", "type", "text", "level"], path)?;
             require_str(obj, "text", path, 240, false)?;
             if let Some(level) = obj.get("level") {
                 let n = level
@@ -648,21 +735,21 @@ fn validate_node(value: &Value, path: &str, depth: usize, ctx: &mut Context) -> 
             }
         }
         "Text" => {
-            check_keys(obj, &["id", "type", "text", "tone", "size"], path)?;
+            check_node_keys(obj, &["id", "type", "text", "tone", "size"], path)?;
             require_str(obj, "text", path, 16_000, false)?;
             opt_enum(obj, "tone", path, &["default", "muted", "accent", "success", "warning", "danger"])?;
             opt_enum(obj, "size", path, &["sm", "base", "lg"])?;
         }
         "Html" => {
-            check_keys(obj,&["id","type","content"],path)?;
+            check_node_keys(obj,&["id","type","content"],path)?;
             require_str(obj,"content",path,256000,false)?;
         }
         "Chat" => {
-            check_keys(obj,&["id","type","title"],path)?;
+            check_node_keys(obj,&["id","type","title"],path)?;
             require_str(obj,"title",path,160,false)?;
         }
         "ChatSnapshot" => {
-            check_keys(obj,&["id","type","messages"],path)?;
+            check_node_keys(obj,&["id","type","messages"],path)?;
             let rows=expect_array(require_field(obj,"messages",path)?,path)?;
             if rows.is_empty() || rows.len()>100 {return Err(err(path,"invalid message count"));}
             for row in rows {
@@ -673,29 +760,29 @@ fn validate_node(value: &Value, path: &str, depth: usize, ctx: &mut Context) -> 
             }
         }
         "Markdown" => {
-            check_keys(obj, &["id", "type", "content"], path)?;
+            check_node_keys(obj, &["id", "type", "content"], path)?;
             require_str(obj, "content", path, 64_000, false)?;
         }
         "Callout" => {
-            check_keys(obj, &["id", "type", "tone", "title", "text", "icon"], path)?;
+            check_node_keys(obj, &["id", "type", "tone", "title", "text", "icon"], path)?;
             opt_enum(obj, "tone", path, &["info", "success", "warning", "danger", "neutral"])?;
             let _ = opt_str(obj, "title", path, 160, true)?;
             require_str(obj, "text", path, 4_000, false)?;
             check_icon_key(obj, "icon", path)?;
         }
         "Quote" => {
-            check_keys(obj, &["id", "type", "text", "author"], path)?;
+            check_node_keys(obj, &["id", "type", "text", "author"], path)?;
             require_str(obj, "text", path, 4_000, false)?;
             let _ = opt_str(obj, "author", path, 120, true)?;
         }
         "Code" => {
-            check_keys(obj, &["id", "type", "code", "language", "title"], path)?;
+            check_node_keys(obj, &["id", "type", "code", "language", "title"], path)?;
             require_str(obj, "code", path, 64_000, true)?;
             let _ = opt_str(obj, "language", path, 48, true)?;
             let _ = opt_str(obj, "title", path, 120, true)?;
         }
         "Icon" => {
-            check_keys(obj, &["id", "type", "name", "label", "size", "tone"], path)?;
+            check_node_keys(obj, &["id", "type", "name", "label", "size", "tone"], path)?;
             let name = require_str(obj, "name", path, 48, false)?;
             if !name
                 .bytes()
@@ -711,13 +798,13 @@ fn validate_node(value: &Value, path: &str, depth: usize, ctx: &mut Context) -> 
             opt_enum(obj, "tone", path, &["default", "muted", "accent", "success", "warning", "danger"])?;
         }
         "Badge" => {
-            check_keys(obj, &["id", "type", "text", "tone", "icon"], path)?;
+            check_node_keys(obj, &["id", "type", "text", "tone", "icon"], path)?;
             require_str(obj, "text", path, 48, false)?;
             opt_enum(obj, "tone", path, &["neutral", "accent", "success", "warning", "danger", "info"])?;
             check_icon_key(obj, "icon", path)?;
         }
         "List" => {
-            check_keys(obj, &["id", "type", "ordered", "items"], path)?;
+            check_node_keys(obj, &["id", "type", "ordered", "items"], path)?;
             let _ = opt_bool(obj, "ordered", path)?;
             let items = expect_array(require_field(obj, "items", path)?, &format!("{path}.items"))?;
             if items.is_empty() || items.len() > MAX_LIST_ITEMS {
@@ -740,7 +827,7 @@ fn validate_node(value: &Value, path: &str, depth: usize, ctx: &mut Context) -> 
             }
         }
         "Timeline" => {
-            check_keys(obj, &["id", "type", "items"], path)?;
+            check_node_keys(obj, &["id", "type", "items"], path)?;
             let items = expect_array(require_field(obj, "items", path)?, &format!("{path}.items"))?;
             if items.is_empty() || items.len() > MAX_LIST_ITEMS {
                 return Err(err(
@@ -760,7 +847,7 @@ fn validate_node(value: &Value, path: &str, depth: usize, ctx: &mut Context) -> 
             }
         }
         "Steps" => {
-            check_keys(obj, &["id", "type", "items"], path)?;
+            check_node_keys(obj, &["id", "type", "items"], path)?;
             let items = expect_array(require_field(obj, "items", path)?, &format!("{path}.items"))?;
             if items.is_empty() || items.len() > 24 {
                 return Err(err(&format!("{path}.items"), "must contain 1 to 24 steps"));
@@ -794,7 +881,7 @@ fn validate_node(value: &Value, path: &str, depth: usize, ctx: &mut Context) -> 
             check_icon_key(obj, "icon", path)?;
         }
         "Progress" => {
-            check_keys(obj, &["id", "type", "label", "value", "max", "unit", "tone", "showValue"], path)?;
+            check_node_keys(obj, &["id", "type", "label", "value", "max", "unit", "tone", "showValue"], path)?;
             require_str(obj, "label", path, 120, false)?;
             let val = require_finite_f64(require_field(obj, "value", path)?, &format!("{path}.value"))?;
             if val < 0.0 {
@@ -811,7 +898,7 @@ fn validate_node(value: &Value, path: &str, depth: usize, ctx: &mut Context) -> 
             let _ = opt_bool(obj, "showValue", path)?;
         }
         "Table" => {
-            check_keys(obj, &["id", "type", "caption", "columns", "rows"], path)?;
+            check_node_keys(obj, &["id", "type", "caption", "columns", "rows"], path)?;
             let _ = opt_str(obj, "caption", path, 160, true)?;
             let cols = expect_array(require_field(obj, "columns", path)?, &format!("{path}.columns"))?;
             if cols.is_empty() || cols.len() > MAX_TABLE_COLS {
@@ -873,12 +960,12 @@ fn validate_node(value: &Value, path: &str, depth: usize, ctx: &mut Context) -> 
             }
         }
         "Chart" => {
-            check_keys(obj, &["id", "type", "spec"], path)?;
+            check_node_keys(obj, &["id", "type", "spec"], path)?;
             let spec = require_field(obj, "spec", path)?;
             validate_chart_value(spec, &format!("{path}.spec"), ctx)?;
         }
         "Svg" => {
-            check_keys(obj, &["id", "type", "content", "title", "height"], path)?;
+            check_node_keys(obj, &["id", "type", "content", "title", "height"], path)?;
             let content = require_str(obj, "content", path, MAX_SVG_BYTES, false)?;
             if content.len() > MAX_SVG_BYTES {
                 return Err(err(&format!("{path}.content"), "SVG exceeds 512 KiB"));
@@ -902,6 +989,406 @@ fn validate_node(value: &Value, path: &str, depth: usize, ctx: &mut Context) -> 
         }
     }
     Ok(())
+}
+
+/// Applies a restricted visual patch (`text`, whitelisted `stylePatch`, `assetId`) ONLY to
+/// selected `nodeIds` in a Composition document, rejecting unknown/dangerous attributes and
+/// re-validating the resulting spec before returning.
+pub fn apply_visual_patch(
+    content: &str,
+    patch: &crate::contract::CompositionVisualPatch,
+) -> AppResult<String> {
+    apply_visual_patch_with_assets(content, patch, None, None)
+}
+
+/// Full variant used by commands that have already resolved a real asset from the asset store:
+/// `asset_svg` supplies sanitized SVG markup (used to replace `Svg` node content) and
+/// `asset_data_url` supplies a safe data URL for Markdown image nodes.
+pub fn apply_visual_patch_with_assets(
+    content: &str,
+    patch: &crate::contract::CompositionVisualPatch,
+    asset_svg: Option<&str>,
+    asset_data_url: Option<&str>,
+) -> AppResult<String> {
+    if patch.node_ids.is_empty() {
+        return Err(AppError::invalid("至少选择一个节点以应用可视化补丁"));
+    }
+    const ALLOWED_STYLE_KEYS: &[&str] = &["tone", "size", "align", "gap", "level", "direction", "columns"];
+    let style_map = if let Some(ref sp) = patch.style_patch {
+        let obj = sp
+            .as_object()
+            .ok_or_else(|| AppError::invalid("stylePatch 必须是 JSON 对象"))?;
+        for k in obj.keys() {
+            if DANGEROUS_KEYS.contains(&k.as_str())
+                || k.to_ascii_lowercase().starts_with("on")
+                || !ALLOWED_STYLE_KEYS.contains(&k.as_str())
+            {
+                return Err(AppError::invalid(format!(
+                    "拒绝非法或不安全的可视化样式属性：{k}"
+                )));
+            }
+        }
+        Some(obj)
+    } else {
+        None
+    };
+
+    if let Some(ref aid) = patch.asset_id {
+        let trimmed = aid.trim();
+        if trimmed.is_empty()
+            || trimmed.contains("..")
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+        {
+            return Err(AppError::invalid("非法的图片资源标识"));
+        }
+    }
+
+    let mut root_val: Value = serde_json::from_str(content)
+        .map_err(|e| AppError::invalid(format!("Composition JSON 解析失败：{e}")))?;
+    let targets: HashSet<&str> = patch.node_ids.iter().map(|s| s.as_str()).collect();
+    let mut locked_ids: HashSet<String> = root_val
+        .get("_lockedNodeIds")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    fn collect_locked_inline(node: &Value, out: &mut HashSet<String>) {
+        if node.get("locked").and_then(Value::as_bool) == Some(true) {
+            if let Some(id) = node.get("id").and_then(Value::as_str) {
+                out.insert(id.to_owned());
+            }
+        }
+        if let Some(children) = node.get("children").and_then(Value::as_array) {
+            for child in children {
+                collect_locked_inline(child, out);
+            }
+        }
+    }
+    if let Some(root) = root_val.get("root") {
+        collect_locked_inline(root, &mut locked_ids);
+    }
+    // Composition schemaVersion 2 stores editable leaves in the flat `components` pool and
+    // containers (Page/Section/Grid/Stack) in the `layout` tree. A visual patch may target either
+    // an editable leaf component or a layout container, and must write schema-valid fields.
+    if root_val.get("schemaVersion").and_then(Value::as_u64) == Some(2) {
+        fn find_layout_container_mut<'a>(node: &'a mut Value, target_id: &str) -> Option<&'a mut Value> {
+            if node.get("ref").is_none()
+                && node.get("id").and_then(Value::as_str) == Some(target_id)
+            {
+                return Some(node);
+            }
+            if let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) {
+                for child in children {
+                    if let Some(found) = find_layout_container_mut(child, target_id) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        let rendered = crate::artifact_spec::composer::rendered(&root_val)?;
+        collect_locked_inline(&rendered, &mut locked_ids);
+        let mut matched_v2 = 0usize;
+        for node_id in &patch.node_ids {
+            if locked_ids.contains(node_id) {
+                return Err(AppError::invalid(format!(
+                    "节点「{node_id}」已锁定，禁止应用可视化样式或图片补丁"
+                )));
+            }
+            let component_opt = root_val
+                .get_mut("components")
+                .and_then(Value::as_object_mut)
+                .and_then(|pool| pool.get_mut(node_id));
+            if let Some(component) = component_opt {
+                let node_type = component
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let Some(props) = component.get_mut("props").and_then(Value::as_object_mut) else {
+                    return Err(AppError::invalid(format!("v2 组件 {node_id} 缺少 props")));
+                };
+                if let Some(new_text) = patch.text.as_deref() {
+                    match node_type.as_str() {
+                        "Heading" | "Text" | "Callout" | "Quote" | "Badge" => {
+                            props.insert("text".into(), Value::String(new_text.to_owned()));
+                        }
+                        // Markdown schema only allows `content`; writing `text` fails validation.
+                        "Markdown" => {
+                            props.insert("content".into(), Value::String(new_text.to_owned()));
+                        }
+                        _ => {
+                            return Err(AppError::invalid(format!(
+                                "v2 节点 {node_id}（{node_type}）不支持文本替换补丁"
+                            )));
+                        }
+                    }
+                }
+                if let Some(smap) = style_map {
+                    let mut applied_style = 0usize;
+                    for (k, v) in smap {
+                        let allowed_for_node = matches!(
+                            (node_type.as_str(), k.as_str()),
+                            ("Text", "tone" | "size")
+                                | ("Heading", "level")
+                                | ("Callout" | "Badge" | "Progress", "tone")
+                                | ("Icon", "size" | "tone")
+                        );
+                        if allowed_for_node {
+                            if node_type == "Text" && k == "size" && v.as_str() == Some("md") {
+                                props.insert("size".into(), Value::String("base".into()));
+                            } else {
+                                props.insert(k.clone(), v.clone());
+                            }
+                            applied_style += 1;
+                        }
+                    }
+                    if !smap.is_empty() && applied_style == 0 {
+                        return Err(AppError::invalid(format!(
+                            "v2 节点 {node_id}（{node_type}）不支持所选样式属性"
+                        )));
+                    }
+                }
+                if let Some(aid) = patch.asset_id.as_deref() {
+                    match node_type.as_str() {
+                        "Svg" => {
+                            if let Some(svg) = asset_svg {
+                                props.insert("content".into(), Value::String(svg.to_owned()));
+                            }
+                            props.insert("title".into(), Value::String(format!("图片 {aid}")));
+                        }
+                        "Markdown" => {
+                            let existing = props
+                                .get("content")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned();
+                            let url = asset_data_url
+                                .map(ToOwned::to_owned)
+                                .unwrap_or_else(|| format!("asset://{aid}"));
+                            props.insert(
+                                "content".into(),
+                                Value::String(format!("{existing}\n![asset]({url})")),
+                            );
+                        }
+                        _ => {
+                            return Err(AppError::invalid(format!(
+                                "v2 节点 {node_id}（{node_type}）不支持图片资源补丁"
+                            )));
+                        }
+                    }
+                }
+                matched_v2 += 1;
+                continue;
+            }
+            // Containers (Page/Section/Grid/Stack) live in the layout tree, not in `components`.
+            let Some(container) = root_val
+                .get_mut("layout")
+                .and_then(|layout| find_layout_container_mut(layout, node_id))
+            else {
+                return Err(AppError::not_found(format!(
+                    "未找到可编辑的 v2 组件或容器节点 {node_id}"
+                )));
+            };
+            let node_type = container
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if !matches!(node_type.as_str(), "Page" | "Section" | "Grid" | "Stack") {
+                return Err(AppError::not_found(format!(
+                    "未找到可编辑的 v2 组件或容器节点 {node_id}"
+                )));
+            }
+            if let Some(smap) = style_map {
+                let mut applied_style = 0usize;
+                for (k, v) in smap {
+                    let allowed_for_container = matches!(
+                        (node_type.as_str(), k.as_str()),
+                        ("Grid", "columns" | "gap") | ("Stack", "direction" | "gap" | "align")
+                    );
+                    if allowed_for_container {
+                        if let Some(obj) = container.as_object_mut() {
+                            obj.insert(k.clone(), v.clone());
+                        }
+                        applied_style += 1;
+                    }
+                }
+                if !smap.is_empty() && applied_style == 0 {
+                    return Err(AppError::invalid(format!(
+                        "v2 容器 {node_id}（{node_type}）不支持所选样式属性"
+                    )));
+                }
+            }
+            if let Some(new_text) = patch.text.as_deref() {
+                match node_type.as_str() {
+                    "Page" | "Section" => {
+                        if let Some(obj) = container.as_object_mut() {
+                            obj.insert("title".into(), Value::String(new_text.to_owned()));
+                        }
+                    }
+                    _ => {
+                        return Err(AppError::invalid(format!(
+                            "v2 容器 {node_id}（{node_type}）不支持文本替换补丁"
+                        )));
+                    }
+                }
+            }
+            if patch.asset_id.is_some() {
+                return Err(AppError::invalid(format!(
+                    "v2 容器 {node_id}（{node_type}）不支持图片资源补丁"
+                )));
+            }
+            matched_v2 += 1;
+        }
+        if matched_v2 == 0 {
+            return Err(AppError::not_found("未在 Composition v2 中找到选中的节点 ID"));
+        }
+        let serialized = serde_json::to_string_pretty(&root_val)?;
+        validate_composition_json(&serialized)?;
+        return Ok(serialized);
+    }
+    let mut matched = 0usize;
+
+    #[allow(clippy::too_many_arguments)]
+    fn patch_node(
+        val: &mut Value,
+        targets: &HashSet<&str>,
+        text: Option<&str>,
+        style_map: Option<&Map<String, Value>>,
+        asset_id: Option<&str>,
+        asset_svg: Option<&str>,
+        asset_data_url: Option<&str>,
+        locked_ids: &HashSet<String>,
+        ancestor_locked: bool,
+        matched: &mut usize,
+    ) -> AppResult<()> {
+        let Some(obj) = val.as_object_mut() else {
+            return Ok(());
+        };
+        let node_id = obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned();
+        let is_selected = !node_id.is_empty() && targets.contains(node_id.as_str());
+        if is_selected {
+            *matched += 1;
+            if ancestor_locked || locked_ids.contains(&node_id) {
+                return Err(AppError::invalid(format!(
+                    "节点「{node_id}」已锁定，禁止应用可视化样式或图片补丁"
+                )));
+            }
+            let node_type = obj
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            if let Some(new_text) = text {
+                match node_type.as_str() {
+                    "Heading" | "Text" | "Callout" | "Quote" | "Badge" => {
+                        obj.insert("text".into(), Value::String(new_text.to_owned()));
+                    }
+                    "Page" | "Section" => {
+                        obj.insert("title".into(), Value::String(new_text.to_owned()));
+                    }
+                    "Markdown" => {
+                        obj.insert("content".into(), Value::String(new_text.to_owned()));
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(smap) = style_map {
+                for (k, v) in smap {
+                    let allowed_for_node = match (node_type.as_str(), k.as_str()) {
+                        ("Text", "tone" | "size")
+                        | ("Heading", "level")
+                        | ("Callout" | "Badge" | "Progress", "tone")
+                        | ("Icon", "size" | "tone")
+                        | ("Grid", "columns" | "gap")
+                        | ("Stack", "direction" | "gap" | "align") => true,
+                        _ => false,
+                    };
+                    if allowed_for_node {
+                        // Legacy UI option value "md" maps to the canonical Text size "base".
+                        if node_type == "Text" && k == "size" && v.as_str() == Some("md") {
+                            obj.insert(k.clone(), Value::String("base".to_owned()));
+                        } else {
+                            obj.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            }
+            if let Some(aid) = asset_id {
+                match node_type.as_str() {
+                    "Svg" => {
+                        if let Some(svg) = asset_svg {
+                            obj.insert("content".into(), Value::String(svg.to_owned()));
+                        }
+                        obj.insert("title".into(), Value::String(format!("图片 {aid}")));
+                    }
+                    "Markdown" => {
+                        let existing = obj
+                            .get("content")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_owned();
+                        let url = asset_data_url
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| format!("asset://{aid}"));
+                        obj.insert(
+                            "content".into(),
+                            Value::String(format!("{existing}\n![asset]({url})")),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let child_ancestor_locked = ancestor_locked || locked_ids.contains(&node_id);
+        if let Some(children) = obj.get_mut("children").and_then(|v| v.as_array_mut()) {
+            for child in children {
+                patch_node(
+                    child,
+                    targets,
+                    text,
+                    style_map,
+                    asset_id,
+                    asset_svg,
+                    asset_data_url,
+                    locked_ids,
+                    child_ancestor_locked,
+                    matched,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    if let Some(root) = root_val.get_mut("root") {
+        patch_node(
+            root,
+            &targets,
+            patch.text.as_deref(),
+            style_map,
+            patch.asset_id.as_deref(),
+            asset_svg,
+            asset_data_url,
+            &locked_ids,
+            false,
+            &mut matched,
+        )?;
+    }
+    if matched == 0 {
+        return Err(AppError::not_found("未在 Composition 中找到选中的节点 ID"));
+    }
+    let serialized = serde_json::to_string_pretty(&root_val)?;
+    validate_composition_json(&serialized)?;
+    Ok(serialized)
 }
 
 #[cfg(test)]
@@ -1466,5 +1953,205 @@ mod tests {
         assert!(validate_composition_json(&too_many_messages).unwrap_err().message.contains("invalid message count"));
         let too_many_list = page_with(serde_json::json!([{"id": "l", "type": "List", "items": vec!["x"; MAX_LIST_ITEMS + 1]}]));
         assert!(validate_composition_json(&too_many_list).is_err());
+    }
+}
+
+#[cfg(test)]
+mod c01 {
+    use super::*;
+
+    #[test]
+    fn regression_composition_rejects_unknown_style_or_dangerous_keys() {
+        let bad = r#"{"schemaVersion":1,"root":{"id":"r","type":"Page","children":[{"id":"t1","type":"Text","text":"hi","onclick":"alert(1)"}]}}"#;
+        assert!(validate_composition_json(bad).is_err());
+    }
+
+    #[test]
+    fn gap_composition_visual_patch_supports_multi_node_text_style_and_asset_patch() {
+        let doc = r#"{"schemaVersion":1,"root":{"id":"page-1","type":"Page","children":[{"id":"t1","type":"Text","text":"旧标题"},{"id":"t2","type":"Text","text":"保持不变"}]}}"#;
+        let patch = crate::contract::CompositionVisualPatch {
+            node_ids: vec!["t1".into()],
+            text: Some("新标题".into()),
+            style_patch: Some(serde_json::json!({"tone": "accent", "size": "lg"})),
+            asset_id: None,
+        };
+        let patched = apply_visual_patch(doc, &patch).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&patched).unwrap();
+        assert_eq!(v["root"]["children"][0]["text"], "新标题");
+        assert_eq!(v["root"]["children"][0]["tone"], "accent");
+        assert_eq!(v["root"]["children"][0]["size"], "lg");
+        assert_eq!(v["root"]["children"][1]["text"], "保持不变");
+        assert!(v["root"]["children"][1].get("tone").is_none());
+
+        // Reject forbidden style/event keys
+        let bad_patch = crate::contract::CompositionVisualPatch {
+            node_ids: vec!["t1".into()],
+            text: None,
+            style_patch: Some(serde_json::json!({"onclick": "alert(1)"})),
+            asset_id: None,
+        };
+        assert!(apply_visual_patch(doc, &bad_patch).is_err());
+    }
+
+    #[test]
+    fn q02r5_07_v2_visual_patch_writes_markdown_content_and_resolves_layout_grid_stack_targets() {
+        let doc = r#"{
+          "schemaVersion": 2,
+          "components": {
+            "01950000-0000-7000-8000-000000000001": {"name": "Intro", "type": "Markdown", "props": {"content": "Old"}},
+            "01950000-0000-7000-8000-000000000002": {"name": "CellA", "type": "Text", "props": {"text": "A"}},
+            "01950000-0000-7000-8000-000000000003": {"name": "CellB", "type": "Text", "props": {"text": "B"}}
+          },
+          "layout": {
+            "id": "page", "type": "Page", "children": [
+              {"id": "main-grid", "type": "Grid", "columns": 2, "gap": "md", "children": [{"ref": "01950000-0000-7000-8000-000000000002"}]},
+              {"id": "main-stack", "type": "Stack", "direction": "vertical", "gap": "md", "children": [{"ref": "01950000-0000-7000-8000-000000000003"}, {"ref": "01950000-0000-7000-8000-000000000001"}]}
+            ]
+          },
+          "tray": []
+        }"#;
+        validate_composition_json(doc).unwrap();
+
+        // Markdown must be patched via `props.content` (the schema rejects `props.text`).
+        let md_patch = crate::contract::CompositionVisualPatch {
+            node_ids: vec!["01950000-0000-7000-8000-000000000001".into()],
+            text: Some("New Markdown".into()),
+            style_patch: None,
+            asset_id: None,
+        };
+        let after_md = apply_visual_patch(doc, &md_patch).unwrap();
+        let parsed: Value = serde_json::from_str(&after_md).unwrap();
+        assert_eq!(
+            parsed["components"]["01950000-0000-7000-8000-000000000001"]["props"]["content"],
+            "New Markdown"
+        );
+        assert!(parsed["components"]["01950000-0000-7000-8000-000000000001"]["props"]
+            .get("text")
+            .is_none());
+        validate_composition_json(&after_md).unwrap();
+
+        // Grid/Stack are layout containers (not in `components`), yet style targets must resolve.
+        let grid_patch = crate::contract::CompositionVisualPatch {
+            node_ids: vec!["main-grid".into()],
+            text: None,
+            style_patch: Some(serde_json::json!({"columns": 3, "gap": "lg"})),
+            asset_id: None,
+        };
+        let after_grid = apply_visual_patch(&after_md, &grid_patch).unwrap();
+        let parsed: Value = serde_json::from_str(&after_grid).unwrap();
+        assert_eq!(parsed["layout"]["children"][0]["columns"], 3);
+        assert_eq!(parsed["layout"]["children"][0]["gap"], "lg");
+        validate_composition_json(&after_grid).unwrap();
+
+        let stack_patch = crate::contract::CompositionVisualPatch {
+            node_ids: vec!["main-stack".into()],
+            text: None,
+            style_patch: Some(serde_json::json!({"direction": "horizontal", "gap": "sm", "align": "center"})),
+            asset_id: None,
+        };
+        let after_stack = apply_visual_patch(&after_grid, &stack_patch).unwrap();
+        let parsed: Value = serde_json::from_str(&after_stack).unwrap();
+        assert_eq!(parsed["layout"]["children"][1]["direction"], "horizontal");
+        assert_eq!(parsed["layout"]["children"][1]["gap"], "sm");
+        assert_eq!(parsed["layout"]["children"][1]["align"], "center");
+        validate_composition_json(&after_stack).unwrap();
+
+        // Invalid/unapplicable targets are rejected clearly instead of silently no-oping.
+        let unknown_patch = crate::contract::CompositionVisualPatch {
+            node_ids: vec!["missing-node".into()],
+            text: Some("x".into()),
+            style_patch: None,
+            asset_id: None,
+        };
+        assert!(apply_visual_patch(doc, &unknown_patch).is_err());
+        let unsupported_asset = crate::contract::CompositionVisualPatch {
+            node_ids: vec!["01950000-0000-7000-8000-000000000002".into()],
+            text: None,
+            style_patch: None,
+            asset_id: Some("asset-1".into()),
+        };
+        assert!(apply_visual_patch(doc, &unsupported_asset).is_err());
+    }
+
+    #[test]
+    fn q02r2_09_c01_visual_patch_enforces_locks_maps_md_and_embeds_real_assets() {
+        let doc = r##"{"schemaVersion":1,"root":{"id":"page-1","type":"Page","children":[{"id":"locked-t","type":"Text","text":"locked","locked":true},{"id":"locked-list","type":"Stack","children":[{"id":"child-t","type":"Text","text":"child"}]},{"id":"t1","type":"Text","text":"old","size":"sm"},{"id":"svg-1","type":"Svg","content":"<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"1\" height=\"1\"/></svg>"},{"id":"md-1","type":"Markdown","content":"# title"}]},"_lockedNodeIds":["locked-list"]}"##;
+        let locked_patch = crate::contract::CompositionVisualPatch {
+            node_ids: vec!["locked-t".into()],
+            text: Some("hack".into()),
+            style_patch: Some(serde_json::json!({"tone": "danger"})),
+            asset_id: None,
+        };
+        assert!(apply_visual_patch(doc, &locked_patch).is_err());
+        let child_of_locked = crate::contract::CompositionVisualPatch {
+            node_ids: vec!["child-t".into()],
+            text: Some("hack".into()),
+            style_patch: None,
+            asset_id: None,
+        };
+        assert!(
+            apply_visual_patch(doc, &child_of_locked).is_err(),
+            "child under a locked ancestor must reject visual patches"
+        );
+
+        // Legacy "md" style option normalizes to canonical "base" and re-validates.
+        let md_patch = crate::contract::CompositionVisualPatch {
+            node_ids: vec!["t1".into()],
+            text: None,
+            style_patch: Some(serde_json::json!({"size": "md"})),
+            asset_id: None,
+        };
+        let v2 = apply_visual_patch(doc, &md_patch).unwrap();
+        let v2_json: serde_json::Value = serde_json::from_str(&v2).unwrap();
+        assert_eq!(v2_json["root"]["children"][2]["size"], "base");
+
+        // Applying a second patch on the resulting v2 content works and embeds resolved assets.
+        let real_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"><circle r=\"4\"/></svg>";
+        let data_url = "data:image/png;base64,iVBORw0KGgo=";
+        let asset_patch = crate::contract::CompositionVisualPatch {
+            node_ids: vec!["svg-1".into(), "md-1".into()],
+            text: None,
+            style_patch: None,
+            asset_id: Some("asset-pic".into()),
+        };
+        let v3 = apply_visual_patch_with_assets(
+            &v2,
+            &asset_patch,
+            Some(real_svg),
+            Some(data_url),
+        )
+        .unwrap();
+        let v3_json: serde_json::Value = serde_json::from_str(&v3).unwrap();
+        assert_eq!(v3_json["root"]["children"][3]["content"], real_svg);
+        assert!(v3_json["root"]["children"][3]["title"]
+            .as_str()
+            .unwrap()
+            .contains("asset-pic"));
+        assert!(v3_json["root"]["children"][4]["content"]
+            .as_str()
+            .unwrap()
+            .contains(data_url));
+        validate_composition_json(&v3).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod f07 {
+    use crate::repo::test_conn;
+
+    #[test]
+    fn gap_custom_artifact_types_declarative_registry_table() {
+        let conn = test_conn();
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='custom_artifact_types')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            exists,
+            "RF07 gap: 缺少 custom_artifact_types 声明式自定义作品类型注册表（拒绝可执行代码、卸载后保留原始数据只读）"
+        );
     }
 }

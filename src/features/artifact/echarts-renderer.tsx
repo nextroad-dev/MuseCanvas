@@ -27,8 +27,11 @@ import {
 } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import { ChartBarIcon, TableIcon } from '@/components/icons/muse'
+import { api } from '@/lib/backend'
 import { cn } from '@/lib/cn'
 import { iconSize } from '@/components/ui/size'
+import type { ChartDataBinding } from '@/lib/contract'
+import { notifyArtifactDataChanged, subscribeArtifactDataChanged } from './artifact-data-events'
 import type { ChartSpec } from './spec'
 
 echarts.use([
@@ -501,6 +504,11 @@ export interface EChartsRendererProps {
   className?: string
   /** Rendered on the left of the caption row (before the title). */
   headerSlot?: React.ReactNode
+  onReload?: () => void
+  conversationId?: string
+  artifactId?: string
+  /** Changes when the chart artifact version/content updates, forcing a binding refetch. */
+  refreshKey?: string | number
 }
 
 export function renderChartSpecToPngDataUrl(
@@ -535,7 +543,16 @@ export function renderChartSpecToPngDataUrl(
   }
 }
 
-export function EChartsRenderer({ spec, height = 280, className, headerSlot }: EChartsRendererProps) {
+export function EChartsRenderer({
+  spec,
+  height = 280,
+  className,
+  headerSlot,
+  onReload,
+  conversationId,
+  artifactId,
+  refreshKey,
+}: EChartsRendererProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const chartRef = useRef<echarts.ECharts | null>(null)
   const [mode, setMode] = useState<'chart' | 'table'>('chart')
@@ -633,6 +650,87 @@ export function EChartsRenderer({ spec, height = 280, className, headerSlot }: E
     }
   }, [mode, option])
 
+  const [recomputing, setRecomputing] = useState(false)
+  const [recomputeNote, setRecomputeNote] = useState<string | null>(null)
+  const datasetBindingId = spec.datasetBindingId
+  const [bindingState, setBindingState] = useState<ChartDataBinding | null>(null)
+  const [bindingError, setBindingError] = useState<string | null>(null)
+  const [bindingRefreshSeq, setBindingRefreshSeq] = useState(0)
+
+  // Sibling sheet updates / chart artifact updates are observable in-app, so refetch
+  // the live binding instead of keeping a stale closure over the initial binding state.
+  useEffect(() => {
+    return subscribeArtifactDataChanged((detail) => {
+      if (detail.conversationId && conversationId && detail.conversationId !== conversationId) return
+      const touchesBinding =
+        detail.kind === 'datasetUpdated' ||
+        (detail.kind === 'artifactUpdated' &&
+          (!detail.artifactId || !artifactId || detail.artifactId === artifactId))
+      if (!touchesBinding) return
+      if (detail.kind === 'datasetUpdated') {
+        setBindingState((prev) =>
+          prev && (!detail.datasetArtifactId || prev.datasetArtifactId === detail.datasetArtifactId)
+            ? { ...prev, stale: true }
+            : prev,
+        )
+      }
+      setBindingRefreshSeq((seq) => seq + 1)
+    })
+  }, [conversationId, artifactId])
+
+  useEffect(() => {
+    if (!datasetBindingId) {
+      setBindingState(null)
+      setBindingError(null)
+      return
+    }
+    let cancelled = false
+    setBindingError(null)
+    void api
+      .chartDataBindingGet(datasetBindingId)
+      .then((binding) => {
+        if (cancelled) return
+        setBindingState(binding)
+      })
+      .catch((error: unknown) => {
+        if (cancelled) return
+        setBindingState((prev) =>
+          prev && prev.id === datasetBindingId ? { ...prev, stale: true } : null,
+        )
+        setBindingError(error instanceof Error ? error.message : '无法读取图表数据绑定')
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [datasetBindingId, refreshKey, bindingRefreshSeq])
+
+  const handleRecomputeBinding = async () => {
+    if (!datasetBindingId) return
+    setRecomputing(true)
+    setRecomputeNote(null)
+    try {
+      const updated = await api.chartRecomputeBinding(datasetBindingId, null, null)
+      setBindingState(updated)
+      setRecomputeNote(`数据绑定已按最新数据源重算 (${updated.datasetVersion})`)
+      // Refresh after recompute so any concurrent source update is reflected too.
+      setBindingRefreshSeq((seq) => seq + 1)
+      if (artifactId) {
+        notifyArtifactDataChanged({
+          kind: 'artifactUpdated',
+          conversationId,
+          artifactId,
+          datasetArtifactId: updated.datasetArtifactId ?? undefined,
+        })
+      }
+      onReload?.()
+    } catch (e) {
+      setRecomputeNote(e instanceof Error ? e.message : '数据绑定重算失败')
+      setBindingRefreshSeq((seq) => seq + 1)
+    } finally {
+      setRecomputing(false)
+    }
+  }
+
   return (
     <figure className={cn('group/chart m-0 flex min-w-0 flex-col gap-3', className)}>
       <figcaption className="flex items-start justify-between gap-2">
@@ -641,6 +739,21 @@ export function EChartsRenderer({ spec, height = 280, className, headerSlot }: E
           {spec.subtitle && <div className="text-xs text-muted-foreground break-words">{spec.subtitle}</div>}
         </div>
         <div className="flex shrink-0 items-center gap-1 transition-opacity pointer-fine:opacity-0 group-hover/chart:opacity-100 focus-within:opacity-100">
+          {datasetBindingId && (
+            <button
+              type="button"
+              disabled={recomputing}
+              onClick={() => void handleRecomputeBinding()}
+              className="rounded-control border border-border bg-tonal px-2 py-0.5 text-xs text-foreground hover:bg-tonal-hover"
+            >
+              {recomputing
+                ? '重算中…'
+                : bindingState?.stale
+                  ? '数据源已更新 · 重算绑定'
+                  : '重算绑定'}
+            </button>
+          )}
+          {recomputeNote && <span className="text-xs text-muted-foreground">{recomputeNote}</span>}
           {headerSlot && <div className="shrink-0">{headerSlot}</div>}
           <div role="group" aria-label="图表视图切换" className="flex shrink-0 items-center gap-0.5 rounded-control bg-tonal p-0.5">
           <button
@@ -670,6 +783,16 @@ export function EChartsRenderer({ spec, height = 280, className, headerSlot }: E
           </div>
         </div>
       </figcaption>
+      {datasetBindingId && bindingState?.stale && !recomputing && (
+        <div role="status" className="rounded-control bg-warning-soft px-2.5 py-1 text-xs text-warning">
+          数据源已更新，图表绑定需重算以同步最新数据。
+        </div>
+      )}
+      {datasetBindingId && bindingError && (
+        <div role="alert" className="rounded-control bg-warning-soft px-2.5 py-1 text-xs text-warning">
+          图表数据绑定读取失败：{bindingError}
+        </div>
+      )}
       {mode === 'chart' ? (
         renderError ? (
           <div

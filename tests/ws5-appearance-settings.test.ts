@@ -8,6 +8,7 @@ import {
   resolveEffectiveTheme,
   updateAppearance,
 } from '@/lib/appearance'
+import { installDesktopGuards } from '@/lib/desktop'
 
 const ROOT = process.cwd()
 
@@ -88,20 +89,123 @@ describe('WS5 设置弹窗：深链目标解析与返回层级', () => {
 })
 
 describe('WS5 桌面守卫：快捷键与拖放防护', () => {
-  const desktopSource = readFileSync(join(ROOT, 'src', 'lib', 'desktop.ts'), 'utf8')
+  type Listener = (event: Record<string, unknown>) => void
 
-  it('绑定 Ctrl/Cmd+N / B / 逗号，且拦截浏览器默认与外部拖放导航', () => {
-    expect(desktopSource).toContain('onNewConversation')
-    expect(desktopSource).toContain('onToggleSidebar')
-    expect(desktopSource).toContain('onToggleSettings')
-    expect(desktopSource).toContain("key === 'n'")
-    expect(desktopSource).toContain("key === 'b'")
-    expect(desktopSource).toContain("e.key === ','")
-    expect(desktopSource).toContain("addEventListener('drop', preventDrop)")
-    expect(desktopSource).toContain("addEventListener('dragover', preventDrop)")
+  function createFakeWindow() {
+    const listeners = new Map<string, Set<Listener>>()
+    const selection = { text: '' }
+    return {
+      selection,
+      addEventListener(type: string, fn: Listener) {
+        if (!listeners.has(type)) listeners.set(type, new Set())
+        listeners.get(type)!.add(fn)
+      },
+      removeEventListener(type: string, fn: Listener) {
+        listeners.get(type)?.delete(fn)
+      },
+      getSelection: () => ({ toString: () => selection.text }),
+      listenerCount: (type: string) => listeners.get(type)?.size ?? 0,
+      dispatch(type: string, event: Record<string, unknown>) {
+        for (const fn of listeners.get(type) ?? []) fn(event)
+      },
+    }
+  }
+
+  function createKeyEvent(init: Record<string, unknown> = {}) {
+    return {
+      key: 'n',
+      keyCode: 78,
+      ctrlKey: true,
+      metaKey: false,
+      altKey: false,
+      shiftKey: false,
+      isComposing: false,
+      prevented: 0,
+      target: null,
+      preventDefault() {
+        this.prevented += 1
+      },
+      ...init,
+    }
+  }
+
+  function withFakeWindow<T>(run: (fake: ReturnType<typeof createFakeWindow>) => T): T {
+    const fake = createFakeWindow()
+    const g = globalThis as { window?: unknown; HTMLElement?: unknown }
+    const previousWindow = g.window
+    const previousHTMLElement = g.HTMLElement
+    g.window = fake
+    g.HTMLElement ??= class {}
+    try {
+      return run(fake)
+    } finally {
+      g.window = previousWindow
+      if (previousHTMLElement === undefined) delete g.HTMLElement
+      else g.HTMLElement = previousHTMLElement
+    }
+  }
+
+  it('默认绑定 Ctrl/Cmd+N / B / 逗号，并拦截浏览器默认、外部拖放导航与空选区右键菜单', () => {
+    withFakeWindow((fake) => {
+      const calls: string[] = []
+      const uninstall = installDesktopGuards({
+        onNewConversation: () => calls.push('new'),
+        onToggleSidebar: () => calls.push('sidebar'),
+        onToggleSettings: () => calls.push('settings'),
+      })
+      const newEvent = createKeyEvent({ key: 'n' })
+      const sidebarEvent = createKeyEvent({ key: 'b', keyCode: 66 })
+      const settingsEvent = createKeyEvent({ key: ',', keyCode: 188, ctrlKey: false, metaKey: true })
+      fake.dispatch('keydown', newEvent)
+      fake.dispatch('keydown', sidebarEvent)
+      fake.dispatch('keydown', settingsEvent)
+      expect(calls).toEqual(['new', 'sidebar', 'settings'])
+      expect(newEvent.prevented).toBe(1)
+      expect(sidebarEvent.prevented).toBe(1)
+      expect(settingsEvent.prevented).toBe(1)
+
+      const dropEvent = createKeyEvent({})
+      const dragOverEvent = createKeyEvent({})
+      fake.dispatch('drop', dropEvent)
+      fake.dispatch('dragover', dragOverEvent)
+      expect(dropEvent.prevented).toBe(1)
+      expect(dragOverEvent.prevented).toBe(1)
+
+      const contextMenuEvent = createKeyEvent({})
+      fake.dispatch('contextmenu', contextMenuEvent)
+      expect(contextMenuEvent.prevented).toBe(1)
+
+      // 有文本选区时保留原生右键菜单
+      fake.selection.text = 'selected text'
+      const contextMenuWithSelection = createKeyEvent({})
+      fake.dispatch('contextmenu', contextMenuWithSelection)
+      expect(contextMenuWithSelection.prevented).toBe(0)
+
+      uninstall()
+      expect(fake.listenerCount('keydown')).toBe(0)
+    })
   })
 
-  it('组合输入（输入法）期间不触发全局快捷键', () => {
-    expect(desktopSource).toContain('e.isComposing')
+  it('按持久化绑定覆盖默认快捷键，且组合输入（输入法）期间不触发', () => {
+    withFakeWindow((fake) => {
+      const calls: string[] = []
+      const uninstall = installDesktopGuards({
+        onNewConversation: () => calls.push('new'),
+        onToggleSidebar: () => calls.push('sidebar'),
+        onToggleSettings: () => calls.push('settings'),
+        getBindings: () => [
+          { commandId: 'chat.new', scope: 'global', chord: 'Mod+K' },
+          { commandId: 'sidebar.toggle', scope: 'global', chord: 'Mod+B' },
+        ],
+      })
+      fake.dispatch('keydown', createKeyEvent({ key: 'n' }))
+      expect(calls).toEqual([])
+      fake.dispatch('keydown', createKeyEvent({ key: 'k', keyCode: 75 }))
+      expect(calls).toEqual(['new'])
+      fake.dispatch('keydown', createKeyEvent({ key: 'n', isComposing: true }))
+      fake.dispatch('keydown', createKeyEvent({ key: 'k', keyCode: 229 }))
+      expect(calls).toEqual(['new'])
+      uninstall()
+    })
   })
 })

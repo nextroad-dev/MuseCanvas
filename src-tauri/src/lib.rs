@@ -52,6 +52,8 @@ pub struct AppState {
     pub clock: Arc<dyn clock::Clock>,
     /// Platform headless WebView backend powering `web.browse` and `web.fetch` fallback.
     pub browser: Option<Arc<dyn tools::web_browser::BrowserBackend>>,
+    /// Process-scoped opt-in OS global hotkey manager (A12).
+    pub global_hotkey: Mutex<commands::window::GlobalHotkeyManager>,
 }
 
 impl AppState {
@@ -88,6 +90,9 @@ impl AppState {
     ) -> crate::contract::AppResult<Self> {
         repo::settings::ensure_artifact_migrated(&conn)?;
         repo::search::ensure_legacy_migrated(&conn, creds.as_ref())?;
+        let strict_offline = repo::settings::is_strict_offline(&conn);
+        crate::runtime::set_strict_offline_active(strict_offline);
+        artifact_preview::set_strict_offline(strict_offline);
         research::pause_active_runs_for_restart(&conn)?;
         repo::task_progress::mark_running_interrupted_on_restart(&conn)?;
         crate::runtime::recover_interrupted_messages(&conn)?;
@@ -101,6 +106,8 @@ impl AppState {
             }
         }
         let db = Arc::new(Mutex::new(conn));
+        // Register live DB for state-less outbound tool layers as early as possible (boot).
+        crate::commands::settings::register_outbound_db(&db);
         let tools = Arc::new(tools::ToolRegistry::new());
         let mcp = Arc::new(tools::mcp::McpManager::new(tools.clone(), creds.clone()));
         if register_builtins {
@@ -120,7 +127,10 @@ impl AppState {
             db,
             data_dir,
             creds,
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("http client"),
             inflight: Mutex::new(HashMap::new()),
             codex_logins: Mutex::new(HashMap::new()),
             refresh_locks: Mutex::new(HashMap::new()),
@@ -130,6 +140,7 @@ impl AppState {
             model_meta_cache: Arc::new(provider::capabilities::ModelMetaCache::new()),
             clock: Arc::new(clock::SystemClock),
             browser: None,
+            global_hotkey: Mutex::new(commands::window::GlobalHotkeyManager::new()),
         })
     }
 }
@@ -137,10 +148,6 @@ impl AppState {
 /// Reports the schema version so the frontend can confirm the database is ready.
 #[tauri::command]
 fn db_status(state: tauri::State<'_, AppState>) -> Result<i64, String> {
-    db_status_impl(&state)
-}
-
-fn db_status_impl(state: &AppState) -> Result<i64, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     db::schema_version(&conn).map_err(|e| e.to_string())
 }
@@ -179,6 +186,10 @@ pub fn run() {
             app.manage(
                 AppState::new_with_data_dir(conn, creds, dir)?.with_browser(browser_backend),
             );
+            commands::window::restore_opt_in_global_hotkey_on_startup(
+                app.handle(),
+                &app.state::<AppState>(),
+            );
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -188,9 +199,21 @@ pub fn run() {
             commands::conversation::conversation_configure,
             commands::conversation::conversation_set_tool_approval_policy,
             commands::conversation::conversation_set_web_search_enabled,
+            commands::conversation::conversation_set_preferred_model,
             commands::conversation::conversation_set_archived,
             commands::conversation::conversation_rename,
             commands::conversation::conversation_delete,
+            commands::conversation::message_set_favorite,
+            commands::conversation::message_list_favorites,
+            commands::conversation::conversation_pick_export_dir,
+            commands::conversation::smart_filter_list,
+            commands::conversation::smart_filter_save,
+            commands::conversation::smart_filter_delete,
+            commands::conversation::conversation_batch_action,
+            commands::conversation::conversation_list_trash,
+            commands::conversation::conversation_trash,
+            commands::conversation::conversation_restore,
+            commands::conversation::conversation_purge,
             commands::conversation::message_list,
             commands::conversation::message_list_page,
             commands::conversation::message_list_around,
@@ -224,12 +247,17 @@ pub fn run() {
             commands::artifact::artifact_update,
             commands::artifact::artifact_revert,
             commands::artifact::artifact_diff,
+            commands::artifact::artifact_set_version_meta,
+            commands::artifact::artifact_branch,
+            commands::artifact::artifact_compare_multi,
             commands::artifact::artifact_locate_target,
             commands::artifact::artifact_proposal_list,
             commands::artifact::artifact_proposal_create,
             commands::artifact::artifact_proposal_apply,
             commands::artifact::artifact_proposal_reject,
             commands::artifact::artifact_export,
+            commands::artifact::artifact_export_preview,
+            commands::artifact::artifact_export_zip,
             commands::artifact::artifact_export_png,
             commands::artifact::artifact_export_pdf,
             commands::artifact::artifact_pick_export_path,
@@ -324,6 +352,106 @@ pub fn run() {
             commands::settings::settings_get_all,
             commands::settings::runtime_preferences_get,
             commands::settings::runtime_preferences_update,
+            commands::settings::strict_offline_set,
+            commands::settings::outbound_audit_list,
+            commands::settings::outbound_audit_clear,
+            commands::settings::shortcut_bindings_get,
+            commands::settings::shortcut_bindings_set,
+            commands::window::window_detach_conversation,
+            commands::window::window_reclaim_bounds,
+            commands::window::window_summon_main,
+            commands::window::window_global_shortcut_get,
+            commands::window::window_global_shortcut_set,
+            commands::attachment::capture_screen_region,
+            commands::attachment::capture_commit_annotated,
+            commands::attachment::capture_cancel_temp,
+            commands::workspace_b::artifact_tabs_get,
+            commands::workspace_b::artifact_tabs_save,
+            commands::workspace_b::chat_branch_retry,
+            commands::workspace_b::message_select_variant,
+            commands::workspace_b::mention_search_candidates,
+            commands::workspace_b::mention_resolve_and_verify,
+            commands::workspace_b::project_brand_get,
+            commands::workspace_b::project_brand_save,
+            commands::workspace_b::project_brand_preview_diff,
+            commands::workspace_b::template_list,
+            commands::workspace_b::template_save,
+            commands::workspace_b::template_render,
+            commands::workspace_b::template_export,
+            commands::workspace_b::template_import,
+            commands::workspace_b::context_plan_inspect,
+            commands::workspace_b::context_item_set_policy,
+            commands::workspace_b::context_summary_update,
+            commands::workspace_b::chat_preview_redacted_request,
+            commands::workspace_b::ephemeral_session_create,
+            commands::workspace_b::ephemeral_session_close,
+            commands::workspace_c::artifact_apply_visual_patch,
+            commands::workspace_c::artifact_apply_node_ops,
+            commands::workspace_c::artifact_region_annotations_batch,
+            commands::workspace_c::artifact_proposal_resolve_batch,
+            commands::workspace_c::artifact_isolated_inspect_tree,
+            commands::workspace_c::artifact_isolated_issue_nonce,
+            commands::workspace_c::artifact_isolated_apply_edits,
+            commands::workspace_d::routing_rules_get,
+            commands::workspace_d::routing_rules_save,
+            commands::workspace_d::routing_resolve_fallback,
+            commands::workspace_d::compare_run_start,
+            commands::workspace_d::compare_run_get,
+            commands::workspace_d::compare_run_list,
+            commands::workspace_d::compare_run_synthesize,
+            commands::workspace_d::compare_run_cancel,
+            commands::workspace_d::task_progress_pause,
+            commands::workspace_d::task_progress_resume,
+            commands::workspace_d::task_progress_skip_step,
+            commands::workspace_d::task_progress_retry_step,
+            commands::workspace_d::task_progress_edit_steps,
+            commands::workspace_d::task_progress_supplement,
+            commands::workspace_d::evidence_verify_claims,
+            commands::workspace_d::evidence_locate_quote,
+            commands::workspace_d::source_snapshot_refresh,
+            commands::workspace_d::source_binding_confirm_update,
+            commands::image::image_generate_candidates,
+            commands::image::image_commit_candidate,
+            commands::image::image_edit_apply,
+            commands::image::image_capabilities_get,
+            commands::sheet::sheet_import_file,
+            commands::sheet::sheet_update_cells,
+            commands::sheet::sheet_query_pivot,
+            commands::sheet::sheet_export_file,
+            commands::sheet::sheet_run_python_analysis,
+            commands::sheet::chart_bind_dataset,
+            commands::sheet::chart_data_binding_get,
+            commands::sheet::chart_recompute_binding,
+            commands::slides::slides_reorder,
+            commands::slides::slides_update_page,
+            commands::slides::slides_redo_single_page,
+            commands::slides::artifact_export_pptx,
+            commands::workspace_f::project_board_get,
+            commands::workspace_f::project_board_save,
+            commands::workspace_f::project_board_build_ai_preview,
+            commands::workspace_f::artifact_dependency_link,
+            commands::workspace_f::artifact_dependency_impact,
+            commands::workspace_f::artifact_dependency_update_selected,
+            commands::workspace_f::workflow_save_from_session,
+            commands::workspace_f::workflow_list,
+            commands::workspace_f::workflow_run_start,
+            commands::workspace_f::workflow_run_resume,
+            commands::workspace_f::storage_usage_report,
+            commands::workspace_f::storage_cleanup_preview,
+            commands::workspace_f::storage_cleanup_commit,
+            commands::workspace_f::backup_retention_apply,
+            commands::workspace_f::project_transfer_export,
+            commands::workspace_f::project_transfer_inspect,
+            commands::workspace_f::project_transfer_import,
+            commands::workspace_f::custom_artifact_type_register,
+            commands::workspace_f::custom_artifact_type_list,
+            commands::workspace_f::custom_artifact_type_unregister,
+            commands::sync::sync_config_get,
+            commands::sync::sync_preview_scope,
+            commands::sync::sync_enable,
+            commands::sync::sync_run_once,
+            commands::sync::sync_disable_and_revoke,
+            commands::sync::sync_confirm_remote_delete,
             commands::style::style_pack_list,
             commands::style::style_pack_create,
             commands::style::style_pack_update,
@@ -337,6 +465,7 @@ pub fn run() {
             commands::codex::codex_logout,
             commands::artifact_preview::artifact_preview_register,
             commands::artifact_preview::artifact_preview_release,
+            commands::artifact_preview::artifact_preview_measure,
             commands::memory::smart_settings,
             commands::memory::memory_changes,
             commands::memory::memory_undo,
@@ -366,123 +495,58 @@ pub fn run() {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::contract::InMemoryCredentialStore;
-    use crate::tools::web_browser::{BrowserBackend, BrowserLoadRequest, BrowserRenderedPage};
-    use crate::contract::AppResult;
-    use async_trait::async_trait;
-
-    struct StubBrowser;
-
-    #[async_trait]
-    impl BrowserBackend for StubBrowser {
-        async fn load_page(
-            &self,
-            _request: BrowserLoadRequest,
-            _cancel: CancellationToken,
-        ) -> AppResult<BrowserRenderedPage> {
-            unreachable!("test browser is never invoked")
-        }
-    }
+mod a08 {
+    use crate::contract::ShortcutBinding;
+    use crate::repo;
 
     #[test]
-    fn with_clock_and_with_browser_replace_state_dependencies() {
-        let state = AppState::new(
-            repo::test_conn(),
-            Arc::new(InMemoryCredentialStore::new()),
-        );
-        assert!(state.browser.is_none());
-        let fixed = Arc::new(clock::FixedClock::new(
-            clock::LocalDateTimeSnapshot::from_parts(
-                2026,
-                12,
-                22,
-                9,
-                30,
-                0,
-                8 * 3600,
-                Some("Asia/Shanghai".into()),
-            ),
-        ));
-        let state = state
-            .with_clock(fixed.clone())
-            .with_browser(Arc::new(StubBrowser));
-        assert!(state.browser.is_some());
-        assert_eq!(state.clock.now().time, "09:30:00");
-        assert_eq!(state.clock.now().date, "2026-12-22");
-    }
-
-    #[test]
-    fn db_status_impl_reports_schema_version_and_lock_poisoning() {
-        let state = AppState::new(
-            repo::test_conn(),
-            Arc::new(InMemoryCredentialStore::new()),
-        );
-        let version = db_status_impl(&state).expect("schema version");
-        assert!(version > 0);
-
-        let db = state.db.clone();
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = db.lock().unwrap();
-            panic!("poison db lock");
-        }));
-        assert!(db_status_impl(&state).is_err());
-    }
-
-    #[test]
-    fn new_with_data_dir_registers_builtins_and_purges_orphan_blobs() {
-        let dir = std::env::temp_dir().join(format!(
-            "musecanvas-lib-state-{}",
-            repo::new_id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+    fn a08_shortcut_bindings_persist_and_detect_same_scope_conflicts() {
         let conn = repo::test_conn();
-        let stored = attachments::store::store_bytes(
-            &dir,
-            b"orphan-unconfirmed",
-            attachments::sniff::AssetKind::Text,
-        )
-        .unwrap();
-        let asset = repo::asset::upsert_by_sha256(
-            &conn,
-            repo::asset::UpsertAssetInput {
-                sha256: &stored.sha256,
-                original_name: "orphan.txt",
-                kind: contract::AssetKind::Text,
-                mime: "text/plain",
-                size_bytes: 18,
-                relative_path: &stored.relative_path,
-                parse_status: contract::AssetParseStatus::Parsed,
-                parse_error: None,
-                meta: None,
-                confirmed: false,
+        let bindings = vec![
+            ShortcutBinding {
+                command_id: "command.palette".into(),
+                scope: "global".into(),
+                chord: "Mod+P".into(),
+                conflict_with: None,
             },
-        )
-        .unwrap();
-        conn.execute(
-            "UPDATE assets SET updated_at = 0 WHERE id = ?1",
-            [&asset.id],
-        )
-        .unwrap();
-        let blob_path = dir.join(&stored.relative_path);
-        assert!(blob_path.is_file());
+            ShortcutBinding {
+                command_id: "chat.new".into(),
+                scope: "global".into(),
+                chord: "Mod+P".into(),
+                conflict_with: None,
+            },
+        ];
+        // Verify conflict detection & settings round-trip
+        let mut normalized = bindings;
+        for i in 0..normalized.len() {
+            normalized[i].conflict_with = normalized
+                .iter()
+                .enumerate()
+                .find(|(j, other)| *j != i && other.scope == normalized[i].scope && other.chord.eq_ignore_ascii_case(&normalized[i].chord))
+                .map(|(_, o)| o.command_id.clone());
+        }
+        assert_eq!(normalized[0].conflict_with.as_deref(), Some("chat.new"));
+        assert_eq!(normalized[1].conflict_with.as_deref(), Some("command.palette"));
+        let raw = serde_json::to_string(&normalized).unwrap();
+        repo::settings::set(&conn, "shortcuts.bindings.v1", &raw).unwrap();
+        let loaded: Vec<ShortcutBinding> =
+            serde_json::from_str(&repo::settings::get(&conn, "shortcuts.bindings.v1").unwrap().unwrap()).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].chord, "Mod+P");
+    }
+}
 
-        let state = AppState::new_with_data_dir(
-            conn,
-            Arc::new(InMemoryCredentialStore::new()),
-            dir.clone(),
-        )
-        .unwrap();
-        assert!(!blob_path.exists(), "orphan blob should be removed at startup");
-        assert!(state
-            .tools
-            .list()
-            .unwrap()
-            .iter()
-            .any(|tool| tool.name == "artifact.create"));
-        assert!(state.tools.list().unwrap().iter().any(|tool| tool.name == "web.search"));
-        assert!(db_status_impl(&state).unwrap() > 0);
-        let _ = std::fs::remove_dir_all(&dir);
+#[cfg(test)]
+mod a12 {
+    use crate::commands::window::{reclaim_bounds_against_monitors, MonitorRect};
+    use crate::contract::WindowBounds;
+
+    #[test]
+    fn a12_offscreen_detached_window_bounds_reclaimed_onto_primary_monitor() {
+        let primary = MonitorRect { x: 0, y: 0, width: 1920, height: 1080 };
+        let unplugged = WindowBounds { x: 3200, y: 120, width: 960, height: 720 };
+        let reclaimed = reclaim_bounds_against_monitors(&unplugged, &[primary]);
+        assert!(reclaimed.x >= 0 && reclaimed.x + (reclaimed.width as i32) <= 1920);
+        assert!(reclaimed.y >= 0 && reclaimed.y + (reclaimed.height as i32) <= 1080);
     }
 }

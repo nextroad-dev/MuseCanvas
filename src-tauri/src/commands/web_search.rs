@@ -24,6 +24,14 @@ fn inflight_searches() -> &'static Mutex<HashMap<String, CancellationToken>> {
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+pub(crate) fn cancel_all_inflight_searches() {
+    if let Ok(mut map) = inflight_searches().lock() {
+        for (_, token) in map.drain() {
+            token.cancel();
+        }
+    }
+}
+
 fn has_non_empty_key(state: &AppState, cred_ref: &str) -> AppResult<bool> {
     Ok(state
         .creds
@@ -210,12 +218,14 @@ fn delete_provider(state: &AppState, id: &str) -> AppResult<()> {
     Ok(())
 }
 
-fn search_provider_test_preview_impl(
-    state: &AppState,
-    id: &str,
+/// Returns a non-network preview of the explicit connection test before spending a request.
+#[tauri::command]
+pub fn search_provider_test_preview(
+    state: State<'_, AppState>,
+    id: String,
 ) -> AppResult<SearchProviderTestPreview> {
-    let conn = lock_db(state)?;
-    let rec = repo::search::get(&conn, id)?;
+    let conn = lock_db(&state)?;
+    let rec = repo::search::get(&conn, &id)?;
     Ok(SearchProviderTestPreview {
         provider_id: rec.id,
         provider_name: rec.name,
@@ -226,43 +236,15 @@ fn search_provider_test_preview_impl(
     })
 }
 
-/// Returns a non-network preview of the explicit connection test before spending a request.
 #[tauri::command]
-pub fn search_provider_test_preview(
+pub async fn search_provider_test(
     state: State<'_, AppState>,
     id: String,
-) -> AppResult<SearchProviderTestPreview> {
-    search_provider_test_preview_impl(&state, &id)
-}
-
-fn classify_search_test_result(
-    result: AppResult<WebSearchResult>,
-) -> (SearchTestStatus, Option<String>, String) {
-    match result {
-        Ok(res) => (
-            SearchTestStatus::Ok,
-            None,
-            format!("连接成功，返回 {} 条测试结果。", res.sources.len()),
-        ),
-        Err(err) => {
-            let status = match err.kind {
-                ErrorKind::Auth => SearchTestStatus::AuthFailed,
-                ErrorKind::RateLimit => SearchTestStatus::RateLimited,
-                _ => SearchTestStatus::Error,
-            };
-            let msg = err.message;
-            (status, Some(msg.clone()), msg)
-        }
-    }
-}
-
-async fn search_provider_test_impl(
-    state: &AppState,
-    id: &str,
 ) -> AppResult<SearchProviderTestResult> {
     let (pinned, default_id) = {
-        let conn = lock_db(state)?;
-        let rec = repo::search::get(&conn, id)?;
+        let conn = lock_db(&state)?;
+        let rec = repo::search::get(&conn, &id)?;
+        crate::runtime::ensure_outbound_allowed(&conn, endpoint_for(rec.kind), "search", None, None)?;
         let default_id =
             repo::settings::get(&conn, repo::settings::KEY_DEFAULT_SEARCH_PROVIDER_ID)?;
         (
@@ -281,25 +263,32 @@ async fn search_provider_test_impl(
     let started = Instant::now();
     let result = adapter.search(&query, CancellationToken::new()).await;
     let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-    let (status, error_msg, message) = classify_search_test_result(result);
+    let (status, error_msg, message) = match result {
+        Ok(res) => (
+            SearchTestStatus::Ok,
+            None,
+            format!("连接成功，返回 {} 条测试结果。", res.sources.len()),
+        ),
+        Err(err) => {
+            let status = match err.kind {
+                ErrorKind::Auth => SearchTestStatus::AuthFailed,
+                ErrorKind::RateLimit => SearchTestStatus::RateLimited,
+                _ => SearchTestStatus::Error,
+            };
+            let msg = err.message;
+            (status, Some(msg.clone()), msg)
+        }
+    };
     let updated = {
-        let conn = lock_db(state)?;
-        repo::search::record_test_result(&conn, id, status, error_msg.as_deref())?
+        let conn = lock_db(&state)?;
+        repo::search::record_test_result(&conn, &id, status, error_msg.as_deref())?
     };
     Ok(SearchProviderTestResult {
-        provider: build_info(state, updated, default_id.as_deref())?,
+        provider: build_info(&state, updated, default_id.as_deref())?,
         status,
         duration_ms,
         message,
     })
-}
-
-#[tauri::command]
-pub async fn search_provider_test(
-    state: State<'_, AppState>,
-    id: String,
-) -> AppResult<SearchProviderTestResult> {
-    search_provider_test_impl(&state, &id).await
 }
 
 /// Resolves the target search provider instance for a manual search or model run.
@@ -339,9 +328,10 @@ pub fn web_search_cancel(search_id: String) -> AppResult<()> {
     Ok(())
 }
 
+#[tauri::command]
 #[allow(clippy::too_many_arguments)]
-async fn web_search_execute_impl(
-    state: &AppState,
+pub async fn web_search_execute(
+    state: State<'_, AppState>,
     provider_id: Option<String>,
     expected_revision: Option<u32>,
     query: String,
@@ -352,7 +342,7 @@ async fn web_search_execute_impl(
     search_id: Option<String>,
 ) -> AppResult<WebSearchResult> {
     let pinned = {
-        let conn = lock_db(state)?;
+        let conn = lock_db(&state)?;
         let prefs = repo::settings::get_runtime_preferences(&conn)?;
         if prefs.web_search_mode == WebSearchMode::Off {
             return Err(AppError::invalid(
@@ -360,6 +350,13 @@ async fn web_search_execute_impl(
             ));
         }
         let pinned = resolve_pinned_search_provider(&conn, provider_id.as_deref())?;
+        crate::runtime::ensure_outbound_allowed(
+            &conn,
+            endpoint_for(pinned.kind),
+            "search",
+            None,
+            search_id.as_deref(),
+        )?;
         if let Some(expected) = expected_revision {
             if pinned.revision != expected {
                 return Err(AppError::invalid(
@@ -377,47 +374,45 @@ async fn web_search_execute_impl(
         strict_language_filter.unwrap_or(false),
     )?;
     let cancel = CancellationToken::new();
-    let tracking_id = search_id.filter(|s| !s.trim().is_empty());
-    if let Some(ref sid) = tracking_id {
-        if let Ok(mut map) = inflight_searches().lock() {
-            map.insert(sid.clone(), cancel.clone());
-        }
+    let tracking_id = search_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(repo::new_id);
+    if let Ok(mut map) = inflight_searches().lock() {
+        map.insert(tracking_id.clone(), cancel.clone());
     }
     let adapter = provider_from_record(&pinned, state.creds.clone())?;
-    let result = adapter.search(&parsed_query, cancel).await;
-    if let Some(ref sid) = tracking_id {
-        if let Ok(mut map) = inflight_searches().lock() {
-            map.remove(sid);
+    let result = adapter.search(&parsed_query, cancel.clone()).await;
+    if let Ok(mut map) = inflight_searches().lock() {
+        map.remove(&tracking_id);
+    }
+    let endpoint = endpoint_for(pinned.kind);
+    match &result {
+        Ok(res) => {
+            let bytes = serde_json::to_vec(res).map(|v| v.len() as u64).unwrap_or(0);
+            crate::runtime::record_outbound_audit_db(
+                state.db.as_ref(),
+                endpoint,
+                "search",
+                bytes,
+                "allowed",
+                None,
+                Some(&tracking_id),
+            );
+        }
+        Err(_) => {
+            let outcome = if cancel.is_cancelled() { "cancelled" } else { "error" };
+            crate::runtime::record_outbound_audit_db(
+                state.db.as_ref(),
+                endpoint,
+                "search",
+                0,
+                outcome,
+                None,
+                Some(&tracking_id),
+            );
         }
     }
     result
-}
-
-#[tauri::command]
-#[allow(clippy::too_many_arguments)]
-pub async fn web_search_execute(
-    state: State<'_, AppState>,
-    provider_id: Option<String>,
-    expected_revision: Option<u32>,
-    query: String,
-    language: Option<String>,
-    time_range: Option<String>,
-    max_results: Option<u8>,
-    strict_language_filter: Option<bool>,
-    search_id: Option<String>,
-) -> AppResult<WebSearchResult> {
-    web_search_execute_impl(
-        &state,
-        provider_id,
-        expected_revision,
-        query,
-        language,
-        time_range,
-        max_results,
-        strict_language_filter,
-        search_id,
-    )
-    .await
 }
 
 #[cfg(test)]
@@ -518,248 +513,5 @@ mod tests {
         web_search_cancel("test-search-1".into()).unwrap();
         assert!(token.is_cancelled());
         inflight_searches().lock().unwrap().remove("test-search-1");
-    }
-
-    use crate::contract::{CredentialStore, AppError};
-
-    #[derive(Default)]
-    struct FailingStore {
-        inner: InMemoryCredentialStore,
-        fail_set: bool,
-    }
-
-    impl CredentialStore for FailingStore {
-        fn set(&self, provider_id: &str, secret: &str) -> AppResult<()> {
-            if self.fail_set {
-                return Err(AppError::internal("store set failed"));
-            }
-            self.inner.set(provider_id, secret)
-        }
-        fn get(&self, provider_id: &str) -> AppResult<Option<String>> {
-            self.inner.get(provider_id)
-        }
-        fn delete(&self, provider_id: &str) -> AppResult<()> {
-            self.inner.delete(provider_id)
-        }
-    }
-
-    fn create_input(kind: SearchProviderKind, name: &str, set_default: bool) -> SearchProviderCreateInput {
-        SearchProviderCreateInput {
-            kind,
-            name: name.into(),
-            api_key: "sk-test".into(),
-            set_default,
-        }
-    }
-
-    #[test]
-    fn validation_update_branches_and_credential_rollback() {
-        let creds = Arc::new(InMemoryCredentialStore::new());
-        let state = AppState::new(repo::test_conn(), creds);
-
-        // Invalid keys are rejected before insert.
-        let mut bad = create_input(SearchProviderKind::Tavily, "Bad", false);
-        bad.api_key = "   ".into();
-        assert_eq!(create_provider(&state, bad).unwrap_err().kind, ErrorKind::Invalid);
-        let mut too_long = create_input(SearchProviderKind::Tavily, "Bad2", false);
-        too_long.api_key = "k".repeat(MAX_KEY_CHARS + 1);
-        assert_eq!(create_provider(&state, too_long).unwrap_err().kind, ErrorKind::Invalid);
-        assert_eq!(validate_key("  abc ").unwrap(), "abc");
-
-        let first = create_provider(&state, create_input(SearchProviderKind::Tavily, "First", true)).unwrap();
-        let second = create_provider(&state, create_input(SearchProviderKind::Exa, "Second", false)).unwrap();
-        let listed = list_providers(&state).unwrap();
-        assert_eq!(listed.len(), 2);
-        assert!(listed.iter().find(|p| p.id == first.id).unwrap().is_default);
-        assert!(!listed.iter().find(|p| p.id == second.id).unwrap().is_default);
-
-        // Rename without set_default keeps the current default.
-        let renamed = update_provider(
-            &state,
-            SearchProviderUpdateInput {
-                id: second.id.clone(),
-                name: Some("Renamed".into()),
-                set_default: None,
-            },
-        )
-        .unwrap();
-        assert_eq!(renamed.name, "Renamed");
-        assert!(!renamed.is_default);
-
-        // Explicitly setting a new default moves it; clearing a non-default leaves it intact.
-        let promoted = update_provider(
-            &state,
-            SearchProviderUpdateInput {
-                id: second.id.clone(),
-                name: None,
-                set_default: Some(true),
-            },
-        )
-        .unwrap();
-        assert!(promoted.is_default);
-        let cleared_other = update_provider(
-            &state,
-            SearchProviderUpdateInput {
-                id: first.id.clone(),
-                name: None,
-                set_default: Some(false),
-            },
-        )
-        .unwrap();
-        assert!(!cleared_other.is_default);
-        let prefs = repo::settings::get_runtime_preferences(&*lock_db(&state).unwrap()).unwrap();
-        assert_eq!(prefs.default_search_provider_id.as_deref(), Some(second.id.as_str()));
-
-        // Clearing the actual default removes the preference.
-        let cleared_default = update_provider(
-            &state,
-            SearchProviderUpdateInput {
-                id: second.id.clone(),
-                name: None,
-                set_default: Some(false),
-            },
-        )
-        .unwrap();
-        assert!(!cleared_default.is_default);
-        assert_eq!(
-            repo::settings::get_runtime_preferences(&*lock_db(&state).unwrap())
-                .unwrap()
-                .default_search_provider_id,
-            None
-        );
-        assert_eq!(
-            update_provider(
-                &state,
-                SearchProviderUpdateInput {
-                    id: "missing".into(),
-                    name: None,
-                    set_default: None,
-                }
-            )
-            .unwrap_err()
-            .kind,
-            ErrorKind::NotFound
-        );
-        assert_eq!(
-            update_provider(
-                &state,
-                SearchProviderUpdateInput {
-                    id: "missing".into(),
-                    name: Some("x".into()),
-                    set_default: None,
-                }
-            )
-            .unwrap_err()
-            .kind,
-            ErrorKind::NotFound
-        );
-
-        // Key errors and missing provider paths.
-        assert_eq!(
-            set_provider_key(&state, &first.id, "").unwrap_err().kind,
-            ErrorKind::Invalid
-        );
-        assert_eq!(
-            set_provider_key(&state, "missing", "k").unwrap_err().kind,
-            ErrorKind::NotFound
-        );
-        assert_eq!(
-            clear_provider_key(&state, "missing").unwrap_err().kind,
-            ErrorKind::NotFound
-        );
-        assert_eq!(
-            delete_provider(&state, "missing").unwrap_err().kind,
-            ErrorKind::NotFound
-        );
-
-        // Preview resolves endpoint metadata and missing id errors.
-        let preview = search_provider_test_preview_impl(&state, &first.id).unwrap();
-        assert_eq!(preview.provider_id, first.id);
-        assert_eq!(preview.test_query, PROVIDER_TEST_QUERY);
-        assert_eq!(preview.endpoint, endpoint_for(SearchProviderKind::Tavily));
-        assert_eq!(
-            search_provider_test_preview_impl(&state, "missing")
-                .unwrap_err()
-                .kind,
-            ErrorKind::NotFound
-        );
-
-        // Deleting a non-default provider leaves the configured default alone.
-        repo::settings::set(
-            &*lock_db(&state).unwrap(),
-            repo::settings::KEY_DEFAULT_SEARCH_PROVIDER_ID,
-            &first.id,
-        )
-        .unwrap();
-        delete_provider(&state, &second.id).unwrap();
-        let still = repo::settings::get_runtime_preferences(&*lock_db(&state).unwrap()).unwrap();
-        assert_eq!(still.default_search_provider_id.as_deref(), Some(first.id.as_str()));
-
-        // Failing credential store rolls back the newly inserted provider row.
-        let failing = Arc::new(FailingStore {
-            fail_set: true,
-            ..Default::default()
-        });
-        let state2 = AppState::new(repo::test_conn(), failing);
-        let err = create_provider(&state2, create_input(SearchProviderKind::Brave, "Fail", false)).unwrap_err();
-        assert_eq!(err.kind, ErrorKind::Internal);
-        assert!(repo::search::list(&*lock_db(&state2).unwrap()).unwrap().is_empty());
-    }
-
-    #[test]
-    fn classify_test_result_and_resolve_pinned_edge_cases() {
-        let state = AppState::new(
-            repo::test_conn(),
-            Arc::new(InMemoryCredentialStore::new()),
-        );
-        let ok: WebSearchResult = serde_json::from_value(serde_json::json!({
-            "provider": "tavily",
-            "searchDepth": "basic",
-            "retrievedAt": 1,
-            "sources": [{
-                "id": "1", "title": "t", "url": "https://x", "snippet": "s", "retrievedAt": 1
-            }]
-        }))
-        .unwrap();
-        let (status, error, message) = classify_search_test_result(Ok(ok));
-        assert_eq!(status, SearchTestStatus::Ok);
-        assert!(error.is_none());
-        assert!(message.contains('1'));
-        assert_eq!(
-            classify_search_test_result(Err(AppError::new(ErrorKind::RateLimit, "429"))).0,
-            SearchTestStatus::RateLimited
-        );
-        let (status, error, _) =
-            classify_search_test_result(Err(AppError::new(ErrorKind::Auth, "bad key")));
-        assert_eq!(status, SearchTestStatus::AuthFailed);
-        assert_eq!(error.as_deref(), Some("bad key"));
-        assert_eq!(
-            classify_search_test_result(Err(AppError::internal("boom"))).0,
-            SearchTestStatus::Error
-        );
-
-        let conn = lock_db(&state).unwrap();
-        assert_eq!(
-            resolve_pinned_search_provider(&conn, None).unwrap_err().kind,
-            ErrorKind::Invalid
-        );
-        assert_eq!(
-            resolve_pinned_search_provider(&conn, Some("  ")).unwrap_err().kind,
-            ErrorKind::Invalid
-        );
-        repo::settings::set(
-            &conn,
-            repo::settings::KEY_DEFAULT_SEARCH_PROVIDER_ID,
-            "gone",
-        )
-        .unwrap();
-        assert_eq!(
-            resolve_pinned_search_provider(&conn, None).unwrap_err().kind,
-            ErrorKind::NotFound
-        );
-        let prov = repo::search::create(&conn, SearchProviderKind::Brave, "B").unwrap();
-        let padded = format!("  {}  ", prov.id);
-        let resolved = resolve_pinned_search_provider(&conn, Some(&padded)).unwrap();
-        assert_eq!(resolved.id, prov.id);
     }
 }

@@ -3,9 +3,9 @@
 use super::{new_id, non_empty, now_ms};
 use crate::contract::{
     AppError, AppResult, ArtifactDiff, ArtifactDiffLine, ArtifactDocument, ArtifactEditProposal,
-    ArtifactEditProposalCreateInput, ArtifactEditTarget, ArtifactNodeDiff, ArtifactNodeDiffKind,
-    ArtifactProposalStatus, ArtifactSummary, ArtifactTargetKind, ArtifactTargetResolved,
-    ArtifactType, ArtifactVersion, DiffLineKind,
+    ArtifactEditProposalCreateInput, ArtifactEditTarget, ArtifactMultiCompareResult,
+    ArtifactNodeDiff, ArtifactNodeDiffKind, ArtifactProposalStatus, ArtifactSummary,
+    ArtifactTargetKind, ArtifactTargetResolved, ArtifactType, ArtifactVersion, DiffLineKind,
 };
 use crate::export::format::SourceAttributionEntry;
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -216,12 +216,14 @@ pub fn history(conn: &Connection, artifact_id: &str) -> AppResult<Vec<ArtifactVe
         |_| Ok(()),
     )?;
     let mut statement = conn.prepare(
-        "SELECT id, parent_id, source, message_id, language, title, change_summary, reverted_from_version_id, sha256, created_at
+        "SELECT id, parent_id, source, message_id, language, title, change_summary,
+                reverted_from_version_id, sha256, label, milestone, branch_id, created_at
          FROM artifact_versions WHERE artifact_id = ?1
          ORDER BY created_at DESC, id DESC",
     )?;
     let rows = statement
         .query_map([artifact_id], |row| {
+            let milestone_int: i64 = row.get::<_, Option<i64>>(10)?.unwrap_or(0);
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, Option<String>>(1)?,
@@ -232,7 +234,10 @@ pub fn history(conn: &Connection, artifact_id: &str) -> AppResult<Vec<ArtifactVe
                 row.get::<_, Option<String>>(6)?,
                 row.get::<_, Option<String>>(7)?,
                 row.get::<_, Option<String>>(8)?.unwrap_or_default(),
-                row.get::<_, i64>(9)?,
+                row.get::<_, Option<String>>(9)?,
+                milestone_int != 0,
+                row.get::<_, Option<String>>(11)?,
+                row.get::<_, i64>(12)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -253,6 +258,9 @@ pub fn history(conn: &Connection, artifact_id: &str) -> AppResult<Vec<ArtifactVe
                     change_summary,
                     reverted_from_version_id,
                     sha256,
+                    label,
+                    milestone,
+                    branch_id,
                     created_at,
                 ),
             )| ArtifactVersion {
@@ -266,10 +274,165 @@ pub fn history(conn: &Connection, artifact_id: &str) -> AppResult<Vec<ArtifactVe
                 change_summary,
                 reverted_from_version_id,
                 sha256,
+                label,
+                milestone,
+                branch_id,
                 created_at,
             },
         )
         .collect())
+}
+
+/// Updates version display label and/or milestone flag without modifying content or sha256.
+pub fn set_version_meta(
+    conn: &Connection,
+    conversation_id: &str,
+    artifact_id: &str,
+    version_id: &str,
+    label: Option<Option<&str>>,
+    milestone: Option<bool>,
+) -> AppResult<ArtifactVersion> {
+    let owner: String = conn.query_row(
+        "SELECT conversation_id FROM artifacts WHERE id = ?1",
+        [artifact_id],
+        |row| row.get(0),
+    )?;
+    ensure_conversation_owner(&owner, conversation_id)?;
+    let (cur_label, cur_milestone): (Option<String>, i64) = conn.query_row(
+        "SELECT label, COALESCE(milestone, 0) FROM artifact_versions WHERE id = ?1 AND artifact_id = ?2",
+        params![version_id, artifact_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let next_label = match label {
+        Some(Some(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.chars().count() > 120 {
+                return Err(AppError::invalid("版本名称不能超过 120 个字符"));
+            }
+            if trimmed.is_empty() { None } else { Some(trimmed.to_owned()) }
+        }
+        Some(None) => None,
+        None => cur_label,
+    };
+    let next_milestone: i64 = match milestone {
+        Some(flag) => if flag { 1 } else { 0 },
+        None => cur_milestone,
+    };
+    conn.execute(
+        "UPDATE artifact_versions SET label = ?1, milestone = ?2 WHERE id = ?3 AND artifact_id = ?4",
+        params![next_label, next_milestone, version_id, artifact_id],
+    )?;
+    history(conn, artifact_id)?
+        .into_iter()
+        .find(|v| v.id == version_id)
+        .ok_or_else(|| AppError::not_found("artifact version not found"))
+}
+
+/// Creates a new branched version derived from any historical version (e.g. v2 while current is v3).
+/// Preserves all existing versions and branches untouched.
+#[allow(clippy::too_many_arguments)]
+pub fn create_branch(
+    conn: &Connection,
+    data_dir: &Path,
+    conversation_id: &str,
+    artifact_id: &str,
+    from_version_id: &str,
+    branch_label: Option<&str>,
+    content: &str,
+    title: Option<&str>,
+    source: &str,
+) -> AppResult<ArtifactDocument> {
+    let base_doc = read_scoped(conn, data_dir, conversation_id, artifact_id, Some(from_version_id))?;
+    validate_content(content)?;
+    validate_source(source)?;
+    validate_typed_content(base_doc.r#type, content)?;
+    let new_ver_id = new_id();
+    let stored = store_content(data_dir, &new_ver_id, content)?;
+    let branch_id = new_id();
+    let now = now_ms();
+    let effective_title = validate_title(
+        title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&base_doc.title),
+    )?;
+    let clean_label = branch_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(120).collect::<String>());
+    let summary = clean_label
+        .as_deref()
+        .map(|lbl| format!("从 v{} 分支：{lbl}", base_doc.version_number))
+        .unwrap_or_else(|| format!("从 v{} 派生新方案", base_doc.version_number));
+
+    let write_result = (|| -> AppResult<()> {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO artifact_versions
+             (id, artifact_id, parent_id, source, message_id, language, content, file_path, sha256,
+              title, change_summary, reverted_from_version_id, label, milestone, branch_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, 0, ?12, ?13)",
+            params![
+                new_ver_id,
+                artifact_id,
+                from_version_id,
+                source,
+                base_doc.language,
+                stored.content,
+                stored.file_path,
+                stored.sha256,
+                effective_title,
+                summary,
+                clean_label,
+                branch_id,
+                now,
+            ],
+        )?;
+        tx.execute(
+            "UPDATE artifacts SET updated_at = ?1 WHERE id = ?2",
+            params![now, artifact_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        cleanup_stored_file(&stored);
+    }
+    write_result?;
+    read(conn, data_dir, artifact_id, Some(&new_ver_id))
+}
+
+pub fn compare_multi(
+    conn: &Connection,
+    data_dir: &Path,
+    conversation_id: &str,
+    artifact_id: &str,
+    base_version_id: &str,
+    compare_ids: &[String],
+) -> AppResult<ArtifactMultiCompareResult> {
+    if compare_ids.is_empty() {
+        return Err(AppError::invalid("请至少选择一个待比较版本"));
+    }
+    if compare_ids.len() > 8 {
+        return Err(AppError::invalid("单次最多同时比较 8 个版本方案"));
+    }
+    let mut diffs = Vec::with_capacity(compare_ids.len());
+    for target_id in compare_ids {
+        diffs.push(diff_versions_contract(
+            conn,
+            data_dir,
+            conversation_id,
+            artifact_id,
+            base_version_id,
+            target_id,
+        )?);
+    }
+    Ok(ArtifactMultiCompareResult {
+        artifact_id: artifact_id.to_owned(),
+        base_version_id: base_version_id.to_owned(),
+        compare_ids: compare_ids.to_vec(),
+        diffs,
+    })
 }
 
 pub fn create(
@@ -420,21 +583,74 @@ pub fn update_with_options(
     tool_call_id: Option<&str>,
     call_hash: Option<&str>,
 ) -> AppResult<ArtifactDocument> {
+    let tx = conn.unchecked_transaction()?;
+    let mut created_files = Vec::new();
+    let result = update_with_options_in_tx(
+        &tx,
+        data_dir,
+        artifact_id,
+        base_version_id,
+        content,
+        new_title,
+        source,
+        change_summary,
+        reverted_from_version_id,
+        message_id,
+        request_id,
+        tool_call_id,
+        call_hash,
+        &mut created_files,
+    );
+    match result {
+        Ok(doc) => {
+            tx.commit()?;
+            Ok(doc)
+        }
+        Err(err) => {
+            for path in &created_files {
+                let _ = fs::remove_file(path);
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Transaction-aware variant of `update_with_options`: the caller owns the SQLite
+/// transaction (no nested `BEGIN`), so batch operations can atomically apply several
+/// versioned updates and roll them back together. Any stored content file created by
+/// this call is appended to `created_files` so the caller can clean it up on rollback.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn update_with_options_in_tx(
+    tx: &Connection,
+    data_dir: &Path,
+    artifact_id: &str,
+    base_version_id: &str,
+    content: &str,
+    new_title: Option<&str>,
+    source: &str,
+    change_summary: Option<&str>,
+    reverted_from_version_id: Option<&str>,
+    message_id: Option<&str>,
+    request_id: Option<&str>,
+    tool_call_id: Option<&str>,
+    call_hash: Option<&str>,
+    created_files: &mut Vec<PathBuf>,
+) -> AppResult<ArtifactDocument> {
     validate_content(content)?;
     validate_source(source)?;
     let change_summary = validate_change_summary(change_summary)?;
     validate_idempotency(request_id, tool_call_id, call_hash)?;
-    if let Some(existing) = existing_idempotent_version(conn, request_id, tool_call_id, call_hash)?
+    if let Some(existing) = existing_idempotent_version(tx, request_id, tool_call_id, call_hash)?
     {
         if existing.0 != artifact_id {
             return Err(AppError::invalid(
                 "tool-call id was already committed to a different artifact",
             ));
         }
-        return read(conn, data_dir, &existing.0, Some(&existing.1));
+        return read(tx, data_dir, &existing.0, Some(&existing.1));
     }
 
-    let current_doc = read(conn, data_dir, artifact_id, None)?;
+    let current_doc = read(tx, data_dir, artifact_id, None)?;
     if current_doc.version_id != base_version_id {
         return Err(AppError::invalid(
             "artifact changed since it was read; reload before updating",
@@ -467,9 +683,11 @@ pub fn update_with_options(
 
     let version_id = new_id();
     let stored = store_content(data_dir, &version_id, content)?;
+    if let Some(path) = stored.absolute_file.clone() {
+        created_files.push(path);
+    }
     let created_at = now_ms();
     let write_result = (|| -> AppResult<()> {
-        let tx = conn.unchecked_transaction()?;
         let current: String = tx.query_row(
             "SELECT current_version_id FROM artifacts WHERE id = ?1",
             [artifact_id],
@@ -481,7 +699,7 @@ pub fn update_with_options(
             ));
         }
         insert_version(
-            &tx,
+            tx,
             &version_id,
             artifact_id,
             Some(base_version_id),
@@ -508,16 +726,18 @@ pub fn update_with_options(
             ));
         }
         if current_doc.r#type == ArtifactType::Composition && serde_json::from_str::<Value>(content)?["schemaVersion"]==2 {
-            copy_version_source_bindings(&tx,artifact_id,base_version_id,&version_id)?;
+            copy_version_source_bindings(tx,artifact_id,base_version_id,&version_id)?;
         }
-        tx.commit()?;
         Ok(())
     })();
     if write_result.is_err() {
         cleanup_stored_file(&stored);
+        if let Some(path) = stored.absolute_file.as_ref() {
+            created_files.retain(|p| p != path);
+        }
     }
     write_result?;
-    read(conn, data_dir, artifact_id, Some(&version_id))
+    read(tx, data_dir, artifact_id, Some(&version_id))
 }
 
 pub fn revert(
@@ -698,6 +918,17 @@ fn validate_typed_content(artifact_type: ArtifactType, content: &str) -> AppResu
     match artifact_type {
         ArtifactType::Chart => crate::artifact_spec::validate_chart_json(content),
         ArtifactType::Composition => crate::artifact_spec::validate_composition_json(content),
+        ArtifactType::Custom(_) => {
+            if content.len() > crate::artifact_spec::MAX_ARTIFACT_SPEC_BYTES {
+                return Err(AppError::invalid("custom artifact content exceeds 2 MiB"));
+            }
+            let value: Value = serde_json::from_str(content)
+                .map_err(|e| AppError::invalid(format!("custom artifact content must be valid JSON: {e}")))?;
+            if !value.is_object() {
+                return Err(AppError::invalid("custom artifact content must be a JSON object"));
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -1953,7 +2184,7 @@ pub fn diff_versions_contract(
         from_version_id,
         to_version_id,
     )?;
-    let lines = internal
+    let lines: Vec<ArtifactDiffLine> = internal
         .line_diff
         .entries
         .into_iter()
@@ -1968,7 +2199,7 @@ pub fn diff_versions_contract(
             text: entry.text,
         })
         .collect();
-    let nodes = internal
+    let nodes: Vec<ArtifactNodeDiff> = internal
         .node_diffs
         .into_iter()
         .map(|node| ArtifactNodeDiff {
@@ -1987,6 +2218,56 @@ pub fn diff_versions_contract(
         })
         .collect();
     let identical = from_doc.title == to_doc.title && from_doc.content == to_doc.content;
+    let mut summary_items: Vec<String> = Vec::new();
+    if from_doc.title != to_doc.title {
+        summary_items.push(format!("标题由「{}」改为「{}」", from_doc.title, to_doc.title));
+    }
+    let changed_nodes: Vec<&ArtifactNodeDiff> = nodes
+        .iter()
+        .filter(|n| n.kind != ArtifactNodeDiffKind::Unchanged)
+        .collect();
+    if !changed_nodes.is_empty() {
+        for n in changed_nodes {
+            let verb = match n.kind {
+                ArtifactNodeDiffKind::Added => "新增",
+                ArtifactNodeDiffKind::Removed => "删除",
+                ArtifactNodeDiffKind::Modified => "修改",
+                ArtifactNodeDiffKind::Unchanged => continue,
+            };
+            summary_items.push(format!("{verb}组件 {} ({})", n.node_id, n.node_type));
+        }
+    } else {
+        // Group contiguous changed line hunks into human-readable section summaries.
+        let mut idx = 0usize;
+        while idx < lines.len() {
+            if lines[idx].kind == DiffLineKind::Context {
+                idx += 1;
+                continue;
+            }
+            let start = idx;
+            let mut added = 0usize;
+            let mut removed = 0usize;
+            let mut start_line: Option<u32> = None;
+            while idx < lines.len() && lines[idx].kind != DiffLineKind::Context {
+                if start_line.is_none() {
+                    start_line = lines[idx].to_line.or(lines[idx].from_line);
+                }
+                match lines[idx].kind {
+                    DiffLineKind::Added => added += 1,
+                    DiffLineKind::Removed => removed += 1,
+                    DiffLineKind::Context => {}
+                }
+                idx += 1;
+            }
+            let snippet = lines[start..idx]
+                .iter()
+                .find(|l| !l.text.trim().is_empty())
+                .map(|l| l.text.trim().chars().take(32).collect::<String>())
+                .unwrap_or_default();
+            let line_label = start_line.map(|n| format!("第 {n} 行附近")).unwrap_or_else(|| "内容变更".into());
+            summary_items.push(format!("{line_label}：+{added}/-{removed} 行（{snippet}）"));
+        }
+    }
     Ok(ArtifactDiff {
         artifact_id: internal.artifact_id,
         artifact_type: internal.artifact_type,
@@ -1998,6 +2279,7 @@ pub fn diff_versions_contract(
         to_title: internal.to_title,
         lines,
         nodes,
+        summary_items,
         identical,
         from_content: from_doc.content,
         to_content: to_doc.content,
@@ -3791,5 +4073,257 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty());
         fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod a02 {
+    use super::*;
+    use crate::repo::{conversation, test_conn};
+
+    #[test]
+    fn regression_version_change_summary_and_sha256_preserved() {
+        let conn = test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-a02-{}", new_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let conv = conversation::create(&conn, "版本测试").unwrap();
+        let v1 = create(&conn, &dir, &conv.id, ArtifactType::Markdown, "初稿", "第一段\n\n第二段", None, "user", None, None, None, None).unwrap();
+        let v2 = update_with_options(
+            &conn, &dir, &v1.id, &v1.version_id, "第一段修订\n\n第二段修订", None, "user",
+            Some("改两段"), None, None, None, None, None,
+        ).unwrap();
+        assert_eq!(v2.change_summary.as_deref(), Some("改两段"));
+        assert_ne!(v1.sha256, v2.sha256);
+        let d = diff_versions_contract(&conn, &dir, &conv.id, &v1.id, &v1.version_id, &v2.version_id).unwrap();
+        assert!(!d.identical);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gap_version_label_milestone_columns_and_structured_diff_summary() {
+        let conn = test_conn();
+        let cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(artifact_versions)")
+            .unwrap()
+            .query_map([], |r| r.get(1))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            cols.iter().any(|c| c == "label") && cols.iter().any(|c| c == "milestone"),
+            "RA02 gap: artifact_versions 缺少 label / milestone 列以支持命名版本与标星不改哈希，实际列为 {cols:?}"
+        );
+        // 行为核验：命名 v2 并标星、改两段摘要列两处、撤星不改源码哈希
+        let dir = std::env::temp_dir().join(format!("mc-a02-beh-{}", new_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let conv = conversation::create(&conn, "版本元数据行为").unwrap();
+        let v1 = create(&conn, &dir, &conv.id, ArtifactType::Markdown, "稿件", "甲段原文\n\n未改中间段\n\n乙段原文", None, "user", None, None, None, None).unwrap();
+        let v2 = update_with_options(
+            &conn, &dir, &v1.id, &v1.version_id, "甲段修订\n\n未改中间段\n\n乙段修订", None, "user",
+            Some("改两段"), None, None, None, None, None,
+        ).unwrap();
+        let tagged = set_version_meta(&conn, &conv.id, &v1.id, &v2.version_id, Some(Some("发布候选 v2")), Some(true)).unwrap();
+        assert_eq!(tagged.label.as_deref(), Some("发布候选 v2"));
+        assert!(tagged.milestone);
+        assert_eq!(tagged.sha256, v2.sha256);
+        let unstarred = set_version_meta(&conn, &conv.id, &v1.id, &v2.version_id, None, Some(false)).unwrap();
+        assert!(!unstarred.milestone);
+        assert_eq!(unstarred.sha256, v2.sha256);
+        let diff = diff_versions_contract(&conn, &dir, &conv.id, &v1.id, &v1.version_id, &v2.version_id).unwrap();
+        assert!(diff.summary_items.len() >= 2, "改两段应产出至少 2 条摘要，实际 {:?}", diff.summary_items);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod a03 {
+    use super::*;
+    use crate::repo::{conversation, test_conn};
+
+    #[test]
+    fn regression_revert_creates_new_version_keeping_history_readable() {
+        let conn = test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-a03-{}", new_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let conv = conversation::create(&conn, "分支回归").unwrap();
+        let v1 = create(&conn, &dir, &conv.id, ArtifactType::Markdown, "方案", "v1 内容", None, "user", None, None, None, None).unwrap();
+        let v2 = update(&conn, &dir, &v1.id, &v1.version_id, "v2 内容", "user", None, None, None, None).unwrap();
+        let v3 = revert(&conn, &dir, &v1.id, &v2.version_id, &v1.version_id).unwrap();
+        assert_eq!(v3.reverted_from_version_id.as_deref(), Some(v1.version_id.as_str()));
+        assert_eq!(history(&conn, &v1.id).unwrap().len(), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gap_branch_from_historical_version_and_branch_id_storage() {
+        let conn = test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-a03-gap-{}", new_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let conv = conversation::create(&conn, "分支缺口").unwrap();
+        let v1 = create(&conn, &dir, &conv.id, ArtifactType::Markdown, "方案", "v1", None, "user", None, None, None, None).unwrap();
+        let v2 = update(&conn, &dir, &v1.id, &v1.version_id, "v2", "user", None, None, None, None).unwrap();
+        let _v3 = update(&conn, &dir, &v1.id, &v2.version_id, "v3", "user", None, None, None, None).unwrap();
+        // 从历史版本 v2 派生分支：当前 update 直接报过期冲突且表内无 branch_id
+        let cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(artifact_versions)")
+            .unwrap()
+            .query_map([], |r| r.get(1))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            cols.iter().any(|c| c == "branch_id"),
+            "RA03 gap: artifact_versions 缺少 branch_id 列且不支持从非当前历史版本 v2 派生多方案分支，实际列为 {cols:?}"
+        );
+        // 行为核验：从历史 v2 派生两案与 v3 同看、切基准刷新差异、恢复另建版本三案均可读
+        let dir2 = std::env::temp_dir().join(format!("mc-a03-beh-{}", new_id()));
+        fs::create_dir_all(&dir2).unwrap();
+        let conv2 = conversation::create(&conn, "多方案分支行为").unwrap();
+        let b1 = create(&conn, &dir2, &conv2.id, ArtifactType::Markdown, "方案", "v1", None, "user", None, None, None, None).unwrap();
+        let b2 = update(&conn, &dir2, &b1.id, &b1.version_id, "v2 公共基线", "user", None, None, None, None).unwrap();
+        let b3 = update(&conn, &dir2, &b1.id, &b2.version_id, "v3 主线方案", "user", None, None, None, None).unwrap();
+        let opt_a = create_branch(&conn, &dir2, &conv2.id, &b1.id, &b2.version_id, Some("方案A"), "v2 派生方案A", None, "user").unwrap();
+        let opt_b = create_branch(&conn, &dir2, &conv2.id, &b1.id, &b2.version_id, Some("方案B"), "v2 派生方案B", None, "user").unwrap();
+        assert_eq!(opt_a.parent_version_id.as_deref(), Some(b2.version_id.as_str()));
+        assert_eq!(opt_b.parent_version_id.as_deref(), Some(b2.version_id.as_str()));
+        let multi = compare_multi(&conn, &dir2, &conv2.id, &b1.id, &b2.version_id, &[b3.version_id.clone(), opt_a.version_id.clone(), opt_b.version_id.clone()]).unwrap();
+        assert_eq!(multi.diffs.len(), 3);
+        let switched = compare_multi(&conn, &dir2, &conv2.id, &b1.id, &b3.version_id, &[opt_a.version_id.clone(), opt_b.version_id.clone()]).unwrap();
+        assert_eq!(switched.base_version_id, b3.version_id);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+}
+
+#[cfg(test)]
+mod b01 {
+    use super::*;
+    use crate::repo::{conversation, test_conn};
+
+    #[test]
+    fn regression_list_multiple_artifacts_per_conversation() {
+        let conn = test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-b01-{}", new_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let conv = conversation::create(&conn, "多作品标签").unwrap();
+        let a = create(&conn, &dir, &conv.id, ArtifactType::Markdown, "甲", "A", None, "user", None, None, None, None).unwrap();
+        let b = create(&conn, &dir, &conv.id, ArtifactType::Markdown, "乙", "B", None, "user", None, None, None, None).unwrap();
+        let items = list(&conn, &conv.id).unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().any(|x| x.id == a.id) && items.iter().any(|x| x.id == b.id));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gap_artifact_tabs_layout_persistence_table() {
+        let conn = test_conn();
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='artifact_tab_layouts')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            exists,
+            "RB01 gap: 缺少 artifact_tab_layouts 表持久化每个会话的 tabIds/pinned/split/activeId 顺序与并排状态"
+        );
+    }
+}
+
+#[cfg(test)]
+mod f02 {
+    use crate::repo::test_conn;
+
+    #[test]
+    fn gap_artifact_dependencies_graph_table_for_impact_and_cycle_detection() {
+        let conn = test_conn();
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='artifact_dependencies')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            exists,
+            "RF02 gap: 缺少 artifact_dependencies 依赖图持久化表以支持菱形去重、环路拒绝与选择性按需更新"
+        );
+    }
+}
+
+#[cfg(test)]
+mod q02r2_05_branch_tests {
+    use super::*;
+    use crate::repo::conversation;
+    use crate::repo::test_conn;
+
+    fn temp_branch_dir(name: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("q02r2-05-{name}-{}", new_id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn q02r2_05_a03_branch_validates_typed_content_preserves_source_and_cleans_files_on_failure() {
+        let conn = test_conn();
+        let dir = temp_branch_dir("branch");
+        let conv = conversation::create(&conn, "Branch").unwrap();
+        let composition = r#"{"schemaVersion":1,"root":{"id":"p","type":"Page","children":[{"id":"n1","type":"Text","text":"Hello"}]}}"#;
+        let doc = create(
+            &conn,
+            &dir,
+            &conv.id,
+            ArtifactType::Composition,
+            "Deck",
+            composition,
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        // Invalid composition content must be rejected before writing a version or file.
+        let err = create_branch(
+            &conn,
+            &dir,
+            &conv.id,
+            &doc.id,
+            &doc.version_id,
+            Some("bad-branch"),
+            r#"{"not":"a composition"}"#,
+            None,
+            "user",
+        );
+        assert!(err.is_err());
+        assert_eq!(history(&conn, &doc.id).unwrap().len(), 1);
+        let files_after_fail: Vec<_> = fs::read_dir(dir.join("artifacts"))
+            .map(|rd| rd.filter_map(Result::ok).collect())
+            .unwrap_or_default();
+        assert!(files_after_fail.is_empty(), "invalid branch must not leave stored files");
+
+        // Valid branch preserves caller-provided content exactly (no timestamp overwrite).
+        let branch_content = r#"{"schemaVersion":1,"root":{"id":"p","type":"Page","children":[{"id":"n1","type":"Text","text":"Branch A"}]}}"#;
+        let branched = create_branch(
+            &conn,
+            &dir,
+            &conv.id,
+            &doc.id,
+            &doc.version_id,
+            Some("方案A"),
+            branch_content,
+            Some("Deck A"),
+            "user",
+        )
+        .unwrap();
+        assert_eq!(branched.content, branch_content);
+        assert_ne!(branched.version_id, doc.version_id);
+        assert_eq!(branched.title, "Deck A");
+        assert_eq!(history(&conn, &doc.id).unwrap().len(), 2);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

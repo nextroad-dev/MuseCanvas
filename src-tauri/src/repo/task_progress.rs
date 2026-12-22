@@ -27,7 +27,7 @@ pub const MAX_DETAIL_CHARS: usize = 400;
 const TASK_COLS: &str =
     "id, conversation_id, title, status, request_id, assistant_message_id, created_at, updated_at";
 const STEP_COLS: &str =
-    "id, seq, title, status, detail, tool_call_id, side_effect_committed, updated_at";
+    "id, seq, title, status, detail, tool_call_id, side_effect_committed, revision, checkpoint, attempt, output_version_id, updated_at";
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
     let trimmed = text.trim();
@@ -54,6 +54,8 @@ fn validate_label(raw: &str, field: &str, max_chars: usize) -> AppResult<String>
 fn step_from_row(row: &Row<'_>) -> rusqlite::Result<TaskProgressStep> {
     let seq_raw: i64 = row.get(1)?;
     let committed_raw: i64 = row.get(6)?;
+    let rev_raw: i64 = row.get(7)?;
+    let attempt_raw: i64 = row.get(9)?;
     Ok(TaskProgressStep {
         id: row.get(0)?,
         seq: u32::try_from(seq_raw).unwrap_or(1),
@@ -62,7 +64,11 @@ fn step_from_row(row: &Row<'_>) -> rusqlite::Result<TaskProgressStep> {
         detail: row.get(4)?,
         tool_call_id: row.get(5)?,
         side_effect_committed: committed_raw != 0,
-        updated_at: row.get(7)?,
+        revision: u32::try_from(rev_raw).unwrap_or(1),
+        checkpoint: row.get(8)?,
+        attempt: u32::try_from(attempt_raw).unwrap_or(0),
+        output_version_id: row.get(10)?,
+        updated_at: row.get(11)?,
     })
 }
 
@@ -133,22 +139,20 @@ fn compute_aggregate_status(steps: &[TaskProgressStep]) -> TaskStepStatus {
     if steps.is_empty() {
         return TaskStepStatus::Pending;
     }
+    // D03: Only a step that is actually executing may promote the aggregate task to `running`.
+    // Previously, Completed + Cancelled (skipped optional) + Pending aggregated to Running,
+    // which then caused prepare_resume to reject the task as "still executing".
     if steps.iter().any(|s| s.status == TaskStepStatus::Running) {
         return TaskStepStatus::Running;
-    }
-    let has_pending = steps.iter().any(|s| s.status == TaskStepStatus::Pending);
-    if has_pending {
-        return if steps.iter().all(|s| s.status == TaskStepStatus::Pending) {
-            TaskStepStatus::Pending
-        } else {
-            TaskStepStatus::Running
-        };
     }
     if steps
         .iter()
         .any(|s| s.status == TaskStepStatus::Interrupted)
     {
         return TaskStepStatus::Interrupted;
+    }
+    if steps.iter().any(|s| s.status == TaskStepStatus::Pending) {
+        return TaskStepStatus::Pending;
     }
     if steps.iter().any(|s| s.status == TaskStepStatus::Failed) {
         return TaskStepStatus::Failed;
@@ -415,6 +419,16 @@ pub fn update_steps(
                 update.seq
             )));
         };
+        if step.side_effect_committed
+            && (matches!(update.status, TaskStepStatus::Running | TaskStepStatus::Pending)
+                || (update.side_effect_committed == Some(true)
+                    && step.status == TaskStepStatus::Completed))
+        {
+            return Err(AppError::invalid(format!(
+                "步骤 {}「{}」已提交不可逆副作用，严禁重放",
+                step.seq, step.title
+            )));
+        }
         let next_detail = match update.detail.as_deref() {
             None => step.detail.clone(),
             Some(raw) => {
@@ -598,7 +612,14 @@ pub fn prepare_resume(
     if task.status == TaskStepStatus::Completed {
         return Err(AppError::invalid("已完成的任务无需继续"));
     }
-    if task.status == TaskStepStatus::Running {
+    // D03: Reject resume only when a step is genuinely executing. A legacy/inconsistent
+    // `running` task row with no running step (for example after skipping an optional step)
+    // is recoverable instead of being permanently stuck behind "任务正在执行中".
+    let has_running_step = task
+        .steps
+        .iter()
+        .any(|s| s.status == TaskStepStatus::Running);
+    if task.status == TaskStepStatus::Running && has_running_step {
         return Err(AppError::invalid("任务正在执行中，请勿重复继续"));
     }
 
@@ -616,7 +637,6 @@ pub fn prepare_resume(
                 TaskStepStatus::Pending
                     | TaskStepStatus::Interrupted
                     | TaskStepStatus::Failed
-                    | TaskStepStatus::Cancelled
             )
         })
         .collect();
@@ -660,7 +680,35 @@ pub fn prepare_resume(
     if !remaining.is_empty() {
         lines.push("待继续步骤：".to_owned());
         for step in &remaining {
-            lines.push(format!("- [ ] {}. {}", step.seq, step.title));
+            let mut extras = Vec::new();
+            if let Some(d) = step.detail.as_deref().filter(|s| !s.trim().is_empty()) {
+                extras.push(format!("补充要求: {d}"));
+            }
+            if let Some(cp) = step.checkpoint.as_deref().filter(|s| !s.trim().is_empty()) {
+                extras.push(format!("检查点: {cp}"));
+            }
+            if let Some(ov) = step.output_version_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                extras.push(format!("已存中间产物版本: {ov}"));
+            }
+            let suffix = if extras.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", extras.join("；"))
+            };
+            lines.push(format!("- [ ] {}. {}{}", step.seq, step.title, suffix));
+        }
+        lines.push(String::new());
+    }
+
+    let skipped: Vec<&TaskProgressStep> = task
+        .steps
+        .iter()
+        .filter(|s| s.status == TaskStepStatus::Cancelled)
+        .collect();
+    if !skipped.is_empty() {
+        lines.push("已跳过步骤（请勿执行）：".to_owned());
+        for step in &skipped {
+            lines.push(format!("- [-] {}. {}", step.seq, step.title));
         }
         lines.push(String::new());
     }
@@ -738,6 +786,370 @@ pub fn delete_for_assistant_messages(
         total += conn.execute(&sql, values.as_slice())?;
     }
     Ok(total)
+}
+
+/// D03: Pauses a running task, optionally persists a real openable intermediate Markdown artifact
+/// when a checkpoint note is provided without an explicit `output_version_id`, and saves checkpoint state.
+pub fn pause_task_with_intermediate_artifact(
+    conn: &Connection,
+    data_dir: &std::path::Path,
+    conversation_id: &str,
+    task_id: &str,
+    checkpoint: Option<&str>,
+    output_version_id: Option<&str>,
+) -> AppResult<ConversationTask> {
+    // Validate task ownership BEFORE creating any intermediate artifact or mutating state.
+    let task = hydrate_task(conn, task_id)?;
+    if task.conversation_id != conversation_id {
+        return Err(AppError::not_found(format!("task {task_id} not found")));
+    }
+    let mut created_artifact: Option<(String, String)> = None;
+    let resolved_output_version = if output_version_id.is_some() {
+        output_version_id.map(str::to_owned)
+    } else if let Some(cp) = checkpoint.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut md = format!("# 任务中间产物 · {}\n\n检查点：{}\n\n", task.title, cp);
+        for s in &task.steps {
+            md.push_str(&format!("- [{}] {}. {}\n", s.status.as_str(), s.seq, s.title));
+        }
+        let doc = super::artifact::create(
+            conn,
+            data_dir,
+            conversation_id,
+            crate::contract::ArtifactType::Markdown,
+            &format!("{} · 中间产物", task.title),
+            &md,
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )?;
+        created_artifact = Some((doc.id.clone(), doc.version_id.clone()));
+        Some(doc.version_id)
+    } else {
+        None
+    };
+    let pause_result = pause_task(
+        conn,
+        conversation_id,
+        task_id,
+        checkpoint,
+        resolved_output_version.as_deref(),
+    );
+    match pause_result {
+        Ok(done) => Ok(done),
+        Err(err) => {
+            // Compensate if the pause transaction fails after the intermediate artifact was
+            // created, so the artifact and task state never diverge.
+            if let Some((artifact_id, version_id)) = created_artifact {
+                let _ = conn.execute(
+                    "DELETE FROM artifact_version_sources WHERE artifact_id = ?1",
+                    [&artifact_id],
+                );
+                let _ = conn.execute(
+                    "DELETE FROM artifact_versions WHERE artifact_id = ?1",
+                    [&artifact_id],
+                );
+                let _ = conn.execute("DELETE FROM artifacts WHERE id = ?1", [&artifact_id]);
+                let _ = std::fs::remove_file(
+                    data_dir.join("artifacts").join(format!("{version_id}.txt")),
+                );
+            }
+            Err(err)
+        }
+    }
+}
+
+/// D03: Builds a structured runtime directive injected into `runtime.rs` so the real agent loop
+/// honors paused checkpoints, edited/supplemented steps, skipped steps, and anti-replay constraints.
+pub fn build_active_task_runtime_directive(
+    conn: &Connection,
+    conversation_id: &str,
+) -> AppResult<Option<String>> {
+    let tasks = list_for_conversation(conn, conversation_id)?;
+    let Some(task) = tasks.into_iter().find(|t| {
+        !matches!(t.status, TaskStepStatus::Completed | TaskStepStatus::Cancelled)
+    }) else {
+        return Ok(None);
+    };
+    let mut lines = vec![format!(
+        "[活动任务控制指令 taskId={} title=\"{}\" status={}]",
+        task.id,
+        task.title,
+        task.status.as_str()
+    )];
+    for step in &task.steps {
+        let guard = if step.side_effect_committed {
+            " [已提交副作用-严禁重放]"
+        } else if step.status == TaskStepStatus::Cancelled {
+            " [已跳过-禁止执行]"
+        } else {
+            ""
+        };
+        let detail = step
+            .detail
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|d| format!(" | 补充: {d}"))
+            .unwrap_or_default();
+        let cp = step
+            .checkpoint
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|c| format!(" | 检查点: {c}"))
+            .unwrap_or_default();
+        let out = step
+            .output_version_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|v| format!(" | 中间产物版本: {v}"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "- {}. [{} r{} attempt={}] {}{}{}{}{}",
+            step.seq,
+            step.status.as_str(),
+            step.revision,
+            step.attempt,
+            step.title,
+            guard,
+            detail,
+            cp,
+            out
+        ));
+    }
+    Ok(Some(lines.join("\n")))
+}
+
+/// D03: Pauses a running task and saves an optional checkpoint / intermediate output version.
+pub fn pause_task(
+    conn: &Connection,
+    conversation_id: &str,
+    task_id: &str,
+    checkpoint: Option<&str>,
+    output_version_id: Option<&str>,
+) -> AppResult<ConversationTask> {
+    let task = hydrate_task(conn, task_id)?;
+    if task.conversation_id != conversation_id {
+        return Err(AppError::not_found(format!("task {task_id} not found")));
+    }
+    let tx = conn.unchecked_transaction()?;
+    pause_task_in_tx(&tx, conversation_id, task_id, checkpoint, output_version_id)?;
+    tx.commit()?;
+    hydrate_task(conn, task_id)
+}
+
+/// Transactional pause body shared by `pause_task` and `pause_task_with_intermediate_artifact`.
+/// Caller must already have validated task ownership and opened a transaction.
+pub(crate) fn pause_task_in_tx(
+    tx: &Connection,
+    conversation_id: &str,
+    task_id: &str,
+    checkpoint: Option<&str>,
+    output_version_id: Option<&str>,
+) -> AppResult<()> {
+    let task = hydrate_task(tx, task_id)?;
+    if task.conversation_id != conversation_id {
+        return Err(AppError::not_found(format!("task {task_id} not found")));
+    }
+    let now = now_ms();
+    let updated_running = tx.execute(
+        "UPDATE conversation_task_steps
+         SET status = 'interrupted',
+             checkpoint = COALESCE(?1, checkpoint),
+             output_version_id = COALESCE(?2, output_version_id),
+             updated_at = ?3
+         WHERE task_id = ?4 AND status = 'running'",
+        params![checkpoint, output_version_id, now, task_id],
+    )?;
+    if updated_running == 0 && (checkpoint.is_some() || output_version_id.is_some()) {
+        // Paused between steps: preserve checkpoint / intermediate artifact on the next incomplete step.
+        let next_step_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM conversation_task_steps
+                 WHERE task_id = ?1 AND status NOT IN ('completed', 'cancelled')
+                 ORDER BY seq ASC LIMIT 1",
+                params![task_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(step_id) = next_step_id {
+            tx.execute(
+                "UPDATE conversation_task_steps
+                 SET checkpoint = COALESCE(?1, checkpoint),
+                     output_version_id = COALESCE(?2, output_version_id),
+                     updated_at = ?3
+                 WHERE id = ?4",
+                params![checkpoint, output_version_id, now, step_id],
+            )?;
+        }
+    }
+    tx.execute(
+        "UPDATE conversation_tasks SET status = 'interrupted', updated_at = ?1 WHERE id = ?2",
+        params![now, task_id],
+    )?;
+    Ok(())
+}
+
+/// D03: Resumes a paused/interrupted task without replaying steps whose side effects were committed.
+pub fn resume_task(
+    conn: &Connection,
+    conversation_id: &str,
+    task_id: &str,
+) -> AppResult<ConversationTask> {
+    let task = hydrate_task(conn, task_id)?;
+    if task.conversation_id != conversation_id {
+        return Err(AppError::not_found(format!("task {task_id} not found")));
+    }
+    let now = now_ms();
+    let tx = conn.unchecked_transaction()?;
+    if let Some(next_step) = task.steps.iter().find(|s| {
+        matches!(s.status, TaskStepStatus::Interrupted | TaskStepStatus::Pending)
+            && !s.side_effect_committed
+    }) {
+        tx.execute(
+            "UPDATE conversation_task_steps SET status = 'running', attempt = attempt + 1, updated_at = ?1 WHERE id = ?2",
+            params![now, next_step.id],
+        )?;
+        tx.execute(
+            "UPDATE conversation_tasks SET status = 'running', updated_at = ?1 WHERE id = ?2",
+            params![now, task_id],
+        )?;
+    }
+    tx.commit()?;
+    hydrate_task(conn, task_id)
+}
+
+/// D03: Skips an optional step (marks it cancelled) while leaving completed steps intact.
+pub fn skip_step(
+    conn: &Connection,
+    conversation_id: &str,
+    task_id: &str,
+    step_id: &str,
+) -> AppResult<ConversationTask> {
+    let task = hydrate_task(conn, task_id)?;
+    if task.conversation_id != conversation_id {
+        return Err(AppError::not_found(format!("task {task_id} not found")));
+    }
+    let step = task
+        .steps
+        .iter()
+        .find(|s| s.id == step_id)
+        .ok_or_else(|| AppError::not_found(format!("step {step_id} not found")))?;
+    if step.status == TaskStepStatus::Completed {
+        return Err(AppError::invalid("已完成的步骤不能跳过"));
+    }
+    let now = now_ms();
+    conn.execute(
+        "UPDATE conversation_task_steps SET status = 'cancelled', detail = COALESCE(detail, '已由用户跳过'), updated_at = ?1 WHERE id = ?2",
+        params![now, step_id],
+    )?;
+    let updated = hydrate_task(conn, task_id)?;
+    let agg = compute_aggregate_status(&updated.steps);
+    conn.execute(
+        "UPDATE conversation_tasks SET status = ?1, updated_at = ?2 WHERE id = ?3",
+        params![agg.as_str(), now, task_id],
+    )?;
+    hydrate_task(conn, task_id)
+}
+
+/// D03: Retries a failed/interrupted step while refusing to replay committed side effects.
+pub fn retry_step(
+    conn: &Connection,
+    conversation_id: &str,
+    task_id: &str,
+    step_id: &str,
+) -> AppResult<ConversationTask> {
+    let task = hydrate_task(conn, task_id)?;
+    if task.conversation_id != conversation_id {
+        return Err(AppError::not_found(format!("task {task_id} not found")));
+    }
+    let step = task
+        .steps
+        .iter()
+        .find(|s| s.id == step_id)
+        .ok_or_else(|| AppError::not_found(format!("step {step_id} not found")))?;
+    if step.side_effect_committed {
+        return Err(AppError::invalid("该步骤已产生不可逆副作用，严禁重复执行"));
+    }
+    let now = now_ms();
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "UPDATE conversation_task_steps
+         SET status = 'interrupted', attempt = attempt + 1, updated_at = ?1
+         WHERE id = ?2",
+        params![now, step_id],
+    )?;
+    tx.execute(
+        "UPDATE conversation_tasks SET status = 'interrupted', updated_at = ?1 WHERE id = ?2",
+        params![now, task_id],
+    )?;
+    tx.commit()?;
+    hydrate_task(conn, task_id)
+}
+
+/// D03: Edits upcoming step titles and bumps step revision, invalidating downstream pending steps.
+pub fn edit_steps_titles(
+    conn: &Connection,
+    conversation_id: &str,
+    task_id: &str,
+    edits: &[(String, String)],
+) -> AppResult<ConversationTask> {
+    let task = hydrate_task(conn, task_id)?;
+    if task.conversation_id != conversation_id {
+        return Err(AppError::not_found(format!("task {task_id} not found")));
+    }
+    let now = now_ms();
+    let tx = conn.unchecked_transaction()?;
+    let mut min_edited_seq: Option<u32> = None;
+    for (step_id, new_title) in edits {
+        let title = validate_label(new_title, "stepTitle", MAX_STEP_CHARS)?;
+        let Some(step) = task.steps.iter().find(|s| s.id == *step_id) else {
+            return Err(AppError::not_found(format!("step {step_id} not found")));
+        };
+        if step.side_effect_committed {
+            return Err(AppError::invalid("已提交副作用的步骤不可编辑重放"));
+        }
+        min_edited_seq = Some(min_edited_seq.map_or(step.seq, |m| m.min(step.seq)));
+        tx.execute(
+            "UPDATE conversation_task_steps SET title = ?1, revision = revision + 1, status = 'pending', updated_at = ?2 WHERE id = ?3",
+            params![title, now, step_id],
+        )?;
+    }
+    if let Some(seq_cut) = min_edited_seq {
+        tx.execute(
+            "UPDATE conversation_task_steps
+             SET status = 'pending', revision = revision + 1, updated_at = ?1
+             WHERE task_id = ?2 AND seq > ?3 AND side_effect_committed = 0",
+            params![now, task_id, seq_cut as i64],
+        )?;
+    }
+    tx.commit()?;
+    hydrate_task(conn, task_id)
+}
+
+/// D03: Appends a user supplement instruction affecting subsequent pending steps without replaying committed work.
+pub fn supplement_task(
+    conn: &Connection,
+    conversation_id: &str,
+    task_id: &str,
+    note: &str,
+) -> AppResult<ConversationTask> {
+    let clean = validate_label(note, "supplement", MAX_DETAIL_CHARS)?;
+    let task = hydrate_task(conn, task_id)?;
+    if task.conversation_id != conversation_id {
+        return Err(AppError::not_found(format!("task {task_id} not found")));
+    }
+    let now = now_ms();
+    conn.execute(
+        "UPDATE conversation_task_steps
+         SET detail = CASE WHEN detail IS NULL OR detail = '' THEN ?1 ELSE detail || ' | ' || ?1 END,
+             revision = revision + 1,
+             updated_at = ?2
+         WHERE task_id = ?3 AND status IN ('pending', 'interrupted') AND side_effect_committed = 0",
+        params![clean, now, task_id],
+    )?;
+    hydrate_task(conn, task_id)
 }
 
 #[cfg(test)]
@@ -1270,6 +1682,10 @@ mod tests {
                 detail: None,
                 tool_call_id: None,
                 side_effect_committed: false,
+                revision: 1,
+                checkpoint: None,
+                attempt: 0,
+                output_version_id: None,
                 updated_at: 0,
             })
             .collect()
@@ -1910,6 +2326,337 @@ mod tests {
         assert_eq!(
             list_for_conversation(&conn, &conv.id).unwrap_err().kind,
             ErrorKind::Internal
+        );
+    }
+}
+
+#[cfg(test)]
+mod d03 {
+    use super::*;
+    use crate::contract::ErrorKind;
+    use crate::repo::{conversation, test_conn};
+
+    #[test]
+    fn regression_restart_marks_running_task_interrupted() {
+        let conn = test_conn();
+        let c = conversation::create(&conn, "中断回归").unwrap();
+        let t = create_or_replace_plan(&conn, &c.id, Some("req-r"), None, "任务", &["步骤1".into(), "步骤2".into()], Some(1)).unwrap();
+        mark_running_interrupted_on_restart(&conn).unwrap();
+        let loaded = list_for_conversation(&conn, &c.id).unwrap();
+        assert_eq!(loaded[0].id, t.id);
+        assert_eq!(loaded[0].status, TaskStepStatus::Interrupted);
+    }
+
+    #[test]
+    fn d03_skipped_optional_step_does_not_aggregate_to_running_and_prepare_resume_succeeds() {
+        let conn = test_conn();
+        let conv = conversation::create(&conn, "D03 skipped optional").unwrap();
+        let task = create_or_replace_plan(
+            &conn,
+            &conv.id,
+            Some("req-skip"),
+            None,
+            "可跳过步骤任务",
+            &["步骤1".into(), "步骤2".into(), "可选步骤3".into()],
+            Some(1),
+        )
+        .unwrap();
+
+        // Finish step 1 and start step 2 so step 3 remains pending; no running step remains
+        // once step 2 is paused/finished, but before that skip optional step 3 while idle.
+        let idle = update_steps(
+            &conn,
+            &conv.id,
+            Some("req-skip"),
+            Some(&task.id),
+            &[StepStatusUpdate {
+                seq: 1,
+                status: TaskStepStatus::Completed,
+                detail: Some("完成".into()),
+                side_effect_committed: None,
+            }],
+        )
+        .unwrap();
+        assert_ne!(
+            idle.status,
+            TaskStepStatus::Running,
+            "no step is running, so aggregate must not claim the task is running"
+        );
+        assert_eq!(idle.status, TaskStepStatus::Pending);
+
+        let step3_id = idle.steps.iter().find(|s| s.seq == 3).unwrap().id.clone();
+        let skipped = skip_step(&conn, &conv.id, &task.id, &step3_id).unwrap();
+        assert_eq!(
+            skipped.steps.iter().find(|s| s.seq == 3).unwrap().status,
+            TaskStepStatus::Cancelled
+        );
+        assert!(skipped
+            .steps
+            .iter()
+            .all(|s| s.status != TaskStepStatus::Running));
+        assert_eq!(
+            skipped.status,
+            TaskStepStatus::Pending,
+            "Completed + Cancelled(skipped) + Pending with no running step must stay resumable"
+        );
+
+        let resumed = prepare_resume(&conn, &conv.id, &task.id).expect("prepare_resume must accept idle task");
+        assert_eq!(resumed.task.status, TaskStepStatus::Pending);
+        assert!(resumed.resume_prompt.contains("已跳过步骤"));
+        assert!(resumed.resume_prompt.contains("可选步骤3"));
+
+        // Legacy inconsistent row: task says running but contains no running step. Resume must
+        // recover it rather than reject it forever.
+        conn.execute(
+            "UPDATE conversation_tasks SET status = 'running' WHERE id = ?1",
+            [&task.id],
+        )
+        .unwrap();
+        let legacy = prepare_resume(&conn, &conv.id, &task.id)
+            .expect("task row marked running with no running step must be recoverable");
+        assert_eq!(legacy.task.status, TaskStepStatus::Pending);
+
+        // Conversely, a genuinely running step must still block resume.
+        update_steps(
+            &conn,
+            &conv.id,
+            Some("req-skip-2"),
+            Some(&task.id),
+            &[StepStatusUpdate {
+                seq: 2,
+                status: TaskStepStatus::Running,
+                detail: None,
+                side_effect_committed: None,
+            }],
+        )
+        .unwrap();
+        let err = prepare_resume(&conn, &conv.id, &task.id).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+    }
+
+    #[test]
+    fn gap_task_step_checkpoint_revision_attempt_and_output_version_columns() {
+        let conn = test_conn();
+        let cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(conversation_task_steps)")
+            .unwrap()
+            .query_map([], |r| r.get(1))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            cols.iter().any(|c| c == "revision")
+                && cols.iter().any(|c| c == "checkpoint")
+                && cols.iter().any(|c| c == "attempt")
+                && cols.iter().any(|c| c == "output_version_id"),
+            "RD03 gap: conversation_task_steps 缺少 revision/checkpoint/attempt/output_version_id 列以支持暂停恢复、跳过重试、补充改步骤与中间产物保存，实际列为 {cols:?}"
+        );
+    }
+
+    #[test]
+    fn d03_real_execution_loop_pause_restart_supplement_edit_skip_retry_and_anti_replay() {
+        let conn = test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-d03-{}", crate::repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conv = crate::repo::conversation::create(&conn, "D03 真实执行环").unwrap();
+
+        let task = super::create_or_replace_plan(
+            &conn,
+            &conv.id,
+            Some("req-d03-1"),
+            None,
+            "季度报告生成",
+            &[
+                "步骤1：写入外部归档（不可逆副作用）".into(),
+                "步骤2：生成初稿".into(),
+                "步骤3：可选校对".into(),
+                "步骤4：最终汇总".into(),
+            ],
+            Some(1),
+        )
+        .unwrap();
+
+        // Step 1 completes with side_effect_committed=true; Step 2 starts running
+        super::update_steps(
+            &conn,
+            &conv.id,
+            Some("req-d03-1"),
+            Some(&task.id),
+            &[
+                super::StepStatusUpdate {
+                    seq: 1,
+                    status: crate::contract::TaskStepStatus::Completed,
+                    detail: Some("已完成写入".into()),
+                    side_effect_committed: Some(true),
+                },
+                super::StepStatusUpdate {
+                    seq: 2,
+                    status: crate::contract::TaskStepStatus::Running,
+                    detail: None,
+                    side_effect_committed: None,
+                },
+            ],
+        )
+        .unwrap();
+
+        // Pause saves a real openable intermediate Markdown artifact and records checkpoint
+        let paused = super::pause_task_with_intermediate_artifact(
+            &conn,
+            &dir,
+            &conv.id,
+            &task.id,
+            Some("paused-at-step-2"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(paused.status, crate::contract::TaskStepStatus::Interrupted);
+        let step2 = paused.steps.iter().find(|s| s.seq == 2).unwrap();
+        assert_eq!(step2.checkpoint.as_deref(), Some("paused-at-step-2"));
+        let mid_ver = step2.output_version_id.as_deref().expect("应自动生成可打开的中间产物版本");
+        let artifacts = crate::repo::artifact::list(&conn, &conv.id).unwrap();
+        assert!(artifacts.iter().any(|a| a.current_version_id == mid_ver));
+
+        // Supplement & edit upcoming steps bump revision and propagate to runtime directive
+        let supplemented = super::supplement_task(&conn, &conv.id, &task.id, "补充：必须附中文表格").unwrap();
+        let step4_id = supplemented.steps.iter().find(|s| s.seq == 4).unwrap().id.clone();
+        let edited = super::edit_steps_titles(
+            &conn,
+            &conv.id,
+            &task.id,
+            &[(step4_id.clone(), "步骤4：输出最终中文汇总".into())],
+        )
+        .unwrap();
+        assert!(edited.steps.iter().find(|s| s.id == step4_id).unwrap().revision >= 2);
+
+        // Skip optional step 3
+        let step3_id = edited.steps.iter().find(|s| s.seq == 3).unwrap().id.clone();
+        let skipped = super::skip_step(&conn, &conv.id, &task.id, &step3_id).unwrap();
+        assert_eq!(
+            skipped.steps.iter().find(|s| s.id == step3_id).unwrap().status,
+            crate::contract::TaskStepStatus::Cancelled
+        );
+
+        // Hard anti-replay: trying to retry or edit or update_steps on committed step 1 MUST fail
+        let step1_id = skipped.steps.iter().find(|s| s.seq == 1).unwrap().id.clone();
+        assert!(super::retry_step(&conn, &conv.id, &task.id, &step1_id).is_err());
+        assert!(super::edit_steps_titles(&conn, &conv.id, &task.id, &[(step1_id, "篡改".into())]).is_err());
+        assert!(super::update_steps(
+            &conn,
+            &conv.id,
+            Some("req-d03-2"),
+            Some(&task.id),
+            &[super::StepStatusUpdate {
+                seq: 1,
+                status: crate::contract::TaskStepStatus::Running,
+                detail: None,
+                side_effect_committed: Some(true),
+            }],
+        )
+        .is_err());
+
+        // Retry interrupted step 2 increments attempt; simulate restart recovery marks running->interrupted
+        let retried = super::retry_step(&conn, &conv.id, &task.id, &step2.id).unwrap();
+        assert!(retried.steps.iter().find(|s| s.id == step2.id).unwrap().attempt >= 1);
+        assert_eq!(retried.status, crate::contract::TaskStepStatus::Interrupted);
+        assert_eq!(
+            retried.steps.iter().find(|s| s.id == step2.id).unwrap().status,
+            crate::contract::TaskStepStatus::Interrupted
+        );
+        // Retry leaves the task resumable (not stuck in running) so prepare_resume succeeds.
+        let resumed_after_retry = super::prepare_resume(&conn, &conv.id, &task.id).unwrap();
+        assert_eq!(resumed_after_retry.task.status, crate::contract::TaskStepStatus::Pending);
+        let recovered_count = super::mark_running_interrupted_on_restart(&conn).unwrap();
+        assert_eq!(recovered_count, 0);
+
+        // Active runtime directive carries anti-replay, skipped, edited, supplement, and checkpoint into runtime.rs
+        let directive = super::build_active_task_runtime_directive(&conn, &conv.id)
+            .unwrap()
+            .expect("活动任务应注入运行指令");
+        assert!(directive.contains("已提交副作用-严禁重放"));
+        assert!(directive.contains("已跳过-禁止执行"));
+        assert!(directive.contains("输出最终中文汇总"));
+        assert!(directive.contains("必须附中文表格"));
+        assert!(directive.contains("paused-at-step-2"));
+        assert!(directive.contains(mid_ver));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod q02r5_d03 {
+    use crate::repo::test_conn;
+
+    #[test]
+    fn d03_pause_intermediate_artifact_validates_task_ownership_before_creating_artifact() {
+        let conn = test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-d03-q02r5-{}", crate::repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conv_a = crate::repo::conversation::create(&conn, "A").unwrap();
+        let conv_b = crate::repo::conversation::create(&conn, "B").unwrap();
+        let task = crate::repo::task_progress::create_or_replace_plan(
+            &conn,
+            &conv_a.id,
+            Some("req-d03-q"),
+            None,
+            "任务",
+            &["步骤1".into()],
+            None,
+        )
+        .unwrap();
+
+        // Wrong conversation must fail BEFORE creating any intermediate artifact.
+        let err = crate::repo::task_progress::pause_task_with_intermediate_artifact(
+            &conn,
+            &dir,
+            &conv_b.id,
+            &task.id,
+            Some("checkpoint"),
+            None,
+        );
+        assert!(err.is_err());
+        assert!(crate::repo::artifact::list(&conn, &conv_b.id).unwrap().is_empty());
+        assert!(crate::repo::artifact::list(&conn, &conv_a.id).unwrap().is_empty());
+        // Task remains running (not paused by the rejected call).
+        let task_row_status: String = conn
+            .query_row("SELECT status FROM conversation_tasks WHERE id = ?1", [&task.id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(task_row_status, "running");
+
+        // Correct conversation creates artifact and pauses atomically.
+        let paused = crate::repo::task_progress::pause_task_with_intermediate_artifact(
+            &conn,
+            &dir,
+            &conv_a.id,
+            &task.id,
+            Some("checkpoint"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(paused.status, crate::contract::TaskStepStatus::Interrupted);
+        let artifacts = crate::repo::artifact::list(&conn, &conv_a.id).unwrap();
+        assert_eq!(artifacts.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod f03 {
+    use crate::repo::test_conn;
+
+    #[test]
+    fn gap_parameterized_workflows_and_runs_tables() {
+        let conn = test_conn();
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_workflows')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            exists,
+            "RF03 gap: 缺少 project_workflows 与 workflow_runs 表以保存参数化可重复创作流程与断点续跑检查点"
         );
     }
 }

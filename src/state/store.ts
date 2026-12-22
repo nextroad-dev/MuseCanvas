@@ -2,6 +2,7 @@
 // `useSyncExternalStore`; no state library needed at this size.
 
 import { useSyncExternalStore } from 'react'
+import { classifyChatTaskKind } from '@/features/chat/task-kind'
 import { api as defaultApi, type Api } from '@/lib/backend'
 
 let api: Api = defaultApi
@@ -501,6 +502,8 @@ export interface State {
   pendingToolApprovals: PendingToolApproval[]
   /** App-session-wide tool authorization policy; stays in memory and resets to 'ask' on launch. */
   toolApprovalPolicy: ToolApprovalPolicy
+  /** Strict Offline mode: blocks all outbound network requests and cancels inflight tasks immediately. */
+  strictOffline: boolean
   providersLoaded: boolean
   providers: Provider[]
   models: Record<string, Model[]>
@@ -540,6 +543,8 @@ const DEFAULT_PREFERENCES: RuntimePreferences = {
   globalInstructions: '',
   contextBudgetTokens: null,
   defaultModelId: null,
+  manualModelId: null,
+  strictOffline: false,
   toolsEnabled: true,
   allowedTools: ['artifact.list', 'artifact.read', 'artifact.create', 'artifact.update', 'artifact.patch', 'web.search'],
   artifactEnabled: true,
@@ -577,6 +582,7 @@ let state: State = {
   inflight: {},
   pendingToolApprovals: [],
   toolApprovalPolicy: 'ask',
+  strictOffline: false,
   providersLoaded: false,
   providers: [],
   models: {},
@@ -643,10 +649,11 @@ export function effectiveModelId(
     const saved = safeStorageGet(MODEL_KEY + ':' + conversationId)
     const conversation = s.conversations.find((c) => c.id === conversationId)
     const history = s.messages[conversationId]
-    // Legacy conversations may only have a model recorded on the last reply.
+    // Existing conversations restore only their own persisted choice (or last assistant reply for legacy rows).
+    // Empty legacy conversations with no recorded choice never silently fall back to the global manual model.
     id = saved ?? conversation?.preferredModelId
       ?? history?.findLast((m) => m.role === 'assistant' && m.modelId)?.modelId
-      ?? (history?.length === 0 ? s.selectedModelId : null)
+      ?? null
   }
   return id && availableModels(s).some(({ models }) => models.some((m) => m.id === id)) ? id : null
 }
@@ -690,9 +697,22 @@ export function toggleSettings() {
 }
 
 export function selectModel(id: string) {
-  if (state.activeId) safeStorageSet(MODEL_KEY + ':' + state.activeId, id)
+  const activeId = state.activeId
+  if (activeId) safeStorageSet(MODEL_KEY + ':' + activeId, id)
   safeStorageSet(MODEL_KEY, id)
-  set({ selectedModelId: id })
+  set((s) => ({
+    selectedModelId: id,
+    preferences: { ...s.preferences, manualModelId: id },
+    conversations: activeId
+      ? s.conversations.map((c) => (c.id === activeId ? { ...c, preferredModelId: id } : c))
+      : s.conversations,
+  }))
+  if (activeId && typeof api.conversationSetPreferredModel === 'function') {
+    void api.conversationSetPreferredModel(activeId, id).catch(() => {})
+  }
+  if (typeof api.runtimePreferencesUpdate === 'function') {
+    void api.runtimePreferencesUpdate({ manualModelId: id }).catch(() => {})
+  }
 }
 
 export function bumpCapabilitiesRevision() {
@@ -738,7 +758,20 @@ export async function loadRuntimePreferences() {
       api.fetchOverviewGet().catch(() => null),
       api.stylePackList().catch(() => [] as CustomStylePack[]),
     ])
-    set({ preferences, availableTools, searchProviders, fetchOverview, stylePacks, preferencesLoaded: true })
+    set((s) => {
+      const hydratedManual = s.selectedModelId ?? preferences.manualModelId ?? null
+      if (!s.selectedModelId && hydratedManual) safeStorageSet(MODEL_KEY, hydratedManual)
+      return {
+        preferences,
+        strictOffline: Boolean(preferences.strictOffline),
+        selectedModelId: hydratedManual,
+        availableTools,
+        searchProviders,
+        fetchOverview,
+        stylePacks,
+        preferencesLoaded: true,
+      }
+    })
   } catch (e) {
     set({ preferencesLoaded: true, loadError: toAppError(e) })
   }
@@ -920,7 +953,34 @@ export async function refreshAvailableTools() {
 export async function updateRuntimePreferences(patch: RuntimePreferencesPatch): Promise<RuntimePreferences | null> {
   try {
     const preferences = await api.runtimePreferencesUpdate(patch)
-    set({ preferences, preferencesLoaded: true, loadError: null })
+    set({
+      preferences,
+      strictOffline: Boolean(preferences.strictOffline),
+      preferencesLoaded: true,
+      loadError: null,
+    })
+    return preferences
+  } catch (e) {
+    set({ loadError: toAppError(e) })
+    return null
+  }
+}
+
+export async function setStrictOffline(offline: boolean): Promise<RuntimePreferences | null> {
+  if (offline) {
+    const inflightIds = Object.keys(state.inflight)
+    for (const mid of inflightIds) {
+      void cancel(mid)
+    }
+  }
+  try {
+    const preferences = await api.strictOfflineSet(offline)
+    set({
+      strictOffline: Boolean(preferences.strictOffline),
+      preferences,
+      preferencesLoaded: true,
+      loadError: null,
+    })
     return preferences
   } catch (e) {
     set({ loadError: toAppError(e) })
@@ -1673,7 +1733,15 @@ export async function createConversation(
     return null
   }
   const existed = state.conversations.some((x) => x.id === c.id)
-  if (!existed && inherited) safeStorageSet(MODEL_KEY + ':' + c.id, inherited)
+  if (!existed && inherited) {
+    safeStorageSet(MODEL_KEY + ':' + c.id, inherited)
+    if (!c.preferredModelId) {
+      c = { ...c, preferredModelId: inherited }
+      if (typeof api.conversationSetPreferredModel === 'function') {
+        void api.conversationSetPreferredModel(c.id, inherited).catch(() => {})
+      }
+    }
+  }
   getOrCreateLifecycle(c.id)
   set((s) => ({
     conversations: [c, ...s.conversations.filter((x) => x.id !== c.id)],
@@ -2219,10 +2287,7 @@ function eventHandler(conversationId: string, ref: { id: string }, lifecycle: Co
             'cancelled',
             cancelled ? '已取消工具调用' : '未继续执行该工具',
           )
-          const nextStatus =
-            m.status === 'error' || m.status === 'cancelled'
-              ? undefined
-              : (cancelled ? 'cancelled' : 'done')
+          const nextStatus = cancelled || m.status === 'cancelled' ? 'cancelled' : 'done'
           if (nextStatus && toolCalls) return { status: nextStatus, toolCalls }
           if (nextStatus) return { status: nextStatus }
           if (toolCalls) return { toolCalls }
@@ -2395,6 +2460,10 @@ export async function send(
   editTarget: ArtifactEditTargetRef | null = null,
 ): Promise<boolean> {
   const text = content.trim()
+  if (state.strictOffline) {
+    set({ loadError: { kind: 'network', message: '严格离线模式已开启，已阻止外部模型请求' } })
+    return false
+  }
   const modelId = effectiveModelId(state)
   if ((!text && attachments.length === 0) || !modelId) return false
   if (sendStarting) return false
@@ -2465,6 +2534,7 @@ export async function send(
       effectivePolicy,
       effectiveWebSearch,
       editTarget,
+      classifyChatTaskKind(text, { hasArtifactOrEdit: Boolean(activeArtifact || editTarget) }),
     )
     adopt(cid, ref, userTemp, r, lifecycle)
     markConversationActiveLocally(cid)
@@ -2485,6 +2555,10 @@ export async function retry(
   toolApprovalPolicy: ToolApprovalPolicy | null = null,
   webSearchEnabled: boolean | null = null,
 ) {
+  if (state.strictOffline) {
+    set({ loadError: { kind: 'network', message: '严格离线模式已开启，已阻止外部模型请求' } })
+    return
+  }
   const modelId = effectiveModelId(state, conversationId)
   if (!modelId || isStreaming(state, conversationId)) return
   const conv = state.conversations.find((c) => c.id === conversationId)
@@ -2501,8 +2575,18 @@ export async function retry(
     }
     return
   }
+  const conversationMessages = state.messages[conversationId] ?? []
+  const assistantIndex = conversationMessages.findIndex((m) => m.id === assistantId)
+  const precedingUser =
+    assistantIndex > 0
+      ? conversationMessages
+          .slice(0, assistantIndex)
+          .reverse()
+          .find((m) => m.role === 'user')
+      : undefined
+  const retryTaskKind = classifyChatTaskKind(precedingUser?.content ?? '')
   const lifecycle = getOrCreateLifecycle(conversationId)
-  const previous = (state.messages[conversationId] ?? []).find((m) => m.id === assistantId) ?? null
+  const previous = conversationMessages.find((m) => m.id === assistantId) ?? null
   const ref = { id: assistantId }
   patchMessage(conversationId, assistantId, () => ({ content: '', reasoningContent: null, blocks: [], toolCalls: [], status: 'pending', error: null, usage: null, modelId }))
   set((s) => ({
@@ -2529,6 +2613,7 @@ export async function retry(
       searchProviderId,
       effectivePolicy,
       effectiveWebSearch,
+      retryTaskKind,
     )
     adopt(conversationId, ref, null, r, lifecycle)
     markConversationActiveLocally(conversationId)
@@ -2641,6 +2726,9 @@ export async function editAndResendUserMessage(
   toolApprovalPolicy: ToolApprovalPolicy | null = null,
   webSearchEnabled: boolean | null = null,
 ): Promise<void> {
+  if (state.strictOffline) {
+    throw { kind: 'network', message: '严格离线模式已开启，已阻止外部模型请求' } satisfies AppError
+  }
   const modelId = effectiveModelId(state, conversationId)
   if (!modelId) {
     throw { kind: 'invalid', message: '请先选择可用模型后再重新发送' } satisfies AppError
@@ -2734,6 +2822,7 @@ export async function editAndResendUserMessage(
       searchProviderId,
       effectivePolicy,
       effectiveWebSearch,
+      classifyChatTaskKind(text, { hasArtifactOrEdit: true }),
     )
     adopt(conversationId, ref, null, r, lifecycle)
     markConversationActiveLocally(conversationId)

@@ -1207,5 +1207,53 @@
 3. 真实外部模型/OAuth/远端同步服务端未连接；本轮未新做 Kettu 浏览器交互点击回归。
 4. PowerPoint/Excel 桌面端实开回读、WebView2 下 A05 `<foreignObject>` 像素与 A06 原生 PDF 打印分页未实测。
 
+---
 
+## 阶段五（第 5 轮）：Q02 第 4 轮复审 Q02R4-01..07 修复记录（开发会话）
 
+- **仓库与环境**：Windows PowerShell 7；工作树 `D:\Project\MuseCanvas-worktrees\kettu-musecanvas-codex-g-4e2641b9`，分支 `kettu/musecanvas-codex-google-antigravity`；起始 HEAD `14e280a`。主目录 `D:\Project\MuseCanvas` 保持只读未改动。
+- **本轮性质**：按第 4 轮 `Q02R4-01..07` / `Q02R3-01..13` 补修复与真实测试。**不宣称全部复审项闭环**；未完成项在本节末尾如实列明，独立复审仍需逐项复核。
+
+### 一、最终门禁实测
+
+| 类别 | 命令 | 退出码 | 实测结果 |
+|---|---|---:|---|
+| 前端类型检查 | `bun run typecheck` | `0` | `tsc` 零错误 |
+| 设计令牌 | `bun run check:tokens` | `0` | `139 files scanned, 193 tokens loaded` |
+| 前端构建 | `bun run build` | `0` | Vite 构建成功（`built in 1.94s`） |
+| 前端测试 | `bun test` | `0` | `516 pass / 0 fail / 7680 expect()`，92 个测试文件（第 4 轮 494 pass，本轮 +22 真实行为测试） |
+| Rust 检查 | `cd src-tauri && cargo check --tests` | `0` | 0 errors / 0 warnings |
+| Rust 全量测试 | `cd src-tauri && cargo test -- --test-threads=1` | `0` | lib `598 passed / 0 failed / 1 ignored`；集成 `4 + 2 + 4 + 3 passed`；合计 611 passed / 0 failed / 1 ignored |
+| SQL 预编译 | `bun:sqlite` 执行 `0001–0030` 迁移 + 预编译源码 SQL 字符串 | `0` | 30 个迁移通过、`foreign_key_check=[]`；812 条 SQL 字符串中 749 条直接预编译通过、63 条运行时拼接/FTS 片段跳过；0 errors |
+| 原生构建/冒烟 | `cd src-tauri && cargo build`；隔离临时 `MUSECANVAS_DATA_DIR` 启动最新 `musecanvas.exe` | `0` | 构建成功；进程存活 `ALIVE=True`，数据目录生成 `musecanvas.db`（`DB_COUNT=1`），随后停止并删除临时目录 |
+| Kettu 浏览器 `?seed` | `browser_navigate` 打开 `http://127.0.0.1:1420/?seed` | - | HTTP 200，`title=MuseCanvas`；快照出现种子会话（产品发布计划/周报润色/SQL 查询优化）、项目筛选（季度经营复盘）与工作区导航 |
+
+### 二、本轮修复与新增真实测试
+
+- **Q02R4-02 / B02+B06**：`runtime.rs` 的 `active_tail_id` 改为在 B06 排除前取分支活动路径尾节点；排除项只从请求投影过滤，不改变消息父链，避免把新发言挂成被排除末条的 sibling。`chat.rs::prepare_turn_attachments` 过滤 context-plan 排除的项目资产/选中附件并返回 `kept_attachments`，`chat_send` 只持久化保留附件；B06 预算统一经 `context_budget_for_model`/`build_context_plan_with_budget`（忽略 legacy runtime preference）。
+- **Q02R4-03 / F06**：`memory.rs::learn` 恢复真实会话异步锁 `_guard`，审计 destination 从 `resolve_target` 的 provider `base_url` 解析真实 host（`host_str`），维持 inflight/离线阻断/取消与审计记录；`provider/catalog.rs` 模型条目增加 serde；`provider.rs` 修复 probe move；`commands/sync.rs` 补同步审计/取消/真实字节路径；`workspace_d.rs`/`repo/task_progress.rs`/`citations/binding.rs` 落地 D01–D05 核心路由、任务步骤、证据作用域与完成判定修改。
+- **Q02R4-04 / C03**：`workspace_c.rs` 区域批注不再默认 `WholeDocument`：Composition 解析渲染节点绑定具体 `CompositionNode`（按 label/id/文本/首叶兜底，非 JSON 或 id 不一致报错），Markdown/HTML 按 region.y 绑定 `MarkdownParagraph` 行目标；无替换片段时保留原片段 no-op 建议提案而非丢弃；批量接受/拒绝在事务中做归属校验、来源绑定复制/重验证与 `artifact_id` 约束。
+- **Q02R4-05 / F08**：`sync.rs` 端点改为 `url::Url` 严格校验（仅 loopback http，支持 IPv6 `[::1]`，拒绝 userinfo/hash）；新增 `SyncProjectScopeInput` 逐项目所选版本/资源/画布（默认不选），预览与上传共用资产/权限过滤并排除私有品牌资产；拉取建立幂等 `sync_remote_artifacts` 映射、缺失/空 blob 与 SHA-256 不匹配拒绝、409 强制拉取保留双版、取消不推进游标、撤权取消 inflight 并传播凭据错误。`sync.tsx` 重写为逐项目版本/资源/画布显式选择与多项目预览；`api.ts`/`contract.ts`/`mock-workspace-082.ts` 同步契约。
+- **Q02R4-06 / B07**：`workspace_b.rs` 抽出可测的 `chat_preview_redacted_request_inner`，预览基于当前分支与上下文计划，组合真实 system/comment 摘要/任务/时间注记、编辑目标注记、项目资产与选中附件摘录、内联 `@` 提及校验与来源列表；附件/编辑目标/提及错误与发送一致。临时会话拒绝附件/来源/编辑目标；`chat-pane.tsx` 在会话切换、视图卸载与关闭时取消在途预览/请求并关闭临时会话；`api.ts`/mock 对齐预览参数与脱敏 notes。
+- **Q02R4-07 已落地部分**：
+  - **A06**：`export/mod.rs` 摘要纳入排序后的 `known_local_paths`；`artifact.rs` PDF 导出强制 `preview_digest` 校验并重算 pageBreaks/known paths；`export-dialog.tsx` 预览缺失/版本不匹配时禁用确认。
+  - **B03/B04/B06**：`mention_resolve_and_verify_inner` 仅在真实 `message_id` 存在时落 `message_mentions`，`mention_resolve_and_verify` 命令与预检只读；来源快照按会话/项目/私密/回收站/研究绑定作用域判权（无绑定来源默认拒绝）；记忆来源拒绝私密/回收站/跨项目；`brand.tsx` 视觉差异绑定 `(projectId, artifactId, versionId)`，切目标清空并在应用前重新读取校验版本。
+  - **C01/C02/C04**：`artifact_spec.rs` 与 `repo/component_chat.rs` 修复 v2 Composition patch/node ops 与 duplicate 锁定容器校验；`artifact_preview.rs` 使用引号感知标签扫描处理引号内 `>`、`on*` 事件属性、嵌套关闭标签；`artifact-renderer.tsx` 移除自证 nonce 并接入后端 overlay nonce/props。
+  - **E01–E04/F07/F02/F03 等**：`sheet.rs` 事务化 stale 标记与版本写入、全图表类型重算失败回滚、显式缺失表/范围报错；`artifact.rs` 通用更新/回退标 stale；`sheet.tsx` 筛选作用于显示行并捕获导入错误；`image.tsx` 修正能力模型与无前图禁用对比；`workspace_f.rs` 严格声明式自定义类型白名单校验（拒绝 on*/iframe/srcdoc/脚本/url() 等），`artifact-renderer.tsx` 声明式渲染自定义类型；`projects-view.tsx` 新会话走共享 store、F02 不再传 `${versionId}-next` 假版本；`workflow.tsx` resume 改走 `resumeRun` 并复位授权；`chat-pane.tsx` 调整阅读态临时目标清理；F08/F02/F03/F07 mock 与真实 Rust 契约对齐。
+- **本轮新增/更新的真实测试**：
+  - Rust 新增 `q02r4` 用例 14 个：`artifact_preview` C04 引号感知解析 2 个；`commands::artifact` A06 PDF digest 与通用更新/回退 stale 2 个；`commands::sheet` E04 事务/回滚/全图表/显式范围 5 个；`commands::sync` F08 IPv6/userinfo 端点与 blob 校验/幂等映射 2 个；`workspace_b` B03 只读与作用域、B02/B06 排除尾节点与预算、B07 真实预览与临时会话拒绝 3 个。同步更新受新契约影响的既有 Rust 测试（B03 绑定、C03 no-op 提案、F02 真实版本与 diamond 钉版本、F07 嵌套 schema）。
+  - 前端新增真实行为测试 22 个：`tests/q02r4-core-helpers.test.ts` 6 个（tab reorder/窄屏、overlay nonce、A06 预览新鲜度、F07 mock 嵌套校验拒绝、F08 端点/mock 契约）、`tests/q02r4-frontend-interactions.test.ts` 10 个（F01/A03/A09/A12/B01 等交互 helper/行为）、`tests/artifact-e01-e04-fixes.test.ts` 6 个（E01–E04 sheet 筛选/导入与 image 能力/对比门控）；并更新既有 mock/故事测试以匹配新契约。
+
+### 三、仍未闭环 / 保留缺口（不虚报）
+
+1. **Q02R4-03 全量出站统一包装仍在部分路径缺失**：本轮修复了 `memory::learn`、provider/catalog/sync 等，但 `auth/codex.rs`、`commands/research.rs`、`commands/mcp.rs`、`tools/web_search.rs`、`tools/web_fetch.rs`、`commands/settings.rs` 等出站路径尚未逐一接入统一的 `ensure_outbound_allowed` + `state.inflight` 取消 + 真实字节脱敏审计。
+2. **Q02R4-07 F05 迁移修复未完成**：`backup/project_transfer.rs` 本轮无改动，未补 `artifact_edit_proposals`/`workflow_runs`/项目 `current_instruction_revision_id`/消息 `blocks`/`tool_calls`/`usage`/`error`/模型引用等字段，也未完成 bundle 引用 blob 全量校验与提交后 rename 的补偿回滚。
+3. **Q02R4-01/Q02R3-13 故事测试替换未全部完成**：本轮新增真实 Rust/前端测试并替换了部分 mock 契约，但 43 份 `tests/[A-F][0-9][0-9].test.ts` 中仍有相当数量主要依赖 `createMockApi()` 的 mock-only 故事测试，尚未逐份改为真实组件/Store/Helper 测试。
+4. **Q02R4-07 其他残留**：`echarts-renderer.tsx` 未修改（仅后端 stale/重算修复与测试）；Kettu 浏览器本轮只验证 `?seed` 页面加载与快照，未做全部交互点击回归；D/E/F 子代理部分模块的隐藏边界仍建议独立复审复核。
+
+### 四、明确保留未验证项（不虚报）
+
+1. `VA12` 物理双屏热插拔与跨应用 OS 物理热键未真机实测。
+2. macOS 专属路径（WKWebView 分片捕获、Keychain、Cmd 映射、全局热键）未验证。
+3. 真实外部模型/OAuth/远端同步服务端未连接；本轮同步与出站测试仅覆盖本地 SQLite/回环 HTTP/mock；Kettu 浏览器仅做 `?seed` 加载验证。
+4. PowerPoint/Excel 桌面端实开回读、WebView2 下 A05 `<foreignObject>` 像素与 A06 原生 PDF 打印分页未实测。

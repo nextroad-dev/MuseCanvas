@@ -1071,6 +1071,96 @@ pub fn apply_visual_patch_with_assets(
     if let Some(root) = root_val.get("root") {
         collect_locked_inline(root, &mut locked_ids);
     }
+    // Composition schemaVersion 2 stores editable leaves in the flat `components` pool.
+    if root_val.get("schemaVersion").and_then(Value::as_u64) == Some(2) {
+        let rendered = crate::artifact_spec::composer::rendered(&root_val)?;
+        collect_locked_inline(&rendered, &mut locked_ids);
+        let mut matched_v2 = 0usize;
+        for node_id in &patch.node_ids {
+            if locked_ids.contains(node_id) {
+                return Err(AppError::invalid(format!(
+                    "节点「{node_id}」已锁定，禁止应用可视化样式或图片补丁"
+                )));
+            }
+            let Some(component) = root_val
+                .get_mut("components")
+                .and_then(Value::as_object_mut)
+                .and_then(|pool| pool.get_mut(node_id))
+            else {
+                return Err(AppError::not_found(format!(
+                    "未找到可编辑的 v2 组件节点 {node_id}"
+                )));
+            };
+            let node_type = component
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let Some(props) = component.get_mut("props").and_then(Value::as_object_mut) else {
+                return Err(AppError::invalid(format!("v2 组件 {node_id} 缺少 props")));
+            };
+            if let Some(new_text) = patch.text.as_deref() {
+                match node_type.as_str() {
+                    "Heading" | "Text" | "Callout" | "Quote" | "Badge" | "Markdown" => {
+                        props.insert("text".into(), Value::String(new_text.to_owned()));
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(smap) = style_map {
+                for (k, v) in smap {
+                    let allowed_for_node = matches!(
+                        (node_type.as_str(), k.as_str()),
+                        ("Text", "tone" | "size")
+                            | ("Heading", "level")
+                            | ("Callout" | "Badge" | "Progress", "tone")
+                            | ("Icon", "size" | "tone")
+                            | ("Grid", "columns" | "gap")
+                            | ("Stack", "direction" | "gap" | "align")
+                    );
+                    if allowed_for_node {
+                        if node_type == "Text" && k == "size" && v.as_str() == Some("md") {
+                            props.insert("size".into(), Value::String("base".into()));
+                        } else {
+                            props.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            }
+            if let Some(aid) = patch.asset_id.as_deref() {
+                match node_type.as_str() {
+                    "Svg" => {
+                        if let Some(svg) = asset_svg {
+                            props.insert("content".into(), Value::String(svg.to_owned()));
+                        }
+                        props.insert("title".into(), Value::String(format!("图片 {aid}")));
+                    }
+                    "Markdown" => {
+                        let existing = props
+                            .get("content")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let url = asset_data_url
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| format!("asset://{aid}"));
+                        props.insert(
+                            "content".into(),
+                            Value::String(format!("{existing}\n![asset]({url})")),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            matched_v2 += 1;
+        }
+        if matched_v2 == 0 {
+            return Err(AppError::not_found("未在 Composition v2 中找到选中的节点 ID"));
+        }
+        let serialized = serde_json::to_string_pretty(&root_val)?;
+        validate_composition_json(&serialized)?;
+        return Ok(serialized);
+    }
     let mut matched = 0usize;
 
     #[allow(clippy::too_many_arguments)]

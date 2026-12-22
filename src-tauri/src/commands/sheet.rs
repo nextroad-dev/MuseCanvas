@@ -312,6 +312,27 @@ pub fn sheet_import_file(
     )
 }
 
+/// Marks every chart data binding that depends on `artifact_id` (either as the source sheet
+/// dataset or as the bound chart artifact) as stale. Callers own the surrounding SQLite
+/// transaction so artifact writes and stale marking commit or roll back atomically.
+pub(crate) fn mark_chart_bindings_stale(
+    conn: &rusqlite::Connection,
+    artifact_id: &str,
+) -> AppResult<usize> {
+    let changed = conn.execute(
+        "UPDATE chart_data_bindings SET stale = 1, updated_at = ?1
+         WHERE dataset_artifact_id = ?2 OR artifact_id = ?2",
+        params![repo::now_ms(), artifact_id],
+    )?;
+    Ok(changed)
+}
+
+fn cleanup_created_files(paths: &[std::path::PathBuf]) {
+    for path in paths {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 pub fn sheet_update_cells_inner(
     conn: &rusqlite::Connection,
     data_dir: &Path,
@@ -320,37 +341,52 @@ pub fn sheet_update_cells_inner(
     base_version_id: &str,
     workbook: &SheetWorkbookSpec,
 ) -> AppResult<ArtifactDocument> {
-    let doc = repo::artifact::read_scoped(
-        conn,
-        data_dir,
-        conversation_id,
-        artifact_id,
-        Some(base_version_id),
-    )?;
-    if doc.r#type != ArtifactType::Sheet {
-        return Err(AppError::invalid("仅支持编辑表格类型作品"));
+    let tx = conn.unchecked_transaction()?;
+    let mut created_files: Vec<std::path::PathBuf> = Vec::new();
+    let result = (|| -> AppResult<ArtifactDocument> {
+        let doc = repo::artifact::read_scoped(
+            &tx,
+            data_dir,
+            conversation_id,
+            artifact_id,
+            Some(base_version_id),
+        )?;
+        if doc.r#type != ArtifactType::Sheet {
+            return Err(AppError::invalid("仅支持编辑表格类型作品"));
+        }
+        let updated = repo::artifact::update_with_options_in_tx(
+            &tx,
+            data_dir,
+            artifact_id,
+            base_version_id,
+            &serde_json::to_string_pretty(workbook)?,
+            None,
+            "user",
+            Some("更新表格单元格"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            &mut created_files,
+        )?;
+        // E04: mark bound charts stale in the same transaction as the sheet version write.
+        if updated.version_id != base_version_id {
+            mark_chart_bindings_stale(&tx, artifact_id)?;
+        }
+        Ok(updated)
+    })();
+    match result {
+        Ok(updated) => {
+            tx.commit()?;
+            Ok(updated)
+        }
+        Err(err) => {
+            drop(tx);
+            cleanup_created_files(&created_files);
+            Err(err)
+        }
     }
-    let updated = repo::artifact::update_with_options(
-        conn,
-        data_dir,
-        artifact_id,
-        base_version_id,
-        &serde_json::to_string_pretty(workbook)?,
-        None,
-        "user",
-        Some("更新表格单元格"),
-        None,
-        None,
-        None,
-        None,
-        None,
-    )?;
-    // E04: mark any charts bound to this dataset artifact as stale so UI prompts recomputation!
-    conn.execute(
-        "UPDATE chart_data_bindings SET stale = 1, updated_at = ?1 WHERE dataset_artifact_id = ?2",
-        params![repo::now_ms(), artifact_id],
-    )?;
-    Ok(updated)
 }
 
 #[tauri::command]
@@ -585,13 +621,16 @@ pub(crate) fn slice_workbook_by_range(
         return Ok(spec.clone());
     };
     let wanted = sheet_name.as_deref().or(fallback_sheet);
-    let Some(tab) = spec
-        .sheets
-        .iter()
-        .find(|s| wanted.is_none_or(|name| s.name == name))
-        .or_else(|| spec.sheets.first())
-    else {
-        return Ok(spec.clone());
+    let tab = match wanted {
+        Some(name) => spec
+            .sheets
+            .iter()
+            .find(|s| s.name == name)
+            .ok_or_else(|| AppError::not_found(format!("未找到工作表 {name}")))?,
+        None => spec
+            .sheets
+            .first()
+            .ok_or_else(|| AppError::invalid("工作簿没有任何工作表"))?,
     };
     let max_cols = tab.cells.iter().map(Vec::len).max().unwrap_or(0);
     let c_end = (c1 + 1).min(max_cols.max(c0 + 1));
@@ -615,7 +654,7 @@ pub(crate) fn slice_workbook_by_range(
         }
         filtered_cells.push(slice);
     }
-    Ok(SheetWorkbookSpec {
+    let spec = SheetWorkbookSpec {
         sheets: vec![SheetTabSpec {
             name: tab.name.clone(),
             column_types: tab.column_types.clone(),
@@ -624,7 +663,8 @@ pub(crate) fn slice_workbook_by_range(
         column_types: spec.column_types.clone(),
         cells: filtered_cells,
         warnings: spec.warnings.clone(),
-    })
+    };
+    Ok(spec)
 }
 
 /// Runs a user-supplied Python analysis script against a read-only authorized slice of
@@ -759,7 +799,7 @@ pub fn chart_data_binding_get(
     read_chart_binding(&conn, &binding_id)
 }
 
-fn chart_bind_dataset_inner(
+pub(crate) fn chart_bind_dataset_inner(
     conn: &rusqlite::Connection,
     data_dir: &Path,
     artifact_id: String,
@@ -769,72 +809,94 @@ fn chart_bind_dataset_inner(
     script_hash: String,
     series_map: Value,
 ) -> AppResult<ChartDataBinding> {
-    let chart = repo::artifact::read(conn, data_dir, &artifact_id, None)?;
-    if chart.r#type != ArtifactType::Chart {
-        return Err(AppError::invalid("仅图表作品可绑定数据源"));
-    }
-    let dataset_id = dataset_artifact_id
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| AppError::invalid("缺少数据源表格作品"))?;
-    if dataset_id == artifact_id {
-        return Err(AppError::invalid("图表不能绑定自身作为数据源"));
-    }
-    let dataset = repo::artifact::read(
-        conn,
-        data_dir,
-        &dataset_id,
-        Some(&dataset_version),
-    )?;
-    if dataset.r#type != ArtifactType::Sheet {
-        return Err(AppError::invalid("图表数据源必须是表格作品"));
-    }
-    if parse_sheet_range(&range).is_none() {
-        return Err(AppError::invalid("无效的数据范围，应为 A1:C4 或 Sheet1!A1:C4"));
-    }
-    if !series_map.is_object() {
-        return Err(AppError::invalid("seriesMap 必须是 JSON 对象"));
-    }
-    let now = repo::now_ms();
-    let id = repo::new_id();
-    conn.execute(
-        "INSERT INTO chart_data_bindings
-         (id, artifact_id, dataset_artifact_id, dataset_version, range_spec, script_hash, series_map_json, stale, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8)",
-        params![
-            id,
-            artifact_id,
-            Some(dataset_id.clone()),
-            dataset_version,
-            range,
-            script_hash,
-            serde_json::to_string(&series_map)?,
-            now,
-        ],
-    )?;
-    // Record datasetBindingId in the chart content so the renderer can discover the live binding.
-    let mut chart_spec: Value = serde_json::from_str(&chart.content)
-        .map_err(|e| AppError::invalid(format!("图表配置无效：{e}")))?;
-    if let Some(obj) = chart_spec.as_object_mut() {
-        obj.insert("datasetBindingId".into(), json!(id));
-        let serialized = serde_json::to_string_pretty(&chart_spec)?;
-        crate::artifact_spec::validate_chart_json(&serialized)?;
-        repo::artifact::update_with_options(
-            conn,
+    let tx = conn.unchecked_transaction()?;
+    let mut created_files: Vec<std::path::PathBuf> = Vec::new();
+    let result = (|| -> AppResult<ChartDataBinding> {
+        let chart = repo::artifact::read(&tx, data_dir, &artifact_id, None)?;
+        if chart.r#type != ArtifactType::Chart {
+            return Err(AppError::invalid("仅图表作品可绑定数据源"));
+        }
+        let dataset_id = dataset_artifact_id
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| AppError::invalid("缺少数据源表格作品"))?;
+        if dataset_id == artifact_id {
+            return Err(AppError::invalid("图表不能绑定自身作为数据源"));
+        }
+        let dataset = repo::artifact::read(
+            &tx,
             data_dir,
-            &artifact_id,
-            &chart.version_id,
-            &serialized,
-            None,
-            "user",
-            Some("绑定图表数据源"),
-            None,
-            None,
-            None,
-            None,
-            None,
+            &dataset_id,
+            Some(&dataset_version),
         )?;
+        if dataset.r#type != ArtifactType::Sheet {
+            return Err(AppError::invalid("图表数据源必须是表格作品"));
+        }
+        if parse_sheet_range(&range).is_none() {
+            return Err(AppError::invalid("无效的数据范围，应为 A1:C4 或 Sheet1!A1:C4"));
+        }
+        if !series_map.is_object() {
+            return Err(AppError::invalid("seriesMap 必须是 JSON 对象"));
+        }
+        let now = repo::now_ms();
+        let id = repo::new_id();
+        tx.execute(
+            "INSERT INTO chart_data_bindings
+             (id, artifact_id, dataset_artifact_id, dataset_version, range_spec, script_hash, series_map_json, stale, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8)",
+            params![
+                id,
+                artifact_id,
+                Some(dataset_id.clone()),
+                dataset_version,
+                range,
+                script_hash,
+                serde_json::to_string(&series_map)?,
+                now,
+            ],
+        )?;
+        // Record datasetBindingId in the chart content so the renderer can discover the live binding.
+        let mut chart_spec: Value = serde_json::from_str(&chart.content)
+            .map_err(|e| AppError::invalid(format!("图表配置无效：{e}")))?;
+        if let Some(obj) = chart_spec.as_object_mut() {
+            obj.insert("datasetBindingId".into(), json!(id));
+            let serialized = serde_json::to_string_pretty(&chart_spec)?;
+            crate::artifact_spec::validate_chart_json(&serialized)?;
+            repo::artifact::update_with_options_in_tx(
+                &tx,
+                data_dir,
+                &artifact_id,
+                &chart.version_id,
+                &serialized,
+                None,
+                "user",
+                Some("绑定图表数据源"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                &mut created_files,
+            )?;
+        }
+        // Any older binding attached to this chart is superseded by the new default binding.
+        tx.execute(
+            "UPDATE chart_data_bindings SET stale = 1, updated_at = ?1
+             WHERE artifact_id = ?2 AND id <> ?3",
+            params![now, artifact_id, id],
+        )?;
+        read_chart_binding(&tx, &id)
+    })();
+    match result {
+        Ok(binding) => {
+            tx.commit()?;
+            Ok(binding)
+        }
+        Err(err) => {
+            drop(tx);
+            cleanup_created_files(&created_files);
+            Err(err)
+        }
     }
-    read_chart_binding(conn, &id)
 }
 
 #[tauri::command]
@@ -852,28 +914,22 @@ pub fn chart_bind_dataset(
 }
 
 
-fn chart_recompute_binding_inner(
-    conn: &rusqlite::Connection,
-    data_dir: &Path,
-    binding_id: &str,
-) -> AppResult<ChartDataBinding> {
-    let binding = read_chart_binding(conn, &binding_id)?;
-    let dataset_id = binding
-        .dataset_artifact_id
-        .clone()
-        .ok_or_else(|| AppError::invalid("该图表绑定缺少数据源"))?;
-    // Always recompute from the dataset's real current version (source edits create new versions).
-    let dataset = repo::artifact::read(conn, data_dir, &dataset_id, None)?;
-    if dataset.r#type != ArtifactType::Sheet {
-        return Err(AppError::invalid("图表数据源必须是表格作品"));
-    }
-    let spec: SheetWorkbookSpec = serde_json::from_str(&dataset.content)
-        .map_err(|e| AppError::invalid(format!("源表格式无效：{e}")))?;
-    let sliced = slice_workbook_by_range(&spec, &binding.range, None)?;
-    let tab = sliced
-        .sheets
-        .first()
-        .ok_or_else(|| AppError::invalid("源表没有工作表"))?;
+fn parse_sheet_number(raw: Option<&String>) -> f64 {
+    raw.map(|s| s.replace(',', ""))
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.0)
+}
+
+/// Recomputes kind-specific chart payload and binding seriesMap from the sliced sheet table.
+/// Supports every validated ChartSpec v1 kind (line/area/bar/stackedBar, pie/donut, scatter,
+/// radar, heatmap). Any invalid derived payload returns an error so the caller can roll back.
+fn build_recomputed_chart_payload(
+    chart_val: &mut Value,
+    tab: &SheetTabSpec,
+    series_map: &Value,
+    dataset_version: &str,
+) -> AppResult<Value> {
     let header = tab.cells.first().cloned().unwrap_or_default();
     let resolve_col = |key: Option<&str>, fallback: usize| -> usize {
         let Some(raw) = key.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -890,12 +946,9 @@ fn chart_recompute_binding_inner(
             .position(|h| h.trim() == raw)
             .unwrap_or(fallback)
     };
-    let x_col = resolve_col(
-        binding.series_map.get("x").and_then(|v| v.as_str()),
-        0,
-    );
+    let x_col = resolve_col(series_map.get("x").and_then(|v| v.as_str()), 0);
     let y_col = resolve_col(
-        binding.series_map.get("y").and_then(|v| v.as_str()),
+        series_map.get("y").and_then(|v| v.as_str()),
         if x_col == 0 { 1 } else { 0 },
     );
     let mut categories: Vec<String> = Vec::new();
@@ -905,11 +958,7 @@ fn chart_recompute_binding_inner(
             continue;
         }
         let label = row.get(x_col).map(|s| s.trim().to_owned()).unwrap_or_default();
-        let value = row
-            .get(y_col)
-            .map(|s| s.replace(',', ""))
-            .and_then(|s| s.trim().parse::<f64>().ok())
-            .unwrap_or(0.0);
+        let value = parse_sheet_number(row.get(y_col));
         categories.push(if label.is_empty() {
             format!("{}", categories.len() + 1)
         } else {
@@ -924,85 +973,201 @@ fn chart_recompute_binding_inner(
         .get(y_col)
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
-        .or_else(|| binding.series_map.get("y").and_then(|v| v.as_str()).map(ToOwned::to_owned))
+        .or_else(|| series_map.get("y").and_then(|v| v.as_str()).map(ToOwned::to_owned))
         .unwrap_or_else(|| "数值".to_owned());
-    let mut next_series_map = binding.series_map.as_object().cloned().unwrap_or_default();
-    next_series_map.insert("x".into(), binding.series_map.get("x").cloned().unwrap_or(json!("col0")));
-    next_series_map.insert("y".into(), binding.series_map.get("y").cloned().unwrap_or(json!("col1")));
-    next_series_map.insert("categories".into(), json!(categories));
+    let kind = chart_val
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| AppError::invalid("图表配置缺少 kind"))?
+        .to_owned();
+    let categories_json = json!(categories);
+    let values_json = json!(values);
+    let mut next_series_map = series_map.as_object().cloned().unwrap_or_default();
     next_series_map.insert(
-        "series".into(),
-        json!([{ "name": series_name, "values": values }]),
+        "x".into(),
+        series_map.get("x").cloned().unwrap_or(json!("col0")),
     );
-    next_series_map.insert("datasetVersion".into(), json!(dataset.version_id));
-    let next_map = Value::Object(next_series_map);
-    let now = repo::now_ms();
-    conn.execute(
-        "UPDATE chart_data_bindings
-         SET dataset_version = ?1, series_map_json = ?2, stale = 0, updated_at = ?3
-         WHERE id = ?4",
-        params![
-            dataset.version_id,
-            serde_json::to_string(&next_map)?,
-            now,
-            binding_id,
-        ],
-    )?;
+    next_series_map.insert(
+        "y".into(),
+        series_map.get("y").cloned().unwrap_or(json!("col1")),
+    );
+    next_series_map.insert("datasetVersion".into(), json!(dataset_version));
+    let obj = chart_val
+        .as_object_mut()
+        .ok_or_else(|| AppError::invalid("图表配置必须是 JSON 对象"))?;
 
-    // Update the bound chart content with recomputed categories/series (line/bar/area kinds).
-    let chart_ref: Option<(String, Option<String>)> = conn
-        .query_row(
-            "SELECT conversation_id, current_version_id FROM artifacts WHERE id = ?1",
-            [&binding.artifact_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    if let Some((conv_id, Some(ver_id))) = chart_ref {
-        if let Ok(chart_doc) = repo::artifact::read_scoped(
-            conn,
-            data_dir,
-            &conv_id,
-            &binding.artifact_id,
-            Some(&ver_id),
-        ) {
-            if let Ok(mut chart_val) = serde_json::from_str::<Value>(&chart_doc.content) {
-                if chart_val.get("datasetBindingId").and_then(|v| v.as_str()) == Some(binding_id)
-                    && matches!(
-                        chart_val.get("kind").and_then(|v| v.as_str()),
-                        Some("line" | "area" | "bar" | "stackedBar")
-                    )
-                {
-                    if let Some(obj) = chart_val.as_object_mut() {
-                        if let Some(arr) = next_map.get("categories").cloned() {
-                            obj.insert("categories".into(), arr);
-                        }
-                        if let Some(arr) = next_map.get("series").cloned() {
-                            obj.insert("series".into(), arr);
-                        }
-                    }
-                    let serialized = serde_json::to_string_pretty(&chart_val)?;
-                    if crate::artifact_spec::validate_chart_json(&serialized).is_ok() {
-                        repo::artifact::update_with_options(
-                            conn,
-                            data_dir,
-                            &binding.artifact_id,
-                            &ver_id,
-                            &serialized,
-                            None,
-                            "agent",
-                            Some("数据源更新后重算图表"),
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                        )?;
-                    }
-                }
+    match kind.as_str() {
+        "line" | "area" | "bar" | "stackedBar" => {
+            let series = json!([{ "name": series_name, "values": values_json }]);
+            next_series_map.insert("categories".into(), categories_json.clone());
+            next_series_map.insert("series".into(), series.clone());
+            obj.insert("categories".into(), categories_json);
+            obj.insert("series".into(), series);
+        }
+        "pie" | "donut" => {
+            if values.iter().any(|v| *v < 0.0) {
+                return Err(AppError::invalid("饼图/环形图重算值不能为负数"));
             }
+            let data: Vec<Value> = categories
+                .iter()
+                .zip(values.iter())
+                .map(|(name, value)| json!({ "name": name, "value": value }))
+                .collect();
+            let data_json = json!(data);
+            next_series_map.insert("categories".into(), categories_json);
+            next_series_map.insert("data".into(), data_json.clone());
+            obj.insert("data".into(), data_json);
+        }
+        "scatter" => {
+            let points: Vec<Value> = categories
+                .iter()
+                .zip(values.iter())
+                .enumerate()
+                .map(|(idx, (label, value))| {
+                    let x = label
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|n| n.is_finite())
+                        .unwrap_or((idx + 1) as f64);
+                    json!([x, value])
+                })
+                .collect();
+            let series = json!([{ "name": series_name, "points": points }]);
+            next_series_map.insert("categories".into(), categories_json);
+            next_series_map.insert("series".into(), series.clone());
+            obj.insert("series".into(), series);
+        }
+        "radar" => {
+            if categories.len() < 3 {
+                return Err(AppError::invalid("雷达图重算至少需要 3 个指标行"));
+            }
+            if values.iter().any(|v| *v < 0.0) {
+                return Err(AppError::invalid("雷达图重算值不能为负数"));
+            }
+            let max_value = values.iter().cloned().fold(0.0_f64, f64::max);
+            let max_value = if max_value > 0.0 && max_value.is_finite() {
+                max_value
+            } else {
+                1.0
+            };
+            let indicators: Vec<Value> = categories
+                .iter()
+                .map(|name| json!({ "name": name, "max": max_value }))
+                .collect();
+            let indicators_json = json!(indicators);
+            let series = json!([{ "name": series_name, "values": values_json }]);
+            next_series_map.insert("categories".into(), categories_json.clone());
+            next_series_map.insert("indicators".into(), indicators_json.clone());
+            next_series_map.insert("series".into(), series.clone());
+            obj.insert("indicators".into(), indicators_json);
+            obj.insert("series".into(), series);
+        }
+        "heatmap" => {
+            let y_categories = vec![series_name.clone()];
+            let y_categories_json = json!(y_categories);
+            let cells: Vec<Value> = values
+                .iter()
+                .enumerate()
+                .map(|(idx, value)| json!([idx, 0, value]))
+                .collect();
+            let values_cells = json!(cells);
+            next_series_map.insert("xCategories".into(), categories_json.clone());
+            next_series_map.insert("yCategories".into(), y_categories_json.clone());
+            next_series_map.insert("values".into(), values_cells.clone());
+            obj.insert("xCategories".into(), categories_json);
+            obj.insert("yCategories".into(), y_categories_json);
+            obj.insert("values".into(), values_cells);
+        }
+        other => {
+            return Err(AppError::invalid(format!(
+                "不支持的图表类型，无法重算：{other}"
+            )));
         }
     }
-    read_chart_binding(conn, &binding_id)
+
+    Ok(Value::Object(next_series_map))
+}
+
+pub(crate) fn chart_recompute_binding_inner(
+    conn: &rusqlite::Connection,
+    data_dir: &Path,
+    binding_id: &str,
+) -> AppResult<ChartDataBinding> {
+    let tx = conn.unchecked_transaction()?;
+    let mut created_files: Vec<std::path::PathBuf> = Vec::new();
+    let result = (|| -> AppResult<ChartDataBinding> {
+        let binding = read_chart_binding(&tx, binding_id)?;
+        let dataset_id = binding
+            .dataset_artifact_id
+            .clone()
+            .ok_or_else(|| AppError::invalid("该图表绑定缺少数据源"))?;
+        // Always recompute from the dataset's real current version (source edits create new versions).
+        let dataset = repo::artifact::read(&tx, data_dir, &dataset_id, None)?;
+        if dataset.r#type != ArtifactType::Sheet {
+            return Err(AppError::invalid("图表数据源必须是表格作品"));
+        }
+        let spec: SheetWorkbookSpec = serde_json::from_str(&dataset.content)
+            .map_err(|e| AppError::invalid(format!("源表格式无效：{e}")))?;
+        let sliced = slice_workbook_by_range(&spec, &binding.range, None)?;
+        let tab = sliced
+            .sheets
+            .first()
+            .ok_or_else(|| AppError::invalid("源表没有工作表"))?;
+        let chart_doc = repo::artifact::read(&tx, data_dir, &binding.artifact_id, None)?;
+        if chart_doc.r#type != ArtifactType::Chart {
+            return Err(AppError::invalid("绑定目标不是图表作品"));
+        }
+        let mut chart_val: Value = serde_json::from_str(&chart_doc.content)
+            .map_err(|e| AppError::invalid(format!("图表配置无效：{e}")))?;
+        if chart_val.get("datasetBindingId").and_then(|v| v.as_str()) != Some(binding_id) {
+            return Err(AppError::invalid("图表内容已不再引用该数据绑定，无法重算"));
+        }
+        let next_map =
+            build_recomputed_chart_payload(&mut chart_val, tab, &binding.series_map, &dataset.version_id)?;
+        let serialized = serde_json::to_string_pretty(&chart_val)?;
+        crate::artifact_spec::validate_chart_json(&serialized)?;
+        repo::artifact::update_with_options_in_tx(
+            &tx,
+            data_dir,
+            &binding.artifact_id,
+            &chart_doc.version_id,
+            &serialized,
+            None,
+            "agent",
+            Some("数据源更新后重算图表"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            &mut created_files,
+        )?;
+        let now = repo::now_ms();
+        tx.execute(
+            "UPDATE chart_data_bindings
+             SET dataset_version = ?1, series_map_json = ?2, stale = 0, updated_at = ?3
+             WHERE id = ?4",
+            params![
+                dataset.version_id,
+                serde_json::to_string(&next_map)?,
+                now,
+                binding_id,
+            ],
+        )?;
+        read_chart_binding(&tx, binding_id)
+    })();
+    match result {
+        Ok(binding) => {
+            tx.commit()?;
+            Ok(binding)
+        }
+        Err(err) => {
+            drop(tx);
+            cleanup_created_files(&created_files);
+            Err(err)
+        }
+    }
 }
 
 #[tauri::command]
@@ -1421,5 +1586,342 @@ print("SUM=" + str(int(s)))
         assert!(chart_after.content.contains("520"));
         crate::artifact_spec::validate_chart_json(&chart_after.content).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod q02r4_07 {
+    use super::*;
+
+    fn initial_chart(kind: &str) -> String {
+        match kind {
+            "line" | "area" | "bar" | "stackedBar" => {
+                format!(r#"{{"schemaVersion":1,"kind":"{kind}","categories":["x"],"series":[{{"name":"S","values":[1]}}]}}"#)
+            }
+            "pie" | "donut" => {
+                format!(r#"{{"schemaVersion":1,"kind":"{kind}","data":[{{"name":"x","value":1}}]}}"#)
+            }
+            "scatter" => r#"{"schemaVersion":1,"kind":"scatter","series":[{"name":"S","points":[[0,0]]}]}"#.to_owned(),
+            "radar" => r#"{"schemaVersion":1,"kind":"radar","indicators":[{"name":"a","max":1},{"name":"b","max":1},{"name":"c","max":1}],"series":[{"name":"S","values":[1,1,1]}]}"#.to_owned(),
+            "heatmap" => r#"{"schemaVersion":1,"kind":"heatmap","xCategories":["x"],"yCategories":["y"],"values":[[0,0,1]]}"#.to_owned(),
+            other => panic!("unexpected chart kind {other}"),
+        }
+    }
+
+    fn workbook_from_cells(cells: Vec<Vec<String>>) -> SheetWorkbookSpec {
+        SheetWorkbookSpec {
+            sheets: vec![SheetTabSpec {
+                name: "销售".into(),
+                column_types: vec!["text".into(), "number".into()],
+                cells,
+            }],
+            column_types: vec!["text".into(), "number".into()],
+            cells: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn setup_bound_chart(
+        kind: &str,
+        cells: Vec<Vec<String>>,
+        range: &str,
+        series_map: Value,
+    ) -> (
+        rusqlite::Connection,
+        std::path::PathBuf,
+        String,
+        ArtifactDocument,
+        ArtifactDocument,
+        ChartDataBinding,
+    ) {
+        let conn = repo::test_conn();
+        let dir = std::env::temp_dir().join(format!("musecanvas-q02r4-e04-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conv = repo::conversation::create(&conn, "E04 fix").unwrap();
+        let wb = workbook_from_cells(cells);
+        let sheet = repo::artifact::create(
+            &conn,
+            &dir,
+            &conv.id,
+            ArtifactType::Sheet,
+            "源表",
+            &serde_json::to_string(&wb).unwrap(),
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let chart = repo::artifact::create(
+            &conn,
+            &dir,
+            &conv.id,
+            ArtifactType::Chart,
+            "图表",
+            &initial_chart(kind),
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let binding = chart_bind_dataset_inner(
+            &conn,
+            &dir,
+            chart.id.clone(),
+            Some(sheet.id.clone()),
+            sheet.version_id.clone(),
+            range.into(),
+            "hash".into(),
+            series_map,
+        )
+        .unwrap();
+        (conn, dir, conv.id, sheet, chart, binding)
+    }
+
+    #[test]
+    fn explicit_missing_sheet_range_errors_instead_of_falling_back_to_first_sheet() {
+        let wb = workbook_from_cells(vec![
+            vec!["区域".into(), "销售额".into()],
+            vec!["华东".into(), "120".into()],
+        ]);
+        let err = slice_workbook_by_range(&wb, "不存在的表!A1:B2", None).unwrap_err();
+        assert!(err.message.contains("未找到工作表"), "unexpected error: {}", err.message);
+        let err = slice_workbook_by_range(&wb, "A1:B2", Some("不存在的表")).unwrap_err();
+        assert!(err.message.contains("未找到工作表"), "unexpected error: {}", err.message);
+        let ok = slice_workbook_by_range(&wb, "销售!A1:B2", None).unwrap();
+        assert_eq!(ok.sheets[0].name, "销售");
+        assert_eq!(ok.sheets[0].cells.len(), 2);
+    }
+
+    #[test]
+    fn recompute_with_explicit_missing_sheet_range_errors() {
+        let cells = vec![
+            vec!["区域".into(), "销售额".into()],
+            vec!["华东".into(), "120".into()],
+            vec!["华南".into(), "280".into()],
+        ];
+        let (conn, dir, _conv_id, _sheet, _chart, binding) = setup_bound_chart(
+            "bar",
+            cells,
+            "不存在的表!A1:B3",
+            json!({"x": "col0", "y": "col1"}),
+        );
+        let err = chart_recompute_binding_inner(&conn, &dir, &binding.id).unwrap_err();
+        assert!(err.message.contains("未找到工作表"), "unexpected error: {}", err.message);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sheet_update_cells_rolls_back_version_when_stale_marking_fails() {
+        let cells = vec![
+            vec!["区域".into(), "销售额".into()],
+            vec!["华东".into(), "120".into()],
+            vec!["华南".into(), "280".into()],
+        ];
+        let (conn, dir, conv_id, sheet, _chart, binding) = setup_bound_chart(
+            "bar",
+            cells.clone(),
+            "A1:B3",
+            json!({"x": "col0", "y": "col1"}),
+        );
+        conn.execute(
+            "CREATE TRIGGER block_stale_update BEFORE UPDATE ON chart_data_bindings
+             BEGIN SELECT RAISE(ABORT, 'blocked stale update'); END",
+            [],
+        )
+        .unwrap();
+        let mut wb = workbook_from_cells(cells);
+        wb.sheets[0].cells[1][1] = "999".into();
+        let before = repo::artifact::read(&conn, &dir, &sheet.id, None).unwrap();
+        let err = sheet_update_cells_inner(
+            &conn,
+            &dir,
+            &conv_id,
+            &sheet.id,
+            &before.version_id,
+            &wb,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("blocked stale update"));
+        let after = repo::artifact::read(&conn, &dir, &sheet.id, None).unwrap();
+        assert_eq!(after.version_id, before.version_id, "sheet version must roll back");
+        assert_eq!(repo::artifact::history(&conn, &sheet.id).unwrap().len(), 1);
+        assert!(!read_chart_binding(&conn, &binding.id).unwrap().stale);
+
+        conn.execute("DROP TRIGGER block_stale_update", []).unwrap();
+        let updated = sheet_update_cells_inner(
+            &conn,
+            &dir,
+            &conv_id,
+            &sheet.id,
+            &before.version_id,
+            &wb,
+        )
+        .unwrap();
+        assert_ne!(updated.version_id, before.version_id);
+        assert!(read_chart_binding(&conn, &binding.id).unwrap().stale);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recompute_error_rolls_back_and_preserves_stale() {
+        let cells = vec![
+            vec!["区域".into(), "销售额".into()],
+            vec!["华东".into(), "120".into()],
+            vec!["华南".into(), "280".into()],
+        ];
+        let (conn, dir, conv_id, sheet, chart, binding) = setup_bound_chart(
+            "pie",
+            cells.clone(),
+            "A1:B3",
+            json!({"x": "col0", "y": "col1"}),
+        );
+        let chart_after_bind = repo::artifact::read(&conn, &dir, &chart.id, None).unwrap();
+        let chart_history_before = repo::artifact::history(&conn, &chart.id).unwrap().len();
+        let mut wb = workbook_from_cells(cells);
+        wb.sheets[0].cells[1][1] = "-5".into();
+        let sheet_v2 = sheet_update_cells_inner(
+            &conn,
+            &dir,
+            &conv_id,
+            &sheet.id,
+            &sheet.version_id,
+            &wb,
+        )
+        .unwrap();
+        let stale = read_chart_binding(&conn, &binding.id).unwrap();
+        assert!(stale.stale);
+        assert_eq!(stale.dataset_version, sheet.version_id);
+        let before_series = stale.series_map.clone();
+
+        let err = chart_recompute_binding_inner(&conn, &dir, &binding.id).unwrap_err();
+        assert!(err.message.contains("负数"), "unexpected error: {}", err.message);
+        let after = read_chart_binding(&conn, &binding.id).unwrap();
+        assert!(after.stale, "failed recompute must preserve stale=1");
+        assert_eq!(after.dataset_version, sheet.version_id);
+        assert_eq!(after.series_map, before_series);
+        let chart_still = repo::artifact::read(&conn, &dir, &chart.id, None).unwrap();
+        assert_eq!(chart_still.version_id, chart_after_bind.version_id);
+        assert_eq!(
+            repo::artifact::history(&conn, &chart.id).unwrap().len(),
+            chart_history_before,
+            "failed recompute must not create a chart version"
+        );
+
+        let mut wb2 = wb.clone();
+        wb2.sheets[0].cells[1][1] = "15".into();
+        let sheet_v3 = sheet_update_cells_inner(
+            &conn,
+            &dir,
+            &conv_id,
+            &sheet.id,
+            &sheet_v2.version_id,
+            &wb2,
+        )
+        .unwrap();
+        let ok = chart_recompute_binding_inner(&conn, &dir, &binding.id).unwrap();
+        assert!(!ok.stale);
+        assert_eq!(ok.dataset_version, sheet_v3.version_id);
+        assert_eq!(ok.series_map["data"][0]["value"].as_f64(), Some(15.0));
+        assert_eq!(ok.series_map["data"][1]["value"].as_f64(), Some(280.0));
+        let chart_final = repo::artifact::read(&conn, &dir, &chart.id, None).unwrap();
+        crate::artifact_spec::validate_chart_json(&chart_final.content).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recompute_supports_all_valid_chart_kinds() {
+        let cells = vec![
+            vec!["指标".into(), "数值".into()],
+            vec!["1".into(), "10".into()],
+            vec!["2".into(), "20".into()],
+            vec!["3".into(), "30".into()],
+        ];
+        for kind in [
+            "line",
+            "area",
+            "bar",
+            "stackedBar",
+            "pie",
+            "donut",
+            "scatter",
+            "radar",
+            "heatmap",
+        ] {
+            let (conn, dir, _conv_id, sheet, chart, binding) = setup_bound_chart(
+                kind,
+                cells.clone(),
+                "A1:B4",
+                json!({"x": "col0", "y": "col1"}),
+            );
+            let recomputed = chart_recompute_binding_inner(&conn, &dir, &binding.id).unwrap();
+            assert!(!recomputed.stale, "kind {kind} should clear stale");
+            assert_eq!(recomputed.dataset_version, sheet.version_id, "kind {kind}");
+            let chart_doc = repo::artifact::read(&conn, &dir, &chart.id, None).unwrap();
+            crate::artifact_spec::validate_chart_json(&chart_doc.content)
+                .unwrap_or_else(|e| panic!("kind {kind} produced invalid chart: {}", e.message));
+            let chart_val: Value = serde_json::from_str(&chart_doc.content).unwrap();
+            match kind {
+                "line" | "area" | "bar" | "stackedBar" => {
+                    assert_eq!(chart_val["categories"], json!(["1", "2", "3"]), "kind {kind}");
+                    assert_eq!(
+                        chart_val["series"][0]["values"],
+                        json!([10.0, 20.0, 30.0]),
+                        "kind {kind}"
+                    );
+                }
+                "pie" | "donut" => {
+                    assert_eq!(
+                        chart_val["data"],
+                        json!([
+                            {"name": "1", "value": 10.0},
+                            {"name": "2", "value": 20.0},
+                            {"name": "3", "value": 30.0}
+                        ]),
+                        "kind {kind}"
+                    );
+                }
+                "scatter" => {
+                    assert_eq!(
+                        chart_val["series"][0]["points"],
+                        json!([[1.0, 10.0], [2.0, 20.0], [3.0, 30.0]]),
+                        "kind {kind}"
+                    );
+                }
+                "radar" => {
+                    assert_eq!(
+                        chart_val["indicators"],
+                        json!([
+                            {"name": "1", "max": 30.0},
+                            {"name": "2", "max": 30.0},
+                            {"name": "3", "max": 30.0}
+                        ]),
+                        "kind {kind}"
+                    );
+                    assert_eq!(
+                        chart_val["series"][0]["values"],
+                        json!([10.0, 20.0, 30.0]),
+                        "kind {kind}"
+                    );
+                }
+                "heatmap" => {
+                    assert_eq!(chart_val["xCategories"], json!(["1", "2", "3"]), "kind {kind}");
+                    assert_eq!(chart_val["yCategories"], json!(["数值"]), "kind {kind}");
+                    assert_eq!(
+                        chart_val["values"],
+                        json!([[0, 0, 10.0], [1, 0, 20.0], [2, 0, 30.0]]),
+                        "kind {kind}"
+                    );
+                }
+                other => panic!("unexpected kind {other}"),
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

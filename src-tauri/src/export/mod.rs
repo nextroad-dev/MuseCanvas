@@ -474,9 +474,12 @@ pub fn inspect_export_preview(
             .saturating_add(1)
     };
 
+    let mut sorted_known: Vec<String> = known_local_paths.iter().cloned().collect();
+    sorted_known.sort();
+    sorted_known.dedup();
     let digest_input = format!(
-        "{}|{}|{:?}|{:?}",
-        doc.version_id, doc.sha256, mode, sorted_breaks
+        "{}|{}|{:?}|{:?}|{:?}",
+        doc.version_id, doc.sha256, mode, sorted_breaks, sorted_known
     );
     let digest = sha256_hex(digest_input.as_bytes());
 

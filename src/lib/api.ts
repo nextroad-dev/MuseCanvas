@@ -157,6 +157,7 @@ import type {
   StorageBlobEntry,
   StorageCleanupPreview,
   SyncConfig,
+  SyncProjectScopeInput,
   SyncScopePreview,
   SyncState,
   SyncTombstone,
@@ -1434,12 +1435,18 @@ export const chatPreviewRedactedRequest = (
   modelId: string,
   draftContent: string,
   ephemeral = false,
+  attachments: SendPreviewSliceInput[] = [],
+  sources: AttachedSearchSource[] = [],
+  editTarget: ArtifactEditTargetRef | null = null,
 ) =>
   invoke<RedactedRequestPreview>('chat_preview_redacted_request', {
     conversationId,
     modelId,
     draftContent,
     ephemeral,
+    attachments,
+    sources,
+    editTarget,
   })
 
 // ---- visual editing: Composition, node ops, region annotations/batch proposals & isolated HTML/SVG (C01-C04)
@@ -1926,12 +1933,14 @@ export const syncConfigGet = () => invoke<SyncConfig>('sync_config_get')
 export const syncPreviewScope = (
   projectId: string,
   selectedVersionIds: string[],
-  includeBoard = true,
+  includeBoard = false,
+  includeAssets = false,
 ) =>
   invoke<SyncScopePreview>('sync_preview_scope', {
     projectId,
     selectedVersionIds,
     includeBoard,
+    includeAssets,
   })
 
 export const syncEnable = (
@@ -1939,9 +1948,10 @@ export const syncEnable = (
   projectIds: string[],
   pairedDeviceId: string,
   selectedVersionIds: string[] | null = null,
-  includeAssets = true,
-  includeBoard = true,
+  includeAssets = false,
+  includeBoard = false,
   pairingSecret: string | null = null,
+  projectScopes: SyncProjectScopeInput[] | null = null,
 ) =>
   invoke<SyncConfig>('sync_enable', {
     endpoint,
@@ -1951,6 +1961,7 @@ export const syncEnable = (
     includeAssets,
     includeBoard,
     pairingSecret,
+    projectScopes,
   })
 
 export const syncRunOnce = () =>

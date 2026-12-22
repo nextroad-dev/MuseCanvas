@@ -3,11 +3,13 @@
 
 use super::conversation::lock_db;
 use crate::contract::{
-    AppError, AppResult, ArtifactTabLayout, ContextItemPolicy, ContextPlan, Conversation,
-    LocalTemplate, MentionKind, MentionReference, Message, MessageRole, MessageStatus,
-    ProjectBrandDiffPreview, ProjectBrandProfile, RedactedRequestPreview, SystemPromptMode,
-    TemplateParamDef, TemplateRenderResult, ToolApprovalPolicy,
+    AppError, AppResult, ArtifactEditTargetRef, ArtifactTabLayout, AttachedSearchSource,
+    ContextItemPolicy, ContextPlan, Conversation, LocalTemplate, MentionKind, MentionReference,
+    Message, MessageRole, MessageStatus, ProjectBrandDiffPreview, ProjectBrandProfile,
+    RedactedRequestPreview, SystemPromptMode, TemplateParamDef, TemplateRenderResult,
+    ToolApprovalPolicy,
 };
+use super::attachment::SendPreviewSliceInput;
 use crate::repo;
 use crate::AppState;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -416,8 +418,9 @@ fn is_private_session(conn: &Connection, conversation_id: &str) -> bool {
     .unwrap_or(false)
 }
 
-/// A source snapshot is accessible when it has no bindings (standalone legacy snapshot) or every
-/// binding belongs to the current conversation / same-project non-private non-trashed conversations.
+/// A source snapshot is accessible only when every conversation/research owner is
+/// non-private, non-trashed and in the same project (or the current conversation).
+/// Snapshots without any verified conversation/research binding are rejected.
 fn source_accessible_from_conversation(
     conn: &Connection,
     conv: &Conversation,
@@ -434,13 +437,21 @@ fn source_accessible_from_conversation(
             FROM message_sources ms
             JOIN messages m ON m.id = ms.message_id
             WHERE ms.source_id = ?1
+            UNION
+            SELECT rr.conversation_id AS cid
+            FROM source_snapshots s
+            LEFT JOIN search_batches sb ON sb.id = s.batch_id
+            JOIN research_runs rr ON rr.id = COALESCE(s.run_id, sb.run_id)
+            WHERE s.id = ?1
          )",
     )?;
     let linked: Vec<String> = stmt
         .query_map([source_id], |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if linked.is_empty() {
-        return Ok(true);
+        // A snapshot with no conversation/research binding has no verified owner and must not
+        // become a global cross-session mention source.
+        return Ok(false);
     }
     for cid in linked {
         if is_private_session(conn, &cid) {
@@ -851,17 +862,32 @@ fn verify_single_mention(
         MentionKind::Memory => {
             let list = repo::memory::list(conn)?;
             match list.into_iter().find(|x| x.id == m.id) {
-                Some(mem) if mem.enabled && mem.send_to_model => {
-                    if let Some(ref source_cid) = mem.source_conversation_id {
+                Some(mem) if mem.enabled && mem.send_to_model => match mem.source_conversation_id.as_deref() {
+                    None => Ok(()),
+                    Some(source_cid) => {
                         if is_private_session(conn, source_cid) {
-                            Err(AppError::invalid("该记忆来源于私密会话，禁止引用"))
+                            Err(AppError::invalid("memory source from private session is blocked"))
                         } else {
-                            Ok(())
+                            let row: Option<(bool, Option<String>)> = conn
+                                .query_row(
+                                    "SELECT (deleted_at IS NOT NULL), project_id FROM conversations WHERE id = ?1",
+                                    [source_cid],
+                                    |r| Ok((r.get(0)?, r.get(1)?)),
+                                )
+                                .optional()?;
+                            match row {
+                                None => Err(AppError::invalid("memory source conversation no longer exists")),
+                                Some((true, _)) => Err(AppError::invalid("memory source conversation is in trash")),
+                                Some((false, source_project))
+                                    if source_project.as_deref() != current_conv.project_id.as_deref() =>
+                                {
+                                    Err(AppError::invalid("cross-project memory source is blocked"))
+                                }
+                                _ => Ok(()),
+                            }
                         }
-                    } else {
-                        Ok(())
                     }
-                }
+                },
                 Some(_) => Err(AppError::invalid("该记忆已禁用或不允许发送给模型")),
                 None => Err(AppError::not_found("引用的记忆不存在")),
             }
@@ -913,6 +939,7 @@ fn verify_single_mention(
     Ok(())
 }
 
+#[allow(dead_code)]
 pub(crate) fn mention_resolve_and_verify_inner(
     conn: &rusqlite::Connection,
     data_dir: &std::path::Path,
@@ -923,29 +950,34 @@ pub(crate) fn mention_resolve_and_verify_inner(
     let current_conv = repo::conversation::get(conn, conversation_id)?;
     let now = repo::now_ms();
     let mut verified = Vec::with_capacity(mentions.len());
+    let persist_target = persist_message_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     for mut m in mentions {
         verify_single_mention(conn, data_dir, conversation_id, &current_conv, &mut m)?;
         if m.valid {
-            let kind_str = serde_json::to_string(&m.kind)
-                .unwrap_or_else(|_| "\"source\"".into())
-                .trim_matches('"')
-                .to_owned();
-            conn.execute(
-                "INSERT INTO message_mentions
-                 (id, conversation_id, message_id, kind, target_id, version_id, scope, excerpt_hash, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    repo::new_id(),
-                    conversation_id,
-                    persist_message_id,
-                    kind_str,
-                    m.id,
-                    m.version_id,
-                    m.scope,
-                    m.excerpt_hash,
-                    now,
-                ],
-            )?;
+            if let Some(message_id) = persist_target {
+                let kind_str = serde_json::to_string(&m.kind)
+                    .unwrap_or_else(|_| "\"source\"".into())
+                    .trim_matches('"')
+                    .to_owned();
+                conn.execute(
+                    "INSERT INTO message_mentions
+                     (id, conversation_id, message_id, kind, target_id, version_id, scope, excerpt_hash, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        repo::new_id(),
+                        conversation_id,
+                        message_id,
+                        kind_str,
+                        m.id,
+                        m.version_id,
+                        m.scope,
+                        m.excerpt_hash,
+                        now,
+                    ],
+                )?;
+            }
         }
         verified.push(m);
     }
@@ -975,7 +1007,7 @@ pub fn mention_resolve_and_verify(
     mentions: Vec<MentionReference>,
 ) -> AppResult<Vec<MentionReference>> {
     let conn = lock_db(&state)?;
-    mention_resolve_and_verify_inner(&conn, &state.data_dir, &conversation_id, mentions, None)
+    mention_verify_only_inner(&conn, &state.data_dir, &conversation_id, mentions)
 }
 
 // ---------------------------------------------------------------- B04: Project Brands
@@ -1231,13 +1263,42 @@ pub fn template_import(state: State<'_, AppState>, raw_json: String) -> AppResul
 
 // ---------------------------------------------------------------- B06: Context Plan Control
 
+pub(crate) fn context_budget_for_model(
+    conn: &Connection,
+    conversation_id: &str,
+    model_id: &str,
+    model_meta_cache: Option<&crate::provider::capabilities::ModelMetaCache>,
+) -> AppResult<u32> {
+    let conv = repo::conversation::get(conn, conversation_id)?;
+    if let Some(budget) = conv.context_budget_tokens {
+        return Ok(budget);
+    }
+    let caps = match model_meta_cache {
+        Some(cache) => {
+            crate::provider::capabilities::for_model_with_caches(conn, cache, model_id)?
+        }
+        None => crate::provider::capabilities::for_model(conn, model_id)?,
+    };
+    Ok(caps
+        .max_input_tokens
+        .or(caps.context_tokens)
+        .unwrap_or(crate::runtime::DEFAULT_CONTEXT_BUDGET_TOKENS))
+}
+
 pub(crate) fn build_context_plan(conn: &Connection, conversation_id: &str) -> AppResult<ContextPlan> {
     let conv = repo::conversation::get(conn, conversation_id)?;
-    let prefs = repo::settings::get_runtime_preferences(conn)?;
     let budget_tokens = conv
         .context_budget_tokens
-        .or(prefs.context_budget_tokens)
         .unwrap_or(crate::runtime::DEFAULT_CONTEXT_BUDGET_TOKENS);
+    build_context_plan_with_budget(conn, conversation_id, budget_tokens)
+}
+
+pub(crate) fn build_context_plan_with_budget(
+    conn: &Connection,
+    conversation_id: &str,
+    budget_tokens: u32,
+) -> AppResult<ContextPlan> {
+    repo::conversation::get(conn, conversation_id)?;
 
     let mut stmt = conn.prepare(
         "SELECT item_id, item_kind, pinned, excluded, token_estimate
@@ -1497,6 +1558,30 @@ pub fn ephemeral_session_close(conversation_id: String) -> AppResult<bool> {
     Ok(map.remove(&conversation_id).is_some())
 }
 
+fn preview_draft_message(conversation_id: &str, content: &str, sources: Vec<AttachedSearchSource>) -> Message {
+    Message {
+        id: "draft".into(),
+        conversation_id: conversation_id.to_owned(),
+        role: MessageRole::User,
+        content: content.to_owned(),
+        reasoning_content: None,
+        status: MessageStatus::Done,
+        model_id: None,
+        usage: None,
+        error: None,
+        tool_calls: Vec::new(),
+        blocks: Vec::new(),
+        sources,
+        attachments: Vec::new(),
+        project_instruction_revision_id: None,
+        project_instruction_revision: None,
+        favorite: false,
+        parent_message_id: None,
+        variant_id: None,
+        created_at: repo::now_ms(),
+    }
+}
+
 #[tauri::command]
 pub fn chat_preview_redacted_request(
     state: State<'_, AppState>,
@@ -1504,143 +1589,184 @@ pub fn chat_preview_redacted_request(
     model_id: String,
     draft_content: String,
     ephemeral: Option<bool>,
+    attachments: Option<Vec<SendPreviewSliceInput>>,
+    sources: Option<Vec<AttachedSearchSource>>,
+    edit_target: Option<ArtifactEditTargetRef>,
+) -> AppResult<RedactedRequestPreview> {
+    chat_preview_redacted_request_inner(
+        &state,
+        conversation_id,
+        model_id,
+        draft_content,
+        ephemeral,
+        attachments,
+        sources,
+        edit_target,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn chat_preview_redacted_request_inner(
+    state: &AppState,
+    conversation_id: String,
+    model_id: String,
+    draft_content: String,
+    ephemeral: Option<bool>,
+    attachments: Option<Vec<SendPreviewSliceInput>>,
+    sources: Option<Vec<AttachedSearchSource>>,
+    edit_target: Option<ArtifactEditTargetRef>,
 ) -> AppResult<RedactedRequestPreview> {
     let is_ephemeral = ephemeral.unwrap_or(false) || is_ephemeral_session(&conversation_id);
-    let messages = if is_ephemeral {
+    let selected_attachments = attachments.unwrap_or_default();
+    let attached_sources = sources.unwrap_or_default();
+    if is_ephemeral {
+        if !selected_attachments.is_empty() || !attached_sources.is_empty() || edit_target.is_some() {
+            return Err(AppError::invalid(
+                "Ephemeral sessions do not support attachments, sources, or edit targets",
+            ));
+        }
         let mut hist = get_ephemeral_messages(&conversation_id).unwrap_or_default();
         if !draft_content.trim().is_empty() {
-            hist.push(Message {
-                id: "ephemeral-draft".into(),
-                conversation_id: conversation_id.clone(),
-                role: MessageRole::User,
-                content: draft_content.clone(),
-                reasoning_content: None,
-                status: MessageStatus::Done,
-                model_id: None,
-                usage: None,
-                error: None,
-                tool_calls: Vec::new(),
-                blocks: Vec::new(),
-                sources: Vec::new(),
-                attachments: Vec::new(),
-                project_instruction_revision_id: None,
-                project_instruction_revision: None,
-                favorite: false,
-                parent_message_id: None,
-                variant_id: None,
-                created_at: repo::now_ms(),
-            });
+            hist.push(preview_draft_message(&conversation_id, &draft_content, Vec::new()));
         }
-        hist
-    } else {
-        let conn = lock_db(&state)?;
-        let raw_hist = repo::message::list(&conn, &conversation_id)?;
-        // Align preview with real send path: follow active branch (B02) & exclude context exclusions (B06)
-        let branched = filter_active_branch_history(&conn, &conversation_id, raw_hist);
-        let ctx_plan = build_context_plan(&conn, &conversation_id)?;
-        let excluded_set: std::collections::HashSet<String> =
-            ctx_plan.excluded.into_iter().collect();
-        let mut hist: Vec<Message> = branched
-            .into_iter()
-            .filter(|m| !excluded_set.contains(&m.id))
-            .collect();
-        let summary = ctx_plan.summary_text.trim();
-        if !summary.is_empty() {
-            hist.insert(
-                0,
-                Message {
-                    id: "context-summary".into(),
-                    conversation_id: conversation_id.clone(),
-                    role: MessageRole::System,
-                    content: format!("[已确认的上下文压缩摘要] {summary}"),
-                    reasoning_content: None,
-                    status: MessageStatus::Done,
-                    model_id: None,
-                    usage: None,
-                    error: None,
-                    tool_calls: Vec::new(),
-                    blocks: Vec::new(),
-                    sources: Vec::new(),
-                    attachments: Vec::new(),
-                    project_instruction_revision_id: None,
-                    project_instruction_revision: None,
-                    favorite: false,
-                    parent_message_id: None,
-                    variant_id: None,
-                    created_at: 0,
-                },
-            );
-        }
-        if !draft_content.trim().is_empty() {
-            hist.push(Message {
-                id: "draft".into(),
-                conversation_id: conversation_id.clone(),
-                role: MessageRole::User,
-                content: draft_content.clone(),
-                reasoning_content: None,
-                status: MessageStatus::Done,
-                model_id: None,
-                usage: None,
-                error: None,
-                tool_calls: Vec::new(),
-                blocks: Vec::new(),
-                sources: Vec::new(),
-                attachments: Vec::new(),
-                project_instruction_revision_id: None,
-                project_instruction_revision: None,
-                favorite: false,
-                parent_message_id: None,
-                variant_id: None,
-                created_at: repo::now_ms(),
-            });
-        }
-        hist
-    };
-    let mut preview_system: Option<String> = None;
-    let mut preview_task_note: Vec<String> = Vec::new();
-    if !is_ephemeral {
-        let conn = lock_db(&state)?;
-        let (system, task) = crate::runtime::preview_system_and_task(
-            &conn,
+        return Ok(crate::runtime::build_redacted_request_preview_full(
             &conversation_id,
             &model_id,
-            &draft_content,
+            &hist,
+            None,
+            &[],
+            true,
+        ));
+    }
+    let conn = lock_db(state)?;
+    let conversation = repo::conversation::get(&conn, &conversation_id)?;
+    let raw_hist = repo::message::list(&conn, &conversation_id)?;
+    let branched = filter_active_branch_history(&conn, &conversation_id, raw_hist);
+    let budget = context_budget_for_model(&conn, &conversation_id, &model_id, Some(&state.model_meta_cache))?;
+    let ctx_plan = build_context_plan_with_budget(&conn, &conversation_id, budget)?;
+    let excluded_set: std::collections::HashSet<String> = ctx_plan.excluded.into_iter().collect();
+    let mut hist: Vec<Message> = branched.into_iter().filter(|m| !excluded_set.contains(&m.id)).collect();
+    let availability = crate::runtime::resolve_effective_tools_with_options(
+        &conn,
+        &*state.creds,
+        Some(&state.model_meta_cache),
+        &state.tools,
+        None,
+        &model_id,
+        None,
+        Some(conversation.web_search_enabled),
+        Some(conversation.tool_approval_policy),
+    )
+    .ok();
+    let effective_tools: Option<Vec<String>> = availability.as_ref().map(|a| a.effective_tools.clone());
+    let (system, task, supports_system) = crate::runtime::preview_system_and_task(
+        &conn,
+        &conversation_id,
+        &model_id,
+        &draft_content,
+        effective_tools.as_deref(),
+        Some(&state.model_meta_cache),
+    );
+    let mut preview_system = system.unwrap_or_default();
+    let append_system = |sys: &mut String, block: &str| {
+        if block.trim().is_empty() {
+            return;
+        }
+        if !sys.is_empty() {
+            sys.push_str("\n\n");
+        }
+        sys.push_str(block.trim());
+    };
+    if !ctx_plan.summary_text.trim().is_empty() {
+        append_system(
+            &mut preview_system,
+            &format!(
+                "[confirmed context summary rev={}]:\n{}",
+                ctx_plan.summary_revision,
+                ctx_plan.summary_text.trim()
+            ),
         );
-        preview_system = system;
-        if let Some(t) = task {
-            preview_task_note.push(t);
-        }
-        // Include the same inline @mention excerpts that real send injects into user context notes.
-        let mentions = super::chat::parse_inline_mentions(&draft_content);
-        if !mentions.is_empty() {
-            if let Ok(checked) = mention_verify_only_inner(&conn, &state.data_dir, &conversation_id, mentions) {
-                for m in checked {
-                    if m.valid {
-                        if let Ok(excerpt) = mention_excerpt_for(
-                            &conn,
-                            &state.data_dir,
-                            &conversation_id,
-                            m.kind,
-                            &m.id,
-                            m.version_id.as_deref(),
-                        ) {
-                            preview_task_note.push(format!(
-                                "[精确引用 {:?} id={} version={:?} hash={} 摘录={}]",
-                                m.kind, m.id, m.version_id, m.excerpt_hash, excerpt
-                            ));
-                        }
-                    }
-                }
+    }
+    if let Some(t) = task {
+        append_system(&mut preview_system, &t);
+    }
+    if supports_system {
+        let now_snapshot = state.clock.now();
+        append_system(
+            &mut preview_system,
+            &crate::clock::format_time_context_note(&now_snapshot),
+        );
+    }
+    let mut preview_notes: Vec<String> = Vec::new();
+    if let Some(target) = edit_target.as_ref() {
+        let tools = effective_tools.as_deref().unwrap_or(&[]);
+        let note = crate::runtime::resolve_edit_target_note(
+            &conn,
+            &state.data_dir,
+            &conversation_id,
+            target,
+            tools,
+        )?;
+        // Real chat_send appends the edit-target note to the system prompt.
+        append_system(&mut preview_system, &note);
+    }
+    let target = crate::runtime::resolve_target(&conn, &*state.creds, &model_id)?;
+    preview_notes.extend(super::chat::preview_turn_context_notes(
+        &conn,
+        state,
+        &conversation_id,
+        &target,
+        &selected_attachments,
+    )?);
+    let mentions = super::chat::parse_inline_mentions(&draft_content);
+    if !mentions.is_empty() {
+        let checked = mention_verify_only_inner(&conn, &state.data_dir, &conversation_id, mentions)?;
+        for m in checked {
+            if !m.valid {
+                return Err(AppError::invalid(format!(
+                    "引用「{}」已失权、过期或越界：{}",
+                    m.label,
+                    m.error.as_deref().unwrap_or("无访问权限")
+                )));
             }
+            let excerpt = mention_excerpt_for(
+                &conn,
+                &state.data_dir,
+                &conversation_id,
+                m.kind,
+                &m.id,
+                m.version_id.as_deref(),
+            )
+            .unwrap_or_else(|_| m.label.clone());
+            preview_notes.push(format!(
+                "[exact mention {:?} id={} version={:?} scope={} hash={} excerpt={}]",
+                m.kind, m.id, m.version_id, m.scope, m.excerpt_hash, excerpt
+            ));
         }
+    }
+    if !draft_content.trim().is_empty() || !preview_notes.is_empty() || !attached_sources.is_empty() {
+        // Mirror begin_send_with_notes_and_clock: context notes are appended to the current
+        // user message content, while sources are formatted as a listing on that message.
+        let mut content = draft_content.clone();
+        if !preview_notes.is_empty() {
+            if !content.is_empty() {
+                content.push_str("\n\n");
+            }
+            content.push_str(&preview_notes.join("\n\n"));
+        }
+        hist.push(preview_draft_message(&conversation_id, &content, attached_sources));
     }
     Ok(crate::runtime::build_redacted_request_preview_full(
         &conversation_id,
         &model_id,
-        &messages,
-        preview_system.as_deref(),
-        &preview_task_note,
-        is_ephemeral,
+        &hist,
+        if preview_system.trim().is_empty() {
+            None
+        } else {
+            Some(preview_system.as_str())
+        },
+        &preview_notes,
+        false,
     ))
 }
 
@@ -1667,6 +1793,7 @@ mod b03_tests {
         conn.execute("UPDATE conversations SET project_id = ?1 WHERE id = ?2", params![&p2, &c2.id]).unwrap();
         repo::conversation::trash(&conn, &c_trashed.id).unwrap();
 
+        let m1 = repo::message::insert(&conn, &c1.id, MessageRole::User, "项目甲消息", MessageStatus::Done, None).unwrap();
         let m2 = repo::message::insert(&conn, &c2.id, MessageRole::User, "项目乙机密消息", MessageStatus::Done, None).unwrap();
         let m_trash = repo::message::insert(&conn, &c_trashed.id, MessageRole::User, "回收站消息", MessageStatus::Done, None).unwrap();
 
@@ -1675,6 +1802,18 @@ mod b03_tests {
             "INSERT INTO source_snapshots (id, kind, title, safe_url, retrieved_at, snippet, snippet_basis, supports_facts, created_at)
              VALUES (?1, 'web', '规范文档', 'https://example.com/spec', 1000, '核心段落内容', 'searchSnippet', 1, 1000)",
             [&snap_id],
+        ).unwrap();
+        let bound_msg = repo::message::insert(&conn, &c1.id, MessageRole::User, "项目甲引用来源", MessageStatus::Done, None).unwrap();
+        conn.execute(
+            "INSERT INTO message_sources (id, message_id, source_id, local_label, label_group, position, created_at)
+             VALUES (?1, ?2, ?3, 'S1', 'manual', 0, 1000)",
+            params![repo::new_id(), &bound_msg.id, &snap_id],
+        ).unwrap();
+        // Source snapshots need a verified same-conversation binding to be mentionable.
+        conn.execute(
+            "INSERT INTO message_sources (id, message_id, source_id, local_label, label_group, position, created_at)
+             VALUES (?1, ?2, ?3, 'S1', 'manual', 0, 1000)",
+            params![repo::new_id(), &m1.id, &snap_id],
         ).unwrap();
 
         // 1. Source candidate search must succeed on real 0030 schema (no `no such column: url` crash!)
@@ -1711,7 +1850,7 @@ mod b03_tests {
                     error: None,
                 },
             ],
-            None,
+            Some(&m1.id),
         )
         .unwrap();
         assert!(checked[0].valid, "合法来源引用应通过校验");
@@ -1763,6 +1902,11 @@ mod q02r2_06_b03_tests {
             "INSERT INTO source_snapshots (id, kind, title, safe_url, retrieved_at, snippet, snippet_basis, supports_facts, created_at)
              VALUES (?1, 'web', 'Alpha 来源', 'https://example.com', 1000, 'Alpha 摘要', 'searchSnippet', 1, 1000)",
             [&snap],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO message_sources (id, message_id, source_id, local_label, label_group, position, created_at)
+             VALUES (?1, ?2, ?3, 'S1', 'manual', 0, 1000)",
+            params![repo::new_id(), &user_msg.id, &snap],
         ).unwrap();
         // Source linked only to cross-project artifact must be rejected from c1.
         let foreign_art = repo::artifact::create(
@@ -2021,5 +2165,359 @@ mod q02r2_09_b04_b06_tests {
         assert!(excluded_plan.blocked_reason.is_none());
         assert!(excluded_plan.pinned.is_empty());
         assert_eq!(excluded_plan.excluded, vec!["msg-1"]);
+    }
+}
+
+
+#[cfg(test)]
+mod q02r4_workspace_b_tests {
+    use super::*;
+    use crate::contract::{
+        AttachedSearchSource, AuthMode, CredentialStore, InMemoryCredentialStore, NewProvider,
+        Protocol,
+    };
+    use crate::repo::test_conn;
+    use crate::runtime::ChatTarget;
+    use std::sync::Arc;
+
+    fn mention(kind: MentionKind, id: &str) -> MentionReference {
+        MentionReference {
+            kind,
+            id: id.to_owned(),
+            version_id: None,
+            scope: String::new(),
+            excerpt_hash: String::new(),
+            label: "m".into(),
+            valid: true,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn q02r4_b03_verify_only_is_side_effect_free_and_scopes_sources_and_memories() {
+        let conn = test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-q02r4-b03-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = repo::new_id();
+        let p2 = repo::new_id();
+        conn.execute(
+            "INSERT INTO projects (id, name, description, icon, archived, created_at, updated_at) VALUES (?1, 'P1', '', 'folder', 0, 1, 1)",
+            [&p1],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO projects (id, name, description, icon, archived, created_at, updated_at) VALUES (?1, 'P2', '', 'folder', 0, 1, 1)",
+            [&p2],
+        ).unwrap();
+        let c1 = repo::conversation::create(&conn, "C1").unwrap();
+        let c_same = repo::conversation::create(&conn, "CSame").unwrap();
+        let c_priv = repo::conversation::create(&conn, "CPriv").unwrap();
+        let c_trash = repo::conversation::create(&conn, "CTrash").unwrap();
+        let c_cross = repo::conversation::create(&conn, "CCross").unwrap();
+        for (cid, pid) in [
+            (&c1.id, &p1),
+            (&c_same.id, &p1),
+            (&c_priv.id, &p1),
+            (&c_trash.id, &p1),
+            (&c_cross.id, &p2),
+        ] {
+            conn.execute(
+                "UPDATE conversations SET project_id = ?1 WHERE id = ?2",
+                params![pid, cid],
+            )
+            .unwrap();
+        }
+        conn.execute("INSERT INTO private_sessions(id) VALUES (?1)", [&c_priv.id])
+            .unwrap();
+        repo::conversation::trash(&conn, &c_trash.id).unwrap();
+
+        let user_msg = repo::message::insert(
+            &conn,
+            &c1.id,
+            MessageRole::User,
+            "hello",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        let snap_same = repo::new_id();
+        let snap_unbound = repo::new_id();
+        let snap_cross = repo::new_id();
+        for (sid, title) in [
+            (&snap_same, "Same"),
+            (&snap_unbound, "Unbound"),
+            (&snap_cross, "Cross"),
+        ] {
+            conn.execute(
+                "INSERT INTO source_snapshots (id, kind, title, safe_url, retrieved_at, snippet, snippet_basis, supports_facts, created_at) VALUES (?1, 'web', ?2, 'https://example.com/s', 1000, 'snip', 'searchSnippet', 1, 1000)",
+                params![sid, title],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO message_sources (id, message_id, source_id, local_label, label_group, position, created_at) VALUES (?1, ?2, ?3, 'S1', 'manual', 0, 1000)",
+            params![repo::new_id(), &user_msg.id, &snap_same],
+        )
+        .unwrap();
+        let cross_msg = repo::message::insert(
+            &conn,
+            &c_cross.id,
+            MessageRole::User,
+            "cross",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message_sources (id, message_id, source_id, local_label, label_group, position, created_at) VALUES (?1, ?2, ?3, 'S1', 'manual', 0, 1000)",
+            params![repo::new_id(), &cross_msg.id, &snap_cross],
+        )
+        .unwrap();
+
+        let make_mem = |content: &str, source: &str| {
+            let id = repo::new_id();
+            conn.execute(
+                "INSERT INTO user_memories (id, category, content, enabled, send_to_model, source_conversation_id, created_at, updated_at) VALUES (?1, 'profile_context', ?2, 1, 1, ?3, 1, 1)",
+                params![&id, content, source],
+            )
+            .unwrap();
+            id
+        };
+        let mem_ok = make_mem("same project memory", &c_same.id);
+        let mem_priv = make_mem("private memory", &c_priv.id);
+        let mem_trash = make_mem("trash memory", &c_trash.id);
+        let mem_cross = make_mem("cross memory", &c_cross.id);
+
+        let mentions = vec![
+            mention(MentionKind::Source, &snap_same),
+            mention(MentionKind::Memory, &mem_ok),
+            mention(MentionKind::Source, &snap_unbound),
+            mention(MentionKind::Source, &snap_cross),
+            mention(MentionKind::Memory, &mem_priv),
+            mention(MentionKind::Memory, &mem_trash),
+            mention(MentionKind::Memory, &mem_cross),
+        ];
+        let preflight = mention_resolve_and_verify_inner(&conn, &dir, &c1.id, mentions, None).unwrap();
+        assert!(preflight[0].valid, "same-project bound source must pass: {preflight:?}");
+        assert!(preflight[1].valid, "same-project memory source must pass: {preflight:?}");
+        for rejected in &preflight[2..] {
+            assert!(!rejected.valid, "unbound/cross/private/trash mention must be rejected: {rejected:?}");
+            assert!(rejected.error.is_some());
+        }
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM message_mentions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0, "read-only preflight must never write message_mentions");
+
+        // The command entrypoint is also read-only.
+        let cmd_checked = mention_verify_only_inner(&conn, &dir, &c1.id, vec![mention(MentionKind::Source, &snap_same)]).unwrap();
+        assert!(cmd_checked[0].valid);
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM message_mentions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
+
+        // Real persistence only happens when bound to an actual message id.
+        let persisted = mention_resolve_and_verify_inner(
+            &conn,
+            &dir,
+            &c1.id,
+            vec![preflight[0].clone(), preflight[1].clone()],
+            Some(&user_msg.id),
+        )
+        .unwrap();
+        assert!(persisted.iter().all(|m| m.valid));
+        let rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM message_mentions WHERE message_id = ?1 AND length(excerpt_hash) = 64",
+                [&user_msg.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn q02r4_b02_b06_excluded_tail_keeps_parent_and_model_budget_wins_over_legacy_prefs() {
+        let conn = test_conn();
+        let provider = repo::provider::create(
+            &conn,
+            &NewProvider {
+                name: "OpenAI".into(),
+                protocol: Protocol::OpenAiChat,
+                base_url: "https://api.openai.com/v1".into(),
+                preset_id: Some("openai".into()),
+                api_key: None,
+                auth_mode: None,
+            },
+        )
+        .unwrap();
+        let model = repo::model::add(&conn, &provider.id, "gpt-4o", "GPT-4o").unwrap();
+        let target = ChatTarget {
+            model: model.clone(),
+            config: crate::provider::ProviderConfig {
+                protocol: Protocol::OpenAiChat,
+                base_url: provider.base_url.clone(),
+                api_key: "sk-test".into(),
+                auth_mode: AuthMode::ApiKey,
+                account_id: None,
+            },
+        };
+        let conv = repo::conversation::create(&conn, "B06").unwrap();
+        conn.execute(
+            "UPDATE conversations SET context_budget_tokens = 128000 WHERE id = ?1",
+            [&conv.id],
+        )
+        .unwrap();
+        let u1 = repo::message::insert(&conn, &conv.id, MessageRole::User, "U1", MessageStatus::Done, None).unwrap();
+        let a1 = repo::message::insert(&conn, &conv.id, MessageRole::Assistant, "A1", MessageStatus::Done, None).unwrap();
+        let u2 = repo::message::insert(&conn, &conv.id, MessageRole::User, "U2", MessageStatus::Done, None).unwrap();
+        let a2 = repo::message::insert(&conn, &conv.id, MessageRole::Assistant, "A2", MessageStatus::Done, None).unwrap();
+        for (idx, mid) in [&u1.id, &a1.id, &u2.id, &a2.id].iter().enumerate() {
+            conn.execute("UPDATE messages SET created_at = ?1 WHERE id = ?2", params![(idx + 1) as i64, mid]).unwrap();
+        }
+        conn.execute("UPDATE messages SET parent_message_id = ?1 WHERE id = ?2", params![&u1.id, &a1.id]).unwrap();
+        conn.execute("UPDATE messages SET parent_message_id = ?1 WHERE id = ?2", params![&a1.id, &u2.id]).unwrap();
+        conn.execute("UPDATE messages SET parent_message_id = ?1 WHERE id = ?2", params![&u2.id, &a2.id]).unwrap();
+        conn.execute(
+            "INSERT INTO conversation_context_items (id, conversation_id, item_id, item_kind, pinned, excluded, token_estimate, updated_at) VALUES (?1, ?2, ?3, 'message', 0, 1, 10, 1)",
+            params![repo::new_id(), &conv.id, &a2.id],
+        )
+        .unwrap();
+
+        let prepared = crate::runtime::begin_send_with_notes_and_clock(
+            &conn,
+            &conv.id,
+            &target,
+            "U3",
+            None,
+            None,
+            &[],
+            None,
+            None,
+            &crate::clock::SystemClock,
+        )
+        .unwrap();
+        let saved = repo::message::get(&conn, &prepared.user_message_id).unwrap();
+        assert_eq!(
+            saved.parent_message_id.as_deref(),
+            Some(a2.id.as_str()),
+            "excluded active tail must still be the parent of the new user turn"
+        );
+        assert!(prepared.request.messages.iter().all(|m| !m.content.contains("A2")));
+        let all = repo::message::list(&conn, &conv.id).unwrap();
+        let active = filter_active_branch_history(&conn, &conv.id, all);
+        assert!(
+            active.iter().any(|m| m.id == prepared.user_message_id),
+            "new turn must remain on the active branch for the next send"
+        );
+
+        // Legacy runtime preference budget must not override model capability / explicit conv budget.
+        repo::settings::update_runtime_preferences(
+            &conn,
+            &crate::contract::RuntimePreferencesPatch {
+                context_budget_tokens: Some(8192),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(context_budget_for_model(&conn, &conv.id, &model.id, None).unwrap(), 128000);
+        conn.execute(
+            "UPDATE conversations SET context_budget_tokens = NULL WHERE id = ?1",
+            [&conv.id],
+        )
+        .unwrap();
+        let model_budget = context_budget_for_model(&conn, &conv.id, &model.id, None).unwrap();
+        assert_ne!(model_budget, 999, "legacy preference must not be used as B06 budget");
+        assert!(model_budget > 999);
+    }
+
+    #[test]
+    fn q02r4_b07_preview_matches_send_notes_and_ephemeral_rejects_extras() {
+        let conn = test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-q02r4-b07-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let provider = repo::provider::create(
+            &conn,
+            &NewProvider {
+                name: "OpenAI".into(),
+                protocol: Protocol::OpenAiResponses,
+                base_url: "https://api.openai.com/v1".into(),
+                preset_id: Some("openai".into()),
+                api_key: None,
+                auth_mode: None,
+            },
+        )
+        .unwrap();
+        let model = repo::model::add(&conn, &provider.id, "gpt-4o", "GPT-4o").unwrap();
+        let conv = repo::conversation::create(&conn, "B07").unwrap();
+        let creds = Arc::new(InMemoryCredentialStore::new());
+        creds.set(&provider.id, "sk-test").unwrap();
+        let mut state = crate::AppState::new(conn, creds);
+        state.data_dir = dir.clone();
+
+        // Ephemeral: extras are rejected and draft preview never persists or leaks secrets.
+        let eph = ephemeral_session_create(Some("ephemeral".into())).unwrap();
+        let rejected = chat_preview_redacted_request_inner(
+            &state,
+            eph.id.clone(),
+            model.id.clone(),
+            "hello".into(),
+            Some(true),
+            Some(vec![SendPreviewSliceInput {
+                asset_id: "asset-1".into(),
+                slice: Default::default(),
+            }]),
+            None,
+            None,
+        );
+        assert!(rejected.is_err());
+        let secret = "Authorization: Bearer sk-secret-1234567890";
+        let eph_preview = chat_preview_redacted_request_inner(
+            &state,
+            eph.id.clone(),
+            model.id.clone(),
+            secret.into(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(eph_preview.ephemeral);
+        let eph_json = eph_preview.redacted_preview.to_string();
+        assert!(!eph_json.contains("sk-secret-1234567890"));
+        assert_eq!(eph_preview.redacted_preview["messages"].as_array().unwrap().len(), 1);
+        ephemeral_session_close(eph.id.clone()).unwrap();
+
+        // Regular preview includes the same source listing and notes on the user message.
+        let source = AttachedSearchSource {
+            id: "src-1".into(),
+            title: "Source One".into(),
+            url: "https://example.com/source".into(),
+            snippet: "Snippet".into(),
+            published_at: None,
+            retrieved_at: 1000,
+            provider_id: "prov".into(),
+            provider_name: "Provider".into(),
+            query: "q".into(),
+        };
+        let preview = chat_preview_redacted_request_inner(
+            &state,
+            conv.id.clone(),
+            model.id.clone(),
+            "draft body".into(),
+            Some(false),
+            None,
+            Some(vec![source]),
+            None,
+        )
+        .unwrap();
+        let preview_json = preview.redacted_preview.to_string();
+        assert!(preview_json.contains("Source One"), "source listing missing: {preview_json}");
+        let last_msg = preview.redacted_preview["messages"].as_array().unwrap().last().unwrap().clone();
+        assert!(last_msg["content"].as_str().unwrap().contains("draft body"));
+        assert_eq!(last_msg["sourceCount"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

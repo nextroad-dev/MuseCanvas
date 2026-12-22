@@ -2482,6 +2482,20 @@ export interface SyncConfig {
   pairedDeviceId?: string | null
 }
 
+export interface SyncProjectScopeInput {
+  projectId: string
+  selectedVersionIds: string[]
+  includeAssets: boolean
+  includeBoard: boolean
+}
+
+export interface SyncProjectScopeInput {
+  projectId: string
+  selectedVersionIds: string[]
+  includeAssets: boolean
+  includeBoard: boolean
+}
+
 export interface SyncScopePreview {
   projectId: string
   includedVersions: string[]

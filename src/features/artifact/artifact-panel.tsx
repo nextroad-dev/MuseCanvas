@@ -143,6 +143,8 @@ export interface ArtifactPanelProps {
   recovery?: PreviewRecoveryBinding
 }
 
+import { reorderTabIds, shouldShowNarrowPane } from './tab-order'
+
 export function ArtifactPanel({
   loading,
   error,
@@ -180,6 +182,16 @@ export function ArtifactPanel({
   const [tabIds, setTabIds] = useState<string[]>([])
   const [pinnedTabs, setPinnedTabs] = useState<string[]>([])
   const [splitTabs, setSplitTabs] = useState(false)
+  const [dragTabId, setDragTabId] = useState<string | null>(null)
+  const [narrowViewport, setNarrowViewport] = useState(false)
+  const [narrowPane, setNarrowPane] = useState<'primary' | 'secondary'>('primary')
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 1279px)')
+    const sync = () => setNarrowViewport(mq.matches)
+    sync()
+    mq.addEventListener('change', sync)
+    return () => mq.removeEventListener('change', sync)
+  }, [])
   const [branchNotice, setBranchNotice] = useState<string | null>(null)
   useEffect(() => {
     if (!conversationId) return
@@ -205,6 +217,12 @@ export function ArtifactPanel({
     () => artifacts.find((a) => a.id === secondaryTabId) ?? null,
     [artifacts, secondaryTabId],
   )
+  useEffect(() => {
+    if (!splitTabs || !secondaryArtifact) setNarrowPane('primary')
+  }, [splitTabs, secondaryArtifact])
+  const hasSecondaryPane = splitTabs && Boolean(secondaryArtifact)
+  const showPrimaryPane = shouldShowNarrowPane(narrowViewport, splitTabs, Boolean(secondaryArtifact), narrowPane, 'primary')
+  const showSecondaryPane = shouldShowNarrowPane(narrowViewport, splitTabs, Boolean(secondaryArtifact), narrowPane, 'secondary')
   const [splitDoc, setSplitDoc] = useState<ArtifactDocument | null>(null)
   const [splitError, setSplitError] = useState<string | null>(null)
   useEffect(() => {
@@ -340,6 +358,10 @@ export function ArtifactPanel({
   const [undoVersionStack, setUndoVersionStack] = useState<string[]>([])
   const [redoVersionStack, setRedoVersionStack] = useState<string[]>([])
   const [isolatedNodes, setIsolatedNodes] = useState<Awaited<ReturnType<typeof api.artifactIsolatedInspectTree>>>([])
+  const [selectedIsolatedNode, setSelectedIsolatedNode] = useState<
+    Awaited<ReturnType<typeof api.artifactIsolatedInspectTree>>[number] | null
+  >(null)
+  const [isolatedOverlayNonce, setIsolatedOverlayNonce] = useState<string | null>(null)
   const [customArtifactTypes, setCustomArtifactTypes] = useState<
     Awaited<ReturnType<typeof api.customArtifactTypeList>>
   >([])
@@ -1737,6 +1759,11 @@ export function ArtifactPanel({
                   key={tid}
                   role="tab"
                   aria-selected={isActive}
+                  draggable
+                  onDragStart={(e) => { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', tid); setDragTabId(tid) }}
+                  onDragOver={(e) => { if (dragTabId) e.preventDefault() }}
+                  onDrop={(e) => { e.preventDefault(); const source = e.dataTransfer.getData('text/plain') || dragTabId || ''; if (source && source !== tid) { persistTabLayout(reorderTabIds(effectiveTabIds, source, tid), pinnedTabs, splitTabs, true) } setDragTabId(null) }}
+                  onDragEnd={() => setDragTabId(null)}
                   className={cn(
                     'inline-flex items-center gap-1 rounded-control border px-2 py-1',
                     isActive
@@ -2254,6 +2281,11 @@ export function ArtifactPanel({
                             .artifactIsolatedInspectTree(conversationId, current.id, current.versionId)
                             .then((nodes) => {
                               setIsolatedNodes(nodes)
+                              setSelectedIsolatedNode(null)
+                              void api
+                                .artifactIsolatedIssueNonce()
+                                .then((nonce) => setIsolatedOverlayNonce(nonce))
+                                .catch(() => setIsolatedOverlayNonce(null))
                               setVisualStatus(`解析到 ${nodes.length} 个隔离源码节点`)
                             })
                             .catch((e) => setVisualStatus(e instanceof Error ? e.message : '解析失败'))
@@ -2305,10 +2337,12 @@ export function ArtifactPanel({
                           type="button"
                           disabled={node.dynamicReadonly}
                           onClick={() => {
+                            setSelectedIsolatedNode(node)
                             void api
                               .artifactIsolatedIssueNonce()
-                              .then((nonce) =>
-                                api.artifactIsolatedApplyEdits({
+                              .then((nonce) => {
+                                setIsolatedOverlayNonce(nonce)
+                                return api.artifactIsolatedApplyEdits({
                                   conversationId,
                                   artifactId: current.id,
                                   baseVersionId: current.versionId,
@@ -2316,8 +2350,8 @@ export function ArtifactPanel({
                                   nodeFingerprint: node.nodeFingerprint,
                                   nonce,
                                   operations: [{ op: 'setText', text: visualTextPatch || node.tag }],
-                                }),
-                              )
+                                })
+                              })
                               .then((updated) => {
                                 onRetryLoad()
                                 setVisualStatus(`已安全更新隔离节点 ${node.tag}（v${updated.versionNumber}）`)
@@ -2470,8 +2504,18 @@ export function ArtifactPanel({
           </AnimatePresence>
 
           {/* Body: either unified ArtifactRenderer preview OR editable source/title view */}
-          <div className="flex min-h-0 min-w-0 flex-1 flex-col xl:flex-row">
-          <div className="min-h-0 flex-1 overflow-hidden bg-surface select-text min-w-0">
+          {narrowViewport && hasSecondaryPane && (
+          <div role="group" aria-label="Narrow single-pane switch" className="flex shrink-0 items-center gap-1 border-b border-border bg-tonal/40 px-3 py-1 text-2xs">
+            <button type="button" aria-pressed={narrowPane === 'primary'} onClick={() => setNarrowPane('primary')} className={buttonClass(narrowPane === 'primary' ? 'primary' : 'ghost', 'sm')}>
+              Main window
+            </button>
+            <button type="button" aria-pressed={narrowPane === 'secondary'} onClick={() => setNarrowPane('secondary')} className={buttonClass(narrowPane === 'secondary' ? 'primary' : 'ghost', 'sm')}>
+              Secondary window
+            </button>
+          </div>
+        )}
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col xl:flex-row">
+          <div className={cn('min-h-0 flex-1 overflow-hidden bg-surface select-text min-w-0', !showPrimaryPane && 'hidden')}>
             <AnimatePresence mode="wait" initial={false}>
               {!sourceMode && previewDoc ? (
                 <motion.div
@@ -2525,6 +2569,12 @@ export function ArtifactPanel({
                       onRetryPreview={canManualRetryPreview && recovery && !previewRetryDisabled ? handleRequestPreviewRetry : undefined}
                       onViewSource={() => setSourceMode(true)}
                       managedPreview={managedPreview}
+                      selectedIsolatedNode={selectedIsolatedNode}
+                      overlayNonce={isolatedOverlayNonce}
+                      onSelectIsolatedNode={(selection) => {
+                        setSelectedIsolatedNode(selection)
+                        setVisualStatus(`已选择隔离节点 ${selection.tag}`)
+                      }}
                       selectedNodeIds={selectedNodeIds}
                       lockedNodeIds={lockedNodeIds}
                       onSelectionChange={editingCurrent ? handleCompositionSelectionChange : undefined}
@@ -2601,7 +2651,7 @@ export function ArtifactPanel({
           {splitTabs && secondaryArtifact && (
             <aside
               aria-label="并排次栏作品"
-              className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden border-t border-workspace-divider bg-surface xl:border-t-0 xl:border-l"
+              className={cn('flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden border-t border-workspace-divider bg-surface xl:border-t-0 xl:border-l', !showSecondaryPane && 'hidden')}
             >
               <div className="flex h-(--control-xs) shrink-0 items-center justify-between gap-2 border-b border-border px-3 text-xs">
                 <span className="truncate font-medium text-foreground">

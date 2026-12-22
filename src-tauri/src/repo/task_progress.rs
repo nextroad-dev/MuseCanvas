@@ -139,22 +139,20 @@ fn compute_aggregate_status(steps: &[TaskProgressStep]) -> TaskStepStatus {
     if steps.is_empty() {
         return TaskStepStatus::Pending;
     }
+    // D03: Only a step that is actually executing may promote the aggregate task to `running`.
+    // Previously, Completed + Cancelled (skipped optional) + Pending aggregated to Running,
+    // which then caused prepare_resume to reject the task as "still executing".
     if steps.iter().any(|s| s.status == TaskStepStatus::Running) {
         return TaskStepStatus::Running;
-    }
-    let has_pending = steps.iter().any(|s| s.status == TaskStepStatus::Pending);
-    if has_pending {
-        return if steps.iter().all(|s| s.status == TaskStepStatus::Pending) {
-            TaskStepStatus::Pending
-        } else {
-            TaskStepStatus::Running
-        };
     }
     if steps
         .iter()
         .any(|s| s.status == TaskStepStatus::Interrupted)
     {
         return TaskStepStatus::Interrupted;
+    }
+    if steps.iter().any(|s| s.status == TaskStepStatus::Pending) {
+        return TaskStepStatus::Pending;
     }
     if steps.iter().any(|s| s.status == TaskStepStatus::Failed) {
         return TaskStepStatus::Failed;
@@ -614,7 +612,14 @@ pub fn prepare_resume(
     if task.status == TaskStepStatus::Completed {
         return Err(AppError::invalid("已完成的任务无需继续"));
     }
-    if task.status == TaskStepStatus::Running {
+    // D03: Reject resume only when a step is genuinely executing. A legacy/inconsistent
+    // `running` task row with no running step (for example after skipping an optional step)
+    // is recoverable instead of being permanently stuck behind "任务正在执行中".
+    let has_running_step = task
+        .steps
+        .iter()
+        .any(|s| s.status == TaskStepStatus::Running);
+    if task.status == TaskStepStatus::Running && has_running_step {
         return Err(AppError::invalid("任务正在执行中，请勿重复继续"));
     }
 
@@ -1624,6 +1629,7 @@ mod tests {
 #[cfg(test)]
 mod d03 {
     use super::*;
+    use crate::contract::ErrorKind;
     use crate::repo::{conversation, test_conn};
 
     #[test]
@@ -1635,6 +1641,93 @@ mod d03 {
         let loaded = list_for_conversation(&conn, &c.id).unwrap();
         assert_eq!(loaded[0].id, t.id);
         assert_eq!(loaded[0].status, TaskStepStatus::Interrupted);
+    }
+
+    #[test]
+    fn d03_skipped_optional_step_does_not_aggregate_to_running_and_prepare_resume_succeeds() {
+        let conn = test_conn();
+        let conv = conversation::create(&conn, "D03 skipped optional").unwrap();
+        let task = create_or_replace_plan(
+            &conn,
+            &conv.id,
+            Some("req-skip"),
+            None,
+            "可跳过步骤任务",
+            &["步骤1".into(), "步骤2".into(), "可选步骤3".into()],
+            Some(1),
+        )
+        .unwrap();
+
+        // Finish step 1 and start step 2 so step 3 remains pending; no running step remains
+        // once step 2 is paused/finished, but before that skip optional step 3 while idle.
+        let idle = update_steps(
+            &conn,
+            &conv.id,
+            Some("req-skip"),
+            Some(&task.id),
+            &[StepStatusUpdate {
+                seq: 1,
+                status: TaskStepStatus::Completed,
+                detail: Some("完成".into()),
+                side_effect_committed: None,
+            }],
+        )
+        .unwrap();
+        assert_ne!(
+            idle.status,
+            TaskStepStatus::Running,
+            "no step is running, so aggregate must not claim the task is running"
+        );
+        assert_eq!(idle.status, TaskStepStatus::Pending);
+
+        let step3_id = idle.steps.iter().find(|s| s.seq == 3).unwrap().id.clone();
+        let skipped = skip_step(&conn, &conv.id, &task.id, &step3_id).unwrap();
+        assert_eq!(
+            skipped.steps.iter().find(|s| s.seq == 3).unwrap().status,
+            TaskStepStatus::Cancelled
+        );
+        assert!(skipped
+            .steps
+            .iter()
+            .all(|s| s.status != TaskStepStatus::Running));
+        assert_eq!(
+            skipped.status,
+            TaskStepStatus::Pending,
+            "Completed + Cancelled(skipped) + Pending with no running step must stay resumable"
+        );
+
+        let resumed = prepare_resume(&conn, &conv.id, &task.id).expect("prepare_resume must accept idle task");
+        assert_eq!(resumed.task.status, TaskStepStatus::Pending);
+        assert!(resumed.resume_prompt.contains("已跳过步骤"));
+        assert!(resumed.resume_prompt.contains("可选步骤3"));
+
+        // Legacy inconsistent row: task says running but contains no running step. Resume must
+        // recover it rather than reject it forever.
+        conn.execute(
+            "UPDATE conversation_tasks SET status = 'running' WHERE id = ?1",
+            [&task.id],
+        )
+        .unwrap();
+        let legacy = prepare_resume(&conn, &conv.id, &task.id)
+            .expect("task row marked running with no running step must be recoverable");
+        assert_eq!(legacy.task.status, TaskStepStatus::Pending);
+
+        // Conversely, a genuinely running step must still block resume.
+        update_steps(
+            &conn,
+            &conv.id,
+            Some("req-skip-2"),
+            Some(&task.id),
+            &[StepStatusUpdate {
+                seq: 2,
+                status: TaskStepStatus::Running,
+                detail: None,
+                side_effect_committed: None,
+            }],
+        )
+        .unwrap();
+        let err = prepare_resume(&conn, &conv.id, &task.id).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
     }
 
     #[test]

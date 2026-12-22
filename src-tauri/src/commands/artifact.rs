@@ -80,6 +80,56 @@ pub fn artifact_create(
     Ok(doc)
 }
 
+pub(crate) fn artifact_update_inner(
+    conn: &rusqlite::Connection,
+    data_dir: &std::path::Path,
+    artifact_id: &str,
+    base_version_id: &str,
+    content: &str,
+    title: Option<&str>,
+    change_summary: Option<&str>,
+) -> AppResult<ArtifactDocument> {
+    let tx = conn.unchecked_transaction()?;
+    let mut created_files = Vec::new();
+    let result = (|| -> AppResult<ArtifactDocument> {
+        let doc = repo::artifact::update_with_options_in_tx(
+            &tx,
+            data_dir,
+            artifact_id,
+            base_version_id,
+            content,
+            title,
+            "user",
+            change_summary,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &mut created_files,
+        )?;
+        // E04: any chart/sheet rewrite through the generic update path marks dependent bindings stale
+        // inside the same SQLite transaction.
+        if doc.version_id != base_version_id {
+            super::sheet::mark_chart_bindings_stale(&tx, &doc.id)?;
+        }
+        Ok(doc)
+    })();
+    match result {
+        Ok(doc) => {
+            tx.commit()?;
+            Ok(doc)
+        }
+        Err(err) => {
+            drop(tx);
+            for path in &created_files {
+                let _ = std::fs::remove_file(path);
+            }
+            Err(err)
+        }
+    }
+}
+
 #[tauri::command]
 pub fn artifact_update(
     state: State<'_, AppState>,
@@ -90,23 +140,45 @@ pub fn artifact_update(
     change_summary: Option<String>,
 ) -> AppResult<ArtifactDocument> {
     let conn = lock_db(&state)?;
-    let doc = repo::artifact::update_with_options(
+    let doc = artifact_update_inner(
         &conn,
         &state.data_dir,
         &artifact_id,
         &base_version_id,
         &content,
         title.as_deref(),
-        "user",
         change_summary.as_deref(),
-        None,
-        None,
-        None,
-        None,
-        None,
     )?;
     let _ = crate::local_search::index::upsert_artifact(&conn, &state.data_dir, &doc.id);
     Ok(doc)
+}
+
+pub(crate) fn artifact_revert_inner(
+    conn: &rusqlite::Connection,
+    data_dir: &std::path::Path,
+    artifact_id: &str,
+    base_version_id: &str,
+    target_version_id: &str,
+) -> AppResult<ArtifactDocument> {
+    let owner: String = conn.query_row(
+        "SELECT conversation_id FROM artifacts WHERE id = ?1",
+        [artifact_id],
+        |row| row.get(0),
+    )?;
+    repo::artifact::revert_with_hook(
+        conn,
+        data_dir,
+        &owner,
+        artifact_id,
+        base_version_id,
+        target_version_id,
+        |tx, art_id, from_ver, to_ver, content| {
+            citations::binding::restore_version_bindings(tx, art_id, from_ver, to_ver)?;
+            citations::binding::revalidate_version_bindings(tx, art_id, to_ver, content)?;
+            super::sheet::mark_chart_bindings_stale(tx, art_id)?;
+            Ok(())
+        },
+    )
 }
 
 #[tauri::command]
@@ -117,23 +189,12 @@ pub fn artifact_revert(
     target_version_id: String,
 ) -> AppResult<ArtifactDocument> {
     let conn = lock_db(&state)?;
-    let owner: String = conn.query_row(
-        "SELECT conversation_id FROM artifacts WHERE id = ?1",
-        [&artifact_id],
-        |row| row.get(0),
-    )?;
-    let doc = repo::artifact::revert_with_hook(
+    let doc = artifact_revert_inner(
         &conn,
         &state.data_dir,
-        &owner,
         &artifact_id,
         &base_version_id,
         &target_version_id,
-        |tx, art_id, from_ver, to_ver, content| {
-            citations::binding::restore_version_bindings(tx, art_id, from_ver, to_ver)?;
-            citations::binding::revalidate_version_bindings(tx, art_id, to_ver, content)?;
-            Ok(())
-        },
     )?;
     let _ = crate::local_search::index::upsert_artifact(&conn, &state.data_dir, &doc.id);
     Ok(doc)
@@ -196,6 +257,27 @@ pub fn artifact_proposal_create(
     repo::artifact::proposal_create(&*lock_db(&state)?, &state.data_dir, &input)
 }
 
+pub(crate) fn artifact_proposal_apply_inner(
+    conn: &rusqlite::Connection,
+    data_dir: &std::path::Path,
+    conversation_id: &str,
+    proposal_id: &str,
+) -> AppResult<(ArtifactDocument, bool)> {
+    let (doc, _proposal, is_noop) = repo::artifact::proposal_apply_with_hook(
+        conn,
+        data_dir,
+        conversation_id,
+        proposal_id,
+        |tx, art_id, from_ver, to_ver, new_content| {
+            citations::binding::copy_bindings_to_version(tx, art_id, from_ver, to_ver, None)?;
+            citations::binding::revalidate_version_bindings(tx, art_id, to_ver, new_content)?;
+            super::sheet::mark_chart_bindings_stale(tx, art_id)?;
+            Ok(())
+        },
+    )?;
+    Ok((doc, is_noop))
+}
+
 #[tauri::command]
 pub fn artifact_proposal_apply(
     state: State<'_, AppState>,
@@ -203,17 +285,8 @@ pub fn artifact_proposal_apply(
     proposal_id: String,
 ) -> AppResult<ArtifactDocument> {
     let conn = lock_db(&state)?;
-    let (doc, _proposal, is_noop) = repo::artifact::proposal_apply_with_hook(
-        &conn,
-        &state.data_dir,
-        &conversation_id,
-        &proposal_id,
-        |tx, art_id, from_ver, to_ver, new_content| {
-            citations::binding::copy_bindings_to_version(tx, art_id, from_ver, to_ver, None)?;
-            citations::binding::revalidate_version_bindings(tx, art_id, to_ver, new_content)?;
-            Ok(())
-        },
-    )?;
+    let (doc, is_noop) =
+        artifact_proposal_apply_inner(&conn, &state.data_dir, &conversation_id, &proposal_id)?;
     if !is_noop {
         let _ = crate::local_search::index::upsert_artifact(&conn, &state.data_dir, &doc.id);
     }
@@ -566,6 +639,8 @@ pub async fn artifact_export_pdf(
         (doc, sources, bound_views)
     };
 
+    validate_pdf_export_preview(&doc, &input)?;
+
     // Validate destination and sidecar paths before spinning up the offscreen WebView.
     export::preflight_export_paths(
         &input.target_path,
@@ -613,6 +688,32 @@ pub async fn artifact_export_pdf(
         sidecar_path: outcome.sidecar_paths.into_iter().next(),
         warnings: outcome.warnings,
     })
+}
+
+pub(crate) fn validate_pdf_export_preview(
+    doc: &ArtifactDocument,
+    input: &ArtifactExportInput,
+) -> AppResult<()> {
+    let expected_digest = input
+        .preview_digest
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppError::invalid("PDF 导出缺少有效的预览摘要，请重新打开导出预览后再确认")
+        })?;
+    let actual_preview = export::inspect_export_preview(
+        doc,
+        ArtifactExportMode::Pdf,
+        &input.preview_page_breaks,
+        &input.known_local_paths,
+    );
+    if actual_preview.digest != expected_digest {
+        return Err(AppError::invalid(
+            "PDF 导出预览摘要已过期或作品版本已变化，请重新预览后再确认导出",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1267,5 +1368,191 @@ mod tests {
             sanitize_default_export_file_name(Some("bad\0name"), Some("md")),
             "artifact.md"
         );
+    }
+
+    #[test]
+    fn q02r4_07_generic_artifact_update_and_revert_mark_chart_bindings_stale() {
+        let state = state();
+        let conn = state.db.lock().unwrap();
+        let conv = repo::conversation::create(&conn, "E04 generic paths").unwrap();
+        let wb = crate::contract::SheetWorkbookSpec {
+            sheets: vec![crate::contract::SheetTabSpec {
+                name: "Sheet1".into(),
+                column_types: vec!["text".into(), "number".into()],
+                cells: vec![
+                    vec!["区域".into(), "销售额".into()],
+                    vec!["华东".into(), "120".into()],
+                    vec!["华南".into(), "280".into()],
+                ],
+            }],
+            column_types: vec!["text".into(), "number".into()],
+            cells: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let sheet = repo::artifact::create(
+            &conn,
+            &state.data_dir,
+            &conv.id,
+            ArtifactType::Sheet,
+            "源表",
+            &serde_json::to_string(&wb).unwrap(),
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let chart_json = r#"{"schemaVersion":1,"kind":"bar","categories":["x"],"series":[{"name":"S","values":[1]}]}"#;
+        let chart = repo::artifact::create(
+            &conn,
+            &state.data_dir,
+            &conv.id,
+            ArtifactType::Chart,
+            "图表",
+            chart_json,
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let binding = crate::commands::sheet::chart_bind_dataset_inner(
+            &conn,
+            &state.data_dir,
+            chart.id.clone(),
+            Some(sheet.id.clone()),
+            sheet.version_id.clone(),
+            "A1:B3".into(),
+            "hash".into(),
+            serde_json::json!({"x": "col0", "y": "col1"}),
+        )
+        .unwrap();
+        let stale_of = |conn: &rusqlite::Connection| -> i64 {
+            conn.query_row(
+                "SELECT stale FROM chart_data_bindings WHERE id = ?1",
+                [&binding.id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(stale_of(&conn), 0);
+
+        // Generic artifact_update on the source sheet must mark dependent chart bindings stale.
+        let mut wb2 = wb.clone();
+        wb2.sheets[0].cells[1][1] = "200".into();
+        let sheet_v2 = artifact_update_inner(
+            &conn,
+            &state.data_dir,
+            &sheet.id,
+            &sheet.version_id,
+            &serde_json::to_string(&wb2).unwrap(),
+            None,
+            Some("generic sheet edit"),
+        )
+        .unwrap();
+        assert_eq!(stale_of(&conn), 1);
+        let recomputed =
+            crate::commands::sheet::chart_recompute_binding_inner(&conn, &state.data_dir, &binding.id)
+                .unwrap();
+        assert!(!recomputed.stale);
+        assert_eq!(stale_of(&conn), 0);
+
+        // Generic artifact_revert must also mark dependent chart bindings stale.
+        let reverted = artifact_revert_inner(
+            &conn,
+            &state.data_dir,
+            &sheet.id,
+            &sheet_v2.version_id,
+            &sheet.version_id,
+        )
+        .unwrap();
+        assert_ne!(reverted.version_id, sheet.version_id, "revert creates a new version id");
+        assert_eq!(stale_of(&conn), 1);
+        let recomputed =
+            crate::commands::sheet::chart_recompute_binding_inner(&conn, &state.data_dir, &binding.id)
+                .unwrap();
+        assert!(!recomputed.stale);
+        assert_eq!(stale_of(&conn), 0);
+
+        // Generic artifact_update on the bound chart artifact itself marks its binding stale too.
+        let chart_now = repo::artifact::read(&conn, &state.data_dir, &chart.id, None).unwrap();
+        let mut chart_val: serde_json::Value = serde_json::from_str(&chart_now.content).unwrap();
+        chart_val["title"] = serde_json::json!("重命名图表");
+        artifact_update_inner(
+            &conn,
+            &state.data_dir,
+            &chart.id,
+            &chart_now.version_id,
+            &serde_json::to_string(&chart_val).unwrap(),
+            None,
+            Some("generic chart edit"),
+        )
+        .unwrap();
+        assert_eq!(stale_of(&conn), 1);
+    }
+}
+
+#[cfg(test)]
+mod q02r4_a06_pdf_digest_tests {
+    use super::*;
+    use crate::contract::{ArtifactExportInput, ArtifactExportSourcesFormat, ArtifactType};
+
+    #[test]
+    fn pdf_export_requires_current_preview_digest_and_rejects_stale_or_missing() {
+        let conn = crate::repo::test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-a06-{}", crate::repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conv = crate::repo::conversation::create(&conn, "PDF test").unwrap();
+        let doc = crate::repo::artifact::create(
+            &conn,
+            &dir,
+            &conv.id,
+            ArtifactType::Markdown,
+            "Doc",
+            "# Hello",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut input = ArtifactExportInput {
+            conversation_id: conv.id.clone(),
+            artifact_id: doc.id.clone(),
+            version_id: Some(doc.version_id.clone()),
+            target_path: dir.join("out.pdf").to_string_lossy().into_owned(),
+            mode: ArtifactExportMode::Pdf,
+            allow_overwrite: false,
+            sources_format: ArtifactExportSourcesFormat::None,
+            acknowledge_raw_untrusted: false,
+            png_base64: None,
+            png_tiles_base64: Vec::new(),
+            pdf_html: Some("<html><body>x</body></html>".into()),
+            preview_digest: None,
+            preview_page_breaks: Vec::new(),
+            known_local_paths: Vec::new(),
+        };
+        assert!(validate_pdf_export_preview(&doc, &input).is_err(), "missing digest must be rejected");
+        let preview = export::inspect_export_preview(
+            &doc,
+            ArtifactExportMode::Pdf,
+            &input.preview_page_breaks,
+            &input.known_local_paths,
+        );
+        input.preview_digest = Some(preview.digest.clone());
+        assert!(validate_pdf_export_preview(&doc, &input).is_ok());
+        // Changing known local paths or page breaks invalidates the preview digest.
+        input.known_local_paths = vec!["attachments/a.png".into()];
+        assert!(validate_pdf_export_preview(&doc, &input).is_err());
+        input.known_local_paths = Vec::new();
+        input.preview_page_breaks = vec![100];
+        assert!(validate_pdf_export_preview(&doc, &input).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

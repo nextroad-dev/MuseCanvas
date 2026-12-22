@@ -127,12 +127,87 @@ pub fn sync_config_get(state: State<'_, AppState>) -> AppResult<SyncConfig> {
     load_sync_config(&conn)
 }
 
+fn project_owned_versions(
+    conn: &Connection,
+    project_id: &str,
+) -> AppResult<std::collections::HashSet<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT av.id FROM artifact_versions av
+         JOIN artifacts a ON a.id = av.artifact_id
+         JOIN conversations c ON c.id = a.conversation_id
+         WHERE c.project_id = ?1 AND c.deleted_at IS NULL",
+    )?;
+    let versions = stmt
+        .query_map([project_id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(versions)
+}
+
+fn private_brand_asset_ids(
+    conn: &Connection,
+    project_id: &str,
+) -> AppResult<std::collections::HashSet<String>> {
+    let ids: std::collections::HashSet<String> = conn
+        .query_row(
+            "SELECT asset_ids_json FROM project_brands WHERE project_id = ?1",
+            [project_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    Ok(ids)
+}
+
+/// Project assets eligible for sync: confirmed assets scoped to the project, excluding
+/// assets referenced by private project brands. Upload and preview share this query so the
+/// previewed manifest always matches what is actually encrypted and uploaded.
+fn query_sync_scope_assets(
+    conn: &Connection,
+    project_id: &str,
+) -> AppResult<(Vec<String>, Vec<String>)> {
+    let private_brand_assets: std::collections::HashSet<String> = conn
+        .query_row(
+            "SELECT asset_ids_json FROM project_brands WHERE project_id = ?1",
+            [project_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let mut stmt = conn.prepare(
+        "SELECT a.id, a.sha256
+         FROM project_assets pa
+         JOIN assets a ON a.id = pa.asset_id
+         WHERE pa.project_id = ?1 AND a.confirmed = 1
+         ORDER BY a.id ASC",
+    )?;
+    let rows: Vec<(String, String)> = stmt
+        .query_map([project_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut included_assets = Vec::new();
+    let mut included_shas = Vec::new();
+    for (aid, sha) in rows {
+        if private_brand_assets.contains(&aid) {
+            continue;
+        }
+        included_assets.push(aid);
+        included_shas.push(sha);
+    }
+    Ok((included_assets, included_shas))
+}
+
 #[tauri::command]
 pub fn sync_preview_scope(
     state: State<'_, AppState>,
     project_id: String,
     selected_version_ids: Vec<String>,
     include_board: Option<bool>,
+    include_assets: Option<bool>,
 ) -> AppResult<SyncScopePreview> {
     let conn = lock_db(&state)?;
     let exists: bool = conn.query_row(
@@ -143,28 +218,27 @@ pub fn sync_preview_scope(
     if !exists {
         return Err(AppError::not_found("目标项目不存在"));
     }
+    let owned_versions = project_owned_versions(&conn, &project_id)?;
+    let mut included_versions = Vec::new();
     let mut missing_dependencies = Vec::new();
     for vid in &selected_version_ids {
-        let found: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM artifact_versions WHERE id = ?1)",
-            [vid],
-            |r| r.get(0),
-        )?;
-        if !found {
+        if owned_versions.contains(vid) {
+            included_versions.push(vid.clone());
+        } else {
             missing_dependencies.push(format!("缺少作品版本 {vid}"));
         }
     }
-    let mut asset_stmt =
-        conn.prepare("SELECT asset_id FROM project_assets WHERE project_id = ?1")?;
-    let included_assets: Vec<String> = asset_stmt
-        .query_map([&project_id], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
+    let (included_assets, _) = if include_assets.unwrap_or(false) {
+        query_sync_scope_assets(&conn, &project_id)?
+    } else {
+        (Vec::new(), Vec::new())
+    };
 
     Ok(SyncScopePreview {
         project_id,
-        included_versions: selected_version_ids,
+        included_versions,
         included_assets,
-        included_board: include_board.unwrap_or(true),
+        included_board: include_board.unwrap_or(false),
         excluded_categories: SYNC_EXCLUDED_CATEGORIES
             .iter()
             .map(|s| (*s).to_owned())
@@ -183,16 +257,33 @@ fn validate_sync_endpoint(raw: &str) -> AppResult<String> {
     if parsed.fragment().is_some() {
         return Err(AppError::invalid("同步端点禁止包含片段标识"));
     }
-    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let loopback = match parsed.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
     let allowed = match parsed.scheme() {
-        "https" => !host.is_empty(),
-        "http" => host == "localhost" || host == "127.0.0.1" || host == "::1",
+        "https" => parsed.host().is_some(),
+        "http" => loopback,
         _ => false,
     };
     if !allowed {
         return Err(AppError::invalid("跨设备同步端点必须使用 HTTPS（仅本机回环允许 HTTP）"));
     }
     Ok(trimmed.trim_end_matches('/').to_owned())
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncProjectScopeInput {
+    pub project_id: String,
+    #[serde(default)]
+    pub selected_version_ids: Vec<String>,
+    #[serde(default)]
+    pub include_assets: bool,
+    #[serde(default)]
+    pub include_board: bool,
 }
 
 #[tauri::command]
@@ -205,6 +296,7 @@ pub fn sync_enable(
     include_assets: Option<bool>,
     include_board: Option<bool>,
     pairing_secret: Option<String>,
+    project_scopes: Option<Vec<SyncProjectScopeInput>>,
 ) -> AppResult<SyncConfig> {
     let clean_ep = validate_sync_endpoint(&endpoint)?;
     if paired_device_id.trim().is_empty() {
@@ -217,25 +309,45 @@ pub fn sync_enable(
     repo::settings::set(&conn, KEY_SYNC_DEVICE_ID, paired_device_id.trim())?;
     conn.execute("UPDATE sync_projects SET enabled = 0", [])?;
     let requested_versions = selected_version_ids.unwrap_or_default();
-    let assets_flag = if include_assets.unwrap_or(true) { 1i64 } else { 0i64 };
-    let board_flag = if include_board.unwrap_or(true) { 1i64 } else { 0i64 };
-    for pid in &project_ids {
-        // Only versions that actually belong to this project may be synced; empty means none.
-        let mut version_stmt = conn.prepare(
-            "SELECT av.id FROM artifact_versions av
-             JOIN artifacts a ON a.id = av.artifact_id
-             JOIN conversations c ON c.id = a.conversation_id
-             WHERE c.project_id = ?1 AND c.deleted_at IS NULL",
+    let legacy_assets = include_assets.unwrap_or(false);
+    let legacy_board = include_board.unwrap_or(false);
+    let scopes: Vec<SyncProjectScopeInput> = if let Some(scopes) = project_scopes {
+        let allowed: std::collections::HashSet<String> = project_ids.iter().cloned().collect();
+        scopes
+            .into_iter()
+            .filter(|s| allowed.is_empty() || allowed.contains(&s.project_id))
+            .collect()
+    } else {
+        project_ids
+            .iter()
+            .map(|pid| SyncProjectScopeInput {
+                project_id: pid.clone(),
+                selected_version_ids: requested_versions.clone(),
+                include_assets: legacy_assets,
+                include_board: legacy_board,
+            })
+            .collect()
+    };
+    for scope in scopes {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
+            [&scope.project_id],
+            |r| r.get(0),
         )?;
-        let owned: std::collections::HashSet<String> = version_stmt
-            .query_map([pid], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        let selected_for_project: Vec<String> = requested_versions
+        if !exists {
+            return Err(AppError::invalid(format!("待同步项目不存在：{}", scope.project_id)));
+        }
+        // Only versions that actually belong to this project may be synced; empty means none.
+        let owned = project_owned_versions(&conn, &scope.project_id)?;
+        let selected_for_project: Vec<String> = scope
+            .selected_version_ids
             .iter()
             .filter(|v| owned.contains(*v))
             .cloned()
             .collect();
         let selected_versions_json = serde_json::to_string(&selected_for_project)?;
+        let assets_flag = if scope.include_assets { 1i64 } else { 0i64 };
+        let board_flag = if scope.include_board { 1i64 } else { 0i64 };
         conn.execute(
             "INSERT INTO sync_projects (project_id, enabled, selected_versions_json, include_assets, include_board, updated_at)
              VALUES (?1, 1, ?2, ?3, ?4, ?5)
@@ -245,7 +357,7 @@ pub fn sync_enable(
                include_assets = excluded.include_assets,
                include_board = excluded.include_board,
                updated_at = excluded.updated_at",
-            params![pid, &selected_versions_json, assets_flag, board_flag, now],
+            params![scope.project_id, &selected_versions_json, assets_flag, board_flag, now],
         )?;
     }
     // Preserve an existing E2E master key (never overwrite the key protecting existing ciphertext).
@@ -294,17 +406,18 @@ fn collect_encrypted_sync_envelopes(
     let mut envelopes = Vec::new();
     let now = repo::now_ms();
     for pid in project_ids {
-        let proj_cfg: Option<(String, i64, i64)> = conn
+        let Some((selected_versions_json, include_assets, include_board)) = conn
             .query_row(
                 "SELECT selected_versions_json, include_assets, include_board
                  FROM sync_projects WHERE project_id = ?1 AND enabled = 1",
                 [pid],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
             )
-            .optional()?;
-        let configured = proj_cfg.is_some();
-        let (selected_versions_json, include_assets, include_board) =
-            proj_cfg.unwrap_or_else(|| ("[]".into(), 1, 1));
+            .optional()?
+        else {
+            // Explicit opt-in only: an unconfigured or disabled project never uploads anything.
+            continue;
+        };
         let selected_versions: Vec<String> =
             serde_json::from_str(&selected_versions_json).unwrap_or_default();
         let mut stmt = conn.prepare(
@@ -337,12 +450,8 @@ fn collect_encrypted_sync_envelopes(
             })?
             .collect::<rusqlite::Result<_>>()?;
         for (artifact_id, version_id, kind, title, content, file_path, current_version_id) in rows {
-            if configured {
-                if selected_versions.is_empty() || !selected_versions.contains(&version_id) {
-                    continue;
-                }
-            } else if current_version_id.as_deref() != Some(version_id.as_str()) {
-                // Legacy unconfigured rows default to current versions only.
+            let _ = current_version_id;
+            if selected_versions.is_empty() || !selected_versions.contains(&version_id) {
                 continue;
             }
             let resolved_content = if let Some(c) = content {
@@ -375,17 +484,7 @@ fn collect_encrypted_sync_envelopes(
         }
         if include_assets != 0 {
             // Dependent project assets (confirmed only, excluding private project_brands assets)
-            let private_brand_assets: std::collections::HashSet<String> = conn
-                .query_row(
-                    "SELECT asset_ids_json FROM project_brands WHERE project_id = ?1",
-                    [pid],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()?
-                .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
+            let private_brand_assets = private_brand_asset_ids(conn, pid)?;
             let mut asset_stmt = conn.prepare(
                 "SELECT a.id, a.sha256, a.original_name, a.mime, a.relative_path
                  FROM project_assets pa
@@ -615,6 +714,7 @@ pub async fn sync_run_once(state: State<'_, AppState>) -> AppResult<SyncState> {
             if let Ok(mut map) = state.inflight.lock() {
                 map.remove(&inflight_key);
             }
+            cancel.cancel();
             let outcome = if cancel.is_cancelled() { "cancelled" } else { "error" };
             crate::runtime::record_outbound_audit_db(
                 state.db.as_ref(),
@@ -631,13 +731,44 @@ pub async fn sync_run_once(state: State<'_, AppState>) -> AppResult<SyncState> {
 
     // Pull & decrypt any remote encrypted objects from endpoint, preserving local conflict copies
     // whenever a pulled object targets an artifact modified locally (F08 bidirectional sync).
-    let pulled_objects = tokio::select! {
-        _ = cancel.cancelled() => Vec::new(),
-        res = sync_pull_remote_objects_http_with_auth(&endpoint, &prev_cursor, auth_token.as_deref()) => res?,
+    // On 409 conflict, force a full pull (cursor="") so remote objects since the beginning
+    // are decrypted and preserved as a dual-version conflict branch locally.
+    let pull_cursor = if conflicts.is_empty() { prev_cursor.as_str() } else { "" };
+    let pull_res = tokio::select! {
+        _ = cancel.cancelled() => Err(AppError::new(crate::contract::ErrorKind::Network, "跨设备同步拉取已取消")),
+        res = sync_pull_remote_objects_http_with_auth_bytes(&endpoint, pull_cursor, auth_token.as_deref()) => res,
     };
     if let Ok(mut map) = state.inflight.lock() {
         map.remove(&inflight_key);
     }
+    let pulled_objects = match pull_res {
+        Ok((objects, pull_bytes)) => {
+            crate::runtime::record_outbound_audit_db(
+                state.db.as_ref(),
+                &endpoint,
+                "sync",
+                pull_bytes,
+                "allowed",
+                None,
+                Some(&inflight_key),
+            );
+            objects
+        }
+        Err(err) => {
+            let outcome = if cancel.is_cancelled() { "cancelled" } else { "error" };
+            crate::runtime::record_outbound_audit_db(
+                state.db.as_ref(),
+                &endpoint,
+                "sync",
+                0,
+                outcome,
+                None,
+                Some(&inflight_key),
+            );
+            // Never advance the cursor when pull is cancelled or fails.
+            return Err(err);
+        }
+    };
     let conn = lock_db(&state)?;
     if !pulled_objects.is_empty() {
         let key_b64 = state
@@ -681,6 +812,16 @@ pub async fn sync_pull_remote_objects_http_with_auth(
     cursor: &str,
     auth_token: Option<&str>,
 ) -> AppResult<Vec<serde_json::Value>> {
+    Ok(sync_pull_remote_objects_http_with_auth_bytes(endpoint, cursor, auth_token)
+        .await?
+        .0)
+}
+
+pub async fn sync_pull_remote_objects_http_with_auth_bytes(
+    endpoint: &str,
+    cursor: &str,
+    auth_token: Option<&str>,
+) -> AppResult<(Vec<serde_json::Value>, u64)> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(15))
@@ -705,15 +846,92 @@ pub async fn sync_pull_remote_objects_http_with_auth(
             resp.status().as_u16()
         )));
     }
-    let body: serde_json::Value = resp
-        .json()
+    let raw = resp
+        .bytes()
         .await
+        .map_err(|e| AppError::internal(format!("读取同步拉取响应失败：{e}")))?;
+    let byte_len = raw.len() as u64;
+    let body: serde_json::Value = serde_json::from_slice(&raw)
         .map_err(|e| AppError::invalid(format!("同步拉取响应 JSON 无效：{e}")))?;
-    Ok(body
-        .get("objects")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default())
+    Ok((
+        body.get("objects")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default(),
+        byte_len,
+    ))
+}
+
+fn ensure_sync_remote_map(conn: &Connection) -> AppResult<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS sync_remote_artifacts (
+            project_id         TEXT NOT NULL,
+            remote_artifact_id TEXT NOT NULL,
+            remote_version_id  TEXT NOT NULL,
+            local_artifact_id  TEXT NOT NULL,
+            local_version_id   TEXT NOT NULL,
+            updated_at         INTEGER NOT NULL,
+            PRIMARY KEY (project_id, remote_artifact_id, remote_version_id)
+        )",
+    )?;
+    Ok(())
+}
+
+fn sync_remote_lookup(
+    conn: &Connection,
+    project_id: &str,
+    remote_artifact_id: &str,
+    remote_version_id: &str,
+) -> AppResult<Option<(String, String)>> {
+    Ok(conn
+        .query_row(
+            "SELECT local_artifact_id, local_version_id FROM sync_remote_artifacts
+             WHERE project_id = ?1 AND remote_artifact_id = ?2 AND remote_version_id = ?3",
+            params![project_id, remote_artifact_id, remote_version_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+}
+
+fn sync_remote_record(
+    conn: &Connection,
+    project_id: &str,
+    remote_artifact_id: &str,
+    remote_version_id: &str,
+    local_artifact_id: &str,
+    local_version_id: &str,
+    now: i64,
+) -> AppResult<()> {
+    conn.execute(
+        "INSERT INTO sync_remote_artifacts
+         (project_id, remote_artifact_id, remote_version_id, local_artifact_id, local_version_id, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(project_id, remote_artifact_id, remote_version_id) DO UPDATE SET
+           local_artifact_id = excluded.local_artifact_id,
+           local_version_id = excluded.local_version_id,
+           updated_at = excluded.updated_at",
+        params![
+            project_id,
+            remote_artifact_id,
+            remote_version_id,
+            local_artifact_id,
+            local_version_id,
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+fn verify_sync_asset_sha(declared_sha: &str, bytes: &[u8]) -> AppResult<()> {
+    use sha2::{Digest, Sha256};
+    if declared_sha.len() != 64 || !declared_sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(AppError::invalid("同步资产校验哈希无效"));
+    }
+    let actual = format!("{:x}", Sha256::digest(bytes));
+    if !actual.eq_ignore_ascii_case(declared_sha) {
+        return Err(AppError::invalid("同步资产内容与 SHA-256 校验值不匹配"));
+    }
+    Ok(())
 }
 
 /// Decrypts pulled encrypted sync objects and preserves both local and remote versions
@@ -727,6 +945,7 @@ pub fn apply_pulled_sync_objects(
     use crate::contract::{ArtifactType, AssetKind, AssetParseStatus};
     let mut applied = 0u64;
     let now = repo::now_ms();
+    ensure_sync_remote_map(conn)?;
     for obj in objects {
         let Some(cipher_b64) = obj.get("ciphertextBase64").and_then(|v| v.as_str()) else {
             continue;
@@ -756,28 +975,39 @@ pub fn apply_pulled_sync_objects(
                     .and_then(|v| v.as_str())
                     .unwrap_or("application/octet-stream");
                 let existing = repo::asset::get_by_sha256(conn, sha)?;
+                let bytes_opt = val
+                    .get("dataBase64")
+                    .and_then(|v| v.as_str())
+                    .map(|b64| {
+                        base64::engine::general_purpose::STANDARD
+                            .decode(b64)
+                            .map_err(|_| AppError::invalid("同步资产数据 Base64 无效"))
+                    })
+                    .transpose()?;
                 let asset_id = if let Some(rec) = existing {
+                    // Existing local blob: any freshly provided bytes must still be intact.
+                    if let Some(bytes) = bytes_opt.as_deref() {
+                        if bytes.is_empty() {
+                            return Err(AppError::invalid("同步资产二进制数据为空"));
+                        }
+                        verify_sync_asset_sha(sha, bytes)?;
+                    }
                     rec.id
                 } else {
-                    let bytes = val
-                        .get("dataBase64")
-                        .and_then(|v| v.as_str())
-                        .map(|b64| {
-                            base64::engine::general_purpose::STANDARD
-                                .decode(b64)
-                                .map_err(|_| AppError::invalid("同步资产数据 Base64 无效"))
-                        })
-                        .transpose()?
-                        .unwrap_or_default();
+                    let bytes = bytes_opt
+                        .as_deref()
+                        .filter(|b| !b.is_empty())
+                        .ok_or_else(|| AppError::invalid("同步资产缺少二进制数据"))?;
+                    verify_sync_asset_sha(sha, bytes)?;
                     let rel = format!("assets/{sha}");
-                    if !bytes.is_empty() && !data_dir.as_os_str().is_empty() {
+                    if !data_dir.as_os_str().is_empty() {
                         let abs = data_dir.join(&rel);
                         if let Some(parent) = abs.parent() {
                             std::fs::create_dir_all(parent).map_err(|e| {
                                 AppError::internal(format!("写入同步资产目录失败：{e}"))
                             })?;
                         }
-                        std::fs::write(&abs, &bytes)
+                        std::fs::write(&abs, bytes)
                             .map_err(|e| AppError::internal(format!("写入同步资产失败：{e}")))?;
                     }
                     let rec = repo::asset::upsert_by_sha256(
@@ -845,103 +1075,207 @@ pub fn apply_pulled_sync_objects(
                 continue;
             }
         }
-        if let (Some(art_id), Some(remote_content)) = (
-            val.get("artifactId").and_then(|v| v.as_str()),
-            val.get("content").and_then(|v| v.as_str()),
-        ) {
-            let local: Option<(String, Option<String>)> = conn
-                .query_row(
-                    "SELECT conversation_id, current_version_id FROM artifacts WHERE id = ?1",
-                    [art_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+        let Some(art_id) = val.get("artifactId").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let remote_content = val
+            .get("content")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| AppError::invalid("同步作品对象缺少内容"))?
+            .to_owned();
+        let remote_version_id = val
+            .get("versionId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| AppError::invalid("同步作品对象缺少版本标识"))?;
+
+        // Idempotency: exact remote (project, artifact, version) mapping already materialized.
+        if let Some((mapped_art, _)) =
+            sync_remote_lookup(conn, project_id, art_id, remote_version_id)?
+        {
+            let still_exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM artifacts WHERE id = ?1)",
+                [&mapped_art],
+                |r| r.get(0),
+            )?;
+            if still_exists {
+                continue;
+            }
+        }
+
+        let mapped_art: Option<String> = conn
+            .query_row(
+                "SELECT local_artifact_id FROM sync_remote_artifacts
+                 WHERE project_id = ?1 AND remote_artifact_id = ?2
+                 ORDER BY updated_at DESC LIMIT 1",
+                params![project_id, art_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let resolved_local = mapped_art
+            .filter(|lid| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM artifacts WHERE id = ?1)",
+                    [lid],
+                    |r| r.get::<_, bool>(0),
                 )
-                .optional()?;
-            if let Some((conv_id, Some(base_vid))) = local {
+                .unwrap_or(false)
+            })
+            .or_else(|| {
+                conn.query_row(
+                    "SELECT id FROM artifacts WHERE id = ?1",
+                    [art_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+            });
+
+        if let Some(local_art_id) = resolved_local {
+            let (conv_id, current_vid): (String, Option<String>) = conn.query_row(
+                "SELECT conversation_id, current_version_id FROM artifacts WHERE id = ?1",
+                [&local_art_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if let Some(base_vid) = current_vid {
+                // Existing identical version (e.g. previously materialized / conflict copy).
+                let existing_versions: Vec<(String, String)> = {
+                    let mut stmt = conn.prepare(
+                        "SELECT id, content FROM artifact_versions
+                         WHERE artifact_id = ?1 ORDER BY created_at DESC, id DESC",
+                    )?;
+                    let rows = stmt
+                        .query_map([&local_art_id], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1).unwrap_or_default()))
+                        })?
+                        .collect::<rusqlite::Result<_>>()?;
+                    rows
+                };
+                if let Some((existing_vid, _)) = existing_versions
+                    .iter()
+                    .find(|(_, content)| content == &remote_content)
+                {
+                    sync_remote_record(
+                        conn,
+                        project_id,
+                        art_id,
+                        remote_version_id,
+                        &local_art_id,
+                        existing_vid,
+                        now,
+                    )?;
+                    applied += 1;
+                    continue;
+                }
                 let existing = repo::artifact::read_scoped(
                     conn,
                     data_dir,
                     &conv_id,
-                    art_id,
+                    &local_art_id,
                     Some(&base_vid),
                 )?;
                 if existing.content != remote_content {
-                    let already_synced: bool = conn.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM artifact_versions WHERE artifact_id = ?1 AND content = ?2 AND source = 'agent' AND change_summary LIKE '跨设备冲突副本%')",
-                        params![art_id, remote_content],
-                        |r| r.get(0),
-                    )?;
-                    if !already_synced {
-                        repo::artifact::create_branch(
-                            conn,
-                            data_dir,
-                            &conv_id,
-                            art_id,
-                            &base_vid,
-                            Some("跨设备冲突副本（保留双版）"),
-                            remote_content,
-                            None,
-                            "agent",
-                        )?;
-                        applied += 1;
-                    }
-                }
-            } else {
-                // Unknown remote artifact: materialize a new artifact in a project conversation.
-                let title = val.get("title").and_then(|v| v.as_str()).unwrap_or("同步作品");
-                let artifact_type: ArtifactType = val
-                    .get("type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("markdown")
-                    .parse()
-                    .unwrap_or(ArtifactType::Markdown);
-                let conv_id: Option<String> = if !project_id.is_empty() {
-                    let project_exists: bool = conn.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
-                        [project_id],
-                        |r| r.get(0),
-                    )?;
-                    if project_exists {
-                        let existing_conv: Option<String> = conn
-                            .query_row(
-                                "SELECT id FROM conversations WHERE project_id = ?1 AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 1",
-                                [project_id],
-                                |r| r.get(0),
-                            )
-                            .optional()?;
-                        if let Some(cid) = existing_conv {
-                            Some(cid)
-                        } else {
-                            let c = repo::conversation::create(conn, "跨设备同步导入")?;
-                            conn.execute(
-                                "UPDATE conversations SET project_id = ?1 WHERE id = ?2",
-                                params![project_id, c.id],
-                            )?;
-                            Some(c.id)
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                if let Some(cid) = conv_id {
-                    repo::artifact::create(
+                    // Preserve BOTH local and remote content as a conflict branch (never overwrite).
+                    let branch = repo::artifact::create_branch(
                         conn,
                         data_dir,
-                        &cid,
-                        artifact_type,
-                        title,
-                        remote_content,
+                        &conv_id,
+                        &local_art_id,
+                        &base_vid,
+                        Some("跨设备冲突副本（保留双版）"),
+                        &remote_content,
                         None,
                         "agent",
-                        None,
-                        None,
-                        None,
-                        None,
+                    )?;
+                    sync_remote_record(
+                        conn,
+                        project_id,
+                        art_id,
+                        remote_version_id,
+                        &branch.id,
+                        &branch.version_id,
+                        now,
                     )?;
                     applied += 1;
+                } else {
+                    sync_remote_record(
+                        conn,
+                        project_id,
+                        art_id,
+                        remote_version_id,
+                        &local_art_id,
+                        &base_vid,
+                        now,
+                    )?;
                 }
             }
+            continue;
+        }
+
+        // Unknown remote artifact: materialize a new artifact in a project conversation.
+        let title = val.get("title").and_then(|v| v.as_str()).unwrap_or("同步作品");
+        let artifact_type: ArtifactType = val
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("markdown")
+            .parse()
+            .unwrap_or(ArtifactType::Markdown);
+        let conv_id: Option<String> = if !project_id.is_empty() {
+            let project_exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
+                [project_id],
+                |r| r.get(0),
+            )?;
+            if project_exists {
+                let existing_conv: Option<String> = conn
+                    .query_row(
+                        "SELECT id FROM conversations WHERE project_id = ?1 AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 1",
+                        [project_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(cid) = existing_conv {
+                    Some(cid)
+                } else {
+                    let c = repo::conversation::create(conn, "跨设备同步导入")?;
+                    conn.execute(
+                        "UPDATE conversations SET project_id = ?1 WHERE id = ?2",
+                        params![project_id, c.id],
+                    )?;
+                    Some(c.id)
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(cid) = conv_id {
+            let created = repo::artifact::create(
+                conn,
+                data_dir,
+                &cid,
+                artifact_type,
+                title,
+                &remote_content,
+                None,
+                "agent",
+                None,
+                None,
+                None,
+                None,
+            )?;
+            sync_remote_record(
+                conn,
+                project_id,
+                art_id,
+                remote_version_id,
+                &created.id,
+                &created.version_id,
+                now,
+            )?;
+            applied += 1;
         }
     }
     Ok(applied)
@@ -949,13 +1283,29 @@ pub fn apply_pulled_sync_objects(
 
 #[tauri::command]
 pub fn sync_disable_and_revoke(state: State<'_, AppState>) -> AppResult<SyncConfig> {
+    // Cancel every in-flight sync HTTP exchange before clearing credentials/cursors.
+    if let Ok(mut inflight) = state.inflight.lock() {
+        let keys: Vec<String> = inflight
+            .keys()
+            .filter(|k| k.starts_with("sync:"))
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(token) = inflight.remove(&key) {
+                token.cancel();
+            }
+        }
+    }
     let conn = lock_db(&state)?;
     repo::settings::set(&conn, KEY_SYNC_ENABLED, "false")?;
     repo::settings::set(&conn, KEY_SYNC_ENDPOINT, "")?;
     repo::settings::set(&conn, KEY_SYNC_DEVICE_ID, "")?;
     conn.execute("UPDATE sync_projects SET enabled = 0", [])?;
     conn.execute("DELETE FROM sync_cursors", [])?;
-    let _ = state.creds.delete(CRED_SYNC_KEY);
+    // Propagate credential deletion failures: revocation must not silently leave the key behind.
+    if state.creds.get(CRED_SYNC_KEY)?.is_some() {
+        state.creds.delete(CRED_SYNC_KEY)?;
+    }
     let mut cfg = load_sync_config(&conn)?;
     cfg.endpoint = None;
     cfg.paired_device_id = None;
@@ -1186,7 +1536,7 @@ mod f08 {
             params![proj.id, conv.id],
         )
         .unwrap();
-        let _art = repo::artifact::create(
+        let art = repo::artifact::create(
             &conn,
             &dir,
             &conv.id,
@@ -1201,7 +1551,12 @@ mod f08 {
             None,
         )
         .unwrap();
-
+        conn.execute(
+            "INSERT OR REPLACE INTO sync_projects (project_id, enabled, selected_versions_json, include_assets, include_board, updated_at)
+             VALUES (?1, 1, ?2, 0, 0, 1)",
+            params![proj.id, serde_json::to_string(&vec![art.version_id.clone()]).unwrap()],
+        )
+        .unwrap();
         // 1. Strict offline -> blocked BEFORE HTTP call (0 hits!)
         crate::repo::settings::set_strict_offline(&conn, true).unwrap();
         assert!(crate::runtime::ensure_outbound_allowed(&conn, &ep, "sync", None, None).is_err());
@@ -1403,6 +1758,60 @@ mod f08 {
             .unwrap();
         assert_eq!(materialized.0, "远程新作品");
         assert_eq!(materialized.1, "# materialized from sync");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod q02r4_f08_extra_tests {
+    use super::*;
+    use crate::repo::test_conn;
+
+    #[test]
+    fn endpoint_accepts_ipv6_loopback_and_rejects_userinfo_and_public_http() {
+        assert!(validate_sync_endpoint("http://[::1]:8080").is_ok());
+        assert!(validate_sync_endpoint("http://127.0.0.1:9").is_ok());
+        assert!(validate_sync_endpoint("https://sync.example.com/v1").is_ok());
+        assert!(validate_sync_endpoint("http://localhost.evil.com").is_err());
+        assert!(validate_sync_endpoint("http://127.0.0.1@evil.com").is_err());
+        assert!(validate_sync_endpoint("http://[::1]@evil.com").is_err());
+        assert!(validate_sync_endpoint("https://user:pass@sync.example.com").is_err());
+        assert!(validate_sync_endpoint("https://sync.example.com/#frag").is_err());
+    }
+
+    #[test]
+    fn pulled_blob_missing_or_mismatched_sha_is_rejected_and_artifact_idempotent() {
+        use base64::Engine as _;
+        use sha2::Digest as _;
+        let conn = test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-f08-blob-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let proj = crate::projects::repo::create(&conn, "BlobProj", None, None).unwrap();
+        let key = [7u8; 32];
+        let sha = format!("{:x}", sha2::Sha256::digest(b"asset-bytes"));
+        let bad_sha = format!("{:x}", sha2::Sha256::digest(b"other-bytes"));
+        let missing_blob = json!({ "projectId": proj.id, "kind": "asset", "sha256": sha.clone(), "originalName": "a.bin", "mime": "application/octet-stream" });
+        let missing_cipher = encrypt_sync_envelope(&key, &serde_json::to_vec(&missing_blob).unwrap()).unwrap();
+        let missing_obj = vec![json!({ "ciphertextBase64": base64::engine::general_purpose::STANDARD.encode(&missing_cipher) })];
+        assert!(apply_pulled_sync_objects(&conn, &dir, &key, &missing_obj).is_err());
+        let tampered = json!({ "projectId": proj.id, "kind": "asset", "sha256": sha.clone(), "originalName": "a.bin", "mime": "application/octet-stream", "dataBase64": base64::engine::general_purpose::STANDARD.encode(b"wrong-bytes") });
+        assert_ne!(sha, bad_sha);
+        let tampered_cipher = encrypt_sync_envelope(&key, &serde_json::to_vec(&tampered).unwrap()).unwrap();
+        let tampered_obj = vec![json!({ "ciphertextBase64": base64::engine::general_purpose::STANDARD.encode(&tampered_cipher) })];
+        assert!(apply_pulled_sync_objects(&conn, &dir, &key, &tampered_obj).is_err());
+        let good = json!({ "projectId": proj.id, "kind": "asset", "sha256": sha.clone(), "originalName": "a.bin", "mime": "application/octet-stream", "dataBase64": base64::engine::general_purpose::STANDARD.encode(b"asset-bytes") });
+        let good_cipher = encrypt_sync_envelope(&key, &serde_json::to_vec(&good).unwrap()).unwrap();
+        let good_obj = vec![json!({ "ciphertextBase64": base64::engine::general_purpose::STANDARD.encode(&good_cipher) })];
+        assert_eq!(apply_pulled_sync_objects(&conn, &dir, &key, &good_obj).unwrap(), 1);
+
+        let art = json!({ "projectId": proj.id, "artifactId": "remote-art-idem", "versionId": "rv1", "type": "markdown", "title": "Once", "content": "# once" });
+        let art_cipher = encrypt_sync_envelope(&key, &serde_json::to_vec(&art).unwrap()).unwrap();
+        let art_obj = vec![json!({ "ciphertextBase64": base64::engine::general_purpose::STANDARD.encode(&art_cipher) })];
+        assert_eq!(apply_pulled_sync_objects(&conn, &dir, &key, &art_obj).unwrap(), 1);
+        // Replaying the same remote artifact/version must not create a duplicate artifact.
+        assert_eq!(apply_pulled_sync_objects(&conn, &dir, &key, &art_obj).unwrap(), 0);
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM artifacts WHERE title = 'Once'", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

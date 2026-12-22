@@ -356,6 +356,28 @@ pub fn verify_overlay_message_nonce(nonce: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Finds the `>` terminating the tag starting at/after `from`, ignoring `>` inside quoted
+/// attribute values (so `<p title="a>b" onmouseover="x">` is parsed as one real tag).
+fn find_tag_close(source: &str, from: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let mut i = from;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 fn slice_fingerprint(slice: &str) -> String {
     format!("{:x}", Sha256::digest(slice.as_bytes()))
 }
@@ -378,9 +400,9 @@ pub fn inspect_isolated_source_tree(source: &str, is_svg: bool) -> Vec<IsolatedN
             pos = start + 2;
             continue;
         }
-        let Some(end_rel) = source[start..].find('>') else { break };
-        let tag_end = start + end_rel + 1;
-        let header = &source[start + 1..tag_end - 1];
+        let Some(open_end) = find_tag_close(source, start + 1) else { break };
+        let tag_end = open_end + 1;
+        let header = &source[start + 1..open_end];
         let tag_name = header
             .split(|c: char| c.is_whitespace() || c == '/')
             .next()
@@ -410,8 +432,9 @@ pub fn inspect_isolated_source_tree(source: &str, is_svg: bool) -> Vec<IsolatedN
         };
         let slice = &source[start..full_end];
         let dynamic_readonly = tag_name == "script"
+            || tag_name == "style"
             || slice.to_ascii_lowercase().contains("data-dynamic")
-            || slice.to_ascii_lowercase().contains("onclick=");
+            || tag_header_has_event_handler(slice);
         let id_attr = extract_attr(header, "id");
         let text_preview = slice.chars().take(60).collect();
         let is_script_like = tag_name == "script" || tag_name == "style";
@@ -433,43 +456,50 @@ pub fn inspect_isolated_source_tree(source: &str, is_svg: bool) -> Vec<IsolatedN
 }
 
 fn find_matching_close_tag(lower: &str, tag_name: &str, mut cursor: usize) -> Option<usize> {
-    let open_prefix = format!("<{tag_name}");
-    let close_tag = format!("</{tag_name}>");
     let mut depth = 1usize;
-    while cursor < lower.len() {
-        let next_open = lower[cursor..].find(&open_prefix).map(|i| cursor + i);
-        let next_close = lower[cursor..].find(&close_tag).map(|i| cursor + i);
-        match (next_open, next_close) {
-            (_, None) => return None,
-            (Some(o), Some(c)) if o < c => {
-                // Verify open tag boundary (whitespace, '>', or '/')
-                let after_name = o + open_prefix.len();
-                let boundary_ok = lower
-                    .as_bytes()
-                    .get(after_name)
-                    .map(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/'))
-                    .unwrap_or(false);
-                if boundary_ok {
-                    if let Some(gt_rel) = lower[o..].find('>') {
-                        let self_closing = lower[o..o + gt_rel].trim_end().ends_with('/');
-                        if !self_closing {
-                            depth += 1;
-                        }
-                        cursor = o + gt_rel + 1;
-                        continue;
-                    }
-                }
-                cursor = after_name;
-            }
-            (_, Some(c)) => {
-                depth -= 1;
-                let end = c + close_tag.len();
-                if depth == 0 {
-                    return Some(end);
-                }
-                cursor = end;
-            }
+    let bytes = lower.as_bytes();
+    while cursor < bytes.len() {
+        let Some(rel) = lower[cursor..].find('<') else {
+            return None;
+        };
+        let start = cursor + rel;
+        if lower[start..].starts_with("<!--") {
+            let end = lower[start + 4..].find("-->")?;
+            cursor = start + 4 + end + 3;
+            continue;
         }
+        if lower[start..].starts_with("<!") || lower[start..].starts_with("<?") {
+            let Some(gt) = find_tag_close(lower, start + 2) else {
+                return None;
+            };
+            cursor = gt + 1;
+            continue;
+        }
+        let closing = lower[start..].starts_with("</");
+        let Some(gt) = find_tag_close(lower, start + if closing { 2 } else { 1 }) else {
+            cursor = start + 1;
+            continue;
+        };
+        if closing {
+            let name = lower[start + 2..gt].trim();
+            if name.eq_ignore_ascii_case(tag_name) {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(gt + 1);
+                }
+            }
+            cursor = gt + 1;
+            continue;
+        }
+        let header = &lower[start + 1..gt];
+        let name = header
+            .split(|c: char| c.is_whitespace() || c == '/')
+            .next()
+            .unwrap_or("");
+        if name.eq_ignore_ascii_case(tag_name) && !header.trim_end().ends_with('/') {
+            depth += 1;
+        }
+        cursor = gt + 1;
     }
     None
 }
@@ -510,7 +540,7 @@ fn is_safe_attr_name(attr_name: &str) -> bool {
 }
 
 fn tag_header_has_event_handler(tag_slice: &str) -> bool {
-    let Some(open_end) = tag_slice.find('>') else {
+    let Some(open_end) = find_tag_close(tag_slice, 0) else {
         return false;
     };
     let header = &tag_slice[..open_end];
@@ -545,14 +575,18 @@ fn tag_header_has_event_handler(tag_slice: &str) -> bool {
             continue;
         }
         let name = &header[start..i];
+        let lower = name.to_ascii_lowercase();
+        if lower.len() > 2 && lower.starts_with("on") {
+            return true;
+        }
         let mut j = i;
         while j < bytes.len() && bytes[j].is_ascii_whitespace() {
             j += 1;
         }
         if j < bytes.len() && bytes[j] == b'=' {
-            let lower = name.to_ascii_lowercase();
-            if lower.len() > 2 && lower.starts_with("on") {
-                return true;
+            if i == start {
+                i += 1;
+                continue;
             }
             j += 1;
             while j < bytes.len() && bytes[j].is_ascii_whitespace() {
@@ -579,7 +613,7 @@ fn tag_header_has_event_handler(tag_slice: &str) -> bool {
 /// Inserts or replaces a single attribute in the opening tag of an isolated source node,
 /// so repeated `setAttr` edits keep valid XML/HTML without duplicate attributes (C04).
 fn upsert_tag_attribute(tag_slice: &str, attr_name: &str, safe_val: &str) -> Option<String> {
-    let open_end = tag_slice.find('>')?;
+    let open_end = find_tag_close(tag_slice, 0)?;
     let trimmed_header_len = tag_slice[..open_end].trim_end().len();
     let self_closing = tag_slice[..open_end].trim_end().ends_with('/');
     let insert_at = if self_closing {
@@ -714,7 +748,7 @@ pub fn apply_isolated_source_edits(
                     .replace('&', "&amp;")
                     .replace('<', "&lt;")
                     .replace('>', "&gt;");
-                if let (Some(open_end), Some(close_start)) = (edited.find('>'), edited.rfind("</")) {
+                if let (Some(open_end), Some(close_start)) = (find_tag_close(&edited, 0), edited.rfind("</")) {
                     if open_end < close_start {
                         edited = format!(
                             "{}{}{}",
@@ -748,14 +782,13 @@ pub fn apply_isolated_source_edits(
                 {
                     return Err(AppError::invalid("禁止在属性中使用不安全的脚本或外联表达式"));
                 }
-                if let Some(gt) = edited.find('>') {
+                if find_tag_close(&edited, 0).is_some() {
                     let safe_val = val
                         .replace('&', "&amp;")
                         .replace('"', "&quot;")
                         .replace('\'', "&#39;")
                         .replace('<', "&lt;")
                         .replace('>', "&gt;");
-                    let _ = gt;
                     match upsert_tag_attribute(&edited, attr_name, &safe_val) {
                         Some(next) => edited = next,
                         None => {
@@ -1259,5 +1292,105 @@ mod c04 {
             }],
         )
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod q02r4_c04_parser_tests {
+    use super::*;
+    use crate::contract::IsolatedEditOp;
+
+    #[test]
+    fn quoted_gt_attributes_and_late_event_handlers_are_parsed_safely() {
+        let malicious = r#"<p title="a>b" onmouseover="steal()">hello</p>"#;
+        let nodes = inspect_isolated_source_tree(malicious, false);
+        assert_eq!(nodes.len(), 1);
+        assert!(nodes[0].dynamic_readonly, "late on* after quoted > must be marked read-only");
+        let safe = r#"<p title="a>b">hello</p>"#;
+        let safe_nodes = inspect_isolated_source_tree(safe, false);
+        assert_eq!(safe_nodes.len(), 1);
+        assert!(!safe_nodes[0].dynamic_readonly);
+        let edited = apply_isolated_source_edits(
+            safe,
+            false,
+            &safe_nodes[0].source_range,
+            &safe_nodes[0].node_fingerprint,
+            &[IsolatedEditOp { op: "setText".into(), text: Some("new".into()), attr_name: None, attr_value: None }],
+        )
+        .unwrap();
+        assert_eq!(edited, r#"<p title="a>b">new</p>"#);
+        let attr_edit = apply_isolated_source_edits(
+            r#"<p title="a>b">x</p>"#,
+            false,
+            &safe_nodes[0].source_range,
+            &safe_nodes[0].node_fingerprint,
+            &[IsolatedEditOp { op: "setAttr".into(), text: None, attr_name: Some("class".into()), attr_value: Some("ok".into()) }],
+        );
+        assert!(attr_edit.is_err(), "fingerprint mismatch protects against stale range");
+        let malicious_edit = apply_isolated_source_edits(
+            malicious,
+            false,
+            &nodes[0].source_range,
+            &nodes[0].node_fingerprint,
+            &[IsolatedEditOp { op: "setText".into(), text: Some("x".into()), attr_name: None, attr_value: None }],
+        );
+        assert!(malicious_edit.is_err(), "on* event handler nodes remain read-only");
+        let mut attr_nodes = inspect_isolated_source_tree(r#"<p title="a>b">x</p>"#, false);
+        let attr_ok = apply_isolated_source_edits(
+            r#"<p title="a>b">x</p>"#,
+            false,
+            &attr_nodes[0].source_range,
+            &attr_nodes[0].node_fingerprint.clone(),
+            &[IsolatedEditOp { op: "setAttr".into(), text: None, attr_name: Some("class".into()), attr_value: Some("ok".into()) }],
+        )
+        .unwrap();
+        assert!(attr_ok.contains(r#"title="a>b""#), "quoted > attribute is preserved: {attr_ok}");
+        assert!(attr_ok.contains(r#"class="ok""#));
+        attr_nodes.clear();
+    }
+}
+#[cfg(test)]
+mod q02r4_c04_quoted_gt {
+    use super::*;
+    use crate::contract::IsolatedEditOp;
+
+    #[test]
+    fn quoted_gt_is_not_tag_end_and_late_event_attr_is_readonly() {
+        let safe = r#"<p title="a>b">hello</p>"#;
+        let nodes = inspect_isolated_source_tree(safe, false);
+        assert_eq!(nodes.len(), 1);
+        let edited = apply_isolated_source_edits(
+            safe,
+            false,
+            &nodes[0].source_range,
+            &nodes[0].node_fingerprint,
+            &[IsolatedEditOp { op: "setText".into(), text: Some("world".into()), attr_name: None, attr_value: None }],
+        )
+        .unwrap();
+        assert_eq!(edited, r#"<p title="a>b">world</p>"#);
+
+        let hostile = r#"<p title="a>b" onmouseover="steal()">hello</p>"#;
+        let hostile_nodes = inspect_isolated_source_tree(hostile, false);
+        assert!(hostile_nodes[0].dynamic_readonly);
+        assert!(apply_isolated_source_edits(
+            hostile,
+            false,
+            &hostile_nodes[0].source_range,
+            &hostile_nodes[0].node_fingerprint,
+            &[IsolatedEditOp { op: "setText".into(), text: Some("x".into()), attr_name: None, attr_value: None }],
+        )
+        .is_err());
+
+        let mut inserted = apply_isolated_source_edits(
+            r#"<p title="a>b">hello</p>"#,
+            false,
+            &nodes[0].source_range,
+            &nodes[0].node_fingerprint,
+            &[IsolatedEditOp { op: "setAttr".into(), text: None, attr_name: Some("class".into()), attr_value: Some("ok".into()) }],
+        )
+        .unwrap();
+        assert!(inserted.contains(r#"title="a>b""#), "quoted > preserved: {inserted}");
+        assert!(inserted.contains(r#"class="ok""#));
+        inserted.clear();
     }
 }

@@ -251,90 +251,107 @@ fn append_dependency_provenance(
     target_id: &str,
     source_id: &str,
     to_version: &str,
-) -> AppResult<()> {
+    created_files: &mut Vec<std::path::PathBuf>,
+) -> AppResult<String> {
     let doc = repo::artifact::read(conn, data_dir, target_id, None)?;
     let marker = format!("dependency-update:{}@{}", source_id, to_version);
-    match doc.r#type {
+    let updated_doc = match doc.r#type {
         crate::contract::ArtifactType::Markdown => {
             if doc.content.contains(&marker) {
-                return Ok(());
+                return Ok(doc.version_id);
             }
             let next = format!("{}\n\n<!-- {marker} -->\n", doc.content);
-            repo::artifact::update(
+            repo::artifact::update_with_options_in_tx(
                 conn,
                 data_dir,
                 target_id,
                 &doc.version_id,
                 &next,
+                None,
                 "agent",
                 None,
                 None,
                 None,
                 None,
-            )?;
+                None,
+                None,
+                created_files,
+            )?
         }
         crate::contract::ArtifactType::Html => {
             if doc.content.contains(&marker) {
-                return Ok(());
+                return Ok(doc.version_id);
             }
             let next = format!("{}\n<!-- {marker} -->\n", doc.content);
-            repo::artifact::update(
+            repo::artifact::update_with_options_in_tx(
                 conn,
                 data_dir,
                 target_id,
                 &doc.version_id,
                 &next,
+                None,
                 "agent",
                 None,
                 None,
                 None,
                 None,
-            )?;
+                None,
+                None,
+                created_files,
+            )?
         }
         crate::contract::ArtifactType::Code => {
             if doc.content.contains(&marker) {
-                return Ok(());
+                return Ok(doc.version_id);
             }
             let next = format!("{}\n// {marker}\n", doc.content);
-            repo::artifact::update(
+            repo::artifact::update_with_options_in_tx(
                 conn,
                 data_dir,
                 target_id,
                 &doc.version_id,
                 &next,
+                None,
                 "agent",
                 None,
                 None,
                 None,
                 None,
-            )?;
+                None,
+                None,
+                created_files,
+            )?
         }
         crate::contract::ArtifactType::Svg => {
             if doc.content.contains(&marker) {
-                return Ok(());
+                return Ok(doc.version_id);
             }
             let next = doc
                 .content
                 .replacen("</svg>", &format!("<!-- {marker} --></svg>"), 1);
-            repo::artifact::update(
+            repo::artifact::update_with_options_in_tx(
                 conn,
                 data_dir,
                 target_id,
                 &doc.version_id,
                 &next,
+                None,
                 "agent",
                 None,
                 None,
                 None,
                 None,
-            )?;
+                None,
+                None,
+                created_files,
+            )?
         }
         crate::contract::ArtifactType::Chart
         | crate::contract::ArtifactType::Composition
         | crate::contract::ArtifactType::Custom(_) => {
             // Strict specs reject unknown keys; create a new version via a bounded title suffix.
             if doc.title.contains("（依赖更新）") {
-                return Ok(());
+                return Ok(doc.version_id);
             }
             let next_title: String = format!(
                 "{}（依赖更新 {}@{})",
@@ -345,7 +362,7 @@ fn append_dependency_provenance(
             .chars()
             .take(250)
             .collect();
-            repo::artifact::update_with_options(
+            repo::artifact::update_with_options_in_tx(
                 conn,
                 data_dir,
                 target_id,
@@ -359,7 +376,8 @@ fn append_dependency_provenance(
                 None,
                 None,
                 None,
-            )?;
+                created_files,
+            )?
         }
         _ => {
             let mut val: Value = serde_json::from_str(&doc.content).unwrap_or(Value::Null);
@@ -369,36 +387,50 @@ fn append_dependency_provenance(
                     json!(format!("{source_id}@{to_version}")),
                 );
                 let next = serde_json::to_string_pretty(&val)?;
-                repo::artifact::update(
+                repo::artifact::update_with_options_in_tx(
                     conn,
                     data_dir,
                     target_id,
                     &doc.version_id,
                     &next,
+                    None,
                     "agent",
                     None,
                     None,
                     None,
                     None,
-                )?;
+                    None,
+                    None,
+                    created_files,
+                )?
             } else {
                 let next = format!("{}\n\n<!-- {marker} -->\n", doc.content);
-                repo::artifact::update(
+                repo::artifact::update_with_options_in_tx(
                     conn,
                     data_dir,
                     target_id,
                     &doc.version_id,
                     &next,
+                    None,
                     "agent",
                     None,
                     None,
                     None,
                     None,
-                )?;
+                    None,
+                    None,
+                    created_files,
+                )?
             }
         }
+    };
+    Ok(updated_doc.version_id)
+}
+
+fn cleanup_created_artifact_files(paths: &[std::path::PathBuf]) {
+    for path in paths {
+        let _ = std::fs::remove_file(path);
     }
-    Ok(())
 }
 
 pub fn update_selected_dependencies_inner(
@@ -406,6 +438,27 @@ pub fn update_selected_dependencies_inner(
     data_dir: &Path,
     input: &DependencyUpdateInput,
 ) -> AppResult<DependencyUpdateResult> {
+    // Verify the requested target version is a real version belonging to the source artifact.
+    let to_owner: Option<String> = conn
+        .query_row(
+            "SELECT artifact_id FROM artifact_versions WHERE id = ?1",
+            [&input.to_version],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match to_owner.as_deref() {
+        Some(owner) if owner == input.artifact_id => {}
+        Some(_) => {
+            return Err(AppError::invalid(
+                "目标版本不属于指定源作品，已拒绝更新依赖",
+            ))
+        }
+        None => {
+            return Err(AppError::invalid(
+                "目标版本不存在，请先保存源作品的真实版本后再更新依赖",
+            ))
+        }
+    }
     let impact = analyze_dependency_impact_inner(
         conn,
         &input.artifact_id,
@@ -414,91 +467,118 @@ pub fn update_selected_dependencies_inner(
     )?;
     let selected: HashSet<&str> = input.update_set.iter().map(|s| s.as_str()).collect();
     let affected_set: HashSet<String> = impact.affected_ids.iter().cloned().collect();
-    let mut updated_ids = Vec::new();
-    let mut stale_ids = Vec::new();
-    let mut preserved_old_pointers = Vec::new();
+    let tx = conn.unchecked_transaction()?;
+    let mut created_files: Vec<std::path::PathBuf> = Vec::new();
+    let result = (|| -> AppResult<DependencyUpdateResult> {
+        let mut updated_ids = Vec::new();
+        let mut stale_ids = Vec::new();
+        let mut preserved_old_pointers = Vec::new();
+        // Track the actual newly-created version for each updated upstream node so
+        // multi-hop edges pin to their immediate upstream's new version.
+        let mut new_versions: HashMap<String, String> = HashMap::new();
+        new_versions.insert(input.artifact_id.clone(), input.to_version.clone());
 
-    for target_id in &impact.affected_ids {
-        if !selected.contains(target_id.as_str()) {
-            // Mark every incoming edge of the unselected affected node stale (diamond-safe).
-            conn.execute(
-                "UPDATE artifact_dependencies SET stale = 1 WHERE target_artifact_id = ?1",
-                [target_id],
-            )?;
-            stale_ids.push(target_id.clone());
-            continue;
-        }
-        // Validate the target artifact exists in an active (non-trashed) conversation and has a valid current version.
-        let target_ok: bool = conn
-            .query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM artifacts a
-                    JOIN conversations c ON c.id = a.conversation_id
-                    WHERE a.id = ?1 AND a.current_version_id IS NOT NULL AND c.deleted_at IS NULL
-                )",
-                [target_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(false);
-        if !target_ok {
-            // Target artifact missing or unwriteable: preserve old pinned_version_id and mark stale.
-            conn.execute(
-                "UPDATE artifact_dependencies SET stale = 1 WHERE target_artifact_id = ?1",
-                [target_id],
-            )?;
-            preserved_old_pointers.push(target_id.clone());
-            continue;
-        }
-        // Update every incoming edge from the affected ancestor set (covers diamond B->D and C->D).
-        let mut stmt = conn.prepare(
-            "SELECT id, source_artifact_id FROM artifact_dependencies WHERE target_artifact_id = ?1",
-        )?;
-        let incoming: Vec<(String, String)> = stmt
-            .query_map([target_id], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        let mut matched_edges = 0usize;
-        for (edge_id, src) in &incoming {
-            if src == &input.artifact_id || affected_set.contains(src.as_str()) {
-                conn.execute(
-                    "UPDATE artifact_dependencies SET pinned_version_id = ?1, stale = 0 WHERE id = ?2",
-                    params![input.to_version, edge_id],
+        for target_id in &impact.affected_ids {
+            if !selected.contains(target_id.as_str()) {
+                // Mark every incoming edge of the unselected affected node stale (diamond-safe).
+                tx.execute(
+                    "UPDATE artifact_dependencies SET stale = 1 WHERE target_artifact_id = ?1",
+                    [target_id],
                 )?;
-                matched_edges += 1;
+                stale_ids.push(target_id.clone());
+                continue;
             }
-        }
-        if matched_edges == 0 {
-            // Still update any incoming direct edge if the graph shape differs.
-            let n = conn.execute(
-                "UPDATE artifact_dependencies SET pinned_version_id = ?1, stale = 0
-                 WHERE source_artifact_id = ?2 AND target_artifact_id = ?3",
-                params![input.to_version, &input.artifact_id, target_id],
+            // Validate the target artifact exists in an active (non-trashed) conversation and has a valid current version.
+            let target_ok: bool = tx
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM artifacts a
+                        JOIN conversations c ON c.id = a.conversation_id
+                        WHERE a.id = ?1 AND a.current_version_id IS NOT NULL AND c.deleted_at IS NULL
+                    )",
+                    [target_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if !target_ok {
+                // Target artifact missing or unwriteable: preserve old pinned_version_id and mark stale.
+                tx.execute(
+                    "UPDATE artifact_dependencies SET stale = 1 WHERE target_artifact_id = ?1",
+                    [target_id],
+                )?;
+                preserved_old_pointers.push(target_id.clone());
+                continue;
+            }
+            // Determine incoming edges from the affected ancestor set (covers diamond B->D and C->D).
+            let mut stmt = tx.prepare(
+                "SELECT id, source_artifact_id FROM artifact_dependencies WHERE target_artifact_id = ?1",
             )?;
-            matched_edges += n;
-        }
-        if matched_edges == 0 {
-            conn.execute(
-                "UPDATE artifact_dependencies SET stale = 1 WHERE target_artifact_id = ?1",
-                [target_id],
+            let incoming: Vec<(String, String)> = stmt
+                .query_map([target_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            drop(stmt);
+            let matched_edges: Vec<(String, String)> = incoming
+                .into_iter()
+                .filter(|(_, src)| {
+                    src == &input.artifact_id || affected_set.contains(src.as_str())
+                })
+                .collect();
+            if matched_edges.is_empty() {
+                tx.execute(
+                    "UPDATE artifact_dependencies SET stale = 1 WHERE target_artifact_id = ?1",
+                    [target_id],
+                )?;
+                preserved_old_pointers.push(target_id.clone());
+                continue;
+            }
+            // Write the new downstream version first (inside the same transaction) and record its real ID.
+            let new_version_id = append_dependency_provenance(
+                &tx,
+                data_dir,
+                target_id,
+                &input.artifact_id,
+                &input.to_version,
+                &mut created_files,
             )?;
-            preserved_old_pointers.push(target_id.clone());
-            continue;
+            new_versions.insert(target_id.clone(), new_version_id);
+            for (edge_id, src) in &matched_edges {
+                if let Some(pinned) = new_versions.get(src) {
+                    tx.execute(
+                        "UPDATE artifact_dependencies SET pinned_version_id = ?1, stale = 0 WHERE id = ?2",
+                        params![pinned, edge_id],
+                    )?;
+                } else {
+                    // Upstream was affected but not updated in this run: keep its old pinned pointer and mark stale.
+                    tx.execute(
+                        "UPDATE artifact_dependencies SET stale = 1 WHERE id = ?1",
+                        [edge_id],
+                    )?;
+                }
+            }
+            updated_ids.push(target_id.clone());
         }
-        // Drive the real downstream version update (new versioned content with provenance).
-        append_dependency_provenance(
-            conn,
-            data_dir,
-            target_id,
-            &input.artifact_id,
-            &input.to_version,
-        )?;
-        updated_ids.push(target_id.clone());
-    }
 
-    Ok(DependencyUpdateResult {
-        updated_ids,
-        stale_ids,
-        preserved_old_pointers,
-    })
+        Ok(DependencyUpdateResult {
+            updated_ids,
+            stale_ids,
+            preserved_old_pointers,
+        })
+    })();
+
+    match result {
+        Ok(res) => match tx.commit() {
+            Ok(()) => Ok(res),
+            Err(err) => {
+                cleanup_created_artifact_files(&created_files);
+                Err(err.into())
+            }
+        },
+        Err(err) => {
+            drop(tx);
+            cleanup_created_artifact_files(&created_files);
+            Err(err)
+        }
+    }
 }
 
 #[tauri::command]
@@ -646,9 +726,56 @@ fn resolve_workflow_conversation(conn: &Connection, input_refs: &[String], param
     None
 }
 
+fn create_workflow_artifact_in_tx(
+    conn: &Connection,
+    conversation_id: &str,
+    title_raw: &str,
+    content: &str,
+) -> AppResult<(String, String)> {
+    use sha2::Digest as _;
+    let title = title_raw.trim();
+    if title.is_empty() {
+        return Err(AppError::invalid("artifact title must not be empty"));
+    }
+    if title.chars().count() > 256 {
+        return Err(AppError::invalid("artifact title exceeds 256 characters"));
+    }
+    if content.len() > 2 * 1024 * 1024 {
+        return Err(AppError::invalid("artifact content exceeds 2 MiB"));
+    }
+    repo::conversation::get(conn, conversation_id)?;
+    let artifact_id = repo::new_id();
+    let version_id = repo::new_id();
+    let now = repo::now_ms();
+    let sha256 = format!("{:x}", sha2::Sha256::digest(content.as_bytes()));
+    conn.execute(
+        "INSERT INTO artifacts (id, conversation_id, type, title, current_version_id, created_at, updated_at)
+         VALUES (?1, ?2, 'markdown', ?3, NULL, ?4, ?4)",
+        params![artifact_id, conversation_id, title, now],
+    )?;
+    conn.execute(
+        "INSERT INTO artifact_versions
+         (id, artifact_id, parent_id, source, message_id, language, content, file_path, sha256, created_at, title, change_summary, milestone)
+         VALUES (?1, ?2, NULL, 'agent', NULL, NULL, ?3, NULL, ?4, ?5, ?6, ?7, 0)",
+        params![
+            version_id,
+            artifact_id,
+            content,
+            sha256,
+            now,
+            title,
+            "参数化工作流执行",
+        ],
+    )?;
+    conn.execute(
+        "UPDATE artifacts SET current_version_id = ?1 WHERE id = ?2",
+        params![version_id, artifact_id],
+    )?;
+    Ok((artifact_id, version_id))
+}
+
 fn execute_workflow_step(
     conn: &Connection,
-    data_dir: &Path,
     conversation_id: &str,
     step: &WorkflowStepDef,
     resolved_prompt: &str,
@@ -671,21 +798,9 @@ fn execute_workflow_step(
                 "# {resolved_prompt}\n\n- 工作流步骤：{}（{}）\n- 参数：`{}`\n- 上游产物：{}\n\n本作品由参数化工作流真实执行并版本化保存，可追溯到运行记录与检查点。\n",
                 step.id, step.title, params_json, upstream
             );
-            let doc = repo::artifact::create(
-                conn,
-                data_dir,
-                conversation_id,
-                crate::contract::ArtifactType::Markdown,
-                &title,
-                &content,
-                None,
-                "agent",
-                None,
-                None,
-                None,
-                None,
-            )?;
-            Ok((Some(doc.id), Some(doc.version_id)))
+            let (artifact_id, version_id) =
+                create_workflow_artifact_in_tx(conn, conversation_id, &title, &content)?;
+            Ok((Some(artifact_id), Some(version_id)))
         }
         other => Err(AppError::invalid(format!(
             "工作流步骤引用了未受支持或未授权的工具：{other}"
@@ -693,9 +808,90 @@ fn execute_workflow_step(
     }
 }
 
+/// Server-side authorization: verifies the workflow's tools against persisted runtime
+/// preferences/conversation policy instead of trusting the client boolean alone.
+/// The explicit per-call consent boolean is required fresh on every start/resume invocation
+/// and is never persisted as a standing grant.
+fn authorize_workflow_execution(
+    conn: &Connection,
+    steps: &[WorkflowStepDef],
+    target_conv_id: Option<&str>,
+    tool_authorized: bool,
+) -> AppResult<()> {
+    let required_tools: Vec<&str> = steps
+        .iter()
+        .filter_map(|s| {
+            s.tool_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+        })
+        .collect();
+    if required_tools.is_empty() {
+        return Ok(());
+    }
+    if !tool_authorized {
+        return Err(AppError::invalid("每次运行流程都需要重新确认工具授权"));
+    }
+    let conversation_id = target_conv_id.ok_or_else(|| {
+        AppError::invalid("工作流步骤需要可写的目标会话（请传入 conversationId 或 inputRefs）")
+    })?;
+    let conv = repo::conversation::get(conn, conversation_id)?;
+    if conv.deleted_at.is_some() {
+        return Err(AppError::invalid("目标会话位于回收站，无法执行工作流"));
+    }
+    if conv.tool_approval_policy == crate::contract::ToolApprovalPolicy::Deny {
+        return Err(AppError::invalid("目标会话已拒绝工具授权，无法执行工作流"));
+    }
+    let prefs = repo::settings::get_runtime_preferences(conn)?;
+    if !prefs.tools_enabled {
+        return Err(AppError::invalid("工具功能已关闭，无法执行需要工具的工作流"));
+    }
+    for tool in required_tools {
+        let supported = matches!(tool, "artifact.create" | "artifact.write" | "artifact.update");
+        if !supported {
+            return Err(AppError::invalid(format!(
+                "工作流步骤引用了未受支持或未授权的工具：{tool}"
+            )));
+        }
+        let allowed = |name: &str| prefs.allowed_tools.iter().any(|t| t == name);
+        let permitted = match tool {
+            "artifact.create" => prefs.artifact_enabled && allowed("artifact.create"),
+            "artifact.update" => prefs.artifact_enabled && allowed("artifact.update"),
+            "artifact.write" => {
+                prefs.artifact_enabled
+                    && (allowed("artifact.create")
+                        || allowed("artifact.update")
+                        || allowed("artifact.write"))
+            }
+            _ => false,
+        };
+        if !permitted {
+            return Err(AppError::invalid(format!(
+                "工具 {tool} 未获得后端工具策略授权，已拒绝执行工作流"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn workflow_outputs_value(
+    run_id: &str,
+    param_values: &BTreeMap<String, String>,
+    input_refs: &[String],
+    steps: &[Value],
+) -> Value {
+    json!({
+        "runId": run_id,
+        "params": param_values,
+        "inputRefs": input_refs,
+        "steps": steps,
+    })
+}
+
 pub fn workflow_run_start_inner(
     conn: &Connection,
-    data_dir: &Path,
+    _data_dir: &Path,
     input: WorkflowRunInput,
     max_steps_before_checkpoint: Option<usize>,
 ) -> AppResult<WorkflowRunState> {
@@ -726,51 +922,100 @@ pub fn workflow_run_start_inner(
             }
         }
     }
-    let needs_tools = steps
-        .iter()
-        .any(|s| s.tool_name.as_deref().is_some_and(|t| !t.trim().is_empty()));
-    if needs_tools && !input.tool_authorized {
-        return Err(AppError::invalid("每次运行流程都需要重新确认工具授权"));
-    }
     let target_conv_id = resolve_workflow_conversation(conn, &input.input_refs, &input.param_values);
-    if needs_tools && target_conv_id.is_none() {
-        return Err(AppError::invalid(
-            "工作流步骤需要可写的目标会话（请传入 conversationId 或 inputRefs）",
-        ));
-    }
+    authorize_workflow_execution(conn, &steps, target_conv_id.as_deref(), input.tool_authorized)?;
 
     let run_id = repo::new_id();
     let now = repo::now_ms();
     let batch_limit = max_steps_before_checkpoint
         .unwrap_or(steps.len().max(1))
         .clamp(1, steps.len().max(1));
-    let mut completed = Vec::new();
+    let mut completed: Vec<String> = Vec::new();
     let mut step_outputs: Vec<Value> = Vec::new();
+    let initial_outputs = workflow_outputs_value(
+        &run_id,
+        &input.param_values,
+        &input.input_refs,
+        &step_outputs,
+    );
+    conn.execute(
+        "INSERT INTO workflow_runs
+         (run_id, workflow_id, input_refs_json, param_values_json, status, completed_step_ids_json, checkpoint, outputs_json, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, 'running', '[]', NULL, ?5, ?6, ?6)",
+        params![
+            run_id,
+            input.workflow_id,
+            serde_json::to_string(&input.input_refs)?,
+            serde_json::to_string(&input.param_values)?,
+            serde_json::to_string(&initial_outputs)?,
+            now,
+        ],
+    )?;
 
     for step in steps.iter().take(batch_limit) {
         let resolved_prompt = render_workflow_step_prompt(&step.title, &input.param_values, &params_def);
-        let (produced_artifact_id, produced_version_id) = match target_conv_id.as_deref() {
-            Some(cid) => execute_workflow_step(
-                conn,
-                data_dir,
-                cid,
-                step,
-                &resolved_prompt,
-                &input.param_values,
-                &step_outputs,
-            )?,
-            None => (None, None),
+        let step_tx = conn.unchecked_transaction()?;
+        let execution = (|| -> AppResult<(Option<String>, Option<String>)> {
+            match target_conv_id.as_deref() {
+                Some(cid) => execute_workflow_step(
+                    &step_tx,
+                    cid,
+                    step,
+                    &resolved_prompt,
+                    &input.param_values,
+                    &step_outputs,
+                ),
+                None => Ok((None, None)),
+            }
+        })();
+        let (produced_artifact_id, produced_version_id) = match execution {
+            Ok(produced) => produced,
+            Err(err) => {
+                drop(step_tx);
+                let _ = conn.execute(
+                    "UPDATE workflow_runs SET status = 'paused', updated_at = ?1 WHERE run_id = ?2",
+                    params![repo::now_ms(), run_id],
+                );
+                return Err(err);
+            }
         };
-        completed.push(step.id.clone());
-        step_outputs.push(json!({
+        let mut next_completed = completed.clone();
+        next_completed.push(step.id.clone());
+        let mut next_step_outputs = step_outputs.clone();
+        next_step_outputs.push(json!({
             "stepId": step.id,
             "title": step.title,
             "toolName": step.tool_name,
             "resolvedPrompt": resolved_prompt,
             "outputArtifactId": produced_artifact_id,
             "outputVersionId": produced_version_id,
-            "executedAt": now,
+            "executedAt": repo::now_ms(),
         }));
+        let next_outputs = workflow_outputs_value(
+            &run_id,
+            &input.param_values,
+            &input.input_refs,
+            &next_step_outputs,
+        );
+        let all_done = steps.iter().all(|s| next_completed.contains(&s.id));
+        let status = if all_done { "completed" } else { "paused" };
+        let checkpoint = next_completed.last().cloned();
+        step_tx.execute(
+            "UPDATE workflow_runs
+             SET status = ?1, completed_step_ids_json = ?2, checkpoint = ?3, outputs_json = ?4, updated_at = ?5
+             WHERE run_id = ?6",
+            params![
+                status,
+                serde_json::to_string(&next_completed)?,
+                checkpoint,
+                serde_json::to_string(&next_outputs)?,
+                repo::now_ms(),
+                run_id,
+            ],
+        )?;
+        step_tx.commit()?;
+        completed = next_completed;
+        step_outputs = next_step_outputs;
     }
 
     let status = if completed.len() < steps.len() {
@@ -779,29 +1024,12 @@ pub fn workflow_run_start_inner(
         "completed".to_owned()
     };
     let checkpoint = completed.last().cloned();
-    let outputs = json!({
-        "runId": run_id,
-        "params": input.param_values,
-        "inputRefs": input.input_refs,
-        "steps": step_outputs,
-    });
-    conn.execute(
-        "INSERT INTO workflow_runs
-         (run_id, workflow_id, input_refs_json, param_values_json, status, completed_step_ids_json, checkpoint, outputs_json, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
-        params![
-            run_id,
-            input.workflow_id,
-            serde_json::to_string(&input.input_refs)?,
-            serde_json::to_string(&input.param_values)?,
-            status,
-            serde_json::to_string(&completed)?,
-            checkpoint,
-            serde_json::to_string(&outputs)?,
-            now,
-        ],
-    )?;
-
+    let outputs = workflow_outputs_value(
+        &run_id,
+        &input.param_values,
+        &input.input_refs,
+        &step_outputs,
+    );
     Ok(WorkflowRunState {
         run_id,
         workflow_id: input.workflow_id,
@@ -824,7 +1052,7 @@ pub fn workflow_run_start(
 
 pub fn workflow_run_resume_inner(
     conn: &Connection,
-    data_dir: &Path,
+    _data_dir: &Path,
     run_id: &str,
     tool_authorized: bool,
 ) -> AppResult<WorkflowRunState> {
@@ -852,7 +1080,6 @@ pub fn workflow_run_resume_inner(
     let steps: Vec<WorkflowStepDef> = serde_json::from_str(&steps_raw).unwrap_or_default();
     let params_def: Vec<WorkflowParamDef> = serde_json::from_str(&params_def_raw).unwrap_or_default();
 
-    let now = repo::now_ms();
     let mut existing_step_outputs = outputs
         .get("steps")
         .and_then(|v| v.as_array())
@@ -868,63 +1095,90 @@ pub fn workflow_run_resume_inner(
         })
         .unwrap_or_default();
     let target_conv_id = resolve_workflow_conversation(conn, &input_refs, &param_values);
-    let needs_tools = steps
-        .iter()
-        .any(|s| s.tool_name.as_deref().is_some_and(|t| !t.trim().is_empty()));
-    if needs_tools && target_conv_id.is_none() {
-        return Err(AppError::invalid(
-            "续跑工作流需要可写的目标会话（请传入 conversationId 或 inputRefs）",
-        ));
-    }
+    authorize_workflow_execution(conn, &steps, target_conv_id.as_deref(), tool_authorized)?;
 
-    // Execute ONLY remaining incomplete steps (zero duplicate writes for completed steps).
+    // Execute ONLY remaining incomplete steps; each step's side effects and checkpoint
+    // are committed in one transaction so a later failure never repeats committed steps.
     for s in &steps {
-        if !completed.contains(&s.id) {
-            let resolved_prompt = render_workflow_step_prompt(&s.title, &param_values, &params_def);
-            let (produced_artifact_id, produced_version_id) = match target_conv_id.as_deref() {
-                Some(cid) => execute_workflow_step(
-                    conn,
-                    data_dir,
-                    cid,
-                    s,
-                    &resolved_prompt,
-                    &param_values,
-                    &existing_step_outputs,
-                )?,
-                None => (None, None),
-            };
-            completed.push(s.id.clone());
-            existing_step_outputs.push(json!({
-                "stepId": s.id,
-                "title": s.title,
-                "toolName": s.tool_name,
-                "resolvedPrompt": resolved_prompt,
-                "outputArtifactId": produced_artifact_id,
-                "outputVersionId": produced_version_id,
-                "resumedAt": now,
-            }));
+        if completed.contains(&s.id) {
+            continue;
         }
+        let resolved_prompt = render_workflow_step_prompt(&s.title, &param_values, &params_def);
+        let step_tx = conn.unchecked_transaction()?;
+        let (produced_artifact_id, produced_version_id) = match target_conv_id.as_deref() {
+            Some(cid) => execute_workflow_step(
+                &step_tx,
+                cid,
+                s,
+                &resolved_prompt,
+                &param_values,
+                &existing_step_outputs,
+            )?,
+            None => (None, None),
+        };
+        let mut next_completed = completed.clone();
+        next_completed.push(s.id.clone());
+        let mut next_step_outputs = existing_step_outputs.clone();
+        next_step_outputs.push(json!({
+            "stepId": s.id,
+            "title": s.title,
+            "toolName": s.tool_name,
+            "resolvedPrompt": resolved_prompt,
+            "outputArtifactId": produced_artifact_id,
+            "outputVersionId": produced_version_id,
+            "resumedAt": repo::now_ms(),
+        }));
+        let next_outputs = workflow_outputs_value(
+            run_id,
+            &param_values,
+            &input_refs,
+            &next_step_outputs,
+        );
+        let all_done = steps.iter().all(|d| next_completed.contains(&d.id));
+        let status = if all_done { "completed" } else { "paused" };
+        let checkpoint = next_completed.last().cloned();
+        step_tx.execute(
+            "UPDATE workflow_runs
+             SET status = ?1, completed_step_ids_json = ?2, checkpoint = ?3, outputs_json = ?4, updated_at = ?5
+             WHERE run_id = ?6",
+            params![
+                status,
+                serde_json::to_string(&next_completed)?,
+                checkpoint,
+                serde_json::to_string(&next_outputs)?,
+                repo::now_ms(),
+                run_id,
+            ],
+        )?;
+        step_tx.commit()?;
+        completed = next_completed;
+        existing_step_outputs = next_step_outputs;
+        outputs = next_outputs;
     }
     if let Some(obj) = outputs.as_object_mut() {
         obj.insert("steps".into(), Value::Array(existing_step_outputs));
     }
+    let all_done = steps.iter().all(|s| completed.contains(&s.id));
+    let status = if all_done { "completed" } else { "paused" };
     let checkpoint = completed.last().cloned();
-    conn.execute(
-        "UPDATE workflow_runs
-         SET status = 'completed', completed_step_ids_json = ?1, checkpoint = ?2, outputs_json = ?3, updated_at = ?4
-         WHERE run_id = ?5",
-        params![
-            serde_json::to_string(&completed)?,
-            checkpoint,
-            serde_json::to_string(&outputs)?,
-            now,
-            run_id,
-        ],
-    )?;
+    if all_done {
+        conn.execute(
+            "UPDATE workflow_runs
+             SET status = 'completed', completed_step_ids_json = ?1, checkpoint = ?2, outputs_json = ?3, updated_at = ?4
+             WHERE run_id = ?5",
+            params![
+                serde_json::to_string(&completed)?,
+                checkpoint,
+                serde_json::to_string(&outputs)?,
+                repo::now_ms(),
+                run_id,
+            ],
+        )?;
+    }
     Ok(WorkflowRunState {
         run_id: run_id.to_owned(),
         workflow_id,
-        status: "completed".into(),
+        status: status.into(),
         checkpoint,
         completed_step_ids: completed,
         outputs,
@@ -1024,7 +1278,9 @@ pub fn validate_declarative_custom_type(def: &CustomArtifactTypeDefinition) -> A
             "自定义作品类型键仅允许小写字母、数字、下划线或短横线",
         ));
     }
-    // Strict whitelist declarative schema validation (F07 / Q02-10)
+    // Strict whitelist declarative schema validation (F07 / Q02-10).
+    // Only pure presentation metadata is accepted; any nested executable/DOM-bearing field
+    // (event handlers, iframe/srcdoc, raw HTML, script URLs, inline CSS escapes) is rejected.
     let obj = def
         .renderer
         .as_object()
@@ -1039,39 +1295,171 @@ pub fn validate_declarative_custom_type(def: &CustomArtifactTypeDefinition) -> A
         "titleField",
         "subtitleField",
     ];
+    fn safe_field_name(name: &str) -> bool {
+        !name.is_empty()
+            && name.len() <= 48
+            && !name.chars().any(|c| {
+                matches!(
+                    c,
+                    '<' | '>' | '(' | ')' | '{' | '}' | '[' | ']' | '"' | '\'' | ';' | '=' | '`' | '\\'
+                )
+            })
+    }
+    fn validate_field_list(value: &Value, path: &str) -> AppResult<()> {
+        let arr = value
+            .as_array()
+            .ok_or_else(|| AppError::invalid(format!("{path} 必须为字段名称数组")))?;
+        if arr.len() > 64 {
+            return Err(AppError::invalid(format!("{path} 字段数量过多")));
+        }
+        for f in arr {
+            let name = f
+                .as_str()
+                .ok_or_else(|| AppError::invalid(format!("{path} 元素必须为字符串")))?;
+            if !safe_field_name(name) {
+                return Err(AppError::invalid(format!("{path} 字段名「{name}」非法")));
+            }
+        }
+        Ok(())
+    }
+    fn validate_safe_scalar(value: &Value, path: &str) -> AppResult<()> {
+        match value {
+            Value::String(s) => {
+                if s.len() > 128 {
+                    return Err(AppError::invalid(format!("{path} 字符串过长")));
+                }
+                let lower = s.to_ascii_lowercase();
+                if s.chars().any(|c| matches!(c, '<' | '>' | '`' | '\\' | '{' | '}'))
+                    || lower.contains("javascript:")
+                    || lower.contains("vbscript:")
+                    || lower.contains("data:")
+                    || lower.contains("expression(")
+                    || lower.contains("url(")
+                    || lower.contains("srcdoc")
+                    || lower.contains("iframe")
+                    || lower.contains("script")
+                {
+                    return Err(AppError::invalid(format!("{path} 包含可执行或 DOM 注入内容")));
+                }
+                Ok(())
+            }
+            Value::Number(_) | Value::Bool(_) => Ok(()),
+            _ => Err(AppError::invalid(format!("{path} 仅允许字符串、数字或布尔值"))),
+        }
+    }
+    fn validate_style_object(value: &Value, path: &str, allowed: &[&str]) -> AppResult<()> {
+        let map = value
+            .as_object()
+            .ok_or_else(|| AppError::invalid(format!("{path} 必须为对象")))?;
+        if map.len() > 24 {
+            return Err(AppError::invalid(format!("{path} 属性数量过多")));
+        }
+        for (k, v) in map {
+            if k.to_ascii_lowercase().starts_with("on") || !allowed.contains(&k.as_str()) {
+                return Err(AppError::invalid(format!(
+                    "{path}.{k} 不在声明式样式白名单内"
+                )));
+            }
+            validate_safe_scalar(v, &format!("{path}.{k}"))?;
+        }
+        Ok(())
+    }
     for (k, v) in obj {
         if !ALLOWED_KEYS.contains(&k.as_str()) {
             return Err(AppError::invalid(format!(
                 "自定义作品类型仅允许声明式白名单字段，已拒绝未知或可执行字段 ({k})"
             )));
         }
-        if k == "layout" {
-            let layout = v
-                .as_str()
-                .ok_or_else(|| AppError::invalid("layout 必须为字符串"))?;
-            if !matches!(layout, "card" | "list" | "table" | "grid" | "stack" | "kanban") {
-                return Err(AppError::invalid(format!("不支持的声明式布局类型：{layout}")));
-            }
+        if k.to_ascii_lowercase().starts_with("on") {
+            return Err(AppError::invalid(format!("禁止事件处理器字段 ({k})")));
         }
-        if k == "fields" {
-            let arr = v
-                .as_array()
-                .ok_or_else(|| AppError::invalid("fields 必须为字段名称数组"))?;
-            for f in arr {
-                let name = f
+        match k.as_str() {
+            "layout" => {
+                let layout = v
                     .as_str()
-                    .ok_or_else(|| AppError::invalid("fields 元素必须为字符串"))?;
-                if name.is_empty()
-                    || name.len() > 48
-                    || name.chars().any(|c| matches!(c, '<' | '>' | '(' | ')' | '{' | '}' | '"' | '\'' | ';' | '=' | '`'))
-                {
-                    return Err(AppError::invalid(format!("字段名「{name}」包含非法字符")));
+                    .ok_or_else(|| AppError::invalid("layout 必须为字符串"))?;
+                if !matches!(layout, "card" | "list" | "table" | "grid" | "stack" | "kanban") {
+                    return Err(AppError::invalid(format!("不支持的声明式布局类型：{layout}")));
                 }
             }
+            "fields" => validate_field_list(v, "fields")?,
+            "titleField" | "subtitleField" => {
+                let name = v
+                    .as_str()
+                    .ok_or_else(|| AppError::invalid(format!("{k} 必须为字段名字符串")))?;
+                if !safe_field_name(name) {
+                    return Err(AppError::invalid(format!("{k} 字段名非法")));
+                }
+            }
+            "columns" => {
+                let cols = v
+                    .as_u64()
+                    .ok_or_else(|| AppError::invalid("columns 必须为正整数"))?;
+                if !(1..=12).contains(&cols) {
+                    return Err(AppError::invalid("columns 超出 1..=12 范围"));
+                }
+            }
+            "theme" => validate_style_object(
+                v,
+                "theme",
+                &[
+                    "background", "surface", "foreground", "muted", "accent", "border",
+                    "font", "fontFamily", "radius", "mode", "primary", "secondary",
+                ],
+            )?,
+            "cardStyle" => validate_style_object(
+                v,
+                "cardStyle",
+                &["radius", "padding", "border", "background", "borderColor", "shadow", "density"],
+            )?,
+            "sections" => {
+                let arr = v
+                    .as_array()
+                    .ok_or_else(|| AppError::invalid("sections 必须为数组"))?;
+                if arr.len() > 48 {
+                    return Err(AppError::invalid("sections 数量过多"));
+                }
+                for (idx, section) in arr.iter().enumerate() {
+                    let map = section
+                        .as_object()
+                        .ok_or_else(|| AppError::invalid(format!("sections[{idx}] 必须为对象")))?;
+                    for (sk, sv) in map {
+                        match sk.as_str() {
+                            "title" => {
+                                let title = sv.as_str().ok_or_else(|| {
+                                    AppError::invalid(format!("sections[{idx}].title 必须为字符串"))
+                                })?;
+                                validate_safe_scalar(&Value::String(title.to_owned()), &format!("sections[{idx}].title"))?;
+                            }
+                            "fields" => validate_field_list(sv, &format!("sections[{idx}].fields"))?,
+                            other => {
+                                return Err(AppError::invalid(format!(
+                                    "sections[{idx}] 含未知字段 ({other})"
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
     let raw = serde_json::to_string(&def.renderer)?.to_ascii_lowercase();
-    for forbidden in ["<script", "javascript:", "eval(", "function(", "onclick", "onerror", "new function"] {
+    for forbidden in [
+        "<script",
+        "javascript:",
+        "vbscript:",
+        "data:text/html",
+        "eval(",
+        "function(",
+        "new function",
+        "onload=",
+        "onerror=",
+        "onclick=",
+        "onmouseover=",
+        "iframe",
+        "srcdoc",
+    ] {
         if raw.contains(forbidden) {
             return Err(AppError::invalid(format!(
                 "自定义作品类型仅允许声明式渲染配置，已拒绝包含可执行代码的字段 ({forbidden})"
@@ -1278,6 +1666,35 @@ mod tests {
             ..good.clone()
         };
         assert!(validate_declarative_custom_type(&bad_key).is_err());
+
+        // Nested declarative fields are strictly whitelisted (theme/cardStyle/sections).
+        let mut bad_theme = good.clone();
+        bad_theme.renderer = json!({"layout": "card", "fields": ["title"], "theme": {"onload": "alert(1)"}});
+        assert!(validate_declarative_custom_type(&bad_theme).is_err());
+        let mut bad_frame = good.clone();
+        bad_frame.renderer = json!({"layout": "card", "sections": [{"title": "<iframe srcdoc=x>", "fields": ["a"]}]});
+        assert!(validate_declarative_custom_type(&bad_frame).is_err());
+        let mut bad_style = good.clone();
+        bad_style.renderer = json!({"layout": "grid", "cardStyle": {"background": "url(javascript:alert(1))"}});
+        assert!(validate_declarative_custom_type(&bad_style).is_err());
+        let mut bad_section_key = good.clone();
+        bad_section_key.renderer = json!({"layout": "card", "sections": [{"fields": ["a"], "dangerouslySetInnerHTML": "x"}]});
+        assert!(validate_declarative_custom_type(&bad_section_key).is_err());
+        let safe = CustomArtifactTypeDefinition {
+            type_key: "safe_card".into(),
+            schema_version: 1,
+            renderer: json!({
+                "layout": "grid",
+                "fields": ["title", "notes"],
+                "titleField": "title",
+                "theme": {"accent": "#2563eb", "font": "Inter"},
+                "cardStyle": {"radius": "8px", "border": true},
+                "sections": [{"title": "Details", "fields": ["notes"]}]
+            }),
+            export_modes: vec!["raw".into()],
+            active: true,
+        };
+        assert!(validate_declarative_custom_type(&safe).is_ok(), "safe declarative schema must be accepted");
     }
 
     #[test]
@@ -1383,6 +1800,7 @@ mod tests {
         let conv = conversation::create(&conn, "dep-real").unwrap();
         let trashed_conv = conversation::create(&conn, "dep-trashed").unwrap();
         let src = repo::artifact::create(&conn, &dir, &conv.id, ArtifactType::Markdown, "Src", "s", None, "user", None, None, None, None).unwrap();
+        let src_v2 = repo::artifact::update(&conn, &dir, &src.id, &src.version_id, "s-v2", "user", None, None, None, None).unwrap();
         let ok_target = repo::artifact::create(&conn, &dir, &conv.id, ArtifactType::Markdown, "Ok", "o", None, "user", None, None, None, None).unwrap();
         let trashed_target = repo::artifact::create(&conn, &dir, &trashed_conv.id, ArtifactType::Markdown, "Trashed", "t", None, "user", None, None, None, None).unwrap();
         // Move second conversation to trash so its artifact is no longer writable/active
@@ -1406,8 +1824,8 @@ mod tests {
             &dir,
             &DependencyUpdateInput {
                 artifact_id: src.id.clone(),
-                from_version: "v1".into(),
-                to_version: "v2".into(),
+                from_version: src.version_id.clone(),
+                to_version: src_v2.version_id.clone(),
                 update_set: vec![ok_target.id.clone(), trashed_target.id.clone()],
             },
         )
@@ -1574,15 +1992,21 @@ mod tests {
                 latest.content
             );
         }
-        // Both incoming B->D and C->D edges are updated (diamond safe).
-        let d_pinned: Vec<String> = conn
+        // Both incoming B->D and C->D edges are updated to each immediate upstream's real new version.
+        let b_new_version = repo::artifact::read(&conn, &dir, &b.id, None).unwrap().version_id;
+        let c_new_version = repo::artifact::read(&conn, &dir, &c.id, None).unwrap().version_id;
+        let mut d_pinned: Vec<String> = conn
             .prepare("SELECT pinned_version_id FROM artifact_dependencies WHERE target_artifact_id = ?1")
             .unwrap()
             .query_map([&d.id], |r| r.get(0))
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        assert_eq!(d_pinned, vec![a.version_id.clone(), a.version_id.clone()]);
+        d_pinned.sort();
+        let mut expected_pinned = vec![b_new_version, c_new_version];
+        expected_pinned.sort();
+        assert_eq!(d_pinned, expected_pinned);
+        assert_ne!(expected_pinned[0], expected_pinned[1], "diamond edges must pin to distinct immediate upstream versions");
         let e_stale: i64 = conn
             .query_row(
                 "SELECT stale FROM artifact_dependencies WHERE target_artifact_id = ?1",

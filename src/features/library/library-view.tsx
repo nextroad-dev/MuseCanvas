@@ -59,6 +59,8 @@ export function LibraryView({
   const [librarySection, setLibrarySection] = useState<'artifacts' | 'templates' | 'types'>('artifacts')
   const [customTypes, setCustomTypes] = useState<CustomArtifactTypeDefinition[]>([])
   const [newTypeKey, setNewTypeKey] = useState('')
+  const [newTypeLayout, setNewTypeLayout] = useState('card')
+  const [newTypeFields, setNewTypeFields] = useState('title, summary, notes')
   const [scope, setScope] = useState<SearchScope>('all')
   const [typeFilter, setTypeFilter] = useState<LibraryTypeFilter>('all')
   const [timeRange, setTimeRange] = useState<TimeRangePreset>('all')
@@ -126,7 +128,7 @@ export function LibraryView({
       const created = await api.customArtifactTypeRegister({
         typeKey: key,
         schemaVersion: 1,
-        renderer: { layout: 'card', fields: ['title', 'summary', 'notes'] },
+        renderer: { layout: newTypeLayout, fields: newTypeFields.split(',').map((s) => s.trim()).filter((s) => s.length > 0) },
         exportModes: ['raw'],
         active: true,
       })
@@ -293,6 +295,20 @@ export function LibraryView({
                 onChange={(e) => setNewTypeKey(e.target.value)}
                 placeholder="输入声明式类型键，例如 storyboard_card"
                 className="min-w-56 flex-1 rounded-control border border-border bg-canvas px-2.5 py-1.5 text-foreground"
+              />
+              <select aria-label="自定义类型声明式布局" value={newTypeLayout} onChange={(e) => setNewTypeLayout(e.target.value)} className="rounded-control border border-border bg-canvas px-2 py-1.5 text-foreground">
+                <option value="card">card</option>
+                <option value="list">list</option>
+                <option value="table">table</option>
+                <option value="grid">grid</option>
+              </select>
+              <input
+                type="text"
+                aria-label="自定义类型声明式字段"
+                value={newTypeFields}
+                onChange={(e) => setNewTypeFields(e.target.value)}
+                placeholder="字段（英文逗号分隔）"
+                className="min-w-40 rounded-control border border-border bg-canvas px-2.5 py-1.5 text-foreground"
               />
               <button
                 type="button"

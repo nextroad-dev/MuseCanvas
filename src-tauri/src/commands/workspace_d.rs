@@ -15,6 +15,22 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 use tauri::{Manager, State};
+use tokio_util::sync::CancellationToken;
+
+/// Removes an in-flight cancellation token from `AppState.inflight` on every exit path
+/// (including cancellation, `?` early return, or a dropped future).
+struct InflightGuard<'a> {
+    state: &'a AppState,
+    key: String,
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.state.inflight.lock() {
+            map.remove(&self.key);
+        }
+    }
+}
 
 // ---------------------------------------------------------------- D01: Task Routing & Fallback
 
@@ -158,7 +174,7 @@ pub fn routing_resolve_fallback(
 
 // ---------------------------------------------------------------- D02: Parallel Compare & Budget
 
-fn read_compare_run(conn: &Connection, id: &str) -> AppResult<ParallelCompareRun> {
+pub(crate) fn read_compare_run(conn: &Connection, id: &str) -> AppResult<ParallelCompareRun> {
     conn.query_row(
         "SELECT id, conversation_id, run_ids_json, budget_tokens, reserved_tokens, used_tokens,
                 synthesis_id, status, branches_json, created_at, updated_at
@@ -444,18 +460,54 @@ pub(crate) async fn execute_compare_branches_via_adapters(
 async fn finish_compare_branches(
     state: &AppState,
     compare_id: &str,
+    conversation_id: &str,
     prompt: &str,
     targets: Vec<(String, String, crate::runtime::ChatTarget)>,
     initial_branches: Vec<ParallelCompareBranch>,
-    cancel: tokio_util::sync::CancellationToken,
+    cancel: CancellationToken,
 ) {
     let inflight_key = format!("compare:{compare_id}");
+    let _guard = InflightGuard {
+        state,
+        key: inflight_key.clone(),
+    };
+    let destinations: std::collections::HashMap<String, String> = targets
+        .iter()
+        .map(|(rid, _, target)| (rid.clone(), target.config.base_url.clone()))
+        .collect();
     let ran = execute_compare_branches_via_adapters(prompt, targets, cancel.clone()).await;
-    if let Ok(mut map) = state.inflight.lock() {
-        map.remove(&inflight_key);
-    }
     let mut by_run: std::collections::HashMap<String, ParallelCompareBranch> =
         ran.into_iter().map(|b| (b.run_id.clone(), b)).collect();
+    // Record outbound audit for every branch that actually went to the network with the
+    // real provider host and a byte estimate derived from the observed content.
+    for branch in by_run.values() {
+        let destination = destinations
+            .get(&branch.run_id)
+            .cloned()
+            .unwrap_or_else(|| branch.model_id.clone());
+        let outcome = if cancel.is_cancelled() {
+            "cancelled"
+        } else if branch.status == "done" {
+            "allowed"
+        } else {
+            "error"
+        };
+        let bytes = if branch.status == "done" {
+            prompt.len() as u64
+                + branch.content.as_deref().map_or(0, str::len) as u64
+        } else {
+            0
+        };
+        crate::runtime::record_outbound_audit_db(
+            state.db.as_ref(),
+            &destination,
+            "model",
+            bytes,
+            outcome,
+            Some(conversation_id),
+            Some(&format!("{inflight_key}:{}", branch.run_id)),
+        );
+    }
     let merged: Vec<ParallelCompareBranch> = initial_branches
         .into_iter()
         .map(|orig| by_run.remove(&orig.run_id).unwrap_or(orig))
@@ -495,6 +547,7 @@ pub async fn compare_run_start(
     if model_ids.len() < 2 {
         return Err(AppError::invalid("并行比较至少需要选择 2 个模型"));
     }
+    let conversation_for_task = conversation_id.clone();
 
     let (id, prompt_text, adapter_targets, initial_branches) = {
         let conn = lock_db(&state)?;
@@ -581,6 +634,7 @@ pub async fn compare_run_start(
         }
         let app_for_task = app.clone();
         let id_for_task = id.clone();
+        let conversation_for_task = conversation_for_task.clone();
         let prompt_for_task = prompt_text.clone();
         let branches_for_task = initial_branches.clone();
         tauri::async_runtime::spawn(async move {
@@ -588,6 +642,7 @@ pub async fn compare_run_start(
             finish_compare_branches(
                 state.inner(),
                 &id_for_task,
+                &conversation_for_task,
                 &prompt_for_task,
                 adapter_targets,
                 branches_for_task,
@@ -601,17 +656,90 @@ pub async fn compare_run_start(
     read_compare_run(&conn, &id)
 }
 
+/// D02: Query a parallel compare run (including background branches once they settle).
+#[tauri::command]
+pub fn compare_run_get(
+    state: State<'_, AppState>,
+    compare_id: String,
+) -> AppResult<ParallelCompareRun> {
+    let conn = lock_db(&state)?;
+    read_compare_run(&conn, &compare_id)
+}
+
+/// D02: List compare runs for a conversation so background results remain recoverable.
+#[tauri::command]
+pub fn compare_run_list(
+    state: State<'_, AppState>,
+    conversation_id: String,
+) -> AppResult<Vec<ParallelCompareRun>> {
+    let conn = lock_db(&state)?;
+    repo::conversation::get(&conn, &conversation_id)?;
+    let mut stmt = conn.prepare(
+        "SELECT id FROM parallel_compare_runs
+         WHERE conversation_id = ?1
+         ORDER BY created_at DESC, id DESC",
+    )?;
+    let ids: Vec<String> = stmt
+        .query_map([&conversation_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    ids.iter()
+        .map(|id| read_compare_run(&conn, id))
+        .collect()
+}
+
 pub(crate) async fn synthesize_compare_run_inner(
     state: &AppState,
     compare_id: &str,
     _branch_results: Vec<ParallelCompareBranch>,
     synthesis_tokens: Option<u64>,
 ) -> AppResult<ParallelCompareRun> {
+    // Respect terminal states and make repeated synthesis calls idempotent no-ops.
+    {
+        let conn = lock_db(state)?;
+        let run = read_compare_run(&conn, compare_id)?;
+        if run.status == "cancelled" {
+            return Err(AppError::invalid("并行比较已取消，无法继续综合"));
+        }
+        if run.status == "completed" && run.synthesis_id.is_some() {
+            return Ok(run);
+        }
+    }
+
+    let inflight_key = format!("compare-synth:{compare_id}");
+    let cancel = CancellationToken::new();
+    {
+        let mut map = state
+            .inflight
+            .lock()
+            .map_err(|_| AppError::internal("inflight 状态锁已中毒"))?;
+        if map.contains_key(&inflight_key) {
+            return Err(AppError::invalid("并行比较综合正在进行中，请勿重复提交"));
+        }
+        map.insert(inflight_key.clone(), cancel.clone());
+    }
+    let _guard = InflightGuard {
+        state,
+        key: inflight_key.clone(),
+    };
+    synthesize_compare_run_guarded(state, compare_id, synthesis_tokens, &inflight_key, &cancel)
+        .await
+}
+
+async fn synthesize_compare_run_guarded(
+    state: &AppState,
+    compare_id: &str,
+    synthesis_tokens: Option<u64>,
+    inflight_key: &str,
+    cancel: &CancellationToken,
+) -> AppResult<ParallelCompareRun> {
     let (run, surviving_inputs) = {
         let conn = lock_db(state)?;
         let run = read_compare_run(&conn, compare_id)?;
         if run.status == "cancelled" {
             return Err(AppError::invalid("并行比较已取消，无法继续综合"));
+        }
+        if run.status == "completed" && run.synthesis_id.is_some() {
+            return Ok(run);
         }
         // Authoritative branch inputs come ONLY from the persisted run (never trusted from caller).
         let surviving: Vec<(String, String)> = run
@@ -639,16 +767,30 @@ pub(crate) async fn synthesize_compare_run_inner(
         .map(|(i, (mid, body))| format!("### 候选 {}（来源模型：{}）\n{}", i + 1, mid, body))
         .collect::<Vec<_>>()
         .join("\n\n");
+    const SYNTH_SYSTEM_PROMPT: &str =
+        "请综合以下多个候选模型输出，并在结论中显式标明每条观点的来源模型。";
 
     // Real synthesis via ProviderAdapter. Offline/auth/transport errors propagate (never fake synthesis).
     let target = {
         let conn = lock_db(state)?;
-        crate::runtime::resolve_target(&conn, &*state.creds, &first_model_id)?
+        let target = crate::runtime::resolve_target(&conn, &*state.creds, &first_model_id)?;
+        crate::runtime::ensure_outbound_allowed(
+            &conn,
+            &target.config.base_url,
+            "model",
+            Some(&run.conversation_id),
+            Some(inflight_key),
+        )?;
+        target
     };
+    let destination = target.config.base_url.clone();
     let adapter = crate::provider::adapter_for(target.config, state.http.clone())?;
+    let request_bytes = attribution_header.len() as u64
+        + SYNTH_SYSTEM_PROMPT.len() as u64
+        + target.model.remote_id.len() as u64;
     let req = crate::provider::ChatRequest {
-        model: target.model.remote_id,
-        system: Some("请综合以下多个候选模型输出，并在结论中显式标明每条观点的来源模型。".into()),
+        model: target.model.remote_id.clone(),
+        system: Some(SYNTH_SYSTEM_PROMPT.into()),
         messages: vec![crate::provider::ChatMessage {
             role: crate::contract::MessageRole::User,
             content: attribution_header,
@@ -663,29 +805,125 @@ pub(crate) async fn synthesize_compare_run_inner(
         thinking: None,
         reasoning_summary: crate::contract::ReasoningSummaryMode::default(),
     };
-    let mut stream = adapter
-        .stream(req, tokio_util::sync::CancellationToken::new())
-        .await?;
+    if cancel.is_cancelled() {
+        crate::runtime::record_outbound_audit_db(
+            state.db.as_ref(),
+            &destination,
+            "model",
+            0,
+            "cancelled",
+            Some(&run.conversation_id),
+            Some(inflight_key),
+        );
+        return Err(AppError::invalid("并行比较已取消，无法继续综合"));
+    }
+    let mut stream = match tokio::select! {
+        _ = cancel.cancelled() => {
+            crate::runtime::record_outbound_audit_db(
+                state.db.as_ref(),
+                &destination,
+                "model",
+                0,
+                "cancelled",
+                Some(&run.conversation_id),
+                Some(inflight_key),
+            );
+            return Err(AppError::invalid("并行比较已取消，无法继续综合"));
+        }
+        res = adapter.stream(req, cancel.clone()) => res,
+    } {
+        Ok(stream) => stream,
+        Err(e) => {
+            crate::runtime::record_outbound_audit_db(
+                state.db.as_ref(),
+                &destination,
+                "model",
+                0,
+                "error",
+                Some(&run.conversation_id),
+                Some(inflight_key),
+            );
+            return Err(e);
+        }
+    };
     use futures_util::StreamExt;
     let mut synthesized_text = String::new();
-    while let Some(item) = stream.next().await {
-        match item? {
-            crate::provider::StreamChunk::Delta(d) => synthesized_text.push_str(&d),
-            crate::provider::StreamChunk::Usage(u) => {
+    loop {
+        let next = tokio::select! {
+            _ = cancel.cancelled() => {
+                crate::runtime::record_outbound_audit_db(
+                    state.db.as_ref(),
+                    &destination,
+                    "model",
+                    0,
+                    "cancelled",
+                    Some(&run.conversation_id),
+                    Some(inflight_key),
+                );
+                return Err(AppError::invalid("并行比较已取消，无法继续综合"));
+            }
+            next = stream.next() => next,
+        };
+        let Some(item) = next else { break };
+        match item {
+            Ok(crate::provider::StreamChunk::Delta(d)) => synthesized_text.push_str(&d),
+            Ok(crate::provider::StreamChunk::Usage(u)) => {
                 let t = u.input_tokens.saturating_add(u.output_tokens);
                 if t > 0 {
                     synth_usage = t;
                 }
             }
-            _ => {}
+            Ok(_) => {}
+            Err(e) => {
+                crate::runtime::record_outbound_audit_db(
+                    state.db.as_ref(),
+                    &destination,
+                    "model",
+                    0,
+                    "error",
+                    Some(&run.conversation_id),
+                    Some(inflight_key),
+                );
+                return Err(e);
+            }
         }
     }
+    if cancel.is_cancelled() {
+        crate::runtime::record_outbound_audit_db(
+            state.db.as_ref(),
+            &destination,
+            "model",
+            0,
+            "cancelled",
+            Some(&run.conversation_id),
+            Some(inflight_key),
+        );
+        return Err(AppError::invalid("并行比较已取消，无法继续综合"));
+    }
     if synthesized_text.trim().is_empty() {
+        crate::runtime::record_outbound_audit_db(
+            state.db.as_ref(),
+            &destination,
+            "model",
+            request_bytes,
+            "error",
+            Some(&run.conversation_id),
+            Some(inflight_key),
+        );
         return Err(AppError::invalid("模型综合返回为空，已停止且未写入综合消息"));
     }
 
     let total_usage = branch_usage.saturating_add(synth_usage);
     if total_usage > run.budget {
+        crate::runtime::record_outbound_audit_db(
+            state.db.as_ref(),
+            &destination,
+            "model",
+            request_bytes + synthesized_text.len() as u64,
+            "error",
+            Some(&run.conversation_id),
+            Some(inflight_key),
+        );
         return Err(AppError::invalid("包含综合阶段的总用量已超出预算上限"));
     }
 
@@ -696,10 +934,36 @@ pub(crate) async fn synthesize_compare_run_inner(
         |r| r.get(0),
     )?;
     if current_status == "cancelled" {
+        let _ = repo::settings::record_outbound_audit(
+            &conn,
+            &destination,
+            "model",
+            0,
+            "cancelled",
+            Some(&run.conversation_id),
+            Some(inflight_key),
+        );
         return Err(AppError::invalid("并行比较已取消"));
     }
+    if current_status == "completed" {
+        // Already finalized elsewhere: do not insert a duplicate synthesis message.
+        let existing = read_compare_run(&conn, compare_id)?;
+        if existing.synthesis_id.is_some() {
+            let _ = repo::settings::record_outbound_audit(
+                &conn,
+                &destination,
+                "model",
+                request_bytes + synthesized_text.len() as u64,
+                "allowed",
+                Some(&run.conversation_id),
+                Some(inflight_key),
+            );
+            return Ok(existing);
+        }
+    }
+    let tx = conn.unchecked_transaction()?;
     let synth_msg = repo::message::insert(
-        &conn,
+        &tx,
         &run.conversation_id,
         crate::contract::MessageRole::Assistant,
         &synthesized_text,
@@ -707,7 +971,7 @@ pub(crate) async fn synthesize_compare_run_inner(
         Some(&first_model_id),
     )?;
     let now = repo::now_ms();
-    conn.execute(
+    tx.execute(
         "UPDATE parallel_compare_runs
          SET branches_json = ?1, used_tokens = ?2, reserved_tokens = 0, synthesis_id = ?3, status = 'completed', updated_at = ?4
          WHERE id = ?5",
@@ -719,7 +983,18 @@ pub(crate) async fn synthesize_compare_run_inner(
             compare_id,
         ],
     )?;
-    read_compare_run(&conn, compare_id)
+    tx.commit()?;
+    let finalized = read_compare_run(&conn, compare_id)?;
+    let _ = repo::settings::record_outbound_audit(
+        &conn,
+        &destination,
+        "model",
+        request_bytes + synthesized_text.len() as u64,
+        "allowed",
+        Some(&run.conversation_id),
+        Some(inflight_key),
+    );
+    Ok(finalized)
 }
 
 #[tauri::command]
@@ -732,22 +1007,30 @@ pub async fn compare_run_synthesize(
     synthesize_compare_run_inner(&state, &compare_id, branch_results, synthesis_tokens).await
 }
 
-#[tauri::command]
-pub fn compare_run_cancel(
-    state: State<'_, AppState>,
-    compare_id: String,
+pub(crate) fn compare_run_cancel_inner(
+    state: &AppState,
+    compare_id: &str,
 ) -> AppResult<ParallelCompareRun> {
     {
-        let conn = lock_db(&state)?;
-        let _ = read_compare_run(&conn, &compare_id)?;
+        let conn = lock_db(state)?;
+        let _ = read_compare_run(&conn, compare_id)?;
     }
-    // Cancel the live branch execution token first so background tasks stop promptly.
+    // Cancel live branch execution and any in-flight synthesis tokens before updating the row.
+    let mut tokens = Vec::new();
     if let Ok(mut map) = state.inflight.lock() {
-        if let Some(token) = map.remove(&format!("compare:{compare_id}")) {
-            token.cancel();
+        for key in [
+            format!("compare:{compare_id}"),
+            format!("compare-synth:{compare_id}"),
+        ] {
+            if let Some(token) = map.remove(&key) {
+                tokens.push(token);
+            }
         }
     }
-    let conn = lock_db(&state)?;
+    for token in tokens {
+        token.cancel();
+    }
+    let conn = lock_db(state)?;
     let now = repo::now_ms();
     conn.execute(
         "UPDATE parallel_compare_runs
@@ -755,7 +1038,15 @@ pub fn compare_run_cancel(
          WHERE id = ?2",
         params![now, compare_id],
     )?;
-    read_compare_run(&conn, &compare_id)
+    read_compare_run(&conn, compare_id)
+}
+
+#[tauri::command]
+pub fn compare_run_cancel(
+    state: State<'_, AppState>,
+    compare_id: String,
+) -> AppResult<ParallelCompareRun> {
+    compare_run_cancel_inner(&state, &compare_id)
 }
 
 // ---------------------------------------------------------------- D03: Fine-grained Task Progress Control
@@ -860,17 +1151,178 @@ pub struct ClaimVerifyInput {
     pub max_age_days: Option<u32>,
 }
 
+#[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
+struct EvidenceScope<'a> {
+    conversation_id: &'a str,
+    project_id: Option<&'a str>,
+    binding_id: Option<&'a str>,
+    message_id: Option<&'a str>,
+    artifact_id: Option<&'a str>,
+    version_id: Option<&'a str>,
+}
+
+impl<'a> EvidenceScope<'a> {
+    fn binding_scope(&self) -> crate::citations::binding::SourceBindingScope<'a> {
+        crate::citations::binding::SourceBindingScope {
+            conversation_id: self.conversation_id,
+            binding_id: self.binding_id,
+            message_id: self.message_id,
+            artifact_id: self.artifact_id,
+            version_id: self.version_id,
+        }
+    }
+}
+
+fn validate_evidence_scope(
+    conn: &Connection,
+    conversation_id: &str,
+    project_id: Option<&str>,
+) -> AppResult<()> {
+    let conv_project: Option<Option<String>> = conn
+        .query_row(
+            "SELECT project_id FROM conversations WHERE id = ?1",
+            [conversation_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?;
+    let Some(conv_project) = conv_project else {
+        return Err(AppError::not_found("会话不存在"));
+    };
+    if let Some(required_project) = project_id {
+        if conv_project.as_deref() != Some(required_project) {
+            return Err(AppError::not_found("来源不属于当前会话或项目"));
+        }
+    }
+    Ok(())
+}
+
+fn resolve_scope_conversation(
+    conn: &Connection,
+    message_id: Option<&str>,
+    artifact_id: Option<&str>,
+    binding_id: Option<&str>,
+) -> AppResult<Option<String>> {
+    if let Some(mid) = message_id {
+        let conv = conn
+            .query_row(
+                "SELECT conversation_id FROM messages WHERE id = ?1",
+                [mid],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        return conv
+            .map(Some)
+            .ok_or_else(|| AppError::not_found("消息不存在或无权访问"));
+    }
+    if let Some(aid) = artifact_id {
+        let conv = conn
+            .query_row(
+                "SELECT conversation_id FROM artifacts WHERE id = ?1",
+                [aid],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        return conv
+            .map(Some)
+            .ok_or_else(|| AppError::not_found("作品不存在或无权访问"));
+    }
+    if let Some(bid) = binding_id {
+        if let Some(conv) = conn
+            .query_row(
+                "SELECT m.conversation_id
+                 FROM message_sources ms
+                 JOIN messages m ON m.id = ms.message_id
+                 WHERE ms.id = ?1",
+                [bid],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            return Ok(Some(conv));
+        }
+        if let Some(conv) = conn
+            .query_row(
+                "SELECT a.conversation_id
+                 FROM artifact_version_sources avs
+                 JOIN artifacts a ON a.id = avs.artifact_id
+                 WHERE avs.id = ?1",
+                [bid],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            return Ok(Some(conv));
+        }
+        return Err(AppError::not_found("来源绑定不存在或无权访问"));
+    }
+    Ok(None)
+}
+
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub fn evidence_locate_quote(
     state: State<'_, AppState>,
     snapshot_id: String,
     quote: String,
+    conversation_id: Option<String>,
+    project_id: Option<String>,
+    binding_id: Option<String>,
+    message_id: Option<String>,
+    artifact_id: Option<String>,
+    version_id: Option<String>,
 ) -> AppResult<EvidenceRange> {
     let conn = lock_db(&state)?;
+    evidence_locate_quote_inner(
+        &conn,
+        &snapshot_id,
+        &quote,
+        conversation_id.as_deref(),
+        project_id.as_deref(),
+        binding_id.as_deref(),
+        message_id.as_deref(),
+        artifact_id.as_deref(),
+        version_id.as_deref(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evidence_locate_quote_inner(
+    conn: &Connection,
+    snapshot_id: &str,
+    quote: &str,
+    conversation_id: Option<&str>,
+    project_id: Option<&str>,
+    binding_id: Option<&str>,
+    message_id: Option<&str>,
+    artifact_id: Option<&str>,
+    version_id: Option<&str>,
+) -> AppResult<EvidenceRange> {
+    let conversation = match conversation_id {
+        Some(conv) if !conv.trim().is_empty() => conv.to_owned(),
+        _ => resolve_scope_conversation(conn, message_id, artifact_id, binding_id)?
+            .ok_or_else(|| AppError::invalid("证据定位必须限定当前会话或绑定作用域"))?,
+    };
+    validate_evidence_scope(conn, &conversation, project_id)?;
+    let scope = EvidenceScope {
+        conversation_id: &conversation,
+        project_id,
+        binding_id,
+        message_id,
+        artifact_id,
+        version_id,
+    };
+    if !crate::citations::binding::snapshot_accessible_in_scope(
+        conn,
+        &scope.binding_scope(),
+        snapshot_id,
+    )? {
+        return Err(AppError::not_found("来源快照不存在或不属于当前会话"));
+    }
     let snippet: Option<String> = conn
         .query_row(
             "SELECT snippet FROM source_snapshots WHERE id = ?1",
-            [&snapshot_id],
+            [snapshot_id],
             |r| r.get(0),
         )
         .optional()?;
@@ -931,31 +1383,66 @@ fn published_at_ms(raw: &str) -> Option<i64> {
     None
 }
 
-fn binding_id_for_source(conn: &Connection, snapshot_id: &str) -> AppResult<Option<String>> {
-    let id = conn
-        .query_row(
-            "SELECT id FROM message_sources WHERE source_id = ?1
-             UNION ALL
-             SELECT id FROM artifact_version_sources WHERE source_id = ?1
-             LIMIT 1",
-            [snapshot_id],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()?;
-    Ok(id)
+fn binding_id_for_source(
+    conn: &Connection,
+    snapshot_id: &str,
+    scope: &EvidenceScope<'_>,
+) -> AppResult<Option<String>> {
+    crate::citations::binding::resolve_scoped_binding_id(
+        conn,
+        &scope.binding_scope(),
+        snapshot_id,
+    )
 }
 
+#[allow(dead_code)]
 pub(crate) fn evidence_verify_claims_inner(
     conn: &Connection,
     conversation_id: &str,
     claims: Vec<ClaimVerifyInput>,
 ) -> AppResult<Vec<EvidenceClaimCheck>> {
+    evidence_verify_claims_scoped(conn, conversation_id, None, None, None, None, None, claims)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evidence_verify_claims_scoped(
+    conn: &Connection,
+    conversation_id: &str,
+    project_id: Option<&str>,
+    binding_id: Option<&str>,
+    message_id: Option<&str>,
+    artifact_id: Option<&str>,
+    version_id: Option<&str>,
+    claims: Vec<ClaimVerifyInput>,
+) -> AppResult<Vec<EvidenceClaimCheck>> {
+    validate_evidence_scope(conn, conversation_id, project_id)?;
+    let scope = EvidenceScope {
+        conversation_id,
+        project_id,
+        binding_id,
+        message_id,
+        artifact_id,
+        version_id,
+    };
     let now = repo::now_ms();
     let mut results = Vec::with_capacity(claims.len());
 
     for claim in claims {
         let mut snapshots: Vec<(String, String, i64, Option<String>)> = Vec::new();
+        let mut seen_snapshot_ids = std::collections::HashSet::new();
         for sid in &claim.snapshot_ids {
+            if !seen_snapshot_ids.insert(sid.as_str()) {
+                continue;
+            }
+            // D04: Cross-conversation snapshots must not be readable/verifiable from the
+            // current conversation, even if the caller knows the snapshot ID.
+            if !crate::citations::binding::snapshot_accessible_in_scope(
+                conn,
+                &scope.binding_scope(),
+                sid,
+            )? {
+                continue;
+            }
             if let Some(row) = conn
                 .query_row(
                     "SELECT id, snippet, retrieved_at, published_at FROM source_snapshots WHERE id = ?1",
@@ -999,7 +1486,7 @@ pub(crate) fn evidence_verify_claims_inner(
             .iter()
             .map(|(sid, _, fetched, published)| crate::contract::EvidenceSnapshotRef {
                 snapshot_id: sid.clone(),
-                binding_id: binding_id_for_source(conn, sid).unwrap_or(None),
+                binding_id: binding_id_for_source(conn, sid, &scope).unwrap_or(None),
                 range: matched.iter().find(|(s, _)| &s.0 == sid).map(|(_, r)| r.clone()),
                 fetched_at: Some(*fetched),
                 published_at: published.clone(),
@@ -1009,7 +1496,7 @@ pub(crate) fn evidence_verify_claims_inner(
 
         let primary = matched.first().map(|(s, _)| *s).unwrap_or(&snapshots[0]);
         let primary_range = matched.first().map(|(_, r)| r.clone());
-        let primary_binding = binding_id_for_source(conn, &primary.0)?;
+        let primary_binding = binding_id_for_source(conn, &primary.0, &scope)?;
 
         // Zero textual match is ALWAYS unverified, even when snapshot dates differ.
         let (verdict, detail) = if matched.is_empty() {
@@ -1085,13 +1572,28 @@ pub(crate) fn evidence_verify_claims_inner(
     Ok(results)
 }
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub fn evidence_verify_claims(
     state: State<'_, AppState>,
     conversation_id: String,
     claims: Vec<ClaimVerifyInput>,
+    project_id: Option<String>,
+    binding_id: Option<String>,
+    message_id: Option<String>,
+    artifact_id: Option<String>,
+    version_id: Option<String>,
 ) -> AppResult<Vec<EvidenceClaimCheck>> {
     let conn = lock_db(&state)?;
-    evidence_verify_claims_inner(&conn, &conversation_id, claims)
+    evidence_verify_claims_scoped(
+        &conn,
+        &conversation_id,
+        project_id.as_deref(),
+        binding_id.as_deref(),
+        message_id.as_deref(),
+        artifact_id.as_deref(),
+        version_id.as_deref(),
+        claims,
+    )
 }
 
 // ---------------------------------------------------------------- D05: Source Refresh, Dedup, Diff & Confirmed Rebind
@@ -1248,62 +1750,184 @@ pub fn validate_refresh_url(url: &str) -> AppResult<url::Url> {
     Ok(parsed)
 }
 
+enum SourceFetchOutcome {
+    Fetched {
+        text: String,
+        bytes: u64,
+        destination: String,
+    },
+    Cancelled,
+    Failed,
+}
+
 /// Fetches source URL text over HTTP when online (SSRF-guarded, DNS-resolved IP checks, no redirects,
-/// bounded timeout and 256 KiB response body cap).
-pub async fn fetch_source_text_http(url: &str) -> Option<String> {
-    let validated = validate_refresh_url(url).ok()?;
-    let host = validated.host_str()?.trim_end_matches('.').to_owned();
-    let port = validated.port_or_known_default().unwrap_or(443);
-    if host
+/// bounded timeout and 256 KiB response body cap). The validated public IP is pinned into the
+/// reqwest client so a second DNS lookup (DNS rebinding) cannot redirect the connection.
+async fn fetch_source_text_http_outcome(
+    url: &str,
+    cancel: Option<&CancellationToken>,
+) -> SourceFetchOutcome {
+    let Ok(validated) = validate_refresh_url(url) else {
+        return SourceFetchOutcome::Failed;
+    };
+    let Some(raw_host) = validated.host_str() else {
+        return SourceFetchOutcome::Failed;
+    };
+    let domain_key = raw_host.to_ascii_lowercase();
+    let lookup_host_name = raw_host.trim_end_matches('.').to_owned();
+    let port = validated
+        .port_or_known_default()
+        .unwrap_or(if validated.scheme() == "https" { 443 } else { 80 });
+    let ip_candidate = lookup_host_name
         .trim_start_matches('[')
-        .trim_end_matches(']')
-        .parse::<std::net::IpAddr>()
-        .is_err()
-    {
-        let lookup = tokio::time::timeout(
-            Duration::from_secs(5),
-            tokio::net::lookup_host((host.as_str(), port)),
-        )
-        .await
-        .ok()?
-        .ok()?;
-        let mut resolved_any = false;
-        for addr in lookup {
-            resolved_any = true;
-            if is_disallowed_ip(addr.ip()) {
-                return None;
+        .trim_end_matches(']');
+    let mut pinned: Option<(String, std::net::SocketAddr)> = None;
+    if let Ok(ip) = ip_candidate.parse::<std::net::IpAddr>() {
+        if is_disallowed_ip(ip) {
+            return SourceFetchOutcome::Failed;
+        }
+    } else {
+        let lookup_fut = tokio::net::lookup_host((lookup_host_name.as_str(), port));
+        let lookup = match cancel {
+            Some(token) => tokio::select! {
+                _ = token.cancelled() => return SourceFetchOutcome::Cancelled,
+                res = tokio::time::timeout(Duration::from_secs(5), lookup_fut) => res,
+            },
+            None => tokio::time::timeout(Duration::from_secs(5), lookup_fut).await,
+        };
+        let Ok(Ok(addrs)) = lookup else {
+            return SourceFetchOutcome::Failed;
+        };
+        let mut chosen: Option<std::net::IpAddr> = None;
+        for addr in addrs {
+            let ip = addr.ip();
+            if is_disallowed_ip(ip) {
+                return SourceFetchOutcome::Failed;
+            }
+            if chosen.is_none() {
+                chosen = Some(ip);
             }
         }
-        if !resolved_any {
-            return None;
-        }
+        let Some(ip) = chosen else {
+            return SourceFetchOutcome::Failed;
+        };
+        pinned = Some((domain_key, std::net::SocketAddr::new(ip, port)));
     }
-    let client = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(10))
-        .build()
-        .ok()?;
-    let resp = client.get(validated).send().await.ok()?;
+        .no_proxy()
+        .timeout(Duration::from_secs(10));
+    if let Some((domain, addr)) = pinned {
+        // URL hostname is preserved for Host header and TLS SNI; only DNS is pinned.
+        builder = builder.resolve(&domain, addr);
+    }
+    let Ok(client) = builder.build() else {
+        return SourceFetchOutcome::Failed;
+    };
+    let destination = validated.to_string();
+    let send = client.get(validated).send();
+    let resp = match cancel {
+        Some(token) => tokio::select! {
+            _ = token.cancelled() => return SourceFetchOutcome::Cancelled,
+            res = send => res,
+        },
+        None => send.await,
+    };
+    let resp = match resp {
+        Ok(resp) => resp,
+        Err(_) => {
+            return if cancel.is_some_and(CancellationToken::is_cancelled) {
+                SourceFetchOutcome::Cancelled
+            } else {
+                SourceFetchOutcome::Failed
+            };
+        }
+    };
     if !resp.status().is_success() {
-        return None;
+        return SourceFetchOutcome::Failed;
     }
     const MAX_REFRESH_BYTES: usize = 256 * 1024;
     if let Some(len) = resp.content_length() {
         if len > MAX_REFRESH_BYTES as u64 {
-            return None;
+            return SourceFetchOutcome::Failed;
         }
     }
     use futures_util::StreamExt;
     let mut stream = resp.bytes_stream();
     let mut out: Vec<u8> = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.ok()?;
+    loop {
+        let next_chunk = match cancel {
+            Some(token) => tokio::select! {
+                _ = token.cancelled() => return SourceFetchOutcome::Cancelled,
+                chunk = stream.next() => chunk,
+            },
+            None => stream.next().await,
+        };
+        let Some(chunk) = next_chunk else { break };
+        let chunk = match chunk {
+            Ok(c) => c,
+            Err(_) => {
+                return if cancel.is_some_and(CancellationToken::is_cancelled) {
+                    SourceFetchOutcome::Cancelled
+                } else {
+                    SourceFetchOutcome::Failed
+                };
+            }
+        };
         if out.len() + chunk.len() > MAX_REFRESH_BYTES {
-            return None;
+            return SourceFetchOutcome::Failed;
         }
         out.extend_from_slice(&chunk);
     }
-    String::from_utf8(out).ok()
+    let bytes = out.len() as u64;
+    match String::from_utf8(out) {
+        Ok(text) => SourceFetchOutcome::Fetched {
+            text,
+            bytes,
+            destination,
+        },
+        Err(_) => SourceFetchOutcome::Failed,
+    }
+}
+
+/// Fetches source URL text over HTTP when online (SSRF-guarded, DNS-pinned, no redirects,
+/// bounded timeout and 256 KiB response body cap).
+pub async fn fetch_source_text_http(url: &str) -> Option<String> {
+    match fetch_source_text_http_outcome(url, None).await {
+        SourceFetchOutcome::Fetched { text, .. } => Some(text),
+        SourceFetchOutcome::Cancelled | SourceFetchOutcome::Failed => None,
+    }
+}
+
+/// D05: Creates a refreshed snapshot by copying ALL provenance columns from the old snapshot
+/// (published_at, provider metadata, query_text, batch/run ids, asset fields, locator, warnings,
+/// duplicate/republication links, origin_key) while updating id/retrieved_at/snippet/created_at.
+pub(crate) fn create_refreshed_snapshot(
+    conn: &Connection,
+    old_snapshot_id: &str,
+    next_text: &str,
+    now: i64,
+) -> AppResult<String> {
+    let new_id = repo::new_id();
+    let inserted = conn.execute(
+        "INSERT INTO source_snapshots
+         (id, kind, origin_key, title, safe_url, canonical_url, domain, retrieved_at,
+          published_at, provider_id, provider_display_name, provider_kind, batch_id, run_id,
+          query_text, snippet, snippet_basis, supports_facts, asset_id, asset_sha256,
+          asset_name, locator_json, warnings_json, duplicate_of_source_id,
+          republication_of_source_id, created_at)
+         SELECT ?1, kind, origin_key, title, safe_url, canonical_url, domain, ?2,
+                published_at, provider_id, provider_display_name, provider_kind, batch_id, run_id,
+                query_text, ?3, snippet_basis, supports_facts, asset_id, asset_sha256,
+                asset_name, locator_json, warnings_json, duplicate_of_source_id,
+                republication_of_source_id, ?2
+         FROM source_snapshots WHERE id = ?4",
+        params![new_id, now, next_text, old_snapshot_id],
+    )?;
+    if inserted == 0 {
+        return Err(AppError::not_found("旧来源快照不存在"));
+    }
+    Ok(new_id)
 }
 #[tauri::command]
 pub async fn source_snapshot_refresh(
@@ -1330,19 +1954,81 @@ pub async fn source_snapshot_refresh(
         (old_snippet, safe_url, blocked)
     };
 
+    let mut cancelled_refresh = false;
     let resolved_content = if offline_blocked {
         None
     } else if fetched_content.is_some() {
         fetched_content
     } else if let Some(ref url) = safe_url {
         if url.starts_with("http://") || url.starts_with("https://") {
-            fetch_source_text_http(url).await
+            let refresh_key = format!("refresh:{binding_id}:{}", repo::new_id());
+            let cancel = CancellationToken::new();
+            {
+                let mut map = state
+                    .inflight
+                    .lock()
+                    .map_err(|_| AppError::internal("inflight 状态锁已中毒"))?;
+                map.insert(refresh_key.clone(), cancel.clone());
+            }
+            let outcome = {
+                let _guard = InflightGuard {
+                    state: &state,
+                    key: refresh_key.clone(),
+                };
+                fetch_source_text_http_outcome(url, Some(&cancel)).await
+            };
+            match outcome {
+                SourceFetchOutcome::Fetched {
+                    text,
+                    bytes,
+                    destination,
+                } => {
+                    crate::runtime::record_outbound_audit_db(
+                        state.db.as_ref(),
+                        &destination,
+                        "fetch",
+                        bytes,
+                        "allowed",
+                        None,
+                        Some(&refresh_key),
+                    );
+                    Some(text)
+                }
+                SourceFetchOutcome::Cancelled => {
+                    crate::runtime::record_outbound_audit_db(
+                        state.db.as_ref(),
+                        url,
+                        "fetch",
+                        0,
+                        "cancelled",
+                        None,
+                        Some(&refresh_key),
+                    );
+                    cancelled_refresh = true;
+                    None
+                }
+                SourceFetchOutcome::Failed => {
+                    crate::runtime::record_outbound_audit_db(
+                        state.db.as_ref(),
+                        url,
+                        "fetch",
+                        0,
+                        "error",
+                        None,
+                        Some(&refresh_key),
+                    );
+                    None
+                }
+            }
         } else {
             None
         }
     } else {
         None
     };
+    if cancelled_refresh {
+        return Err(AppError::new(ErrorKind::Network, "来源刷新已取消"));
+    }
 
     let conn = lock_db(&state)?;
     let old_hash = sha256_str(&old_snippet);
@@ -1378,15 +2064,12 @@ pub async fn source_snapshot_refresh(
     };
 
     let new_snapshot_id = if changed {
-        let new_id = repo::new_id();
-        conn.execute(
-            "INSERT INTO source_snapshots
-             (id, kind, title, safe_url, canonical_url, domain, retrieved_at, snippet, snippet_basis, supports_facts, created_at)
-             SELECT ?1, kind, title, safe_url, canonical_url, domain, ?2, ?3, snippet_basis, supports_facts, ?2
-             FROM source_snapshots WHERE id = ?4",
-            params![new_id, now, next_text, old_snapshot_id],
-        )?;
-        Some(new_id)
+        Some(create_refreshed_snapshot(
+            &conn,
+            &old_snapshot_id,
+            &next_text,
+            now,
+        )?)
     } else {
         None
     };

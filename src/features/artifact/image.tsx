@@ -23,12 +23,33 @@ interface ImageArtifactData {
 // Survives renderer remounts (tab switches / version updates) so before/after compare remains usable.
 const previousPngByArtifact = new Map<string, string>()
 
+export interface ImageArtifactCallbacks {
+  onUpdated?: (doc: ArtifactDocument) => void
+  onSelectArtifact?: (doc: ArtifactDocument) => void
+}
+
+/** Notifies the host to refresh the artifact list and explicitly select the newly committed image. */
+export function notifyImageArtifactCommitted(
+  doc: ArtifactDocument,
+  callbacks: ImageArtifactCallbacks,
+): void {
+  callbacks.onUpdated?.(doc)
+  callbacks.onSelectArtifact?.(doc)
+}
+
+export function imageCapabilityModelId(artifactModelId?: string | null): string | null {
+  const trimmed = artifactModelId?.trim()
+  return trimmed ? trimmed : null
+}
+
 export function ImageArtifactView({
   artifact,
   onUpdated,
+  onSelectArtifact,
 }: {
   artifact: ArtifactDocument
   onUpdated?: (doc: ArtifactDocument) => void
+  onSelectArtifact?: (doc: ArtifactDocument) => void
 }) {
   const data = useMemo<ImageArtifactData>(() => {
     try {
@@ -39,11 +60,11 @@ export function ImageArtifactView({
   }, [artifact.content])
 
   const [caps, setCaps] = useState<ImageCapabilities>({
-    inpaint: true,
-    outpaint: true,
+    inpaint: false,
+    outpaint: false,
     crop: true,
     upscale: true,
-    matting: true,
+    matting: false,
   })
   const [busy, setBusy] = useState(false)
   const [compareBefore, setCompareBefore] = useState(false)
@@ -83,7 +104,7 @@ export function ImageArtifactView({
         artifact.title,
       )
       setGenResult(null)
-      onUpdated?.(doc)
+      notifyImageArtifactCommitted(doc, { onUpdated, onSelectArtifact })
     } catch (e) {
       setError(e instanceof Error ? e.message : '保存候选图片失败')
     } finally {
@@ -91,13 +112,32 @@ export function ImageArtifactView({
     }
   }
 
+  // E02: capability lookup must follow the image artifact's own model, not the editable generation input.
+  const artifactModelId = imageCapabilityModelId(data.modelId)
   useEffect(() => {
-    void api.imageCapabilitiesGet(genModelId.trim() || data.modelId || null).then(setCaps).catch(() => {})
-  }, [data.modelId, genModelId])
+    let cancelled = false
+    void api
+      .imageCapabilitiesGet(artifactModelId)
+      .then((next) => {
+        if (!cancelled) setCaps(next)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [artifactModelId])
 
   const [prevPngBase64, setPrevPngBase64] = useState<string | null>(
     () => previousPngByArtifact.get(artifact.id) ?? null,
   )
+  useEffect(() => {
+    setPrevPngBase64(previousPngByArtifact.get(artifact.id) ?? null)
+    setCompareBefore(false)
+  }, [artifact.id])
+  const hasPreviousImage = Boolean(prevPngBase64)
+  useEffect(() => {
+    if (!hasPreviousImage) setCompareBefore(false)
+  }, [hasPreviousImage])
   const [cropRect, setCropRect] = useState({ x: 0, y: 0, width: 64, height: 64 })
 
   const runEdit = async (patch: {
@@ -195,6 +235,8 @@ export function ImageArtifactView({
           </button>
           <button
             type="button"
+            disabled={!hasPreviousImage}
+            title={!hasPreviousImage ? '暂无上一版图像可对比，请先执行一次编辑' : undefined}
             onClick={() => setCompareBefore((v) => !v)}
             className={buttonClass(compareBefore ? 'primary' : 'ghost', 'sm')}
           >

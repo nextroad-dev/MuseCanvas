@@ -41,7 +41,7 @@ import type {
   ProjectSummary,
   StyleConfig,
 } from '@/lib/contract'
-import { updateDraftText, useStore } from '@/state/store'
+import { createConversation, useStore } from '@/state/store'
 import {
   BUILTIN_STYLE_PRESETS,
   DEFAULT_STYLE_CONFIG,
@@ -80,6 +80,7 @@ import { ProjectBrandPanel } from './brand'
 import { ProjectWorkflowPanel } from './workflow'
 import { DependencyImpactPanel } from './impact'
 import { ProjectTransferPanel } from './transfer'
+import { createBoardSelectionConversation } from './project-conversation'
 import type { DependencyImpactPreview } from '@/lib/contract'
 
 type ProjectTab =
@@ -540,8 +541,13 @@ export function ProjectsView({
     setCreatingConversation(true)
     setError(null)
     try {
-      const conv = await api.conversationCreate(undefined, detail.project.id)
-      onProjectsChanged?.()
+      // F01: create through the store so the sidebar and project lists include the new conversation.
+      const conv = await createConversation(undefined, detail.project.id)
+      if (!conv) {
+        setError('新建会话失败。')
+        return
+      }
+      await refreshAll(detail.project.id)
       onOpenConversation(conv.id)
     } catch (err) {
       setError(err instanceof Error ? err.message : '新建会话失败。')
@@ -1421,30 +1427,38 @@ export function ProjectsView({
                         <ProjectBoardView
                           projectId={detail.project.id}
                           onSendSelectionToAi={(payload) => {
-                            const selectedSummary = payload.previewItems
-                              .map((it) => `- [${it.kind}] ${it.label} (${it.id})`)
-                              .join('\n')
-                            const draftText = `基于项目「${detail.project.name}」自由画布框选的 ${payload.previewItems.length} 项元素继续创作：\n${selectedSummary}\n\n`
-                            void api
-                              .conversationCreate(`画布框选交 AI (${payload.previewItems.length} 项)`)
-                              .then(async (conv) => {
-                                await api.projectMoveConversation(conv.id, detail.project.id)
-                                // F01: persist the selected board items into the new conversation's real draft.
-                                updateDraftText(conv.id, draftText)
+                            const projectId = detail.project.id
+                            const projectName = detail.project.name
+                            void (async () => {
+                              try {
+                                const result = await createBoardSelectionConversation({
+                                  projectId,
+                                  projectName,
+                                  items: payload.previewItems,
+                                })
+                                if (!result) {
+                                  setStatusNote('交 AI 创建会话失败')
+                                  return
+                                }
+                                const selectedSummary = payload.previewItems
+                                  .map((it) => `- [${it.kind}] ${it.label} (${it.id})`)
+                                  .join('\n')
                                 setStatusNote(
-                                  `已将获准框选的 ${payload.previewItems.length} 项画布元素写入项目会话「${conv.title}」草稿：\n${selectedSummary}`,
+                                  `已将获准框选的 ${payload.previewItems.length} 项画布元素写入项目会话「${result.conversation.title}」草稿：\n${selectedSummary}`,
                                 )
-                                onOpenConversation(conv.id)
-                              })
-                              .catch((e) =>
-                                setStatusNote(e instanceof Error ? e.message : '交 AI 创建会话失败'),
-                              )
+                                await refreshAll(projectId)
+                                onOpenConversation(result.conversation.id)
+                              } catch (e) {
+                                setStatusNote(e instanceof Error ? e.message : '交 AI 创建会话失败')
+                              }
+                            })()
                           }}
                         />
                       )}
 
                       {tab === 'brand' && (
                         <ProjectBrandPanel
+                          key={detail.project.id}
                           projectId={detail.project.id}
                           projectName={detail.project.name}
                         />
@@ -1488,7 +1502,7 @@ export function ProjectsView({
                                   .artifactDependencyImpact(
                                     chosen.artifactId,
                                     chosen.currentVersionId,
-                                    `${chosen.currentVersionId}-next`,
+                                    chosen.currentVersionId,
                                   )
                                   .then(setImpactPreview)
                                   .catch((err) =>

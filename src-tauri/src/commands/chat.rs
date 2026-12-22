@@ -462,16 +462,17 @@ pub(crate) async fn execute_ephemeral_turn(
     })
 }
 
-struct PreparedTurnAttachments {
+pub(crate) struct PreparedTurnAttachments {
+    pub(crate) context_notes: Vec<String>,
     excerpt_guards: Vec<String>,
-    context_notes: Vec<String>,
     image_parts: Vec<crate::provider::ImagePart>,
+    kept_attachments: Vec<SendPreviewSliceInput>,
 }
 
 /// Validates and extracts project-scoped context assets plus explicitly selected
 /// per-message attachment slices/images, enforcing vision and token budgets before
 /// any message rows are written or truncated. Shared by `chat_send` and `chat_edit_resend`.
-fn prepare_turn_attachments(
+pub(crate) fn prepare_turn_attachments(
     conn: &Connection,
     state: &AppState,
     conversation_id: &str,
@@ -485,12 +486,30 @@ fn prepare_turn_attachments(
         &target.model.id,
     )?;
     // Strict Project A/B isolation: only confirmed, explicitly selected project assets.
+    // Exclude context-plan-excluded attachments/assets from ever entering the request or message.
+    let ctx_budget = crate::commands::workspace_b::context_budget_for_model(
+        conn,
+        conversation_id,
+        &target.model.id,
+        Some(&state.model_meta_cache),
+    )?;
+    let ctx_excluded: std::collections::HashSet<String> =
+        crate::commands::workspace_b::build_context_plan_with_budget(conn, conversation_id, ctx_budget)?
+            .excluded
+            .into_iter()
+            .collect();
     let project_assets =
         crate::projects::scope::filter_context_project_assets(conn, conversation_id, None)?;
     let mut excerpt_guards: Vec<String> = Vec::new();
     let mut context_notes: Vec<String> = Vec::new();
     let mut image_parts: Vec<crate::provider::ImagePart> = Vec::new();
+    let mut kept_attachments: Vec<SendPreviewSliceInput> = Vec::new();
     for asset_ctx in &project_assets {
+        if ctx_excluded.contains(&asset_ctx.asset_id)
+            || ctx_excluded.contains(&format!("asset:{}", asset_ctx.asset_id))
+        {
+            continue;
+        }
         context_notes.push(format!(
             "[项目资料: {} (sha256={})]",
             asset_ctx.display_name, asset_ctx.sha256
@@ -508,6 +527,11 @@ fn prepare_turn_attachments(
         let mut items = Vec::new();
         for entry in selected_attachments {
             let asset_id = entry.asset_id.trim();
+            if ctx_excluded.contains(asset_id)
+                || ctx_excluded.contains(&format!("asset:{asset_id}"))
+            {
+                continue;
+            }
             if asset_id.is_empty()
                 || asset_id.contains('/')
                 || asset_id.contains('\\')
@@ -635,6 +659,10 @@ fn prepare_turn_attachments(
                     rec.original_name, rec.sha256, text
                 ));
             }
+            kept_attachments.push(SendPreviewSliceInput {
+                asset_id: rec.id.clone(),
+                slice: entry.slice.clone(),
+            });
             items.push(crate::attachments::budget::SendPreviewItem {
                 asset_id: rec.id,
                 original_name: rec.original_name,
@@ -656,7 +684,21 @@ fn prepare_turn_attachments(
         excerpt_guards,
         context_notes,
         image_parts,
+        kept_attachments,
     })
+}
+
+/// Returns the exact project-asset + selected-attachment context notes used by real sends,
+/// so the redacted preview can be built from the same attachment preparation pipeline.
+pub(crate) fn preview_turn_context_notes(
+    conn: &Connection,
+    state: &AppState,
+    conversation_id: &str,
+    target: &runtime::ChatTarget,
+    selected_attachments: &[SendPreviewSliceInput],
+) -> AppResult<Vec<String>> {
+    let prepared = prepare_turn_attachments(conn, state, conversation_id, target, selected_attachments)?;
+    Ok(prepared.context_notes)
 }
 
 /// Inserts the user message (`done`) and an empty assistant message (`streaming`),
@@ -683,6 +725,14 @@ pub async fn chat_send(
 ) -> AppResult<ChatSendResult> {
     // Check ephemeral FIRST so ephemeral sessions never write SQLite audit entries or touch DB
     if crate::commands::workspace_b::is_ephemeral_session(&conversation_id) {
+        if attachments.as_ref().is_some_and(|a| !a.is_empty())
+            || sources.as_ref().is_some_and(|s| !s.is_empty())
+            || edit_target.is_some()
+        {
+            return Err(AppError::invalid(
+                "临时会话不支持附件、来源或编辑目标引用，请移除后再发送",
+            ));
+        }
         return start_ephemeral_turn(
             app,
             &state,
@@ -705,6 +755,7 @@ pub async fn chat_send(
             excerpt_guards,
             mut context_notes,
             image_parts,
+            kept_attachments,
         } = prepare_turn_attachments(&conn, &state, &conversation_id, &target, &selected_attachments)?;
         // B03: Re-verify inline @[label](kind:id[@version]) mentions BEFORE writing message rows or sending
         let inline_mentions = parse_inline_mentions(&content);
@@ -799,7 +850,7 @@ pub async fn chat_send(
                 .map_err(|_| AppError::internal("failed to serialize edit target"))?;
             repo::message::set_edit_target_json(&conn, &prepared.user_message_id, Some(&serialized))?;
         }
-        for (idx, entry) in selected_attachments.iter().enumerate() {
+        for (idx, entry) in kept_attachments.iter().enumerate() {
             let _ = crate::repo::asset::attach_to_message(
                 &conn,
                 &prepared.user_message_id,
@@ -1106,6 +1157,7 @@ pub async fn chat_edit_resend(
             excerpt_guards,
             mut context_notes,
             image_parts,
+            kept_attachments: _,
         } = prepare_turn_attachments(&conn, &state, &conversation_id, &target, &stored_slices)?;
 
         let adapter = adapter_for(target.config.clone(), state.http.clone())?;

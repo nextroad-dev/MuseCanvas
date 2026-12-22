@@ -45,6 +45,7 @@ import { Select } from '@/components/ui/select'
 import { FLOATING_MENU_PANEL, MENU_OPTION_BASE } from '@/components/ui/selection-classes'
 import { controlSquare, iconSize } from '@/components/ui/size'
 import { api } from '@/lib/backend'
+import { notifyFavoritesChanged } from '@/features/sidebar/favorites-sync'
 import { cn } from '@/lib/cn'
 import {
   messageEnterVariants,
@@ -265,6 +266,11 @@ export function ChatPane({
   const [ephemeralMessages, setEphemeralMessages] = useState<Message[]>([])
   const [ephemeralStreaming, setEphemeralStreaming] = useState(false)
   const [ephemeralRequestId, setEphemeralRequestId] = useState<string | null>(null)
+  const ephemeralHomeRef = useRef<string | null>(null)
+  const ephemeralSessionIdRef = useRef<string | null>(null)
+  const ephemeralRequestIdRef = useRef<string | null>(null)
+  ephemeralSessionIdRef.current = ephemeralSessionId
+  ephemeralRequestIdRef.current = ephemeralRequestId
   const ephemeralDraftKey = `__ephemeral__:${ephemeralSessionId ?? 'pending'}`
   const draftKey = ephemeralMode ? ephemeralDraftKey : (activeId ?? NEW_DRAFT_KEY)
   const draft = useStore((s) => s.drafts[draftKey] ?? EMPTY_DRAFT)
@@ -518,6 +524,7 @@ export function ChatPane({
     async (enabled: boolean) => {
       if (enabled) {
         const created = await api.ephemeralSessionCreate(null)
+        ephemeralHomeRef.current = activeId
         setEphemeralSessionId(created.id)
         setEphemeralMessages([])
         setEphemeralStreaming(false)
@@ -535,6 +542,7 @@ export function ChatPane({
         setEphemeralMessages([])
         setEphemeralStreaming(false)
         setEphemeralRequestId(null)
+        ephemeralHomeRef.current = null
         setEphemeralMode(false)
         setWorkspaceToolNotice('已关闭并清空临时会话内存')
       }
@@ -542,11 +550,37 @@ export function ChatPane({
     [ephemeralSessionId, ephemeralRequestId],
   )
 
+  useEffect(() => {
+    if (!ephemeralMode || !ephemeralHomeRef.current) return
+    if (activeId && activeId === ephemeralHomeRef.current) return
+    const req = ephemeralRequestIdRef.current
+    if (req) void api.chatCancel(req).catch(() => {})
+    const sid = ephemeralSessionIdRef.current
+    if (sid) void api.ephemeralSessionClose(sid).catch(() => {})
+    ephemeralHomeRef.current = null
+    setEphemeralSessionId(null)
+    setEphemeralMessages([])
+    setEphemeralStreaming(false)
+    setEphemeralRequestId(null)
+    setEphemeralMode(false)
+    setWorkspaceToolNotice('切换会话已自动关闭临时会话并取消在途请求')
+  }, [activeId, ephemeralMode])
+
+  useEffect(
+    () => () => {
+      const req = ephemeralRequestIdRef.current
+      if (req) void api.chatCancel(req).catch(() => {})
+      const sid = ephemeralSessionIdRef.current
+      if (sid) void api.ephemeralSessionClose(sid).catch(() => {})
+    },
+    [],
+  )
   const handleToggleMessageFavorite = useCallback(async (messageId: string, nextFav: boolean) => {
     await api.messageSetFavorite(messageId, nextFav)
     setFavoriteMessageIds((prev) => ({ ...prev, [messageId]: nextFav }))
+    notifyFavoritesChanged({ conversationId: activeId, messageId, favorite: nextFav })
     setWorkspaceToolNotice(nextFav ? '已收藏该消息' : '已取消消息收藏')
-  }, [])
+  }, [activeId])
 
   const handleSelectMessageVariant = useCallback(
     async (parentMessageId: string, variantId: string) => {
@@ -582,11 +616,45 @@ export function ChatPane({
     async (draftContent: string, ephemeral = ephemeralMode) => {
       const targetConvId = ephemeral && ephemeralSessionId ? ephemeralSessionId : activeId
       if (!targetConvId || !modelId) return null
-      const preview = await api.chatPreviewRedactedRequest(targetConvId, modelId, draftContent, ephemeral)
-      setRedactedPreview(preview.redactedPreview)
-      return preview.redactedPreview
+      try {
+        const selectedSlices: SendPreviewSliceInput[] = stagedAssets
+          .filter(
+            (item): item is StagedAttachment & {
+              asset: NonNullable<StagedAttachment['asset']>
+              selectedSlice: AssetSliceSelector
+            } =>
+              item.status === 'ready' &&
+              item.selectedForSend &&
+              item.selectedSlice !== null &&
+              item.asset !== null,
+          )
+          .map((item) => ({ assetId: item.asset.id, slice: item.selectedSlice }))
+        const preview = await api.chatPreviewRedactedRequest(
+          targetConvId,
+          modelId,
+          draftContent,
+          ephemeral,
+          selectedSlices,
+          draft.sources,
+          scopedTarget,
+        )
+        setRedactedPreview(preview.redactedPreview)
+        setWorkspaceToolNotice(null)
+        return preview.redactedPreview
+      } catch (e) {
+        setWorkspaceToolNotice(e instanceof Error ? e.message : '脱敏预览失败')
+        return null
+      }
     },
-    [activeId, ephemeralSessionId, modelId, ephemeralMode],
+    [
+      activeId,
+      ephemeralSessionId,
+      modelId,
+      ephemeralMode,
+      stagedAssets,
+      draft.sources,
+      scopedTarget,
+    ],
   )
   const handleStartParallelCompare = useCallback(async () => {
     if (!activeId) return
@@ -1427,6 +1495,20 @@ export function ChatPane({
     if (!text || !modelId || streaming || ephemeralStreaming || submittingRef.current) return
     // B07: Ephemeral sessions MUST route exclusively through ephemeralSessionId in memory (zero DB/localStorage writes)
     if (ephemeralMode && ephemeralSessionId) {
+      if (
+        stagedAssets.some(
+          (item) =>
+            item.status === 'ready' &&
+            item.selectedForSend &&
+            item.selectedSlice !== null &&
+            item.asset !== null,
+        ) ||
+        draft.sources.length > 0 ||
+        scopedTarget !== null
+      ) {
+        setSendError('临时会话不支持附件、来源引用或编辑目标，请移除后再发送')
+        return
+      }
       submittingRef.current = true
       setSubmitting(true)
       setSendError(null)

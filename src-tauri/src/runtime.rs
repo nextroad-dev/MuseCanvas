@@ -141,18 +141,28 @@ pub(crate) fn preview_system_and_task(
     conversation_id: &str,
     model_id: &str,
     user_query: &str,
-) -> (Option<String>, Option<String>) {
+    effective_tools_override: Option<&[String]>,
+    model_meta_cache: Option<&ModelMetaCache>,
+) -> (Option<String>, Option<String>, bool) {
     let conversation = match repo::conversation::get(conn, conversation_id) {
         Ok(c) => c,
-        Err(_) => return (None, None),
+        Err(_) => return (None, None, false),
     };
-    let system = conversation_context_with_caches(conn, &conversation, model_id, user_query, None, None)
-        .ok()
-        .and_then(|v| v.0);
+    let ctx = conversation_context_with_caches(
+        conn,
+        &conversation,
+        model_id,
+        user_query,
+        effective_tools_override,
+        model_meta_cache,
+    )
+    .ok();
+    let supports_system = ctx.as_ref().is_some_and(|v| v.5);
+    let system = ctx.and_then(|v| v.0);
     let task = repo::task_progress::build_active_task_runtime_directive(conn, conversation_id)
         .ok()
         .flatten();
-    (system, task)
+    (system, task, supports_system)
 }
 
 pub fn build_redacted_request_preview_full(
@@ -172,7 +182,13 @@ pub fn build_redacted_request_preview_full(
     let projected: Vec<Value> = messages
         .iter()
         .map(|m| {
-            let (clean, count) = redact_sensitive_text(&m.content);
+            // Mirror build_request: user messages include their attached search-source listing.
+            let projected_content = if m.role == MessageRole::User {
+                format_user_content_with_sources(&m.content, &m.sources)
+            } else {
+                m.content.clone()
+            };
+            let (clean, count) = redact_sensitive_text(&projected_content);
             redacted_segments = redacted_segments.saturating_add(count);
             serde_json::json!({
                 "role": m.role.as_str(),
@@ -1281,7 +1297,17 @@ pub fn begin_send_with_notes_and_clock(
     let conversation = repo::conversation::get(&tx, conversation_id)
         .map_err(|e| not_found_as(e, "conversation not found"))?;
     // B06: Enforce context control plan (pinned over-budget blocks send; excluded items omitted)
-    let ctx_plan = crate::commands::workspace_b::build_context_plan(&tx, conversation_id)?;
+    let plan_budget = crate::commands::workspace_b::context_budget_for_model(
+        &tx,
+        conversation_id,
+        &target.model.id,
+        model_meta_cache,
+    )?;
+    let ctx_plan = crate::commands::workspace_b::build_context_plan_with_budget(
+        &tx,
+        conversation_id,
+        plan_budget,
+    )?;
     if let Some(reason) = ctx_plan.blocked_reason {
         return Err(AppError::invalid(reason));
     }
@@ -1291,6 +1317,7 @@ pub fn begin_send_with_notes_and_clock(
     // B02: Follow only the currently selected branch variant path along parent_message_id
     let branched_history =
         crate::commands::workspace_b::filter_active_branch_history(&tx, conversation_id, raw_history);
+    let active_tail_id: Option<String> = branched_history.last().map(|m| m.id.clone());
     let mut history: Vec<Message> = branched_history
         .into_iter()
         .filter(|m| !excluded_set.contains(&m.id))
@@ -1304,7 +1331,6 @@ pub fn begin_send_with_notes_and_clock(
             effective_tools_override,
             model_meta_cache,
         )?;
-    let active_tail_id: Option<String> = history.last().map(|m| m.id.clone());
     let first_exchange = !history.iter().any(|m| m.role == MessageRole::User);
 
     let user = repo::message::insert_with_sources(
@@ -1521,7 +1547,17 @@ pub fn begin_retry_with_caches_and_clock(
         return Err(AppError::invalid("only the latest reply can be retried"));
     }
     history.truncate(pos);
-    let ctx_plan = crate::commands::workspace_b::build_context_plan(&tx, &failed.conversation_id)?;
+    let plan_budget = crate::commands::workspace_b::context_budget_for_model(
+        &tx,
+        &failed.conversation_id,
+        &target.model.id,
+        model_meta_cache,
+    )?;
+    let ctx_plan = crate::commands::workspace_b::build_context_plan_with_budget(
+        &tx,
+        &failed.conversation_id,
+        plan_budget,
+    )?;
     if let Some(reason) = ctx_plan.blocked_reason {
         return Err(AppError::invalid(reason));
     }
@@ -1825,7 +1861,17 @@ pub fn begin_edit_resend_with_notes_and_clock(
     let conversation = repo::conversation::get(&tx, conversation_id)
         .map_err(|e| not_found_as(e, "conversation not found"))?;
     // B06: Enforce context control plan (pinned over-budget blocks send; excluded items omitted)
-    let ctx_plan = crate::commands::workspace_b::build_context_plan(&tx, conversation_id)?;
+    let plan_budget = crate::commands::workspace_b::context_budget_for_model(
+        &tx,
+        conversation_id,
+        &target.model.id,
+        model_meta_cache,
+    )?;
+    let ctx_plan = crate::commands::workspace_b::build_context_plan_with_budget(
+        &tx,
+        conversation_id,
+        plan_budget,
+    )?;
     if let Some(reason) = ctx_plan.blocked_reason {
         return Err(AppError::invalid(reason));
     }

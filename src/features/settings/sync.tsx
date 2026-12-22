@@ -1,15 +1,28 @@
 /**
  * Opt-in client-side E2E encrypted cross-device sync panel (F08).
  * Disabled by default (zero uploads); requires explicit HTTPS endpoint, device pairing,
- * explicit per-project checkboxes (default none selected), per-project scope preview,
- * strict offline pause, dual-version conflict preservation, and confirmed remote deletion.
+ * explicit per-project and per-version checkboxes (default none selected), explicit asset/board
+ * opt-in, per-project scope preview, strict offline pause, dual-version conflict preservation,
+ * and confirmed remote deletion.
  */
 import { useEffect, useState } from 'react'
 import { CheckIcon, ShieldCheckIcon, WarningCircleIcon, XIcon } from '@/components/icons/muse'
 import { buttonClass } from '@/components/ui/button'
 import { iconSize } from '@/components/ui/size'
 import { api } from '@/lib/backend'
-import type { ProjectSummary, SyncConfig, SyncScopePreview, SyncState } from '@/lib/contract'
+import type {
+  ProjectSummary,
+  SyncConfig,
+  SyncProjectScopeInput,
+  SyncScopePreview,
+  SyncState,
+} from '@/lib/contract'
+
+interface ProjectVersionChoice {
+  artifactId: string
+  title: string
+  versions: Array<{ id: string; versionNumber: number }>
+}
 
 export function CrossDeviceSyncPanel() {
   const [projects, setProjects] = useState<ProjectSummary[]>([])
@@ -22,7 +35,12 @@ export function CrossDeviceSyncPanel() {
   const [endpoint, setEndpoint] = useState('')
   const [deviceId, setDeviceId] = useState('')
   const [pairingSecret, setPairingSecret] = useState('')
-  const [scopePreview, setScopePreview] = useState<SyncScopePreview | null>(null)
+  const [projectVersions, setProjectVersions] = useState<Record<string, ProjectVersionChoice[]>>({})
+  const [selectedVersions, setSelectedVersions] = useState<Record<string, string[]>>({})
+  const [includeAssetsByProject, setIncludeAssetsByProject] = useState<Record<string, boolean>>({})
+  const [includeBoardByProject, setIncludeBoardByProject] = useState<Record<string, boolean>>({})
+  const [scopePreviews, setScopePreviews] = useState<SyncScopePreview[]>([])
+  const [deleteProjectId, setDeleteProjectId] = useState('')
   const [deleteObjectId, setDeleteObjectId] = useState('')
   const [deleteReceiptId, setDeleteReceiptId] = useState('')
   const [deleteNotice, setDeleteNotice] = useState<string | null>(null)
@@ -41,25 +59,78 @@ export function CrossDeviceSyncPanel() {
       .catch(() => {})
   }, [])
 
+  const loadProjectVersions = async (projectId: string) => {
+    try {
+      const detail = await api.projectGet(projectId)
+      const choices: ProjectVersionChoice[] = []
+      for (const art of detail.artifacts ?? []) {
+        const history = await api.artifactHistory(art.artifactId)
+        choices.push({
+          artifactId: art.artifactId,
+          title: art.title,
+          versions: history.map((v) => ({ id: v.id, versionNumber: v.versionNumber })),
+        })
+      }
+      setProjectVersions((prev) => ({ ...prev, [projectId]: choices }))
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '加载项目作品版本失败')
+    }
+  }
+
   const toggleProject = (projectId: string, checked: boolean) => {
+    setError(null)
     setConfig((prev) => ({
       ...prev,
       projectIds: checked
         ? Array.from(new Set([...prev.projectIds, projectId]))
         : prev.projectIds.filter((id) => id !== projectId),
     }))
+    if (checked) {
+      if (!projectVersions[projectId]) {
+        void loadProjectVersions(projectId)
+      }
+      setSelectedVersions((prev) => ({ ...prev, [projectId]: prev[projectId] ?? [] }))
+      setIncludeAssetsByProject((prev) => ({ ...prev, [projectId]: prev[projectId] ?? false }))
+      setIncludeBoardByProject((prev) => ({ ...prev, [projectId]: prev[projectId] ?? false }))
+      setDeleteProjectId((prev) => prev || projectId)
+    } else {
+      setScopePreviews((prev) => prev.filter((item) => item.projectId !== projectId))
+      setDeleteProjectId((prev) => (prev === projectId ? '' : prev))
+    }
   }
+
+  const toggleVersion = (projectId: string, versionId: string, checked: boolean) => {
+    setSelectedVersions((prev) => {
+      const current = prev[projectId] ?? []
+      return {
+        ...prev,
+        [projectId]: checked
+          ? Array.from(new Set([...current, versionId]))
+          : current.filter((id) => id !== versionId),
+      }
+    })
+  }
+
+  const selectedVersionIdsFor = (projectId: string) => selectedVersions[projectId] ?? []
 
   const handlePreviewScope = async () => {
     setError(null)
-    const targetProjectId = config.projectIds[0]
-    if (!targetProjectId) {
+    if (config.projectIds.length === 0) {
       setError('请先勾选至少一个要同步的项目后再预览同步清单')
       return
     }
     try {
-      const preview = await api.syncPreviewScope(targetProjectId, [], true)
-      setScopePreview(preview)
+      const previews = await Promise.all(
+        config.projectIds.map((projectId) =>
+          api.syncPreviewScope(
+            projectId,
+            selectedVersionIdsFor(projectId),
+            Boolean(includeBoardByProject[projectId]),
+            Boolean(includeAssetsByProject[projectId]),
+          ),
+        ),
+      )
+      setScopePreviews(previews)
     } catch (e) {
       setError(e instanceof Error ? e.message : '预览同步范围失败')
     }
@@ -67,7 +138,7 @@ export function CrossDeviceSyncPanel() {
 
   const handleConfirmRemoteDelete = async () => {
     if (!deleteObjectId.trim()) return
-    const targetProjectId = config.projectIds[0]
+    const targetProjectId = deleteProjectId || config.projectIds[0]
     if (!targetProjectId) {
       setError('请先勾选对应同步项目再执行远端删除确认')
       return
@@ -97,15 +168,33 @@ export function CrossDeviceSyncPanel() {
       setError('默认不选任何项目，请先勾选至少一个项目后再启用同步')
       return
     }
+    const projectScopes: SyncProjectScopeInput[] = config.projectIds.map((projectId) => ({
+      projectId,
+      selectedVersionIds: selectedVersionIdsFor(projectId),
+      includeAssets: Boolean(includeAssetsByProject[projectId]),
+      includeBoard: Boolean(includeBoardByProject[projectId]),
+    }))
+    const hasAnySelection = projectScopes.some(
+      (scope) =>
+        scope.selectedVersionIds.length > 0 || scope.includeAssets || scope.includeBoard,
+    )
+    if (!hasAnySelection) {
+      setError('请逐项目勾选至少一个要同步的作品版本、依赖资源或画布后再启用')
+      return
+    }
     try {
+      const allSelectedVersions = Array.from(
+        new Set(projectScopes.flatMap((scope) => scope.selectedVersionIds)),
+      )
       const next = await api.syncEnable(
         endpoint,
         config.projectIds,
         deviceId,
-        null,
-        true,
-        true,
+        allSelectedVersions,
+        false,
+        false,
         pairingSecret.trim() || null,
+        projectScopes,
       )
       setConfig(next)
       setPairingSecret('')
@@ -125,10 +214,18 @@ export function CrossDeviceSyncPanel() {
   }
 
   const handleRevoke = async () => {
-    const next = await api.syncDisableAndRevoke()
-    setConfig(next)
-    setState(null)
+    try {
+      const next = await api.syncDisableAndRevoke()
+      setConfig(next)
+      setScopePreviews([])
+      setState(null)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '停用并撤销同步失败')
+    }
   }
+
+  const projectName = (projectId: string) =>
+    projects.find((p) => p.project.id === projectId)?.project.name ?? projectId
 
   return (
     <section aria-label="自选跨设备加密同步" className="flex flex-col gap-3 rounded-control border border-border bg-surface p-4 text-xs">
@@ -138,7 +235,7 @@ export function CrossDeviceSyncPanel() {
           <div>
             <h3 className="m-0 text-sm font-medium text-foreground">端到端加密跨设备同步（默认关闭）</h3>
             <p className="m-0 text-muted-foreground">
-              仅同步获选项目内勾选的作品版本、依赖资源与画布；默认排除聊天、原文来源、记忆、日志与凭据；严格离线优先级高于同步。
+              仅同步获选项目内显式勾选的作品版本、依赖资源与画布；默认排除聊天、原文来源、私有品牌资源、记忆、日志与凭据；严格离线优先级高于同步。
             </p>
           </div>
         </div>
@@ -164,18 +261,71 @@ export function CrossDeviceSyncPanel() {
         {projects.length === 0 ? (
           <span className="text-muted-foreground">当前工作区暂无可同步项目，请先在「项目」中创建项目。</span>
         ) : (
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-col gap-2">
             {projects.map((p) => {
-              const checked = config.projectIds.includes(p.project.id)
+              const projectId = p.project.id
+              const checked = config.projectIds.includes(projectId)
+              const versionChoices = projectVersions[projectId]
+              const chosenVersions = selectedVersionIdsFor(projectId)
               return (
-                <label key={p.project.id} className="inline-flex items-center gap-1.5 rounded-sm bg-surface px-2 py-1 text-foreground">
-                  <input
-                    type="checkbox"
-                    checked={checked}
-                    onChange={(e) => toggleProject(p.project.id, e.target.checked)}
-                  />
-                  {p.project.name}
-                </label>
+                <div key={projectId} className="flex flex-col gap-1.5 rounded-sm border border-border/60 bg-surface px-2 py-1.5">
+                  <label className="inline-flex items-center gap-1.5 text-foreground">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={(e) => toggleProject(projectId, e.target.checked)}
+                    />
+                    {p.project.name}
+                  </label>
+                  {checked && (
+                    <div className="flex flex-col gap-1.5 pl-5">
+                      {!versionChoices ? (
+                        <span className="text-muted-foreground">正在加载项目作品版本…</span>
+                      ) : versionChoices.length === 0 ? (
+                        <span className="text-muted-foreground">该项目暂无可同步的作品版本（可单独勾选依赖资源/画布）</span>
+                      ) : (
+                        versionChoices.map((choice) => (
+                          <div key={choice.artifactId} className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-medium text-foreground">{choice.title}</span>
+                            {choice.versions.map((version) => (
+                              <label key={version.id} className="inline-flex items-center gap-1 rounded-sm bg-tonal/40 px-1.5 py-0.5 text-muted-foreground">
+                                <input
+                                  type="checkbox"
+                                  aria-label={`${choice.title} v${version.versionNumber}`}
+                                  checked={chosenVersions.includes(version.id)}
+                                  onChange={(e) => toggleVersion(projectId, version.id, e.target.checked)}
+                                />
+                                v{version.versionNumber}
+                              </label>
+                            ))}
+                          </div>
+                        ))
+                      )}
+                      <div className="flex flex-wrap gap-3 text-muted-foreground">
+                        <label className="inline-flex items-center gap-1">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(includeAssetsByProject[projectId])}
+                            onChange={(e) =>
+                              setIncludeAssetsByProject((prev) => ({ ...prev, [projectId]: e.target.checked }))
+                            }
+                          />
+                          同步项目依赖资源（排除私有品牌资源）
+                        </label>
+                        <label className="inline-flex items-center gap-1">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(includeBoardByProject[projectId])}
+                            onChange={(e) =>
+                              setIncludeBoardByProject((prev) => ({ ...prev, [projectId]: e.target.checked }))
+                            }
+                          />
+                          同步项目画布
+                        </label>
+                      </div>
+                    </div>
+                  )}
+                </div>
               )
             })}
           </div>
@@ -231,16 +381,37 @@ export function CrossDeviceSyncPanel() {
         )}
       </div>
 
-      {scopePreview && (
-        <div className="rounded-control border border-border/70 bg-tonal/40 p-2 text-muted-foreground">
-          待同步作品版本：{scopePreview.includedVersions.length} · 排除敏感类别：{scopePreview.excludedCategories.join('、') || '默认全排除'}
-          {scopePreview.missingDependencies.length > 0 && (
-            <div className="mt-1 text-warning">缺少依赖：{scopePreview.missingDependencies.join(', ')}</div>
-          )}
+      {scopePreviews.length > 0 && (
+        <div className="flex flex-col gap-1.5 rounded-control border border-border/70 bg-tonal/40 p-2 text-muted-foreground">
+          {scopePreviews.map((preview) => (
+            <div key={preview.projectId}>
+              <span className="text-foreground">{projectName(preview.projectId)}：</span>
+              待同步作品版本 {preview.includedVersions.length} 个 · 依赖资源 {preview.includedAssets.length} 个 ·
+              画布{preview.includedBoard ? '含' : '不含'} · 排除敏感类别：
+              {preview.excludedCategories.join('、') || '默认全排除'}
+              {preview.missingDependencies.length > 0 && (
+                <div className="mt-1 text-warning">缺少依赖：{preview.missingDependencies.join(', ')}</div>
+              )}
+            </div>
+          ))}
         </div>
       )}
 
       <div className="flex flex-wrap items-center gap-2 border-t border-border/60 pt-2">
+        <select
+          aria-label="远端删除所属项目"
+          value={deleteProjectId || config.projectIds[0] || ''}
+          onChange={(e) => setDeleteProjectId(e.target.value)}
+          className="rounded-control border border-border bg-tonal/50 px-2 py-1 text-foreground"
+        >
+          {projects
+            .filter((p) => config.projectIds.includes(p.project.id))
+            .map((p) => (
+              <option key={p.project.id} value={p.project.id}>
+                {p.project.name}
+              </option>
+            ))}
+        </select>
         <input
           type="text"
           value={deleteObjectId}

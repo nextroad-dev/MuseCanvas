@@ -20,7 +20,8 @@ pub const MODELS_DEV_API_URL: &str = "https://models.dev/api.json";
 const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(20);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CatalogModelEntry {
     pub catalog_source: String,
     pub provider_key: String,

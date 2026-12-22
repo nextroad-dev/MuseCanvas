@@ -249,9 +249,13 @@ export function ExportDialog({
   const needsTiledAck = Boolean(
     mode === 'png' && htmlLongPlan?.plan.requiresTiling && !allowTiledLongScreenshot,
   )
+  const previewFresh = Boolean(
+    exportPreview && activeArtifact && isExportPreviewFresh(exportPreview, activeArtifact.versionId),
+  )
   const previewIsStale = Boolean(
     exportPreview && activeArtifact && !isExportPreviewFresh(exportPreview, activeArtifact.versionId),
   )
+  const previewMissing = !previewFresh
   const needsRawAck = supportsSafeStatic && mode === 'raw' && !acknowledgeRaw
   const needsUnsavedChoice = draftDirty && !unsavedAcknowledged
   const ext = activeArtifact ? defaultExtForMode(activeArtifact.type, mode, activeArtifact.language) : 'txt'
@@ -645,8 +649,9 @@ export function ExportDialog({
           </button>
           <button
             type="button"
-            disabled={exporting || needsUnsavedChoice || needsRawAck || needsTiledAck || previewIsStale || !targetPath.trim()}
-            onClick={() =>
+            disabled={exporting || needsUnsavedChoice || needsRawAck || needsTiledAck || previewMissing || !targetPath.trim()}
+            onClick={() => {
+              if (previewMissing || !exportPreview) return
               void onSubmit({
                 mode,
                 targetPath: targetPath.trim(),
@@ -655,9 +660,9 @@ export function ExportDialog({
                 acknowledgeRawUntrusted: acknowledgeRaw,
                 pageBreaks,
                 allowTiledLongScreenshot,
-                previewDigest: exportPreview?.digest ?? null,
+                previewDigest: exportPreview.digest,
               })
-            }
+            }}
             className={buttonClass('primary', 'sm')}
           >
             <DownloadSimpleIcon className={iconSize.xs} aria-hidden="true" />

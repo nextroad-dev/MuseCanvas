@@ -148,6 +148,7 @@ export function ProjectBrandPanel({ projectId, projectName }: ProjectBrandPanelP
   const [selectedArtifactId, setSelectedArtifactId] = useState<string>('')
   const [diffPreview, setDiffPreview] = useState<ProjectBrandDiffPreview | null>(null)
   const [visualDiff, setVisualDiff] = useState<BrandVisualDiffResult | null>(null)
+  const [visualDiffBinding, setVisualDiffBinding] = useState<{ projectId: string; artifactId: string; versionId: string } | null>(null)
   const [applyNotice, setApplyNotice] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [applying, setApplying] = useState(false)
@@ -207,8 +208,10 @@ export function ProjectBrandPanel({ projectId, projectName }: ProjectBrandPanelP
         setVisualDiff(
           buildBrandAppliedContent(doc.content, doc.type, nextPalette, parsedFonts, boundAssetIds),
         )
+        setVisualDiffBinding({ projectId, artifactId: doc.id, versionId: doc.versionId })
       } else {
         setVisualDiff(null)
+        setVisualDiffBinding(null)
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : '生成品牌差异预览失败')
@@ -216,11 +219,21 @@ export function ProjectBrandPanel({ projectId, projectName }: ProjectBrandPanelP
   }
 
   const handleApplyToArtifact = async () => {
-    if (!selectedArtifactId || !visualDiff) return
+    if (!selectedArtifactId || !visualDiff || !visualDiffBinding) return
     setApplying(true)
     setError(null)
     try {
       const doc = await api.artifactRead(selectedArtifactId)
+      if (
+        visualDiffBinding.projectId !== projectId ||
+        doc.id !== selectedArtifactId ||
+        doc.id !== visualDiffBinding.artifactId ||
+        doc.versionId !== visualDiffBinding.versionId
+      ) {
+        setVisualDiff(null)
+        setVisualDiffBinding(null)
+        throw new Error('目标作品或项目已切换/版本已变化，请重新预览品牌差异后再应用')
+      }
       const updated = await api.artifactUpdate(
         doc.id,
         doc.versionId,
@@ -333,7 +346,12 @@ export function ProjectBrandPanel({ projectId, projectName }: ProjectBrandPanelP
           <select
             aria-label="品牌应用目标作品"
             value={selectedArtifactId}
-            onChange={(e) => setSelectedArtifactId(e.target.value)}
+            onChange={(e) => {
+              setSelectedArtifactId(e.target.value)
+              setVisualDiff(null)
+              setVisualDiffBinding(null)
+              setApplyNotice(null)
+            }}
             className={inputClass}
           >
             {projectArtifacts.map((art) => (

@@ -44,6 +44,11 @@ import {
   useStore,
 } from '@/state/store'
 import { resolveSidebarScrollTarget } from './sidebar-helpers'
+import {
+  createFavoritesRefreshGate,
+  runFavoritesRefresh,
+  subscribeFavoritesChanged,
+} from './favorites-sync'
 
 export type SidebarView = 'chat' | 'search' | 'library' | 'projects' | 'archived'
 
@@ -108,6 +113,15 @@ export function Sidebar({
       .catch(() => {})
   }, [])
 
+  const [favoriteRefreshGate] = useState(createFavoritesRefreshGate)
+  const refreshFavorites = useCallback(() => {
+    void runFavoritesRefresh({
+      gate: favoriteRefreshGate,
+      listFavorites: () => api.messageListFavorites(selectedProjectId),
+      apply: setFavoriteConversationIds,
+    })
+  }, [favoriteRefreshGate, selectedProjectId])
+
   useEffect(() => {
     void api
       .smartFilterList(selectedProjectId)
@@ -116,12 +130,20 @@ export function Sidebar({
         setActiveSmartFilterId((cur) => (filters.some((f) => f.id === cur) ? cur : null))
       })
       .catch(() => {})
-    void api
-      .messageListFavorites(selectedProjectId)
-      .then((favorites) => setFavoriteConversationIds(new Set(favorites.map((m) => m.conversationId))))
-      .catch(() => {})
+    refreshFavorites()
     refreshTrashList()
-  }, [refreshTrashList, selectedProjectId])
+  }, [refreshFavorites, refreshTrashList, selectedProjectId])
+
+  // A09: favorite toggles happen in other panes/windows; refresh the favorite-only filter immediately.
+  useEffect(() => {
+    const unsubscribe = subscribeFavoritesChanged(() => refreshFavorites())
+    const onWindowFocus = () => refreshFavorites()
+    window.addEventListener('focus', onWindowFocus)
+    return () => {
+      unsubscribe()
+      window.removeEventListener('focus', onWindowFocus)
+    }
+  }, [refreshFavorites])
 
   useEffect(() => {
     if (trashOpen) refreshTrashList()

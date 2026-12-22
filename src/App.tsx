@@ -26,6 +26,7 @@ import { SourcePanel } from '@/features/sources/source-panel'
 import { initAppearance } from '@/lib/appearance'
 import { installDesktopGuards, isTauriDesktop } from '@/lib/desktop'
 import { api } from '@/lib/backend'
+import { escapeLayerTransition } from '@/lib/escape-layers'
 import { SPRING_PANEL, TRANSITION_EXIT, viewFadeVariants } from '@/lib/motion'
 import type {
   ActiveArtifactContext,
@@ -293,20 +294,25 @@ export function App() {
         }
       }
       if (e.key === 'Escape' && !commandPaletteOpen) {
-        if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return
-        if (viewMode === 'fullscreen') {
+        // A12: Esc exits exactly one layer. An expanded artifact panel owns its
+        // own Esc handler (and calls preventDefault); skip App modes while expanded.
+        const transition = escapeLayerTransition({
+          defaultPrevented: e.defaultPrevented,
+          dialogOpen: Boolean(document.querySelector('[role="dialog"], [role="alertdialog"]')),
+          artifactPanelExpanded: expanded && sidebarView === 'chat',
+          viewMode,
+          focusMode,
+        })
+        if (transition.handledByApp) {
           e.preventDefault()
-          setViewMode(focusMode ? 'focus' : 'normal')
-        } else if (focusMode) {
-          e.preventDefault()
-          setFocusMode(false)
-          setViewMode('normal')
+          setViewMode(transition.nextViewMode)
+          setFocusMode(transition.nextFocusMode)
         }
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [commandPaletteOpen, focusMode, shortcutBindings, viewMode])
+  }, [commandPaletteOpen, expanded, focusMode, shortcutBindings, sidebarView, viewMode])
   const [isResizing, setIsResizing] = useState(false)
   const [artifactUi, setArtifactUi] = useState<ArtifactUiState>(loadArtifactUi)
   const [unreadUpdates, setUnreadUpdates] = useState<Record<string, boolean>>({})

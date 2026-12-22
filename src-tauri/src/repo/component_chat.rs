@@ -130,6 +130,67 @@ pub fn apply_visual_node_ops(
     }
     let mut doc: Value = serde_json::from_str(content)
         .map_err(|e| crate::contract::AppError::invalid(format!("Composition JSON 无效：{e}")))?;
+    if doc.get("schemaVersion").and_then(Value::as_u64) == Some(2) {
+        let rendered = crate::artifact_spec::composer::rendered(&doc)?;
+        let old_components = doc
+            .get("components")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut wrapper = serde_json::json!({"schemaVersion": 1, "root": rendered});
+        if let Some(locked) = doc.get("_lockedNodeIds") {
+            wrapper["_lockedNodeIds"] = locked.clone();
+        }
+        let out = apply_visual_node_ops(&wrapper.to_string(), ops)?;
+        let parsed: Value = serde_json::from_str(&out)?;
+        let root = parsed.get("root").cloned().unwrap_or(Value::Null);
+        fn rebuild_v2(
+            node: &Value,
+            old: &serde_json::Map<String, Value>,
+            comps: &mut serde_json::Map<String, Value>,
+        ) -> Value {
+            let t = node.get("type").and_then(Value::as_str).unwrap_or("");
+            if matches!(t, "Page" | "Section" | "Stack" | "Grid") {
+                let mut obj = node.as_object().cloned().unwrap_or_default();
+                let kids = obj
+                    .remove("children")
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default();
+                let rebuilt = kids.iter().map(|c| rebuild_v2(c, old, comps)).collect();
+                obj.insert("children".into(), Value::Array(rebuilt));
+                return Value::Object(obj);
+            }
+            let id = node.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+            let mut props = node.as_object().cloned().unwrap_or_default();
+            props.remove("id");
+            props.remove("type");
+            props.remove("children");
+            let name = old
+                .get(&id)
+                .and_then(|c| c.get("name"))
+                .cloned()
+                .unwrap_or_else(|| json!(id));
+            let mut comp = serde_json::Map::new();
+            comp.insert("name".into(), name);
+            comp.insert("type".into(), json!(t));
+            comp.insert("props".into(), Value::Object(props));
+            comps.insert(id.clone(), Value::Object(comp));
+            json!({ "ref": id })
+        }
+        let mut new_components = old_components;
+        let new_layout = rebuild_v2(&root, &new_components.clone(), &mut new_components);
+        let mut final_doc = doc.clone();
+        final_doc["layout"] = new_layout;
+        final_doc["components"] = Value::Object(new_components);
+        if let Some(locked) = parsed.get("_lockedNodeIds") {
+            final_doc["_lockedNodeIds"] = locked.clone();
+        } else if let Some(obj) = final_doc.as_object_mut() {
+            obj.remove("_lockedNodeIds");
+        }
+        let serialized = serde_json::to_string_pretty(&final_doc)?;
+        crate::artifact_spec::validate_composition_json(&serialized)?;
+        return Ok(serialized);
+    }
     let root_key = if doc.get("layout").is_some() { "layout" } else { "root" };
     let mut locked_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Some(arr) = doc.get("_lockedNodeIds").and_then(Value::as_array) {
@@ -217,6 +278,11 @@ pub fn apply_visual_node_ops(
                     .or_else(|| root.get("id").and_then(Value::as_str))
                     .unwrap_or("root")
                     .to_owned();
+                if locked_ids.contains(&target_parent) {
+                    return Err(crate::contract::AppError::invalid(format!(
+                        "目标容器「{target_parent}」已锁定，禁止复制节点进入"
+                    )));
+                }
                 let parent = find_node_mut(root, &target_parent)
                     .ok_or_else(|| crate::contract::AppError::not_found("未找到复制目标容器"))?;
                 let children = parent

@@ -15,12 +15,83 @@ import type {
   SheetWorkbookSpec,
 } from '@/lib/contract'
 
+export interface SheetArtifactCallbacks {
+  onUpdated?: (doc: ArtifactDocument) => void
+  onSelectArtifact?: (doc: ArtifactDocument) => void
+}
+
+export interface FilteredSheetRow {
+  row: string[]
+  sourceIndex: number
+}
+
+/** Filters data rows against a column while always preserving the header row (source index 0). */
+export function filterSheetRows(
+  cells: string[][],
+  filterColumn: number,
+  filterValue: string,
+): FilteredSheetRow[] {
+  if (cells.length === 0) return []
+  const header: FilteredSheetRow = { row: cells[0] ?? [], sourceIndex: 0 }
+  const needle = filterValue.trim()
+  if (!needle) {
+    return cells.map((row, sourceIndex) => ({ row, sourceIndex }))
+  }
+  const matches = cells
+    .slice(1)
+    .map((row, index) => ({ row, sourceIndex: index + 1 }))
+    .filter(({ row }) => (row[filterColumn] ?? '').includes(needle))
+  return [header, ...matches]
+}
+
+export interface SheetImportClient {
+  sheetImportFile: (
+    conversationId: string,
+    title: string,
+    format: string,
+    rawContent: string,
+  ) => Promise<ArtifactDocument>
+}
+
+export type SheetImportResult =
+  | { ok: true; doc: ArtifactDocument }
+  | { ok: false; error: string }
+
+/** Executes a sheet import and converts rejections into a displayable error result. */
+export async function executeSheetImport(
+  client: SheetImportClient,
+  input: { conversationId: string; title: string; format: string; rawContent: string },
+): Promise<SheetImportResult> {
+  try {
+    const doc = await client.sheetImportFile(
+      input.conversationId,
+      input.title,
+      input.format,
+      input.rawContent,
+    )
+    return { ok: true, doc }
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : '导入表格失败' }
+  }
+}
+
+/** Signals both list refresh (updated) and explicit selection of a newly created sheet artifact. */
+export function notifySheetArtifactCreated(
+  doc: ArtifactDocument,
+  callbacks: SheetArtifactCallbacks,
+): void {
+  callbacks.onUpdated?.(doc)
+  callbacks.onSelectArtifact?.(doc)
+}
+
 export function SheetArtifactView({
   artifact,
   onUpdated,
+  onSelectArtifact,
 }: {
   artifact: ArtifactDocument
   onUpdated?: (doc: ArtifactDocument) => void
+  onSelectArtifact?: (doc: ArtifactDocument) => void
 }) {
   const workbook = useMemo<SheetWorkbookSpec | null>(() => {
     try {
@@ -52,6 +123,10 @@ export function SheetArtifactView({
         ? [{ column: filterColumn, op: 'contains', value: filterValue.trim() }]
         : [],
     [filterColumn, filterValue],
+  )
+  const displayedRows = useMemo(
+    () => filterSheetRows(rows, filterColumn, filterValue),
+    [rows, filterColumn, filterValue],
   )
 
   useEffect(() => {
@@ -129,38 +204,52 @@ export function SheetArtifactView({
   }
 
   const handleImportCsv = async () => {
-    if (!importCsv.trim()) return
-    const doc = await api.sheetImportFile(
-      artifact.conversationId,
-      `${artifact.title} (导入)`,
-      'csv',
-      importCsv,
-    )
+    if (!importCsv.trim()) {
+      setNotice('请输入要导入的 CSV 内容')
+      return
+    }
+    const result = await executeSheetImport(api, {
+      conversationId: artifact.conversationId,
+      title: `${artifact.title} (导入)`,
+      format: 'csv',
+      rawContent: importCsv,
+    })
+    if (!result.ok) {
+      setNotice(`导入 CSV 失败：${result.error}`)
+      return
+    }
     setImportCsv('')
     setImportOpen(false)
-    onUpdated?.(doc)
-    setNotice('已导入 CSV/XLSX 工作簿')
+    notifySheetArtifactCreated(result.doc, { onUpdated, onSelectArtifact })
+    setNotice('已导入 CSV 工作簿')
   }
 
   const handleImportXlsxFile = async (file: File) => {
+    let rawContent = ''
     try {
       const bytes = new Uint8Array(await file.arrayBuffer())
       let binary = ''
       for (let i = 0; i < bytes.length; i += 0x8000) {
         binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
       }
-      const doc = await api.sheetImportFile(
-        artifact.conversationId,
-        `${artifact.title} (${file.name})`,
-        'xlsx',
-        btoa(binary),
-      )
-      setImportOpen(false)
-      onUpdated?.(doc)
-      setNotice('已导入 XLSX 工作簿')
+      rawContent = btoa(binary)
     } catch (e) {
-      setNotice(e instanceof Error ? e.message : '导入 XLSX 失败')
+      setNotice(e instanceof Error ? `读取 XLSX 文件失败：${e.message}` : '读取 XLSX 文件失败')
+      return
     }
+    const result = await executeSheetImport(api, {
+      conversationId: artifact.conversationId,
+      title: `${artifact.title} (${file.name})`,
+      format: 'xlsx',
+      rawContent,
+    })
+    if (!result.ok) {
+      setNotice(`导入 XLSX 失败：${result.error}`)
+      return
+    }
+    setImportOpen(false)
+    notifySheetArtifactCreated(result.doc, { onUpdated, onSelectArtifact })
+    setNotice('已导入 XLSX 工作簿')
   }
 
   const handleExportSheet = async (format: 'csv' | 'xlsx') => {
@@ -353,7 +442,7 @@ export function SheetArtifactView({
       <div className="min-h-0 flex-1 overflow-auto rounded-control border border-border">
         <table className="w-full border-collapse text-left">
           <tbody>
-            {rows.map((row, ri) => (
+            {displayedRows.map(({ row, sourceIndex: ri }) => (
               <tr key={ri} className={ri === 0 ? 'border-b border-border bg-tonal font-medium' : 'border-b border-border/60'}>
                 {row.map((cell, ci) => {
                   const draftKey = `${activeSheet}:${ri}:${ci}`

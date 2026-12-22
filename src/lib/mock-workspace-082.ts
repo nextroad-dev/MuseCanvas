@@ -4,6 +4,9 @@
  */
 import type {
   AppError,
+  ArtifactEditTargetRef,
+  AttachedSearchSource,
+  SendPreviewSliceInput,
   ArtifactDocument,
   ArtifactExportResult,
   ArtifactProposalBatchDecisionInput,
@@ -65,6 +68,7 @@ import type {
   StorageBlobEntry,
   StorageCleanupPreview,
   SyncConfig,
+  SyncProjectScopeInput,
   SyncScopePreview,
   SyncState,
   SyncTombstone,
@@ -703,23 +707,52 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       modelId: string,
       draftContent: string,
       ephemeral = false,
+      attachments: SendPreviewSliceInput[] = [],
+      sources: AttachedSearchSource[] = [],
+      editTarget: ArtifactEditTargetRef | null = null,
     ): Promise<RedactedRequestPreview> => {
+      if (ephemeral && (attachments.length > 0 || sources.length > 0 || editTarget !== null)) {
+        return ctx.fail(err('invalid', 'Ephemeral sessions do not support attachments, sources or edit targets'))
+      }
       let redactedSegments = 0
       const mask = (text: string, re: RegExp, repl: string) =>
         text.replace(re, () => {
           redactedSegments += 1
           return repl
         })
-      let clean = draftContent
-      clean = mask(
-        clean,
-        /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
-        '[已脱敏私钥]',
-      )
-      clean = mask(clean, /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [已脱敏]')
-      clean = mask(clean, /\b(?:sk-[A-Za-z0-9_-]{4,}|ghp_[A-Za-z0-9]{4,}|xox[baprs]-[A-Za-z0-9-]{4,})\b/g, '[已脱敏]')
-      clean = mask(clean, /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[已脱敏]')
-      const payload = { modelId, ephemeral, messages: [{ role: 'user', content: clean }] }
+      const redact = (raw: string) => {
+        let clean = raw
+        clean = mask(clean, /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, '[redacted-private-key]')
+        clean = mask(clean, /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted-token]')
+        clean = mask(clean, /\b(?:sk-[A-Za-z0-9_-]{4,}|ghp_[A-Za-z0-9]{4,}|xox[baprs]-[A-Za-z0-9-]{4,})\b/g, '[redacted-secret]')
+        clean = mask(clean, /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[redacted-email]')
+        return clean
+      }
+      const clean = redact(draftContent)
+      const contextNotes: string[] = []
+      for (const item of attachments) {
+        contextNotes.push(redact(`[attachment: ${item.assetId}]`))
+      }
+      for (const src of sources) {
+        contextNotes.push(redact(`[source: ${src.title ?? ''} ${src.url ?? ''}]`))
+      }
+      if (editTarget) {
+        contextNotes.push(redact(`[edit-target: ${editTarget.artifactTitle ?? editTarget.artifactId ?? 'artifact'}]`))
+      }
+      const payload = {
+        modelId,
+        ephemeral,
+        system: null,
+        messages: [
+          {
+            role: 'user',
+            content: clean,
+            attachmentCount: attachments.length,
+            sourceCount: sources.length,
+          },
+        ],
+        contextNotes,
+      }
       return ctx.later({
         requestId: ctx.newId(),
         conversationId,
@@ -731,7 +764,7 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       }, 10)
     },
 
-    // ---- C01-C04 visual editing
+    
     artifactApplyVisualPatch: (
       conversationId: string,
       artifactId: string,
@@ -1916,28 +1949,72 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
         'titleField',
         'subtitleField',
       ])
+      const layouts = ['card', 'list', 'table', 'grid', 'stack', 'kanban']
+      const safeField = (value: unknown): boolean =>
+        typeof value === 'string' &&
+        value.length > 0 &&
+        new TextEncoder().encode(value).length <= 48 &&
+        !/[<>(){}[\]"'`=\\]/.test(value)
+      const safeScalar = (value: unknown): boolean => {
+        if (typeof value === 'number' || typeof value === 'boolean') return true
+        if (typeof value !== 'string' || value.length > 128) return false
+        const lower = value.toLowerCase()
+        if (/[<>`\\{}]/.test(value)) return false
+        return !['javascript:', 'vbscript:', 'data:', 'expression(', 'url(', 'srcdoc', 'iframe', 'script'].some((f) => lower.includes(f))
+      }
+      const validateFields = (value: unknown): boolean => Array.isArray(value) && value.length <= 64 && value.every(safeField)
+      const validateStyle = (value: unknown, allowed: string[]): boolean => {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+        const entries = Object.entries(value as Record<string, unknown>)
+        if (entries.length > 24) return false
+        return entries.every(([k, v]) => !k.toLowerCase().startsWith('on') && allowed.includes(k) && safeScalar(v))
+      }
+      const themeKeys = ['background', 'surface', 'foreground', 'muted', 'accent', 'border', 'font', 'fontFamily', 'radius', 'mode', 'primary', 'secondary']
+      const cardStyleKeys = ['radius', 'padding', 'border', 'background', 'borderColor', 'shadow', 'density']
       for (const [k, v] of Object.entries(renderer)) {
-        if (!allowedKeys.has(k)) {
+        if (!allowedKeys.has(k) || k.toLowerCase().startsWith('on')) {
           return ctx.fail(err('invalid', `自定义作品类型仅允许声明式白名单字段，已拒绝未知或可执行字段 (${k})`))
         }
         if (k === 'layout') {
-          const layouts = ['card', 'list', 'table', 'grid', 'stack', 'kanban']
           if (typeof v !== 'string' || !layouts.includes(v)) {
             return ctx.fail(err('invalid', `不支持的声明式布局类型：${String(v)}`))
           }
-        }
-        if (k === 'fields') {
-          if (!Array.isArray(v)) {
-            return ctx.fail(err('invalid', 'fields 必须为字段名称数组'))
+        } else if (k === 'fields') {
+          if (!validateFields(v)) {
+            return ctx.fail(err('invalid', 'fields 必须为合法字段名称数组'))
           }
-          for (const field of v) {
-            if (
-              typeof field !== 'string' ||
-              field.length === 0 ||
-              new TextEncoder().encode(field).length > 48 ||
-              /[<>(){}"';=`]/.test(field)
-            ) {
-              return ctx.fail(err('invalid', `字段名「${String(field)}」包含非法字符`))
+        } else if (k === 'columns') {
+          if (typeof v !== 'number' || !Number.isInteger(v) || v < 1 || v > 12) {
+            return ctx.fail(err('invalid', 'columns 必须为 1..=12 的整数'))
+          }
+        } else if (k === 'titleField' || k === 'subtitleField') {
+          if (!safeField(v)) {
+            return ctx.fail(err('invalid', `${k} 字段名非法`))
+          }
+        } else if (k === 'theme') {
+          if (!validateStyle(v, themeKeys)) {
+            return ctx.fail(err('invalid', 'theme 仅允许声明式白名单字段'))
+          }
+        } else if (k === 'cardStyle') {
+          if (!validateStyle(v, cardStyleKeys)) {
+            return ctx.fail(err('invalid', 'cardStyle 仅允许声明式白名单字段'))
+          }
+        } else if (k === 'sections') {
+          if (!Array.isArray(v) || v.length > 48) {
+            return ctx.fail(err('invalid', 'sections 必须为数组'))
+          }
+          for (const [idx, section] of v.entries()) {
+            if (!section || typeof section !== 'object' || Array.isArray(section)) {
+              return ctx.fail(err('invalid', `sections[${idx}] 必须为对象`))
+            }
+            for (const [sk, sv] of Object.entries(section as Record<string, unknown>)) {
+              if (sk === 'title') {
+                if (!safeScalar(sv)) return ctx.fail(err('invalid', `sections[${idx}].title 非法`))
+              } else if (sk === 'fields') {
+                if (!validateFields(sv)) return ctx.fail(err('invalid', `sections[${idx}].fields 非法`))
+              } else {
+                return ctx.fail(err('invalid', `sections[${idx}] 含未知字段 (${sk})`))
+              }
             }
           }
         }
@@ -1945,12 +2022,24 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       const raw = JSON.stringify(renderer).toLowerCase()
       for (const forbidden of [
         '<script',
+        '</',
         'javascript:',
+        'vbscript:',
+        'data:text/html',
         'eval(',
         'function(',
-        'onclick',
-        'onerror',
         'new function',
+        'onload',
+        'onerror',
+        'onclick',
+        'onmouseover',
+        'onfocus',
+        'onpointer',
+        'oninput',
+        'onchange',
+        'iframe',
+        'srcdoc',
+        'url(',
       ]) {
         if (raw.includes(forbidden)) {
           return ctx.fail(
@@ -1972,17 +2061,15 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
     syncPreviewScope: (
       projectId: string,
       selectedVersionIds: string[],
-      includeBoard = true,
+      includeBoard = false,
+      includeAssets = false,
     ): Promise<SyncScopePreview> => {
-      const saved = syncScopeConfigs.get(projectId)
-      const versions = selectedVersionIds.length > 0 ? selectedVersionIds : (saved?.selectedVersionIds ?? [])
-      const includeAssets = saved?.includeAssets ?? true
       return ctx.later({
         projectId,
-        includedVersions: versions,
+        includedVersions: [...selectedVersionIds],
         includedAssets: includeAssets ? ['asset-preview'] : [],
-        includedBoard: includeBoard && (saved?.includeBoard ?? true),
-        excludedCategories: ['chatHistory', 'rawSources', 'credentials', 'userMemories'],
+        includedBoard: includeBoard,
+        excludedCategories: ['chatHistory', 'rawSources', 'privateBrandAssets', 'credentials', 'userMemories', 'auditLogs', 'toolApprovals', 'localSettings'],
         missingDependencies: [],
       }, 10)
     },
@@ -1991,31 +2078,52 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       projectIds: string[],
       pairedDeviceId: string,
       selectedVersionIds: string[] | null = null,
-      includeAssets = true,
-      includeBoard = true,
+      includeAssets = false,
+      includeBoard = false,
       _pairingSecret: string | null = null,
+      projectScopes: SyncProjectScopeInput[] | null = null,
     ): Promise<SyncConfig> => {
       const cleanEndpoint = endpoint.trim()
-      const isLocalLoopback =
-        cleanEndpoint.startsWith('http://127.0.0.1') || cleanEndpoint.startsWith('http://localhost')
-      if (!cleanEndpoint.startsWith('https://') && !isLocalLoopback) {
-        return ctx.fail(err('invalid', '跨设备同步端点必须使用 HTTPS 协议'))
+      let parsed: URL
+      try {
+        parsed = new URL(cleanEndpoint)
+      } catch {
+        return ctx.fail(err('invalid', '同步端点 URL 格式无效'))
+      }
+      if (parsed.username || parsed.password) {
+        return ctx.fail(err('invalid', '同步端点禁止包含用户名或密码'))
+      }
+      if (parsed.hash) {
+        return ctx.fail(err('invalid', '同步端点禁止包含片段标识'))
+      }
+      const host = parsed.hostname.toLowerCase()
+      const loopback = host === 'localhost' || host === '127.0.0.1' || host === '[::1]'
+      if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && loopback)) {
+        return ctx.fail(err('invalid', '跨设备同步端点必须使用 HTTPS（仅本机回环允许 HTTP）'))
       }
       if (!pairedDeviceId.trim()) {
         return ctx.fail(err('invalid', '启用跨设备同步前必须完成新设备配对'))
       }
-      for (const pid of projectIds) {
-        syncScopeConfigs.set(pid, {
-          selectedVersionIds: [...(selectedVersionIds ?? [])],
-          includeAssets,
-          includeBoard,
+      const scopes = projectScopes ?? projectIds.map((pid) => ({
+        projectId: pid,
+        selectedVersionIds: [...(selectedVersionIds ?? [])],
+        includeAssets,
+        includeBoard,
+      }))
+      const effectiveProjectIds = projectIds.filter((pid) => scopes.some((s) => s.projectId === pid))
+      for (const scope of scopes) {
+        if (effectiveProjectIds.length > 0 && !effectiveProjectIds.includes(scope.projectId)) continue
+        syncScopeConfigs.set(scope.projectId, {
+          selectedVersionIds: [...scope.selectedVersionIds],
+          includeAssets: scope.includeAssets,
+          includeBoard: scope.includeBoard,
         })
       }
       syncConfig = {
         enabled: true,
-        endpoint: cleanEndpoint,
-        projectIds: [...projectIds],
-        pairedDeviceId: pairedDeviceId.trim(),
+        endpoint: cleanEndpoint.replace(/\/+$/, ''),
+        projectIds: effectiveProjectIds.length > 0 ? [...effectiveProjectIds] : [...projectIds],
+        pairedDeviceId: pairedDeviceId.trim().replace(/\/+$/, ''),
       }
       return ctx.later(structuredClone(syncConfig), 10)
     },

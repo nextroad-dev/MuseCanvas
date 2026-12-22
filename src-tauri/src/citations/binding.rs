@@ -197,6 +197,162 @@ pub fn list_message_sources(
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// D04: Explicit scope for resolving which binding of a source snapshot belongs to the
+/// current conversation (and optionally a specific message/artifact/version/binding).
+#[derive(Debug, Clone, Copy)]
+pub struct SourceBindingScope<'a> {
+    pub conversation_id: &'a str,
+    pub binding_id: Option<&'a str>,
+    pub message_id: Option<&'a str>,
+    pub artifact_id: Option<&'a str>,
+    pub version_id: Option<&'a str>,
+}
+
+impl<'a> SourceBindingScope<'a> {
+    pub fn conversation(conversation_id: &'a str) -> Self {
+        Self {
+            conversation_id,
+            binding_id: None,
+            message_id: None,
+            artifact_id: None,
+            version_id: None,
+        }
+    }
+
+    fn has_entity_filter(&self) -> bool {
+        self.binding_id.is_some()
+            || self.message_id.is_some()
+            || self.artifact_id.is_some()
+            || self.version_id.is_some()
+    }
+}
+
+/// Resolves a source snapshot's binding ID strictly within `scope.conversation_id`.
+/// Never falls back to a global first binding from another conversation or project.
+pub fn resolve_scoped_binding_id(
+    conn: &Connection,
+    scope: &SourceBindingScope<'_>,
+    snapshot_id: &str,
+) -> AppResult<Option<String>> {
+    // Message bindings are only eligible when no artifact/version scope was requested.
+    if scope.artifact_id.is_none() && scope.version_id.is_none() {
+        let mut stmt = conn.prepare(
+            "SELECT ms.id, ms.message_id
+             FROM message_sources ms
+             JOIN messages m ON m.id = ms.message_id
+             WHERE ms.source_id = ?1 AND m.conversation_id = ?2
+             ORDER BY ms.id ASC",
+        )?;
+        let rows = stmt.query_map(params![snapshot_id, scope.conversation_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (binding_id, message_id) = row?;
+            if let Some(wanted) = scope.binding_id {
+                if binding_id != wanted {
+                    continue;
+                }
+            }
+            if let Some(wanted) = scope.message_id {
+                if message_id != wanted {
+                    continue;
+                }
+            }
+            return Ok(Some(binding_id));
+        }
+    }
+
+    // Artifact bindings are only eligible when no message scope was requested.
+    if scope.message_id.is_none() {
+        let mut stmt = conn.prepare(
+            "SELECT avs.id, avs.artifact_id, avs.version_id
+             FROM artifact_version_sources avs
+             JOIN artifacts a ON a.id = avs.artifact_id
+             WHERE avs.source_id = ?1 AND a.conversation_id = ?2
+             ORDER BY avs.id ASC",
+        )?;
+        let rows = stmt.query_map(params![snapshot_id, scope.conversation_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (binding_id, artifact_id, version_id) = row?;
+            if let Some(wanted) = scope.binding_id {
+                if binding_id != wanted {
+                    continue;
+                }
+            }
+            if let Some(wanted) = scope.artifact_id {
+                if artifact_id != wanted {
+                    continue;
+                }
+            }
+            if let Some(wanted) = scope.version_id {
+                if version_id != wanted {
+                    continue;
+                }
+            }
+            return Ok(Some(binding_id));
+        }
+    }
+
+    Ok(None)
+}
+
+/// D04: Returns true only when the snapshot is visible inside the supplied scope.
+/// - With an explicit entity filter (binding/message/artifact/version), the snapshot must
+///   have a matching binding in the current conversation.
+/// - Without an entity filter, a snapshot bound exclusively to other conversations/projects
+///   is rejected; an unbound snapshot (legacy/manual rows) remains accessible because it
+///   cannot leak another conversation's data.
+pub fn snapshot_accessible_in_scope(
+    conn: &Connection,
+    scope: &SourceBindingScope<'_>,
+    snapshot_id: &str,
+) -> AppResult<bool> {
+    let scoped_binding = resolve_scoped_binding_id(conn, scope, snapshot_id)?;
+    if scope.has_entity_filter() {
+        return Ok(scoped_binding.is_some());
+    }
+    if scoped_binding.is_some() {
+        return Ok(true);
+    }
+    let bound_anywhere: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM message_sources WHERE source_id = ?1)
+             OR EXISTS(SELECT 1 FROM artifact_version_sources WHERE source_id = ?1)",
+        [snapshot_id],
+        |r| r.get(0),
+    )?;
+    Ok(!bound_anywhere)
+}
+
+pub fn list_message_sources_scoped(
+    conn: &Connection,
+    conversation_id: &str,
+    message_id: &str,
+) -> AppResult<Vec<SourceBindingView>> {
+    let mut stmt = conn.prepare(
+        "SELECT ms.id, ms.local_label, ms.label_group, ms.position, ms.anchor_json,
+                s.id, s.kind, s.title, s.safe_url, s.canonical_url, s.domain, s.retrieved_at,
+                s.published_at, s.provider_id, s.provider_display_name, s.provider_kind,
+                s.batch_id, s.run_id, s.query_text, s.snippet, s.snippet_basis, s.supports_facts,
+                s.asset_id, s.asset_sha256, s.asset_name, s.locator_json, s.warnings_json,
+                s.duplicate_of_source_id, s.republication_of_source_id, s.created_at
+         FROM message_sources ms
+         JOIN messages m ON m.id = ms.message_id
+         JOIN source_snapshots s ON s.id = ms.source_id
+         WHERE m.conversation_id = ?1 AND ms.message_id = ?2
+         ORDER BY COALESCE(ms.position, 999999) ASC, ms.local_label ASC",
+    )?;
+    let rows = stmt.query_map(params![conversation_id, message_id], |row| {
+        source_binding_view_from_row(row, 0)
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Batch-loads bound sources for a set of message IDs scoped strictly to `conversation_id`.
 /// Deduplicates input IDs, ignores non-existent/deleted/cross-conversation IDs, executes one
 /// set-based SQL query per chunk (up to `MESSAGE_SOURCES_SQL_CHUNK_SIZE` IDs), and preserves
@@ -438,6 +594,56 @@ pub fn revalidate_version_bindings(
         link_lead_labels,
         unreferenced_bound_labels,
     })
+}
+
+pub fn list_version_sources_scoped(
+    conn: &Connection,
+    conversation_id: &str,
+    artifact_id: &str,
+    version_id: &str,
+) -> AppResult<Vec<SourceBindingView>> {
+    let mut stmt = conn.prepare(
+        "SELECT avs.id, avs.local_label, avs.label_group, avs.position, avs.anchor_json, avs.verification_status,
+                s.id, s.kind, s.title, s.safe_url, s.canonical_url, s.domain, s.retrieved_at,
+                s.published_at, s.provider_id, s.provider_display_name, s.provider_kind,
+                s.batch_id, s.run_id, s.query_text, s.snippet, s.snippet_basis, s.supports_facts,
+                s.asset_id, s.asset_sha256, s.asset_name, s.locator_json, s.warnings_json,
+                s.duplicate_of_source_id, s.republication_of_source_id, s.created_at
+         FROM artifact_version_sources avs
+         JOIN artifacts a ON a.id = avs.artifact_id
+         JOIN source_snapshots s ON s.id = avs.source_id
+         WHERE a.conversation_id = ?1 AND avs.artifact_id = ?2 AND avs.version_id = ?3
+         ORDER BY COALESCE(avs.position, 999999) ASC, avs.local_label ASC",
+    )?;
+    let rows = stmt.query_map(params![conversation_id, artifact_id, version_id], |row| {
+        let label_group = row
+            .get::<_, String>(2)?
+            .parse::<CitationLabelGroup>()
+            .unwrap_or(CitationLabelGroup::AutoBatch);
+        let anchor_raw: Option<String> = row.get(4)?;
+        let anchor = anchor_raw.and_then(|s| serde_json::from_str(&s).ok());
+        let snapshot = snapshot_from_row_offset(row, 6)?;
+        let stored_status = row
+            .get::<_, String>(5)?
+            .parse::<SourceVerificationStatus>()
+            .ok();
+        let live_status = derive_verification_status(&snapshot);
+        let verification_status = if live_status == SourceVerificationStatus::AssetMissing {
+            SourceVerificationStatus::AssetMissing
+        } else {
+            stored_status.unwrap_or(live_status)
+        };
+        Ok(SourceBindingView {
+            binding_id: row.get(0)?,
+            local_label: row.get(1)?,
+            label_group,
+            position: row.get(3)?,
+            anchor,
+            verification_status,
+            snapshot,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 pub fn list_version_sources(
@@ -729,5 +935,89 @@ mod batch_tests {
         }
         assert_eq!(batch_205.len(), 205);
         assert_eq!(counter.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn d04_scoped_binding_resolution_and_listing_never_leak_cross_conversation() {
+        let conn = test_conn();
+        let conv_a = conversation::create(&conn, "scope-a").unwrap();
+        let conv_b = conversation::create(&conn, "scope-b").unwrap();
+        let snap = seed_snapshot(&conn, "scope");
+        let msg_a = message::insert(&conn, &conv_a.id, MessageRole::Assistant, "[A1]", MessageStatus::Done, None).unwrap();
+        let msg_b = message::insert(&conn, &conv_b.id, MessageRole::Assistant, "[A1]", MessageStatus::Done, None).unwrap();
+        let binding_a = bind_sources_to_message(
+            &conn,
+            &msg_a.id,
+            &[SourceBindingDraft {
+                source_id: snap.id.clone(),
+                local_label: "A1".to_owned(),
+                label_group: CitationLabelGroup::Manual,
+                position: Some(0),
+                anchor: None,
+            }],
+        )
+        .unwrap()[0]
+            .binding_id
+            .clone();
+        let binding_b = bind_sources_to_message(
+            &conn,
+            &msg_b.id,
+            &[SourceBindingDraft {
+                source_id: snap.id.clone(),
+                local_label: "A1".to_owned(),
+                label_group: CitationLabelGroup::Manual,
+                position: Some(0),
+                anchor: None,
+            }],
+        )
+        .unwrap()[0]
+            .binding_id
+            .clone();
+
+        let scope_a = SourceBindingScope::conversation(&conv_a.id);
+        let scope_b = SourceBindingScope::conversation(&conv_b.id);
+        assert_eq!(
+            resolve_scoped_binding_id(&conn, &scope_a, &snap.id).unwrap().as_deref(),
+            Some(binding_a.as_str())
+        );
+        assert_eq!(
+            resolve_scoped_binding_id(&conn, &scope_b, &snap.id).unwrap().as_deref(),
+            Some(binding_b.as_str())
+        );
+        // Explicit binding from another conversation must not resolve in scope A.
+        let cross_scope = SourceBindingScope {
+            binding_id: Some(binding_b.as_str()),
+            ..scope_a
+        };
+        assert_eq!(resolve_scoped_binding_id(&conn, &cross_scope, &snap.id).unwrap(), None);
+        assert!(!snapshot_accessible_in_scope(&conn, &cross_scope, &snap.id).unwrap());
+        // Explicit message from another conversation is rejected as well.
+        let cross_msg = SourceBindingScope {
+            message_id: Some(msg_b.id.as_str()),
+            ..scope_a
+        };
+        assert!(!snapshot_accessible_in_scope(&conn, &cross_msg, &snap.id).unwrap());
+        // Scoped listing filters cross-conversation message IDs.
+        assert_eq!(list_message_sources_scoped(&conn, &conv_a.id, &msg_a.id).unwrap().len(), 1);
+        assert!(list_message_sources_scoped(&conn, &conv_a.id, &msg_b.id).unwrap().is_empty());
+
+        // A snapshot bound only to conv B is not accessible from conv A.
+        let snap_b_only = seed_snapshot(&conn, "b-only");
+        let msg_b2 = message::insert(&conn, &conv_b.id, MessageRole::Assistant, "[B1]", MessageStatus::Done, None).unwrap();
+        bind_sources_to_message(
+            &conn,
+            &msg_b2.id,
+            &[SourceBindingDraft {
+                source_id: snap_b_only.id.clone(),
+                local_label: "B1".to_owned(),
+                label_group: CitationLabelGroup::Manual,
+                position: Some(0),
+                anchor: None,
+            }],
+        )
+        .unwrap();
+        assert!(!snapshot_accessible_in_scope(&conn, &scope_a, &snap_b_only.id).unwrap());
+        assert!(snapshot_accessible_in_scope(&conn, &scope_b, &snap_b_only.id).unwrap());
+        assert_eq!(resolve_scoped_binding_id(&conn, &scope_a, &snap_b_only.id).unwrap(), None);
     }
 }

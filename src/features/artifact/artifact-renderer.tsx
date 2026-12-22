@@ -709,6 +709,7 @@ export function ArtifactRenderer({
   onSelectTarget,
   selectedIsolatedNode,
   overlayNonce,
+  onSelectIsolatedNode,
   sources,
   onOpenSource,
   previewAttemptKey,
@@ -725,7 +726,27 @@ export function ArtifactRenderer({
 }: ArtifactRendererProps) {
   const effectiveAttemptKey = previewAttemptKey ?? `${artifact.id}:${artifact.versionId}`
   const isolatedFingerprint = selectedIsolatedNode?.nodeFingerprint ?? undefined
-  const overlayNonceValid = overlayNonce ? verifyOverlayMessageNonce(overlayNonce, overlayNonce) : false
+  const [overlayNonceValid, setOverlayNonceValid] = useState(false)
+  useEffect(() => {
+    setOverlayNonceValid(false)
+    if (!overlayNonce) return
+    const handleMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return
+      const data = event.data as
+        | { type?: unknown; nonce?: unknown; selection?: IsolatedNodeSelection }
+        | null
+      if (!data || data.type !== 'muse:isolated-selection' || typeof data.nonce !== 'string') {
+        return
+      }
+      if (!verifyOverlayMessageNonce(data.nonce, overlayNonce)) return
+      setOverlayNonceValid(true)
+      if (data.selection && onSelectIsolatedNode) {
+        onSelectIsolatedNode(data.selection)
+      }
+    }
+    window.addEventListener('message', handleMessage)
+    return () => window.removeEventListener('message', handleMessage)
+  }, [overlayNonce, onSelectIsolatedNode])
   const chartParsed = useMemo(
     () => (artifact.type === 'chart' ? parseChartSpec(artifact.content) : null),
     [artifact.type, artifact.content],
@@ -882,16 +903,62 @@ export function ArtifactRenderer({
       return withSourcesFooter(<SlidesArtifactView artifact={artifact} onUpdated={onDocumentUpdated} />)
     default: {
       if (customArtifactType && customArtifactType.active !== false) {
+        let parsed: Record<string, unknown> = {}
+        try {
+          const raw = JSON.parse(artifact.content)
+          if (raw && typeof raw === 'object' && !Array.isArray(raw)) parsed = raw as Record<string, unknown>
+        } catch {
+          parsed = {}
+        }
+        const renderer = (customArtifactType.renderer ?? {}) as {
+          layout?: unknown
+          fields?: unknown
+          cardStyle?: unknown
+          sections?: unknown
+        }
+        const layout = typeof renderer.layout === 'string' ? renderer.layout : 'card'
+        const fields = Array.isArray(renderer.fields)
+          ? renderer.fields.filter((f): f is string => typeof f === 'string' && f.trim().length > 0)
+          : Object.keys(parsed)
+        const sections = Array.isArray(renderer.sections)
+          ? renderer.sections.filter((s): s is { title?: unknown; fields?: unknown } => Boolean(s && typeof s === 'object'))
+          : []
+        const formatValue = (value: unknown) =>
+          Array.isArray(value)
+            ? value.map((v) => String(v)).join(' · ')
+            : typeof value === 'object' && value !== null
+              ? JSON.stringify(value)
+              : String(value ?? '')
+        const cardStyle = renderer.cardStyle && typeof renderer.cardStyle === 'object' ? (renderer.cardStyle as Record<string, unknown>) : {}
         return withSourcesFooter(
-          <div className="h-full overflow-auto bg-surface p-5 text-xs">
-            <div className="rounded-control border border-border bg-tonal/40 p-4">
-              <div className="font-medium text-foreground">
-                自定义声明式作品 · {customArtifactType.typeKey} (v{customArtifactType.schemaVersion})
-              </div>
-              <pre className="mt-2 overflow-auto font-mono whitespace-pre-wrap text-foreground">
-                {artifact.content}
-              </pre>
-            </div>
+          <div data-custom-declarative={layout} className="h-full overflow-auto bg-surface p-5 text-xs">
+            <article className="rounded-control border border-border bg-tonal/40 p-4" style={{ borderRadius: typeof cardStyle.radius === 'string' ? cardStyle.radius : undefined }}>
+              <header className="mb-3 flex items-center justify-between gap-2">
+                <span className="font-medium text-foreground">{artifact.title}</span>
+                <span className="font-mono text-muted-foreground">custom:{customArtifactType.typeKey} · {layout}</span>
+              </header>
+              {sections.length > 0 ? (
+                sections.map((section, idx) => {
+                  const sectionFields = Array.isArray(section.fields)
+                    ? section.fields.filter((f): f is string => typeof f === 'string')
+                    : fields
+                  return (
+                    <section key={idx} className="mb-3 border-t border-border pt-2">
+                      {typeof section.title === 'string' && <h3 className="mb-1 text-muted-foreground">{section.title}</h3>}
+                      {layout === 'table' ? (
+                        <table className="w-full border-collapse text-left"><tbody>{sectionFields.map((field) => <tr key={field}><th className="border-b border-border py-1 pr-2 font-medium">{field}</th><td className="border-b border-border py-1">{formatValue(parsed[field])}</td></tr>)}</tbody></table>
+                      ) : (
+                        <dl className={layout === 'grid' ? 'grid grid-cols-2 gap-2' : 'flex flex-col gap-1'}>{sectionFields.map((field) => <div key={field} className="rounded-sm bg-surface px-2 py-1"><dt className="text-muted-foreground">{field}</dt><dd className="m-0 break-words text-foreground">{formatValue(parsed[field])}</dd></div>)}</dl>
+                      )}
+                    </section>
+                  )
+                })
+              ) : layout === 'table' ? (
+                <table className="w-full border-collapse text-left"><tbody>{fields.map((field) => <tr key={field}><th className="border-b border-border py-1 pr-2 font-medium">{field}</th><td className="border-b border-border py-1">{formatValue(parsed[field])}</td></tr>)}</tbody></table>
+              ) : (
+                <dl className={layout === 'grid' ? 'grid grid-cols-2 gap-2' : 'flex flex-col gap-1'}>{fields.map((field) => <div key={field} className="rounded-sm bg-surface px-2 py-1"><dt className="text-muted-foreground">{field}</dt><dd className="m-0 break-words text-foreground">{formatValue(parsed[field])}</dd></div>)}</dl>
+              )}
+            </article>
           </div>,
         )
       }

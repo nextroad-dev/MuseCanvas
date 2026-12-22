@@ -125,7 +125,7 @@ pub async fn learn(
     let Some(session) = lock_db(&state).ok().and_then(|c| smart::eligible(&c, &msg)) else {
         return;
     };
-    let _lock = {
+    let lock = {
         let Ok(mut locks) = LOCKS.lock() else { return };
         locks.retain(|_, v| v.strong_count() > 0);
         let lock = locks
@@ -135,6 +135,7 @@ pub async fn learn(
         locks.insert(session.clone(), Arc::downgrade(&lock));
         lock
     };
+    let _guard = lock.lock().await;
     let cancel = CancellationToken::new();
     let inflight_key = format!("memory:{session}:{}", repo::new_id());
     if let Ok(mut map) = state.inflight.lock() {
@@ -150,19 +151,30 @@ pub async fn learn(
         _ = tokio::time::sleep(Duration::from_millis(450)) => {}
     }
     let _cleanup = QueueCleanup(&state, &msg);
-    let job = {
+    let (job, audit_dest) = {
         let Ok(conn) = lock_db(&state) else { cleanup(&state); return; };
-        if crate::runtime::ensure_outbound_allowed(&conn, "memory.learn", "memory", Some(&session), Some(&inflight_key)).is_err() {
+        let dest = crate::runtime::resolve_target(&conn, &*state.creds, &model)
+            .ok()
+            .map(|t| {
+                url::Url::parse(&t.config.base_url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_owned))
+                    .unwrap_or_else(|| t.config.base_url.clone())
+            })
+            .unwrap_or_else(|| "local-provider".to_owned());
+        if crate::runtime::ensure_outbound_allowed(&conn, &dest, "memory", Some(&session), Some(&inflight_key)).is_err() {
             cleanup(&state);
             return;
         }
-        match smart::prepare(&conn, &msg) { Ok(j) => j, Err(_) => { cleanup(&state); return; } }
+        match smart::prepare(&conn, &msg) {
+            Ok(j) => (j, dest),
+            Err(_) => { cleanup(&state); return; }
+        }
     };
-    let audit_dest = job.model.as_deref().unwrap_or(&model).to_owned();
     let input_bytes = job.input.len() as u64;
     let outcome = extract_with_cancel(
         adapter.as_ref(),
-        &audit_dest,
+        job.model.as_deref().unwrap_or(&model),
         &job.input,
         cancel.clone(),
     )
@@ -190,7 +202,6 @@ pub async fn learn(
 }
 
 #[allow(dead_code)]
-#[allow(dead_code)]
 pub(crate) async fn extract(
     adapter: &dyn ProviderAdapter,
     model: &str,
@@ -199,6 +210,7 @@ pub(crate) async fn extract(
     extract_with_cancel(adapter, model, input, CancellationToken::new()).await
 }
 
+#[allow(dead_code)]
 pub(crate) async fn extract_with_cancel(
     adapter: &dyn ProviderAdapter,
     model: &str,

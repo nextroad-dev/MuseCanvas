@@ -205,47 +205,138 @@ pub fn artifact_region_annotations_batch_inner(
             return Err(AppError::invalid("区域批注坐标或宽高不合法"));
         }
         let ann_id = repo::new_id();
-        // Region annotations never auto-generate a whole-document replacement proposal;
-        // only an explicit, non-empty replacement fragment creates a proposal.
-        let proposal_id = if let Some(proposed) = item
+        // Bind every region annotation to a real local target (never a whole-document replacement).
+        // Markdown/HTML uses the annotated paragraph line; Composition binds to the first matching node.
+        let target: ArtifactEditTarget = if doc.r#type == ArtifactType::Composition {
+            let parsed: Value = serde_json::from_str(&doc.content)
+                .map_err(|e| AppError::invalid(format!("Composition JSON 无效：{e}")))?;
+            let rendered = if parsed["schemaVersion"] == 2 {
+                crate::artifact_spec::composer::rendered(&parsed)?
+            } else {
+                parsed.get("root").cloned().unwrap_or(Value::Null)
+            };
+            fn first_leaf_id(node: &Value, want: Option<&str>) -> Option<String> {
+                if let Some(id) = node.get("id").and_then(Value::as_str) {
+                    if node.get("type").and_then(Value::as_str) != Some("Page") {
+                        let id_matches = want == Some(id);
+                        let text_matches = want.is_some_and(|label| {
+                            node.get("props")
+                                .map(|p| p.to_string().contains(label))
+                                .unwrap_or(false)
+                                || node
+                                    .get("text")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|t| t.contains(label))
+                        });
+                        if id_matches || text_matches {
+                            return Some(id.to_owned());
+                        }
+                    }
+                }
+                if let Some(children) = node.get("children").and_then(Value::as_array) {
+                    for child in children {
+                        if let Some(id) = first_leaf_id(child, want) {
+                            return Some(id);
+                        }
+                    }
+                }
+                None
+            }
+            fn first_leaf_any(node: &Value) -> Option<String> {
+                if let Some(id) = node.get("id").and_then(Value::as_str) {
+                    if node.get("type").and_then(Value::as_str) != Some("Page")
+                        && node
+                            .get("children")
+                            .and_then(Value::as_array)
+                            .is_none_or(|arr| arr.is_empty())
+                    {
+                        return Some(id.to_owned());
+                    }
+                }
+                if let Some(children) = node.get("children").and_then(Value::as_array) {
+                    for child in children {
+                        if let Some(id) = first_leaf_any(child) {
+                            return Some(id);
+                        }
+                    }
+                }
+                None
+            }
+            let node_id = first_leaf_id(&rendered, item.region.label.as_deref())
+                .or_else(|| first_leaf_any(&rendered))
+                .or_else(|| {
+                    rendered
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                })
+                .ok_or_else(|| AppError::invalid("Composition 中未找到可批注的节点"))?;
+            ArtifactEditTarget {
+                kind: ArtifactTargetKind::CompositionNode,
+                node_id: Some(node_id),
+                start_line: None,
+                end_line: None,
+                paragraph_index: None,
+                occurrence: None,
+                heading_path: Vec::new(),
+                preview_text: item.region.label.clone(),
+            }
+        } else {
+            let line_count = doc.content.lines().count().max(1) as u32;
+            let line = ((item.region.y.max(0.0) as u32 / 24) + 1).clamp(1, line_count);
+            ArtifactEditTarget {
+                kind: ArtifactTargetKind::MarkdownParagraph,
+                node_id: None,
+                start_line: Some(line),
+                end_line: Some(line),
+                paragraph_index: None,
+                occurrence: None,
+                heading_path: Vec::new(),
+                preview_text: item.region.label.clone(),
+            }
+        };
+        let spec = repo::artifact::target_to_patch_spec(&target)?;
+        let located = repo::artifact::locate_target(doc.r#type, &doc.content, &spec, None)?;
+        let requested = item
             .proposed_fragment
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if proposed == note {
-                return Err(AppError::invalid(
-                    "批注建议替换片段不能直接等同于批注说明，请明确填写局部替换内容",
-                ));
+            .filter(|s| !s.is_empty());
+        let proposed_fragment = match requested {
+            Some(fragment) => {
+                if doc.r#type == ArtifactType::Composition {
+                    let parsed_fragment: Value = serde_json::from_str(fragment).map_err(|_| {
+                        AppError::invalid("Composition 区域批注建议片段必须是合法节点 JSON")
+                    })?;
+                    let node_id = target.node_id.as_deref().unwrap_or("");
+                    if parsed_fragment.get("id").and_then(Value::as_str) != Some(node_id) {
+                        return Err(AppError::invalid(
+                            "Composition 批注建议片段必须保留目标节点 id",
+                        ));
+                    }
+                }
+                fragment.to_owned()
             }
-            let prop = repo::artifact::proposal_create(
-                &tx,
-                data_dir,
-                &ArtifactEditProposalCreateInput {
-                    conversation_id: conversation_id.to_owned(),
-                    artifact_id: artifact_id.to_owned(),
-                    base_version_id: base_version_id.to_owned(),
-                    target: ArtifactEditTarget {
-                        kind: ArtifactTargetKind::WholeDocument,
-                        node_id: None,
-                        start_line: None,
-                        end_line: None,
-                        paragraph_index: None,
-                        occurrence: None,
-                        heading_path: Vec::new(),
-                        preview_text: item.region.label.clone(),
-                    },
-                    proposed_fragment: proposed.to_owned(),
-                    proposed_title: None,
-                    change_summary: Some(note.to_owned()),
-                    request_id: None,
-                    call_id: None,
-                },
-            )?;
-            Some(prop.id)
-        } else {
-            None
+            // No replacement fragment: preserve the annotation as a no-op suggestion proposal
+            // so accept/reject/keep can each be decided without ever overwriting whole content.
+            None => located.original_fragment.clone(),
         };
+        let prop = repo::artifact::proposal_create(
+            &tx,
+            data_dir,
+            &ArtifactEditProposalCreateInput {
+                conversation_id: conversation_id.to_owned(),
+                artifact_id: artifact_id.to_owned(),
+                base_version_id: base_version_id.to_owned(),
+                target,
+                proposed_fragment,
+                proposed_title: None,
+                change_summary: Some(note.to_owned()),
+                request_id: None,
+                call_id: None,
+            },
+        )?;
+        let proposal_id = Some(prop.id);
         tx.execute(
             "INSERT INTO artifact_region_annotations
              (id, conversation_id, artifact_id, base_version_id, region_json, note, proposal_id, status, created_at)
@@ -888,7 +979,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(created.len(), 1);
-        assert!(created[0].proposal_id.is_none(), "annotation note alone must not create whole-doc proposal");
+        assert!(
+            created[0].proposal_id.is_some(),
+            "annotation note alone must be preserved as a no-op suggestion proposal, never a whole-doc overwrite"
+        );
 
         // Stale base version must be rejected before writing anything.
         let stale = artifact_region_annotations_batch_inner(

@@ -208,46 +208,114 @@ fn sync_status(state: &AppState, id: &str) -> AppResult<ModelSyncStatus> {
     provider::capabilities::get_sync_status(&conn, &state.model_meta_cache, &rec)
 }
 
+struct InflightGuard<'a> {
+    state: &'a AppState,
+    key: String,
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.state.inflight.lock() {
+            map.remove(&self.key);
+        }
+    }
+}
+
 async fn fetch_models(state: &AppState, id: &str) -> AppResult<Vec<RemoteModel>> {
     let rec = get_record(state, id)?;
     {
         let conn = lock_db(state)?;
         crate::runtime::ensure_outbound_allowed(&conn, &rec.base_url, "model", None, None)?;
     }
-    let fetch_result = if rec.auth_mode == AuthMode::CodexOAuth {
-        let oauth_cfg = codex::CodexOAuthConfig::default();
-        let (token, account_id) =
-            codex::ensure_valid_codex_token(state, &oauth_cfg, id, false).await?;
-        let cfg = ProviderConfig {
-            protocol: rec.protocol,
-            base_url: rec.base_url.clone(),
-            api_key: token,
-            auth_mode: rec.auth_mode,
-            account_id,
-        };
-        let adapter = provider::adapter_for(cfg, state.http.clone())?;
-        match adapter.list_models().await {
-            Ok(models) => Ok(models),
-            Err(e) if e.kind == crate::contract::ErrorKind::Auth => {
-                let (fresh_token, fresh_acct) =
-                    codex::ensure_valid_codex_token(state, &oauth_cfg, id, true).await?;
-                let retry_cfg = ProviderConfig {
-                    protocol: rec.protocol,
-                    base_url: rec.base_url.clone(),
-                    api_key: fresh_token,
-                    auth_mode: rec.auth_mode,
-                    account_id: fresh_acct,
-                };
-                let retry_adapter = provider::adapter_for(retry_cfg, state.http.clone())?;
-                retry_adapter.list_models().await
-            }
-            Err(e) => Err(e),
-        }
-    } else {
-        let cfg = provider_config(state, id)?;
-        let adapter = provider::adapter_for(cfg, state.http.clone())?;
-        adapter.list_models().await
+    let inflight_key = format!("models:{id}:{}", repo::new_id());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    {
+        let mut map = state
+            .inflight
+            .lock()
+            .map_err(|_| AppError::internal("inflight 状态锁已中毒"))?;
+        map.insert(inflight_key.clone(), cancel.clone());
+    }
+    let _guard = InflightGuard {
+        state,
+        key: inflight_key.clone(),
     };
+    let destination = rec.base_url.clone();
+    let oauth_cfg = codex::CodexOAuthConfig::default();
+    let network = async {
+        if rec.auth_mode == AuthMode::CodexOAuth {
+            let (token, account_id) =
+                codex::ensure_valid_codex_token(state, &oauth_cfg, id, false).await?;
+            let cfg = ProviderConfig {
+                protocol: rec.protocol,
+                base_url: rec.base_url.clone(),
+                api_key: token,
+                auth_mode: rec.auth_mode,
+                account_id,
+            };
+            let adapter = provider::adapter_for(cfg, state.http.clone())?;
+            match adapter.list_models().await {
+                Ok(models) => Ok(models),
+                Err(e) if e.kind == crate::contract::ErrorKind::Auth => {
+                    let (fresh_token, fresh_acct) =
+                        codex::ensure_valid_codex_token(state, &oauth_cfg, id, true).await?;
+                    let retry_cfg = ProviderConfig {
+                        protocol: rec.protocol,
+                        base_url: rec.base_url.clone(),
+                        api_key: fresh_token,
+                        auth_mode: rec.auth_mode,
+                        account_id: fresh_acct,
+                    };
+                    let retry_adapter = provider::adapter_for(retry_cfg, state.http.clone())?;
+                    retry_adapter.list_models().await
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            let cfg = provider_config(state, id)?;
+            let adapter = provider::adapter_for(cfg, state.http.clone())?;
+            adapter.list_models().await
+        }
+    };
+    let fetch_result = tokio::select! {
+        _ = cancel.cancelled() => Err(AppError::new(
+            crate::contract::ErrorKind::Network,
+            "模型列表获取已取消",
+        )),
+        res = network => res,
+    };
+    match &fetch_result {
+        Ok(models) => {
+            let response_bytes = serde_json::to_vec(models)
+                .map(|bytes| bytes.len() as u64)
+                .unwrap_or(0);
+            crate::runtime::record_outbound_audit_db(
+                state.db.as_ref(),
+                &destination,
+                "model",
+                response_bytes.saturating_add(destination.len() as u64),
+                "allowed",
+                None,
+                Some(&inflight_key),
+            );
+        }
+        Err(_) => {
+            let outcome = if cancel.is_cancelled() {
+                "cancelled"
+            } else {
+                "error"
+            };
+            crate::runtime::record_outbound_audit_db(
+                state.db.as_ref(),
+                &destination,
+                "model",
+                0,
+                outcome,
+                None,
+                Some(&inflight_key),
+            );
+        }
+    }
 
     // Re-read provider record so account_meta reflects any token refresh that just happened.
     let latest_rec = get_record(state, id)?;
@@ -344,23 +412,31 @@ pub async fn capability_catalog_sync(
     }
     let cancel = tokio_util::sync::CancellationToken::new();
     let inflight_key = format!("catalog-sync:{}", repo::new_id());
-    if let Ok(mut map) = state.inflight.lock() {
+    {
+        let mut map = state
+            .inflight
+            .lock()
+            .map_err(|_| AppError::internal("inflight 状态锁已中毒"))?;
         map.insert(inflight_key.clone(), cancel.clone());
     }
+    let _guard = InflightGuard {
+        state: &state,
+        key: inflight_key.clone(),
+    };
     let fetch_res = tokio::select! {
         _ = cancel.cancelled() => Err(AppError::new(crate::contract::ErrorKind::Network, "目录同步已取消")),
         res = provider::catalog::fetch_models_dev(&state.http) => res,
     };
-    if let Ok(mut map) = state.inflight.lock() {
-        map.remove(&inflight_key);
-    }
     let entries = match fetch_res {
         Ok(entries) => {
+            let bytes = serde_json::to_vec(&entries)
+                .map(|raw| raw.len() as u64)
+                .unwrap_or(0);
             crate::runtime::record_outbound_audit_db(
                 state.db.as_ref(),
                 "models.dev",
                 "catalog",
-                (entries.len() * 128) as u64,
+                bytes,
                 "allowed",
                 None,
                 Some(&inflight_key),
@@ -425,8 +501,9 @@ async fn probe_model(
         (target, adapter)
     };
 
+    let model_remote_id = target.model.remote_id.clone();
     let request = crate::provider::ChatRequest {
-        model: target.model.remote_id,
+        model: model_remote_id.clone(),
         system: Some(
             "Compatibility check: answer only with the word OK. Do not expose reasoning.".into(),
         ),
@@ -444,12 +521,30 @@ async fn probe_model(
         thinking,
         reasoning_summary: crate::contract::ReasoningSummaryMode::Off,
     };
+    let request_bytes = (model_remote_id.len()
+        + request
+            .system
+            .as_deref()
+            .map_or(0, str::len)
+        + request
+            .messages
+            .iter()
+            .map(|m| m.content.len())
+            .sum::<usize>()) as u64;
     let base_url_for_audit = target.config.base_url.clone();
     let cancel = tokio_util::sync::CancellationToken::new();
     let inflight_key = format!("probe:{model_id}:{}", repo::new_id());
-    if let Ok(mut map) = state.inflight.lock() {
+    {
+        let mut map = state
+            .inflight
+            .lock()
+            .map_err(|_| AppError::internal("inflight 状态锁已中毒"))?;
         map.insert(inflight_key.clone(), cancel.clone());
     }
+    let _guard = InflightGuard {
+        state,
+        key: inflight_key.clone(),
+    };
     let started = std::time::Instant::now();
     let check = async {
         let mut stream = adapter.stream(request, cancel.clone()).await?;
@@ -467,8 +562,16 @@ async fn probe_model(
                         ));
                     }
                 }
-                crate::provider::StreamChunk::ReasoningDelta(_)
-                | crate::provider::StreamChunk::ToolCallStart { .. }
+                crate::provider::StreamChunk::ReasoningDelta(text) => {
+                    output_bytes = output_bytes.saturating_add(text.len());
+                    if output_bytes > 4096 {
+                        return Err(AppError::new(
+                            crate::contract::ErrorKind::Provider,
+                            "capability probe response exceeded 4 KiB",
+                        ));
+                    }
+                }
+                crate::provider::StreamChunk::ToolCallStart { .. }
                 | crate::provider::StreamChunk::Usage(_) => {}
                 crate::provider::StreamChunk::ToolCall(_) => {
                     return Err(AppError::new(
@@ -482,16 +585,13 @@ async fn probe_model(
         Ok::<(bool, usize), AppError>((response_text_observed, output_bytes))
     };
     let probe_res = tokio::time::timeout(std::time::Duration::from_secs(20), check).await;
-    if let Ok(mut map) = state.inflight.lock() {
-        map.remove(&inflight_key);
-    }
     let (response_text_observed, output_bytes) = match probe_res {
         Ok(Ok(v)) => {
             crate::runtime::record_outbound_audit_db(
                 state.db.as_ref(),
                 &base_url_for_audit,
                 "model",
-                (v.1 as u64).max(64),
+                request_bytes.saturating_add(v.1 as u64),
                 "allowed",
                 None,
                 Some(&inflight_key),
@@ -512,12 +612,13 @@ async fn probe_model(
             return Err(err);
         }
         Err(_) => {
+            let outcome = if cancel.is_cancelled() { "cancelled" } else { "error" };
             crate::runtime::record_outbound_audit_db(
                 state.db.as_ref(),
                 &base_url_for_audit,
                 "model",
                 0,
-                "error",
+                outcome,
                 None,
                 Some(&inflight_key),
             );

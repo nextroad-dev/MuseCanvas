@@ -63,6 +63,21 @@ export function ProjectWorkflowPanel({
       setLastRun(state)
     } catch (e) {
       setError(e instanceof Error ? e.message : '流程运行被拦截')
+    } finally {
+      // Per-run consent is single-use: require re-checking before the next run/resume.
+      setToolAuthorized(false)
+    }
+  }
+
+  const resumeRun = async (runId: string) => {
+    setError(null)
+    try {
+      const state = await api.workflowRunResume(runId, toolAuthorized)
+      setLastRun(state)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '断点续跑被拦截')
+    } finally {
+      setToolAuthorized(false)
     }
   }
 
@@ -143,7 +158,7 @@ export function ProjectWorkflowPanel({
           </span>
           <button
             type="button"
-            onClick={() => void api.workflowRunResume(lastRun.runId, toolAuthorized).then(setLastRun)}
+            onClick={() => void resumeRun(lastRun.runId)}
             className={buttonClass('ghost', 'sm')}
           >
             <ArrowClockwiseIcon className={iconSize.xs} aria-hidden="true" />

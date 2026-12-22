@@ -197,6 +197,39 @@ export function ArtifactPanel({
     return [...existing, ...missing]
   }, [tabIds, artifacts])
 
+  const secondaryTabId = useMemo(
+    () => effectiveTabIds.find((id) => id !== activeId) ?? null,
+    [effectiveTabIds, activeId],
+  )
+  const secondaryArtifact = useMemo(
+    () => artifacts.find((a) => a.id === secondaryTabId) ?? null,
+    [artifacts, secondaryTabId],
+  )
+  const [splitDoc, setSplitDoc] = useState<ArtifactDocument | null>(null)
+  const [splitError, setSplitError] = useState<string | null>(null)
+  useEffect(() => {
+    if (!splitTabs || !secondaryTabId) {
+      setSplitDoc(null)
+      setSplitError(null)
+      return
+    }
+    let cancelled = false
+    setSplitError(null)
+    void api
+      .artifactRead(secondaryTabId)
+      .then((doc) => {
+        if (!cancelled) setSplitDoc(doc)
+      })
+      .catch((e) => {
+        if (cancelled) return
+        setSplitDoc(null)
+        setSplitError(e instanceof Error ? e.message : '次栏作品加载失败')
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [splitTabs, secondaryTabId, artifacts])
+
   const persistTabLayout = useCallback(
     (nextIds: string[], nextPinned: string[], nextSplit: boolean, nextExpanded: boolean) => {
       setTabIds(nextIds)
@@ -1003,6 +1036,7 @@ export function ArtifactPanel({
         errorMessage: recovery.snapshot.errorMessage,
         previewSrc: recovery.snapshot.previewSrc,
         previewSrcDoc: recovery.snapshot.previewSrcDoc,
+        displayedContent: recovery.snapshot.displayedContent,
         canContinueWaiting: recovery.snapshot.canContinueWaiting,
         retryDisabled: recovery.snapshot.retryDisabled,
         currentAttempt: recovery.snapshot.currentAttempt,
@@ -2070,7 +2104,7 @@ export function ArtifactPanel({
                         >
                           <option value="">默认尺寸</option>
                           <option value="sm">紧凑 (sm)</option>
-                          <option value="md">标准 (md)</option>
+                          <option value="base">标准 (base)</option>
                           <option value="lg">放大 (lg)</option>
                         </select>
                         <input
@@ -2082,7 +2116,10 @@ export function ArtifactPanel({
                         />
                         <button
                           type="button"
-                          disabled={effectiveVisualNodeIds.length === 0}
+                          disabled={
+                            effectiveVisualNodeIds.length === 0 ||
+                            effectiveVisualNodeIds.some((id) => lockedNodeIds.includes(id))
+                          }
                           onClick={() => {
                             const stylePatch: Record<string, unknown> = {}
                             if (visualTone) stylePatch.tone = visualTone
@@ -2346,7 +2383,7 @@ export function ArtifactPanel({
                             {
                               region: regionRect,
                               note: regionNote.trim(),
-                              proposedFragment: regionProposedFragment.trim() || null,
+                              proposedFragment: regionProposedFragment.trim() || regionNote.trim(),
                             },
                           ])
                           .then((created) => {
@@ -2433,7 +2470,8 @@ export function ArtifactPanel({
           </AnimatePresence>
 
           {/* Body: either unified ArtifactRenderer preview OR editable source/title view */}
-          <div className="min-h-0 flex-1 overflow-hidden bg-surface select-text">
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col xl:flex-row">
+          <div className="min-h-0 flex-1 overflow-hidden bg-surface select-text min-w-0">
             <AnimatePresence mode="wait" initial={false}>
               {!sourceMode && previewDoc ? (
                 <motion.div
@@ -2559,6 +2597,39 @@ export function ArtifactPanel({
                 </motion.div>
               ) : null}
             </AnimatePresence>
+          </div>
+          {splitTabs && secondaryArtifact && (
+            <aside
+              aria-label="并排次栏作品"
+              className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden border-t border-workspace-divider bg-surface xl:border-t-0 xl:border-l"
+            >
+              <div className="flex h-(--control-xs) shrink-0 items-center justify-between gap-2 border-b border-border px-3 text-xs">
+                <span className="truncate font-medium text-foreground">
+                  {secondaryArtifact.title}
+                </span>
+                <span className="shrink-0 text-muted-foreground">
+                  {artifactTypeLabel(secondaryArtifact.type)} · 并排对比
+                </span>
+              </div>
+              <div className="min-h-0 flex-1 overflow-hidden">
+                {splitError ? (
+                  <p role="alert" className="p-4 text-xs text-danger">
+                    {splitError}
+                  </p>
+                ) : splitDoc ? (
+                  <ArtifactRenderer
+                    key={`split:${splitDoc.id}:${splitDoc.versionId}`}
+                    artifact={splitDoc}
+                    onDocumentUpdated={() => onRetryLoad()}
+                  />
+                ) : (
+                  <div className="flex h-full items-center justify-center text-xs text-muted-foreground" aria-busy="true">
+                    正在加载次栏作品…
+                  </div>
+                )}
+              </div>
+            </aside>
+          )}
           </div>
         </>
       )}

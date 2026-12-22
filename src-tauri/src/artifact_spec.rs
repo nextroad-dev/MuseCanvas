@@ -998,6 +998,18 @@ pub fn apply_visual_patch(
     content: &str,
     patch: &crate::contract::CompositionVisualPatch,
 ) -> AppResult<String> {
+    apply_visual_patch_with_assets(content, patch, None, None)
+}
+
+/// Full variant used by commands that have already resolved a real asset from the asset store:
+/// `asset_svg` supplies sanitized SVG markup (used to replace `Svg` node content) and
+/// `asset_data_url` supplies a safe data URL for Markdown image nodes.
+pub fn apply_visual_patch_with_assets(
+    content: &str,
+    patch: &crate::contract::CompositionVisualPatch,
+    asset_svg: Option<&str>,
+    asset_data_url: Option<&str>,
+) -> AppResult<String> {
     if patch.node_ids.is_empty() {
         return Err(AppError::invalid("至少选择一个节点以应用可视化补丁"));
     }
@@ -1035,25 +1047,61 @@ pub fn apply_visual_patch(
     let mut root_val: Value = serde_json::from_str(content)
         .map_err(|e| AppError::invalid(format!("Composition JSON 解析失败：{e}")))?;
     let targets: HashSet<&str> = patch.node_ids.iter().map(|s| s.as_str()).collect();
+    let mut locked_ids: HashSet<String> = root_val
+        .get("_lockedNodeIds")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    fn collect_locked_inline(node: &Value, out: &mut HashSet<String>) {
+        if node.get("locked").and_then(Value::as_bool) == Some(true) {
+            if let Some(id) = node.get("id").and_then(Value::as_str) {
+                out.insert(id.to_owned());
+            }
+        }
+        if let Some(children) = node.get("children").and_then(Value::as_array) {
+            for child in children {
+                collect_locked_inline(child, out);
+            }
+        }
+    }
+    if let Some(root) = root_val.get("root") {
+        collect_locked_inline(root, &mut locked_ids);
+    }
     let mut matched = 0usize;
 
+    #[allow(clippy::too_many_arguments)]
     fn patch_node(
         val: &mut Value,
         targets: &HashSet<&str>,
         text: Option<&str>,
         style_map: Option<&Map<String, Value>>,
         asset_id: Option<&str>,
+        asset_svg: Option<&str>,
+        asset_data_url: Option<&str>,
+        locked_ids: &HashSet<String>,
+        ancestor_locked: bool,
         matched: &mut usize,
     ) -> AppResult<()> {
         let Some(obj) = val.as_object_mut() else {
             return Ok(());
         };
-        let is_selected = obj
+        let node_id = obj
             .get("id")
             .and_then(|v| v.as_str())
-            .is_some_and(|id| targets.contains(id));
+            .unwrap_or("")
+            .to_owned();
+        let is_selected = !node_id.is_empty() && targets.contains(node_id.as_str());
         if is_selected {
             *matched += 1;
+            if ancestor_locked || locked_ids.contains(&node_id) {
+                return Err(AppError::invalid(format!(
+                    "节点「{node_id}」已锁定，禁止应用可视化样式或图片补丁"
+                )));
+            }
             let node_type = obj
                 .get("type")
                 .and_then(|v| v.as_str())
@@ -1085,14 +1133,22 @@ pub fn apply_visual_patch(
                         _ => false,
                     };
                     if allowed_for_node {
-                        obj.insert(k.clone(), v.clone());
+                        // Legacy UI option value "md" maps to the canonical Text size "base".
+                        if node_type == "Text" && k == "size" && v.as_str() == Some("md") {
+                            obj.insert(k.clone(), Value::String("base".to_owned()));
+                        } else {
+                            obj.insert(k.clone(), v.clone());
+                        }
                     }
                 }
             }
             if let Some(aid) = asset_id {
                 match node_type.as_str() {
                     "Svg" => {
-                        obj.insert("title".into(), Value::String(format!("asset:{aid}")));
+                        if let Some(svg) = asset_svg {
+                            obj.insert("content".into(), Value::String(svg.to_owned()));
+                        }
+                        obj.insert("title".into(), Value::String(format!("图片 {aid}")));
                     }
                     "Markdown" => {
                         let existing = obj
@@ -1100,18 +1156,33 @@ pub fn apply_visual_patch(
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_owned();
+                        let url = asset_data_url
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| format!("asset://{aid}"));
                         obj.insert(
                             "content".into(),
-                            Value::String(format!("{existing}\n![asset](asset://{aid})")),
+                            Value::String(format!("{existing}\n![asset]({url})")),
                         );
                     }
                     _ => {}
                 }
             }
         }
+        let child_ancestor_locked = ancestor_locked || locked_ids.contains(&node_id);
         if let Some(children) = obj.get_mut("children").and_then(|v| v.as_array_mut()) {
             for child in children {
-                patch_node(child, targets, text, style_map, asset_id, matched)?;
+                patch_node(
+                    child,
+                    targets,
+                    text,
+                    style_map,
+                    asset_id,
+                    asset_svg,
+                    asset_data_url,
+                    locked_ids,
+                    child_ancestor_locked,
+                    matched,
+                )?;
             }
         }
         Ok(())
@@ -1124,6 +1195,10 @@ pub fn apply_visual_patch(
             patch.text.as_deref(),
             style_map,
             patch.asset_id.as_deref(),
+            asset_svg,
+            asset_data_url,
+            &locked_ids,
+            false,
             &mut matched,
         )?;
     }
@@ -1259,6 +1334,67 @@ mod c01 {
             asset_id: None,
         };
         assert!(apply_visual_patch(doc, &bad_patch).is_err());
+    }
+
+    #[test]
+    fn q02r2_09_c01_visual_patch_enforces_locks_maps_md_and_embeds_real_assets() {
+        let doc = r##"{"schemaVersion":1,"root":{"id":"page-1","type":"Page","children":[{"id":"locked-t","type":"Text","text":"locked","locked":true},{"id":"locked-list","type":"Stack","children":[{"id":"child-t","type":"Text","text":"child"}]},{"id":"t1","type":"Text","text":"old","size":"sm"},{"id":"svg-1","type":"Svg","content":"<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"1\" height=\"1\"/></svg>"},{"id":"md-1","type":"Markdown","content":"# title"}]},"_lockedNodeIds":["locked-list"]}"##;
+        let locked_patch = crate::contract::CompositionVisualPatch {
+            node_ids: vec!["locked-t".into()],
+            text: Some("hack".into()),
+            style_patch: Some(serde_json::json!({"tone": "danger"})),
+            asset_id: None,
+        };
+        assert!(apply_visual_patch(doc, &locked_patch).is_err());
+        let child_of_locked = crate::contract::CompositionVisualPatch {
+            node_ids: vec!["child-t".into()],
+            text: Some("hack".into()),
+            style_patch: None,
+            asset_id: None,
+        };
+        assert!(
+            apply_visual_patch(doc, &child_of_locked).is_err(),
+            "child under a locked ancestor must reject visual patches"
+        );
+
+        // Legacy "md" style option normalizes to canonical "base" and re-validates.
+        let md_patch = crate::contract::CompositionVisualPatch {
+            node_ids: vec!["t1".into()],
+            text: None,
+            style_patch: Some(serde_json::json!({"size": "md"})),
+            asset_id: None,
+        };
+        let v2 = apply_visual_patch(doc, &md_patch).unwrap();
+        let v2_json: serde_json::Value = serde_json::from_str(&v2).unwrap();
+        assert_eq!(v2_json["root"]["children"][2]["size"], "base");
+
+        // Applying a second patch on the resulting v2 content works and embeds resolved assets.
+        let real_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"><circle r=\"4\"/></svg>";
+        let data_url = "data:image/png;base64,iVBORw0KGgo=";
+        let asset_patch = crate::contract::CompositionVisualPatch {
+            node_ids: vec!["svg-1".into(), "md-1".into()],
+            text: None,
+            style_patch: None,
+            asset_id: Some("asset-pic".into()),
+        };
+        let v3 = apply_visual_patch_with_assets(
+            &v2,
+            &asset_patch,
+            Some(real_svg),
+            Some(data_url),
+        )
+        .unwrap();
+        let v3_json: serde_json::Value = serde_json::from_str(&v3).unwrap();
+        assert_eq!(v3_json["root"]["children"][3]["content"], real_svg);
+        assert!(v3_json["root"]["children"][3]["title"]
+            .as_str()
+            .unwrap()
+            .contains("asset-pic"));
+        assert!(v3_json["root"]["children"][4]["content"]
+            .as_str()
+            .unwrap()
+            .contains(data_url));
+        validate_composition_json(&v3).unwrap();
     }
 }
 

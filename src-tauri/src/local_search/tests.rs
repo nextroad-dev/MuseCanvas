@@ -620,3 +620,80 @@ fn benchmark_10k_messages_build_incremental_cjk_cancel_delete_and_p95() {
 
     let _ = std::fs::remove_dir_all(&data_dir);
 }
+
+#[test]
+fn q02r2_09_a11_trashed_conversation_hidden_from_library_and_search_and_restored() {
+    let data_dir = temp_dir("a11-trash-scope");
+    let conn = test_conn();
+    let conv = conversation::create(&conn, "A11 Trash Scope").unwrap();
+    let msg = message::insert(
+        &conn,
+        &conv.id,
+        MessageRole::User,
+        "alpha trash keyword message",
+        MessageStatus::Done,
+        None,
+    )
+    .unwrap();
+    upsert_message(&conn, &msg.id).unwrap();
+    let art = artifact::create(
+        &conn,
+        &data_dir,
+        &conv.id,
+        ArtifactType::Markdown,
+        "Trash Art",
+        "# alpha trash keyword art",
+        None,
+        "user",
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    upsert_artifact(&conn, &data_dir, &art.id).unwrap();
+    let list_query = || crate::contract::LibraryListQuery {
+        scope: SearchScope::All,
+        project_id: None,
+        conversation_id: None,
+        artifact_type: None,
+        from_ms: None,
+        to_ms: None,
+        query: None,
+        limit: None,
+        offset: None,
+    };
+    let search_query = || LocalSearchQuery {
+        query: "alpha".to_owned(),
+        scope: SearchScope::All,
+        project_id: None,
+        conversation_id: None,
+        entity_kind: SearchEntityKind::All,
+        artifact_type: None,
+        include_historical_versions: false,
+        from_ms: None,
+        to_ms: None,
+        limit: Some(20),
+        offset: Some(0),
+        search_id: None,
+    };
+    let cancel = CancellationToken::new();
+    assert_eq!(list_artifacts(&conn, &list_query()).unwrap().total, 1);
+    assert!(!search(&conn, &data_dir, &search_query(), &cancel).unwrap().hits.is_empty());
+
+    conversation::trash(&conn, &conv.id).unwrap();
+    assert_eq!(list_artifacts(&conn, &list_query()).unwrap().total, 0);
+    assert_eq!(search(&conn, &data_dir, &search_query(), &cancel).unwrap().hits.len(), 0);
+
+    // Even a full rebuild must not re-index a trashed conversation.
+    rebuild_all(&conn, &data_dir, &cancel).unwrap();
+    assert_eq!(list_artifacts(&conn, &list_query()).unwrap().total, 0);
+    assert_eq!(search(&conn, &data_dir, &search_query(), &cancel).unwrap().hits.len(), 0);
+
+    // Restoring the conversation + reindex makes it searchable again.
+    conversation::restore(&conn, &conv.id, None).unwrap();
+    crate::local_search::index::reindex_conversation(&conn, &data_dir, &conv.id).unwrap();
+    assert_eq!(list_artifacts(&conn, &list_query()).unwrap().total, 1);
+    assert!(!search(&conn, &data_dir, &search_query(), &cancel).unwrap().hits.is_empty());
+    let _ = std::fs::remove_dir_all(&data_dir);
+}

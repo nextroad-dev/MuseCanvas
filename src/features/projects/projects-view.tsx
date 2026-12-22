@@ -41,7 +41,7 @@ import type {
   ProjectSummary,
   StyleConfig,
 } from '@/lib/contract'
-import { useStore } from '@/state/store'
+import { updateDraftText, useStore } from '@/state/store'
 import {
   BUILTIN_STYLE_PRESETS,
   DEFAULT_STYLE_CONFIG,
@@ -1422,14 +1422,17 @@ export function ProjectsView({
                           projectId={detail.project.id}
                           onSendSelectionToAi={(payload) => {
                             const selectedSummary = payload.previewItems
-                              .map((it) => `- [${it.kind}] ${it.label}`)
+                              .map((it) => `- [${it.kind}] ${it.label} (${it.id})`)
                               .join('\n')
+                            const draftText = `基于项目「${detail.project.name}」自由画布框选的 ${payload.previewItems.length} 项元素继续创作：\n${selectedSummary}\n\n`
                             void api
                               .conversationCreate(`画布框选交 AI (${payload.previewItems.length} 项)`)
                               .then(async (conv) => {
                                 await api.projectMoveConversation(conv.id, detail.project.id)
+                                // F01: persist the selected board items into the new conversation's real draft.
+                                updateDraftText(conv.id, draftText)
                                 setStatusNote(
-                                  `已将获准框选的 ${payload.previewItems.length} 项画布元素绑定至项目会话「${conv.title}」：\n${selectedSummary}`,
+                                  `已将获准框选的 ${payload.previewItems.length} 项画布元素写入项目会话「${conv.title}」草稿：\n${selectedSummary}`,
                                 )
                                 onOpenConversation(conv.id)
                               })

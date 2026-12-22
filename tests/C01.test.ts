@@ -37,6 +37,14 @@ describe('RC01 · Composition 点选框选与文字样式图片编辑（真实�
     expect(selectNodesInMarquee(boxes, { x1: 10, y1: 230, x2: 240, y2: 290 }, 1.5)).toEqual(['text-2'])
     // 无交集返回空数组
     expect(selectNodesInMarquee(boxes, { x1: 400, y1: 400, x2: 450, y2: 450 }, 1)).toEqual([])
+    // 根 Page 包裹整块画布，即使框选覆盖全屏也必须排除根节点
+    const boxesWithRoot = [
+      { id: 'page-1', left: 0, right: 800, top: 0, bottom: 600 },
+      ...boxes,
+    ]
+    expect(
+      selectNodesInMarquee(boxesWithRoot, { x1: 0, y1: 0, x2: 800, y2: 600 }, 1, 'page-1'),
+    ).toEqual(['heading-1', 'text-1', 'text-2'])
   })
 
   test('Composition 规范解析与按稳定 ID 定位节点准确，并支持多节点文案/样式/图片补丁', async () => {

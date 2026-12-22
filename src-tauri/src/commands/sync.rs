@@ -830,7 +830,7 @@ pub fn apply_pulled_sync_objects(
                 )?;
                 if existing.content != remote_content {
                     let already_synced: bool = conn.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM artifact_versions WHERE artifact_id = ?1 AND content = ?2 AND source = 'sync')",
+                        "SELECT EXISTS(SELECT 1 FROM artifact_versions WHERE artifact_id = ?1 AND content = ?2 AND source = 'agent' AND change_summary LIKE '跨设备冲突副本%')",
                         params![art_id, remote_content],
                         |r| r.get(0),
                     )?;
@@ -844,7 +844,7 @@ pub fn apply_pulled_sync_objects(
                             Some("跨设备冲突副本（保留双版）"),
                             remote_content,
                             None,
-                            "sync",
+                            "agent",
                         )?;
                         applied += 1;
                     }
@@ -897,7 +897,7 @@ pub fn apply_pulled_sync_objects(
                         title,
                         remote_content,
                         None,
-                        "sync",
+                        "agent",
                         None,
                         None,
                         None,
@@ -1197,6 +1197,176 @@ mod f08 {
         assert_eq!(rcpt.as_deref(), Some("rcpt-obj-1"));
 
         handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn q02r2_08_f08_sync_envelopes_respect_selected_versions_assets_board_and_pull_materializes_new_artifact() {
+        use base64::Engine as _;
+        use sha2::Digest as _;
+        let conn = test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-f08-envelopes-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let proj = crate::projects::repo::create(&conn, "SyncScopeProj", None, None).unwrap();
+        let conv = repo::conversation::create(&conn, "Sync Conv").unwrap();
+        conn.execute(
+            "UPDATE conversations SET project_id = ?1 WHERE id = ?2",
+            params![proj.id, conv.id],
+        )
+        .unwrap();
+        let art = repo::artifact::create(
+            &conn,
+            &dir,
+            &conv.id,
+            ArtifactType::Markdown,
+            "版本筛选作品",
+            "# v1 selected",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let selected_v1 = art.version_id.clone();
+        let _v2 = repo::artifact::update(
+            &conn,
+            &dir,
+            &art.id,
+            &art.version_id,
+            "# v2 should not sync",
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        // Two project assets: one normal (synced), one referenced by project_brands (private, excluded).
+        let write_asset = |name: &str, bytes: &[u8]| -> (String, String) {
+            let sha = format!("{:x}", sha2::Sha256::digest(bytes));
+            let rel = format!("attachments/objects/aa/aa/{name}");
+            let abs = dir.join(&rel);
+            std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+            std::fs::write(&abs, bytes).unwrap();
+            (sha, rel)
+        };
+        let (sha_normal, rel_normal) = write_asset("normal.bin", b"normal-asset-bytes");
+        let normal = repo::asset::upsert_by_sha256(
+            &conn,
+            repo::asset::UpsertAssetInput {
+                sha256: &sha_normal,
+                original_name: "normal.bin",
+                kind: crate::contract::AssetKind::Other,
+                mime: "application/octet-stream",
+                size_bytes: 19,
+                relative_path: &rel_normal,
+                parse_status: crate::contract::AssetParseStatus::Parsed,
+                parse_error: None,
+                meta: None,
+                confirmed: true,
+            },
+        )
+        .unwrap();
+        let (sha_brand, rel_brand) = write_asset("brand.bin", b"secret-brand-asset-bytes");
+        let brand = repo::asset::upsert_by_sha256(
+            &conn,
+            repo::asset::UpsertAssetInput {
+                sha256: &sha_brand,
+                original_name: "brand.bin",
+                kind: crate::contract::AssetKind::Other,
+                mime: "application/octet-stream",
+                size_bytes: 24,
+                relative_path: &rel_brand,
+                parse_status: crate::contract::AssetParseStatus::Parsed,
+                parse_error: None,
+                meta: None,
+                confirmed: true,
+            },
+        )
+        .unwrap();
+        for aid in [&normal.id, &brand.id] {
+            conn.execute(
+                "INSERT INTO project_assets (project_id, asset_id, display_name, selected_for_context, added_at) VALUES (?1, ?2, ?2, 0, 1)",
+                params![proj.id, aid],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO project_brands (project_id, palette_json, font_refs_json, asset_ids_json, updated_at) VALUES (?1, '{}', '[]', ?2, 1)",
+            params![proj.id, serde_json::to_string(&vec![brand.id.clone()]).unwrap()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO project_boards (project_id, nodes_json, edges_json, transform_json, updated_at) VALUES (?1, '[{\"id\":\"n1\"}]', '[]', '{}', 1)",
+            [&proj.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO sync_projects (project_id, enabled, selected_versions_json, include_assets, include_board, updated_at) VALUES (?1, 1, ?2, 1, 1, 1)",
+            params![proj.id, serde_json::to_string(&vec![selected_v1.clone()]).unwrap()],
+        )
+        .unwrap();
+
+        let key = [9u8; 32];
+        let envelopes = collect_encrypted_sync_envelopes(&conn, &dir, &[proj.id.clone()], &key).unwrap();
+        let decoded: Vec<serde_json::Value> = envelopes
+            .iter()
+            .map(|env| {
+                let cipher = base64::engine::general_purpose::STANDARD
+                    .decode(env["ciphertextBase64"].as_str().unwrap())
+                    .unwrap();
+                serde_json::from_slice(&decrypt_sync_envelope(&key, &cipher).unwrap()).unwrap()
+            })
+            .collect();
+        let version_ids: Vec<&str> = decoded
+            .iter()
+            .filter(|v| v.get("versionId").is_some())
+            .filter_map(|v| v.get("versionId").and_then(|x| x.as_str()))
+            .collect();
+        assert_eq!(version_ids, vec![selected_v1.as_str()], "only selected version synced: {decoded:?}");
+        let asset_ids: Vec<&str> = decoded
+            .iter()
+            .filter(|v| v.get("kind").and_then(|x| x.as_str()) == Some("asset"))
+            .filter_map(|v| v.get("assetId").and_then(|x| x.as_str()))
+            .collect();
+        assert_eq!(asset_ids, vec![normal.id.as_str()], "private brand asset must be excluded");
+        assert!(decoded.iter().any(|v| v.get("kind").and_then(|x| x.as_str()) == Some("board")));
+        // Ciphertext envelopes never leak plaintext content.
+        let raw = serde_json::to_string(&envelopes).unwrap();
+        assert!(!raw.contains("v1 selected"));
+        assert!(!raw.contains("normal-asset-bytes"));
+
+        // Pulling an unknown remote artifact materializes it in a project conversation.
+        let remote_plain = json!({
+            "projectId": proj.id,
+            "artifactId": "remote-art-1",
+            "versionId": "remote-v1",
+            "type": "markdown",
+            "title": "远程新作品",
+            "content": "# materialized from sync",
+        });
+        let remote_cipher = encrypt_sync_envelope(&key, &serde_json::to_vec(&remote_plain).unwrap()).unwrap();
+        let pulled = vec![json!({
+            "objectId": "obj-remote-art-1",
+            "ciphertextBase64": base64::engine::general_purpose::STANDARD.encode(&remote_cipher),
+        })];
+        let applied = apply_pulled_sync_objects(&conn, &dir, &key, &pulled).unwrap();
+        assert_eq!(applied, 1);
+        let materialized: (String, String) = conn
+            .query_row(
+                "SELECT a.title, v.content FROM artifacts a
+                 JOIN conversations c ON c.id = a.conversation_id
+                 JOIN artifact_versions v ON v.artifact_id = a.id
+                 WHERE c.project_id = ?1 AND a.title = ?2",
+                params![proj.id, "远程新作品"],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(materialized.0, "远程新作品");
+        assert_eq!(materialized.1, "# materialized from sync");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

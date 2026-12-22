@@ -107,22 +107,21 @@ pub fn slides_reorder(
     )
 }
 
-#[tauri::command]
-pub fn slides_update_page(
-    state: State<'_, AppState>,
-    conversation_id: String,
-    artifact_id: String,
-    base_version_id: String,
+pub fn slides_update_page_inner(
+    conn: &rusqlite::Connection,
+    data_dir: &std::path::Path,
+    conversation_id: &str,
+    artifact_id: &str,
+    base_version_id: &str,
     page: SlidePageSpec,
     theme: Option<String>,
 ) -> AppResult<ArtifactDocument> {
-    let conn = lock_db(&state)?;
     let doc = repo::artifact::read_scoped(
-        &conn,
-        &state.data_dir,
-        &conversation_id,
-        &artifact_id,
-        Some(&base_version_id),
+        conn,
+        data_dir,
+        conversation_id,
+        artifact_id,
+        Some(base_version_id),
     )?;
     if doc.r#type != ArtifactType::Slides {
         return Err(AppError::invalid("仅支持编辑演示文稿类型"));
@@ -153,10 +152,10 @@ pub fn slides_update_page(
     }
 
     repo::artifact::update_with_options(
-        &conn,
-        &state.data_dir,
-        &artifact_id,
-        &base_version_id,
+        conn,
+        data_dir,
+        artifact_id,
+        base_version_id,
         &serde_json::to_string_pretty(&deck)?,
         None,
         "user",
@@ -166,6 +165,27 @@ pub fn slides_update_page(
         None,
         None,
         None,
+    )
+}
+
+#[tauri::command]
+pub fn slides_update_page(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    artifact_id: String,
+    base_version_id: String,
+    page: SlidePageSpec,
+    theme: Option<String>,
+) -> AppResult<ArtifactDocument> {
+    let conn = lock_db(&state)?;
+    slides_update_page_inner(
+        &conn,
+        &state.data_dir,
+        &conversation_id,
+        &artifact_id,
+        &base_version_id,
+        page,
+        theme,
     )
 }
 
@@ -287,5 +307,91 @@ mod e05 {
         let redone = redo_single_slide_page(reordered, "s1", "新封面".into(), None).unwrap();
         assert_eq!(redone.pages[0].content_hash, orig_p2_hash);
         assert_eq!(redone.pages[1].slide_revision, 2);
+    }
+
+    #[test]
+    fn q02r2_09_e05_theme_change_keeps_page_revision_and_hash_and_redo_only_targets_one_page() {
+        let conn = crate::repo::test_conn();
+        let dir = std::env::temp_dir().join(format!("musecanvas-e05-{}", crate::repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conv = crate::repo::conversation::create(&conn, "E05").unwrap();
+        let page1 = SlidePageSpec {
+            id: "s1".into(),
+            title: "封面".into(),
+            shapes: Vec::new(),
+            notes: "备注1".into(),
+            script: "讲稿1".into(),
+            slide_revision: 1,
+            content_hash: String::new(),
+        };
+        let mut page2 = SlidePageSpec {
+            id: "s2".into(),
+            title: "结论".into(),
+            shapes: Vec::new(),
+            notes: "备注2".into(),
+            script: "讲稿2".into(),
+            slide_revision: 1,
+            content_hash: String::new(),
+        };
+        page2.content_hash = hash_slide_page(&page2);
+        let orig_hash2 = page2.content_hash.clone();
+        let deck = SlideDeckSpec {
+            slide_ids: vec!["s1".into(), "s2".into()],
+            theme: "editorial".into(),
+            pages: vec![page1.clone(), page2.clone()],
+        };
+        let doc = crate::repo::artifact::create(
+            &conn,
+            &dir,
+            &conv.id,
+            ArtifactType::Slides,
+            "演示",
+            &serde_json::to_string(&deck).unwrap(),
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        // Changing only theme creates a new artifact version but keeps every page revision/hash identical.
+        let themed = slides_update_page_inner(
+            &conn,
+            &dir,
+            &conv.id,
+            &doc.id,
+            &doc.version_id,
+            page1.clone(),
+            Some("warm".into()),
+        )
+        .unwrap();
+        let themed_deck: SlideDeckSpec = serde_json::from_str(&themed.content).unwrap();
+        assert_eq!(themed_deck.theme, "warm");
+        assert_eq!(themed_deck.pages[0].slide_revision, 1);
+        assert_eq!(themed_deck.pages[0].content_hash, page1.content_hash);
+        assert_eq!(themed_deck.pages[1].slide_revision, 1);
+        assert_eq!(themed_deck.pages[1].content_hash, orig_hash2);
+
+        // Saving notes for page 1 bumps only page 1's revision and preserves page 2 hash.
+        let edited = slides_update_page_inner(
+            &conn,
+            &dir,
+            &conv.id,
+            &doc.id,
+            &themed.version_id,
+            SlidePageSpec {
+                notes: "更新后的备注".into(),
+                ..themed_deck.pages[0].clone()
+            },
+            Some("warm".into()),
+        )
+        .unwrap();
+        let edited_deck: SlideDeckSpec = serde_json::from_str(&edited.content).unwrap();
+        assert_eq!(edited_deck.pages[0].slide_revision, 2);
+        assert_eq!(edited_deck.pages[1].slide_revision, 1);
+        assert_eq!(edited_deck.pages[1].content_hash, orig_hash2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

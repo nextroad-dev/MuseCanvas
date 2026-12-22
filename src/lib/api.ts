@@ -1308,12 +1308,14 @@ export const chatBranchRetry = (
   parentMessageId: string,
   modelId: string,
   content: string | null = null,
+  requestId: string | null = null,
 ) =>
   invoke<Message>('chat_branch_retry', {
     conversationId,
     parentMessageId,
     modelId,
     content,
+    requestId,
   })
 
 export const messageSelectVariant = (

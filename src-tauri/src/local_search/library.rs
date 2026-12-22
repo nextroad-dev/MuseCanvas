@@ -19,7 +19,7 @@ pub fn list_artifacts(
     conn: &Connection,
     query: &LibraryListQuery,
 ) -> AppResult<LibraryListResult> {
-    let mut clauses = Vec::new();
+    let mut clauses = vec!["c.deleted_at IS NULL".to_owned()];
     let mut params = Vec::new();
 
     match query.scope {

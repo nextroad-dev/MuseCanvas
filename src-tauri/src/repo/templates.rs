@@ -16,9 +16,14 @@ fn escape_for_target(artifact_type: &str, value: &str) -> String {
             .replace('>', "&gt;")
             .replace('"', "&quot;")
             .replace('\'', "&#39;"),
-        "chart" | "composition" => serde_json::to_string(value)
-            .map(|s| s.trim_matches('"').to_owned())
-            .unwrap_or_else(|_| value.to_owned()),
+        "chart" | "composition" | "slides" | "sheet" => {
+            let quoted = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned());
+            quoted
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or("")
+                .to_owned()
+        }
         _ => value.to_owned(),
     }
 }
@@ -178,10 +183,24 @@ pub fn render(
             }
         }
     }
-    let mut rendered = tpl.content.clone();
-    for (k, v) in &resolved {
-        rendered = rendered.replace(&format!("{{{{{k}}}}}"), v);
+    let mut rendered = String::with_capacity(tpl.content.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = tpl.content[cursor..].find("{{") {
+        let start = cursor + rel;
+        let key_start = start + 2;
+        let Some(end_rel) = tpl.content[key_start..].find("}}") else {
+            return Err(AppError::invalid("模板占位符未闭合"));
+        };
+        let key_end = key_start + end_rel;
+        let key = tpl.content[key_start..key_end].trim();
+        rendered.push_str(&tpl.content[cursor..start]);
+        let value = resolved
+            .get(key)
+            .ok_or_else(|| AppError::invalid(format!("未知模板参数：{key}")))?;
+        rendered.push_str(value);
+        cursor = key_end + 2;
     }
+    rendered.push_str(&tpl.content[cursor..]);
     Ok(TemplateRenderResult {
         content: rendered,
         artifact_type: tpl.artifact_type,
@@ -199,9 +218,19 @@ pub fn import_json(conn: &Connection, raw_json: &str) -> AppResult<LocalTemplate
         .map_err(|e| AppError::invalid(format!("模板导入 JSON 无效：{e}")))?;
     validate_placeholder_syntax(&parsed.content)?;
     let existing_names: Vec<String> = list(conn)?.into_iter().map(|t| t.name).collect();
-    let mut final_name = parsed.name.trim().to_owned();
-    if existing_names.iter().any(|n| n.eq_ignore_ascii_case(&final_name)) {
-        final_name = format!("{final_name} (导入副本)");
+    let base_name = parsed.name.trim().to_owned();
+    let mut final_name = base_name.clone();
+    let mut copy_index = 1usize;
+    while existing_names
+        .iter()
+        .any(|n| n.eq_ignore_ascii_case(&final_name))
+    {
+        copy_index += 1;
+        final_name = if copy_index == 2 {
+            format!("{base_name} (导入副本)")
+        } else {
+            format!("{base_name} (导入副本 {copy_index})")
+        };
     }
     save(
         conn,
@@ -287,5 +316,79 @@ mod b05 {
         assert!(imported.name.contains("导入副本"));
         let out2 = render(&conn, &imported.id, &vals).unwrap();
         assert_eq!(out.content, out2.content);
+
+        // Second/third collisions produce distinct names instead of duplicate names.
+        let imported2 = import_json(&conn, &exported).unwrap();
+        let imported3 = import_json(&conn, &exported).unwrap();
+        let names: Vec<String> = list(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.name.to_lowercase())
+            .collect();
+        let unique: std::collections::HashSet<&String> = names.iter().collect();
+        assert_eq!(unique.len(), names.len(), "collision names must stay unique: {names:?}");
+        assert_ne!(imported2.id, imported3.id);
+    }
+
+    #[test]
+    fn q02r2_09_b05_render_handles_spaced_placeholders_and_json_escaping_for_slides_and_sheet() {
+        let conn = test_conn();
+        let tpl = save(
+            &conn,
+            None,
+            "JSON 模板",
+            "slides",
+            r#"{"title":"{{ title }}","note":"{{ note }}"}"#,
+            &[
+                TemplateParamDef {
+                    key: "title".into(),
+                    label: "标题".into(),
+                    kind: "text".into(),
+                    required: true,
+                    default_value: None,
+                },
+                TemplateParamDef {
+                    key: "note".into(),
+                    label: "备注".into(),
+                    kind: "text".into(),
+                    required: false,
+                    default_value: None,
+                },
+            ],
+            &BTreeMap::new(),
+            &[],
+        )
+        .unwrap();
+        let mut vals = BTreeMap::new();
+        vals.insert("title".into(), "含\"引号\"\n标题".into());
+        vals.insert("note".into(), "a\\b".into());
+        let out = render(&conn, &tpl.id, &vals).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&out.content).unwrap();
+        assert_eq!(parsed["title"], "含\"引号\"\n标题");
+        assert_eq!(parsed["note"], "a\\b");
+
+        // Sheet target also receives JSON-string escaping.
+        let sheet = save(
+            &conn,
+            None,
+            "表格模板",
+            "sheet",
+            r#"{"sheetName":"{{ name }}"}"#,
+            &[TemplateParamDef {
+                key: "name".into(),
+                label: "表名".into(),
+                kind: "text".into(),
+                required: true,
+                default_value: None,
+            }],
+            &BTreeMap::new(),
+            &[],
+        )
+        .unwrap();
+        let mut sval = BTreeMap::new();
+        sval.insert("name".into(), "季度\"汇总\"".into());
+        let sout = render(&conn, &sheet.id, &sval).unwrap();
+        let sheet_json: serde_json::Value = serde_json::from_str(&sout.content).unwrap();
+        assert_eq!(sheet_json["sheetName"], "季度\"汇总\"");
     }
 }

@@ -112,6 +112,73 @@ mod f04 {
         assert!(committed.committed);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn q02r2_09_f04_cleanup_protects_mentioned_assets_and_retention_refuses_invalid_newest_backup() {
+        let conn = test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-f04-extra-{}", crate::repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conv = crate::repo::conversation::create(&conn, "F04").unwrap();
+        let msg = crate::repo::message::insert(
+            &conn,
+            &conv.id,
+            crate::contract::MessageRole::User,
+            "attach",
+            crate::contract::MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        let mentioned = crate::repo::asset::upsert_by_sha256(
+            &conn,
+            crate::repo::asset::UpsertAssetInput {
+                sha256: "f04_mentioned_asset_sha",
+                original_name: "mentioned.png",
+                kind: crate::contract::AssetKind::Image,
+                mime: "image/png",
+                size_bytes: 4096,
+                relative_path: "attachments/objects/mm/mm/mentioned.png",
+                parse_status: crate::contract::AssetParseStatus::Parsed,
+                parse_error: None,
+                meta: None,
+                confirmed: true,
+            },
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message_mentions (id, conversation_id, message_id, kind, target_id, version_id, scope, excerpt_hash, created_at)
+             VALUES (?1, ?2, ?3, 'file', ?4, NULL, 'conversation', ?5, 1)",
+            rusqlite::params![crate::repo::new_id(), conv.id, msg.id, mentioned.id, "b".repeat(64)],
+        )
+        .unwrap();
+        let preview = super::storage::preview_storage_cleanup(&conn).unwrap();
+        assert!(
+            !preview.quarantined_hashes.contains(&mentioned.sha256),
+            "asset referenced by message_mentions must be protected: {:?}",
+            preview.quarantined_hashes
+        );
+
+        let backup_dir = dir.join("backups");
+        std::fs::create_dir_all(&backup_dir).unwrap();
+        let old = backup_dir.join("old.zip");
+        let newest = backup_dir.join("newest.zip");
+        std::fs::write(&old, b"old-invalid").unwrap();
+        std::fs::write(&newest, b"newest-invalid").unwrap();
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        let now_time = std::time::SystemTime::now();
+        std::fs::File::options().write(true).open(&old).unwrap().set_modified(old_time).unwrap();
+        std::fs::File::options().write(true).open(&newest).unwrap().set_modified(now_time).unwrap();
+        let err = super::storage::apply_backup_retention(
+            &backup_dir,
+            &crate::contract::BackupRetentionPolicy {
+                retention: 1,
+                keep_latest: true,
+            },
+        )
+        .unwrap_err();
+        assert!(err.message.contains("最新备份不可恢复"));
+        assert!(old.exists() && newest.exists(), "destructive retention must not delete anything when newest is invalid");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

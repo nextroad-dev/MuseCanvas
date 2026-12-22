@@ -9,20 +9,20 @@ describe('RF07 · 声明式自定义作品类型注册与只读降级（行为�
   test('白名单声明式作品类型可注册，卸载后降级为 inactive 只读保留而不丢定义', async () => {
     const api = createMockApi()
     const registered = await api.customArtifactTypeRegister({
-      typeKey: 'custom.brief_card',
+      typeKey: 'brief_card',
       displayName: '创意简报卡',
       schemaVersion: 1,
       renderer: { layout: 'card', fields: ['goal', 'audience'], titleField: 'goal' },
       exportModes: ['markdown', 'safeStatic'],
       active: true,
     })
-    expect(registered.typeKey).toBe('custom.brief_card')
+    expect(registered.typeKey).toBe('brief_card')
     expect(registered.active).toBe(true)
 
-    const unregistered = await api.customArtifactTypeUnregister('custom.brief_card')
+    const unregistered = await api.customArtifactTypeUnregister('brief_card')
     expect(unregistered).toBe(true)
     const listed = await api.customArtifactTypeList()
-    const item = listed.find((t) => t.typeKey === 'custom.brief_card')
+    const item = listed.find((t) => t.typeKey === 'brief_card')
     expect(item?.active).toBe(false)
   })
 
@@ -30,7 +30,7 @@ describe('RF07 · 声明式自定义作品类型注册与只读降级（行为�
     const api = createMockApi()
     await expect(
       api.customArtifactTypeRegister({
-        typeKey: 'custom.evil_eval',
+        typeKey: 'evil_eval',
         displayName: '恶意类型',
         schemaVersion: 1,
         renderer: { layout: 'card', script: 'alert(1)' },
@@ -38,5 +38,36 @@ describe('RF07 · 声明式自定义作品类型注册与只读降级（行为�
         active: true,
       }),
     ).rejects.toThrow()
+    // Key rule matches Rust validator: lowercase letters, digits, `_` and `-` only.
+    await expect(
+      api.customArtifactTypeRegister({
+        typeKey: 'custom.bad_key',
+        displayName: '非法键',
+        schemaVersion: 1,
+        renderer: { layout: 'card', fields: ['goal'] },
+        exportModes: ['markdown'],
+        active: true,
+      }),
+    ).rejects.toThrow()
+    await expect(
+      api.customArtifactTypeRegister({
+        typeKey: 'bad_layout',
+        displayName: '非法布局',
+        schemaVersion: 1,
+        renderer: { layout: 'raw-html', fields: ['goal'] },
+        exportModes: ['markdown'],
+        active: true,
+      }),
+    ).rejects.toThrow()
+    await expect(
+      api.customArtifactTypeRegister({
+        typeKey: 'ok_card',
+        displayName: '合法白名单',
+        schemaVersion: 1,
+        renderer: { layout: 'card', fields: ['goal', 'audience'], titleField: 'goal' },
+        exportModes: ['markdown'],
+        active: true,
+      }),
+    ).resolves.toMatchObject({ typeKey: 'ok_card', active: true })
   })
 })

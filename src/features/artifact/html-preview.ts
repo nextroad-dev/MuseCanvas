@@ -147,3 +147,31 @@ export function buildScopedThemeStyle(theme: PreviewPaneTheme, paneId?: string):
   const marker = paneId ? `/* pane:${paneId} */` : ''
   return `<style data-muse-preview-theme="${scheme}">${marker}:root{color-scheme:${scheme};--preview-bg:Canvas;--preview-fg:CanvasText;}html,body{background-color:Canvas;color:CanvasText;}</style>`
 }
+
+/**
+ * Resolves the iframe source for a managed preview under an independent pane theme.
+ * Desktop previews register a themed copy through the preview protocol (separate origin/CSP);
+ * browser previews inject scoped theme CSS into `srcDoc`. Switching the theme therefore always
+ * rebuilds/reloads the iframe rather than only painting the outer wrapper.
+ */
+export function resolveManagedPreviewSources(input: {
+  desktop: boolean
+  theme: PreviewPaneTheme
+  paneId: string
+  rawHtml: string | null
+  previewSrc: string | null
+  previewSrcDoc: string | null
+  themedSrc: string | null
+}): { src: string | null; srcDoc: string | null } {
+  const css = buildScopedThemeStyle(input.theme, input.paneId)
+  if (!css) {
+    return { src: input.previewSrc, srcDoc: input.previewSrcDoc }
+  }
+  const raw = input.rawHtml ?? input.previewSrcDoc
+  if (input.desktop) {
+    if (!raw) return { src: input.previewSrc, srcDoc: null }
+    return { src: input.themedSrc, srcDoc: null }
+  }
+  if (!raw) return { src: input.previewSrc, srcDoc: input.previewSrcDoc }
+  return { src: null, srcDoc: injectPreviewStyle(raw, css) }
+}

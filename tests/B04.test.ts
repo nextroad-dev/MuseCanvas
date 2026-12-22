@@ -55,11 +55,47 @@ describe('RB04 · 项目品牌规范与隔离资源库（真实行为测试）',
     expect(second.appliedContent.match(/data-brand-profile="true"/g)?.length).toBe(1)
     expect(second.appliedContent).toContain('--brand-primary:#065F46;')
 
-    const compIn = JSON.stringify({ schemaVersion: 1, theme: { accent: '#000000', font: 'sans' }, root: { id: 'p1', type: 'Page', children: [] } })
-    const compDiff = buildBrandAppliedContent(compIn, 'composition', { primary: '#1E3A8A' }, ['Source Serif'], [])
-    const compParsed = JSON.parse(compDiff.appliedContent) as { theme: { accent: string; font: string } }
-    expect(compParsed.theme.accent).toBe('#1E3A8A')
-    expect(compParsed.theme.font).toBe('serif')
+    const compV1In = JSON.stringify({
+      schemaVersion: 1,
+      root: {
+        id: 'p1',
+        type: 'Page',
+        children: [{ id: 't1', type: 'Text', text: '品牌标题' }],
+      },
+    })
+    const compDiff = buildBrandAppliedContent(compV1In, 'composition', { primary: '#1E3A8A' }, ['Source Serif'], [])
+    const compParsed = JSON.parse(compDiff.appliedContent) as {
+      theme?: unknown
+      root: { children: Array<{ tone?: string }> }
+    }
+    // Composition v1 must not add a top-level theme (Rust strictly rejects it); accent applied via valid tone token.
+    expect(compParsed.theme).toBeUndefined()
+    expect(compParsed.root.children[0].tone).toBe('accent')
+
+    const compV2In = JSON.stringify({
+      schemaVersion: 2,
+      components: {},
+      layout: { id: 'p1', type: 'Page', children: [] },
+      tray: [],
+      theme: { accent: '#0F172A', font: 'sans', mode: 'light' },
+    })
+    const compV2Diff = buildBrandAppliedContent(compV2In, 'composition', { primary: '#1E3A8A' }, ['Source Serif'], [])
+    const compV2Parsed = JSON.parse(compV2Diff.appliedContent) as { theme: { accent: string; font: string; mode: string } }
+    expect(compV2Parsed.theme.accent).toBe('#1E3A8A')
+    expect(compV2Parsed.theme.font).toBe('serif')
+    expect(compV2Parsed.theme.mode).toBe('light')
+
+    // Malicious palette/font values cannot break out of the injected style block.
+    const hostile = buildBrandAppliedContent(
+      '<html><head></head><body>x</body></html>',
+      'html',
+      { primary: 'red;}</style><script>alert(1)</script>' },
+      ['Inter</style><script>alert(2)</script>'],
+      [],
+    )
+    expect(hostile.appliedContent).not.toContain('<script>')
+    expect(hostile.appliedContent).not.toContain('</style><script')
+    expect(hostile.appliedContent.match(/<\/style>/g)?.length).toBe(1)
 
     const slidesIn = JSON.stringify({ slideIds: ['s1'], theme: 'editorial', pages: [{ id: 's1', title: '封面', shapes: [], notes: '', script: '', slideRevision: 1 }] })
     const slidesDiff = buildBrandAppliedContent(slidesIn, 'slides', { primary: '#1E3A8A' }, ['Inter'], ['logo-a'])

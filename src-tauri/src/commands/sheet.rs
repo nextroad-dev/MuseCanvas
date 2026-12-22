@@ -312,31 +312,30 @@ pub fn sheet_import_file(
     )
 }
 
-#[tauri::command]
-pub fn sheet_update_cells(
-    state: State<'_, AppState>,
-    conversation_id: String,
-    artifact_id: String,
-    base_version_id: String,
-    workbook: SheetWorkbookSpec,
+pub fn sheet_update_cells_inner(
+    conn: &rusqlite::Connection,
+    data_dir: &Path,
+    conversation_id: &str,
+    artifact_id: &str,
+    base_version_id: &str,
+    workbook: &SheetWorkbookSpec,
 ) -> AppResult<ArtifactDocument> {
-    let conn = lock_db(&state)?;
     let doc = repo::artifact::read_scoped(
-        &conn,
-        &state.data_dir,
-        &conversation_id,
-        &artifact_id,
-        Some(&base_version_id),
+        conn,
+        data_dir,
+        conversation_id,
+        artifact_id,
+        Some(base_version_id),
     )?;
     if doc.r#type != ArtifactType::Sheet {
         return Err(AppError::invalid("仅支持编辑表格类型作品"));
     }
     let updated = repo::artifact::update_with_options(
-        &conn,
-        &state.data_dir,
-        &artifact_id,
-        &base_version_id,
-        &serde_json::to_string_pretty(&workbook)?,
+        conn,
+        data_dir,
+        artifact_id,
+        base_version_id,
+        &serde_json::to_string_pretty(workbook)?,
         None,
         "user",
         Some("更新表格单元格"),
@@ -347,11 +346,30 @@ pub fn sheet_update_cells(
         None,
     )?;
     // E04: mark any charts bound to this dataset artifact as stale so UI prompts recomputation!
-    let _ = conn.execute(
+    conn.execute(
         "UPDATE chart_data_bindings SET stale = 1, updated_at = ?1 WHERE dataset_artifact_id = ?2",
         params![repo::now_ms(), artifact_id],
-    );
+    )?;
     Ok(updated)
+}
+
+#[tauri::command]
+pub fn sheet_update_cells(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    artifact_id: String,
+    base_version_id: String,
+    workbook: SheetWorkbookSpec,
+) -> AppResult<ArtifactDocument> {
+    let conn = lock_db(&state)?;
+    sheet_update_cells_inner(
+        &conn,
+        &state.data_dir,
+        &conversation_id,
+        &artifact_id,
+        &base_version_id,
+        &workbook,
+    )
 }
 
 #[tauri::command]
@@ -375,47 +393,9 @@ pub fn sheet_query_pivot(
     query_sheet_workbook(&spec, &query)
 }
 
-#[tauri::command]
-pub fn sheet_export_file(
-    state: State<'_, AppState>,
-    conversation_id: String,
-    artifact_id: String,
-    target_path: String,
-    format: String,
-    allow_overwrite: Option<bool>,
-) -> AppResult<Value> {
-    let conn = lock_db(&state)?;
-    let doc = repo::artifact::read_scoped(
-        &conn,
-        &state.data_dir,
-        &conversation_id,
-        &artifact_id,
-        None,
-    )?;
-    let spec: SheetWorkbookSpec = serde_json::from_str(&doc.content)
-        .map_err(|e| AppError::invalid(format!("表格数据结构无效：{e}")))?;
-    let overwrite = allow_overwrite.unwrap_or(false);
-    let mut warnings: Vec<String> = Vec::new();
-    let validated = crate::export::path_guard::validate_export_path(&target_path, overwrite)?;
-
-    if format.eq_ignore_ascii_case("csv") {
-        if spec.sheets.len() > 1 {
-            warnings.push("CSV 仅保留首个工作表，其余工作表与格式信息将丢失".into());
-        }
-        let rows = spec
-            .sheets
-            .first()
-            .map(|s| s.cells.as_slice())
-            .unwrap_or(spec.cells.as_slice());
-        let csv_text = encode_csv_rows(rows);
-        crate::export::path_guard::atomic_write_bytes(&validated, csv_text.as_bytes(), overwrite)?;
-        return Ok(json!({
-            "path": validated.target_path.to_string_lossy(),
-            "format": "csv",
-            "warnings": warnings,
-        }));
-    }
-
+fn build_sheet_xlsx_entries(
+    spec: &SheetWorkbookSpec,
+) -> BTreeMap<String, crate::backup::archive::ArchiveSource> {
     // Minimal valid OOXML .xlsx package via safe atomic ZIP writer
     let mut entries: BTreeMap<String, crate::backup::archive::ArchiveSource> = BTreeMap::new();
     entries.insert(
@@ -491,6 +471,51 @@ pub fn sheet_export_file(
         "xl/_rels/workbook.xml.rels".into(),
         crate::backup::archive::ArchiveSource::Bytes(wb_rels.into_bytes()),
     );
+    entries
+}
+
+#[tauri::command]
+pub fn sheet_export_file(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    artifact_id: String,
+    target_path: String,
+    format: String,
+    allow_overwrite: Option<bool>,
+) -> AppResult<Value> {
+    let conn = lock_db(&state)?;
+    let doc = repo::artifact::read_scoped(
+        &conn,
+        &state.data_dir,
+        &conversation_id,
+        &artifact_id,
+        None,
+    )?;
+    let spec: SheetWorkbookSpec = serde_json::from_str(&doc.content)
+        .map_err(|e| AppError::invalid(format!("表格数据结构无效：{e}")))?;
+    let overwrite = allow_overwrite.unwrap_or(false);
+    let mut warnings: Vec<String> = Vec::new();
+    let validated = crate::export::path_guard::validate_export_path(&target_path, overwrite)?;
+
+    if format.eq_ignore_ascii_case("csv") {
+        if spec.sheets.len() > 1 {
+            warnings.push("CSV 仅保留首个工作表，其余工作表与格式信息将丢失".into());
+        }
+        let rows = spec
+            .sheets
+            .first()
+            .map(|s| s.cells.as_slice())
+            .unwrap_or(spec.cells.as_slice());
+        let csv_text = encode_csv_rows(rows);
+        crate::export::path_guard::atomic_write_bytes(&validated, csv_text.as_bytes(), overwrite)?;
+        return Ok(json!({
+            "path": validated.target_path.to_string_lossy(),
+            "format": "csv",
+            "warnings": warnings,
+        }));
+    }
+
+    let entries = build_sheet_xlsx_entries(&spec);
     crate::backup::archive::write_zip_archive_with_overwrite(
         Path::new(&validated.target_path),
         &entries,
@@ -734,9 +759,9 @@ pub fn chart_data_binding_get(
     read_chart_binding(&conn, &binding_id)
 }
 
-#[tauri::command]
-pub fn chart_bind_dataset(
-    state: State<'_, AppState>,
+fn chart_bind_dataset_inner(
+    conn: &rusqlite::Connection,
+    data_dir: &Path,
     artifact_id: String,
     dataset_artifact_id: Option<String>,
     dataset_version: String,
@@ -744,8 +769,7 @@ pub fn chart_bind_dataset(
     script_hash: String,
     series_map: Value,
 ) -> AppResult<ChartDataBinding> {
-    let conn = lock_db(&state)?;
-    let chart = repo::artifact::read(&conn, &state.data_dir, &artifact_id, None)?;
+    let chart = repo::artifact::read(conn, data_dir, &artifact_id, None)?;
     if chart.r#type != ArtifactType::Chart {
         return Err(AppError::invalid("仅图表作品可绑定数据源"));
     }
@@ -756,8 +780,8 @@ pub fn chart_bind_dataset(
         return Err(AppError::invalid("图表不能绑定自身作为数据源"));
     }
     let dataset = repo::artifact::read(
-        &conn,
-        &state.data_dir,
+        conn,
+        data_dir,
         &dataset_id,
         Some(&dataset_version),
     )?;
@@ -795,8 +819,8 @@ pub fn chart_bind_dataset(
         let serialized = serde_json::to_string_pretty(&chart_spec)?;
         crate::artifact_spec::validate_chart_json(&serialized)?;
         repo::artifact::update_with_options(
-            &conn,
-            &state.data_dir,
+            conn,
+            data_dir,
             &artifact_id,
             &chart.version_id,
             &serialized,
@@ -810,24 +834,36 @@ pub fn chart_bind_dataset(
             None,
         )?;
     }
-    read_chart_binding(&conn, &id)
+    read_chart_binding(conn, &id)
 }
 
 #[tauri::command]
-pub fn chart_recompute_binding(
+pub fn chart_bind_dataset(
     state: State<'_, AppState>,
-    binding_id: String,
-    _new_dataset_version: Option<String>,
-    _new_series_map: Option<Value>,
+    artifact_id: String,
+    dataset_artifact_id: Option<String>,
+    dataset_version: String,
+    range: String,
+    script_hash: String,
+    series_map: Value,
 ) -> AppResult<ChartDataBinding> {
     let conn = lock_db(&state)?;
-    let binding = read_chart_binding(&conn, &binding_id)?;
+    chart_bind_dataset_inner(&conn, &state.data_dir, artifact_id, dataset_artifact_id, dataset_version, range, script_hash, series_map)
+}
+
+
+fn chart_recompute_binding_inner(
+    conn: &rusqlite::Connection,
+    data_dir: &Path,
+    binding_id: &str,
+) -> AppResult<ChartDataBinding> {
+    let binding = read_chart_binding(conn, &binding_id)?;
     let dataset_id = binding
         .dataset_artifact_id
         .clone()
         .ok_or_else(|| AppError::invalid("该图表绑定缺少数据源"))?;
     // Always recompute from the dataset's real current version (source edits create new versions).
-    let dataset = repo::artifact::read(&conn, &state.data_dir, &dataset_id, None)?;
+    let dataset = repo::artifact::read(conn, data_dir, &dataset_id, None)?;
     if dataset.r#type != ArtifactType::Sheet {
         return Err(AppError::invalid("图表数据源必须是表格作品"));
     }
@@ -923,14 +959,14 @@ pub fn chart_recompute_binding(
         .optional()?;
     if let Some((conv_id, Some(ver_id))) = chart_ref {
         if let Ok(chart_doc) = repo::artifact::read_scoped(
-            &conn,
-            &state.data_dir,
+            conn,
+            data_dir,
             &conv_id,
             &binding.artifact_id,
             Some(&ver_id),
         ) {
             if let Ok(mut chart_val) = serde_json::from_str::<Value>(&chart_doc.content) {
-                if chart_val.get("datasetBindingId").and_then(|v| v.as_str()) == Some(binding_id.as_str())
+                if chart_val.get("datasetBindingId").and_then(|v| v.as_str()) == Some(binding_id)
                     && matches!(
                         chart_val.get("kind").and_then(|v| v.as_str()),
                         Some("line" | "area" | "bar" | "stackedBar")
@@ -947,8 +983,8 @@ pub fn chart_recompute_binding(
                     let serialized = serde_json::to_string_pretty(&chart_val)?;
                     if crate::artifact_spec::validate_chart_json(&serialized).is_ok() {
                         repo::artifact::update_with_options(
-                            &conn,
-                            &state.data_dir,
+                            conn,
+                            data_dir,
                             &binding.artifact_id,
                             &ver_id,
                             &serialized,
@@ -966,7 +1002,18 @@ pub fn chart_recompute_binding(
             }
         }
     }
-    read_chart_binding(&conn, &binding_id)
+    read_chart_binding(conn, &binding_id)
+}
+
+#[tauri::command]
+pub fn chart_recompute_binding(
+    state: State<'_, AppState>,
+    binding_id: String,
+    _new_dataset_version: Option<String>,
+    _new_series_map: Option<Value>,
+) -> AppResult<ChartDataBinding> {
+    let conn = lock_db(&state)?;
+    chart_recompute_binding_inner(&conn, &state.data_dir, &binding_id)
 }
 
 #[cfg(test)]
@@ -1205,5 +1252,174 @@ print("SUM=" + str(int(s)))
             "Q02-08: 超时 Python 脚本必须被强制终止并返回错误"
         );
         assert_eq!(doc.content, orig_content);
+    }
+
+    #[test]
+    fn q02r2_08_e03_negative_numbers_xml_escape_and_real_xlsx_coordinates() {
+        assert_eq!(neutralize_formula_cell("-120.5"), "-120.5");
+        assert_eq!(neutralize_formula_cell("  -42"), "  -42");
+        assert_eq!(neutralize_formula_cell("-1+2"), "'-1+2");
+        assert_eq!(neutralize_formula_cell("=SUM(A1:A2)"), "'=SUM(A1:A2)");
+        assert_eq!(xml_attr_escape("A&B<C>\"'"), "A&amp;B&lt;C&gt;&quot;&apos;");
+        assert_eq!(xlsx_column_ref(0), "A");
+        assert_eq!(xlsx_column_ref(25), "Z");
+        assert_eq!(xlsx_column_ref(26), "AA");
+
+        let spec = SheetWorkbookSpec {
+            sheets: vec![SheetTabSpec {
+                name: "A&B<C>'D".into(),
+                column_types: vec!["text".into(), "number".into()],
+                cells: vec![
+                    vec!["区域".into(), "金额".into()],
+                    vec!["<script>".into(), "-120.5".into()],
+                    vec!["=CMD()".into(), "ok & <done>".into()],
+                ],
+            }],
+            column_types: vec!["text".into(), "number".into()],
+            cells: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let entries = build_sheet_xlsx_entries(&spec);
+        let as_text = |key: &str| match entries.get(key).unwrap() {
+            crate::backup::archive::ArchiveSource::Bytes(bytes) => {
+                String::from_utf8(bytes.clone()).unwrap()
+            }
+            other => panic!("unexpected archive source: {other:?}"),
+        };
+        let workbook_xml = as_text("xl/workbook.xml");
+        assert!(workbook_xml.contains("name=\"A&amp;B&lt;C&gt;&apos;D\""));
+        let sheet_xml = as_text("xl/worksheets/sheet1.xml");
+        assert!(sheet_xml.contains("<c r=\"A1\" t=\"inlineStr\">"));
+        assert!(sheet_xml.contains("<c r=\"B2\" t=\"inlineStr\"><is><t>-120.5</t></is></c>"));
+        assert!(sheet_xml.contains("&lt;script&gt;"));
+        assert!(sheet_xml.contains("'=CMD()"));
+        assert!(sheet_xml.contains("ok &amp; &lt;done&gt;"));
+        let content_types = as_text("[Content_Types].xml");
+        assert!(content_types.contains("/xl/worksheets/sheet1.xml"));
+        assert_eq!(entries.len(), 5);
+    }
+
+    #[test]
+    fn q02r2_08_e04_chart_binding_stale_and_recompute_from_real_dataset_versions_and_range() {
+        let conn = repo::test_conn();
+        let dir = std::env::temp_dir().join(format!("musecanvas-e04-bind-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conv = repo::conversation::create(&conn, "E04").unwrap();
+        let wb = SheetWorkbookSpec {
+            sheets: vec![SheetTabSpec {
+                name: "销售".into(),
+                column_types: vec!["text".into(), "number".into()],
+                cells: vec![
+                    vec!["区域".into(), "销售额".into()],
+                    vec!["华东".into(), "120".into()],
+                    vec!["华南".into(), "280".into()],
+                    vec!["华北".into(), "50".into()],
+                ],
+            }],
+            column_types: vec!["text".into(), "number".into()],
+            cells: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let sheet_doc = repo::artifact::create(
+            &conn,
+            &dir,
+            &conv.id,
+            ArtifactType::Sheet,
+            "源表",
+            &serde_json::to_string(&wb).unwrap(),
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let chart_json = r#"{"schemaVersion":1,"kind":"bar","title":"销售","categories":["x"],"series":[{"name":"S","values":[1]}]}"#;
+        let chart_doc = repo::artifact::create(
+            &conn,
+            &dir,
+            &conv.id,
+            ArtifactType::Chart,
+            "图表",
+            chart_json,
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        // Binding a chart to itself is rejected.
+        assert!(chart_bind_dataset_inner(
+            &conn,
+            &dir,
+            chart_doc.id.clone(),
+            Some(chart_doc.id.clone()),
+            sheet_doc.version_id.clone(),
+            "A1:B3".into(),
+            "hash".into(),
+            json!({"x": "col0", "y": "col1"}),
+        )
+        .is_err());
+
+        let binding = chart_bind_dataset_inner(
+            &conn,
+            &dir,
+            chart_doc.id.clone(),
+            Some(sheet_doc.id.clone()),
+            sheet_doc.version_id.clone(),
+            "A1:B3".into(),
+            "hash".into(),
+            json!({"x": "col0", "y": "col1"}),
+        )
+        .unwrap();
+        assert!(!binding.stale);
+        let chart_now = repo::artifact::read(&conn, &dir, &chart_doc.id, None).unwrap();
+        assert!(chart_now.content.contains(&binding.id));
+        crate::artifact_spec::validate_chart_json(&chart_now.content).unwrap();
+
+        // Range A1:B3 excludes the 4th row (华北) during recompute.
+        let recomputed = chart_recompute_binding_inner(&conn, &dir, &binding.id).unwrap();
+        assert_eq!(recomputed.dataset_version, sheet_doc.version_id);
+        assert_eq!(recomputed.series_map["categories"], json!(["华东", "华南"]));
+        assert_eq!(
+            recomputed.series_map["series"][0]["values"],
+            json!([120.0, 280.0])
+        );
+        assert_eq!(
+            recomputed.series_map["series"][0]["name"],
+            json!("销售额")
+        );
+
+        // Editing the dataset creates a new version and marks the chart binding stale.
+        let mut wb2 = wb.clone();
+        wb2.sheets[0].cells[1][1] = "520".into();
+        let sheet_v2 = sheet_update_cells_inner(
+            &conn,
+            &dir,
+            &conv.id,
+            &sheet_doc.id,
+            &sheet_doc.version_id,
+            &wb2,
+        )
+        .unwrap();
+        let stale_binding = read_chart_binding(&conn, &binding.id).unwrap();
+        assert!(stale_binding.stale, "source edit must mark bound charts stale");
+
+        // Recompute picks up the latest dataset version and updates both binding and chart content.
+        let recomputed2 = chart_recompute_binding_inner(&conn, &dir, &binding.id).unwrap();
+        assert_eq!(recomputed2.dataset_version, sheet_v2.version_id);
+        assert!(!recomputed2.stale);
+        assert_eq!(
+            recomputed2.series_map["series"][0]["values"],
+            json!([520.0, 280.0])
+        );
+        let chart_after = repo::artifact::read(&conn, &dir, &chart_doc.id, None).unwrap();
+        assert!(chart_after.content.contains("520"));
+        crate::artifact_spec::validate_chart_json(&chart_after.content).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

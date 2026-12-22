@@ -30,6 +30,7 @@ import { ChartBarIcon, TableIcon } from '@/components/icons/muse'
 import { api } from '@/lib/backend'
 import { cn } from '@/lib/cn'
 import { iconSize } from '@/components/ui/size'
+import type { ChartDataBinding } from '@/lib/contract'
 import type { ChartSpec } from './spec'
 
 echarts.use([
@@ -638,12 +639,33 @@ export function EChartsRenderer({ spec, height = 280, className, headerSlot, onR
   const [recomputing, setRecomputing] = useState(false)
   const [recomputeNote, setRecomputeNote] = useState<string | null>(null)
   const datasetBindingId = (spec as unknown as { datasetBindingId?: string }).datasetBindingId
+  const [bindingState, setBindingState] = useState<ChartDataBinding | null>(null)
+
+  useEffect(() => {
+    if (!datasetBindingId) {
+      setBindingState(null)
+      return
+    }
+    let cancelled = false
+    void api
+      .chartDataBindingGet(datasetBindingId)
+      .then((binding) => {
+        if (!cancelled) setBindingState(binding)
+      })
+      .catch(() => {
+        if (!cancelled) setBindingState(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [datasetBindingId])
 
   const handleRecomputeBinding = async () => {
     if (!datasetBindingId) return
     setRecomputing(true)
     try {
       const updated = await api.chartRecomputeBinding(datasetBindingId, null, null)
+      setBindingState(updated)
       setRecomputeNote(`数据绑定已按最新数据源重算 (${updated.datasetVersion})`)
       onReload?.()
     } catch (e) {
@@ -668,7 +690,11 @@ export function EChartsRenderer({ spec, height = 280, className, headerSlot, onR
               onClick={() => void handleRecomputeBinding()}
               className="rounded-control border border-border bg-tonal px-2 py-0.5 text-xs text-foreground hover:bg-tonal-hover"
             >
-              {recomputing ? '重算中…' : '重算绑定'}
+              {recomputing
+                ? '重算中…'
+                : bindingState?.stale
+                  ? '数据源已更新 · 重算绑定'
+                  : '重算绑定'}
             </button>
           )}
           {recomputeNote && <span className="text-xs text-muted-foreground">{recomputeNote}</span>}

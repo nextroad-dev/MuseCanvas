@@ -34,16 +34,23 @@ export function buildBrandAppliedContent(
   fontRefs: string[],
   assetIds: string[],
 ): BrandVisualDiffResult {
-  const primary = typeof palette.primary === 'string' && palette.primary.trim() ? palette.primary.trim() : ''
-  const fontStack = fontRefs.length > 0 ? fontRefs.join(', ') : 'Google Sans, Noto Sans SC, sans-serif'
+  const rawPrimary = typeof palette.primary === 'string' ? palette.primary.trim() : ''
+  // Only accept strict hex colors / safe font tokens so brand values can never break out of CSS.
+  const primary = /^#[0-9a-fA-F]{3,8}$/.test(rawPrimary) ? rawPrimary : ''
+  const safeFonts = fontRefs
+    .map((f) => f.replace(/[^a-zA-Z0-9\u4e00-\u9fff _-]/g, '').trim())
+    .filter(Boolean)
+  const fontStack =
+    safeFonts.length > 0 ? safeFonts.join(', ') : 'Google Sans, Noto Sans SC, sans-serif'
   const summaryLines: string[] = []
   if (primary) summaryLines.push(`主题主色 -> ${primary}`)
-  if (fontRefs.length > 0) summaryLines.push(`字体栈 -> ${fontStack}`)
+  if (safeFonts.length > 0) summaryLines.push(`字体栈 -> ${fontStack}`)
   if (assetIds.length > 0) summaryLines.push(`绑定品牌资源 -> ${assetIds.length} 项`)
 
   if (type === 'html') {
-    const cssRule = `<style data-brand-profile="true">:root{${primary ? `--brand-primary:${primary};` : ''}--brand-font:${fontStack};}body{font-family:${fontStack};}</style>`
-    const stripped = content.replace(/<style data-brand-profile="true">[\s\S]*?<\/style>/i, '')
+    const cssFont = safeFonts.length > 0 ? `${fontStack}, sans-serif` : fontStack
+    const cssRule = `<style data-brand-profile="true">:root{${primary ? `--brand-primary:${primary};` : ''}--brand-font:${cssFont};}body{font-family:${cssFont};}</style>`
+    const stripped = content.replace(/<style data-brand-profile="true">[\s\S]*?<\/style>/gi, '')
     const appliedContent = stripped.includes('</head>')
       ? stripped.replace('</head>', `${cssRule}</head>`)
       : `${cssRule}${stripped}`
@@ -58,16 +65,37 @@ export function buildBrandAppliedContent(
   if (type === 'composition') {
     try {
       const parsed = JSON.parse(content) as Record<string, unknown>
-      const prevTheme = (parsed.theme as Record<string, unknown> | undefined) ?? {}
-      const nextTheme = {
-        ...prevTheme,
-        ...(primary ? { accent: primary } : {}),
-        font: fontStack.toLowerCase().includes('serif') ? 'serif' : 'sans',
+      if (parsed.schemaVersion === 2) {
+        const prevTheme = (parsed.theme as Record<string, unknown> | undefined) ?? {}
+        const nextTheme: Record<string, unknown> = { ...prevTheme }
+        if (primary) nextTheme.accent = primary
+        if (safeFonts.length > 0) {
+          nextTheme.font = fontStack.toLowerCase().includes('serif') ? 'serif' : 'sans'
+        }
+        const appliedContent = JSON.stringify({ ...parsed, theme: nextTheme }, null, 2)
+        return {
+          beforeSnippet: JSON.stringify(prevTheme),
+          afterSnippet: JSON.stringify(nextTheme),
+          appliedContent,
+          summaryLines,
+        }
       }
-      const appliedContent = JSON.stringify({ ...parsed, theme: nextTheme }, null, 2)
+      // Composition v1 strictly forbids top-level `theme`; apply the brand accent via valid
+      // node style tokens (Text.tone = "accent") so the resulting spec always stays valid.
+      const applied = JSON.parse(content) as {
+        root?: { type?: string; tone?: string; children?: unknown[] }
+      }
+      const visit = (node: unknown) => {
+        if (!node || typeof node !== 'object') return
+        const obj = node as { type?: string; tone?: string; children?: unknown[] }
+        if (primary && obj.type === 'Text') obj.tone = 'accent'
+        if (Array.isArray(obj.children)) obj.children.forEach(visit)
+      }
+      if (applied.root) visit(applied.root)
+      const appliedContent = JSON.stringify(applied, null, 2)
       return {
-        beforeSnippet: JSON.stringify(prevTheme),
-        afterSnippet: JSON.stringify(nextTheme),
+        beforeSnippet: content.slice(0, 140),
+        afterSnippet: appliedContent.slice(0, 180),
         appliedContent,
         summaryLines,
       }
@@ -81,7 +109,16 @@ export function buildBrandAppliedContent(
       const parsed = JSON.parse(content) as Record<string, unknown>
       const prevTheme = String(parsed.theme ?? 'editorial')
       const nextTheme = primary ? 'contrast' : prevTheme
-      const appliedContent = JSON.stringify({ ...parsed, theme: nextTheme, brandPalette: palette, brandFonts: fontRefs }, null, 2)
+      const appliedContent = JSON.stringify(
+        {
+          ...parsed,
+          theme: nextTheme,
+          brandPalette: primary ? { primary } : {},
+          brandFonts: safeFonts,
+        },
+        null,
+        2,
+      )
       return {
         beforeSnippet: `theme: ${prevTheme}`,
         afterSnippet: `theme: ${nextTheme} · fonts: ${fontStack}`,
@@ -122,7 +159,7 @@ export function ProjectBrandPanel({ projectId, projectName }: ProjectBrandPanelP
       const [data, assets, artifactsRes] = await Promise.all([
         api.projectBrandGet(projectId),
         api.projectListAssets(projectId).catch(() => [] as ProjectAssetBinding[]),
-        api.libraryListArtifacts({ projectId }).catch(() => ({ items: [] as LibraryArtifactItem[], total: 0, hasMore: false })),
+        api.libraryListArtifacts({ scope: 'project', projectId }).catch(() => ({ items: [] as LibraryArtifactItem[], total: 0, hasMore: false })),
       ])
       const artifacts = Array.isArray(artifactsRes) ? artifactsRes : artifactsRes.items
       setProfile(data)

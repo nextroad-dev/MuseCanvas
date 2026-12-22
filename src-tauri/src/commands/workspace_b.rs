@@ -104,37 +104,124 @@ pub(crate) fn filter_active_branch_history(
     messages: Vec<Message>,
 ) -> Vec<Message> {
     use std::collections::HashMap;
-    // Collect all sibling variant ids grouped by parent_message_id
-    let mut latest_variant_by_parent: HashMap<String, String> = HashMap::new();
-    for m in &messages {
-        if let (Some(ref parent), Some(ref vid)) = (&m.parent_message_id, &m.variant_id) {
-            latest_variant_by_parent.insert(parent.clone(), vid.clone());
-        }
-    }
-    if latest_variant_by_parent.is_empty() {
+    if messages.len() < 2 {
         return messages;
     }
-    // Override with explicitly selected variant persisted via message_select_variant
-    let mut active_variant_by_parent: HashMap<String, String> = HashMap::new();
-    for (parent, latest) in latest_variant_by_parent {
-        let key = branch_selection_key(conversation_id, &parent);
-        let chosen = repo::settings::get(conn, &key)
-            .ok()
-            .flatten()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or(latest);
-        active_variant_by_parent.insert(parent, chosen);
+    let id_to_idx: HashMap<String, usize> = messages
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (m.id.clone(), i))
+        .collect();
+    // Linear messages without an explicit parent_id follow the previous message in chronological
+    // order; branched siblings carry `parent_message_id` pointing back to the parent message.
+    let explicit_parent: Vec<Option<usize>> = messages
+        .iter()
+        .map(|m| {
+            m.parent_message_id
+                .as_deref()
+                .and_then(|pid| id_to_idx.get(pid).copied())
+        })
+        .collect();
+    let mut parent_of: Vec<Option<usize>> = vec![None; messages.len()];
+    for i in 0..messages.len() {
+        if let Some(pid_idx) = explicit_parent[i] {
+            parent_of[i] = Some(pid_idx);
+            continue;
+        }
+        if i == 0 {
+            continue;
+        }
+        let candidate = i - 1;
+        // Avoid cycles when an out-of-order variant's explicit parent points forward to `i`.
+        let mut cursor = candidate;
+        let mut creates_cycle = false;
+        let mut hops = 0usize;
+        while hops <= messages.len() {
+            if cursor == i {
+                creates_cycle = true;
+                break;
+            }
+            match parent_of.get(cursor).copied().flatten() {
+                Some(next) => {
+                    cursor = next;
+                    hops += 1;
+                }
+                None => break,
+            }
+        }
+        if !creates_cycle {
+            parent_of[i] = Some(candidate);
+        }
+    }
+    let mut children_by_parent: HashMap<Option<usize>, Vec<usize>> = HashMap::new();
+    for (i, parent) in parent_of.iter().enumerate() {
+        children_by_parent.entry(*parent).or_default().push(i);
     }
 
-    messages
+    // Select exactly one active child for each parent (preserving a single branch path).
+    let mut active_child: HashMap<Option<usize>, usize> = HashMap::new();
+    for (parent_idx, kids) in &children_by_parent {
+        if kids.len() == 1 {
+            active_child.insert(*parent_idx, kids[0]);
+            continue;
+        }
+        let original = kids
+            .iter()
+            .copied()
+            .find(|&k| messages[k].parent_message_id.is_none());
+        let variant_kids: Vec<usize> = kids
+            .iter()
+            .copied()
+            .filter(|&k| messages[k].variant_id.is_some())
+            .collect();
+        let chosen_setting = parent_idx
+            .and_then(|pi| messages.get(pi))
+            .and_then(|pm| {
+                repo::settings::get(
+                    conn,
+                    &branch_selection_key(conversation_id, &pm.id),
+                )
+                .ok()
+                .flatten()
+            });
+        let chosen = match chosen_setting.as_deref().map(str::trim) {
+            Some("__original__") => original,
+            Some(vid) if !vid.is_empty() => variant_kids
+                .iter()
+                .copied()
+                .find(|&k| messages[k].variant_id.as_deref() == Some(vid)),
+            _ => None,
+        }
+        .or_else(|| variant_kids.last().copied())
+        .or(original)
+        .or_else(|| kids.last().copied());
+        if let Some(chosen) = chosen {
+            active_child.insert(*parent_idx, chosen);
+        }
+    }
+
+    // Walk the selected path from each root, dropping unselected sibling branches AND their
+    // follow-up turns (original replies included).
+    let mut included: Vec<usize> = Vec::new();
+    let mut stack: Vec<usize> = children_by_parent
+        .get(&None)
+        .cloned()
+        .unwrap_or_default();
+    stack.reverse();
+    while let Some(idx) = stack.pop() {
+        included.push(idx);
+        if let Some(&next) = active_child.get(&Some(idx)) {
+            stack.push(next);
+        }
+    }
+    if included.is_empty() {
+        return messages;
+    }
+    included.sort_unstable();
+    included.dedup();
+    included
         .into_iter()
-        .filter(|m| match (&m.parent_message_id, &m.variant_id) {
-            (Some(parent), Some(vid)) => active_variant_by_parent
-                .get(parent)
-                .map(|active| active == vid)
-                .unwrap_or(true),
-            _ => true,
-        })
+        .map(|i| messages[i].clone())
         .collect()
 }
 
@@ -148,7 +235,12 @@ pub async fn chat_branch_retry(
     parent_message_id: String,
     model_id: String,
     content: Option<String>,
+    request_id: Option<String>,
 ) -> AppResult<Message> {
+    // Ensure cached OAuth tokens are valid before adapter creation (strict offline is enforced inside).
+    if content.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        super::chat::ensure_oauth_if_needed(&state, &model_id).await?;
+    }
     let reply_text = if let Some(explicit) = content.filter(|c| !c.trim().is_empty()) {
         // Explicit content path (used by deterministic replay/tests); still validate parent ownership
         let conn = lock_db(&state)?;
@@ -181,7 +273,12 @@ pub async fn chat_branch_retry(
             (adapter, req)
         };
         let cancel = tokio_util::sync::CancellationToken::new();
-        let req_key = format!("branch:{parent_message_id}:{}", repo::new_id());
+        let req_key = request_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("branch:{parent_message_id}:{}", repo::new_id()));
         if let Ok(mut map) = state.inflight.lock() {
             map.insert(req_key.clone(), cancel.clone());
         }
@@ -256,6 +353,18 @@ pub fn message_select_variant(
     variant_id: String,
 ) -> AppResult<Message> {
     let conn = lock_db(&state)?;
+    if variant_id.trim() == "__original__" {
+        let parent = repo::message::get(&conn, &parent_message_id)?;
+        if parent.conversation_id != conversation_id {
+            return Err(AppError::invalid("父消息不属于当前会话"));
+        }
+        repo::settings::set(
+            &conn,
+            &branch_selection_key(&conversation_id, &parent_message_id),
+            "__original__",
+        )?;
+        return Ok(parent);
+    }
     let id: String = conn
         .query_row(
             "SELECT id FROM messages
@@ -919,23 +1028,51 @@ pub fn project_brand_get(
     })
 }
 
-#[tauri::command]
-pub fn project_brand_save(
-    state: State<'_, AppState>,
-    project_id: String,
+pub fn project_brand_save_inner(
+    conn: &Connection,
+    project_id: &str,
     palette: Value,
     font_refs: Vec<String>,
     asset_ids: Vec<String>,
 ) -> AppResult<ProjectBrandProfile> {
-    let conn = lock_db(&state)?;
+    if !palette.is_object() {
+        return Err(AppError::invalid("品牌色板必须为 JSON 对象"));
+    }
     let exists: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
-        [&project_id],
+        [project_id],
         |r| r.get(0),
     )?;
     if !exists {
         return Err(AppError::not_found(format!("project {project_id} not found")));
     }
+    let mut unique_assets: Vec<String> = Vec::new();
+    for raw in asset_ids {
+        let aid = raw.trim();
+        if aid.is_empty() || unique_assets.iter().any(|existing| existing == aid) {
+            continue;
+        }
+        let belongs: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM project_assets WHERE project_id = ?1 AND asset_id = ?2)",
+            params![project_id, aid],
+            |r| r.get(0),
+        )?;
+        if !belongs {
+            return Err(AppError::invalid(format!(
+                "品牌资源「{aid}」未绑定到当前项目，拒绝跨项目引用"
+            )));
+        }
+        unique_assets.push(aid.to_owned());
+    }
+    let old_assets: Vec<String> = conn
+        .query_row(
+            "SELECT asset_ids_json FROM project_brands WHERE project_id = ?1",
+            [project_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .unwrap_or_default();
     let now = repo::now_ms();
     conn.execute(
         "INSERT INTO project_brands (project_id, palette_json, font_refs_json, asset_ids_json, updated_at)
@@ -949,19 +1086,37 @@ pub fn project_brand_save(
             project_id,
             serde_json::to_string(&palette)?,
             serde_json::to_string(&font_refs)?,
-            serde_json::to_string(&asset_ids)?,
+            serde_json::to_string(&unique_assets)?,
             now,
         ],
     )?;
+    // Keep ref_count protection in sync for both previously and newly referenced assets.
+    for aid in old_assets.iter().chain(unique_assets.iter()) {
+        if repo::asset::get(conn, aid).is_ok() {
+            repo::asset::recompute_ref_count(conn, aid)?;
+        }
+    }
     let missing_fonts = detect_missing_fonts(&font_refs);
     Ok(ProjectBrandProfile {
-        project_id,
+        project_id: project_id.to_owned(),
         palette,
         font_refs,
-        asset_ids,
+        asset_ids: unique_assets,
         missing_fonts,
         updated_at: now,
     })
+}
+
+#[tauri::command]
+pub fn project_brand_save(
+    state: State<'_, AppState>,
+    project_id: String,
+    palette: Value,
+    font_refs: Vec<String>,
+    asset_ids: Vec<String>,
+) -> AppResult<ProjectBrandProfile> {
+    let conn = lock_db(&state)?;
+    project_brand_save_inner(&conn, &project_id, palette, font_refs, asset_ids)
 }
 
 #[tauri::command]
@@ -1644,5 +1799,169 @@ mod q02r2_06_b03_tests {
         ).unwrap();
         assert_eq!(persisted, 7, "all 7 mention kinds must persist with real message_id and excerpt hash");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod b02_tests {
+    use super::*;
+    use crate::repo::test_conn;
+
+    #[test]
+    fn q02r2_09_b02_filter_follows_selected_branch_path_and_isolates_followups() {
+        let conn = test_conn();
+        let conv = repo::conversation::create(&conn, "B02 Branch").unwrap();
+        let mut ids = Vec::new();
+        for (idx, content) in ["question", "original reply", "original follow-up", "variant reply", "variant follow-up", "second variant"].iter().enumerate() {
+            let m = repo::message::insert(
+                &conn,
+                &conv.id,
+                if idx % 2 == 0 { MessageRole::User } else { MessageRole::Assistant },
+                content,
+                MessageStatus::Done,
+                None,
+            )
+            .unwrap();
+            conn.execute("UPDATE messages SET created_at = ?1 WHERE id = ?2", params![(idx + 1) as i64, &m.id]).unwrap();
+            ids.push(m.id);
+        }
+        // Variants are siblings of the original assistant reply (parent = question).
+        conn.execute(
+            "UPDATE messages SET parent_message_id = ?1, variant_id = 'var-a', created_at = 4 WHERE id = ?2",
+            params![&ids[0], &ids[3]],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE messages SET parent_message_id = ?1, variant_id = 'var-b', created_at = 6 WHERE id = ?2",
+            params![&ids[0], &ids[5]],
+        )
+        .unwrap();
+
+        // Select variant A: original reply + its follow-up and variant B must all be excluded.
+        repo::settings::set(&conn, &branch_selection_key(&conv.id, &ids[0]), "var-a").unwrap();
+        let all = repo::message::list(&conn, &conv.id).unwrap();
+        let filtered = filter_active_branch_history(&conn, &conv.id, all.clone());
+        let ids_a: Vec<String> = filtered.iter().map(|m| m.id.clone()).collect();
+        assert_eq!(ids_a, vec![ids[0].clone(), ids[3].clone(), ids[4].clone()], "variant A path only");
+
+        // Switch back to the original reply: variant branches and their follow-ups are excluded.
+        repo::settings::set(&conn, &branch_selection_key(&conv.id, &ids[0]), "__original__").unwrap();
+        let filtered_orig = filter_active_branch_history(&conn, &conv.id, repo::message::list(&conn, &conv.id).unwrap());
+        let ids_orig: Vec<String> = filtered_orig.iter().map(|m| m.id.clone()).collect();
+        assert_eq!(ids_orig, vec![ids[0].clone(), ids[1].clone(), ids[2].clone()], "original path only");
+
+        // Selecting variant B follows B and drops A + its follow-up.
+        repo::settings::set(&conn, &branch_selection_key(&conv.id, &ids[0]), "var-b").unwrap();
+        let filtered_b = filter_active_branch_history(&conn, &conv.id, repo::message::list(&conn, &conv.id).unwrap());
+        let ids_b: Vec<String> = filtered_b.iter().map(|m| m.id.clone()).collect();
+        assert_eq!(ids_b, vec![ids[0].clone(), ids[5].clone()]);
+    }
+}
+
+#[cfg(test)]
+mod q02r2_09_b04_b06_tests {
+    use super::*;
+    use crate::repo::test_conn;
+
+    #[test]
+    fn q02r2_09_b04_brand_save_requires_project_asset_and_updates_ref_counts() {
+        let conn = test_conn();
+        let p1 = crate::projects::repo::create(&conn, "品牌项目一", None, None).unwrap();
+        let p2 = crate::projects::repo::create(&conn, "品牌项目二", None, None).unwrap();
+        let asset = repo::asset::upsert_by_sha256(
+            &conn,
+            repo::asset::UpsertAssetInput {
+                sha256: "q02r2_b04_brand_asset",
+                original_name: "logo.png",
+                kind: crate::contract::AssetKind::Image,
+                mime: "image/png",
+                size_bytes: 1024,
+                relative_path: "attachments/objects/zz/zz/logo.png",
+                parse_status: crate::contract::AssetParseStatus::Parsed,
+                parse_error: None,
+                meta: None,
+                confirmed: true,
+            },
+        )
+        .unwrap();
+        repo::asset::attach_to_project(&conn, &p1.id, &asset.id, Some("Logo"), None, false).unwrap();
+        repo::asset::attach_to_project(&conn, &p2.id, &asset.id, Some("Other Logo"), None, false).unwrap();
+
+        let saved = project_brand_save_inner(
+            &conn,
+            &p1.id,
+            serde_json::json!({"primary": "#1E3A8A"}),
+            vec!["Inter".into()],
+            vec![asset.id.clone(), asset.id.clone()],
+        )
+        .unwrap();
+        assert_eq!(saved.asset_ids, vec![asset.id.clone()]);
+        assert_eq!(saved.palette["primary"], "#1E3A8A");
+        let protected = repo::asset::get(&conn, &asset.id).unwrap();
+        assert_eq!(protected.ref_count, 3, "2 project_assets bindings + 1 brand ref");
+
+        // Removing brand reference recomputes ref_count downward.
+        let cleared = project_brand_save_inner(&conn, &p1.id, serde_json::json!({}), vec![], vec![]).unwrap();
+        assert!(cleared.asset_ids.is_empty());
+        assert_eq!(repo::asset::get(&conn, &asset.id).unwrap().ref_count, 2);
+
+        // Assets not attached to this project are rejected (cross-project isolation).
+        let other_only = repo::asset::upsert_by_sha256(
+            &conn,
+            repo::asset::UpsertAssetInput {
+                sha256: "q02r2_b04_other_asset",
+                original_name: "other.png",
+                kind: crate::contract::AssetKind::Image,
+                mime: "image/png",
+                size_bytes: 512,
+                relative_path: "attachments/objects/yy/yy/other.png",
+                parse_status: crate::contract::AssetParseStatus::Parsed,
+                parse_error: None,
+                meta: None,
+                confirmed: true,
+            },
+        )
+        .unwrap();
+        repo::asset::attach_to_project(&conn, &p2.id, &other_only.id, None, None, false).unwrap();
+        assert!(project_brand_save_inner(
+            &conn,
+            &p1.id,
+            serde_json::json!({"primary": "#065F46"}),
+            vec![],
+            vec![other_only.id],
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn q02r2_09_b06_context_plan_pinned_over_budget_blocks_and_exclusion_overrides_pin() {
+        let conn = test_conn();
+        let conv = repo::conversation::create(&conn, "B06").unwrap();
+        conn.execute(
+            "UPDATE conversations SET context_budget_tokens = 100 WHERE id = ?1",
+            [&conv.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_context_items (id, conversation_id, item_id, item_kind, pinned, excluded, token_estimate, updated_at)
+             VALUES (?1, ?2, 'msg-1', 'message', 1, 0, 150, 1)",
+            params![repo::new_id(), conv.id],
+        )
+        .unwrap();
+        let blocked = build_context_plan(&conn, &conv.id).unwrap();
+        assert!(blocked.blocked_reason.is_some());
+        assert_eq!(blocked.pinned, vec!["msg-1"]);
+        assert_eq!(blocked.token_estimate, 150);
+
+        // Exclusion overrides pin, clearing the blocked state.
+        conn.execute(
+            "UPDATE conversation_context_items SET excluded = 1 WHERE conversation_id = ?1 AND item_id = 'msg-1'",
+            [&conv.id],
+        )
+        .unwrap();
+        let excluded_plan = build_context_plan(&conn, &conv.id).unwrap();
+        assert!(excluded_plan.blocked_reason.is_none());
+        assert!(excluded_plan.pinned.is_empty());
+        assert_eq!(excluded_plan.excluded, vec!["msg-1"]);
     }
 }

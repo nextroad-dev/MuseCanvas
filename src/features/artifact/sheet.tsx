@@ -10,6 +10,7 @@ import type {
   ArtifactDocument,
   ArtifactSummary,
   ChartDataBinding,
+  SheetFilterRule,
   SheetQueryResult,
   SheetWorkbookSpec,
 } from '@/lib/contract'
@@ -39,9 +40,23 @@ export function SheetArtifactView({
   const [bindRange, setBindRange] = useState('A1:Z100')
   const [importCsv, setImportCsv] = useState('')
   const [importOpen, setImportOpen] = useState(false)
+  const [cellDrafts, setCellDrafts] = useState<Record<string, string>>({})
+  const [filterColumn, setFilterColumn] = useState(0)
+  const [filterValue, setFilterValue] = useState('')
   const [notice, setNotice] = useState<string | null>(null)
   const tab = workbook?.sheets?.[activeSheet] ?? null
   const rows = tab?.cells ?? workbook?.cells ?? []
+  const filters = useMemo<SheetFilterRule[]>(
+    () =>
+      filterValue.trim()
+        ? [{ column: filterColumn, op: 'contains', value: filterValue.trim() }]
+        : [],
+    [filterColumn, filterValue],
+  )
+
+  useEffect(() => {
+    setCellDrafts({})
+  }, [activeSheet, artifact.versionId])
 
   useEffect(() => {
     let cancelled = false
@@ -62,12 +77,19 @@ export function SheetArtifactView({
   }, [artifact.conversationId, artifact.id])
 
   const runQuickPivot = async () => {
-    const res = await api.sheetQueryPivot(artifact.conversationId, artifact.id, {
-      sheetName: tab?.name ?? null,
-      filters: [],
-      pivot: { groupBy: 0, valueColumn: Math.min(2, (rows[0]?.length ?? 1) - 1), agg: 'sum' },
-    })
-    setPivotResult(res)
+    try {
+      const res = await api.sheetQueryPivot(artifact.conversationId, artifact.id, {
+        sheetName: tab?.name ?? null,
+        filters,
+        pivot: { groupBy: 0, valueColumn: Math.min(2, (rows[0]?.length ?? 1) - 1), agg: 'sum' },
+      })
+      setPivotResult(res)
+      if (filters.length > 0) {
+        setNotice(`已按筛选条件汇总（匹配 ${res.filteredRows.length} 行）`)
+      }
+    } catch (e) {
+      setNotice(e instanceof Error ? e.message : '透视汇总失败')
+    }
   }
 
   const handleCellBlur = async (ri: number, ci: number, nextVal: string) => {
@@ -82,14 +104,28 @@ export function SheetArtifactView({
           }
         : s,
     )
-    const updated = await api.sheetUpdateCells(
-      artifact.conversationId,
-      artifact.id,
-      artifact.versionId,
-      { ...workbook, sheets: nextSheets },
-    )
-    onUpdated?.(updated)
-    setNotice('已保存表格修改')
+    try {
+      const updated = await api.sheetUpdateCells(
+        artifact.conversationId,
+        artifact.id,
+        artifact.versionId,
+        { ...workbook, sheets: nextSheets },
+      )
+      onUpdated?.(updated)
+      setNotice('已保存表格修改')
+      if (binding) {
+        const refreshed = await api.chartDataBindingGet(binding.id).catch(() => null)
+        if (refreshed) setBinding(refreshed)
+      }
+    } catch (e) {
+      setNotice(e instanceof Error ? e.message : '保存表格修改失败')
+    } finally {
+      setCellDrafts((prev) => {
+        const next = { ...prev }
+        delete next[`${activeSheet}:${ri}:${ci}`]
+        return next
+      })
+    }
   }
 
   const handleImportCsv = async () => {
@@ -104,6 +140,27 @@ export function SheetArtifactView({
     setImportOpen(false)
     onUpdated?.(doc)
     setNotice('已导入 CSV/XLSX 工作簿')
+  }
+
+  const handleImportXlsxFile = async (file: File) => {
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer())
+      let binary = ''
+      for (let i = 0; i < bytes.length; i += 0x8000) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
+      }
+      const doc = await api.sheetImportFile(
+        artifact.conversationId,
+        `${artifact.title} (${file.name})`,
+        'xlsx',
+        btoa(binary),
+      )
+      setImportOpen(false)
+      onUpdated?.(doc)
+      setNotice('已导入 XLSX 工作簿')
+    } catch (e) {
+      setNotice(e instanceof Error ? e.message : '导入 XLSX 失败')
+    }
   }
 
   const handleExportSheet = async (format: 'csv' | 'xlsx') => {
@@ -134,7 +191,7 @@ export function SheetArtifactView({
       artifact.id,
       'A1:Z100',
       pyScript,
-      { sheetName: tab?.name ?? null, filters: [], pivot: null },
+      { sheetName: tab?.name ?? null, filters, pivot: null },
     )
     setPyResult(res)
   }
@@ -235,41 +292,97 @@ export function SheetArtifactView({
             rows={3}
             value={importCsv}
             onChange={(e) => setImportCsv(e.target.value)}
-            placeholder="粘贴 CSV 内容导入工作簿…"
+            placeholder="粘贴 CSV 内容导入工作簿，或选择 .xlsx 文件…"
             className="rounded-control border border-border bg-surface p-2 font-mono text-foreground"
           />
-          <div className="flex justify-end gap-1.5">
-            <button type="button" onClick={() => setImportOpen(false)} className={buttonClass('ghost', 'sm')}>
-              取消
-            </button>
-            <button type="button" onClick={() => void handleImportCsv()} className={buttonClass('primary', 'sm')}>
-              确认导入
-            </button>
+          <div className="flex flex-wrap items-center justify-between gap-1.5">
+            <label className={buttonClass('ghost', 'sm')}>
+              选择 .xlsx 文件
+              <input
+                type="file"
+                accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                className="sr-only"
+                onChange={(e) => {
+                  const file = e.target.files?.[0]
+                  e.target.value = ''
+                  if (file) void handleImportXlsxFile(file)
+                }}
+              />
+            </label>
+            <div className="flex gap-1.5">
+              <button type="button" onClick={() => setImportOpen(false)} className={buttonClass('ghost', 'sm')}>
+                取消
+              </button>
+              <button type="button" onClick={() => void handleImportCsv()} className={buttonClass('primary', 'sm')}>
+                确认导入
+              </button>
+            </div>
           </div>
         </div>
       )}
+
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="text-muted-foreground">筛选</span>
+        <select
+          aria-label="筛选列"
+          value={filterColumn}
+          onChange={(e) => setFilterColumn(Number(e.target.value) || 0)}
+          className="rounded-control border border-border bg-surface px-1.5 py-1 text-2xs text-foreground"
+        >
+          {(rows[0] ?? []).map((header, idx) => (
+            <option key={idx} value={idx}>
+              {header || `列 ${idx + 1}`}
+            </option>
+          ))}
+        </select>
+        <input
+          type="text"
+          aria-label="筛选值"
+          value={filterValue}
+          onChange={(e) => setFilterValue(e.target.value)}
+          placeholder="包含文本筛选…"
+          className="w-40 rounded-control border border-border bg-surface px-2 py-1 text-2xs text-foreground"
+        />
+        {filterValue.trim() && (
+          <button type="button" onClick={() => setFilterValue('')} className={buttonClass('ghost', 'sm')}>
+            清除筛选
+          </button>
+        )}
+      </div>
 
       <div className="min-h-0 flex-1 overflow-auto rounded-control border border-border">
         <table className="w-full border-collapse text-left">
           <tbody>
             {rows.map((row, ri) => (
               <tr key={ri} className={ri === 0 ? 'border-b border-border bg-tonal font-medium' : 'border-b border-border/60'}>
-                {row.map((cell, ci) => (
-                  <td key={ci} className="px-2.5 py-1.5 text-foreground">
-                    <input
-                      key={`${activeSheet}:${artifact.versionId}:${ri}:${ci}:${cell}`}
-                      type="text"
-                      defaultValue={cell}
-                      aria-label={`单元格 ${ri + 1}-${ci + 1}`}
-                      onBlur={(e) => {
-                        if (e.target.value !== cell) {
-                          void handleCellBlur(ri, ci, e.target.value)
+                {row.map((cell, ci) => {
+                  const draftKey = `${activeSheet}:${ri}:${ci}`
+                  return (
+                    <td key={ci} className="px-2.5 py-1.5 text-foreground">
+                      <input
+                        key={`${draftKey}:${artifact.versionId}:${cell}`}
+                        type="text"
+                        value={cellDrafts[draftKey] ?? cell}
+                        aria-label={`单元格 ${ri + 1}-${ci + 1}`}
+                        onChange={(e) =>
+                          setCellDrafts((prev) => ({ ...prev, [draftKey]: e.target.value }))
                         }
-                      }}
-                      className="w-full min-w-16 bg-transparent text-foreground focus:outline-none"
-                    />
-                  </td>
-                ))}
+                        onBlur={(e) => {
+                          if (e.target.value !== cell) {
+                            void handleCellBlur(ri, ci, e.target.value)
+                          } else {
+                            setCellDrafts((prev) => {
+                              const next = { ...prev }
+                              delete next[draftKey]
+                              return next
+                            })
+                          }
+                        }}
+                        className="w-full min-w-16 bg-transparent text-foreground focus:outline-none"
+                      />
+                    </td>
+                  )
+                })}
               </tr>
             ))}
           </tbody>

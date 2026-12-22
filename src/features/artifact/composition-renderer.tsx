@@ -650,6 +650,7 @@ export function selectNodesInMarquee(
   boxes: MarqueeNodeBox[],
   marquee: MarqueeRect,
   zoom = 1,
+  rootId?: string | null,
 ): string[] {
   const safeZoom = zoom > 0 ? zoom : 1
   const minX = Math.min(marquee.x1, marquee.x2) / safeZoom
@@ -658,6 +659,7 @@ export function selectNodesInMarquee(
   const maxY = Math.max(marquee.y1, marquee.y2) / safeZoom
   const hits: string[] = []
   for (const b of boxes) {
+    if (rootId && b.id === rootId) continue
     const bl = b.left / safeZoom
     const br = b.right / safeZoom
     const bt = b.top / safeZoom
@@ -703,7 +705,8 @@ export function CompositionRenderer({
   const handleCanvasMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!onSelectionChange || e.button !== 0) return
     const target = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-node-id]')
-    if (target) return
+    // The root Page wraps the whole canvas, so only non-root nodes block marquee selection.
+    if (target && target.dataset.nodeId !== active.root.id) return
     const bounds = canvasRef.current?.getBoundingClientRect()
     if (!bounds) return
     const x = e.clientX - bounds.left
@@ -739,7 +742,7 @@ export function CompositionRenderer({
           }
         })
         .filter((b) => Boolean(b.id) && b.id !== active.root.id)
-      const hits = selectNodesInMarquee(boxes, marquee, zoom)
+      const hits = selectNodesInMarquee(boxes, marquee, zoom, active.root.id)
       onSelectionChange(hits)
     }
     setMarquee(null)
@@ -841,7 +844,7 @@ export function CompositionRenderer({
           if (!onSelectionChange) return
           const target = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-node-id]')
           const id = target?.dataset.nodeId
-          if (!id) return
+          if (!id || id === active.root.id) return
           const next = e.shiftKey
             ? selectedNodeIds.includes(id)
               ? selectedNodeIds.filter((n) => n !== id)

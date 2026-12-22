@@ -10,8 +10,58 @@ use crate::contract::{
 };
 use crate::repo;
 use crate::AppState;
+use base64::Engine as _;
 use rusqlite::{params, OptionalExtension};
 use tauri::State;
+
+fn resolve_visual_patch_assets(
+    conn: &rusqlite::Connection,
+    data_dir: &std::path::Path,
+    conversation_id: &str,
+    asset_id: &str,
+) -> AppResult<(Option<String>, Option<String>)> {
+    crate::repo::asset::validate_conversation_asset_access(conn, conversation_id, asset_id)?;
+    let (record, rel_path) = crate::repo::asset::get_with_path(conn, asset_id)?;
+    if !record.confirmed {
+        return Err(AppError::invalid("图片资源尚未确认授权，无法用于可视化编辑"));
+    }
+    let bytes =
+        crate::attachments::store::read_object_bytes(data_dir, &rel_path, &record.sha256)?;
+    if bytes.len() > 300 * 1024 {
+        return Err(AppError::invalid(
+            "图片资源体积过大，无法嵌入 Composition 作品（上限 300 KiB）",
+        ));
+    }
+    let mime = record.mime.trim().to_ascii_lowercase();
+    match mime.as_str() {
+        "image/svg+xml" => {
+            let svg = String::from_utf8(bytes)
+                .map_err(|_| AppError::invalid("SVG 图片资源不是有效 UTF-8"))?;
+            let lower = svg.to_ascii_lowercase();
+            if lower.contains("<script") || lower.contains("javascript:") {
+                return Err(AppError::invalid("SVG 图片资源包含可执行脚本，已拒绝嵌入"));
+            }
+            let data_url = format!(
+                "data:image/svg+xml;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(svg.as_bytes())
+            );
+            Ok((Some(svg), Some(data_url)))
+        }
+        "image/png" | "image/jpeg" | "image/jpg" | "image/webp" => {
+            let data_url = format!(
+                "data:{mime};base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(&bytes)
+            );
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 450" width="800" height="450"><image href="{data_url}" width="800" height="450"/></svg>"#
+            );
+            Ok((Some(svg), Some(data_url)))
+        }
+        _ => Err(AppError::invalid(
+            "仅支持 PNG / JPEG / WebP / SVG 图片资源用于可视化编辑",
+        )),
+    }
+}
 
 #[tauri::command]
 pub fn artifact_apply_visual_patch(
@@ -32,7 +82,20 @@ pub fn artifact_apply_visual_patch(
     if doc.r#type != ArtifactType::Composition {
         return Err(AppError::invalid("可视化选区补丁仅适用于 Composition 作品"));
     }
-    let next_content = crate::artifact_spec::apply_visual_patch(&doc.content, &patch)?;
+    let (asset_svg, asset_data_url) = match patch.asset_id.as_deref() {
+        Some(asset_id) => {
+            let (svg, data_url) =
+                resolve_visual_patch_assets(&conn, &state.data_dir, &conversation_id, asset_id)?;
+            (svg, data_url)
+        }
+        None => (None, None),
+    };
+    let next_content = crate::artifact_spec::apply_visual_patch_with_assets(
+        &doc.content,
+        &patch,
+        asset_svg.as_deref(),
+        asset_data_url.as_deref(),
+    )?;
     let updated = repo::artifact::update_with_options(
         &conn,
         &state.data_dir,
@@ -100,27 +163,23 @@ pub struct RegionAnnotationDraft {
     pub proposed_fragment: Option<String>,
 }
 
-#[tauri::command]
-pub fn artifact_region_annotations_batch(
-    state: State<'_, AppState>,
-    conversation_id: String,
-    artifact_id: String,
-    base_version_id: String,
+pub fn artifact_region_annotations_batch_inner(
+    conn: &rusqlite::Connection,
+    data_dir: &std::path::Path,
+    conversation_id: &str,
+    artifact_id: &str,
+    base_version_id: &str,
     items: Vec<RegionAnnotationDraft>,
 ) -> AppResult<Vec<ArtifactRegionAnnotation>> {
     if items.is_empty() {
         return Err(AppError::invalid("批注列表不能为空"));
     }
-    let conn = lock_db(&state)?;
-    let doc = repo::artifact::read_scoped(
-        &conn,
-        &state.data_dir,
-        &conversation_id,
-        &artifact_id,
-        None,
-    )?;
+    let tx = conn.unchecked_transaction()?;
+    let doc = repo::artifact::read_scoped(&tx, data_dir, conversation_id, artifact_id, None)?;
     if doc.version_id != base_version_id {
-        return Err(AppError::invalid("作品版本已更新，当前基版批注已过期，请刷新后重试"));
+        return Err(AppError::invalid(
+            "作品版本已更新，当前基版批注已过期，请刷新后重试",
+        ));
     }
 
     let now = repo::now_ms();
@@ -130,37 +189,54 @@ pub fn artifact_region_annotations_batch(
         if note.is_empty() {
             return Err(AppError::invalid("区域批注说明不能为空"));
         }
+        let region = &item.region;
+        if !region.x.is_finite()
+            || !region.y.is_finite()
+            || !region.width.is_finite()
+            || !region.height.is_finite()
+            || region.width <= 0.0
+            || region.height <= 0.0
+            || region.x.abs() > 1_000_000.0
+            || region.y.abs() > 1_000_000.0
+            || region.width > 1_000_000.0
+            || region.height > 1_000_000.0
+        {
+            return Err(AppError::invalid("区域批注坐标或宽高不合法"));
+        }
         let ann_id = repo::new_id();
-        let proposal_id = if let Some(proposed) = item.proposed_fragment.as_deref() {
-            let prop = repo::artifact::proposal_create(
-                &conn,
-                &state.data_dir,
-                &ArtifactEditProposalCreateInput {
-                    conversation_id: conversation_id.clone(),
-                    artifact_id: artifact_id.clone(),
-                    base_version_id: base_version_id.clone(),
-                    target: ArtifactEditTarget {
-                        kind: ArtifactTargetKind::WholeDocument,
-                        node_id: None,
-                        start_line: None,
-                        end_line: None,
-                        paragraph_index: None,
-                        occurrence: None,
-                        heading_path: Vec::new(),
-                        preview_text: item.region.label.clone(),
-                    },
-                    proposed_fragment: proposed.to_owned(),
-                    proposed_title: None,
-                    change_summary: Some(note.to_owned()),
-                    request_id: None,
-                    call_id: None,
+        // Every region annotation carries a concrete proposal fragment so it can be resolved later.
+        let proposed = item
+            .proposed_fragment
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(note);
+        let prop = repo::artifact::proposal_create(
+            &tx,
+            data_dir,
+            &ArtifactEditProposalCreateInput {
+                conversation_id: conversation_id.to_owned(),
+                artifact_id: artifact_id.to_owned(),
+                base_version_id: base_version_id.to_owned(),
+                target: ArtifactEditTarget {
+                    kind: ArtifactTargetKind::WholeDocument,
+                    node_id: None,
+                    start_line: None,
+                    end_line: None,
+                    paragraph_index: None,
+                    occurrence: None,
+                    heading_path: Vec::new(),
+                    preview_text: item.region.label.clone(),
                 },
-            )?;
-            Some(prop.id)
-        } else {
-            None
-        };
-        conn.execute(
+                proposed_fragment: proposed.to_owned(),
+                proposed_title: None,
+                change_summary: Some(note.to_owned()),
+                request_id: None,
+                call_id: None,
+            },
+        )?;
+        let proposal_id = Some(prop.id);
+        tx.execute(
             "INSERT INTO artifact_region_annotations
              (id, conversation_id, artifact_id, base_version_id, region_json, note, proposal_id, status, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'open', ?8)",
@@ -177,15 +253,35 @@ pub fn artifact_region_annotations_batch(
         )?;
         created.push(ArtifactRegionAnnotation {
             id: ann_id,
-            artifact_id: artifact_id.clone(),
-            base_version_id: base_version_id.clone(),
+            artifact_id: artifact_id.to_owned(),
+            base_version_id: base_version_id.to_owned(),
             region: item.region,
             note: note.to_owned(),
             proposal_id,
             status: "open".into(),
         });
     }
+    tx.commit()?;
     Ok(created)
+}
+
+#[tauri::command]
+pub fn artifact_region_annotations_batch(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    artifact_id: String,
+    base_version_id: String,
+    items: Vec<RegionAnnotationDraft>,
+) -> AppResult<Vec<ArtifactRegionAnnotation>> {
+    let conn = lock_db(&state)?;
+    artifact_region_annotations_batch_inner(
+        &conn,
+        &state.data_dir,
+        &conversation_id,
+        &artifact_id,
+        &base_version_id,
+        items,
+    )
 }
 
 pub(crate) fn artifact_proposal_resolve_batch_inner(
@@ -717,5 +813,253 @@ mod tests {
         assert_eq!(svg_out.matches("id=").count(), 1);
         assert!(!svg_out.contains(r#"id="r1""#));
         assert!(svg_out.contains(r#"<svg xmlns="http://www.w3.org/2000/svg">"#));
+    }
+
+    #[test]
+    fn q02r2_09_c03_region_annotations_validate_region_and_always_create_proposal() {
+        let conn = repo::test_conn();
+        let dir = temp_dir("c03-region");
+        let conv = repo::conversation::create(&conn, "C03R").unwrap();
+        let doc = repo::artifact::create(
+            &conn,
+            &dir,
+            &conv.id,
+            ArtifactType::Markdown,
+            "Doc",
+            "alpha\n",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let item = RegionAnnotationDraft {
+            region: AnnotationRegion {
+                x: 10.0,
+                y: 20.0,
+                width: 120.0,
+                height: 48.0,
+                label: Some("第1段".into()),
+            },
+            note: "改为正式标题".into(),
+            proposed_fragment: None,
+        };
+        let created = artifact_region_annotations_batch_inner(
+            &conn,
+            &dir,
+            &conv.id,
+            &doc.id,
+            &doc.version_id,
+            vec![item],
+        )
+        .unwrap();
+        assert_eq!(created.len(), 1);
+        let pid = created[0].proposal_id.clone().expect("annotation must create a proposal");
+        let (frag, summary): (String, String) = conn
+            .query_row(
+                "SELECT proposed_fragment, COALESCE(change_summary, '') FROM artifact_edit_proposals WHERE id = ?1",
+                [&pid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(frag, "改为正式标题");
+        assert_eq!(summary, "改为正式标题");
+
+        // Stale base version must be rejected before writing anything.
+        let stale = artifact_region_annotations_batch_inner(
+            &conn,
+            &dir,
+            &conv.id,
+            &doc.id,
+            "stale-version",
+            vec![RegionAnnotationDraft {
+                region: AnnotationRegion {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 10.0,
+                    height: 10.0,
+                    label: None,
+                },
+                note: "note".into(),
+                proposed_fragment: Some("x".into()),
+            }],
+        );
+        assert!(stale.is_err());
+
+        // Invalid second region rolls back the first item's proposal and annotation.
+        let before_props: i64 = conn
+            .query_row("SELECT COUNT(*) FROM artifact_edit_proposals", [], |r| r.get(0))
+            .unwrap();
+        let before_anns: i64 = conn
+            .query_row("SELECT COUNT(*) FROM artifact_region_annotations", [], |r| r.get(0))
+            .unwrap();
+        let res = artifact_region_annotations_batch_inner(
+            &conn,
+            &dir,
+            &conv.id,
+            &doc.id,
+            &doc.version_id,
+            vec![
+                RegionAnnotationDraft {
+                    region: AnnotationRegion {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 10.0,
+                        height: 10.0,
+                        label: None,
+                    },
+                    note: "ok".into(),
+                    proposed_fragment: None,
+                },
+                RegionAnnotationDraft {
+                    region: AnnotationRegion {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 0.0,
+                        height: 10.0,
+                        label: None,
+                    },
+                    note: "bad".into(),
+                    proposed_fragment: Some("x".into()),
+                },
+            ],
+        );
+        assert!(res.is_err());
+        let after_props: i64 = conn
+            .query_row("SELECT COUNT(*) FROM artifact_edit_proposals", [], |r| r.get(0))
+            .unwrap();
+        let after_anns: i64 = conn
+            .query_row("SELECT COUNT(*) FROM artifact_region_annotations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(before_props, after_props);
+        assert_eq!(before_anns, after_anns);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn q02r2_09_c01_visual_patch_embeds_real_asset_and_supports_second_version() {
+        use crate::contract::{AssetKind, AssetParseStatus, CompositionVisualPatch, MessageRole, MessageStatus};
+        use sha2::Digest as _;
+        let conn = repo::test_conn();
+        let dir = temp_dir("c01-asset");
+        let conv = repo::conversation::create(&conn, "C01A").unwrap();
+        let msg = repo::message::insert(
+            &conn,
+            &conv.id,
+            MessageRole::User,
+            "attach",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        let svg_bytes = br#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="8" height="8"/></svg>"#;
+        let rel = "attachments/objects/aa/aa/c01-real.svg";
+        std::fs::create_dir_all(dir.join("attachments/objects/aa/aa")).unwrap();
+        std::fs::write(dir.join(rel), svg_bytes).unwrap();
+        let sha = format!("{:x}", sha2::Sha256::digest(svg_bytes));
+        let asset = repo::asset::upsert_by_sha256(
+            &conn,
+            repo::asset::UpsertAssetInput {
+                sha256: &sha,
+                original_name: "real.svg",
+                kind: AssetKind::Image,
+                mime: "image/svg+xml",
+                size_bytes: svg_bytes.len() as u64,
+                relative_path: rel,
+                parse_status: AssetParseStatus::Parsed,
+                parse_error: None,
+                meta: None,
+                confirmed: true,
+            },
+        )
+        .unwrap();
+        repo::asset::attach_to_message(&conn, &msg.id, &asset.id, None, None, true).unwrap();
+        let (resolved_svg, resolved_url) =
+            resolve_visual_patch_assets(&conn, &dir, &conv.id, &asset.id).unwrap();
+        assert_eq!(resolved_svg.as_deref(), Some(std::str::from_utf8(svg_bytes).unwrap()));
+        assert!(resolved_url
+            .as_deref()
+            .unwrap()
+            .starts_with("data:image/svg+xml;base64,"));
+
+        let content = r##"{"schemaVersion":1,"root":{"id":"page","type":"Page","children":[{"id":"pic","type":"Svg","content":"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"},{"id":"t1","type":"Text","text":"hello","size":"sm"}]}}"##;
+        let doc = repo::artifact::create(
+            &conn,
+            &dir,
+            &conv.id,
+            ArtifactType::Composition,
+            "C",
+            content,
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let patch = CompositionVisualPatch {
+            node_ids: vec!["pic".into()],
+            text: None,
+            style_patch: None,
+            asset_id: Some(asset.id.clone()),
+        };
+        let next = crate::artifact_spec::apply_visual_patch_with_assets(
+            &doc.content,
+            &patch,
+            resolved_svg.as_deref(),
+            resolved_url.as_deref(),
+        )
+        .unwrap();
+        let v2 = repo::artifact::update_with_options(
+            &conn,
+            &dir,
+            &doc.id,
+            &doc.version_id,
+            &next,
+            None,
+            "user",
+            Some("替换为真实图片"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(v2.version_number, 2);
+        assert!(v2.content.contains("c01-real") || v2.content.contains("<rect width=\\\"8\\\""));
+        assert!(v2.content.contains("<rect width=\\\"8\\\" height=\\\"8\\\"/>"));
+
+        // Applying a second patch on the v2 base version works and maps size "md" -> "base".
+        let patch2 = CompositionVisualPatch {
+            node_ids: vec!["t1".into()],
+            text: Some("updated".into()),
+            style_patch: Some(serde_json::json!({"size": "md"})),
+            asset_id: None,
+        };
+        let next2 = crate::artifact_spec::apply_visual_patch(&v2.content, &patch2).unwrap();
+        let v3 = repo::artifact::update_with_options(
+            &conn,
+            &dir,
+            &doc.id,
+            &v2.version_id,
+            &next2,
+            None,
+            "user",
+            Some("v2 可视化补丁"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(v3.version_number, 3);
+        assert!(v3.content.contains("\"size\": \"base\""));
+        assert!(resolve_visual_patch_assets(&conn, &dir, &conv.id, "missing-asset").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

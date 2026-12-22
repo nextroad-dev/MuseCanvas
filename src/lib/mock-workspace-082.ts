@@ -152,6 +152,10 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
   const workflows: ProjectWorkflow[] = []
   const customTypes = new Map<string, CustomArtifactTypeDefinition>()
   let syncConfig: SyncConfig = { enabled: false, endpoint: null, projectIds: [], pairedDeviceId: null }
+  const syncScopeConfigs = new Map<
+    string,
+    { selectedVersionIds: string[]; includeAssets: boolean; includeBoard: boolean }
+  >()
   const syncTombstones: SyncTombstone[] = []
 
   return {
@@ -414,6 +418,7 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       parentMessageId: string,
       modelId: string,
       content: string | null = null,
+      _requestId: string | null = null,
     ) => {
       const variant: Message = {
         id: ctx.newId(),
@@ -438,6 +443,13 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       return ctx.later(variant, 10)
     },
     messageSelectVariant: (conversationId: string, parentMessageId: string, variantId: string) => {
+      if (variantId === '__original__') {
+        const parent = ctx.messages.find(
+          (m) => m.conversationId === conversationId && m.id === parentMessageId,
+        )
+        if (!parent) return ctx.fail(err('notFound', '父消息不存在'))
+        return ctx.later({ ...parent }, 10)
+      }
       const found = ctx.messages.find(
         (m) => m.conversationId === conversationId && m.parentMessageId === parentMessageId && m.variantId === variantId,
       )
@@ -1886,15 +1898,68 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
     customArtifactTypeRegister: (
       definition: CustomArtifactTypeDefinition,
     ): Promise<CustomArtifactTypeDefinition> => {
-      const allowedKeys = new Set(['layout', 'fields', 'titleField', 'subtitleField', 'badgeField', 'emptyText'])
-      const renderer = definition.renderer as Record<string, unknown>
-      for (const k of Object.keys(renderer ?? {})) {
+      const typeKey = (definition.typeKey ?? '').trim()
+      if (!typeKey || typeKey.length > 48 || !/^[a-z0-9_-]+$/.test(typeKey)) {
+        return ctx.fail(err('invalid', '自定义作品类型键仅允许小写字母、数字、下划线或短横线'))
+      }
+      const renderer = definition.renderer as Record<string, unknown> | null
+      if (!renderer || typeof renderer !== 'object' || Array.isArray(renderer)) {
+        return ctx.fail(err('invalid', '自定义作品渲染声明必须为 JSON 对象'))
+      }
+      const allowedKeys = new Set([
+        'layout',
+        'fields',
+        'theme',
+        'cardStyle',
+        'columns',
+        'sections',
+        'titleField',
+        'subtitleField',
+      ])
+      for (const [k, v] of Object.entries(renderer)) {
         if (!allowedKeys.has(k)) {
-          return ctx.fail(err('invalid', `拒绝非声明式白名单渲染键：${k}`))
+          return ctx.fail(err('invalid', `自定义作品类型仅允许声明式白名单字段，已拒绝未知或可执行字段 (${k})`))
+        }
+        if (k === 'layout') {
+          const layouts = ['card', 'list', 'table', 'grid', 'stack', 'kanban']
+          if (typeof v !== 'string' || !layouts.includes(v)) {
+            return ctx.fail(err('invalid', `不支持的声明式布局类型：${String(v)}`))
+          }
+        }
+        if (k === 'fields') {
+          if (!Array.isArray(v)) {
+            return ctx.fail(err('invalid', 'fields 必须为字段名称数组'))
+          }
+          for (const field of v) {
+            if (
+              typeof field !== 'string' ||
+              field.length === 0 ||
+              new TextEncoder().encode(field).length > 48 ||
+              /[<>(){}"';=`]/.test(field)
+            ) {
+              return ctx.fail(err('invalid', `字段名「${String(field)}」包含非法字符`))
+            }
+          }
         }
       }
-      const saved = { ...structuredClone(definition), active: true }
-      customTypes.set(definition.typeKey, saved)
+      const raw = JSON.stringify(renderer).toLowerCase()
+      for (const forbidden of [
+        '<script',
+        'javascript:',
+        'eval(',
+        'function(',
+        'onclick',
+        'onerror',
+        'new function',
+      ]) {
+        if (raw.includes(forbidden)) {
+          return ctx.fail(
+            err('invalid', `自定义作品类型仅允许声明式渲染配置，已拒绝包含可执行代码的字段 (${forbidden})`),
+          )
+        }
+      }
+      const saved = { ...structuredClone(definition), typeKey, active: true }
+      customTypes.set(typeKey, saved)
       return ctx.later(structuredClone(saved), 10)
     },
     customArtifactTypeList: () => ctx.later([...customTypes.values()], 10),
@@ -1908,25 +1973,50 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       projectId: string,
       selectedVersionIds: string[],
       includeBoard = true,
-    ): Promise<SyncScopePreview> =>
-      ctx.later({
+    ): Promise<SyncScopePreview> => {
+      const saved = syncScopeConfigs.get(projectId)
+      const versions = selectedVersionIds.length > 0 ? selectedVersionIds : (saved?.selectedVersionIds ?? [])
+      const includeAssets = saved?.includeAssets ?? true
+      return ctx.later({
         projectId,
-        includedVersions: selectedVersionIds,
-        includedAssets: [],
-        includedBoard: includeBoard,
+        includedVersions: versions,
+        includedAssets: includeAssets ? ['asset-preview'] : [],
+        includedBoard: includeBoard && (saved?.includeBoard ?? true),
         excludedCategories: ['chatHistory', 'rawSources', 'credentials', 'userMemories'],
         missingDependencies: [],
-      }, 10),
+      }, 10)
+    },
     syncEnable: (
       endpoint: string,
       projectIds: string[],
       pairedDeviceId: string,
-      _selectedVersionIds: string[] | null = null,
-      _includeAssets = true,
-      _includeBoard = true,
+      selectedVersionIds: string[] | null = null,
+      includeAssets = true,
+      includeBoard = true,
       _pairingSecret: string | null = null,
     ): Promise<SyncConfig> => {
-      syncConfig = { enabled: true, endpoint, projectIds, pairedDeviceId }
+      const cleanEndpoint = endpoint.trim()
+      const isLocalLoopback =
+        cleanEndpoint.startsWith('http://127.0.0.1') || cleanEndpoint.startsWith('http://localhost')
+      if (!cleanEndpoint.startsWith('https://') && !isLocalLoopback) {
+        return ctx.fail(err('invalid', '跨设备同步端点必须使用 HTTPS 协议'))
+      }
+      if (!pairedDeviceId.trim()) {
+        return ctx.fail(err('invalid', '启用跨设备同步前必须完成新设备配对'))
+      }
+      for (const pid of projectIds) {
+        syncScopeConfigs.set(pid, {
+          selectedVersionIds: [...(selectedVersionIds ?? [])],
+          includeAssets,
+          includeBoard,
+        })
+      }
+      syncConfig = {
+        enabled: true,
+        endpoint: cleanEndpoint,
+        projectIds: [...projectIds],
+        pairedDeviceId: pairedDeviceId.trim(),
+      }
       return ctx.later(structuredClone(syncConfig), 10)
     },
     syncRunOnce: (): Promise<SyncState> => {
@@ -1948,7 +2038,8 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       }, 10)
     },
     syncDisableAndRevoke: (): Promise<SyncConfig> => {
-      syncConfig = { enabled: false, endpoint: syncConfig.endpoint, projectIds: [], pairedDeviceId: null }
+      syncConfig = { enabled: false, endpoint: null, projectIds: [], pairedDeviceId: null }
+      syncScopeConfigs.clear()
       return ctx.later(structuredClone(syncConfig), 10)
     },
     syncConfirmRemoteDelete: (

@@ -1240,6 +1240,7 @@ pub fn begin_send_with_notes_and_clock(
     if let Some(reason) = ctx_plan.blocked_reason {
         return Err(AppError::invalid(reason));
     }
+    let pinned_set: HashSet<String> = ctx_plan.pinned.iter().cloned().collect();
     let excluded_set: HashSet<String> = ctx_plan.excluded.into_iter().collect();
     let raw_history = repo::message::list(&tx, conversation_id)?;
     // B02: Follow only the currently selected branch variant path along parent_message_id
@@ -1296,6 +1297,7 @@ pub fn begin_send_with_notes_and_clock(
     let reasoning_summary = repo::settings::get_runtime_preferences(&tx)?.reasoning_summary_mode;
     let user_message_id = user.id.clone();
     history.push(user);
+    let pinned_flags = pinned_flags_for_history(&history, &pinned_set);
     let mut request = build_request(&target.model.remote_id, &history);
     request.system = system_prompt;
     if !ctx_plan.summary_text.trim().is_empty() {
@@ -1333,7 +1335,7 @@ pub fn begin_send_with_notes_and_clock(
             last_user.content.push_str(notes);
         }
     }
-    trim_context(&mut request, context_budget)?;
+    trim_context(&mut request, context_budget, &pinned_flags)?;
     tx.commit()?;
     Ok(PreparedChat {
         user_message_id,
@@ -1473,6 +1475,7 @@ pub fn begin_retry_with_caches_and_clock(
     if let Some(reason) = ctx_plan.blocked_reason {
         return Err(AppError::invalid(reason));
     }
+    let pinned_set: HashSet<String> = ctx_plan.pinned.iter().cloned().collect();
     let excluded_set: HashSet<String> = ctx_plan.excluded.into_iter().collect();
     let history = crate::commands::workspace_b::filter_active_branch_history(
         &tx,
@@ -1499,6 +1502,7 @@ pub fn begin_retry_with_caches_and_clock(
             model_meta_cache,
         )?;
     let reasoning_summary = repo::settings::get_runtime_preferences(&tx)?.reasoning_summary_mode;
+    let pinned_flags = pinned_flags_for_history(&history, &pinned_set);
     let mut request = build_request(&target.model.remote_id, &history);
     request.system = system_prompt;
     if !ctx_plan.summary_text.trim().is_empty() {
@@ -1523,7 +1527,7 @@ pub fn begin_retry_with_caches_and_clock(
     }
     request.thinking = thinking;
     request.reasoning_summary = reasoning_summary;
-    trim_context(&mut request, context_budget)?;
+    trim_context(&mut request, context_budget, &pinned_flags)?;
 
     repo::message::delete(&tx, &failed.id)?;
     let _ = crate::local_search::index::delete_message(&tx, &failed.id);
@@ -1774,6 +1778,7 @@ pub fn begin_edit_resend_with_notes_and_clock(
     if let Some(reason) = ctx_plan.blocked_reason {
         return Err(AppError::invalid(reason));
     }
+    let pinned_set: HashSet<String> = ctx_plan.pinned.iter().cloned().collect();
     let excluded_set: HashSet<String> = ctx_plan.excluded.into_iter().collect();
     let raw_history = repo::message::list(&tx, conversation_id)?;
     // B02: Follow only the currently selected branch variant path along parent_message_id
@@ -1817,6 +1822,7 @@ pub fn begin_edit_resend_with_notes_and_clock(
     )?;
 
     let reasoning_summary = repo::settings::get_runtime_preferences(&tx)?.reasoning_summary_mode;
+    let pinned_flags = pinned_flags_for_history(&history, &pinned_set);
     let mut request = build_request(&target.model.remote_id, &history);
     request.system = system_prompt;
     if !ctx_plan.summary_text.trim().is_empty() {
@@ -1857,7 +1863,7 @@ pub fn begin_edit_resend_with_notes_and_clock(
             last_user.content.push_str(notes);
         }
     }
-    trim_context(&mut request, context_budget)?;
+    trim_context(&mut request, context_budget, &pinned_flags)?;
 
     // All validations passed; now mutate DB atomically.
     truncate_conversation_tail_tx(&tx, conversation_id, &later_messages)?;
@@ -2356,10 +2362,27 @@ pub fn resolve_stored_edit_target_note(
     Ok(Some((target, note)))
 }
 
-/// Estimates input tokens conservatively, then drops only complete oldest user turns.
-/// The current turn is mandatory; when it cannot fit, the enclosing SQLite transaction
-/// is allowed to roll back and the caller receives an actionable error.
-fn trim_context(request: &mut ChatRequest, context_budget: u32) -> AppResult<()> {
+/// Maps `ctx_plan.pinned` message IDs onto the filtered `build_request` message positions.
+fn pinned_flags_for_history(history: &[Message], pinned: &HashSet<String>) -> Vec<bool> {
+    history
+        .iter()
+        .filter(|m| match m.role {
+            MessageRole::User => true,
+            MessageRole::Assistant => m.status == MessageStatus::Done && !m.content.is_empty(),
+            MessageRole::System | MessageRole::Tool => false,
+        })
+        .map(|m| pinned.contains(&m.id))
+        .collect()
+}
+
+/// Estimates input tokens conservatively, then drops only complete oldest user turns while
+/// ALWAYS retaining pinned turns (B06) and the mandatory current turn. When pinned turns plus
+/// the current turn exceed the budget, the enclosing transaction is rolled back with an error.
+fn trim_context(
+    request: &mut ChatRequest,
+    context_budget: u32,
+    pinned_flags: &[bool],
+) -> AppResult<()> {
     let reasoning_reserve = match request.thinking.as_ref() {
         Some(ThinkingSetting::Budget { tokens }) => *tokens,
         Some(_) => REASONING_TOKEN_RESERVE,
@@ -2377,32 +2400,61 @@ fn trim_context(request: &mut ChatRequest, context_budget: u32) -> AppResult<()>
         ));
     }
 
-    let mut turns: Vec<Vec<ChatMessage>> = Vec::new();
-    for message in request.messages.drain(..) {
+    let mut turns: Vec<(Vec<ChatMessage>, bool)> = Vec::new();
+    for (idx, message) in request.messages.drain(..).enumerate() {
+        let is_pinned = pinned_flags.get(idx).copied().unwrap_or(false);
         if message.role == MessageRole::User || turns.is_empty() {
-            turns.push(vec![message]);
+            turns.push((vec![message], is_pinned));
         } else if let Some(turn) = turns.last_mut() {
-            turn.push(message);
+            turn.0.push(message);
+            turn.1 = turn.1 || is_pinned;
         }
     }
-
-    let mut selected = Vec::new();
+    if turns.is_empty() {
+        return Ok(());
+    }
+    let costs: Vec<u32> = turns
+        .iter()
+        .map(|(turn, _)| turn.iter().map(estimate_message_tokens).sum::<u32>())
+        .collect();
+    let last_idx = turns.len() - 1;
+    let mut keep = vec![false; turns.len()];
     let mut used = system_cost;
-    for turn in turns.into_iter().rev() {
-        let turn_cost = turn.iter().map(estimate_message_tokens).sum::<u32>();
-        if used.saturating_add(turn_cost) > input_budget {
-            if selected.is_empty() {
+    // Mandatory newest-first pass: current turn + any pinned turn. Never silently drop pinned items.
+    for i in (0..turns.len()).rev() {
+        let mandatory = turns[i].1 || i == last_idx;
+        if !mandatory {
+            continue;
+        }
+        if used.saturating_add(costs[i]) > input_budget {
+            if i == last_idx {
                 return Err(AppError::invalid(
                     "the current message exceeds the conservative context budget; shorten it or raise the assistant budget",
                 ));
             }
-            break;
+            return Err(AppError::invalid(
+                "已固定的上下文项与当前消息超出保守上下文预算；请取消部分固定项或调高预算后再发送",
+            ));
         }
-        used = used.saturating_add(turn_cost);
-        selected.push(turn);
+        keep[i] = true;
+        used = used.saturating_add(costs[i]);
     }
-    selected.reverse();
-    request.messages = selected.into_iter().flatten().collect();
+    // Optional pass: fill remaining budget with the newest non-pinned turns that still fit.
+    for i in (0..turns.len()).rev() {
+        if keep[i] {
+            continue;
+        }
+        if used.saturating_add(costs[i]) <= input_budget {
+            keep[i] = true;
+            used = used.saturating_add(costs[i]);
+        }
+    }
+    request.messages = turns
+        .into_iter()
+        .zip(keep)
+        .filter(|(_, keep_it)| *keep_it)
+        .flat_map(|((turn, _), _)| turn)
+        .collect();
     Ok(())
 }
 
@@ -4351,7 +4403,7 @@ where
             if cancel.is_cancelled() {
                 break;
             }
-            trim_context(&mut request, runtime.context_budget_tokens)?;
+            trim_context(&mut request, runtime.context_budget_tokens, &[])?;
         }
         Ok(())
     }
@@ -7110,7 +7162,7 @@ use crate::contract::{
                 images: Vec::new(),
             },
         ];
-        trim_context(&mut request, 8_192).unwrap();
+        trim_context(&mut request, 8_192, &[]).unwrap();
         assert_eq!(request.messages.len(), 3);
         assert_eq!(request.messages[0].content, "最近一轮问题");
         assert_eq!(request.messages[1].content, "最近一轮回答");
@@ -7129,9 +7181,37 @@ use crate::contract::{
             images: Vec::new(),
         }];
         assert_eq!(
-            trim_context(&mut request, 8_192).unwrap_err().kind,
+            trim_context(&mut request, 8_192, &[]).unwrap_err().kind,
             ErrorKind::Invalid
         );
+    }
+
+    #[test]
+    fn q02r2_09_b06_trim_context_preserves_pinned_old_turns_and_errors_when_pinned_over_budget() {
+        let mut request = req();
+        let mk = |content: String| ChatMessage {
+            role: MessageRole::User,
+            content,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_call_name: None,
+            images: Vec::new(),
+        };
+        request.messages = vec![
+            mk("old-pinned ".repeat(1_500)),
+            mk("middle-droppable ".repeat(4_000)),
+            mk("current question".into()),
+        ];
+        trim_context(&mut request, 8_192, &[true, false, false]).unwrap();
+        assert_eq!(request.messages.len(), 2);
+        assert!(request.messages[0].content.starts_with("old-pinned "));
+        assert_eq!(request.messages[1].content, "current question");
+
+        let mut over = req();
+        over.messages = vec![mk("pinned-over ".repeat(6_000)), mk("now".into())];
+        let err = trim_context(&mut over, 8_192, &[true, false]).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(err.message.contains("固定"));
     }
 
     #[test]

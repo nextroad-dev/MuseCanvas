@@ -802,7 +802,10 @@ export function Sidebar({
           if (purgeTarget) {
             void api
               .conversationPurge({ conversationId: purgeTarget.id, purgeConfirmed: true })
-              .then(() => loadConversations())
+              .then(() => {
+                void loadConversations()
+                refreshTrashList()
+              })
           }
           setPurgeTarget(null)
         }}

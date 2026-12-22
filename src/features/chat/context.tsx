@@ -3,13 +3,14 @@ import { ArrowCounterClockwiseIcon, MapPinIcon, ProhibitIcon, WarningCircleIcon 
 import { buttonClass, inputClass } from '@/components/ui/button'
 import { iconSize } from '@/components/ui/size'
 import { api } from '@/lib/backend'
-import type { ContextPlan } from '@/lib/contract'
+import type { ContextPlan, Message } from '@/lib/contract'
 
 export interface ContextControlPanelProps {
   conversationId: string
+  messages?: Message[]
 }
 
-export function ContextControlPanel({ conversationId }: ContextControlPanelProps) {
+export function ContextControlPanel({ conversationId, messages = [] }: ContextControlPanelProps) {
   const [plan, setPlan] = useState<ContextPlan | null>(null)
   const [summaryDraft, setSummaryDraft] = useState('')
   const [saving, setSaving] = useState(false)
@@ -75,6 +76,76 @@ export function ContextControlPanel({ conversationId }: ContextControlPanelProps
       {error && (
         <div role="alert" className="rounded-control bg-danger-soft px-2.5 py-2 text-danger">
           {error}
+        </div>
+      )}
+
+      {messages.length > 0 && (
+        <div className="flex flex-col gap-1.5 rounded-control border border-border bg-tonal/30 p-2">
+          <span className="font-medium text-foreground">固定 / 排除入口（消息与附件）</span>
+          {messages.slice(-8).reverse().map((msg) => {
+            const policy = plan?.items.find((it) => it.itemId === msg.id)
+            const pinned = Boolean(policy && policy.pinned && !policy.excluded)
+            const excluded = Boolean(policy?.excluded)
+            return (
+              <div key={msg.id} className="flex flex-wrap items-center justify-between gap-1.5">
+                <span className="min-w-0 flex-1 truncate text-foreground">
+                  {msg.role === 'user' ? '你' : '助手'}：{msg.content.slice(0, 36) || '（空）'}
+                </span>
+                <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => void handleToggleItem(msg.id, 'message', !pinned, excluded)}
+                    className={buttonClass(pinned ? 'primary' : 'ghost', 'sm')}
+                  >
+                    {pinned ? '已固定' : '固定'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleToggleItem(msg.id, 'message', false, !excluded)}
+                    className={buttonClass(excluded ? 'danger' : 'ghost', 'sm')}
+                  >
+                    {excluded ? '已排除' : '排除'}
+                  </button>
+                </div>
+                {(msg.attachments ?? []).length > 0 && (
+                  <div className="flex w-full flex-col gap-1 border-l border-border pl-2">
+                    {(msg.attachments ?? []).map((att) => {
+                      const attPolicy = plan?.items.find((it) => it.itemId === att.assetId)
+                      const attPinned = Boolean(attPolicy && attPolicy.pinned && !attPolicy.excluded)
+                      const attExcluded = Boolean(attPolicy?.excluded)
+                      return (
+                        <div key={att.assetId} className="flex items-center justify-between gap-1.5">
+                          <span className="truncate text-muted-foreground">
+                            附件：{att.originalName}
+                          </span>
+                          <div className="flex shrink-0 items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleToggleItem(att.assetId, 'asset', !attPinned, attExcluded)
+                              }
+                              className={buttonClass(attPinned ? 'primary' : 'ghost', 'sm')}
+                            >
+                              {attPinned ? '已固定' : '固定'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleToggleItem(att.assetId, 'asset', false, !attExcluded)
+                              }
+                              className={buttonClass(attExcluded ? 'danger' : 'ghost', 'sm')}
+                            >
+                              {attExcluded ? '已排除' : '排除'}
+                            </button>
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+            )
+          })}
         </div>
       )}
 

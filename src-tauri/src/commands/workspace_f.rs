@@ -1273,6 +1273,106 @@ mod tests {
             active: true,
         };
         assert!(validate_declarative_custom_type(&good).is_ok());
+        let bad_key = CustomArtifactTypeDefinition {
+            type_key: "custom.bad_key".into(),
+            ..good.clone()
+        };
+        assert!(validate_declarative_custom_type(&bad_key).is_err());
+    }
+
+    #[test]
+    fn q02r2_08_f07_custom_type_create_read_list_and_export_raw() {
+        let conn = test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-f07-real-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conv = conversation::create(&conn, "F07").unwrap();
+        let def = CustomArtifactTypeDefinition {
+            type_key: "storyboard_card".into(),
+            schema_version: 1,
+            renderer: json!({"layout": "card", "fields": ["goal", "audience"], "titleField": "goal"}),
+            export_modes: vec!["markdown".into(), "raw".into()],
+            active: true,
+        };
+        validate_declarative_custom_type(&def).unwrap();
+        conn.execute(
+            "INSERT INTO custom_artifact_types (type_key, schema_version, renderer_json, export_modes_json, active, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 1, 1, 1)",
+            params![
+                def.type_key,
+                def.schema_version as i64,
+                serde_json::to_string(&def.renderer).unwrap(),
+                serde_json::to_string(&def.export_modes).unwrap(),
+            ],
+        )
+        .unwrap();
+        let art_type: ArtifactType = "custom:storyboard_card".parse().unwrap();
+        assert_eq!(art_type.as_str(), "custom:storyboard_card");
+        assert_eq!(art_type.custom_type_key(), Some("storyboard_card"));
+        assert!("custom:Bad.Key".parse::<ArtifactType>().is_err());
+        let content = r#"{"goal":"Launch trailer","audience":"Players","beats":["intro","reveal"]}"#;
+        let doc = repo::artifact::create(
+            &conn,
+            &dir,
+            &conv.id,
+            art_type,
+            "分镜卡",
+            content,
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(doc.r#type, art_type);
+        // Non-object JSON is rejected for custom artifacts.
+        assert!(repo::artifact::create(
+            &conn,
+            &dir,
+            &conv.id,
+            art_type,
+            "坏分镜卡",
+            "[1,2,3]",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .is_err());
+        let read = repo::artifact::read(&conn, &dir, &doc.id, None).unwrap();
+        assert_eq!(read.content, content);
+        let list = repo::artifact::list(&conn, &conv.id).unwrap();
+        assert!(list.iter().any(|a| a.id == doc.id && a.r#type == art_type));
+        let export_path = dir.join("custom-card.json");
+        let exported = crate::export::export_artifact(
+            &doc,
+            &crate::export::ExportRequest {
+                target_path: export_path.to_str().unwrap().to_owned(),
+                mode: crate::export::ExportMode::Raw,
+                allow_overwrite: false,
+                include_sources_markdown: false,
+                include_sources_json: false,
+            },
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(std::path::Path::new(&exported.written_path).exists());
+        let exported_text = std::fs::read_to_string(&export_path).unwrap();
+        assert!(exported_text.contains("custom:storyboard_card"));
+        assert!(exported_text.contains("Launch trailer"));
+        // Unregistering keeps the existing artifact readable as raw JSON.
+        conn.execute(
+            "UPDATE custom_artifact_types SET active = 0 WHERE type_key = 'storyboard_card'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(repo::artifact::read(&conn, &dir, &doc.id, None).unwrap().content, content);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1405,5 +1505,306 @@ mod tests {
         assert!(artifacts.iter().all(|a| a.current_version_id != ""));
         assert!(step_arr.iter().all(|s| s["outputArtifactId"].as_str().is_some()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn q02r2_08_f02_diamond_dependencies_update_all_downstream_versions_and_mark_unselected_stale() {
+        let conn = test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-f02-diamond-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conv = conversation::create(&conn, "F02 Diamond").unwrap();
+        let mk = |title: &str, body: &str| {
+            repo::artifact::create(
+                &conn,
+                &dir,
+                &conv.id,
+                ArtifactType::Markdown,
+                title,
+                body,
+                None,
+                "user",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let a = mk("A", "# A");
+        let b = mk("B", "# B");
+        let c = mk("C", "# C");
+        let d = mk("D", "# D");
+        let e = mk("E", "# E");
+        // Diamond A -> B, A -> C, B -> D, C -> D, plus unselected A -> E.
+        for (s, t) in [
+            (&a.id, &b.id),
+            (&a.id, &c.id),
+            (&b.id, &d.id),
+            (&c.id, &d.id),
+            (&a.id, &e.id),
+        ] {
+            conn.execute(
+                "INSERT INTO artifact_dependencies (id, source_artifact_id, target_artifact_id, pinned_version_id, stale, created_at) VALUES (?1, ?2, ?3, ?4, 0, 1)",
+                params![repo::new_id(), s, t, &a.version_id],
+            )
+            .unwrap();
+        }
+        let res = update_selected_dependencies_inner(
+            &conn,
+            &dir,
+            &DependencyUpdateInput {
+                artifact_id: a.id.clone(),
+                from_version: a.version_id.clone(),
+                to_version: a.version_id.clone(),
+                update_set: vec![b.id.clone(), c.id.clone(), d.id.clone()],
+            },
+        )
+        .unwrap();
+        assert!(res.updated_ids.contains(&b.id));
+        assert!(res.updated_ids.contains(&c.id));
+        assert!(res.updated_ids.contains(&d.id));
+        assert_eq!(res.stale_ids, vec![e.id.clone()]);
+        assert!(!res.updated_ids.contains(&e.id));
+        for (doc, title) in [(&b, "B"), (&c, "C"), (&d, "D")] {
+            let latest = repo::artifact::read(&conn, &dir, &doc.id, None).unwrap();
+            assert_eq!(latest.version_number, 2, "{title} must get a new version");
+            assert!(
+                latest.content.contains(&format!("dependency-update:{}@{}", a.id, a.version_id)),
+                "{title} content should carry dependency provenance: {}",
+                latest.content
+            );
+        }
+        // Both incoming B->D and C->D edges are updated (diamond safe).
+        let d_pinned: Vec<String> = conn
+            .prepare("SELECT pinned_version_id FROM artifact_dependencies WHERE target_artifact_id = ?1")
+            .unwrap()
+            .query_map([&d.id], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(d_pinned, vec![a.version_id.clone(), a.version_id.clone()]);
+        let e_stale: i64 = conn
+            .query_row(
+                "SELECT stale FROM artifact_dependencies WHERE target_artifact_id = ?1",
+                [&e.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(e_stale, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn q02r2_08_f05_transfer_roundtrips_mentions_brand_dependencies_instructions_tags_context_and_annotations() {
+        use sha2::Digest as _;
+        let conn = test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-f05-extra-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let proj = crate::projects::repo::create(&conn, "完整迁移", None, None).unwrap();
+        let conv = conversation::create(&conn, "迁移会话").unwrap();
+        conn.execute(
+            "UPDATE conversations SET project_id = ?1 WHERE id = ?2",
+            params![proj.id, conv.id],
+        )
+        .unwrap();
+        let msg = repo::message::insert(
+            &conn,
+            &conv.id,
+            crate::contract::MessageRole::User,
+            "带收藏与引用的消息",
+            crate::contract::MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        conn.execute("UPDATE messages SET favorite = 1 WHERE id = ?1", [&msg.id]).unwrap();
+        let mk = |title: &str, body: &str| {
+            repo::artifact::create(
+                &conn,
+                &dir,
+                &conv.id,
+                ArtifactType::Markdown,
+                title,
+                body,
+                None,
+                "user",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let art_a = mk("甲", "# 甲");
+        let art_b = mk("乙", "# 乙");
+        conn.execute(
+            "INSERT INTO message_mentions (id, conversation_id, message_id, kind, target_id, version_id, scope, excerpt_hash, created_at)
+             VALUES (?1, ?2, ?3, 'artifactVersion', ?4, ?5, 'conversation', ?6, 1)",
+            params![repo::new_id(), conv.id, msg.id, art_a.id, art_a.version_id, "a".repeat(64)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO project_brands (project_id, palette_json, font_refs_json, asset_ids_json, updated_at) VALUES (?1, '{\"primary\":\"#1E3A8A\"}', '[\"Inter\"]', '[]', 1)",
+            [&proj.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO artifact_dependencies (id, source_artifact_id, target_artifact_id, pinned_version_id, stale, created_at) VALUES (?1, ?2, ?3, ?4, 0, 1)",
+            params![repo::new_id(), art_a.id, art_b.id, art_b.version_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO project_instruction_revisions (id, project_id, revision, content, created_at) VALUES (?1, ?2, 1, '项目指令', 1)",
+            params![repo::new_id(), proj.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_tags (conversation_id, tag, created_at) VALUES (?1, '重点', 1)",
+            [&conv.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_context_items (id, conversation_id, item_id, item_kind, pinned, excluded, token_estimate, updated_at)
+             VALUES (?1, ?2, ?3, 'artifact', 1, 0, 120, 1)",
+            params![repo::new_id(), conv.id, art_a.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO context_summaries (conversation_id, revision, summary_text, previous_summary_text, updated_at)
+             VALUES (?1, 2, '压缩摘要', '旧摘要', 1)",
+            [&conv.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO artifact_region_annotations (id, conversation_id, artifact_id, base_version_id, region_json, note, proposal_id, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, '{\"x\":1,\"y\":2,\"width\":30,\"height\":40}', '区域批注', NULL, 'open', 1)",
+            params![repo::new_id(), conv.id, art_a.id, art_a.version_id],
+        )
+        .unwrap();
+        // Also attach a confirmed project asset so assets + brand survive transfer.
+        let bytes = b"f05 asset bytes";
+        let sha = format!("{:x}", sha2::Sha256::digest(bytes));
+        let rel = format!("attachments/objects/bb/bb/{sha}.bin");
+        std::fs::create_dir_all(dir.join(&rel).parent().unwrap()).unwrap();
+        std::fs::write(dir.join(&rel), bytes).unwrap();
+        let asset = repo::asset::upsert_by_sha256(
+            &conn,
+            repo::asset::UpsertAssetInput {
+                sha256: &sha,
+                original_name: "logo.bin",
+                kind: crate::contract::AssetKind::Image,
+                mime: "image/png",
+                size_bytes: bytes.len() as u64,
+                relative_path: &rel,
+                parse_status: crate::contract::AssetParseStatus::Parsed,
+                parse_error: None,
+                meta: None,
+                confirmed: true,
+            },
+        )
+        .unwrap();
+        repo::asset::attach_to_project(&conn, &proj.id, &asset.id, Some("Logo"), None, false).unwrap();
+        conn.execute(
+            "UPDATE project_brands SET asset_ids_json = ?1 WHERE project_id = ?2",
+            params![serde_json::to_string(&vec![asset.id.clone()]).unwrap(), proj.id],
+        )
+        .unwrap();
+
+        let zip = dir.join("full.museproject.zip");
+        crate::backup::project_transfer::export_project_transfer_with_data_dir(
+            &conn,
+            &dir,
+            &proj.id,
+            zip.to_str().unwrap(),
+            true,
+        )
+        .unwrap();
+        let fresh = test_conn();
+        let fresh_dir = std::env::temp_dir().join(format!("mc-f05-extra-target-{}", repo::new_id()));
+        std::fs::create_dir_all(&fresh_dir).unwrap();
+        let imp = crate::backup::project_transfer::import_project_transfer_with_data_dir(
+            &fresh,
+            &fresh_dir,
+            &zip,
+        )
+        .unwrap();
+        let new_proj = imp.imported_project_id.clone();
+        let map = &imp.id_map;
+        let new_conv = map.get(&conv.id).unwrap().clone();
+        let new_art_a = map.get(&art_a.id).unwrap().clone();
+        let new_art_b = map.get(&art_b.id).unwrap().clone();
+        let new_msg = map.get(&msg.id).unwrap().clone();
+        let new_asset = map.get(&asset.id).unwrap().clone();
+
+        let (m_kind, m_target, m_msg): (String, String, Option<String>) = fresh
+            .query_row(
+                "SELECT kind, target_id, message_id FROM message_mentions WHERE conversation_id = ?1",
+                [&new_conv],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(m_kind, "artifactVersion");
+        assert_eq!(m_target, new_art_a);
+        assert_eq!(m_msg.as_deref(), Some(new_msg.as_str()));
+        let brand_rows: i64 = fresh
+            .query_row(
+                "SELECT COUNT(*) FROM project_brands WHERE project_id = ?1 AND instr(palette_json, '#1E3A8A') > 0 AND instr(asset_ids_json, ?2) > 0",
+                params![new_proj, new_asset],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(brand_rows, 1);
+        let dep: (String, String) = fresh
+            .query_row(
+                "SELECT source_artifact_id, target_artifact_id FROM artifact_dependencies",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(dep, (new_art_a.clone(), new_art_b));
+        let inst: String = fresh
+            .query_row(
+                "SELECT content FROM project_instruction_revisions WHERE project_id = ?1",
+                [&new_proj],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(inst, "项目指令");
+        let tag: String = fresh
+            .query_row("SELECT tag FROM conversation_tags WHERE conversation_id = ?1", [&new_conv], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tag, "重点");
+        let ctx_item: (String, i64) = fresh
+            .query_row(
+                "SELECT item_id, pinned FROM conversation_context_items WHERE conversation_id = ?1",
+                [&new_conv],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(ctx_item, (new_art_a.clone(), 1));
+        let summary: String = fresh
+            .query_row(
+                "SELECT summary_text FROM context_summaries WHERE conversation_id = ?1",
+                [&new_conv],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(summary, "压缩摘要");
+        let ann: (String, String) = fresh
+            .query_row(
+                "SELECT note, artifact_id FROM artifact_region_annotations WHERE conversation_id = ?1",
+                [&new_conv],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(ann, ("区域批注".into(), new_art_a));
+        let fav: i64 = fresh
+            .query_row("SELECT favorite FROM messages WHERE id = ?1", [&new_msg], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fav, 1);
+        let (new_asset_rec, rel_path) = repo::asset::get_with_path(&fresh, &new_asset).unwrap();
+        assert_eq!(new_asset_rec.sha256, sha);
+        assert_eq!(std::fs::read(fresh_dir.join(&rel_path)).unwrap(), bytes.to_vec());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&fresh_dir);
     }
 }

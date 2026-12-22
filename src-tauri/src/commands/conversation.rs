@@ -220,11 +220,15 @@ pub fn conversation_restore(
     conversation_id: String,
     fallback_project_id: Option<String>,
 ) -> AppResult<Conversation> {
-    repo::conversation::restore(
-        &*lock_db(&state)?,
+    let conn = lock_db(&state)?;
+    let restored = repo::conversation::restore(
+        &conn,
         &conversation_id,
         fallback_project_id.as_deref(),
-    )
+    )?;
+    // A11: rebuild this conversation's search/library index entries after leaving the recycle bin.
+    crate::local_search::index::reindex_conversation(&conn, &state.data_dir, &conversation_id)?;
+    Ok(restored)
 }
 
 #[tauri::command]

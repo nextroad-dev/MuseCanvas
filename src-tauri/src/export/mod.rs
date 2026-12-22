@@ -1037,10 +1037,36 @@ mod tests {
         let md_doc = sample_doc(ArtifactType::Markdown, "文档", "# hi", None);
         let valid_pdf = b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n";
 
-        // Rejects non-composition artifacts and malformed PDF bytes.
-        assert!(export_pdf(
+        // Markdown/HTML/Slides/Composition are supported PDF targets; unsupported types are rejected.
+        let md_pdf = export_pdf(
             &md_doc,
             &dir.join("md.pdf").to_string_lossy(),
+            valid_pdf,
+            false,
+            false,
+            false,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(std::path::Path::new(&md_pdf.written_path).is_file());
+        let html_doc = sample_doc(ArtifactType::Html, "网页", "<html><body>hi</body></html>", None);
+        let html_pdf = export_pdf(
+            &html_doc,
+            &dir.join("html.pdf").to_string_lossy(),
+            valid_pdf,
+            false,
+            false,
+            false,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(std::path::Path::new(&html_pdf.written_path).is_file());
+        let chart_doc = sample_doc(ArtifactType::Chart, "图表", "{}", None);
+        assert!(export_pdf(
+            &chart_doc,
+            &dir.join("chart.pdf").to_string_lossy(),
             valid_pdf,
             false,
             false,

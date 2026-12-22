@@ -414,6 +414,7 @@ export function ChatPane({
   const [ephemeralRequestId, setEphemeralRequestId] = useState<string | null>(null)
   const [redactedPreview, setRedactedPreview] = useState<Record<string, unknown> | null>(null)
   const [branchModelId, setBranchModelId] = useState<string>('')
+  const [branchRequestId, setBranchRequestId] = useState<string | null>(null)
   const [favoriteMessageIds, setFavoriteMessageIds] = useState<Record<string, boolean>>({})
   const [workspaceToolNotice, setWorkspaceToolNotice] = useState<string | null>(null)
   const availableModelList = useMemo(() => groups.flatMap((g) => g.models), [groups])
@@ -483,9 +484,23 @@ export function ChatPane({
   const handleBranchRetryWithModel = useCallback(
     async (parentMessageId: string, nextModelId: string) => {
       if (!activeId) return null
-      const res = await api.chatBranchRetry(activeId, parentMessageId, nextModelId)
-      setWorkspaceToolNotice(`已基于消息创建分支变体（模型：${nextModelId}），未改动全局手选模型`)
-      return res
+      const requestId =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `branch-${Date.now()}-${Math.random().toString(36).slice(2)}`
+      setBranchRequestId(requestId)
+      try {
+        const res = await api.chatBranchRetry(activeId, parentMessageId, nextModelId, null, requestId)
+        await loadMessages(activeId)
+        setWorkspaceToolNotice(`已基于消息创建分支变体（模型：${nextModelId}），未改动全局手选模型`)
+        return res
+      } catch (e) {
+        await loadMessages(activeId).catch(() => {})
+        setWorkspaceToolNotice(e instanceof Error ? e.message : '分支重答失败')
+        return null
+      } finally {
+        setBranchRequestId((current) => (current === requestId ? null : current))
+      }
     },
     [activeId],
   )
@@ -536,7 +551,12 @@ export function ChatPane({
     async (parentMessageId: string, variantId: string) => {
       if (!activeId) return
       await api.messageSelectVariant(activeId, parentMessageId, variantId)
-      setWorkspaceToolNotice(`已切换至对话分支变体 ${variantId.slice(0, 8)}`)
+      await loadMessages(activeId)
+      setWorkspaceToolNotice(
+        variantId === '__original__'
+          ? '已切换回原回复分支'
+          : `已切换至对话分支变体 ${variantId.slice(0, 8)}`,
+      )
     },
     [activeId],
   )
@@ -1886,7 +1906,7 @@ export function ChatPane({
         >
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-card border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-foreground">
             <span>
-              临时会话进行中（{ephemeralSessionId.slice(0, 12)}）· 仅内存留存，不写 SQLite / 搜索 / 记忆 / 备份
+              临时会话进行中（{ephemeralSessionId.slice(0, 12)}）· 仅内存留存，不写入本地数据库 / 搜索 / 记忆 / 备份
             </span>
             <div className="flex items-center gap-1.5">
               {ephemeralStreaming && ephemeralRequestId && (
@@ -2405,7 +2425,7 @@ export function ChatPane({
             </div>
           )}
           {workspaceToolDrawer === 'context' && activeId && (
-            <ContextControlPanel conversationId={activeId} />
+            <ContextControlPanel conversationId={activeId} messages={messages} />
           )}
           {workspaceToolDrawer === 'compare' && (
             <div className="flex flex-col gap-2 rounded-card border border-border bg-surface p-3 text-xs">
@@ -2801,7 +2821,7 @@ export function ChatPane({
                   </select>
                   <button
                     type="button"
-                    disabled={messages.length === 0 || !(branchModelId || modelId)}
+                    disabled={messages.length === 0 || !(branchModelId || modelId) || branchRequestId !== null}
                     onClick={() => {
                       const lastUser = [...messages].reverse().find((m) => m.role === 'user') ?? messages[messages.length - 1]
                       if (lastUser) void handleBranchRetryWithModel(lastUser.id, branchModelId || modelId || '')
@@ -2810,6 +2830,17 @@ export function ChatPane({
                   >
                     以此模型分支重答
                   </button>
+                  {branchRequestId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (branchRequestId) void api.chatCancel(branchRequestId).catch(() => {})
+                      }}
+                      className={buttonClass('ghost', 'sm')}
+                    >
+                      取消分支重答
+                    </button>
+                  )}
                   {messages.length > 0 && (
                     <div className="flex w-full flex-col gap-1 rounded-control border border-border bg-tonal/30 p-2">
                       <span className="text-muted-foreground">逐条消息收藏（跨项目智能筛选取并集）</span>
@@ -2832,6 +2863,22 @@ export function ChatPane({
                       })}
                     </div>
                   )}
+                  {Array.from(
+                    new Set(
+                      messages
+                        .filter((m) => m.variantId && m.parentMessageId)
+                        .map((m) => m.parentMessageId!),
+                    ),
+                  ).map((parentId) => (
+                    <button
+                      key={`orig:${parentId}`}
+                      type="button"
+                      onClick={() => void handleSelectMessageVariant(parentId, '__original__')}
+                      className={buttonClass('ghost', 'sm')}
+                    >
+                      切回原回复 {parentId.slice(0, 6)}
+                    </button>
+                  ))}
                   {messages.filter((m) => m.variantId && m.parentMessageId).map((m) => (
                     <button
                       key={m.id}

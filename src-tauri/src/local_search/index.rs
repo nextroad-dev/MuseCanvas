@@ -183,7 +183,7 @@ pub fn upsert_message(conn: &Connection, message_id: &str) -> AppResult<()> {
             "SELECT m.conversation_id, m.role, m.content, m.status, c.title, m.created_at, c.project_id
              FROM messages m
              JOIN conversations c ON c.id = m.conversation_id
-             WHERE m.id = ?1",
+             WHERE m.id = ?1 AND c.deleted_at IS NULL",
             [message_id],
             |r| {
                 Ok((
@@ -263,7 +263,7 @@ pub fn upsert_artifact(conn: &Connection, data_dir: &Path, artifact_id: &str) ->
             "SELECT a.conversation_id, c.project_id, a.type, a.title, a.current_version_id, a.created_at
              FROM artifacts a
              JOIN conversations c ON c.id = a.conversation_id
-             WHERE a.id = ?1",
+             WHERE a.id = ?1 AND c.deleted_at IS NULL",
             [artifact_id],
             |r| {
                 Ok((
@@ -452,7 +452,8 @@ pub fn rebuild_all(
             "SELECT m.id, m.conversation_id, c.project_id, c.title, m.content, m.created_at
              FROM messages m
              JOIN conversations c ON c.id = m.conversation_id
-             WHERE m.role IN ('user', 'assistant')
+             WHERE c.deleted_at IS NULL
+               AND m.role IN ('user', 'assistant')
                AND m.status IN ('done', 'cancelled')
                AND length(trim(m.content)) > 0
              ORDER BY m.created_at ASC, m.id ASC",
@@ -503,6 +504,7 @@ pub fn rebuild_all(
              FROM artifact_versions v
              JOIN artifacts a ON a.id = v.artifact_id
              JOIN conversations c ON c.id = a.conversation_id
+             WHERE c.deleted_at IS NULL
              ORDER BY a.id ASC, v.created_at ASC, v.id ASC",
         )?;
         let mut ins_entry = tx.prepare(
@@ -585,6 +587,35 @@ pub fn rebuild_all(
         duration_ms: started.elapsed().as_millis() as u64,
         mode: to_contract_mode(cap.mode),
     })
+}
+
+/// Re-indexes all messages and artifacts of one restored conversation.
+pub fn reindex_conversation(
+    conn: &Connection,
+    data_dir: &Path,
+    conversation_id: &str,
+) -> AppResult<()> {
+    let message_ids: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT id FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([conversation_id], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for message_id in message_ids {
+        upsert_message(conn, &message_id)?;
+    }
+    let artifact_ids: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT id FROM artifacts WHERE conversation_id = ?1 ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([conversation_id], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for artifact_id in artifact_ids {
+        upsert_artifact(conn, data_dir, &artifact_id)?;
+    }
+    Ok(())
 }
 
 /// Reads an artifact version's UTF-8 text safely (validating relative path under `data_dir`).

@@ -11,6 +11,7 @@ import { ArrowClockwiseIcon, CodeIcon, PencilSimpleIcon } from '@/components/ico
 import { buttonClass } from '@/components/ui/button'
 import { iconSize } from '@/components/ui/size'
 import { api } from '@/lib/backend'
+import { isTauriDesktop } from '@/lib/desktop'
 import type {
   ArtifactDocument,
   ArtifactEditTargetRef,
@@ -28,6 +29,7 @@ import {
   DEVICE_VIEWPORT_PRESETS,
   HTML_PREVIEW_SANDBOX,
   injectPreviewStyle,
+  resolveManagedPreviewSources,
   rotateViewport,
   useHtmlPreview,
   type PreviewPaneState,
@@ -57,6 +59,8 @@ export interface ManagedPreviewState {
   errorMessage: string | null
   previewSrc: string | null
   previewSrcDoc: string | null
+  /** Raw HTML content of the displayed version, used for independent pane theme injection. */
+  displayedContent: string | null
   canContinueWaiting: boolean
   retryDisabled: boolean
   currentAttempt: PreviewTargetIdentity | null
@@ -220,6 +224,55 @@ function ManagedHtmlArtifactPreview({
   const effectiveSrc = managedPreview.previewSrc
   const effectiveSrcDoc = managedPreview.previewSrcDoc
   const effectiveIdentity = managedPreview.displayedAttempt
+  const desktop = isTauriDesktop()
+  const rawHtml = managedPreview.displayedContent ?? effectiveSrcDoc
+  const [themedSrc, setThemedSrc] = useState<string | null>(null)
+  const [themeError, setThemeError] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!desktop || pane.theme === 'system' || !rawHtml) {
+      setThemedSrc(null)
+      setThemeError(null)
+      return
+    }
+    let cancelled = false
+    let registrationId: string | null = null
+    setThemedSrc(null)
+    setThemeError(null)
+    const css = buildScopedThemeStyle(pane.theme, pane.paneId)
+    const themedHtml = injectPreviewStyle(rawHtml, css)
+    void api
+      .artifactPreviewRegister(themedHtml)
+      .then((registration) => {
+        if (cancelled) {
+          void api.artifactPreviewRelease(registration.id).catch(() => {})
+          return
+        }
+        registrationId = registration.id
+        setThemedSrc(registration.url)
+      })
+      .catch((error: unknown) => {
+        if (cancelled) return
+        setThemeError(error instanceof Error ? error.message : '独立主题预览注册失败')
+      })
+    return () => {
+      cancelled = true
+      if (registrationId) void api.artifactPreviewRelease(registrationId).catch(() => {})
+    }
+  }, [desktop, pane.theme, pane.paneId, rawHtml])
+
+  const resolvedSources = resolveManagedPreviewSources({
+    desktop,
+    theme: pane.theme,
+    paneId: pane.paneId,
+    rawHtml,
+    previewSrc: effectiveSrc,
+    previewSrcDoc: effectiveSrcDoc,
+    themedSrc,
+  })
+  const effectiveIframeSrc = resolvedSources.src
+  const effectiveIframeSrcDoc = resolvedSources.srcDoc
+  const waitingForThemedFrame = desktop && pane.theme !== 'system' && Boolean(rawHtml) && !themedSrc && !themeError
 
   const hasError = !isContentPhase && managedPreview.stage === 'error' && managedPreview.errorMessage
   const showStatus = !isContentPhase && (managedPreview.stage === 'loading' || managedPreview.stage === 'slow')
@@ -309,15 +362,21 @@ function ManagedHtmlArtifactPreview({
             )}
           </div>
         </div>
-      ) : effectiveSrc || effectiveSrcDoc ? (
+      ) : themeError ? (
+        <div role="alert" className="px-4 py-3 text-xs text-danger">
+          独立主题预览加载失败：{themeError}
+        </div>
+      ) : waitingForThemedFrame ? (
+        <div className="min-h-0 flex-1" aria-busy="true" />
+      ) : effectiveIframeSrc || effectiveIframeSrcDoc ? (
         <div className="flex min-h-0 flex-1 items-start justify-center overflow-auto bg-canvas/40 p-2">
           <iframe
-            key={attemptKey}
+            key={`${attemptKey}:${pane.paneId}:${pane.theme}`}
             title={title}
             sandbox={HTML_PREVIEW_SANDBOX}
             referrerPolicy="no-referrer"
-            src={effectiveSrc ?? undefined}
-            srcDoc={effectiveSrc ? undefined : (effectiveSrcDoc ?? undefined)}
+            src={effectiveIframeSrc ?? undefined}
+            srcDoc={effectiveIframeSrc ? undefined : (effectiveIframeSrcDoc ?? undefined)}
             style={
               isConstrained
                 ? { width: `${pane.width}px`, height: `${pane.height}px` }

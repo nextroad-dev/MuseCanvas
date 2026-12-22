@@ -9,6 +9,7 @@ import {
   DEVICE_VIEWPORT_PRESETS,
   HTML_PREVIEW_SANDBOX,
   injectPreviewStyle,
+  resolveManagedPreviewSources,
   rotateViewport,
 } from '@/features/artifact/html-preview'
 
@@ -58,5 +59,67 @@ describe('RA04 · HTML 设备尺寸、旋转、并排与独立主题（行为测
     expect(twice.width).toBe(tablet.width)
     expect(twice.height).toBe(tablet.height)
     expect(twice.rotated).toBe(false)
+  })
+
+  test('ManagedHtmlArtifactPreview 独立主题真正注入/重建 iframe 文档', () => {
+    const rawHtml = '<html><head><title>T</title></head><body>Hi</body></html>'
+    const darkBrowser = resolveManagedPreviewSources({
+      desktop: false,
+      theme: 'dark',
+      paneId: 'pane-dark',
+      rawHtml,
+      previewSrc: null,
+      previewSrcDoc: rawHtml,
+      themedSrc: null,
+    })
+    const lightBrowser = resolveManagedPreviewSources({
+      desktop: false,
+      theme: 'light',
+      paneId: 'pane-light',
+      rawHtml,
+      previewSrc: null,
+      previewSrcDoc: rawHtml,
+      themedSrc: null,
+    })
+    expect(darkBrowser.srcDoc).toContain('data-muse-preview-theme="dark"')
+    expect(darkBrowser.srcDoc).toContain('/* pane:pane-dark */')
+    expect(lightBrowser.srcDoc).toContain('data-muse-preview-theme="light"')
+    expect(lightBrowser.srcDoc).toContain('/* pane:pane-light */')
+    expect(darkBrowser.srcDoc).not.toBe(lightBrowser.srcDoc)
+
+    const defaultTheme = resolveManagedPreviewSources({
+      desktop: false,
+      theme: 'system',
+      paneId: 'pane-dark',
+      rawHtml,
+      previewSrc: null,
+      previewSrcDoc: rawHtml,
+      themedSrc: null,
+    })
+    expect(defaultTheme.srcDoc).toBe(rawHtml)
+
+    // Desktop uses protocol registration; while the themed copy is registering there is no src yet,
+    // and once registered the iframe switches to the rebuilt themed document URL.
+    const desktopWaiting = resolveManagedPreviewSources({
+      desktop: true,
+      theme: 'dark',
+      paneId: 'pane-dark',
+      rawHtml,
+      previewSrc: 'http://musecanvas-artifact.localhost/original',
+      previewSrcDoc: null,
+      themedSrc: null,
+    })
+    expect(desktopWaiting.src).toBeNull()
+    const desktopReady = resolveManagedPreviewSources({
+      desktop: true,
+      theme: 'dark',
+      paneId: 'pane-dark',
+      rawHtml,
+      previewSrc: 'http://musecanvas-artifact.localhost/original',
+      previewSrcDoc: null,
+      themedSrc: 'http://musecanvas-artifact.localhost/themed',
+    })
+    expect(desktopReady.src).toBe('http://musecanvas-artifact.localhost/themed')
+    expect(desktopReady.srcDoc).toBeNull()
   })
 })

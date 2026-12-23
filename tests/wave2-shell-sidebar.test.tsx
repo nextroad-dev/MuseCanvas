@@ -174,6 +174,192 @@ describe('Sidebar', () => {
     expect(screen.getByRole('alert').textContent).toBe('加载失败')
   })
 
+  it('opens sidebar tools on demand and selects only the current filter in batch mode', async () => {
+    const user = userEvent.setup()
+    const now = Date.now()
+    const conversations = [
+      makeConversation({ id: 'c1', title: '研发一', projectId: 'p1', updatedAt: now }),
+      makeConversation({ id: 'c2', title: '市场一', projectId: 'p2', updatedAt: now - 1 }),
+      makeConversation({ id: 'c3', title: '研发二', projectId: 'p1', updatedAt: now - 2 }),
+      makeConversation({ id: 'c4', title: '已归档研发', projectId: 'p1', archived: true }),
+      makeConversation({ id: 'c5', title: '已删除研发', projectId: 'p1', deletedAt: now }),
+    ]
+    Object.assign(getState(), { conversations, conversationsLoaded: true })
+    spies.push(
+      spyOn(api, 'smartFilterList').mockResolvedValue([
+        { id: 'sf-p1', name: '研发筛选', filterAst: { projectId: 'p1' }, createdAt: 1, updatedAt: 1 },
+        { id: 'sf-p2', name: '市场筛选', filterAst: { projectId: 'p2' }, createdAt: 1, updatedAt: 1 },
+      ]),
+      spyOn(api, 'messageListFavorites').mockResolvedValue([]),
+      spyOn(api, 'conversationListTrash').mockResolvedValue([]),
+    )
+    render(<Sidebar collapsed={false} projects={[makeProject('p1', '研发'), makeProject('p2', '市场')]} />)
+
+    const filterButton = screen.getByRole('button', { name: '智能筛选' })
+    expect(filterButton.getAttribute('aria-expanded')).toBe('false')
+    expect(screen.queryByLabelText('智能筛选名称')).toBeNull()
+    expect(screen.queryByRole('region', { name: '智能筛选设置' })).toBeNull()
+    await user.click(filterButton)
+    expect(filterButton.getAttribute('aria-expanded')).toBe('true')
+    expect(screen.getByLabelText('智能筛选名称')).toBeTruthy()
+    await user.click(filterButton)
+    expect(filterButton.getAttribute('aria-expanded')).toBe('false')
+    expect(screen.queryByLabelText('智能筛选名称')).toBeNull()
+
+    // Tools replace one another, keeping the conversation list uncluttered.
+    const trashButton = screen.getByRole('button', { name: '回收站 (0)' })
+    await user.click(trashButton)
+    expect(screen.getByLabelText('回收站列表')).toBeTruthy()
+    await user.click(filterButton)
+    expect(screen.queryByLabelText('回收站列表')).toBeNull()
+    expect(screen.getByLabelText('智能筛选名称')).toBeTruthy()
+
+    await user.click(await screen.findByRole('button', { name: '研发筛选' }))
+    await user.click(screen.getByRole('button', { name: '批量管理' }))
+    expect(screen.queryByLabelText('智能筛选名称')).toBeNull()
+    expect(screen.getByRole('button', { name: '完成批量管理' }).getAttribute('aria-pressed')).toBe('true')
+    expect(screen.getByText('已选 0 项')).toBeTruthy()
+    expect(screen.queryByRole('toolbar', { name: '批量操作' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '批量归档' })).toBeNull()
+    expect(screen.queryByLabelText('选择会话 市场一')).toBeNull()
+    expect(screen.queryByLabelText('选择会话 已归档研发')).toBeNull()
+    expect(screen.queryByLabelText('选择会话 已删除研发')).toBeNull()
+
+    await user.click(screen.getByRole('button', { name: '全选' }))
+    expect(screen.getByText('已选 2 项')).toBeTruthy()
+    expect((screen.getByLabelText('选择会话 研发一') as HTMLInputElement).checked).toBe(true)
+    expect((screen.getByLabelText('选择会话 研发二') as HTMLInputElement).checked).toBe(true)
+    expect(screen.getByRole('button', { name: '批量归档' }).hasAttribute('disabled')).toBe(false)
+    expect(within(screen.getByRole('navigation', { name: '会话列表' })).queryByRole('toolbar')).toBeNull()
+    await user.click(screen.getByRole('button', { name: '取消全选' }))
+    expect(screen.getByText('已选 0 项')).toBeTruthy()
+    expect((screen.getByLabelText('选择会话 研发一') as HTMLInputElement).checked).toBe(false)
+    expect((screen.getByLabelText('选择会话 研发二') as HTMLInputElement).checked).toBe(false)
+
+    // Switching filters clears selections so actions cannot include hidden conversations.
+    await user.click(screen.getByRole('button', { name: '全选' }))
+    await user.click(screen.getByRole('button', { name: '市场筛选' }))
+    expect(screen.getByText('已选 0 项')).toBeTruthy()
+    expect(screen.queryByRole('toolbar', { name: '批量操作' })).toBeNull()
+    expect(screen.queryByLabelText('选择会话 研发一')).toBeNull()
+    expect(screen.queryByLabelText('选择会话 研发二')).toBeNull()
+    expect((screen.getByLabelText('选择会话 市场一') as HTMLInputElement).checked).toBe(false)
+    await user.click(screen.getByRole('button', { name: '全选' }))
+    expect(screen.getByText('已选 1 项')).toBeTruthy()
+    expect((screen.getByLabelText('选择会话 市场一') as HTMLInputElement).checked).toBe(true)
+    await user.click(screen.getByRole('button', { name: '研发筛选' }))
+    expect(screen.getByText('已选 0 项')).toBeTruthy()
+    expect((screen.getByLabelText('选择会话 研发一') as HTMLInputElement).checked).toBe(false)
+    expect((screen.getByLabelText('选择会话 研发二') as HTMLInputElement).checked).toBe(false)
+    expect(screen.queryByLabelText('选择会话 市场一')).toBeNull()
+
+    await user.click(screen.getByRole('button', { name: '全选' }))
+    await user.click(screen.getByRole('button', { name: '完成批量管理' }))
+    expect(screen.queryByLabelText('选择会话 研发一')).toBeNull()
+    expect(screen.queryByRole('button', { name: '批量归档' })).toBeNull()
+    expect(screen.getByRole('button', { name: '智能筛选' }).getAttribute('aria-expanded')).toBe('false')
+    await user.click(screen.getByRole('button', { name: '批量管理' }))
+    expect(screen.getByText('已选 0 项')).toBeTruthy()
+    expect((screen.getByLabelText('选择会话 研发一') as HTMLInputElement).checked).toBe(false)
+    expect((screen.getByLabelText('选择会话 研发二') as HTMLInputElement).checked).toBe(false)
+  })
+
+  it('selects by row title and keeps selection when cancelling a batch dialog before Escape exits', async () => {
+    const user = userEvent.setup()
+    Object.assign(getState(), {
+      conversations: [makeConversation({ id: 'c1', title: '只切换选中', updatedAt: Date.now() })],
+      conversationsLoaded: true,
+      activeId: 'another-conversation',
+    })
+    spies.push(
+      spyOn(api, 'smartFilterList').mockResolvedValue([]),
+      spyOn(api, 'messageListFavorites').mockResolvedValue([]),
+      spyOn(api, 'conversationListTrash').mockResolvedValue([]),
+    )
+    render(<Sidebar collapsed={false} />)
+    await user.click(screen.getByRole('button', { name: '批量管理' }))
+    expect(screen.queryByRole('toolbar', { name: '批量操作' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '更多操作「只切换选中」' })).toBeNull()
+
+    // The whole row selects without opening a different conversation.
+    await user.click(screen.getByText('只切换选中'))
+    const checkbox = screen.getByLabelText('选择会话 只切换选中') as HTMLInputElement
+    expect(checkbox.checked).toBe(true)
+    expect(getState().activeId).toBe('another-conversation')
+    const toolbar = screen.getByRole('toolbar', { name: '批量操作' })
+    await user.click(within(toolbar).getByRole('button', { name: '打标签' }))
+    let dialog = await screen.findByRole('dialog', { name: '批量标签' })
+    expect(within(dialog).getByRole('button', { name: '应用标签' }).hasAttribute('disabled')).toBe(true)
+    await user.click(within(dialog).getByRole('button', { name: '取消' }))
+    await waitUntil(() => screen.queryByRole('dialog', { name: '批量标签' }) === null)
+    expect(checkbox.checked).toBe(true)
+
+    await user.click(within(toolbar).getByRole('button', { name: '打标签' }))
+    dialog = await screen.findByRole('dialog', { name: '批量标签' })
+    fireEvent.change(within(dialog).getByLabelText('批量标签名称'), { target: { value: '草稿' } })
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await waitUntil(() => screen.queryByRole('dialog', { name: '批量标签' }) === null)
+    expect(checkbox.checked).toBe(true)
+    expect(screen.getByRole('button', { name: '完成批量管理' })).toBeTruthy()
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await waitUntil(() => screen.queryByRole('toolbar', { name: '批量操作' }) === null)
+    expect(screen.queryByLabelText('选择会话 只切换选中')).toBeNull()
+    expect(screen.getByRole('button', { name: '只切换选中' })).toBeTruthy()
+  })
+
+  it('discards a pending export directory result when collapsing exits batch mode', async () => {
+    const user = userEvent.setup()
+    let resolveDirectory!: (directory: string | null) => void
+    const directoryPromise = new Promise<string | null>((resolve) => { resolveDirectory = resolve })
+    const pickDirectory = spyOn(api, 'conversationPickExportDir').mockReturnValueOnce(directoryPromise)
+    const batchAction = spyOn(api, 'conversationBatchAction').mockResolvedValue({
+      requestId: 'unexpected-export',
+      idempotentReplay: false,
+      itemResults: [{ id: 'c1', ok: true }],
+    })
+    spies.push(
+      pickDirectory,
+      batchAction,
+      spyOn(api, 'smartFilterList').mockResolvedValue([]),
+      spyOn(api, 'messageListFavorites').mockResolvedValue([]),
+      spyOn(api, 'conversationListTrash').mockResolvedValue([]),
+    )
+    Object.assign(getState(), {
+      conversations: [makeConversation({ id: 'c1', title: '待导出会话', updatedAt: Date.now() })],
+      conversationsLoaded: true,
+    })
+    const { rerender } = render(<Sidebar collapsed={false} />)
+    await user.click(screen.getByRole('button', { name: '批量管理' }))
+    await user.click(screen.getByText('待导出会话'))
+    await user.click(screen.getByRole('button', { name: '批量导出' }))
+    let dialog = await screen.findByRole('dialog', { name: '批量导出' })
+    await user.click(within(dialog).getByRole('button', { name: '导出', exact: true }))
+    await waitUntil(() => pickDirectory.mock.calls.length === 1)
+    expect(dialog.getAttribute('aria-busy')).toBe('true')
+
+    // Ctrl+B can collapse the sidebar while the native directory picker is open.
+    rerender(<Sidebar collapsed />)
+    await waitUntil(() => screen.queryByRole('dialog', { name: '批量导出' }) === null)
+    expect(screen.queryByRole('toolbar', { name: '批量操作' })).toBeNull()
+    await act(async () => {
+      resolveDirectory('/tmp/chosen')
+      await directoryPromise
+    })
+    expect(batchAction).not.toHaveBeenCalled()
+
+    // Reopening starts a fresh selection and ignores the old directory result.
+    rerender(<Sidebar collapsed={false} />)
+    await user.click(screen.getByRole('button', { name: '批量管理' }))
+    expect(screen.getByText('已选 0 项')).toBeTruthy()
+    await user.click(screen.getByText('待导出会话'))
+    await user.click(screen.getByRole('button', { name: '批量导出' }))
+    dialog = await screen.findByRole('dialog', { name: '批量导出' })
+    expect((within(dialog).getByLabelText('批量导出目录') as HTMLInputElement).value).toBe('')
+    await user.click(within(dialog).getByRole('button', { name: '取消' }))
+    await waitUntil(() => screen.queryByRole('dialog', { name: '批量导出' }) === null)
+    expect(batchAction).not.toHaveBeenCalled()
+  })
+
   it('groups conversations by time, renders streaming/hints, selects and renames rows', async () => {
     const user = userEvent.setup()
     stubHydration()

@@ -6,6 +6,11 @@ import {
   ArchiveIcon,
   ChatCircleIcon,
   ChatTextIcon,
+  CheckIcon,
+  CheckCircleIcon,
+  ArrowCounterClockwiseIcon,
+  DownloadSimpleIcon,
+  FolderSimpleIcon,
   DotsThreeIcon,
   SquaresFourIcon,
   GearSixIcon,
@@ -13,6 +18,8 @@ import {
   PaletteIcon,
   PencilSimpleIcon,
   NewChatIcon,
+  SlidersHorizontalIcon,
+  TagIcon,
   TrashIcon,
 } from '@/components/icons/muse'
 import { buttonClass, inputClass } from '@/components/ui/button'
@@ -76,6 +83,8 @@ const rowAction = cn(
   controlSquare.xs,
 )
 
+type BatchDialogAction = 'tag' | 'move' | 'export'
+
 export function Sidebar({
   collapsed,
   activeView = 'chat',
@@ -95,16 +104,53 @@ export function Sidebar({
   const [newFilterName, setNewFilterName] = useState('')
   const [newFilterFavoriteOnly, setNewFilterFavoriteOnly] = useState(false)
   const [favoriteConversationIds, setFavoriteConversationIds] = useState<Set<string>>(new Set())
+  const [filterOpen, setFilterOpen] = useState(false)
   const [batchMode, setBatchMode] = useState(false)
   const [selectedBatchIds, setSelectedBatchIds] = useState<string[]>([])
   const [batchStatus, setBatchStatus] = useState<string | null>(null)
-  const [batchTag, setBatchTag] = useState('')
-  const [batchMoveTarget, setBatchMoveTarget] = useState('')
-  const [batchExportDir, setBatchExportDir] = useState('')
+  const [batchDialog, setBatchDialog] = useState<BatchDialogAction | null>(null)
+  const [batchBusy, setBatchBusy] = useState(false)
   const batchRequestIdRef = useRef<string>('')
+  const batchToggleRef = useRef<HTMLButtonElement>(null)
   const [trashOpen, setTrashOpen] = useState(false)
   const [purgeTarget, setPurgeTarget] = useState<Conversation | null>(null)
   const activeSmartFilter = smartFilters.find((f) => f.id === activeSmartFilterId) ?? null
+
+  useEffect(() => {
+    setSelectedBatchIds((ids) => ids.length > 0 ? [] : ids)
+    setBatchDialog(null)
+    setBatchStatus(null)
+  }, [activeSmartFilterId, selectedProjectId])
+
+  const finishBatchMode = useCallback(() => {
+    if (batchRequestIdRef.current) return
+    setBatchMode(false)
+    setSelectedBatchIds([])
+    setBatchDialog(null)
+    setBatchStatus(null)
+    batchToggleRef.current?.focus()
+  }, [])
+
+  useEffect(() => {
+    if (!collapsed) return
+    setBatchMode(false)
+    setSelectedBatchIds([])
+    setBatchDialog(null)
+    setBatchStatus(null)
+  }, [collapsed])
+
+  useEffect(() => {
+    if (!batchMode) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return
+      if (document.querySelector('[role="dialog"], [role="alertdialog"], [role="listbox"]')) return
+      e.preventDefault()
+      e.stopImmediatePropagation()
+      finishBatchMode()
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [batchMode, finishBatchMode])
 
   const refreshTrashList = useCallback(() => {
     void api
@@ -188,7 +234,7 @@ export function Sidebar({
 
   const runBatchAction = useCallback(
     async (action: 'archive' | 'unarchive' | 'move' | 'tag' | 'untag' | 'export', target: string | null = null) => {
-      if (selectedBatchIds.length === 0) return null
+      if (selectedBatchIds.length === 0 || batchRequestIdRef.current) return null
       if (action === 'tag' && !target?.trim()) return null
       if (action === 'move' && target) {
         const crossProject = conversations.filter(
@@ -203,6 +249,7 @@ export function Sidebar({
         }
       }
       setBatchStatus(null)
+      setBatchBusy(true)
       if (!batchRequestIdRef.current) {
         batchRequestIdRef.current =
           typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -237,6 +284,7 @@ export function Sidebar({
       } finally {
         // Always release the idempotency key so a failed request can be retried with a fresh one.
         batchRequestIdRef.current = ''
+        setBatchBusy(false)
       }
     },
     [conversations, selectedBatchIds],
@@ -275,6 +323,14 @@ export function Sidebar({
     void newConversation()
   }, [onNewConversation, onChangeView])
 
+  const toggleBatchSelection = useCallback((conversationId: string) => {
+    if (batchRequestIdRef.current) return
+    setSelectedBatchIds((ids) => ids.includes(conversationId)
+      ? ids.filter((id) => id !== conversationId)
+      : [...ids, conversationId])
+    setBatchStatus(null)
+  }, [])
+
   useEffect(() => {
     if (!scrollToActiveSeq || scrollToActiveSeq === handledScrollSeqRef.current) return
     const target = resolveSidebarScrollTarget(activeConversations, activeId)
@@ -294,6 +350,8 @@ export function Sidebar({
 
   const projectNames = new Map(projects.map((p) => [p.project.id, p.project.name]))
   const groupedConversations = groupConversationsByTime(filteredConversations)
+  const allBatchSelected = filteredConversations.length > 0 &&
+    filteredConversations.every((c) => selectedBatchIds.includes(c.id))
 
   return (
     <aside
@@ -371,82 +429,137 @@ export function Sidebar({
 
       <nav ref={listNavRef} aria-label="会话列表" className="scroll-fade-y min-h-0 flex-1 overflow-y-auto px-2 py-2.5">
         {!collapsed && (
-          <div className="mb-2 flex flex-col gap-1.5 rounded-control border border-workspace-divider/80 bg-surface/60 p-2 text-xs">
-            <div className="flex flex-wrap items-center justify-between gap-1">
-              <button
-                type="button"
-                onClick={() => {
-                  setBatchMode((v) => !v)
-                  setSelectedBatchIds([])
-                  setBatchStatus(null)
-                }}
-                className={buttonClass(batchMode ? 'primary' : 'ghost', 'sm')}
-              >
-                {batchMode ? '退出批量' : '批量管理'}
-              </button>
-              <button
-                type="button"
-                onClick={() => setTrashOpen((v) => !v)}
-                className={buttonClass(trashOpen ? 'tonal' : 'ghost', 'sm')}
-              >
-                回收站 ({trashedConversations.length})
-              </button>
-            </div>
-            <div className="flex flex-col gap-1">
-              <div className="flex items-center gap-1">
-                <input
-                  type="text"
-                  value={newFilterName}
-                  onChange={(e) => setNewFilterName(e.target.value)}
-                  placeholder="保存智能筛选…"
-                  aria-label="智能筛选名称"
-                  className="min-w-0 flex-1 rounded-control border border-border bg-surface px-2 py-1 text-xs text-foreground"
-                />
+          <div className="mb-2 flex flex-col gap-1.5 text-xs">
+            <div className="flex h-(--control-sm) items-center justify-between gap-1 px-2.5">
+              <span aria-live="polite" className="font-medium text-muted-foreground">
+                {batchMode ? `已选 ${selectedBatchIds.length} 项` : '会话'}
+              </span>
+              <div className="flex shrink-0 items-center gap-0.5">
+                {batchMode ? (
+                  <button
+                    type="button"
+                    disabled={filteredConversations.length === 0 || batchBusy}
+                    onClick={() => setSelectedBatchIds(allBatchSelected ? [] : filteredConversations.map((c) => c.id))}
+                    className="rounded-control px-1.5 py-1 text-xs text-muted-foreground hover:bg-workspace-hover hover:text-foreground disabled:opacity-40"
+                  >
+                    {allBatchSelected ? '取消全选' : '全选'}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    aria-label="智能筛选"
+                    title="智能筛选"
+                    aria-expanded={filterOpen}
+                    onClick={() => {
+                      setFilterOpen((v) => !v)
+                      setTrashOpen(false)
+                    }}
+                    className={cn(rowAction, (filterOpen || activeSmartFilter) && 'bg-workspace-session-active text-foreground')}
+                  >
+                    <SlidersHorizontalIcon className={iconSize.xs} aria-hidden="true" />
+                  </button>
+                )}
                 <button
+                  ref={batchToggleRef}
                   type="button"
-                  onClick={() => void handleSaveSmartFilter()}
-                  className={buttonClass('tonal', 'sm')}
+                  disabled={batchBusy}
+                  aria-label={batchMode ? '完成批量管理' : '批量管理'}
+                  title={batchMode ? '退出批量 (Esc)' : '批量管理'}
+                  aria-pressed={batchMode}
+                  onClick={() => {
+                    if (batchMode) {
+                      finishBatchMode()
+                      return
+                    }
+                    setBatchMode(true)
+                    setSelectedBatchIds([])
+                    setBatchStatus(null)
+                    setFilterOpen(false)
+                    setTrashOpen(false)
+                    setMenuFor(null)
+                    setEditingId(null)
+                  }}
+                  className={batchMode
+                    ? 'rounded-control px-1.5 py-1 text-xs font-medium text-foreground hover:bg-workspace-hover'
+                    : rowAction}
                 >
-                  存筛选
+                  {batchMode ? '完成' : <CheckCircleIcon className={iconSize.xs} aria-hidden="true" />}
                 </button>
-              </div>
-              <div className="flex items-center gap-1">
-                <select
-                  aria-label="筛选所属项目"
-                  value={newFilterProjectId}
-                  onChange={(e) => setNewFilterProjectId(e.target.value)}
-                  className="min-w-0 flex-1 rounded-control border border-border bg-surface px-1.5 py-0.5 text-2xs text-foreground"
-                >
-                  <option value="">全部项目</option>
-                  {projects.map((p) => (
-                    <option key={p.project.id} value={p.project.id}>
-                      {p.project.name}
-                    </option>
-                  ))}
-                </select>
-                <input
-                  type="text"
-                  value={newFilterTag}
-                  onChange={(e) => setNewFilterTag(e.target.value)}
-                  placeholder="标签交集"
-                  aria-label="智能筛选标签"
-                  className="w-20 rounded-control border border-border bg-surface px-1.5 py-0.5 text-2xs text-foreground"
-                />
-                <label className="inline-flex items-center gap-1 text-2xs text-muted-foreground">
-                  <input
-                    type="checkbox"
-                    checked={newFilterFavoriteOnly}
-                    onChange={(e) => setNewFilterFavoriteOnly(e.target.checked)}
-                  />
-                  仅收藏消息会话
-                </label>
+                {!batchMode && (
+                  <button
+                    type="button"
+                    aria-label={`回收站 (${trashedConversations.length})`}
+                    title={`回收站 (${trashedConversations.length})`}
+                    aria-expanded={trashOpen}
+                    onClick={() => {
+                      setTrashOpen((v) => !v)
+                      setFilterOpen(false)
+                    }}
+                    className={cn(rowAction, trashOpen && 'bg-workspace-session-active text-foreground')}
+                  >
+                    <TrashIcon className={iconSize.xs} aria-hidden="true" />
+                  </button>
+                )}
               </div>
             </div>
+            {filterOpen && (
+              <div role="region" aria-label="智能筛选设置" className="flex flex-col gap-2 rounded-workspace-session bg-workspace-hover/60 p-2.5">
+                <div className="flex items-center gap-1">
+                  <input
+                    type="text"
+                    value={newFilterName}
+                    onChange={(e) => setNewFilterName(e.target.value)}
+                    placeholder="保存智能筛选…"
+                    aria-label="智能筛选名称"
+                    className="min-w-0 flex-1 rounded-control border border-border bg-surface px-2 py-1 text-xs text-foreground"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveSmartFilter()}
+                    className={buttonClass('tonal', 'sm')}
+                  >
+                    存筛选
+                  </button>
+                </div>
+                <div className="flex flex-col gap-2">
+                  <select
+                    aria-label="筛选所属项目"
+                    value={newFilterProjectId}
+                    onChange={(e) => setNewFilterProjectId(e.target.value)}
+                    className="min-w-0 flex-1 rounded-control border border-border bg-surface px-1.5 py-0.5 text-2xs text-foreground"
+                  >
+                    <option value="">全部项目</option>
+                    {projects.map((p) => (
+                      <option key={p.project.id} value={p.project.id}>
+                        {p.project.name}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="text"
+                    value={newFilterTag}
+                    onChange={(e) => setNewFilterTag(e.target.value)}
+                    placeholder="标签交集"
+                    aria-label="智能筛选标签"
+                    className="min-w-0 rounded-control border border-border bg-surface px-1.5 py-0.5 text-2xs text-foreground"
+                  />
+                  <label className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+                    <input
+                      type="checkbox"
+                      checked={newFilterFavoriteOnly}
+                      onChange={(e) => setNewFilterFavoriteOnly(e.target.checked)}
+                    />
+                    仅含收藏消息的会话
+                  </label>
+                </div>
+              </div>
+            )}
             {smartFilters.length > 0 && (
               <div className="flex flex-wrap gap-1">
                 <button
                   type="button"
                   onClick={() => setActiveSmartFilterId(null)}
+                  disabled={batchBusy}
                   className={buttonClass(activeSmartFilterId === null ? 'tonal' : 'ghost', 'sm')}
                 >
                   全部
@@ -455,6 +568,7 @@ export function Sidebar({
                   <span key={sf.id} className="inline-flex items-center gap-0.5">
                     <button
                       type="button"
+                      disabled={batchBusy}
                       onClick={() => setActiveSmartFilterId(sf.id === activeSmartFilterId ? null : sf.id)}
                       className={buttonClass(activeSmartFilterId === sf.id ? 'primary' : 'ghost', 'sm')}
                     >
@@ -463,6 +577,7 @@ export function Sidebar({
                     <button
                       type="button"
                       aria-label={`删除筛选 ${sf.name}`}
+                      disabled={batchBusy}
                       onClick={() => {
                         void api.smartFilterDelete(sf.id).then(() => {
                           setSmartFilters((prev) => prev.filter((item) => item.id !== sf.id))
@@ -475,119 +590,6 @@ export function Sidebar({
                     </button>
                   </span>
                 ))}
-              </div>
-            )}
-            {batchMode && (
-              <div className="flex flex-col gap-1.5 border-t border-workspace-divider pt-1.5">
-                <span className="text-muted-foreground">已选 {selectedBatchIds.length} 项</span>
-                <div className="flex flex-wrap gap-1">
-                  <button
-                    type="button"
-                    disabled={selectedBatchIds.length === 0}
-                    onClick={() => void runBatchAction('archive')}
-                    className={buttonClass('tonal', 'sm')}
-                  >
-                    批量归档
-                  </button>
-                  <button
-                    type="button"
-                    disabled={selectedBatchIds.length === 0}
-                    onClick={() => void runBatchAction('unarchive')}
-                    className={buttonClass('ghost', 'sm')}
-                  >
-                    取消归档
-                  </button>
-                </div>
-                <div className="flex items-center gap-1">
-                  <input
-                    type="text"
-                    value={batchTag}
-                    onChange={(e) => setBatchTag(e.target.value)}
-                    placeholder="标签名"
-                    aria-label="批量标签名称"
-                    className="min-w-0 flex-1 rounded-control border border-border bg-surface px-1.5 py-0.5 text-2xs text-foreground"
-                  />
-                  <button
-                    type="button"
-                    disabled={selectedBatchIds.length === 0 || !batchTag.trim()}
-                    onClick={() => void runBatchAction('tag', batchTag.trim())}
-                    className={buttonClass('tonal', 'sm')}
-                  >
-                    打标签
-                  </button>
-                </div>
-                <div className="flex items-center gap-1">
-                  <select
-                    aria-label="批量移动目标项目"
-                    value={batchMoveTarget}
-                    onChange={(e) => setBatchMoveTarget(e.target.value)}
-                    className="min-w-0 flex-1 rounded-control border border-border bg-surface px-1.5 py-0.5 text-2xs text-foreground"
-                  >
-                    <option value="">选择目标项目…</option>
-                    {projects.map((p) => (
-                      <option key={p.project.id} value={p.project.id}>
-                        {p.project.name}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    disabled={selectedBatchIds.length === 0 || !batchMoveTarget}
-                    onClick={() => void runBatchAction('move', batchMoveTarget)}
-                    className={buttonClass('tonal', 'sm')}
-                  >
-                    批量移动
-                  </button>
-                </div>
-                <div className="flex items-center gap-1">
-                  <input
-                    type="text"
-                    readOnly
-                    value={batchExportDir}
-                    placeholder="尚未选择导出目录"
-                    aria-label="批量导出目录"
-                    className="min-w-0 flex-1 rounded-control border border-border bg-surface px-1.5 py-0.5 text-2xs text-foreground"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      void api
-                        .conversationPickExportDir()
-                        .then((dir) => {
-                          if (dir) setBatchExportDir(dir)
-                        })
-                        .catch((e) => setBatchStatus(e instanceof Error ? e.message : '选择导出目录失败'))
-                    }}
-                    className={buttonClass('ghost', 'sm')}
-                  >
-                    选目录
-                  </button>
-                  <button
-                    type="button"
-                    disabled={selectedBatchIds.length === 0}
-                    onClick={() => {
-                      void (async () => {
-                        let dir = batchExportDir
-                        if (!dir) {
-                          try {
-                            const picked = await api.conversationPickExportDir()
-                            if (!picked) return
-                            dir = picked
-                            setBatchExportDir(picked)
-                          } catch (e) {
-                            setBatchStatus(e instanceof Error ? e.message : '选择导出目录失败')
-                            return
-                          }
-                        }
-                        await runBatchAction('export', dir)
-                      })()
-                    }}
-                    className={buttonClass('tonal', 'sm')}
-                  >
-                    批量导出
-                  </button>
-                </div>
-                {batchStatus && <p className="m-0 text-muted-foreground">{batchStatus}</p>}
               </div>
             )}
             {trashOpen && (
@@ -697,43 +699,30 @@ export function Sidebar({
                 </div>
                 <ul className="flex flex-col gap-0.5">
                   {group.items.map((c) => (
-                    <div key={c.id} className="flex items-center gap-1">
-                      {batchMode && (
-                        <input
-                          type="checkbox"
-                          aria-label={`选择会话 ${c.title}`}
-                          checked={selectedBatchIds.includes(c.id)}
-                          onChange={(e) => {
-                            setSelectedBatchIds((prev) =>
-                              e.target.checked ? [...prev, c.id] : prev.filter((id) => id !== c.id),
-                            )
-                          }}
-                        />
-                      )}
-                      <div className="min-w-0 flex-1">
-                        <ConversationRow
-                          conversation={c}
-                          projectName={c.projectId ? (projectNames.get(c.projectId) ?? null) : null}
-                          active={activeView === 'chat' && c.id === activeId}
-                          collapsed={false}
-                          editing={editingId === c.id}
-                          menuOpen={menuFor?.conversation.id === c.id}
-                          onRowRef={setRowRef}
-                          onSelect={() => {
-                            onChangeView?.('chat')
-                            selectConversation(c.id)
-                          }}
-                          onEdit={() => setEditingId(c.id)}
-                          onEditDone={(title) => {
-                            setEditingId(null)
-                            if (title !== null && title.trim() && title.trim() !== c.title) void renameConversation(c.id, title)
-                          }}
-                          onOpenMenu={(anchor) =>
-                            setMenuFor((cur) => (cur?.conversation.id === c.id ? null : { conversation: c, anchor }))
-                          }
-                        />
-                      </div>
-                    </div>
+                    <ConversationRow
+                      key={c.id}
+                      conversation={c}
+                      projectName={c.projectId ? (projectNames.get(c.projectId) ?? null) : null}
+                      active={activeView === 'chat' && c.id === activeId}
+                      collapsed={false}
+                      editing={editingId === c.id}
+                      menuOpen={menuFor?.conversation.id === c.id}
+                      selection={batchMode ? { checked: selectedBatchIds.includes(c.id), disabled: batchBusy } : undefined}
+                      onToggleSelection={toggleBatchSelection}
+                      onRowRef={setRowRef}
+                      onSelect={() => {
+                        onChangeView?.('chat')
+                        selectConversation(c.id)
+                      }}
+                      onEdit={() => setEditingId(c.id)}
+                      onEditDone={(title) => {
+                        setEditingId(null)
+                        if (title !== null && title.trim() && title.trim() !== c.title) void renameConversation(c.id, title)
+                      }}
+                      onOpenMenu={(anchor) =>
+                        setMenuFor((cur) => (cur?.conversation.id === c.id ? null : { conversation: c, anchor }))
+                      }
+                    />
                   ))}
                 </ul>
               </div>
@@ -741,6 +730,55 @@ export function Sidebar({
           </div>
         )}
       </nav>
+
+      {!collapsed && batchMode && (selectedBatchIds.length > 0 || batchStatus) && (
+        <div className="shrink-0 border-t border-workspace-divider px-2 py-2">
+          {selectedBatchIds.length > 0 && (
+            <div
+              role="toolbar"
+              aria-label="批量操作"
+              aria-busy={batchBusy}
+              className="flex items-center"
+              onKeyDown={(e) => {
+                if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
+                const buttons = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'))
+                const index = buttons.indexOf(document.activeElement as HTMLButtonElement)
+                if (index < 0 || buttons.length === 0) return
+                e.preventDefault()
+                buttons[(index + (e.key === 'ArrowRight' ? 1 : buttons.length - 1)) % buttons.length]?.focus()
+              }}
+            >
+              {([
+                { action: 'archive', label: '批量归档', text: '归档', icon: ArchiveIcon },
+                { action: 'unarchive', label: '取消归档', text: '取消归档', icon: ArrowCounterClockwiseIcon },
+                { action: 'tag', label: '打标签', text: '打标签', icon: TagIcon },
+                { action: 'move', label: '批量移动', text: '移动', icon: FolderSimpleIcon },
+                { action: 'export', label: '批量导出', text: '导出', icon: DownloadSimpleIcon },
+              ] as const).map(({ action, label, text, icon: Icon }) => (
+                <button
+                  key={action}
+                  type="button"
+                  aria-label={label}
+                  title={label}
+                  disabled={batchBusy}
+                  onClick={() => {
+                    setBatchStatus(null)
+                    if (action === 'archive' || action === 'unarchive') void runBatchAction(action)
+                    else setBatchDialog(action)
+                  }}
+                  className="flex min-w-0 flex-1 flex-col items-center gap-1 whitespace-nowrap rounded-control py-2 text-xs text-muted-foreground hover:bg-workspace-hover hover:text-foreground disabled:opacity-40 motion-press"
+                >
+                  <Icon className={iconSize.sm} aria-hidden="true" />
+                  {text}
+                </button>
+              ))}
+            </div>
+          )}
+          {batchStatus && !batchDialog && (
+            <p role="status" className="m-0 break-words px-2.5 py-1 text-xs text-muted-foreground">{batchStatus}</p>
+          )}
+        </div>
+      )}
 
       <div className="mx-3 shrink-0 border-t border-workspace-divider" aria-hidden="true" />
       <div className={cn('flex items-center gap-1 p-2', collapsed ? 'flex-col' : 'justify-between')}>
@@ -795,6 +833,21 @@ export function Sidebar({
         }}
       />
 
+      <BatchActionDialog
+        action={batchDialog}
+        count={selectedBatchIds.length}
+        projects={projects}
+        busy={batchBusy}
+        status={batchStatus}
+        onClose={() => {
+          if (!batchRequestIdRef.current) setBatchDialog(null)
+        }}
+        onSubmit={async (action, target) => {
+          const result = await runBatchAction(action, target)
+          if (result) setBatchDialog(null)
+        }}
+      />
+
       {onMoveConversationToProject && (
         <MoveConversationProjectDialog
           conversation={moveTarget}
@@ -846,6 +899,210 @@ export function Sidebar({
   )
 }
 
+function BatchActionDialog({
+  action, count, projects, busy, status, onClose, onSubmit,
+}: {
+  action: BatchDialogAction | null
+  count: number
+  projects: ProjectSummary[]
+  busy: boolean
+  status: string | null
+  onClose: () => void
+  onSubmit: (action: BatchDialogAction, target: string) => Promise<void>
+}) {
+  const [tag, setTag] = useState('')
+  const [projectId, setProjectId] = useState('')
+  const [exportDir, setExportDir] = useState('')
+  const [working, setWorking] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const formRef = useRef<HTMLFormElement>(null)
+  const workingRef = useRef(false)
+  const generationRef = useRef(0)
+  const actionRef = useRef(action)
+  actionRef.current = action
+  const busyRef = useRef(busy)
+  busyRef.current = busy
+  const closeRef = useRef(onClose)
+  closeRef.current = onClose
+  const lastActionRef = useRef<BatchDialogAction>('tag')
+  if (action) lastActionRef.current = action
+  const currentAction = action ?? lastActionRef.current
+  const pending = busy || working
+  const title = { tag: '批量标签', move: '批量移动', export: '批量导出' }[currentAction]
+  const submitLabel = { tag: '应用标签', move: '确认移动', export: '导出' }[currentAction]
+
+  useEffect(() => {
+    generationRef.current += 1
+    if (!action) return
+    setError(null)
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const frame = requestAnimationFrame(() => {
+      formRef.current?.querySelector<HTMLElement>('input:not([readonly]), select, button')?.focus()
+    })
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopImmediatePropagation()
+        if (!workingRef.current && !busyRef.current) closeRef.current()
+      }
+      if (e.key !== 'Tab' || !formRef.current) return
+      const controls = Array.from(formRef.current.querySelectorAll<HTMLElement>('input:not(:disabled), select:not(:disabled), button:not(:disabled)'))
+      if (controls.length === 0) {
+        e.preventDefault()
+        formRef.current.focus()
+        return
+      }
+      const first = controls[0]
+      const last = controls[controls.length - 1]
+      if (e.shiftKey && (document.activeElement === first || !formRef.current.contains(document.activeElement))) {
+        e.preventDefault()
+        last?.focus()
+      } else if (!e.shiftKey && (document.activeElement === last || !formRef.current.contains(document.activeElement))) {
+        e.preventDefault()
+        first?.focus()
+      }
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => {
+      generationRef.current += 1
+      cancelAnimationFrame(frame)
+      window.removeEventListener('keydown', onKey, true)
+      if (opener?.isConnected) opener.focus()
+      else document.querySelector<HTMLButtonElement>('button[aria-label="完成批量管理"]')?.focus()
+    }
+  }, [action])
+
+  const requestClose = () => {
+    if (!workingRef.current && !busyRef.current) onClose()
+  }
+
+  const pickDirectory = async () => {
+    if (!action || workingRef.current || busyRef.current) return
+    const generation = generationRef.current
+    workingRef.current = true
+    setWorking(true)
+    setError(null)
+    try {
+      const dir = await api.conversationPickExportDir()
+      if (generation !== generationRef.current || actionRef.current !== action) return
+      if (dir) setExportDir(dir)
+    } catch (e) {
+      if (generation === generationRef.current && actionRef.current === action) {
+        setError(e instanceof Error ? e.message : '选择导出目录失败')
+      }
+    } finally {
+      workingRef.current = false
+      setWorking(false)
+    }
+  }
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!action || count === 0 || workingRef.current || busyRef.current) return
+    if ((action === 'tag' && !tag.trim()) || (action === 'move' && !projectId)) return
+    const generation = generationRef.current
+    workingRef.current = true
+    setWorking(true)
+    setError(null)
+    try {
+      let target = action === 'tag' ? tag.trim() : action === 'move' ? projectId : exportDir
+      if (action === 'export' && !target) {
+        const dir = await api.conversationPickExportDir()
+        if (generation !== generationRef.current || actionRef.current !== action) return
+        if (!dir) return
+        target = dir
+        setExportDir(dir)
+      }
+      await onSubmit(action, target)
+    } catch (e) {
+      if (generation === generationRef.current && actionRef.current === action) {
+        setError(e instanceof Error ? e.message : '选择导出目录失败')
+      }
+    } finally {
+      workingRef.current = false
+      setWorking(false)
+    }
+  }
+
+  return (
+    <AnimatedModalShell open={action !== null} onBackdropClick={requestClose}>
+      <motion.form
+        ref={formRef}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        aria-busy={pending}
+        variants={dialogPanelVariants}
+        onSubmit={(e) => void submit(e)}
+        className="relative flex w-full max-w-dialog-narrow flex-col gap-4 rounded-panel border border-border bg-surface p-5 shadow-modal"
+      >
+        <div>
+          <h2 className="text-subtitle">{title}</h2>
+          <p className="mt-1 text-xs text-muted-foreground">将应用于所选 {count} 个会话</p>
+        </div>
+        {currentAction === 'tag' && (
+          <Field label="标签名称" htmlFor="batch-tag-name">
+            <input
+              id="batch-tag-name"
+              aria-label="批量标签名称"
+              value={tag}
+              onChange={(e) => setTag(e.target.value)}
+              placeholder="输入标签名称"
+              disabled={pending}
+              className={inputClass}
+            />
+          </Field>
+        )}
+        {currentAction === 'move' && (
+          <Field label="目标项目" htmlFor="batch-move-project">
+            <select
+              id="batch-move-project"
+              aria-label="批量移动目标项目"
+              value={projectId}
+              onChange={(e) => setProjectId(e.target.value)}
+              disabled={pending}
+              className={inputClass}
+            >
+              <option value="">选择目标项目…</option>
+              {projects.map((p) => <option key={p.project.id} value={p.project.id}>{p.project.name}</option>)}
+            </select>
+          </Field>
+        )}
+        {currentAction === 'export' && (
+          <Field label="导出目录" htmlFor="batch-export-directory">
+            <div className="flex items-center gap-2">
+              <input
+                id="batch-export-directory"
+                aria-label="批量导出目录"
+                readOnly
+                value={exportDir}
+                title={exportDir || undefined}
+                placeholder="选择保存位置"
+                className={cn(inputClass, 'min-w-0 flex-1')}
+              />
+              <button type="button" onClick={() => void pickDirectory()} disabled={pending} className={buttonClass('tonal', 'sm')}>
+                选目录
+              </button>
+            </div>
+          </Field>
+        )}
+        {(error || status) && <p role="status" className="m-0 break-words text-xs text-danger">{error || status}</p>}
+        <div className="flex justify-end gap-2">
+          <button type="button" onClick={requestClose} disabled={pending} className={buttonClass('tonal', 'sm')}>取消</button>
+          <button
+            type="submit"
+            disabled={pending || count === 0 || (currentAction === 'tag' && !tag.trim()) || (currentAction === 'move' && !projectId)}
+            className={buttonClass('primary', 'sm')}
+          >
+            {pending ? '处理中…' : submitLabel}
+          </button>
+        </div>
+      </motion.form>
+    </AnimatedModalShell>
+  )
+}
+
 function groupConversationsByTime(conversations: readonly Conversation[]): Array<{
   label: string
   items: Conversation[]
@@ -876,6 +1133,8 @@ interface RowProps {
   collapsed: boolean
   editing: boolean
   menuOpen: boolean
+  selection?: { checked: boolean; disabled: boolean }
+  onToggleSelection?: (conversationId: string) => void
   onRowRef: (id: string, el: HTMLLIElement | null) => void
   onSelect: () => void
   onEdit: () => void
@@ -890,6 +1149,8 @@ function ConversationRow({
   collapsed,
   editing,
   menuOpen,
+  selection,
+  onToggleSelection,
   onRowRef,
   onSelect,
   onEdit,
@@ -912,7 +1173,35 @@ function ConversationRow({
       data-conversation-id={c.id}
       className="group relative"
     >
-      {editing && !collapsed ? (
+      {selection ? (
+        <label
+          className={cn(
+            'flex h-(--control-sm) cursor-pointer items-center gap-2.5 rounded-workspace-session px-2.5 text-sm transition-colors duration-(--motion-fast)',
+            selection.checked ? SIDEBAR_ITEM_SELECTED : SIDEBAR_ITEM_IDLE,
+            selection.disabled && 'pointer-events-none opacity-40',
+          )}
+        >
+          <span className={cn('relative inline-flex shrink-0 items-center justify-center', iconSize.md)}>
+            <input
+              type="checkbox"
+              aria-label={`选择会话 ${c.title}`}
+              checked={selection.checked}
+              disabled={selection.disabled}
+              onChange={() => onToggleSelection?.(c.id)}
+              className="peer m-0 h-full w-full cursor-pointer! appearance-none rounded-checkbox border border-border-control bg-transparent transition-colors duration-(--motion-fast) group-hover:border-foreground checked:border-primary checked:bg-primary checked:group-hover:border-primary-hover checked:group-hover:bg-primary-hover forced-colors:appearance-auto"
+            />
+            <CheckIcon
+              weight="bold"
+              aria-hidden="true"
+              className={cn(
+                iconSize.xs,
+                'pointer-events-none absolute scale-75 text-on-primary opacity-0 transition-[opacity,scale] duration-(--motion-fast) peer-checked:scale-100 peer-checked:opacity-100 forced-colors:hidden',
+              )}
+            />
+          </span>
+          <span className="truncate">{c.title}</span>
+        </label>
+      ) : editing && !collapsed ? (
         <RenameInput initial={c.title} onDone={onEditDone} />
       ) : (
         <button
@@ -946,7 +1235,7 @@ function ConversationRow({
           )}
         </button>
       )}
-      {!collapsed && !editing && (
+      {!collapsed && !editing && !selection && (
         <div
           className={cn(
             'motion-hover-fade absolute inset-y-0 right-1.5 flex items-center',

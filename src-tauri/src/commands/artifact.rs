@@ -2238,7 +2238,10 @@ mod coverage_tests {
             None,
         )
         .unwrap();
-        assert_eq!(manifest.written_path, zip_path);
+        assert_eq!(
+            std::fs::canonicalize(&manifest.written_path).unwrap(),
+            std::fs::canonicalize(&zip_path).unwrap()
+        );
         assert!(manifest
             .entries
             .iter()

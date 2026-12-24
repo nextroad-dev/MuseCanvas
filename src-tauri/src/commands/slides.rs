@@ -759,7 +759,10 @@ mod e05 {
             Some(true),
         )
         .unwrap();
-        assert_eq!(exported.path, out_path);
+        assert_eq!(
+            std::fs::canonicalize(&exported.path).unwrap(),
+            std::fs::canonicalize(&out_path).unwrap()
+        );
         assert!(std::path::Path::new(&out_path).exists());
         assert!(exported.warnings.iter().any(|w| w.contains("栅格化")));
 

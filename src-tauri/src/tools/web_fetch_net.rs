@@ -1044,7 +1044,7 @@ mod tests {
 
         let pending_guard: CrossOriginGuard = Arc::new(|_from, _to| {
             Box::pin(async {
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                tokio::time::sleep(Duration::from_millis(120)).await;
                 Ok(())
             })
         });
@@ -1052,15 +1052,17 @@ mod tests {
             request_timeout: Duration::from_millis(60),
             ..FetchPolicy::default()
         };
-        let guard_timeout = fetch_with_policy(
+        // Guard deliberation time is excluded from network I/O timeout budget.
+        let paused_allowed = fetch_with_policy(
             &format!("{src_base}/go"),
             CancellationToken::new(),
             Some(pending_guard.clone()),
             short_policy,
         )
         .await
-        .unwrap_err();
-        assert!(guard_timeout.message.contains("网页读取超时"));
+        .unwrap();
+        assert_eq!(paused_allowed.redirects.len(), 1);
+        assert_eq!(paused_allowed.final_url, format!("{target_base}/dest"));
 
         let allowed = fetch_with_policy(
             &format!("{src_base}/go"),

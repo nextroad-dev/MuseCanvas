@@ -935,9 +935,9 @@ mod coverage_tests {
         let outside = temp_dir("outside");
         let outside_file = outside.join("outside.txt");
         std::fs::write(&outside_file, "leak").unwrap();
-        let link = root.join("artifacts/link.txt");
         #[cfg(unix)]
         {
+            let link = root.join("artifacts/link.txt");
             std::os::unix::fs::symlink(&outside_file, &link).unwrap();
             assert_eq!(
                 read_version_text_best_effort(&data_dir, None, Some("artifacts/link.txt".into())),

@@ -1215,24 +1215,26 @@ mod coverage_conversation_tests {
         std::fs::remove_dir_all(&target_file).unwrap();
 
         // Existing symlink at the destination file path is rejected.
-        let link_target = dir.join("actual.txt");
-        std::fs::write(&link_target, b"keep").unwrap();
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&link_target, &target_file).unwrap();
-        let link_res = batch(
-            &conn,
-            "req-export-link",
-            vec![conv.id.clone()],
-            "export",
-            Some(&dir.to_string_lossy()),
-        );
-        assert!(!link_res.item_results[0].ok);
-        assert!(link_res.item_results[0]
-            .error
-            .as_deref()
-            .unwrap()
-            .contains("符号链接或目录"));
-        let _ = std::fs::remove_file(&target_file);
+        {
+            let link_target = dir.join("actual.txt");
+            std::fs::write(&link_target, b"keep").unwrap();
+            std::os::unix::fs::symlink(&link_target, &target_file).unwrap();
+            let link_res = batch(
+                &conn,
+                "req-export-link",
+                vec![conv.id.clone()],
+                "export",
+                Some(&dir.to_string_lossy()),
+            );
+            assert!(!link_res.item_results[0].ok);
+            assert!(link_res.item_results[0]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("符号链接或目录"));
+            let _ = std::fs::remove_file(&target_file);
+        }
 
         // Cached lookup query error propagates.
         let conn2 = test_conn();

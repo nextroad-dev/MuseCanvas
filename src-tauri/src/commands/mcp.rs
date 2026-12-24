@@ -832,14 +832,15 @@ mod coverage_gaps {
     #[tokio::test]
     async fn save_validation_credential_edges_and_wrappers() {
         let (state, creds) = state();
+        let exe = std::env::current_exe().unwrap().to_string_lossy().into_owned();
 
         // Unknown id on save -> NotFound.
-        let mut missing = stdio_input("/bin/true");
+        let mut missing = stdio_input(&exe);
         missing.id = Some("missing".into());
         assert_eq!(save(&state, missing).await.unwrap_err().kind, ErrorKind::NotFound);
 
         // Whitespace working_directory / url are normalized to None; changed config disconnects.
-        let mut input = stdio_input("/bin/true");
+        let mut input = stdio_input(&exe);
         input.working_directory = Some("   ".into());
         let saved = mcp_server_save(state_ref(&state), input.clone()).await.unwrap();
         assert_eq!(saved.config.working_directory, None);
@@ -928,7 +929,11 @@ mod coverage_gaps {
         );
 
         // Stdio connect fails cleanly with destination fallback to server name.
-        let mut stdio = stdio_input("/definitely/missing/mcp-bin");
+        let missing_bin = std::env::temp_dir()
+            .join(format!("mc-missing-mcp-bin-{}", repo::new_id()))
+            .to_string_lossy()
+            .into_owned();
+        let mut stdio = stdio_input(&missing_bin);
         stdio.environment_variables = Vec::new();
         let stdio_saved = save(&state, stdio).await.unwrap();
         let err = connect(&state, &stdio_saved.config.id).await.unwrap_err();
@@ -951,7 +956,7 @@ mod coverage_gaps {
                     name: "Failing".into(),
                     transport: McpTransport::Stdio,
                     enabled: true,
-                    command: Some("/bin/true".into()),
+                    command: Some(exe),
                     args: Vec::new(),
                     working_directory: None,
                     environment_variables: vec!["TOKEN".into()],

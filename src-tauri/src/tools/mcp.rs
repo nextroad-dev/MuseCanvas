@@ -1454,7 +1454,7 @@ mod coverage_gaps {
         stdio.name = "x".repeat(81);
         assert!(validate_server_config(&stdio).is_err());
         stdio.name = "Fixture".into();
-        stdio.command = Some("/usr/bin/env".into());
+        stdio.command = Some(std::env::current_exe().unwrap().to_string_lossy().into_owned());
         stdio.args = vec!["a".repeat(4097)];
         assert!(validate_server_config(&stdio).is_err());
         stdio.args = vec!["a\0b".into()];
@@ -2018,12 +2018,20 @@ mod coverage_gaps {
         let err = connect_client(&cfg, &creds).await.unwrap_err();
         assert!(err.message.contains("executable is missing"));
 
-        cfg.command = Some("/definitely/not/here/mcp".into());
+        let missing_exe = std::env::temp_dir()
+            .join(format!("mc-missing-exe-{}", repo::new_id()))
+            .to_string_lossy()
+            .into_owned();
+        cfg.command = Some(missing_exe);
         let err = connect_client(&cfg, &creds).await.unwrap_err();
         assert_eq!(err.kind, ErrorKind::NotFound);
 
-        cfg.command = Some("/bin/sh".into());
-        cfg.working_directory = Some("/definitely/not/a/dir".into());
+        cfg.command = Some(std::env::current_exe().unwrap().to_string_lossy().into_owned());
+        let missing_dir = std::env::temp_dir()
+            .join(format!("mc-missing-dir-{}", repo::new_id()))
+            .to_string_lossy()
+            .into_owned();
+        cfg.working_directory = Some(missing_dir);
         let err = connect_client(&cfg, &creds).await.unwrap_err();
         assert!(err.message.contains("working directory"));
 
@@ -2266,9 +2274,16 @@ mod coverage_gaps {
         assert_eq!(buffer, b"ab");
         assert!(!truncated);
 
+        let unresolvable = format!(
+            "https://{}.{}.{}.{}.invalid/mcp",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(63),
+        );
         let dns_err = tokio::time::timeout(
-            Duration::from_secs(5),
-            resolve_http_target(&Url::parse("https://nonexistent.invalid/mcp").unwrap(), true),
+            Duration::from_secs(15),
+            resolve_http_target(&Url::parse(&unresolvable).unwrap(), true),
         )
         .await
         .expect("dns lookup should not hang")

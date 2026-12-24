@@ -5074,6 +5074,113 @@ fn approval_descriptor(descriptor: &ToolDescriptor, arguments: &Value) -> ToolDe
     approval_presentation(descriptor, arguments, None, None).0
 }
 
+async fn execute_with_web_redirect_approval<F, Fut, T>(
+    runtime: &ToolRunContext,
+    context: &ToolContext,
+    descriptor: &ToolDescriptor,
+    step_timeout: Duration,
+    cancel: &CancellationToken,
+    emit: &mut (impl FnMut(ChatEvent) + Send),
+    run_step: F,
+) -> Option<Result<AppResult<T>, ()>>
+where
+    F: FnOnce(crate::tools::web_fetch_net::CrossOriginGuard) -> Fut,
+    Fut: std::future::Future<Output = AppResult<T>>,
+{
+    let (req_tx, mut req_rx) = tokio::sync::mpsc::unbounded_channel::<(
+        String,
+        String,
+        tokio::sync::oneshot::Sender<AppResult<()>>,
+    )>();
+    let redirect_guard: crate::tools::web_fetch_net::CrossOriginGuard =
+        Arc::new(move |from, to| {
+            let tx = req_tx.clone();
+            Box::pin(async move {
+                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                tx.send((from, to, reply_tx))
+                    .map_err(|_| AppError::new(ErrorKind::Network, "网页读取已取消"))?;
+                reply_rx
+                    .await
+                    .unwrap_or_else(|_| Err(AppError::new(ErrorKind::Network, "网页读取已取消")))
+            })
+        });
+
+    let step_fut = run_step(redirect_guard);
+    tokio::pin!(step_fut);
+    let mut deadline = tokio::time::Instant::now() + step_timeout;
+
+    loop {
+        let sleep = tokio::time::sleep_until(deadline);
+        tokio::pin!(sleep);
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return None,
+            res = &mut step_fut => return Some(Ok(res)),
+            Some((from_url, to_url, reply_tx)) = req_rx.recv() => {
+                let approval_started = tokio::time::Instant::now();
+                let target_origin = url::Url::parse(&to_url)
+                    .ok()
+                    .map(|u| u.origin().ascii_serialization())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| to_url.clone());
+                let decision = match runtime.approval_policy {
+                    ToolApprovalPolicy::Allow => Ok(ToolApprovalDecision::AllowOnce),
+                    ToolApprovalPolicy::Deny => Ok(ToolApprovalDecision::Deny),
+                    ToolApprovalPolicy::Ask => {
+                        let mut approval_desc = descriptor.clone();
+                        approval_desc.target = to_url.clone();
+                        approval_desc.description =
+                            format!("网页从 {from_url} 跨站重定向至 {to_url}");
+                        let presentation = ApprovalPresentation {
+                            headline: Some(format!("允许跨站重定向到 {target_origin}？")),
+                            recipient: Some(target_origin.clone()),
+                            outbound_preview: Some(format!(
+                                "原地址：{from_url}\n目标地址：{to_url}"
+                            )),
+                            cost_hint: None,
+                            risk_note: Some(
+                                "原网页返回了指向其他站点的重定向响应；仅在你信任该目标站点时允许继续读取。不转发 Cookie 或授权头。"
+                                    .into(),
+                            ),
+                        };
+                        runtime
+                            .approvals
+                            .request_with_presentation(
+                                context,
+                                &approval_desc,
+                                vec!["url".to_owned()],
+                                presentation,
+                                cancel,
+                                &mut *emit,
+                            )
+                            .await
+                    }
+                };
+                // 审批思考时间不消耗网络 I/O 超时预算，与 web_fetch_net::fetch_with_policy 保持一致
+                deadline += approval_started.elapsed();
+                match decision {
+                    Ok(ToolApprovalDecision::AllowOnce) => {
+                        let _ = reply_tx.send(Ok(()));
+                    }
+                    Ok(ToolApprovalDecision::Deny) => {
+                        let _ = reply_tx.send(Err(AppError::invalid(format!(
+                            "用户已拒绝跨站重定向到 {target_origin}"
+                        ))));
+                    }
+                    Err(_) if cancel.is_cancelled() => return None,
+                    Err(err) => {
+                        let _ = reply_tx.send(Err(AppError::invalid(format!(
+                            "跨站重定向确认失败：{}",
+                            err.message
+                        ))));
+                    }
+                }
+            }
+            _ = &mut sleep => return Some(Err(())),
+        }
+    }
+}
+
 fn turn_calls_for_history(validated: &[PreparedToolCall]) -> Vec<ToolCall> {
     validated
         .iter()
@@ -16886,5 +16993,230 @@ mod d02 {
             exists,
             "RD02 gap: 缺少 parallel_compare_runs 表以支持多模型并行比较、综合与原子预算预留释放"
         );
+    }
+}
+
+#[cfg(test)]
+mod web_redirect_approval_tests {
+    use super::*;
+    use crate::tools::web_fetch_pipeline::should_continue_pipeline_fallback;
+
+    fn test_runtime(policy: ToolApprovalPolicy) -> ToolRunContext {
+        ToolRunContext {
+            request_id: "req-redirect".into(),
+            conversation_id: "conv-redirect".into(),
+            enabled_tools: vec!["web.fetch".into()],
+            context_budget_tokens: 8_000,
+            registry: Arc::new(ToolRegistry::new()),
+            approvals: Arc::new(ToolApprovalManager::new()),
+            approval_policy: policy,
+            pinned_search: None,
+            browser: None,
+            fetch_pipeline: None,
+            db: None,
+            attachment_excerpts: vec![],
+        }
+    }
+
+    fn test_context() -> ToolContext {
+        ToolContext {
+            conversation_id: "conv-redirect".into(),
+            assistant_message_id: "msg-redirect".into(),
+            request_id: "req-redirect".into(),
+            call_id: "call-redirect".into(),
+        }
+    }
+
+    fn test_descriptor() -> ToolDescriptor {
+        ToolDescriptor {
+            name: "web.fetch".into(),
+            description: "读取指定网页正文".into(),
+            input_schema: serde_json::json!({ "type": "object" }),
+            permission: "network.fetch".into(),
+            target: "https://a.example/1".into(),
+            outbound_fields: vec!["url".into()],
+            result_destination: "model".into(),
+            timeout: Duration::from_secs(5),
+            max_result_bytes: 32 * 1024,
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_with_web_redirect_approval_covers_policies_pause_and_cancel() {
+        let context = test_context();
+        let descriptor = test_descriptor();
+
+        // 1. Allow policy auto-approves cross-origin redirect without emitting approval request.
+        let allow_rt = test_runtime(ToolApprovalPolicy::Allow);
+        let mut events = Vec::new();
+        let mut emit = |ev: ChatEvent| events.push(ev);
+        let res = execute_with_web_redirect_approval(
+            &allow_rt,
+            &context,
+            &descriptor,
+            Duration::from_secs(2),
+            &CancellationToken::new(),
+            &mut emit,
+            |guard| async move {
+                guard("https://a.example/1".into(), "https://b.example/2".into()).await?;
+                Ok("ok-allow")
+            },
+        )
+        .await;
+        assert_eq!(res.unwrap().unwrap().unwrap(), "ok-allow");
+        assert!(events.is_empty());
+
+        // 2. Deny policy rejects with ErrorKind::Invalid so pipeline fallback is blocked.
+        let deny_rt = test_runtime(ToolApprovalPolicy::Deny);
+        let cancel = CancellationToken::new();
+        let mut events = Vec::new();
+        let mut emit = |ev: ChatEvent| events.push(ev);
+        let err = execute_with_web_redirect_approval(
+            &deny_rt,
+            &context,
+            &descriptor,
+            Duration::from_secs(2),
+            &cancel,
+            &mut emit,
+            |guard| async move {
+                guard("https://a.example/1".into(), "https://b.example/2".into()).await?;
+                Ok("unreachable")
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(err.message.contains("https://b.example"));
+        assert!(!should_continue_pipeline_fallback(&err, &cancel));
+
+        // 3. Ask policy pauses step_timeout while awaiting user approval, then succeeds on AllowOnce.
+        let ask_rt = test_runtime(ToolApprovalPolicy::Ask);
+        let approvals_allow = Arc::clone(&ask_rt.approvals);
+        let (approval_tx, approval_rx) = tokio::sync::oneshot::channel::<String>();
+        let mut approval_tx = Some(approval_tx);
+        let mut emit = |ev: ChatEvent| {
+            if let ChatEvent::ToolApprovalRequired { approval_id, .. } = ev {
+                if let Some(tx) = approval_tx.take() {
+                    let _ = tx.send(approval_id);
+                }
+            }
+        };
+        let resolver = tokio::spawn(async move {
+            let approval_id = approval_rx.await.unwrap();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            approvals_allow
+                .resolve(
+                    "req-redirect",
+                    "call-redirect",
+                    &approval_id,
+                    ToolApprovalDecision::AllowOnce,
+                )
+                .unwrap();
+        });
+        let res = execute_with_web_redirect_approval(
+            &ask_rt,
+            &context,
+            &descriptor,
+            Duration::from_millis(40),
+            &CancellationToken::new(),
+            &mut emit,
+            |guard| async move {
+                guard("https://a.example/1".into(), "https://b.example/2".into()).await?;
+                Ok("ok-ask-allow")
+            },
+        )
+        .await;
+        resolver.await.unwrap();
+        assert_eq!(res.unwrap().unwrap().unwrap(), "ok-ask-allow");
+
+        // 4. Ask policy returns ErrorKind::Invalid on Deny and blocks pipeline fallback.
+        let ask_deny_rt = test_runtime(ToolApprovalPolicy::Ask);
+        let approvals_deny = Arc::clone(&ask_deny_rt.approvals);
+        let (approval_tx, approval_rx) = tokio::sync::oneshot::channel::<String>();
+        let mut approval_tx = Some(approval_tx);
+        let mut emit = |ev: ChatEvent| {
+            if let ChatEvent::ToolApprovalRequired { approval_id, .. } = ev {
+                if let Some(tx) = approval_tx.take() {
+                    let _ = tx.send(approval_id);
+                }
+            }
+        };
+        let resolver = tokio::spawn(async move {
+            let approval_id = approval_rx.await.unwrap();
+            approvals_deny
+                .resolve(
+                    "req-redirect",
+                    "call-redirect",
+                    &approval_id,
+                    ToolApprovalDecision::Deny,
+                )
+                .unwrap();
+        });
+        let cancel = CancellationToken::new();
+        let err = execute_with_web_redirect_approval(
+            &ask_deny_rt,
+            &context,
+            &descriptor,
+            Duration::from_secs(2),
+            &cancel,
+            &mut emit,
+            |guard| async move {
+                guard("https://a.example/1".into(), "https://c.example/3".into()).await?;
+                Ok("unreachable")
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+        resolver.await.unwrap();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(err.message.contains("https://c.example"));
+        assert!(!should_continue_pipeline_fallback(&err, &cancel));
+
+        // 5. Cancellation while awaiting approval returns None promptly.
+        let cancel_rt = test_runtime(ToolApprovalPolicy::Ask);
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        let mut emit = |ev: ChatEvent| {
+            if let ChatEvent::ToolApprovalRequired { .. } = ev {
+                cancel_clone.cancel();
+            }
+        };
+        let res = execute_with_web_redirect_approval(
+            &cancel_rt,
+            &context,
+            &descriptor,
+            Duration::from_secs(2),
+            &cancel,
+            &mut emit,
+            |guard| async move {
+                guard("https://a.example/1".into(), "https://d.example/4".into()).await?;
+                Ok("unreachable")
+            },
+        )
+        .await;
+        assert!(res.is_none());
+
+        // 6. Step timeout without pending approval returns Some(Err(())).
+        let timeout_rt = test_runtime(ToolApprovalPolicy::Allow);
+        let mut emit = |_ev: ChatEvent| {};
+        let res: Option<AppResult<&str>> = execute_with_web_redirect_approval(
+            &timeout_rt,
+            &context,
+            &descriptor,
+            Duration::from_millis(25),
+            &CancellationToken::new(),
+            &mut emit,
+            |_guard| async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                Ok("late")
+            },
+        )
+        .await
+        .map(|r| r.unwrap_or_else(|()| Err(AppError::new(ErrorKind::Network, "timeout"))));
+        assert!(res.unwrap().is_err());
     }
 }

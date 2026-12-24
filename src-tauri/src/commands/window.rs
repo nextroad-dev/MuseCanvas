@@ -7,7 +7,9 @@ use crate::contract::{
 };
 use crate::repo;
 use crate::AppState;
-use std::sync::{mpsc, Arc};
+#[cfg(windows)]
+use std::sync::mpsc;
+use std::sync::Arc;
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewUrl,
     WebviewWindowBuilder,

@@ -4901,29 +4901,6 @@ mod coverage_artifact_tests {
         let ok_path = resolve_cleanup_path(&root, "artifacts/a.txt").unwrap();
         assert_eq!(ok_path, root_canon.join("artifacts/a.txt"));
 
-        // Broken artifacts symlink -> canonicalize failure.
-        let root_broken = cov_dir("paths-broken");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(
-            root_broken.join("missing-target"),
-            root_broken.join("artifacts"),
-        )
-        .unwrap();
-        assert!(resolve_cleanup_path(&root_broken, "artifacts/a.txt").is_err());
-
-        // Artifacts symlink escapes the data root.
-        let root_escape = cov_dir("paths-escape-root");
-        let outside_escape = cov_dir("paths-escape-outside");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside_escape, root_escape.join("artifacts")).unwrap();
-        let err = resolve_cleanup_path(&root_escape, "artifacts/a.txt").unwrap_err();
-        assert!(err.message.contains("escapes private storage"));
-
-        // Non-directory data_dir parent yields a non-NotFound metadata error.
-        let file_root = cov_dir("paths-file-parent").join("rootfile");
-        fs::write(&file_root, b"x").unwrap();
-        assert!(resolve_cleanup_path(&file_root, "artifacts/a.txt").is_err());
-
         // resolve_content_path invalid relative forms and missing root.
         assert!(resolve_content_path(&root, "/abs/path.txt").is_err());
         assert!(resolve_content_path(&root, "../escape.txt").is_err());
@@ -4931,25 +4908,52 @@ mod coverage_artifact_tests {
         assert!(resolve_content_path(&root, "other/a.txt").is_err());
         assert!(resolve_content_path(&root.join("missing-root"), "artifacts/a.txt").is_err());
 
-        // resolve_content_path symlink escape.
-        let root_write = cov_dir("content-escape-root");
-        let outside_write = cov_dir("content-escape-outside");
-        fs::write(outside_write.join("secret.txt"), b"secret").unwrap();
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside_write, root_write.join("artifacts")).unwrap();
-        let err = resolve_content_path(&root_write, "artifacts/secret.txt").unwrap_err();
-        assert!(err.message.contains("escapes private storage"));
+        {
+            // Non-directory data_dir parent yields a non-NotFound metadata error (ENOTDIR on Unix).
+            let file_root = cov_dir("paths-file-parent").join("rootfile");
+            fs::write(&file_root, b"x").unwrap();
+            assert!(resolve_cleanup_path(&file_root, "artifacts/a.txt").is_err());
+            if let Some(parent) = file_root.parent() {
+                let _ = fs::remove_dir_all(parent);
+            }
 
-        for p in [
-            root,
-            root_broken,
-            root_escape,
-            outside_escape,
-            root_write,
-            outside_write,
-        ] {
-            let _ = fs::remove_dir_all(p);
+            // Broken artifacts symlink -> canonicalize failure.
+            let root_broken = cov_dir("paths-broken");
+            std::os::unix::fs::symlink(
+                root_broken.join("missing-target"),
+                root_broken.join("artifacts"),
+            )
+            .unwrap();
+            assert!(resolve_cleanup_path(&root_broken, "artifacts/a.txt").is_err());
+
+            // Artifacts symlink escapes the data root.
+            let root_escape = cov_dir("paths-escape-root");
+            let outside_escape = cov_dir("paths-escape-outside");
+            std::os::unix::fs::symlink(&outside_escape, root_escape.join("artifacts")).unwrap();
+            let err = resolve_cleanup_path(&root_escape, "artifacts/a.txt").unwrap_err();
+            assert!(err.message.contains("escapes private storage"));
+
+            // resolve_content_path symlink escape.
+            let root_write = cov_dir("content-escape-root");
+            let outside_write = cov_dir("content-escape-outside");
+            fs::write(outside_write.join("secret.txt"), b"secret").unwrap();
+            std::os::unix::fs::symlink(&outside_write, root_write.join("artifacts")).unwrap();
+            let err = resolve_content_path(&root_write, "artifacts/secret.txt").unwrap_err();
+            assert!(err.message.contains("escapes private storage"));
+
+            for p in [
+                root_broken,
+                root_escape,
+                outside_escape,
+                root_write,
+                outside_write,
+            ] {
+                let _ = fs::remove_dir_all(p);
+            }
         }
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

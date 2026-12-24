@@ -225,3 +225,46 @@ mod e04 {
         );
     }
 }
+
+#[cfg(test)]
+mod coverage_gaps {
+    use super::*;
+
+    #[test]
+    fn protocol_extraction_validation_and_bootstrap_variants() {
+        let (clean, raw) = extract_structured_result("plain\noutput\n");
+        assert_eq!(clean, "plain\noutput\n");
+        assert_eq!(raw, None);
+
+        let (clean, raw) = extract_structured_result(
+            "first\r\n__MUSECANVAS_RESULT_JSON__:{\"a\":1}\nsecond\n__MUSECANVAS_RESULT_JSON__:{\"b\":2}\r\n",
+        );
+        assert!(clean.contains("first") && clean.contains("second"));
+        assert_eq!(raw.as_deref(), Some("{\"b\":2}"));
+
+        let huge = "x".repeat(MAX_STRUCTURED_RESULT_BYTES + 1);
+        assert!(parse_finite_json(&huge)
+            .unwrap_err()
+            .contains("exceeds"));
+        assert!(parse_finite_json("not json").unwrap_err().contains("strict JSON"));
+        assert_eq!(
+            parse_finite_json("[1,{\"n\":2},true,null]").unwrap(),
+            serde_json::json!([1, {"n": 2}, true, null])
+        );
+
+        let with_input = build_python_bootstrap("print('hi')", Some("{\"a\":1}"));
+        assert!(with_input.contains("\"print('hi')\""));
+        assert!(with_input.contains("json.loads"));
+        assert!(with_input.contains("emit_result"));
+        let without_input = build_python_bootstrap("x = 1", None);
+        assert!(without_input.contains("_MC_RAW_INPUT = None"));
+        assert!(without_input.contains("x = 1"));
+
+        let (text, truncated) = truncate_utf8_lossy("中文".as_bytes(), 4);
+        assert_eq!(text, "中");
+        assert!(truncated);
+        let (text, truncated) = truncate_utf8_lossy(b"abc", 10);
+        assert_eq!(text, "abc");
+        assert!(!truncated);
+    }
+}

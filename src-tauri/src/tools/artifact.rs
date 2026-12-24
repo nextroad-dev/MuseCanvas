@@ -18,6 +18,8 @@ use tokio_util::sync::CancellationToken;
 
 #[path = "drafts.rs"]
 pub mod drafts;
+#[path = "artifact_webapp.rs"]
+mod webapp_read;
 /// Optional top-level fields per artifact tool. Required fields are deliberately absent:
 /// a `null` on a required field must survive normalization so schema/deserialization
 /// reports the real validation failure instead of being silently dropped.
@@ -151,6 +153,14 @@ pub(crate) fn classify(error: &AppError) -> Failure {
             "guide_required",
             "先去阅读作品使用指南，稍后会继续。",
             "Call artifact.guide with the type named in the diagnostic, then repeat the same artifact call with the same arguments.",
+        )
+    } else if detail.contains("网页产物只能通过已确认的目录导入")
+        || detail.contains("网页产物文件只读")
+    {
+        (
+            "imported_output_read_only",
+            "导入的网页产物为只读，请重新导入以更新。",
+            "Do not retry generic writes or split the manifest into text patches. Use artifact.read for bounded metadata or one explicit file; replacing files requires the user's confirmed native directory import.",
         )
     } else if detail.contains("64 KiB") || detail.contains("2 MiB") {
         (
@@ -328,6 +338,7 @@ fn type_key(artifact_type: ArtifactType) -> &'static str {
         ArtifactType::Image => "image",
         ArtifactType::Sheet => "sheet",
         ArtifactType::Slides => "slides",
+        ArtifactType::WebApp => "webapp",
         ArtifactType::Custom(_) => "custom",
     }
 }
@@ -343,6 +354,7 @@ fn type_guide(artifact_type: ArtifactType) -> &'static str {
         ArtifactType::Image => "Image artifact stores versioned PNG/raster metadata and generation parameters.",
         ArtifactType::Sheet => "Sheet artifact stores multi-tab tabular cells, column types, and pivot definitions.",
         ArtifactType::Slides => "Slides artifact stores ordered presentation pages, editable shapes, speaker notes, and scripts.",
+        ArtifactType::WebApp => "Imported website artifact is read-only. Its content is a file manifest, not source code. Only the user's confirmed directory import can create or replace its files; generic artifact writes are rejected.",
         ArtifactType::Custom(_) => "Custom artifact stores JSON fields rendered only by a whitelisted declarative local renderer (no scripts).",
     }
 }
@@ -563,7 +575,7 @@ impl ArtifactTool {
             ),
             Kind::Read => (
                 "artifact.read",
-                "Read current or historical content. Inspect surrounding structure and style before edits. For composition, view outline shows IDs and layout, component requires componentId, full includes private alternatives (only when requested).",
+                "Read current or historical content. Inspect surrounding structure and style before edits. For composition, view outline shows IDs and layout, component requires componentId, full includes private alternatives (only when requested). Imported webapps are read-only build output: default returns 100 file metadata entries, fileOffset pages the list, and path explicitly reads one file (text up to 64 KiB; binary metadata only).",
                 "Read local artifact content",
                 json!({
                     "type":"object",
@@ -571,6 +583,8 @@ impl ArtifactTool {
                         "artifactId":{"type":"string","minLength":1,"maxLength":64},
                         "view":{"type":"string","enum":["outline","component","full"]},
                         "componentId":{"type":"string"},
+                        "path":{"type":"string","minLength":1,"maxLength":1024},
+                        "fileOffset":{"type":"integer","minimum":0,"maximum":2000},
                         "versionId":{"type":"string","minLength":1,"maxLength":64}
                     },
                     "required":["artifactId"],
@@ -737,6 +751,9 @@ impl ArtifactTool {
                         if let Some((title, content, version, rev)) =
                             d.snapshot(&args.artifact_id)?
                         {
+                            if args.path.is_some() || args.file_offset.is_some() {
+                                return Err(AppError::invalid("path and fileOffset are only supported for imported webapps"));
+                            }
                             let text = read_view(&args, &content, &version, rev)?;
                             if text.len() > MAX_READ_BYTES {
                                 return Err(AppError::invalid("draft too large; request outline"));
@@ -763,7 +780,13 @@ impl ArtifactTool {
                 )?;
                 ensure_conversation(&document.conversation_id, &context.conversation_id)?;
                 let mut document = document;
-                if document.r#type == ArtifactType::Composition {
+                if document.r#type == ArtifactType::WebApp {
+                    document.content = webapp_read::read(
+                        &self.data_dir, &document, args.path.as_deref(), args.file_offset,
+                    )?;
+                } else if args.path.is_some() || args.file_offset.is_some() {
+                    return Err(AppError::invalid("path and fileOffset are only supported for imported webapps"));
+                } else if document.r#type == ArtifactType::Composition {
                     document.content =
                         read_view(&args, &document.content, &document.version_id, 0)?;
                 }
@@ -1072,6 +1095,8 @@ impl AgentTool for ArtifactTool {
 struct ReadArgs {
     view: Option<String>,
     component_id: Option<String>,
+    path: Option<String>,
+    file_offset: Option<usize>,
     artifact_id: String,
     version_id: Option<String>,
 }
@@ -1203,6 +1228,7 @@ fn type_label(artifact_type: ArtifactType) -> &'static str {
         ArtifactType::Image => "图片",
         ArtifactType::Sheet => "表格",
         ArtifactType::Slides => "演示文稿",
+        ArtifactType::WebApp => "网页产物",
         ArtifactType::Custom(_) => "自定义作品",
     }
 }
@@ -1925,6 +1951,8 @@ mod tests {
     fn classify_feedback_labels_and_contract_helpers_cover_every_branch() {
         let cases = vec![
             (AppError::invalid("guide required"), "guide_required"),
+            (AppError::invalid("网页产物只能通过已确认的目录导入创建，不能提交任意文件清单"), "imported_output_read_only"),
+            (AppError::invalid("网页产物文件只读，请通过重新导入创建新版本"), "imported_output_read_only"),
             (AppError::invalid("size exceeds 64 KiB"), "too_large"),
             (AppError::invalid("size exceeds 2 MiB"), "too_large"),
             (AppError::invalid("identical rejected input"), "repeated"),
@@ -2011,6 +2039,8 @@ mod tests {
         let args = |view: Option<&str>, component: Option<&str>| ReadArgs {
             view: view.map(str::to_owned),
             component_id: component.map(str::to_owned),
+            path: None,
+            file_offset: None,
             artifact_id: "art".into(),
             version_id: None,
         };
@@ -2246,6 +2276,83 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind, crate::contract::ErrorKind::NotFound);
+    }
+
+    #[tokio::test]
+    async fn webapp_tool_reads_are_bounded_explicit_and_conversation_scoped() {
+        use crate::contract::{MessageRole, MessageStatus};
+        let conn = repo::test_conn();
+        let conv = repo::conversation::create(&conn, "website reads").unwrap();
+        let other = repo::conversation::create(&conn, "other").unwrap();
+        let msg = repo::message::insert(
+            &conn, &conv.id, MessageRole::Assistant, "reading", MessageStatus::Done, None,
+        ).unwrap();
+        let dir = std::env::temp_dir().join(format!("musecanvas-webapp-tools-{}", repo::new_id()));
+        let source = dir.join("source");
+        std::fs::create_dir_all(source.join("assets")).unwrap();
+        std::fs::write(source.join("index.html"), "<h1>Imported, not source</h1>").unwrap();
+        std::fs::write(source.join("assets/picture.png"), [0, 255, 1, 128]).unwrap();
+        std::fs::write(source.join("assets/long.txt"), "汉".repeat(30_000)).unwrap();
+        for n in 0..105 {
+            std::fs::write(source.join(format!("assets/file-{n:03}.js")), "explicit file content").unwrap();
+        }
+        let prepared = crate::webapp::scan_directory(&source).unwrap();
+        crate::webapp::persist_prepared(&dir, &prepared).unwrap();
+        let doc = repo::artifact::create_imported_webapp(
+            &conn, &dir, &conv.id, "Website", &prepared.manifest.to_content().unwrap(),
+        ).unwrap();
+        let db = Arc::new(Mutex::new(conn));
+        let registry = ToolRegistry::new();
+        register(&registry, db, dir.clone()).unwrap();
+        let ctx = ToolContext {
+            conversation_id: conv.id, assistant_message_id: msg.id,
+            request_id: repo::new_id(), call_id: repo::new_id(),
+        };
+        let read = |args| run_tool(&registry, &ctx, "mc_artifact_read", args);
+        let first = read(json!({"artifactId": doc.id})).await.unwrap();
+        let first: Value = serde_json::from_str(&first.content).unwrap();
+        assert_eq!(first["payloadKind"], "importedDist");
+        assert_eq!(first["readOnly"], true);
+        assert_eq!(first["versionId"], doc.version_id);
+        assert_eq!(first["fileCount"], 108);
+        assert_eq!(first["files"].as_array().unwrap().len(), 100);
+        assert_eq!(first["nextFileOffset"], 100);
+        assert!(!first.to_string().contains("explicit file content"));
+        assert!(!first.to_string().contains(&source.to_string_lossy().to_string()));
+
+        let second = read(json!({"artifactId": doc.id, "fileOffset": 100})).await.unwrap();
+        let second: Value = serde_json::from_str(&second.content).unwrap();
+        assert_eq!(second["files"].as_array().unwrap().len(), 8);
+        assert!(second["nextFileOffset"].is_null());
+
+        let text = read(json!({"artifactId": doc.id, "path":"assets/file-000.js"})).await.unwrap();
+        let text: Value = serde_json::from_str(&text.content).unwrap();
+        assert_eq!(text["file"]["text"], "explicit file content");
+        assert_eq!(text["file"]["truncated"], false);
+        let binary = read(json!({"artifactId": doc.id, "path":"assets/picture.png"})).await.unwrap();
+        let binary: Value = serde_json::from_str(&binary.content).unwrap();
+        assert!(binary["file"]["text"].is_null());
+        assert_eq!(binary["file"]["sizeBytes"], 4);
+        let long = read(json!({"artifactId": doc.id, "path":"assets/long.txt"})).await.unwrap();
+        let long: Value = serde_json::from_str(&long.content).unwrap();
+        let excerpt = long["file"]["text"].as_str().unwrap();
+        assert!(excerpt.len() <= 64 * 1024);
+        assert!(excerpt.len() > 60 * 1024);
+        assert_eq!(long["file"]["truncated"], true);
+        assert!(!excerpt.contains('\u{fffd}'));
+
+        assert!(read(json!({"artifactId": doc.id, "path":"../source/index.html"})).await.is_err());
+        assert!(read(json!({"artifactId": doc.id, "path":"missing.js"})).await.is_err());
+        assert!(read(json!({"artifactId": doc.id, "path":"index.html", "fileOffset":1})).await.is_err());
+        let rejected = run_tool(&registry, &ctx, "mc_artifact_update", json!({
+            "artifactId":doc.id,"baseVersionId":doc.version_id,"content":"{}"
+        })).await.unwrap_err();
+        assert_eq!(classify(&rejected).code, "imported_output_read_only");
+        let unchanged = read(json!({"artifactId":doc.id})).await.unwrap();
+        assert_eq!(unchanged.artifact_version_id.as_deref(), Some(doc.version_id.as_str()));
+        let foreign = ToolContext { conversation_id: other.id, ..ctx.clone() };
+        assert!(run_tool(&registry, &foreign, "mc_artifact_read", json!({"artifactId":doc.id,"path":"index.html"})).await.is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

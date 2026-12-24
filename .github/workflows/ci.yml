@@ -6,6 +6,7 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -38,7 +39,7 @@ jobs:
         run: bun test --isolate --coverage --coverage-reporter=text --coverage-reporter=lcov --coverage-dir=coverage
 
       - name: Check frontend coverage thresholds
-        run: bun scripts/check-frontend-coverage.mjs coverage/lcov.info
+        run: bun scripts/check-frontend-coverage.mjs coverage/lcov.info --min-lines=100 --min-funcs=100
 
       - name: Upload frontend lcov report
         if: always()
@@ -133,12 +134,12 @@ jobs:
       - name: Run Rust test suite (including WASM sandbox isolation tests)
         if: runner.os != 'Linux'
         working-directory: src-tauri
-        run: cargo test --no-fail-fast
+        run: cargo test --no-fail-fast -- --test-threads=1
 
       - name: Run Rust tests and generate lcov coverage (Linux)
         if: runner.os == 'Linux'
         working-directory: src-tauri
-        run: cargo llvm-cov --no-fail-fast --lcov --output-path rust-lcov.info --ignore-filename-regex '(/|^)tests\.rs$|/bin/musecanvas_pyworker\.rs$'
+        run: cargo llvm-cov --no-fail-fast --lcov --output-path rust-lcov.info --ignore-filename-regex '(/|^)tests\.rs$|/bin/musecanvas_pyworker\.rs$' -- --test-threads=1
 
       - name: Check Rust coverage threshold (Linux)
         if: runner.os == 'Linux'

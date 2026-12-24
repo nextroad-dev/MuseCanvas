@@ -7,7 +7,7 @@
  * - Optional separate source attribution sidecar export (`markdown` or `json`).
  * - Explicit target path authorization & overwrite confirmation (never auto-opens exported files).
  */
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type ChangeEvent } from 'react'
 import { motion } from 'motion/react'
 import { DownloadSimpleIcon, ShieldCheckIcon, WarningCircleIcon, XIcon } from '@/components/icons/muse'
 import { cn } from '@/lib/cn'
@@ -57,7 +57,8 @@ export interface ExportSubmitPayload {
 }
 
 export function exportDialogSupportsMode(type: ArtifactType, mode: ArtifactExportMode): boolean {
-  if (type === 'composition') return mode === 'pdf'
+  if (type === 'webapp') return false // Uses the explicit runnable-site export flow, never SafeStatic/raw manifest.
+  if (type === 'composition') return mode === 'pdf' || mode === 'raw'
   if (mode === 'pdf') return type === 'html' || type === 'slides' || type === 'markdown'
   if (mode === 'png') return type === 'svg' || type === 'chart' || type === 'html' || type === 'image'
   if (mode === 'safeStatic') return type === 'html' || type === 'svg'
@@ -92,7 +93,8 @@ export function defaultExportModeForType(type: ArtifactType): ArtifactExportMode
 }
 
 export function defaultExtForMode(type: ArtifactType, mode: ArtifactExportMode, language?: string | null): string {
-  if (mode === 'pdf' || type === 'composition') return 'pdf'
+  if (mode === 'pdf') return 'pdf'
+  if (type === 'composition') return 'json'
   if (mode === 'pptx') return 'pptx'
   if (mode === 'png') return 'png'
   if (mode === 'zip') return 'zip'
@@ -143,6 +145,9 @@ export function ExportDialog({
   buildPdfHtml,
 }: ExportDialogProps) {
   const [mode, setMode] = useState<ArtifactExportMode>('raw')
+  const handleModeChange = (e: ChangeEvent<HTMLInputElement>) => {
+    if (e.target.checked) setMode(e.target.value as ArtifactExportMode)
+  }
   const [targetPath, setTargetPath] = useState('')
   const [allowOverwrite, setAllowOverwrite] = useState(false)
   const [sourcesFormat, setSourcesFormat] = useState<ArtifactExportSourcesFormat>('none')
@@ -161,6 +166,9 @@ export function ExportDialog({
     elements: Array<{ selector: string; left: number; right: number; top: number; height: number }>
   } | null>(null)
   const [portalEl, setPortalEl] = useState<HTMLDivElement | null>(null)
+  const dialogRef = useRef<HTMLDivElement>(null)
+  const closeRef = useRef(onClose)
+  closeRef.current = onClose
   const lastArtifactRef = useRef<ArtifactDocument | null>(null)
   if (artifact) lastArtifactRef.current = artifact
   const activeArtifact = artifact ?? lastArtifactRef.current
@@ -196,11 +204,7 @@ export function ExportDialog({
           html,
         )
         if (cancelled) return
-        if (res.versionId === artifact.versionId) {
-          setExportPreview(res)
-        } else {
-          setExportPreview(null)
-        }
+        setExportPreview(res.versionId === artifact.versionId ? res : null)
       } catch (err) {
         if (cancelled) return
         setExportPreview(null)
@@ -247,16 +251,37 @@ export function ExportDialog({
 
   useEffect(() => {
     if (!open) return
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault()
-        e.stopPropagation()
-        onClose()
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const focusables = () => Array.from(dialogRef.current?.querySelectorAll<HTMLElement>(
+      'button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex="0"]',
+    ) ?? [])
+    const focusFrame = requestAnimationFrame(() => focusables()[0]?.focus())
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        closeRef.current()
+      } else if (event.key === 'Tab') {
+        const elements = focusables()
+        const first = elements[0]
+        const last = elements[elements.length - 1]
+        const outside = !dialogRef.current?.contains(document.activeElement)
+        if (event.shiftKey && (document.activeElement === first || outside)) {
+          event.preventDefault()
+          last?.focus()
+        } else if (!event.shiftKey && (document.activeElement === last || outside)) {
+          event.preventDefault()
+          first?.focus()
+        }
       }
     }
     window.addEventListener('keydown', onKey, true)
-    return () => window.removeEventListener('keydown', onKey, true)
-  }, [open, onClose])
+    return () => {
+      cancelAnimationFrame(focusFrame)
+      window.removeEventListener('keydown', onKey, true)
+      if (opener?.isConnected) opener.focus()
+    }
+  }, [open])
 
   const isComposition = activeArtifact?.type === 'composition'
   const isSlides = activeArtifact?.type === 'slides'
@@ -316,6 +341,7 @@ export function ExportDialog({
     <AnimatedModalShell open={open && Boolean(activeArtifact)} onBackdropClick={onClose} containerClassName="p-4">
       {activeArtifact && (
         <motion.div
+          ref={dialogRef}
           role="dialog"
           aria-modal="true"
           aria-label="导出作品"
@@ -425,12 +451,13 @@ export function ExportDialog({
             <fieldset className="m-0 flex flex-col gap-2 border-0 p-0">
             <legend className="mb-1 text-xs font-medium text-muted-foreground">导出格式</legend>
             {isComposition ? (
+              <>
               <label className="flex cursor-pointer items-start gap-2.5 rounded-control border border-border bg-tonal-selected p-2.5 text-xs">
                 <input
                   type="radio"
                   name="export-mode"
                   checked={mode === 'pdf'}
-                  onChange={() => setMode('pdf')}
+                  value="pdf" onChange={handleModeChange}
                   className="mt-0.5"
                 />
                 <div className="flex flex-col gap-0.5">
@@ -440,6 +467,14 @@ export function ExportDialog({
                   </span>
                 </div>
               </label>
+              <label className={cn('flex cursor-pointer items-start gap-2.5 rounded-control border border-border p-2.5 text-xs', mode === 'raw' && 'bg-tonal-selected')}>
+                <input type="radio" name="export-mode" checked={mode === 'raw'} value="raw" onChange={handleModeChange} className="mt-0.5" />
+                <span className="flex flex-col gap-0.5">
+                  <span className="font-medium text-foreground">组合页面 JSON (.json)</span>
+                  <span className="text-muted-foreground">保留页面内容与结构；PDF 不可用时仍可保存文件。</span>
+                </span>
+              </label>
+              </>
             ) : (
               <>
                 {supportsSafeStatic && (
@@ -451,7 +486,7 @@ export function ExportDialog({
                       type="radio"
                       name="export-mode"
                       checked={mode === 'safeStatic'}
-                      onChange={() => setMode('safeStatic')}
+                      value="safeStatic" onChange={handleModeChange}
                       className="mt-0.5"
                     />
                     <div className="flex flex-col gap-0.5">
@@ -473,7 +508,7 @@ export function ExportDialog({
                     type="radio"
                     name="export-mode"
                     checked={mode === 'raw'}
-                    onChange={() => setMode('raw')}
+                    value="raw" onChange={handleModeChange}
                     className="mt-0.5"
                   />
                   <div className="flex flex-col gap-0.5">
@@ -500,7 +535,7 @@ export function ExportDialog({
                       type="radio"
                       name="export-mode"
                       checked={mode === 'zip'}
-                      onChange={() => setMode('zip')}
+                      value="zip" onChange={handleModeChange}
                       className="mt-0.5"
                     />
                     <div className="flex flex-col gap-0.5">
@@ -520,7 +555,7 @@ export function ExportDialog({
                       type="radio"
                       name="export-mode"
                       checked={mode === 'pptx'}
-                      onChange={() => setMode('pptx')}
+                      value="pptx" onChange={handleModeChange}
                       className="mt-0.5"
                     />
                     <div className="flex flex-col gap-0.5">
@@ -540,7 +575,7 @@ export function ExportDialog({
                       type="radio"
                       name="export-mode"
                       checked={mode === 'pdf'}
-                      onChange={() => setMode('pdf')}
+                      value="pdf" onChange={handleModeChange}
                       className="mt-0.5"
                     />
                     <div className="flex flex-col gap-0.5">
@@ -560,7 +595,7 @@ export function ExportDialog({
                       type="radio"
                       name="export-mode"
                       checked={mode === 'png'}
-                      onChange={() => setMode('png')}
+                      value="png" onChange={handleModeChange}
                       className="mt-0.5"
                     />
                     <div className="flex flex-col gap-0.5">

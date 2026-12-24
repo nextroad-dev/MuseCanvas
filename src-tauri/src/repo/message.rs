@@ -25,7 +25,7 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<Message> {
         status: text_enum_col(row, 5)?,
         model_id: row.get(6)?,
         usage: json_col(row, 7)?,
-        error: json_col(row, 8)?,
+        error: json_col::<AppError>(row, 8)?.map(|mut error| { error.message = crate::privacy::redact_diagnostic(&error.message); error }),
         tool_calls: json_col(row, 9)?.unwrap_or_default(),
         blocks: json_col(row, 10)?.unwrap_or_default(),
         sources: json_col(row, 11)?.unwrap_or_default(),
@@ -1209,6 +1209,93 @@ mod b02 {
         assert!(
             cols.iter().any(|c| c == "parent_message_id") && cols.iter().any(|c| c == "variant_id"),
             "RB02 gap: messages 表缺少 parent_message_id / variant_id 字段以支持分支兄弟回复与路径隔离续聊，实际列为 {cols:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod coverage_message_tests {
+    use super::*;
+    use crate::contract::ErrorKind;
+    use crate::repo::{conversation, test_conn};
+
+    #[test]
+    fn favorite_update_error_and_smart_filter_none_branch_are_covered() {
+        let conn = test_conn();
+        let conv = conversation::create(&conn, "favorites").unwrap();
+        let msg = insert(
+            &conn,
+            &conv.id,
+            MessageRole::User,
+            "hi",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER abort_favorite BEFORE UPDATE ON messages
+             BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+        )
+        .unwrap();
+        assert!(set_favorite(&conn, &msg.id, true).is_err());
+        conn.execute_batch("DROP TRIGGER abort_favorite").unwrap();
+        assert!(set_favorite(&conn, &msg.id, true).unwrap().favorite);
+
+        let conn2 = test_conn();
+        // Empty global smart filter list.
+        assert!(smart_filter_list(&conn2, None).unwrap().is_empty());
+
+        // Valid row in the None branch.
+        let saved = smart_filter_save(
+            &conn2,
+            None,
+            "全局筛选",
+            None,
+            &serde_json::json!({"any": ["alpha"]}),
+        )
+        .unwrap();
+        let listed = smart_filter_list(&conn2, None).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, saved.id);
+        assert_eq!(listed[0].filter_ast, serde_json::json!({"any": ["alpha"]}));
+
+        // Malformed JSON falls back to an empty object.
+        conn2
+            .execute(
+                "UPDATE smart_filters SET filter_ast = '{bad' WHERE id = ?1",
+                [&saved.id],
+            )
+            .unwrap();
+        let fallback = smart_filter_list(&conn2, None).unwrap();
+        assert_eq!(fallback[0].filter_ast, serde_json::json!({}));
+
+        // Corrupt non-text column propagates a query/collect error.
+        conn2
+            .execute(
+                "UPDATE smart_filters SET filter_ast = X'ff' WHERE id = ?1",
+                [&saved.id],
+            )
+            .unwrap();
+        assert!(smart_filter_list(&conn2, None).is_err());
+
+        // Name validation bounds.
+        assert_eq!(
+            smart_filter_save(&conn2, None, "   ", None, &serde_json::json!({}))
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        );
+        assert_eq!(
+            smart_filter_save(
+                &conn2,
+                None,
+                &"a".repeat(81),
+                None,
+                &serde_json::json!({})
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::Invalid
         );
     }
 }

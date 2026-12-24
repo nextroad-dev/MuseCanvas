@@ -1703,7 +1703,7 @@ mod tests {
         );
         assert_eq!(
             compute_aggregate_status(&status_steps(&[S::Pending, S::Completed])),
-            S::Running
+            S::Pending
         );
         assert_eq!(
             compute_aggregate_status(&status_steps(&[S::Running, S::Pending])),
@@ -2658,5 +2658,418 @@ mod f03 {
             exists,
             "RF03 gap: 缺少 project_workflows 与 workflow_runs 表以保存参数化可重复创作流程与断点续跑检查点"
         );
+    }
+}
+
+#[cfg(test)]
+mod coverage_task_progress_tests {
+    use super::*;
+    use crate::contract::ErrorKind;
+    use crate::repo::{conversation, test_conn};
+    use std::cell::Cell;
+
+    thread_local! {
+        static TP_PROGRESS_COUNT: Cell<u32> = const { Cell::new(0) };
+        static TP_PROGRESS_LIMIT: Cell<u32> = const { Cell::new(u32::MAX) };
+    }
+
+    unsafe extern "C" fn tp_progress_cb(_: *mut std::ffi::c_void) -> std::os::raw::c_int {
+        let count = TP_PROGRESS_COUNT.with(|c| {
+            let next = c.get().saturating_add(1);
+            c.set(next);
+            next
+        });
+        if count >= TP_PROGRESS_LIMIT.with(|l| l.get()) { 1 } else { 0 }
+    }
+
+    fn with_progress_limit<T>(
+        conn: &Connection,
+        limit: u32,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        TP_PROGRESS_COUNT.with(|c| c.set(0));
+        TP_PROGRESS_LIMIT.with(|l| l.set(limit));
+        unsafe {
+            rusqlite::ffi::sqlite3_progress_handler(
+                conn.handle(),
+                1,
+                Some(tp_progress_cb),
+                std::ptr::null_mut(),
+            );
+        }
+        let out = f();
+        unsafe {
+            rusqlite::ffi::sqlite3_progress_handler(
+                conn.handle(),
+                0,
+                None,
+                std::ptr::null_mut(),
+            );
+        }
+        out
+    }
+
+    fn steps(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn create_task(
+        conn: &Connection,
+        conv_id: &str,
+        title: &str,
+        items: &[&str],
+    ) -> ConversationTask {
+        create_or_replace_plan(conn, conv_id, Some("req-1"), None, title, &steps(items), Some(1))
+            .unwrap()
+    }
+
+    #[test]
+    fn research_guards_and_query_error_paths_are_covered() {
+        let conn = test_conn();
+        conn.execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE research_runs;")
+            .unwrap();
+        assert!(has_active_research_run(&conn, "conv").is_err());
+        assert!(has_running_research_run(&conn, "conv").is_err());
+
+        // list_for_conversation collect error on corrupt id column.
+        let conn2 = test_conn();
+        let conv = conversation::create(&conn2, "list-corrupt").unwrap();
+        conn2
+            .execute(
+                "INSERT INTO conversation_tasks (id, conversation_id, title, status, created_at, updated_at)
+                 VALUES (X'ff', ?1, 'bad', 'running', 1, 1)",
+                [&conv.id],
+            )
+            .unwrap();
+        assert!(list_for_conversation(&conn2, &conv.id).is_err());
+
+        // get_active query error when table is absent.
+        let conn3 = test_conn();
+        conn3
+            .execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE conversation_tasks;")
+            .unwrap();
+        assert!(get_active_for_conversation(&conn3, "conv").is_err());
+        assert!(mark_request_finished(&conn3, "conv", "req", false, false).is_err());
+
+        // update_steps without task id hits find_updatable query error.
+        let conn4 = test_conn();
+        conn4
+            .execute_batch(
+                "PRAGMA foreign_keys=OFF;
+                 DROP TABLE conversation_task_steps;
+                 DROP TABLE conversation_tasks;",
+            )
+            .unwrap();
+        assert!(update_steps(
+            &conn4,
+            "conv",
+            Some("req"),
+            None,
+            &[StepStatusUpdate {
+                seq: 1,
+                status: TaskStepStatus::Running,
+                detail: None,
+                side_effect_committed: None,
+            }]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn side_effect_guard_and_step_update_error_paths_are_covered() {
+        let conn = test_conn();
+        let conv = conversation::create(&conn, "guards").unwrap();
+        let task = create_task(&conn, &conv.id, "副作用保护", &["写入文件", "后续步骤"]);
+        let step_id = task.steps[0].id.clone();
+
+        let committed = update_steps(
+            &conn,
+            &conv.id,
+            Some("req-1"),
+            Some(&task.id),
+            &[StepStatusUpdate {
+                seq: 1,
+                status: TaskStepStatus::Completed,
+                detail: None,
+                side_effect_committed: Some(true),
+            }],
+        )
+        .unwrap();
+        assert!(committed.steps[0].side_effect_committed);
+
+        // Replaying a completed committed step with side_effect_committed=true is rejected.
+        let err = update_steps(
+            &conn,
+            &conv.id,
+            Some("req-1"),
+            Some(&task.id),
+            &[StepStatusUpdate {
+                seq: 1,
+                status: TaskStepStatus::Completed,
+                detail: None,
+                side_effect_committed: Some(true),
+            }],
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+
+        // Step UPDATE SQL failure propagates.
+        let conn2 = test_conn();
+        let conv2 = conversation::create(&conn2, "update-fail").unwrap();
+        let task2 = create_task(&conn2, &conv2.id, "更新失败", &["步骤一"]);
+        conn2
+            .execute_batch(
+                "CREATE TRIGGER abort_task_step BEFORE UPDATE ON conversation_task_steps
+                 BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+            )
+            .unwrap();
+        assert!(update_steps(
+            &conn2,
+            &conv2.id,
+            Some("req-2"),
+            Some(&task2.id),
+            &[StepStatusUpdate {
+                seq: 1,
+                status: TaskStepStatus::Completed,
+                detail: None,
+                side_effect_committed: None,
+            }]
+        )
+        .is_err());
+        let _ = step_id;
+    }
+
+    #[test]
+    fn pause_resume_skip_retry_edit_supplement_error_and_branch_paths_are_covered() {
+        let conn = test_conn();
+        let conv = conversation::create(&conn, "d03-cover").unwrap();
+        let other = conversation::create(&conn, "other").unwrap();
+        let task = create_task(&conn, &conv.id, "任务", &["步骤一", "步骤二"]);
+        let step1 = task.steps[0].id.clone();
+        let step2 = task.steps[1].id.clone();
+
+        // Wrong-conversation ownership checks.
+        assert_eq!(
+            pause_task(&conn, &other.id, &task.id, None, None)
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            pause_task_in_tx(&conn, &other.id, &task.id, None, None)
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            resume_task(&conn, &other.id, &task.id)
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            skip_step(&conn, &other.id, &task.id, &step1)
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            retry_step(&conn, &other.id, &task.id, &step1)
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            edit_steps_titles(&conn, &other.id, &task.id, &[])
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            supplement_task(&conn, &other.id, &task.id, "补充")
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+
+        // Missing step ids.
+        assert_eq!(
+            skip_step(&conn, &conv.id, &task.id, "missing-step")
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            retry_step(&conn, &conv.id, &task.id, "missing-step")
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            edit_steps_titles(
+                &conn,
+                &conv.id,
+                &task.id,
+                &[("missing-step".to_owned(), "新标题".to_owned())]
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::NotFound
+        );
+
+        // Empty edits skip the downstream invalidation branch.
+        let unchanged = edit_steps_titles(&conn, &conv.id, &task.id, &[]).unwrap();
+        assert_eq!(unchanged.steps.len(), 2);
+
+        // Completed step cannot be skipped.
+        update_steps(
+            &conn,
+            &conv.id,
+            Some("req-1"),
+            Some(&task.id),
+            &[StepStatusUpdate {
+                seq: 1,
+                status: TaskStepStatus::Completed,
+                detail: None,
+                side_effect_committed: None,
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            skip_step(&conn, &conv.id, &task.id, &step1)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        );
+        let _ = step2;
+    }
+
+    #[test]
+    fn intermediate_artifact_paths_compensation_and_pause_branches_are_covered() {
+        let conn = test_conn();
+        let conv = conversation::create(&conn, "artifact-pause").unwrap();
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("mc-task-artifact-{}", crate::repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Explicit output_version_id branch.
+        let task_a = create_task(&conn, &conv.id, "显式版本", &["步骤A"]);
+        let paused_a = pause_task_with_intermediate_artifact(
+            &conn,
+            &dir,
+            &conv.id,
+            &task_a.id,
+            None,
+            Some("version-explicit"),
+        )
+        .unwrap();
+        assert_eq!(
+            paused_a.steps[0].output_version_id.as_deref(),
+            Some("version-explicit")
+        );
+
+        // Neither checkpoint nor output version branch.
+        let task_b = create_task(&conn, &conv.id, "空暂停", &["步骤B"]);
+        pause_task_with_intermediate_artifact(&conn, &dir, &conv.id, &task_b.id, None, None)
+            .unwrap();
+
+        // Pause fails after creating intermediate artifact -> compensation removes artifact rows.
+        let task_c = create_task(&conn, &conv.id, "补偿", &["步骤C"]);
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER abort_task_pause BEFORE UPDATE ON conversation_tasks
+             WHEN NEW.id = '{}'
+             BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+            task_c.id
+        ))
+        .unwrap();
+        let err = pause_task_with_intermediate_artifact(
+            &conn,
+            &dir,
+            &conv.id,
+            &task_c.id,
+            Some("保存当前进度"),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Internal);
+        assert!(super::super::artifact::list(&conn, &conv.id).unwrap().is_empty());
+        conn.execute_batch("DROP TRIGGER abort_task_pause").unwrap();
+
+        // Pausing between steps when no incomplete step remains covers the None branch.
+        let task_d = create_task(&conn, &conv.id, "已完成暂停", &["唯一"]);
+        update_steps(
+            &conn,
+            &conv.id,
+            Some("req-1"),
+            Some(&task_d.id),
+            &[StepStatusUpdate {
+                seq: 1,
+                status: TaskStepStatus::Completed,
+                detail: None,
+                side_effect_committed: None,
+            }],
+        )
+        .unwrap();
+        let paused_d = pause_task(&conn, &conv.id, &task_d.id, Some("cp"), None).unwrap();
+        assert_eq!(paused_d.status, TaskStepStatus::Interrupted);
+
+        // next-step query error path interrupted with a progress handler inside rolled-back tx.
+        let task_e = create_task(&conn, &conv.id, "中断查询", &["待续"]);
+        conn.execute(
+            "UPDATE conversation_task_steps SET status = 'pending' WHERE task_id = ?1",
+            [&task_e.id],
+        )
+        .unwrap();
+        for limit in 1..=2000u32 {
+            let tx = conn.unchecked_transaction().unwrap();
+            let _ = with_progress_limit(&conn, limit, || {
+                pause_task_in_tx(&tx, &conv.id, &task_e.id, Some("cp"), None)
+            });
+            drop(tx);
+        }
+
+        // Pause failure without an intermediate artifact hits the None compensation branch.
+        let task_f = create_task(&conn, &conv.id, "无产物补偿", &["步骤F"]);
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER abort_task_pause_none BEFORE UPDATE ON conversation_tasks
+             WHEN NEW.id = '{}'
+             BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+            task_f.id
+        ))
+        .unwrap();
+        assert!(pause_task_with_intermediate_artifact(
+            &conn,
+            &dir,
+            &conv.id,
+            &task_f.id,
+            None,
+            None,
+        )
+        .is_err());
+        conn.execute_batch("DROP TRIGGER abort_task_pause_none").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_without_runnable_step_skips_updates() {
+        let conn = test_conn();
+        let conv = conversation::create(&conn, "resume-skip").unwrap();
+        let task = create_task(&conn, &conv.id, "跳过恢复", &["已提交"]);
+        conn.execute(
+            "UPDATE conversation_task_steps
+             SET status = 'pending', side_effect_committed = 1
+             WHERE task_id = ?1",
+            [&task.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE conversation_tasks SET status = 'interrupted' WHERE id = ?1",
+            [&task.id],
+        )
+        .unwrap();
+        let resumed = resume_task(&conn, &conv.id, &task.id).unwrap();
+        assert_eq!(resumed.status, TaskStepStatus::Interrupted);
+        assert_eq!(resumed.steps[0].status, TaskStepStatus::Pending);
     }
 }

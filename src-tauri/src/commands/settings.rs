@@ -332,6 +332,7 @@ mod tests {
 
     #[tokio::test]
     async fn settings_set_strict_offline_applies_runtime_side_effects_and_cancels_inflight() {
+        let _serial = outbound_test_lock().lock().unwrap();
         let _guard = ResetStrictOffline;
         let state = state();
         crate::runtime::set_strict_offline_active(false);
@@ -369,5 +370,285 @@ mod tests {
         assert!(!crate::artifact_preview::is_strict_offline());
         let conn = lock_db(&state).unwrap();
         assert!(!repo::settings::is_strict_offline(&conn));
+    }
+
+    fn command_state(state: &AppState) -> State<'_, AppState> {
+        assert_eq!(
+            std::mem::size_of::<State<'_, AppState>>(),
+            std::mem::size_of::<&AppState>()
+        );
+        // SAFETY: `tauri::State` is a single-field wrapper around `&T`; tests invoke commands
+        // directly without a Tauri runtime.
+        unsafe { std::mem::transmute::<&AppState, State<'_, AppState>>(state) }
+    }
+
+    #[tokio::test]
+    async fn settings_command_wrappers_cover_preferences_audit_and_shortcuts() {
+        let _serial = outbound_test_lock().lock().unwrap();
+        let _guard = ResetStrictOffline;
+        let state = state();
+        crate::runtime::set_strict_offline_active(false);
+        crate::artifact_preview::set_strict_offline(false);
+
+        assert_eq!(settings_get(command_state(&state), "appearance".into()).unwrap(), None);
+        settings_set(
+            command_state(&state),
+            " appearance ".into(),
+            r#"{"palette":"cool"}"#.into(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            settings_get(command_state(&state), "appearance".into())
+                .unwrap()
+                .as_deref(),
+            Some(r#"{"palette":"cool"}"#)
+        );
+        assert!(settings_get_all(command_state(&state))
+            .unwrap()
+            .contains(&SettingEntry {
+                key: "appearance".into(),
+                value: r#"{"palette":"cool"}"#.into(),
+            }));
+        assert_eq!(
+            settings_set(command_state(&state), " ".into(), "x".into())
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        );
+
+        let prefs = runtime_preferences_get(command_state(&state)).unwrap();
+        assert!(!prefs.strict_offline);
+        let updated = runtime_preferences_update(
+            command_state(&state),
+            RuntimePreferencesPatch {
+                global_instructions: Some("Be concise".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated.global_instructions, "Be concise");
+        assert!(!crate::runtime::is_strict_offline_active());
+
+        let offline = runtime_preferences_update(
+            command_state(&state),
+            RuntimePreferencesPatch {
+                strict_offline: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(offline.strict_offline);
+        assert!(crate::runtime::is_strict_offline_active());
+        assert!(crate::artifact_preview::is_strict_offline());
+
+        let online = strict_offline_set(command_state(&state), false).await.unwrap();
+        assert!(!online.strict_offline);
+        assert!(!crate::runtime::is_strict_offline_active());
+        assert!(!crate::artifact_preview::is_strict_offline());
+
+        // Outbound audit list/clear command wrappers.
+        {
+            let conn = lock_db(&state).unwrap();
+            repo::settings::record_outbound_audit(
+                &conn,
+                "https://audit.example.com/x",
+                "model",
+                42,
+                "allowed",
+                Some("conv-1"),
+                Some("req-1"),
+            )
+            .unwrap();
+        }
+        let audits = outbound_audit_list(command_state(&state), Some(10)).unwrap();
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0].destination, "audit.example.com");
+        assert_eq!(outbound_audit_clear(command_state(&state)).unwrap(), 1);
+        assert!(outbound_audit_list(command_state(&state), None)
+            .unwrap()
+            .is_empty());
+
+        // Shortcut bindings: conflict detection is case-insensitive within the same scope only.
+        assert!(shortcut_bindings_get(command_state(&state)).unwrap().is_empty());
+        let normalized = shortcut_bindings_set(
+            command_state(&state),
+            vec![
+                ShortcutBinding {
+                    command_id: "open".into(),
+                    scope: "global".into(),
+                    chord: "Ctrl+K".into(),
+                    conflict_with: Some("stale".into()),
+                },
+                ShortcutBinding {
+                    command_id: "search".into(),
+                    scope: "global".into(),
+                    chord: "ctrl+k".into(),
+                    conflict_with: None,
+                },
+                ShortcutBinding {
+                    command_id: "editor-open".into(),
+                    scope: "editor".into(),
+                    chord: "Ctrl+K".into(),
+                    conflict_with: Some("stale".into()),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(normalized[0].conflict_with.as_deref(), Some("search"));
+        assert_eq!(normalized[1].conflict_with.as_deref(), Some("open"));
+        assert_eq!(normalized[2].conflict_with, None);
+        assert_eq!(shortcut_bindings_get(command_state(&state)).unwrap(), normalized);
+
+        {
+            let conn = lock_db(&state).unwrap();
+            repo::settings::set(&conn, KEY_SHORTCUT_BINDINGS, "{not-json").unwrap();
+        }
+        assert!(shortcut_bindings_get(command_state(&state)).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn strict_offline_runtime_cancels_codex_logins_disconnects_mcp_and_shared_helpers() {
+        let _serial = outbound_test_lock().lock().unwrap();
+        let _guard = ResetStrictOffline;
+        let state = state();
+        crate::runtime::set_strict_offline_active(false);
+        crate::artifact_preview::set_strict_offline(false);
+
+        let server_id = "mcp-strict-offline-test".to_owned();
+        {
+            let conn = lock_db(&state).unwrap();
+            repo::mcp::save_config(
+                &conn,
+                crate::contract::McpServerConfig {
+                    id: server_id.clone(),
+                    name: "Fixture".into(),
+                    transport: crate::contract::McpTransport::Stdio,
+                    enabled: true,
+                    command: Some("fixture".into()),
+                    args: Vec::new(),
+                    working_directory: None,
+                    environment_variables: Vec::new(),
+                    url: None,
+                    allow_private_network: false,
+                },
+            )
+            .unwrap();
+        }
+        let login_token = tokio_util::sync::CancellationToken::new();
+        state.codex_logins.lock().unwrap().insert(
+            "login-1".into(),
+            crate::auth::codex::PendingLogin {
+                login_id: "login-1".into(),
+                provider_id: None,
+                state_param: "state".into(),
+                code_verifier: "verifier".into(),
+                redirect_uri: "http://localhost/callback".into(),
+                status: crate::contract::CodexAuthState::Pending,
+                provider: None,
+                error: None,
+                cancel: login_token.clone(),
+                config: crate::auth::codex::CodexOAuthConfig::default(),
+            },
+        );
+
+        apply_strict_offline_runtime(&state, true).await;
+        assert!(crate::runtime::is_strict_offline_active());
+        assert!(crate::artifact_preview::is_strict_offline());
+        assert!(login_token.is_cancelled());
+        assert!(state.codex_logins.lock().unwrap().is_empty());
+        assert!(!state.mcp.is_connected(&server_id).unwrap());
+
+        // Strict offline blocks shared outbound gate and writes a sanitized audit row.
+        let err = ensure_outbound_allowed_shared(
+            Some(&state.db),
+            "https://secret.example.com/path?token=1",
+            "model",
+            Some("conv-a"),
+            Some("req-a"),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Network);
+        let audits = {
+            let conn = lock_db(&state).unwrap();
+            repo::settings::list_outbound_audit(&conn, Some(10)).unwrap()
+        };
+        assert!(audits.iter().any(|a| {
+            a.outcome == "blocked_offline"
+                && a.destination == "secret.example.com"
+                && a.conversation_id.as_deref() == Some("conv-a")
+                && a.request_id.as_deref() == Some("req-a")
+        }));
+
+        record_outbound_audit_shared(
+            Some(&state.db),
+            "https://api.example.com:8443/path",
+            "model",
+            12,
+            "allowed",
+            None,
+            None,
+        );
+        let audits = outbound_audit_list(command_state(&state), Some(10)).unwrap();
+        assert!(audits
+            .iter()
+            .any(|a| a.destination == "api.example.com:8443" && a.bytes == 12));
+
+        // A thread without a thread-local DB exercises the global slot fallback and no-DB gate.
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                assert!(registered_outbound_db().is_none());
+                crate::runtime::set_strict_offline_active(false);
+                ensure_outbound_allowed_shared(
+                    None,
+                    "https://offline.example.com",
+                    "model",
+                    None,
+                    None,
+                )
+                .unwrap();
+                crate::runtime::set_strict_offline_active(true);
+                let err = ensure_outbound_allowed_shared(
+                    None,
+                    "https://offline.example.com",
+                    "model",
+                    None,
+                    None,
+                )
+                .unwrap_err();
+                assert_eq!(err.kind, ErrorKind::Network);
+                record_outbound_audit_shared(
+                    None,
+                    "https://ignored.example.com",
+                    "model",
+                    0,
+                    "allowed",
+                    None,
+                    None,
+                );
+                crate::runtime::set_strict_offline_active(false);
+            });
+        });
+
+        // Poisoned DB lock surfaces as internal error in the shared outbound gate.
+        let poisoned = self::state();
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                let _guard = poisoned.db.lock().unwrap();
+                panic!("poison db lock");
+            });
+            let _ = handle.join();
+        });
+        let err = ensure_outbound_allowed_shared(Some(&poisoned.db), "https://x.test", "model", None, None)
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Internal);
+        assert!(err.message.contains("database lock poisoned"));
+        record_outbound_audit_shared(Some(&poisoned.db), "https://x.test", "model", 0, "allowed", None, None);
+
+        apply_strict_offline_runtime(&state, false).await;
+        assert!(!crate::runtime::is_strict_offline_active());
     }
 }

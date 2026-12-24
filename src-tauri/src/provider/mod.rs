@@ -28,6 +28,11 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use tokio_util::sync::CancellationToken;
 
+/// Provider requests stop if no body data arrives for two minutes or a response
+/// takes more than fifteen minutes. These limits also cover reasoning-only turns.
+pub const STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+pub const STREAM_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
 /// Allowed raster image MIME types for outbound multimodal payloads.
 pub const ALLOWED_IMAGE_MIMES: &[&str] = &["image/png", "image/jpeg", "image/webp"];
 

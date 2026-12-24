@@ -11,6 +11,7 @@ import chartAllKindsRaw from '../../src-tauri/tests/fixtures/artifact/chart_all_
 import mockSvgInfographic from '../../src-tauri/tests/fixtures/artifact/architecture_infographic.svg?raw'
 import type { Api } from './backend'
 import { createWorkspace082Mock } from './mock-workspace-082'
+import { createWebAppMock } from './mock-webapp'
 import type {
   ActiveArtifactContext,
   AgentToolInfo,
@@ -468,7 +469,7 @@ export function createMockApi(): Api {
     readArtifactDoc: (artifactId) => artifacts.get(artifactId),
     commitArtifactVersion: (artifactId, content, title, summary) => {
       const existing = artifacts.get(artifactId)
-      if (!existing) return null
+      if (!existing || existing.type === 'webapp') return null
       return updateArtifactSync(artifactId, content, title ?? existing.title, 'user', summary ?? '更新作品', null, null)
     },
     isStrictOffline: () => Boolean(runtimePrefs.strictOffline),
@@ -486,7 +487,14 @@ export function createMockApi(): Api {
     },
   })
   const { __ephemeralBridge: ephemeralBridge, ...workspace082Mock } = workspace082MockWithBridge
-  const mock: Omit<Api, keyof typeof extendedMock | keyof typeof workspace082Mock | 'memoryList' | 'memoryCreate' | 'memoryUpdate' | 'memoryDelete' | 'memoryClearAll' | 'memoryProposalList' | 'memoryProposalConfirm' | 'memoryProposalReject' | 'taskProgressList' | 'taskProgressCancel' | 'taskProgressPrepareResume' | 'taskProgressDismiss' | 'attachmentListConversation' | 'attachmentRevokeConversation' | 'attachmentPickFiles' | 'computePlatformStatus' | 'strictOfflineSet' | 'outboundAuditList' | 'outboundAuditClear' | 'artifactSetVersionMeta' | 'artifactBranch' | 'artifactCompareMulti' | 'artifactPreviewMeasure' | 'artifactExportPreview' | 'artifactExportZip'> = {
+  const webappMock = createWebAppMock({
+    hasConversation: (conversationId) => Boolean(findConv(conversationId)),
+    read: (artifactId, versionId) => versionId ? artifactVersions.get(versionId) : artifacts.get(artifactId),
+    create: (conversationId, title, content) => createArtifactSync(conversationId, 'webapp', title, content, null, 'user', null, '导入网页产物'),
+    update: (artifactId, title, content) => updateArtifactSync(artifactId, content, title, 'user', '重新导入网页产物', null, null),
+    isStrictOffline: () => Boolean(runtimePrefs.strictOffline),
+  })
+  const mock: Omit<Api, keyof typeof extendedMock | keyof typeof workspace082Mock | keyof typeof webappMock | 'memoryList' | 'memoryCreate' | 'memoryUpdate' | 'memoryDelete' | 'memoryClearAll' | 'memoryProposalList' | 'memoryProposalConfirm' | 'memoryProposalReject' | 'taskProgressList' | 'taskProgressCancel' | 'taskProgressPrepareResume' | 'taskProgressDismiss' | 'attachmentListConversation' | 'attachmentRevokeConversation' | 'attachmentPickFiles' | 'computePlatformStatus' | 'strictOfflineSet' | 'outboundAuditList' | 'outboundAuditClear' | 'artifactSetVersionMeta' | 'artifactBranch' | 'artifactCompareMulti' | 'artifactPreviewMeasure' | 'artifactExportPreview' | 'artifactExportZip'> = {
     smartSettings: async (session, value) => {
       if (value != null) {
         if (!session) learning = value
@@ -683,6 +691,7 @@ export function createMockApi(): Api {
     },
     artifactCreate: (conversationId, artifactType: ArtifactType, title, content, language) => {
       if (!findConv(conversationId)) return fail(err('notFound', '会话不存在'))
+      if (artifactType === 'webapp') return fail(err('invalid', '网页产物只能通过目录预检和确认导入创建'))
       if (artifactType === 'chart') {
         const parsed = parseChartSpec(content)
         if (!parsed.ok) return fail(err('invalid', parsed.error))
@@ -695,6 +704,7 @@ export function createMockApi(): Api {
     artifactUpdate: (artifactId, baseVersionId, content, title, changeSummary) => {
       const current = artifacts.get(artifactId)
       if (!current) return fail(err('notFound', '作品不存在'))
+      if (current.type === 'webapp') return fail(err('invalid', '产物文件·只读，请重新导入以创建新版本'))
       if (current.versionId !== baseVersionId) return fail(err('invalid', '作品已更改，请重新加载'))
       if (current.type === 'chart') {
         const parsed = parseChartSpec(content)
@@ -1863,7 +1873,7 @@ export function createMockApi(): Api {
     const convArtifacts = [...artifacts.values()].filter((a) => a.conversationId === conversationId)
 
     if (canUpdate && /柱状图/.test(prompt)) {
-      const target = (activeArtifact ? convArtifacts.find((a) => a.id === activeArtifact.artifactId) : null)
+      const target = (activeArtifact ? convArtifacts.find((a) => a.id === activeArtifact.artifactId && a.type !== 'webapp') : null)
         ?? convArtifacts.find((a) => a.type === 'composition')
       if (target) {
         return {
@@ -2107,6 +2117,7 @@ export function createMockApi(): Api {
     ): Promise<ArtifactDiff> {
       const fromDoc = await mock.artifactRead(artifactId, fromVersionId)
       const toDoc = await mock.artifactRead(artifactId, toVersionId)
+      if (fromDoc.type === 'webapp' || toDoc.type === 'webapp') throw err('invalid', '网页产物不支持全文差异编辑，请浏览对应版本的只读文件')
       const fromLines = fromDoc.content.split(/\r?\n/)
       const toLines = toDoc.content.split(/\r?\n/)
       const maxLen = Math.max(fromLines.length, toLines.length)
@@ -2245,6 +2256,7 @@ export function createMockApi(): Api {
       return later(updated)
     },
     async artifactExport(input: ArtifactExportInput): Promise<ArtifactExportResult> {
+      if (artifacts.get(input.artifactId)?.type === 'webapp') throw err('invalid', '网页产物请使用可运行站点 ZIP 导出入口')
       return later({
         path: input.targetPath,
         bytesWritten: 0,
@@ -3255,6 +3267,7 @@ export function createMockApi(): Api {
     ...mock,
     ...extendedMock,
     ...workspace082Mock,
+    ...webappMock,
     memoryList: async () => [...mockMemories],
     memoryCreate: async (input: UserMemoryInput, sourceConversationId?: string | null) => {
       const nowMs = Date.now()
@@ -3386,6 +3399,7 @@ export function createMockApi(): Api {
       if (!base || base.id !== artifactId || base.conversationId !== conversationId) {
         return fail(err('notFound', '源版本不存在'))
       }
+      if (base.type === 'webapp' && content !== base.content) return fail(err('invalid', '产物文件·只读，请重新导入以修改文件树'))
       const hist = artifactHistory.get(artifactId) ?? []
       const nextNum = hist.length + 1
       const versionId = id()
@@ -3462,6 +3476,7 @@ export function createMockApi(): Api {
     artifactExportPreview: (_conversationId, artifactId, mode: ArtifactExportMode, versionId = null, pageBreaks = null, knownLocalPaths = null, pdfHtml: string | null = null): Promise<ArtifactExportPreview> => {
       const doc = (versionId ? artifactVersions.get(versionId) : null) ?? artifacts.get(artifactId)
       if (!doc) return fail(err('notFound', '作品版本不存在'))
+      if (doc.type === 'webapp') return fail(err('invalid', '网页产物请使用可运行站点 ZIP 导出入口'))
       if (mode === 'pdf' && !pdfHtml?.trim()) {
         return fail(err('invalid', 'PDF 导出预览缺少打印页面内容（pdfHtml），无法签发绑定打印载荷的预览摘要'))
       }
@@ -3515,6 +3530,7 @@ export function createMockApi(): Api {
     artifactExportZip: (_conversationId, artifactId, targetPath, versionId = null): Promise<OfflineZipManifest> => {
       const doc = (versionId ? artifactVersions.get(versionId) : null) ?? artifacts.get(artifactId)
       if (!doc) return fail(err('notFound', '作品版本不存在'))
+      if (doc.type === 'webapp') return fail(err('invalid', '网页产物请使用可运行站点 ZIP 导出入口'))
       return later({
         writtenPath: targetPath,
         entries: [{ relativePath: 'index.html', sha256: doc.sha256, bytes: doc.content.length, sourceRef: null }],

@@ -86,7 +86,9 @@ export function ArtifactTypeGlyph({
   className?: string
 }) {
   const Icon =
-    type === 'markdown'
+    type === 'webapp'
+      ? GlobeIcon
+      : type === 'markdown'
       ? FileTextIcon
       : type === 'code' || type === 'html'
         ? CodeIcon

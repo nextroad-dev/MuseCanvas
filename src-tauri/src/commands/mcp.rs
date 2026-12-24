@@ -53,6 +53,7 @@ pub async fn mcp_server_save(
 }
 
 async fn save(state: &AppState, input: McpServerInput) -> AppResult<McpServerInfo> {
+    let _admission = crate::backup::maintenance::begin_operation(&state.db)?;
     let previous = {
         let conn = lock_db(state)?;
         repo::mcp::list(&conn)?
@@ -117,6 +118,7 @@ pub async fn mcp_server_remove(state: State<'_, AppState>, server_id: String) ->
 }
 
 async fn remove(state: &AppState, server_id: &str) -> AppResult<()> {
+    let _admission = crate::backup::maintenance::begin_operation(&state.db)?;
     let config = {
         let conn = lock_db(state)?;
         repo::mcp::list(&conn)?
@@ -171,6 +173,7 @@ pub async fn mcp_server_connect(
 }
 
 async fn connect(state: &AppState, server_id: &str) -> AppResult<McpServerInfo> {
+    let _admission = crate::backup::maintenance::begin_operation(&state.db)?;
     crate::commands::settings::register_outbound_db(&state.db);
     let config = {
         let conn = lock_db(state)?;
@@ -275,6 +278,7 @@ async fn set_credential(
     name: &str,
     secret: &str,
 ) -> AppResult<()> {
+    let _admission = crate::backup::maintenance::begin_operation(&state.db)?;
     let config = get_config(state, server_id)?;
     if !credential_names(&config)
         .iter()
@@ -304,6 +308,7 @@ pub async fn mcp_server_clear_credential(
 }
 
 async fn clear_credential(state: &AppState, server_id: &str, name: &str) -> AppResult<()> {
+    let _admission = crate::backup::maintenance::begin_operation(&state.db)?;
     let config = get_config(state, server_id)?;
     if !credential_names(&config)
         .iter()
@@ -410,6 +415,34 @@ mod tests {
             url: None,
             allow_private_network: false,
         }
+    }
+
+    #[tokio::test]
+    async fn maintenance_rejects_server_and_credential_mutations_before_side_effects() {
+        let (state, credentials) = state();
+        let info = save(&state, input()).await.unwrap();
+        set_credential(&state, &info.config.id, "FIXTURE_TOKEN", "maintenance-original-secret")
+            .await.unwrap();
+        let maintenance = crate::backup::maintenance::begin_maintenance(&state.db).unwrap();
+        let mut updated = input();
+        updated.id = Some(info.config.id.clone());
+        updated.name = "must-not-save".into();
+        let errors = [
+            save(&state, updated).await.unwrap_err(),
+            remove(&state, &info.config.id).await.unwrap_err(),
+            set_credential(&state, &info.config.id, "FIXTURE_TOKEN", "must-not-store")
+                .await.unwrap_err(),
+            clear_credential(&state, &info.config.id, "FIXTURE_TOKEN").await.unwrap_err(),
+        ];
+        assert!(errors.iter().all(|error| error.message.contains("维护")));
+        let listed = list(&state).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].config.name, info.config.name);
+        assert_eq!(credentials.get(&credential_id(&info.config.id, "FIXTURE_TOKEN"))
+            .unwrap().as_deref(), Some("maintenance-original-secret"));
+        drop(maintenance);
+        clear_credential(&state, &info.config.id, "FIXTURE_TOKEN").await.unwrap();
+        assert!(credentials.get(&credential_id(&info.config.id, "FIXTURE_TOKEN")).unwrap().is_none());
     }
 
     #[tokio::test]
@@ -556,12 +589,19 @@ mod tests {
         let err = connect(&state, &info.config.id).await.unwrap_err();
         assert!(err.message.contains("离线"), "got: {}", err.message);
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // Keep another unrelated inflight entry so the assertion's filter visits keys.
+        state
+            .inflight
+            .lock()
+            .unwrap()
+            .insert("unrelated".into(), CancellationToken::new());
         assert!(state
             .inflight
             .lock()
             .unwrap()
             .keys()
             .all(|k| !k.starts_with("mcp-connect:")));
+        state.inflight.lock().unwrap().remove("unrelated");
         {
             let conn = lock_db(&state).unwrap();
             let logs = repo::settings::list_outbound_audit(&conn, Some(10)).unwrap();
@@ -571,6 +611,11 @@ mod tests {
             assert_eq!(row.bytes, 0);
             repo::settings::set_strict_offline(&conn, false).unwrap();
         }
+
+        // 1b. Allowed outbound connect reaches the loopback server and surfaces its HTTP 500.
+        let server_err = connect(&state, &info.config.id).await.unwrap_err();
+        assert!(!server_err.message.is_empty());
+        assert!(hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
 
         // 2. In-flight connect registers in state.inflight; cancelling aborts and audits cancelled.
         let hang_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -628,5 +673,398 @@ mod tests {
         }
         server.abort();
         hang_server.abort();
+    }
+}
+
+#[cfg(test)]
+mod coverage_gaps {
+    use super::*;
+    use crate::contract::{CredentialStore, ErrorKind, InMemoryCredentialStore, McpToolInfo};
+    use crate::repo;
+    use crate::AppState;
+    use futures_util::Future;
+    use rmcp::model::{
+        CallToolRequestParams, CallToolResult, ContentBlock, ErrorData, ListToolsResult,
+        PaginatedRequestParams, ServerCapabilities, ServerInfo, Tool,
+    };
+    use rmcp::service::{RequestContext, RoleServer};
+    use rmcp::transport::streamable_http_server::{
+        session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
+    };
+    use rmcp::ServerHandler;
+    use serde_json::json;
+    use std::sync::Arc;
+    use tauri::State;
+
+    fn state_ref(state: &AppState) -> State<'_, AppState> {
+        assert_eq!(
+            std::mem::size_of::<State<'_, AppState>>(),
+            std::mem::size_of::<&AppState>()
+        );
+        unsafe { std::mem::transmute::<&AppState, State<'_, AppState>>(state) }
+    }
+
+    fn state() -> (AppState, Arc<InMemoryCredentialStore>) {
+        let creds = Arc::new(InMemoryCredentialStore::new());
+        (
+            AppState::new(repo::test_conn(), creds.clone()),
+            creds,
+        )
+    }
+
+    fn stdio_input(command: &str) -> McpServerInput {
+        McpServerInput {
+            id: None,
+            name: "Fixture".into(),
+            transport: McpTransport::Stdio,
+            enabled: true,
+            command: Some(command.into()),
+            args: Vec::new(),
+            working_directory: None,
+            environment_variables: vec!["TOKEN".into()],
+            url: None,
+            allow_private_network: false,
+        }
+    }
+
+    fn http_input(url: &str) -> McpServerInput {
+        McpServerInput {
+            id: None,
+            name: "HTTP fixture".into(),
+            transport: McpTransport::StreamableHttp,
+            enabled: true,
+            command: None,
+            args: Vec::new(),
+            working_directory: None,
+            environment_variables: Vec::new(),
+            url: Some(url.into()),
+            allow_private_network: true,
+        }
+    }
+
+    struct FailingCredentialStore;
+
+    impl CredentialStore for FailingCredentialStore {
+        fn set(&self, _provider_id: &str, _secret: &str) -> crate::contract::AppResult<()> {
+            Ok(())
+        }
+        fn get(&self, _provider_id: &str) -> crate::contract::AppResult<Option<String>> {
+            Err(crate::contract::AppError::internal("credential read failed"))
+        }
+        fn delete(&self, _provider_id: &str) -> crate::contract::AppResult<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Clone)]
+    struct FixtureServer {
+        tools_enabled: bool,
+        status_message: Option<String>,
+    }
+
+    impl ServerHandler for FixtureServer {
+        fn get_info(&self) -> ServerInfo {
+            let capabilities = if self.tools_enabled {
+                ServerCapabilities::builder().enable_tools().build()
+            } else {
+                ServerCapabilities::default()
+            };
+            ServerInfo::new(capabilities)
+        }
+
+        fn list_tools(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
+            std::future::ready(Ok(ListToolsResult::with_all_items(vec![Tool::new(
+                "echo",
+                "echo fixture",
+                json!({"type":"object","properties":{"text":{"type":"string"}}})
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+            )])))
+        }
+
+        fn call_tool(
+            &self,
+            request: CallToolRequestParams,
+            _context: RequestContext<RoleServer>,
+        ) -> impl Future<Output = Result<CallToolResult, ErrorData>> + Send + '_ {
+            let _ = self.status_message.clone();
+            async move {
+                Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+                    "echo:{}",
+                    request.name
+                ))]))
+            }
+        }
+    }
+
+    async fn start_server(tools_enabled: bool) -> (String, CancellationToken, tokio::task::JoinHandle<()>) {
+        let shutdown = CancellationToken::new();
+        let service_shutdown = shutdown.child_token();
+        let fixture = FixtureServer {
+            tools_enabled,
+            status_message: None,
+        };
+        let service: StreamableHttpService<FixtureServer, LocalSessionManager> =
+            StreamableHttpService::new(
+                move || Ok(fixture.clone()),
+                Default::default(),
+                StreamableHttpServerConfig::default()
+                    .with_sse_keep_alive(None)
+                    .with_cancellation_token(service_shutdown),
+            );
+        let app = axum::Router::new().nest_service("/mcp", service);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task_shutdown = shutdown.clone();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(task_shutdown.cancelled_owned())
+                .await;
+        });
+        (format!("http://{addr}/mcp"), shutdown, task)
+    }
+
+    #[tokio::test]
+    async fn save_validation_credential_edges_and_wrappers() {
+        let (state, creds) = state();
+
+        // Unknown id on save -> NotFound.
+        let mut missing = stdio_input("/bin/true");
+        missing.id = Some("missing".into());
+        assert_eq!(save(&state, missing).await.unwrap_err().kind, ErrorKind::NotFound);
+
+        // Whitespace working_directory / url are normalized to None; changed config disconnects.
+        let mut input = stdio_input("/bin/true");
+        input.working_directory = Some("   ".into());
+        let saved = mcp_server_save(state_ref(&state), input.clone()).await.unwrap();
+        assert_eq!(saved.config.working_directory, None);
+        assert_eq!(saved.status_message.as_deref(), Some("Disconnected; servers are only started after an explicit user action"));
+        assert_eq!(mcp_server_list(state_ref(&state)).unwrap().len(), 1);
+
+        // Disabled server status message.
+        let mut disabled = input.clone();
+        disabled.id = Some(saved.config.id.clone());
+        disabled.enabled = false;
+        let disabled_info = save(&state, disabled).await.unwrap();
+        assert_eq!(disabled_info.status_message.as_deref(), Some("Server is disabled; it will not be started"));
+
+        // Changing stdio env vars deletes removed credential.
+        set_credential(&state, &saved.config.id, "TOKEN", "secret")
+            .await
+            .unwrap();
+        let mut changed = input.clone();
+        changed.id = Some(saved.config.id.clone());
+        changed.environment_variables = vec!["OTHER".into()];
+        save(&state, changed).await.unwrap();
+        assert!(creds.get(&credential_id(&saved.config.id, "TOKEN")).unwrap().is_none());
+
+        // Secret validation errors.
+        let mut http = http_input("http://127.0.0.1:9/mcp");
+        http.id = Some(saved.config.id.clone());
+        // Switching the existing server from stdio to HTTP validates the new config and disconnects.
+        let http_saved = save(&state, http.clone()).await.unwrap();
+        assert_eq!(http_saved.config.transport, McpTransport::StreamableHttp);
+        let http_id = http_saved.config.id.clone();
+        assert!(set_credential(&state, &http_id, "wrong", "x").await.unwrap_err().message.contains("not allowed"));
+        assert!(set_credential(&state, &http_id, MCP_HTTP_CREDENTIAL_NAME, "   ")
+            .await
+            .unwrap_err()
+            .message
+            .contains("between 1 and 16384"));
+        let too_long = "x".repeat(16_385);
+        assert!(set_credential(&state, &http_id, MCP_HTTP_CREDENTIAL_NAME, &too_long)
+            .await
+            .unwrap_err()
+            .message
+            .contains("between 1 and 16384"));
+        assert!(clear_credential(&state, &http_id, "wrong").await.unwrap_err().message.contains("not allowed"));
+        assert!(clear_credential(&state, &http_id, MCP_HTTP_CREDENTIAL_NAME).await.is_ok());
+        mcp_server_set_credential(
+            state_ref(&state),
+            http_id.clone(),
+            MCP_HTTP_CREDENTIAL_NAME.to_string(),
+            "token".into(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            mcp_server_list(state_ref(&state))
+                .unwrap()
+                .into_iter()
+                .find(|i| i.config.id == http_id)
+                .unwrap()
+                .configured_credentials,
+            vec![MCP_HTTP_CREDENTIAL_NAME.to_string()]
+        );
+        mcp_server_clear_credential(
+            state_ref(&state),
+            http_id.clone(),
+            MCP_HTTP_CREDENTIAL_NAME.to_string(),
+        )
+        .await
+        .unwrap();
+        assert!(creds
+            .get(&credential_id(&http_id, MCP_HTTP_CREDENTIAL_NAME))
+            .unwrap()
+            .is_none());
+
+        // Missing records for remove/disconnect/connect/get_config.
+        assert_eq!(remove(&state, "missing").await.unwrap_err().kind, ErrorKind::NotFound);
+        assert_eq!(disconnect(&state, "missing").await.unwrap_err().kind, ErrorKind::NotFound);
+        assert_eq!(connect(&state, "missing").await.unwrap_err().kind, ErrorKind::NotFound);
+        assert_eq!(get_config(&state, "missing").unwrap_err().kind, ErrorKind::NotFound);
+        assert_eq!(
+            set_credential(&state, "missing", "TOKEN", "x").await.unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            clear_credential(&state, "missing", "TOKEN").await.unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+
+        // Stdio connect fails cleanly with destination fallback to server name.
+        let mut stdio = stdio_input("/definitely/missing/mcp-bin");
+        stdio.environment_variables = Vec::new();
+        let stdio_saved = save(&state, stdio).await.unwrap();
+        let err = connect(&state, &stdio_saved.config.id).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotFound);
+
+        // Credential store read failure propagates through list/server_info.
+        let mut failing_state = AppState::new(
+            repo::test_conn(),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        failing_state.creds = Arc::new(FailingCredentialStore);
+        failing_state.creds.set("noop", "secret").unwrap();
+        failing_state.creds.delete("noop").unwrap();
+        {
+            let conn = lock_db(&failing_state).unwrap();
+            repo::mcp::save_config(
+                &conn,
+                McpServerConfig {
+                    id: "failing-server".into(),
+                    name: "Failing".into(),
+                    transport: McpTransport::Stdio,
+                    enabled: true,
+                    command: Some("/bin/true".into()),
+                    args: Vec::new(),
+                    working_directory: None,
+                    environment_variables: vec!["TOKEN".into()],
+                    url: None,
+                    allow_private_network: false,
+                },
+            )
+            .unwrap();
+        }
+        assert!(list(&failing_state)
+            .unwrap_err()
+            .message
+            .contains("credential read failed"));
+
+        // Wrapper remove/clear/list.
+        mcp_server_remove(state_ref(&state), http_id.clone()).await.unwrap();
+        assert!(get_config(&state, &http_id).is_err());
+    }
+
+    #[tokio::test]
+    async fn connect_disconnect_and_list_against_real_loopback_mcp_server() {
+        let (state, _) = state();
+        let (url, shutdown, task) = start_server(true).await;
+        let mut input = http_input(&url);
+        input.url = Some(format!("  {url}  "));
+        let saved = mcp_server_save(state_ref(&state), input).await.unwrap();
+        assert_eq!(saved.config.url.as_deref(), Some(url.as_str()));
+        assert!(!saved.connected);
+
+        // Connect via wrapper: discovery metadata persisted and returned.
+        let info = mcp_server_connect(state_ref(&state), saved.config.id.clone())
+            .await
+            .unwrap();
+        assert!(info.connected);
+        assert_eq!(info.tools.len(), 1);
+        assert_eq!(info.tools[0].name, "echo");
+        assert!(info.protocol_version.is_some());
+        assert!(state.inflight.lock().unwrap().is_empty());
+
+        // Listed info includes persisted discovery while connected.
+        let listed = mcp_server_list(state_ref(&state)).unwrap();
+        assert!(listed[0].connected);
+        assert_eq!(listed[0].tools.len(), 1);
+
+        // Call the registered tool so the fixture server's call_tool handler runs.
+        let registry_name = info.tools[0].registry_name.clone().unwrap();
+        let tool = state.tools.resolve_model_tool_name(&registry_name).unwrap();
+        let output = tool
+            .execute(
+                crate::tools::ToolContext {
+                    conversation_id: "conv".into(),
+                    assistant_message_id: "msg".into(),
+                    request_id: "req".into(),
+                    call_id: "call".into(),
+                },
+                json!({"text": "hi"}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(output.content.contains("echo:echo"));
+
+        // server_info_with_discovery connected branch with explicit status message.
+        let record = repo::mcp::list(&*lock_db(&state).unwrap())
+            .unwrap()
+            .into_iter()
+            .find(|r| r.config.id == saved.config.id)
+            .unwrap();
+        let with_discovery = server_info_with_discovery(
+            &state,
+            record.clone(),
+            Some(McpDiscovery {
+                tools: vec![McpToolInfo {
+                    name: "echo".into(),
+                    registry_name: Some("mcp.echo".into()),
+                    title: None,
+                    description: "d".into(),
+                    input_schema: json!({"type":"object"}),
+                    supported: true,
+                    unsupported_reason: None,
+                }],
+                protocol_version: Some("v-test".into()),
+                status_message: Some("custom status".into()),
+            }),
+        )
+        .unwrap();
+        assert_eq!(with_discovery.status_message.as_deref(), Some("custom status"));
+        assert_eq!(with_discovery.protocol_version.as_deref(), Some("v-test"));
+
+        // Disconnect via wrapper.
+        let disconnected = mcp_server_disconnect(state_ref(&state), saved.config.id.clone())
+            .await
+            .unwrap();
+        assert!(!disconnected.connected);
+        assert_eq!(
+            disconnected.status_message.as_deref(),
+            Some("Disconnected; servers are only started after an explicit user action")
+        );
+
+        // Connect a server that advertises no tools: status message from discovery.
+        let (no_tool_url, shutdown2, task2) = start_server(false).await;
+        let no_tool_saved = save(&state, http_input(&no_tool_url)).await.unwrap();
+        let no_tool_info = connect(&state, &no_tool_saved.config.id).await.unwrap();
+        assert!(no_tool_info.tools.is_empty());
+        assert!(no_tool_info
+            .status_message
+            .as_deref()
+            .unwrap()
+            .contains("did not advertise"));
+
+        shutdown.cancel();
+        shutdown2.cancel();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), task).await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), task2).await;
     }
 }

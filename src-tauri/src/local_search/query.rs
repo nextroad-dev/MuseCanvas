@@ -947,3 +947,426 @@ mod inline_tests {
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 }
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use crate::contract::{
+        ArtifactType, LocalSearchQuery, MessageRole, MessageStatus, SearchEntityKind,
+        SearchScope,
+    };
+    use crate::local_search::index::{ensure_index, upsert_artifact, upsert_message};
+    use crate::repo::{artifact, conversation, message, test_conn};
+    use std::path::PathBuf;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("tmp")
+            .join(format!("musecanvas-query-cov-{label}-{}", crate::repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn query_base(query: &str, scope: SearchScope) -> LocalSearchQuery {
+        LocalSearchQuery {
+            query: query.to_owned(),
+            scope,
+            project_id: None,
+            conversation_id: None,
+            entity_kind: SearchEntityKind::All,
+            artifact_type: None,
+            include_historical_versions: false,
+            from_ms: None,
+            to_ms: None,
+            limit: Some(10),
+            offset: Some(0),
+            search_id: None,
+        }
+    }
+
+    #[test]
+    fn search_scope_validation_conversation_time_filters_and_empty_pagination() {
+        let data_dir = temp_dir("scope-empty");
+        let conn = test_conn();
+        let conv = conversation::create(&conn, "对话范围").unwrap();
+        for body in ["first empty query body", "second empty query body"] {
+            let m = message::insert(
+                &conn,
+                &conv.id,
+                MessageRole::User,
+                body,
+                MessageStatus::Done,
+                None,
+            )
+            .unwrap();
+            upsert_message(&conn, &m.id).unwrap();
+        }
+        let cancel = CancellationToken::new();
+
+        // Invalid project scope fails before query execution.
+        for pid in [None, Some(String::new()), Some("   ".to_owned())] {
+            let mut q = query_base("", SearchScope::Project);
+            q.project_id = pid;
+            let err = search(&conn, &data_dir, &q, &cancel).unwrap_err();
+            assert_eq!(err.kind, crate::contract::ErrorKind::Invalid);
+            assert!(err.message.contains("projectId is required"));
+        }
+        // Invalid conversation scope fails before query execution.
+        for cid in [None, Some(String::new()), Some("\t".to_owned())] {
+            let mut q = query_base("", SearchScope::Conversation);
+            q.conversation_id = cid;
+            let err = search(&conn, &data_dir, &q, &cancel).unwrap_err();
+            assert_eq!(err.kind, crate::contract::ErrorKind::Invalid);
+            assert!(err.message.contains("conversationId is required"));
+        }
+
+        // Valid conversation scope with time bounds and limit=1 exercises filter builders and has_more.
+        let mut q = query_base("", SearchScope::Conversation);
+        q.conversation_id = Some(conv.id.clone());
+        q.from_ms = Some(0);
+        q.to_ms = Some(i64::MAX);
+        q.limit = Some(1);
+        let res = search(&conn, &data_dir, &q, &cancel).unwrap();
+        assert_eq!(res.hits.len(), 1);
+        assert_eq!(res.total_approx, 2);
+        assert!(res.has_more);
+        assert!(!res.cancelled);
+
+        // Corrupt artifact_type makes the empty-query row mapper fail.
+        conn.execute(
+            "UPDATE search_index_entries SET artifact_type = 'bogusType'
+             WHERE entity_kind = 'message'",
+            [],
+        )
+        .unwrap();
+        let err = search(&conn, &data_dir, &q, &cancel).unwrap_err();
+        assert_eq!(err.kind, crate::contract::ErrorKind::Internal);
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn search_surfaces_non_cancelled_rebuild_errors() {
+        let data_dir = temp_dir("rebuild-err");
+        let conn = test_conn();
+        let conv = conversation::create(&conn, "错误会话").unwrap();
+        let m = message::insert(
+            &conn,
+            &conv.id,
+            MessageRole::User,
+            "trigger rebuild error",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_index_insert BEFORE INSERT ON search_index_entries
+             BEGIN
+               SELECT RAISE(ABORT, 'index insert blocked');
+             END;",
+        )
+        .unwrap();
+        let err = search(
+            &conn,
+            &data_dir,
+            &query_base("trigger", SearchScope::All),
+            &CancellationToken::new(),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("index insert blocked"));
+        // Keep the message referenced so it isn't optimized away by future edits.
+        assert!(!m.id.is_empty());
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn fts_verify_candidate_cap_and_corrupt_type_error() {
+        let data_dir = temp_dir("verify-cap");
+        let conn = test_conn();
+        ensure_index(&conn).unwrap();
+        let conv = conversation::create(&conn, "候选上限").unwrap();
+        {
+            let tx = conn.unchecked_transaction().unwrap();
+            for i in 0..501 {
+                let doc_id = format!("msg:cap-{i:04}");
+                tx.execute(
+                    "INSERT INTO search_index_entries
+                     (doc_id, entity_kind, entity_id, conversation_id, project_id, version_id, version_number,
+                      is_current_version, artifact_type, title, created_at, updated_at)
+                     VALUES (?1, 'message', ?2, ?3, NULL, NULL, NULL, 1, NULL, 'needle title', 1000, 1000)",
+                    rusqlite::params![doc_id, format!("cap-{i:04}"), conv.id],
+                )
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO search_fts (doc_id, title, body) VALUES (?1, 'needle title', 'needle body')",
+                    [&doc_id],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let cancel = CancellationToken::new();
+        let (rows, total, has_more, cancelled) = run_fts_query(
+            &conn,
+            &data_dir,
+            "\"needle\"",
+            &["needle".to_owned()],
+            None,
+            None,
+            SearchEntityKind::All,
+            None,
+            false,
+            None,
+            None,
+            10,
+            0,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 10);
+        assert_eq!(total, 500);
+        assert!(has_more);
+        assert!(!cancelled);
+
+        // Corrupt artifact_type causes map_entry_row to error during verify collection.
+        conn.execute(
+            "UPDATE search_index_entries SET artifact_type = 'bogusType'
+             WHERE doc_id = 'msg:cap-0000'",
+            [],
+        )
+        .unwrap();
+        let err = match run_fts_query(
+            &conn,
+            &data_dir,
+            "\"needle\"",
+            &["needle".to_owned()],
+            None,
+            None,
+            SearchEntityKind::All,
+            None,
+            false,
+            None,
+            None,
+            10,
+            0,
+            &cancel,
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("expected corrupt artifact_type error"),
+        };
+        assert_eq!(err.kind, crate::contract::ErrorKind::Internal);
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn like_fallback_offdb_artifacts_empty_chunk_and_page_full_break() {
+        let data_dir = temp_dir("fallback-kinds");
+        let conn = test_conn();
+        ensure_index(&conn).unwrap();
+        let conv = conversation::create(&conn, "回退会话").unwrap();
+        let cancel = CancellationToken::new();
+
+        // Empty chunk: no row matches a short (fallback) query.
+        let m = message::insert(
+            &conn,
+            &conv.id,
+            MessageRole::User,
+            "nothing relevant",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        upsert_message(&conn, &m.id).unwrap();
+        let mut q = query_base("zz", SearchScope::All);
+        q.limit = Some(10);
+        let empty = search(&conn, &data_dir, &q, &cancel).unwrap();
+        assert!(empty.hits.is_empty());
+
+        // Off-DB artifacts with large files are verified in Rust (match, non-match continue).
+        let large_match = format!("zz {} tail", "a".repeat(300 * 1024));
+        let large_skip = "b".repeat(300 * 1024);
+        let art_match = artifact::create(
+            &conn,
+            &data_dir,
+            &conv.id,
+            ArtifactType::Markdown,
+            "large match",
+            &large_match,
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let art_skip = artifact::create(
+            &conn,
+            &data_dir,
+            &conv.id,
+            ArtifactType::Markdown,
+            "large skip",
+            &large_skip,
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        upsert_artifact(&conn, &data_dir, &art_match.id).unwrap();
+        upsert_artifact(&conn, &data_dir, &art_skip.id).unwrap();
+        let hit = search(&conn, &data_dir, &q, &cancel).unwrap();
+        assert_eq!(hit.hits.len(), 1);
+        assert_eq!(hit.hits[0].entity_id, art_match.id);
+
+        // A full 1000-row chunk with a filled page stops scanning with has_more=true.
+        {
+            let tx = conn.unchecked_transaction().unwrap();
+            for i in 0..1000 {
+                tx.execute(
+                    "INSERT INTO search_index_entries
+                     (doc_id, entity_kind, entity_id, conversation_id, project_id, version_id, version_number,
+                      is_current_version, artifact_type, title, created_at, updated_at)
+                     VALUES (?1, 'artifact', ?2, ?3, NULL, NULL, NULL, 1, NULL, 'zz bulk title', 2000, ?4)",
+                    rusqlite::params![
+                        format!("art:bulk-{i:04}"),
+                        format!("bulk-{i:04}"),
+                        conv.id,
+                        3000 + i as i64
+                    ],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let (page, total, has_more, cancelled) = run_like_fallback(
+            &conn,
+            &data_dir,
+            &["%zz%".to_owned()],
+            &["zz".to_owned()],
+            None,
+            None,
+            SearchEntityKind::All,
+            None,
+            false,
+            None,
+            None,
+            1,
+            0,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(total, 999);
+        assert!(has_more);
+        assert!(!cancelled);
+
+        // Corrupt artifact_type propagates out of the fallback row mapper.
+        conn.execute(
+            "UPDATE search_index_entries SET artifact_type = 'badType'
+             WHERE doc_id LIKE 'art:bulk-%'",
+            [],
+        )
+        .unwrap();
+        let err = match run_like_fallback(
+            &conn,
+            &data_dir,
+            &["%zz%".to_owned()],
+            &["zz".to_owned()],
+            None,
+            None,
+            SearchEntityKind::All,
+            None,
+            false,
+            None,
+            None,
+            1,
+            0,
+            &cancel,
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("expected corrupt artifact_type error"),
+        };
+        assert_eq!(err.kind, crate::contract::ErrorKind::Internal);
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn load_authoritative_body_handles_missing_versions_and_composition_visibility() {
+        let data_dir = temp_dir("authoritative");
+        let conn = test_conn();
+        let conv = conversation::create(&conn, "正文加载").unwrap();
+        let entry = |entity_kind: &str,
+                     version_id: Option<&str>,
+                     artifact_type: Option<ArtifactType>| EntryMeta {
+            doc_id: "doc".into(),
+            entity_kind: entity_kind.into(),
+            entity_id: "entity".into(),
+            conversation_id: conv.id.clone(),
+            conversation_title: "conv".into(),
+            project_id: None,
+            project_name: None,
+            version_id: version_id.map(str::to_owned),
+            version_number: None,
+            is_current_version: true,
+            artifact_type,
+            title: "title".into(),
+            timestamp: 1,
+        };
+
+        // Missing message row falls back to empty.
+        assert_eq!(
+            load_authoritative_body(&conn, &data_dir, &entry("message", None, None)),
+            ""
+        );
+        // Artifact without version id returns empty.
+        assert_eq!(
+            load_authoritative_body(&conn, &data_dir, &entry("artifact", None, None)),
+            ""
+        );
+        // Artifact version missing from DB returns empty.
+        assert_eq!(
+            load_authoritative_body(
+                &conn,
+                &data_dir,
+                &entry("artifact", Some("missing-version"), None)
+            ),
+            ""
+        );
+
+        // Composition artifacts expose visible content only.
+        let comp_json = include_str!("../../tests/fixtures/artifact/monthly_report.json");
+        let comp = artifact::create(
+            &conn,
+            &data_dir,
+            &conv.id,
+            ArtifactType::Composition,
+            "组合",
+            comp_json,
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let body = load_authoritative_body(
+            &conn,
+            &data_dir,
+            &entry(
+                "artifact",
+                Some(&comp.version_id),
+                Some(ArtifactType::Composition),
+            ),
+        );
+        assert!(!body.is_empty());
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+}

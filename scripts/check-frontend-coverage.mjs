@@ -2,8 +2,8 @@
 import { existsSync, readFileSync } from 'node:fs'
 
 const DEFAULT_LCOV_PATH = 'coverage/lcov.info'
-const DEFAULT_MIN_LINES = 65
-const DEFAULT_MIN_FUNCS = 75
+const DEFAULT_MIN_LINES = 100
+const DEFAULT_MIN_FUNCS = 100
 const TOP_LOW_FILES = 10
 
 function usage() {

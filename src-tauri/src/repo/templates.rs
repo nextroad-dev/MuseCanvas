@@ -392,3 +392,92 @@ mod b05 {
         assert_eq!(sheet_json["sheetName"], "季度\"汇总\"");
     }
 }
+
+#[cfg(test)]
+mod coverage_template_tests {
+    use super::*;
+    use crate::contract::ErrorKind;
+    use crate::repo::test_conn;
+
+    #[test]
+    fn template_error_render_and_delete_paths_are_covered() {
+        let conn = test_conn();
+
+        // Unclosed placeholder rejected at save time.
+        assert_eq!(
+            save(&conn, None, "bad", "html", "{{unclosed", &[], &BTreeMap::new(), &[])
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        );
+
+        // Missing template maps to NotFound.
+        assert_eq!(get(&conn, "missing").unwrap_err().kind, ErrorKind::NotFound);
+        assert_eq!(export_json(&conn, "missing").unwrap_err().kind, ErrorKind::NotFound);
+
+        // Color validation failure and optional empty parameter branch.
+        let color_tpl = save(
+            &conn,
+            None,
+            "颜色模板",
+            "html",
+            "<b>{{accent}}</b>",
+            &[TemplateParamDef {
+                key: "accent".into(),
+                label: "主色".into(),
+                kind: "color".into(),
+                required: false,
+                default_value: None,
+            }],
+            &BTreeMap::new(),
+            &[],
+        )
+        .unwrap();
+        let mut vals = BTreeMap::new();
+        vals.insert("accent".into(), "red".into());
+        assert_eq!(
+            render(&conn, &color_tpl.id, &vals).unwrap_err().kind,
+            ErrorKind::Invalid
+        );
+        vals.clear();
+        let empty_out = render(&conn, &color_tpl.id, &vals).unwrap();
+        assert_eq!(empty_out.content, "<b></b>");
+
+        // Unknown placeholder parameter is rejected during render.
+        let unknown = save(
+            &conn,
+            None,
+            "未知参数",
+            "html",
+            "{{missingParam}}",
+            &[],
+            &BTreeMap::new(),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            render(&conn, &unknown.id, &BTreeMap::new()).unwrap_err().kind,
+            ErrorKind::Invalid
+        );
+
+        // Corrupt stored content is revalidated before rendering.
+        conn.execute(
+            "UPDATE local_templates SET content = '{{broken' WHERE id = ?1",
+            [&unknown.id],
+        )
+        .unwrap();
+        assert!(render(&conn, &unknown.id, &BTreeMap::new()).is_err());
+
+        // Delete success then NotFound.
+        delete(&conn, &color_tpl.id).unwrap();
+        assert_eq!(
+            delete(&conn, &color_tpl.id).unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+
+        // Storage query failure propagates through optional().
+        let conn2 = test_conn();
+        conn2.execute_batch("DROP TABLE local_templates").unwrap();
+        assert!(get(&conn2, "any").is_err());
+    }
+}

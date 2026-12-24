@@ -3714,3 +3714,1931 @@ mod q02r6_tests {
         assert_eq!(cancelled.status, "cancelled");
     }
 }
+
+#[cfg(test)]
+mod coverage_d_extra_tests {
+    use super::*;
+    use crate::contract::{
+        AuthMode, InMemoryCredentialStore, Model, Protocol, TaskRoutingRule, TaskStepStatus,
+    };
+    use crate::repo::test_conn;
+    use crate::runtime::ChatTarget;
+    use axum::{
+        body::Body,
+        http::{header, HeaderMap, StatusCode},
+        response::{IntoResponse, Response},
+        routing::post,
+        Json, Router,
+    };
+    use std::sync::Arc;
+    use tauri::State;
+
+    fn state_arg<'a>(state: &'a AppState) -> State<'a, AppState> {
+        assert_eq!(
+            std::mem::size_of::<State<'_, AppState>>(),
+            std::mem::size_of::<&AppState>()
+        );
+        unsafe { std::mem::transmute::<&'a AppState, State<'a, AppState>>(state) }
+    }
+
+    fn make_state() -> AppState {
+        AppState::new(test_conn(), Arc::new(InMemoryCredentialStore::new()))
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("mc-cov-d-{tag}-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sse_response(chunks: Vec<String>) -> Response {
+        let body = futures_util::stream::iter(chunks.into_iter().map(|s| {
+            Ok::<_, std::io::Error>(axum::body::Bytes::from(s))
+        }));
+        (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            Body::from_stream(body),
+        )
+            .into_response()
+    }
+
+    fn sse_finished(content: &str, usage: Option<(u64, u64)>) -> String {
+        let mut out = String::new();
+        if !content.is_empty() {
+            out.push_str(&format!(
+                "data: {}\n\n",
+                json!({"choices":[{"delta":{"content": content}}]})
+            ));
+        }
+        out.push_str("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n");
+        if let Some((input, output)) = usage {
+            out.push_str(&format!(
+                "data: {}\n\n",
+                json!({"choices":[],"usage":{"prompt_tokens":input,"completion_tokens":output}})
+            ));
+        }
+        out.push_str("data: [DONE]\n\n");
+        out
+    }
+
+    fn chat_target(base_url: String, model_id: &str) -> ChatTarget {
+        ChatTarget {
+            model: Model {
+                id: model_id.into(),
+                provider_id: "prov-cov".into(),
+                remote_id: format!("{model_id}-remote"),
+                name: model_id.into(),
+            },
+            config: crate::provider::ProviderConfig {
+                protocol: Protocol::OpenAiChat,
+                base_url,
+                api_key: "sk-cov".into(),
+                auth_mode: AuthMode::ApiKey,
+                account_id: None,
+            },
+        }
+    }
+
+    async fn serve(router: Router) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (addr, handle)
+    }
+
+    #[test]
+    fn d01_routing_commands_and_fallback_resolution_cover_all_branches() {
+        let state = make_state();
+        assert!(routing_rules_get(state_arg(&state)).unwrap().is_empty());
+
+        let bad = routing_rules_save(
+            state_arg(&state),
+            vec![TaskRoutingRule {
+                task_kind: "   ".into(),
+                primary_id: None,
+                allowed_fallbacks: vec![],
+                consent: false,
+                updated_at: 0,
+            }],
+        )
+        .unwrap_err();
+        assert_eq!(bad.kind, ErrorKind::Invalid);
+
+        let saved = routing_rules_save(
+            state_arg(&state),
+            vec![
+                TaskRoutingRule {
+                    task_kind: " code ".into(),
+                    primary_id: Some("primary-a".into()),
+                    allowed_fallbacks: vec!["m-missing".into(), "m-backup".into()],
+                    consent: true,
+                    updated_at: 0,
+                },
+                TaskRoutingRule {
+                    task_kind: "write".into(),
+                    primary_id: None,
+                    allowed_fallbacks: vec![],
+                    consent: false,
+                    updated_at: 0,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].task_kind, "code");
+        assert_eq!(saved[0].primary_id.as_deref(), Some("primary-a"));
+        assert_eq!(saved[0].allowed_fallbacks, vec!["m-missing", "m-backup"]);
+        assert!(saved[0].consent);
+        assert_eq!(saved[1].task_kind, "write");
+        assert!(!saved[1].consent);
+
+        // Upsert + malformed stored JSON falls back to an empty fallback list.
+        let updated = routing_rules_save(
+            state_arg(&state),
+            vec![TaskRoutingRule {
+                task_kind: "code".into(),
+                primary_id: Some("primary-b".into()),
+                allowed_fallbacks: vec!["m-backup".into()],
+                consent: true,
+                updated_at: 0,
+            }],
+        )
+        .unwrap();
+        assert_eq!(updated.iter().find(|r| r.task_kind == "code").unwrap().primary_id.as_deref(), Some("primary-b"));
+        {
+            let conn = state.db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO task_routing_rules (task_kind, primary_id, allowed_fallbacks_json, consent, updated_at)
+                 VALUES ('broken', NULL, 'not-json', 1, 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let rules = routing_rules_get(state_arg(&state)).unwrap();
+        let broken = rules.iter().find(|r| r.task_kind == "broken").unwrap();
+        assert!(broken.allowed_fallbacks.is_empty());
+
+        let missing = resolve_fallback_inner(
+            &*state.db.lock().unwrap(),
+            "absent",
+            ErrorKind::RateLimit,
+            &["m-backup".into()],
+        )
+        .unwrap();
+        assert!(!missing.switched);
+        assert!(missing.reason.contains("未配置"));
+
+        let no_consent = resolve_fallback_inner(
+            &*state.db.lock().unwrap(),
+            "write",
+            ErrorKind::RateLimit,
+            &["m-backup".into()],
+        )
+        .unwrap();
+        assert!(!no_consent.switched);
+        assert!(no_consent.reason.contains("未授权"));
+
+        let non_rate = resolve_fallback_inner(
+            &*state.db.lock().unwrap(),
+            "code",
+            ErrorKind::Invalid,
+            &["m-backup".into()],
+        )
+        .unwrap();
+        assert!(!non_rate.switched);
+        assert!(non_rate.reason.contains("仅在主模型限流"));
+
+        let no_candidate = resolve_fallback_inner(
+            &*state.db.lock().unwrap(),
+            "code",
+            ErrorKind::RateLimit,
+            &["other".into()],
+        )
+        .unwrap();
+        assert!(!no_candidate.switched);
+        assert!(no_candidate.reason.contains("没有当前可用"));
+
+        let auth = resolve_fallback_inner(
+            &*state.db.lock().unwrap(),
+            "code",
+            ErrorKind::Auth,
+            &["m-backup".into()],
+        )
+        .unwrap();
+        assert!(auth.requires_reauth);
+        assert!(!auth.switched);
+
+        let resolved = routing_resolve_fallback(
+            state_arg(&state),
+            "code".into(),
+            ErrorKind::RateLimit,
+            vec!["m-backup".into()],
+        )
+        .unwrap();
+        assert!(resolved.switched);
+        assert_eq!(resolved.selected_model_id.as_deref(), Some("m-backup"));
+    }
+
+    #[test]
+    fn d03_task_progress_commands_pause_resume_skip_retry_edit_supplement() {
+        let mut state = make_state();
+        let dir = temp_dir("task");
+        state.data_dir = dir.clone();
+        let task = {
+            let conn = state.db.lock().unwrap();
+            let conv = repo::conversation::create(&conn, "任务命令").unwrap();
+            let task = repo::task_progress::create_or_replace_plan(
+                &conn,
+                &conv.id,
+                Some("req-task"),
+                None,
+                "整理资料",
+                &["第一步".to_string(), "第二步".to_string()],
+                Some(1),
+            )
+            .unwrap();
+            (conv.id, task)
+        };
+        let (conv_id, task) = task;
+        let cancel = CancellationToken::new();
+        state.inflight.lock().unwrap().insert("req-task".into(), cancel.clone());
+
+        let paused = task_progress_pause(
+            state_arg(&state),
+            conv_id.clone(),
+            task.id.clone(),
+            Some("阶段检查点".into()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(paused.status, TaskStepStatus::Interrupted);
+        assert!(cancel.is_cancelled(), "pausing must cancel live in-flight token");
+        assert!(!state.inflight.lock().unwrap().contains_key("req-task"));
+
+        let resumed = task_progress_resume(state_arg(&state), conv_id.clone(), task.id.clone()).unwrap();
+        assert_eq!(resumed.status, TaskStepStatus::Running);
+        assert!(resumed.steps.iter().any(|s| s.status == TaskStepStatus::Running));
+
+        let second_id = resumed.steps[1].id.clone();
+        let skipped = task_progress_skip_step(
+            state_arg(&state),
+            conv_id.clone(),
+            task.id.clone(),
+            second_id.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            skipped.steps.iter().find(|s| s.id == second_id).unwrap().status,
+            TaskStepStatus::Cancelled
+        );
+
+        let retried = task_progress_retry_step(
+            state_arg(&state),
+            conv_id.clone(),
+            task.id.clone(),
+            second_id.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            retried.steps.iter().find(|s| s.id == second_id).unwrap().status,
+            TaskStepStatus::Interrupted
+        );
+
+        let first_id = retried.steps[0].id.clone();
+        let edited = task_progress_edit_steps(
+            state_arg(&state),
+            conv_id.clone(),
+            task.id.clone(),
+            vec![(first_id.clone(), "改写后的第一步".into())],
+        )
+        .unwrap();
+        assert_eq!(
+            edited.steps.iter().find(|s| s.id == first_id).unwrap().title,
+            "改写后的第一步"
+        );
+
+        let supplemented = task_progress_supplement(
+            state_arg(&state),
+            conv_id,
+            task.id,
+            "补充说明".into(),
+        )
+        .unwrap();
+        assert!(supplemented
+            .steps
+            .iter()
+            .any(|s| s.detail.as_deref().unwrap_or("").contains("补充说明")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn d02_compare_wrappers_scoping_cancel_tokens_and_malformed_rows() {
+        let state = make_state();
+        let (conv_id, other_conv, run_running, run_completed, run_bad) = {
+            let conn = state.db.lock().unwrap();
+            let conv = repo::conversation::create(&conn, "compare").unwrap();
+            let other = repo::conversation::create(&conn, "other").unwrap();
+            let insert = |id: &str, status: &str, reserved: i64, synth: Option<&str>, run_ids: &str, branches: &str| {
+                conn.execute(
+                    "INSERT INTO parallel_compare_runs (id, conversation_id, run_ids_json, budget_tokens, reserved_tokens, used_tokens, synthesis_id, status, branches_json, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 1000, ?4, 10, ?5, ?6, ?7, 1, 1)",
+                    params![id, &conv.id, run_ids, reserved, synth, status, branches],
+                )
+                .unwrap();
+            };
+            let running = repo::new_id();
+            let completed = repo::new_id();
+            insert(&running, "running", 500, None, "[\"r1\"]", "[]");
+            insert(&completed, "completed", 0, Some("synth-existing"), "[\"r2\"]", "[]");
+            let bad = repo::new_id();
+            conn.execute(
+                "INSERT INTO parallel_compare_runs (id, conversation_id, run_ids_json, budget_tokens, reserved_tokens, used_tokens, synthesis_id, status, branches_json, created_at, updated_at)
+                 VALUES (?1, ?2, '{bad', -5, -2, -3, NULL, 'running', '{bad', 1, 1)",
+                params![&bad, &conv.id],
+            )
+            .unwrap();
+            (conv.id, other.id, running, completed, bad)
+        };
+
+        let bad = read_compare_run(&*state.db.lock().unwrap(), &run_bad).unwrap();
+        assert!(bad.run_ids.is_empty());
+        assert!(bad.branches.is_empty());
+        assert_eq!(bad.budget, 0);
+        assert_eq!(bad.reserved, 0);
+        assert_eq!(bad.usage, 0);
+        assert_eq!(
+            read_compare_run(&*state.db.lock().unwrap(), "missing-run").unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+
+        let got = compare_run_get(
+            state_arg(&state),
+            run_running.clone(),
+            Some(conv_id.clone()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(got.id, run_running);
+        assert!(compare_run_get(state_arg(&state), run_running.clone(), None, None).is_err());
+        let listed = compare_run_list(state_arg(&state), conv_id.clone(), None).unwrap();
+        assert_eq!(listed.len(), 3);
+        assert!(compare_run_list(state_arg(&state), other_conv.clone(), None).unwrap().is_empty());
+
+        assert!(compare_run_cancel_inner(&state, &run_running).is_err());
+
+        let tok_a = CancellationToken::new();
+        let tok_b = CancellationToken::new();
+        {
+            let mut map = state.inflight.lock().unwrap();
+            map.insert(format!("compare:{run_running}"), tok_a.clone());
+            map.insert(format!("compare-synth:{run_running}"), tok_b.clone());
+        }
+        let cancelled = compare_run_cancel(
+            state_arg(&state),
+            run_running.clone(),
+            Some(conv_id.clone()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(cancelled.status, "cancelled");
+        assert_eq!(cancelled.reserved, 0);
+        assert!(tok_a.is_cancelled());
+        assert!(tok_b.is_cancelled());
+        assert!(!state.inflight.lock().unwrap().contains_key(&format!("compare:{run_running}")));
+        assert!(!state.inflight.lock().unwrap().contains_key(&format!("compare-synth:{run_running}")));
+
+        let already_cancelled = compare_run_cancel_scoped_inner(
+            &state,
+            &run_running,
+            Some(&conv_id),
+            None,
+        )
+        .unwrap();
+        assert_eq!(already_cancelled.status, "cancelled");
+        let completed_cancel = compare_run_cancel(
+            state_arg(&state),
+            run_completed.clone(),
+            Some(conv_id.clone()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(completed_cancel.status, "completed");
+        assert_eq!(completed_cancel.synthesis_id.as_deref(), Some("synth-existing"));
+
+        // Wrapper synthesize validates scope before reaching idempotent synthesis.
+        let synthesized = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(compare_run_synthesize(
+                state_arg(&state),
+                run_completed.clone(),
+                vec![],
+                None,
+                Some(conv_id.clone()),
+                None,
+            ))
+            .unwrap();
+        assert_eq!(synthesized.synthesis_id.as_deref(), Some("synth-existing"));
+        let scoped_err = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(compare_run_synthesize(
+                state_arg(&state),
+                run_completed.clone(),
+                vec![],
+                None,
+                None,
+                None,
+            ))
+            .unwrap_err();
+        assert_eq!(scoped_err.kind, ErrorKind::Invalid);
+        let cancelled_err = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(synthesize_compare_run_inner(&state, &run_running, vec![], None))
+            .unwrap_err();
+        assert!(cancelled_err.message.contains("已取消"));
+    }
+
+    #[tokio::test]
+    async fn d02_http_executor_covers_success_errors_auth_and_network_failure() {
+        let seen_auth: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+        let seen_auth_clone = seen_auth.clone();
+        let app = Router::new()
+            .route(
+                "/ok",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "choices": [{"message": {"content": "hello world"}}],
+                            "usage": {"total_tokens": 42}
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/no-usage",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({"choices": [{"message": {"content": "abcdefgh"}}]})),
+                    )
+                }),
+            )
+            .route(
+                "/bad-json",
+                post(|| async { (StatusCode::OK, "not-json-body") }),
+            )
+            .route(
+                "/auth",
+                post(move |headers: HeaderMap| {
+                    let seen = seen_auth_clone.clone();
+                    async move {
+                        if let Some(value) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+                            *seen.lock().unwrap() = Some(value.to_owned());
+                        }
+                        (
+                            StatusCode::OK,
+                            Json(json!({"choices": [{"message": {"content": "authed"}}]})),
+                        )
+                    }
+                }),
+            )
+            .route("/s401", post(|| async { (StatusCode::UNAUTHORIZED, "unauthorized") }))
+            .route("/s429", post(|| async { (StatusCode::TOO_MANY_REQUESTS, "slow down") }))
+            .route("/s500", post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "boom") }))
+            .route("/s302", post(|| async { (StatusCode::FOUND, "moved") }));
+        let (addr, server) = serve(app).await;
+
+        let dead_addr = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap()
+        };
+        let targets = vec![
+            ("ok".into(), "m-ok".into(), format!("http://{addr}/ok"), None),
+            ("nousage".into(), "m-nu".into(), format!("http://{addr}/no-usage"), Some("   ".into())),
+            ("badjson".into(), "m-bj".into(), format!("http://{addr}/bad-json"), None),
+            ("auth".into(), "m-auth".into(), format!("http://{addr}/auth"), Some("  secret-key  ".into())),
+            ("s401".into(), "m-401".into(), format!("http://{addr}/s401"), None),
+            ("s429".into(), "m-429".into(), format!("http://{addr}/s429"), None),
+            ("s500".into(), "m-500".into(), format!("http://{addr}/s500"), None),
+            ("s302".into(), "m-302".into(), format!("http://{addr}/s302"), None),
+            ("dead".into(), "m-dead".into(), format!("http://{dead_addr}/x"), None),
+        ];
+        let branches = execute_compare_branches_http("compare prompt", targets).await;
+        let by_id = |id: &str| branches.iter().find(|b| b.run_id == id).unwrap();
+
+        let ok = by_id("ok");
+        assert_eq!(ok.status, "done");
+        assert_eq!(ok.content.as_deref(), Some("hello world"));
+        assert_eq!(ok.usage_tokens, 42);
+        assert!(ok.error.is_none());
+
+        let no_usage = by_id("nousage");
+        assert_eq!(no_usage.status, "done");
+        assert_eq!(no_usage.content.as_deref(), Some("abcdefgh"));
+        assert_eq!(no_usage.usage_tokens, 2);
+
+        let bad_json = by_id("badjson");
+        assert_eq!(bad_json.status, "done");
+        assert_eq!(bad_json.content.as_deref(), Some(""));
+        assert_eq!(bad_json.usage_tokens, 1);
+
+        let auth = by_id("auth");
+        assert_eq!(auth.status, "done");
+        assert_eq!(auth.content.as_deref(), Some("authed"));
+        assert_eq!(seen_auth.lock().unwrap().as_deref(), Some("Bearer secret-key"));
+
+        assert!(by_id("s401").error.as_deref().unwrap().contains("认证失败 (HTTP 401)"));
+        assert!(by_id("s429").error.as_deref().unwrap().contains("限流 (HTTP 429)"));
+        assert!(by_id("s500").error.as_deref().unwrap().contains("模型接口返回错误 HTTP 500"));
+        assert!(by_id("s302").error.as_deref().unwrap().contains("模型接口返回错误 HTTP 302"));
+        assert!(by_id("dead").error.as_deref().unwrap().contains("网络传输失败"));
+        assert!(branches.iter().all(|b| b.status == "done" || b.error.is_some()));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn d02_adapter_executor_covers_stream_variants_cancel_and_errors() {
+        let app = Router::new()
+            .route(
+                "/ok/chat/completions",
+                post(|| async {
+                    let body = format!(
+                        "data: {}\n\ndata: {}\n\ndata: {}\n\n",
+                        json!({"choices":[{"delta":{"reasoning_content":"thinking"}}]}),
+                        json!({"choices":[{"delta":{"content":"Hello"}}]}),
+                        json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":4}}),
+                    );
+                    sse_response(vec![body])
+                }),
+            )
+            .route(
+                "/no-usage/chat/completions",
+                post(|| async { sse_response(vec![sse_finished("abcdefgh", None)]) }),
+            )
+            .route(
+                "/streamerr/chat/completions",
+                post(|| async {
+                    sse_response(vec![
+                        "data: {\"error\":{\"message\":\"boom-stream\"}}\n\ndata: [DONE]\n\n".into(),
+                    ])
+                }),
+            )
+            .route(
+                "/http500/chat/completions",
+                post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "provider down") }),
+            )
+            .route(
+                "/slow/chat/completions",
+                post(|| async {
+                    let body = futures_util::stream::unfold(0u8, |step| async move {
+                        match step {
+                            0 => Some((
+                                Ok::<_, std::io::Error>(axum::body::Bytes::from(format!(
+                                    "data: {}\n\n",
+                                    json!({"choices":[{"delta":{"content":"first-chunk"}}]})
+                                ))),
+                                1,
+                            )),
+                            1 => {
+                                tokio::time::sleep(Duration::from_millis(500)).await;
+                                Some((
+                                    Ok(axum::body::Bytes::from(
+                                        "data: [DONE]\n\n".to_string(),
+                                    )),
+                                    2,
+                                ))
+                            }
+                            _ => None,
+                        }
+                    });
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        Body::from_stream(body),
+                    )
+                        .into_response()
+                }),
+            );
+        let (addr, server) = serve(app).await;
+        let target = |path: &str, mid: &str| chat_target(format!("http://{addr}{path}"), mid);
+
+        let branches = execute_compare_branches_via_adapters(
+            "prompt",
+            vec![
+                ("ok".into(), "m1".into(), target("/ok", "m1")),
+                ("nu".into(), "m2".into(), target("/no-usage", "m2")),
+                ("se".into(), "m3".into(), target("/streamerr", "m3")),
+                ("h5".into(), "m4".into(), target("/http500", "m4")),
+            ],
+            CancellationToken::new(),
+        )
+        .await;
+        let by_id = |id: &str| branches.iter().find(|b| b.run_id == id).unwrap();
+        assert_eq!(by_id("ok").status, "done");
+        assert_eq!(by_id("ok").content.as_deref(), Some("Hello"));
+        assert_eq!(by_id("ok").usage_tokens, 7);
+        assert_eq!(by_id("nu").status, "done");
+        assert_eq!(by_id("nu").usage_tokens, 2);
+        assert_eq!(by_id("se").status, "failed");
+        assert!(by_id("se").error.as_deref().unwrap().contains("boom-stream"));
+        assert_eq!(by_id("h5").status, "failed");
+        assert!(by_id("h5").error.as_deref().unwrap().contains("500"));
+
+        // Cancel while streaming (either the select cancel arm or post-stream cancel check).
+        let cancel = CancellationToken::new();
+        let c2 = cancel.clone();
+        let canceller = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            c2.cancel();
+        });
+        let started = std::time::Instant::now();
+        let cancelled = execute_compare_branches_via_adapters(
+            "prompt",
+            vec![("slow".into(), "m5".into(), target("/slow", "m5"))],
+            cancel,
+        )
+        .await;
+        canceller.await.unwrap();
+        assert!(started.elapsed() < Duration::from_millis(450));
+        assert_eq!(cancelled[0].status, "failed");
+        assert!(cancelled[0].error.as_deref().unwrap().contains("取消"));
+
+        // Cancelled during initial request yields an empty stream and then cancelled result.
+        let cancel2 = CancellationToken::new();
+        let c3 = cancel2.clone();
+        let canceller2 = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            c3.cancel();
+        });
+        let cancelled2 = execute_compare_branches_via_adapters(
+            "prompt",
+            vec![("slow2".into(), "m6".into(), target("/slow", "m6"))],
+            cancel2,
+        )
+        .await;
+        canceller2.await.unwrap();
+        assert_eq!(cancelled2[0].status, "failed");
+        assert!(cancelled2[0].error.as_deref().unwrap().contains("取消"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn d02_finish_compare_branches_covers_success_failure_cancelled_and_audit() {
+        let app = Router::new()
+            .route(
+                "/ok/chat/completions",
+                post(|| async { sse_response(vec![sse_finished("Branch OK", Some((5, 6)))]) }),
+            )
+            .route(
+                "/fail/chat/completions",
+                post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "nope") }),
+            );
+        let (addr, server) = serve(app).await;
+        let state = make_state();
+        let (conv_id, run_ok, run_fail, run_cancel) = {
+            let conn = state.db.lock().unwrap();
+            let conv = repo::conversation::create(&conn, "finish").unwrap();
+            let insert = |status: &str, reserved: i64| {
+                let id = repo::new_id();
+                conn.execute(
+                    "INSERT INTO parallel_compare_runs (id, conversation_id, run_ids_json, budget_tokens, reserved_tokens, used_tokens, synthesis_id, status, branches_json, created_at, updated_at)
+                     VALUES (?1, ?2, '[\"r1\"]', 5000, ?3, 0, NULL, ?4, '[]', 1, 1)",
+                    params![&id, &conv.id, reserved, status],
+                )
+                .unwrap();
+                id
+            };
+            let ok = insert("running", 500);
+            let fail = insert("running", 600);
+            let cancel = insert("running", 700);
+            (conv.id, ok, fail, cancel)
+        };
+
+        let initial = |_run_id: &str| {
+            vec![ParallelCompareBranch {
+                run_id: "r1".into(),
+                model_id: "m".into(),
+                status: "running".into(),
+                content: None,
+                usage_tokens: 0,
+                error: None,
+            }]
+        };
+        finish_compare_branches(
+            &state,
+            &run_ok,
+            &conv_id,
+            "prompt",
+            vec![("r1".into(), "m".into(), chat_target(format!("http://{addr}/ok"), "m"))],
+            initial("r1"),
+            CancellationToken::new(),
+        )
+        .await;
+        let ok_run = read_compare_run(&*state.db.lock().unwrap(), &run_ok).unwrap();
+        assert_eq!(ok_run.status, "awaiting_synthesis");
+        assert_eq!(ok_run.reserved, 500);
+        assert_eq!(ok_run.usage, 11);
+        assert_eq!(ok_run.branches[0].status, "done");
+        assert_eq!(ok_run.branches[0].content.as_deref(), Some("Branch OK"));
+
+        finish_compare_branches(
+            &state,
+            &run_fail,
+            &conv_id,
+            "prompt",
+            vec![("r1".into(), "m".into(), chat_target(format!("http://{addr}/fail"), "m"))],
+            initial("r1"),
+            CancellationToken::new(),
+        )
+        .await;
+        let failed_run = read_compare_run(&*state.db.lock().unwrap(), &run_fail).unwrap();
+        assert_eq!(failed_run.status, "failed");
+        assert_eq!(failed_run.reserved, 0);
+        assert_eq!(failed_run.branches[0].status, "failed");
+
+        let cancelled_token = CancellationToken::new();
+        cancelled_token.cancel();
+        finish_compare_branches(
+            &state,
+            &run_cancel,
+            &conv_id,
+            "prompt",
+            vec![("r1".into(), "m".into(), chat_target(format!("http://{addr}/ok"), "m"))],
+            initial("r1"),
+            cancelled_token,
+        )
+        .await;
+        let cancelled_run = read_compare_run(&*state.db.lock().unwrap(), &run_cancel).unwrap();
+        assert_eq!(cancelled_run.status, "cancelled");
+        assert_eq!(cancelled_run.reserved, 0);
+
+        // Initial branch without matching network result is preserved (fallback branch merge).
+        let run_keep = {
+            let conn = state.db.lock().unwrap();
+            let id = repo::new_id();
+            conn.execute(
+                "INSERT INTO parallel_compare_runs (id, conversation_id, run_ids_json, budget_tokens, reserved_tokens, used_tokens, synthesis_id, status, branches_json, created_at, updated_at)
+                 VALUES (?1, ?2, '[]', 5000, 100, 0, NULL, 'running', '[]', 1, 1)",
+                params![&id, &conv_id],
+            )
+            .unwrap();
+            id
+        };
+        finish_compare_branches(
+            &state,
+            &run_keep,
+            &conv_id,
+            "prompt",
+            vec![],
+            vec![ParallelCompareBranch {
+                run_id: "kept".into(),
+                model_id: "m-kept".into(),
+                status: "failed".into(),
+                content: None,
+                usage_tokens: 0,
+                error: Some("not runnable".into()),
+            }],
+            CancellationToken::new(),
+        )
+        .await;
+        let kept = read_compare_run(&*state.db.lock().unwrap(), &run_keep).unwrap();
+        assert_eq!(kept.status, "failed");
+        assert_eq!(kept.branches[0].run_id, "kept");
+
+        let audits = {
+            let conn = state.db.lock().unwrap();
+            repo::settings::list_outbound_audit(&conn, Some(50)).unwrap()
+        };
+        assert!(audits.iter().any(|a| a.outcome == "allowed" && a.category == "model"));
+        assert!(audits.iter().any(|a| a.outcome == "error"));
+        assert!(audits.iter().any(|a| a.outcome == "cancelled"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn d02_synthesis_commands_cover_usage_estimate_empty_errors_and_cancel() {
+        let state = make_state();
+        let text80 = "a".repeat(80);
+        let s2_body = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({"choices":[{"delta":{"content": text80}}]})
+        );
+        let app = Router::new()
+            .route(
+                "/s1/chat/completions",
+                post(|| async {
+                    let body = format!(
+                        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                        json!({"choices":[{"delta":{"reasoning_content":"why"}}]}),
+                        json!({"choices":[{"delta":{"content":"Synthesized Answer"}}],"usage":{"prompt_tokens":20,"completion_tokens":10}}),
+                    );
+                    sse_response(vec![body])
+                }),
+            )
+            .route(
+                "/s2/chat/completions",
+                post(move || {
+                    let body = s2_body.clone();
+                    async move { sse_response(vec![body]) }
+                }),
+            )
+            .route(
+                "/s3/chat/completions",
+                post(|| async {
+                    sse_response(vec![format!(
+                        "data: {}\n\ndata: [DONE]\n\n",
+                        json!({"choices":[{"delta":{"content":"12345678"}}]})
+                    )])
+                }),
+            )
+            .route(
+                "/s4/chat/completions",
+                post(|| async { sse_response(vec![sse_finished("", None)]) }),
+            )
+            .route(
+                "/s5/chat/completions",
+                post(|| async {
+                    sse_response(vec![
+                        "data: {\"error\":{\"message\":\"boom-synth\"}}\n\ndata: [DONE]\n\n".into(),
+                    ])
+                }),
+            )
+            .route(
+                "/s6/chat/completions",
+                post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "synth down") }),
+            )
+            .route(
+                "/sdelay/chat/completions",
+                post(|| async {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    sse_response(vec![sse_finished("late", Some((1, 1)))])
+                }),
+            )
+            .route(
+                "/sstream/chat/completions",
+                post(|| async {
+                    let body = futures_util::stream::unfold(0u8, |step| async move {
+                        match step {
+                            0 => Some((
+                                Ok::<_, std::io::Error>(axum::body::Bytes::from(format!(
+                                    "data: {}\n\n",
+                                    json!({"choices":[{"delta":{"content":"part"}}]})
+                                ))),
+                                1,
+                            )),
+                            1 => {
+                                tokio::time::sleep(Duration::from_millis(400)).await;
+                                Some((
+                                    Ok(axum::body::Bytes::from("data: [DONE]\n\n".to_string())),
+                                    2,
+                                ))
+                            }
+                            _ => None,
+                        }
+                    });
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        Body::from_stream(body),
+                    )
+                        .into_response()
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let conv_id = {
+            let conn = state.db.lock().unwrap();
+            repo::conversation::create(&conn, "synth").unwrap().id
+        };
+        let make_run = |path: &str, budget: i64, branch_usage: u64, branch_status: &str, content: Option<&str>, status: &str| -> String {
+            let conn = state.db.lock().unwrap();
+            let prov = repo::provider::create(
+                &conn,
+                &crate::contract::NewProvider {
+                    name: format!("Loopback {path}"),
+                    protocol: Protocol::OpenAiChat,
+                    base_url: format!("http://{addr}{path}"),
+                    preset_id: None,
+                    api_key: None,
+                    auth_mode: None,
+                },
+            )
+            .unwrap();
+            state.creds.set(&prov.id, "sk-synth").unwrap();
+            let model = repo::model::add(&conn, &prov.id, "remote", "M").unwrap();
+            let run_id = repo::new_id();
+            let branches = vec![ParallelCompareBranch {
+                run_id: "b".into(),
+                model_id: model.id,
+                status: branch_status.into(),
+                content: content.map(str::to_owned),
+                usage_tokens: branch_usage,
+                error: None,
+            }];
+            conn.execute(
+                "INSERT INTO parallel_compare_runs (id, conversation_id, run_ids_json, budget_tokens, reserved_tokens, used_tokens, synthesis_id, status, branches_json, created_at, updated_at)
+                 VALUES (?1, ?2, '[\"b\"]', ?3, 100, ?4, NULL, ?5, ?6, 1, 1)",
+                params![&run_id, &conv_id, budget, branch_usage as i64, status, serde_json::to_string(&branches).unwrap()],
+            )
+            .unwrap();
+            run_id
+        };
+
+        let run1 = make_run("/s1", 5000, 10, "done", Some("branch"), "awaiting_synthesis");
+        let done = synthesize_compare_run_inner(&state, &run1, vec![], Some(50)).await.unwrap();
+        assert_eq!(done.status, "completed");
+        assert!(done.synthesis_id.is_some());
+        assert_eq!(done.usage, 40);
+        assert_eq!(done.reserved, 0);
+        let synth_text: String = {
+            let conn = state.db.lock().unwrap();
+            conn.query_row(
+                "SELECT content FROM messages WHERE id = ?1",
+                [done.synthesis_id.as_deref().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(synth_text, "Synthesized Answer");
+
+        let run2 = make_run("/s2", 1000, 100, "done", Some("branch"), "awaiting_synthesis");
+        let done2 = synthesize_compare_run_inner(&state, &run2, vec![], Some(1)).await.unwrap();
+        assert_eq!(done2.status, "completed");
+        assert_eq!(done2.usage, 100 + ((text80.len() as u64) + 3) / 4);
+
+        let run3 = make_run("/s3", 105, 104, "done", Some("branch"), "awaiting_synthesis");
+        let err3 = synthesize_compare_run_inner(&state, &run3, vec![], Some(1)).await.unwrap_err();
+        assert!(err3.message.contains("预算"), "{}", err3.message);
+        let run3_after = read_compare_run(&*state.db.lock().unwrap(), &run3).unwrap();
+        assert_eq!(run3_after.status, "failed");
+        assert_eq!(run3_after.reserved, 0);
+
+        let run4 = make_run("/s4", 5000, 10, "done", Some("branch"), "awaiting_synthesis");
+        let err4 = synthesize_compare_run_inner(&state, &run4, vec![], Some(10)).await.unwrap_err();
+        assert!(err4.message.contains("为空"), "{}", err4.message);
+        assert_eq!(read_compare_run(&*state.db.lock().unwrap(), &run4).unwrap().reserved, 0);
+
+        let run5 = make_run("/s5", 5000, 10, "done", Some("branch"), "awaiting_synthesis");
+        let err5 = synthesize_compare_run_inner(&state, &run5, vec![], Some(10)).await.unwrap_err();
+        assert!(err5.message.contains("boom-synth"), "{}", err5.message);
+
+        let run6 = make_run("/s6", 5000, 10, "done", Some("branch"), "awaiting_synthesis");
+        let err6 = synthesize_compare_run_inner(&state, &run6, vec![], Some(10)).await.unwrap_err();
+        assert!(err6.message.contains("500"), "{}", err6.message);
+
+        let run_no_surviving = make_run("/s1", 5000, 10, "failed", None, "awaiting_synthesis");
+        let err7 = synthesize_compare_run_inner(&state, &run_no_surviving, vec![], Some(10))
+            .await
+            .unwrap_err();
+        assert!(err7.message.contains("没有可用"), "{}", err7.message);
+
+        // Guarded status checks: cancelled and already completed are idempotent/terminal.
+        let run_cancelled = make_run("/s1", 5000, 10, "done", Some("branch"), "cancelled");
+        let tok = CancellationToken::new();
+        let err8 = synthesize_compare_run_guarded(&state, &run_cancelled, Some(10), "k", &tok)
+            .await
+            .unwrap_err();
+        assert!(err8.message.contains("已取消"));
+        let run_completed = make_run("/s1", 5000, 10, "done", Some("branch"), "completed");
+        {
+            let conn = state.db.lock().unwrap();
+            conn.execute(
+                "UPDATE parallel_compare_runs SET synthesis_id = 'done-synth' WHERE id = ?1",
+                [&run_completed],
+            )
+            .unwrap();
+        }
+        let done_idem = synthesize_compare_run_guarded(&state, &run_completed, Some(10), "k", &tok)
+            .await
+            .unwrap();
+        assert_eq!(done_idem.synthesis_id.as_deref(), Some("done-synth"));
+
+        // Pre-cancelled token hits the pre-stream cancel branch with audit logging.
+        let run_pre = make_run("/s1", 5000, 10, "done", Some("branch"), "awaiting_synthesis");
+        let pre_token = CancellationToken::new();
+        pre_token.cancel();
+        let err_pre = synthesize_compare_run_guarded(&state, &run_pre, Some(10), "k", &pre_token)
+            .await
+            .unwrap_err();
+        assert!(err_pre.message.contains("取消"));
+        {
+            let conn = state.db.lock().unwrap();
+            let audits = repo::settings::list_outbound_audit(&conn, Some(200)).unwrap();
+            assert!(audits.iter().any(|a| a.outcome == "cancelled" && a.category == "model"));
+        }
+
+        // Duplicate in-flight synthesis is rejected.
+        let run_dup = make_run("/s1", 5000, 10, "done", Some("branch"), "awaiting_synthesis");
+        {
+            let mut map = state.inflight.lock().unwrap();
+            map.insert(format!("compare-synth:{run_dup}"), CancellationToken::new());
+        }
+        let err_dup = synthesize_compare_run_inner(&state, &run_dup, vec![], Some(10))
+            .await
+            .unwrap_err();
+        assert!(err_dup.message.contains("正在进行"), "{}", err_dup.message);
+        state.inflight.lock().unwrap().remove(&format!("compare-synth:{run_dup}"));
+
+        // Cancel during delayed headers.
+        let run_delay = make_run("/sdelay", 5000, 10, "done", Some("branch"), "awaiting_synthesis");
+        let delay_token = CancellationToken::new();
+        let delay_clone = delay_token.clone();
+        let canceller = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            delay_clone.cancel();
+        });
+        let err_delay = synthesize_compare_run_guarded(&state, &run_delay, Some(10), "k", &delay_token)
+            .await
+            .unwrap_err();
+        canceller.await.unwrap();
+        assert!(err_delay.message.contains("取消"), "{}", err_delay.message);
+
+        // Cancel during stream loop (repeat to hit both select and post-stream cancel checks).
+        for _ in 0..4 {
+            let run_stream = make_run("/sstream", 5000, 10, "done", Some("branch"), "awaiting_synthesis");
+            let stream_token = CancellationToken::new();
+            let stream_clone = stream_token.clone();
+            let canceller = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                stream_clone.cancel();
+            });
+            let err_stream =
+                synthesize_compare_run_guarded(&state, &run_stream, Some(10), "k", &stream_token)
+                    .await
+                    .unwrap_err();
+            canceller.await.unwrap();
+            assert!(err_stream.message.contains("取消"), "{}", err_stream.message);
+            assert_eq!(read_compare_run(&*state.db.lock().unwrap(), &run_stream).unwrap().reserved, 100);
+        }
+
+        // Poisoned inflight lock is surfaced as an internal error.
+        let poisoned_state = make_state();
+        let poisoned_conv = {
+            let conn = poisoned_state.db.lock().unwrap();
+            repo::conversation::create(&conn, "poison").unwrap().id
+        };
+        let poisoned_run = {
+            let conn = poisoned_state.db.lock().unwrap();
+            let prov = repo::provider::create(
+                &conn,
+                &crate::contract::NewProvider {
+                    name: "Poison".into(),
+                    protocol: Protocol::OpenAiChat,
+                    base_url: format!("http://{addr}/s1"),
+                    preset_id: None,
+                    api_key: None,
+                    auth_mode: None,
+                },
+            )
+            .unwrap();
+            poisoned_state.creds.set(&prov.id, "sk").unwrap();
+            let model = repo::model::add(&conn, &prov.id, "remote", "M").unwrap();
+            let id = repo::new_id();
+            let branches = serde_json::to_string(&vec![ParallelCompareBranch {
+                run_id: "b".into(),
+                model_id: model.id,
+                status: "done".into(),
+                content: Some("branch".into()),
+                usage_tokens: 10,
+                error: None,
+            }])
+            .unwrap();
+            conn.execute(
+                "INSERT INTO parallel_compare_runs (id, conversation_id, run_ids_json, budget_tokens, reserved_tokens, used_tokens, synthesis_id, status, branches_json, created_at, updated_at)
+                 VALUES (?1, ?2, '[\"b\"]', 5000, 100, 10, NULL, 'awaiting_synthesis', ?3, 1, 1)",
+                params![&id, &poisoned_conv, branches],
+            )
+            .unwrap();
+            id
+        };
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = poisoned_state.inflight.lock().unwrap();
+            panic!("poison inflight");
+        }));
+        assert!(panicked.is_err());
+        let poison_err = synthesize_compare_run_inner(&poisoned_state, &poisoned_run, vec![], Some(10))
+            .await
+            .unwrap_err();
+        assert_eq!(poison_err.kind, ErrorKind::Internal);
+
+        // Finalization UPDATE failure propagates as an error.
+        let run_update_fail = make_run("/s1", 5000, 10, "done", Some("branch"), "awaiting_synthesis");
+        {
+            let conn = state.db.lock().unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_compare_update BEFORE UPDATE ON parallel_compare_runs
+                 BEGIN SELECT RAISE(ABORT, 'compare update failed'); END;",
+            )
+            .unwrap();
+        }
+        let update_err = synthesize_compare_run_inner(&state, &run_update_fail, vec![], Some(10))
+            .await
+            .unwrap_err();
+        assert!(!update_err.message.is_empty());
+        {
+            let conn = state.db.lock().unwrap();
+            conn.execute_batch("DROP TRIGGER fail_compare_update;").unwrap();
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn d02_synthesis_finalization_handles_concurrent_terminal_status_updates() {
+        let state = make_state();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (conv_id, run_cancel, run_completed_no_synth, run_already_completed) = {
+            let conn = state.db.lock().unwrap();
+            let conv = repo::conversation::create(&conn, "race").unwrap();
+            let new_run = |path: &str| {
+                let prov = repo::provider::create(
+                    &conn,
+                    &crate::contract::NewProvider {
+                        name: format!("Race {path}"),
+                        protocol: Protocol::OpenAiChat,
+                        base_url: format!("http://{addr}{path}"),
+                        preset_id: None,
+                        api_key: None,
+                        auth_mode: None,
+                    },
+                )
+                .unwrap();
+                state.creds.set(&prov.id, "sk-race").unwrap();
+                let model = repo::model::add(&conn, &prov.id, "remote", "M").unwrap();
+                let id = repo::new_id();
+                let branches = serde_json::to_string(&vec![ParallelCompareBranch {
+                    run_id: "b".into(),
+                    model_id: model.id,
+                    status: "done".into(),
+                    content: Some("branch".into()),
+                    usage_tokens: 10,
+                    error: None,
+                }])
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO parallel_compare_runs (id, conversation_id, run_ids_json, budget_tokens, reserved_tokens, used_tokens, synthesis_id, status, branches_json, created_at, updated_at)
+                     VALUES (?1, ?2, '[\"b\"]', 5000, 100, 10, NULL, 'awaiting_synthesis', ?3, 1, 1)",
+                    params![&id, &conv.id, branches],
+                )
+                .unwrap();
+                id
+            };
+            let rc = new_run("/sc");
+            let rcn = new_run("/sd");
+            let rac = new_run("/se");
+            (conv.id, rc, rcn, rac)
+        };
+        let body = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({"choices":[{"delta":{"content":"Concurrent answer"}}]})
+        );
+        let router = {
+            let db1 = state.db.clone();
+            let db2 = state.db.clone();
+            let db3 = state.db.clone();
+            let b1 = body.clone();
+            let b2 = body.clone();
+            let b3 = body.clone();
+            let rc_id = run_cancel.clone();
+            let rcn_id = run_completed_no_synth.clone();
+            let rac_id = run_already_completed.clone();
+            Router::new()
+                .route(
+                    "/sc/chat/completions",
+                    post(move || {
+                        let db = db1.clone();
+                        let rid = rc_id.clone();
+                        let body = b1.clone();
+                        async move {
+                            db.lock().unwrap().execute(
+                                "UPDATE parallel_compare_runs SET status = 'cancelled', reserved_tokens = 0 WHERE id = ?1",
+                                [&rid],
+                            ).unwrap();
+                            sse_response(vec![body])
+                        }
+                    }),
+                )
+                .route(
+                    "/sd/chat/completions",
+                    post(move || {
+                        let db = db2.clone();
+                        let rid = rcn_id.clone();
+                        let body = b2.clone();
+                        async move {
+                            db.lock().unwrap().execute(
+                                "UPDATE parallel_compare_runs SET status = 'completed', synthesis_id = NULL WHERE id = ?1",
+                                [&rid],
+                            ).unwrap();
+                            sse_response(vec![body])
+                        }
+                    }),
+                )
+                .route(
+                    "/se/chat/completions",
+                    post(move || {
+                        let db = db3.clone();
+                        let rid = rac_id.clone();
+                        let body = b3.clone();
+                        async move {
+                            db.lock().unwrap().execute(
+                                "UPDATE parallel_compare_runs SET status = 'completed', synthesis_id = 'existing-synth' WHERE id = ?1",
+                                [&rid],
+                            ).unwrap();
+                            sse_response(vec![body])
+                        }
+                    }),
+                )
+        };
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let err_cancel = synthesize_compare_run_inner(&state, &run_cancel, vec![], Some(10))
+            .await
+            .unwrap_err();
+        assert!(err_cancel.message.contains("已取消"), "{}", err_cancel.message);
+        assert_eq!(read_compare_run(&*state.db.lock().unwrap(), &run_cancel).unwrap().status, "cancelled");
+
+        let err_no_synth = synthesize_compare_run_inner(&state, &run_completed_no_synth, vec![], Some(10))
+            .await
+            .unwrap_err();
+        assert!(err_no_synth.message.contains("未写入"), "{}", err_no_synth.message);
+        assert_eq!(
+            read_compare_run(&*state.db.lock().unwrap(), &run_completed_no_synth).unwrap().status,
+            "completed"
+        );
+
+        let existing = synthesize_compare_run_inner(&state, &run_already_completed, vec![], Some(10))
+            .await
+            .unwrap();
+        assert_eq!(existing.status, "completed");
+        assert_eq!(existing.synthesis_id.as_deref(), Some("existing-synth"));
+        assert_eq!(existing.id, run_already_completed);
+        let _ = conv_id;
+        server.abort();
+    }
+
+    #[test]
+    fn d04_evidence_command_entrypoints_scopes_entities_quotes_and_claims() {
+        let mut state = make_state();
+        let dir = temp_dir("evidence");
+        state.data_dir = dir.clone();
+        let (conv_id, conv2_id, msg_id, msg2_id, doc_id, doc_ver_id, doc2_id, snap_id, snap_art, snap_other, msg_binding, art_binding) = {
+            let conn = state.db.lock().unwrap();
+            let project = crate::projects::repo::create(&conn, "P", None, None).unwrap();
+            let conv = repo::conversation::create(&conn, "evidence").unwrap();
+            let conv2 = repo::conversation::create(&conn, "other").unwrap();
+            conn.execute(
+                "UPDATE conversations SET project_id = ?1 WHERE id = ?2",
+                params![&project.id, &conv.id],
+            )
+            .unwrap();
+            let msg = repo::message::insert(
+                &conn,
+                &conv.id,
+                crate::contract::MessageRole::Assistant,
+                "answer",
+                crate::contract::MessageStatus::Done,
+                None,
+            )
+            .unwrap();
+            let msg2 = repo::message::insert(
+                &conn,
+                &conv2.id,
+                crate::contract::MessageRole::Assistant,
+                "other answer",
+                crate::contract::MessageStatus::Done,
+                None,
+            )
+            .unwrap();
+            let doc = repo::artifact::create(
+                &conn,
+                &dir,
+                &conv.id,
+                crate::contract::ArtifactType::Markdown,
+                "Doc",
+                "Alpha body",
+                None,
+                "user",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let doc2 = repo::artifact::create(
+                &conn,
+                &dir,
+                &conv2.id,
+                crate::contract::ArtifactType::Markdown,
+                "Other Doc",
+                "Other body",
+                None,
+                "user",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let now = repo::now_ms();
+            let fresh_rfc = chrono::Utc::now().to_rfc3339();
+            let snap = repo::new_id();
+            conn.execute(
+                "INSERT INTO source_snapshots (id, kind, title, safe_url, retrieved_at, published_at, snippet, snippet_basis, supports_facts, created_at)
+                 VALUES (?1, 'web', '报告', 'https://example.com/a', ?2, ?3, 'Alpha beta gamma', 'searchSnippet', 1, ?2)",
+                params![&snap, now, &fresh_rfc],
+            )
+            .unwrap();
+            let snap_art = repo::new_id();
+            conn.execute(
+                "INSERT INTO source_snapshots (id, kind, title, safe_url, retrieved_at, published_at, snippet, snippet_basis, supports_facts, created_at)
+                 VALUES (?1, 'web', '作品来源', 'https://example.com/b', ?2, 'not-a-date', 'Artifact quote text', 'searchSnippet', 1, ?2)",
+                params![&snap_art, now],
+            )
+            .unwrap();
+            let snap_other = repo::new_id();
+            conn.execute(
+                "INSERT INTO source_snapshots (id, kind, title, safe_url, retrieved_at, published_at, snippet, snippet_basis, supports_facts, created_at)
+                 VALUES (?1, 'web', '外部来源', 'https://example.com/c', 1000, NULL, 'Other secret quote', 'searchSnippet', 1, 1000)",
+                [&snap_other],
+            )
+            .unwrap();
+            let msg_bind = repo::new_id();
+            conn.execute(
+                "INSERT INTO message_sources (id, message_id, source_id, local_label, label_group, position, created_at)
+                 VALUES (?1, ?2, ?3, 'A1', 'manual', 0, 100)",
+                params![&msg_bind, &msg.id, &snap],
+            )
+            .unwrap();
+            let art_bind = repo::new_id();
+            conn.execute(
+                "INSERT INTO artifact_version_sources (id, artifact_id, version_id, source_id, local_label, label_group, position, verification_status, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 'B1', 'manual', 0, 'verified', 100)",
+                params![&art_bind, &doc.id, &doc.version_id, &snap_art],
+            )
+            .unwrap();
+            // Bind cross-conversation snapshot to conv2 message.
+            conn.execute(
+                "INSERT INTO message_sources (id, message_id, source_id, local_label, label_group, position, created_at)
+                 VALUES (?1, ?2, ?3, 'X1', 'manual', 0, 100)",
+                params![repo::new_id(), &msg2.id, &snap_other],
+            )
+            .unwrap();
+            (
+                conv.id,
+                conv2.id,
+                msg.id,
+                msg2.id,
+                doc.id,
+                doc.version_id,
+                doc2.id,
+                snap,
+                snap_art,
+                snap_other,
+                msg_bind,
+                art_bind,
+            )
+        };
+        let conn = state.db.lock().unwrap();
+
+        // Validate entities: missing/cross message, artifact, version, and binding.
+        assert_eq!(
+            evidence_locate_quote_inner(&conn, &snap_id, "Alpha", Some(&conv_id), None, None, Some("missing-msg"), None, None)
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+        assert!(evidence_locate_quote_inner(&conn, &snap_id, "Alpha", Some(&conv_id), None, None, Some(&msg2_id), None, None).is_err());
+        assert!(evidence_locate_quote_inner(&conn, &snap_art, "Artifact", Some(&conv_id), None, None, None, Some("missing-art"), None).is_err());
+        assert!(evidence_locate_quote_inner(&conn, &snap_art, "Artifact", Some(&conv_id), None, None, None, Some(&doc2_id), None).is_err());
+        assert!(evidence_locate_quote_inner(&conn, &snap_art, "Artifact", Some(&conv_id), None, None, None, Some(&doc_id), Some("bad-version")).is_err());
+        assert!(evidence_locate_quote_inner(&conn, &snap_art, "Artifact", Some(&conv_id), None, None, None, None, Some("missing-version")).is_err());
+        assert!(evidence_locate_quote_inner(&conn, &snap_art, "Artifact", Some(&conv_id), None, None, None, None, Some(&doc_ver_id)).is_ok());
+        assert!(evidence_locate_quote_inner(&conn, &snap_id, "Alpha", Some(&conv_id), None, Some("missing-binding"), None, None, None).is_err());
+        assert!(evidence_locate_quote_inner(&conn, &snap_id, "Alpha", Some(&conv2_id), None, Some(&msg_binding), None, None, None).is_err());
+        assert!(evidence_locate_quote_inner(&conn, &snap_art, "Artifact", Some(&conv2_id), None, Some(&art_binding), None, None, None).is_err());
+        assert!(evidence_locate_quote_inner(&conn, &snap_id, "Alpha", Some("missing-conv"), None, None, None, None, None).is_err());
+
+        // resolve_scope_conversation paths when conversation_id is omitted.
+        assert!(evidence_locate_quote_inner(&conn, &snap_id, "Alpha", None, None, None, Some(&msg_id), None, None).is_ok());
+        assert!(evidence_locate_quote_inner(&conn, &snap_id, "Alpha", None, None, None, Some("missing-msg"), None, None).is_err());
+        assert!(evidence_locate_quote_inner(&conn, &snap_art, "Artifact", None, None, None, None, Some(&doc_id), None).is_ok());
+        assert!(evidence_locate_quote_inner(&conn, &snap_art, "Artifact", None, None, None, None, Some("missing-art"), None).is_err());
+        assert!(evidence_locate_quote_inner(&conn, &snap_id, "Alpha", None, None, Some(&msg_binding), None, None, None).is_ok());
+        assert!(evidence_locate_quote_inner(&conn, &snap_art, "Artifact", None, None, Some(&art_binding), None, None, None).is_ok());
+        assert!(evidence_locate_quote_inner(&conn, &snap_id, "Alpha", None, None, Some("missing-binding"), None, None, None).is_err());
+        assert!(evidence_locate_quote_inner(&conn, &snap_id, "Alpha", None, None, None, None, None, None).is_err());
+        assert!(evidence_locate_quote_inner(
+            &conn,
+            "missing-snapshot",
+            "Alpha",
+            Some(&conv_id),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .is_err());
+
+        // Quote validation: blank, not found, case-insensitive match, and command wrappers.
+        assert!(evidence_locate_quote_inner(&conn, &snap_id, "   ", Some(&conv_id), None, None, None, None, None).is_err());
+        assert!(evidence_locate_quote_inner(&conn, &snap_id, "absent text", Some(&conv_id), None, None, None, None, None).is_err());
+        drop(conn);
+        let located = evidence_locate_quote(state_arg(&state), snap_id.clone(), " Alpha ".into(), Some(conv_id.clone()), None, None, None, None, None).unwrap();
+        assert_eq!(located.quote, "Alpha");
+        assert_eq!(&"Alpha beta gamma"[located.start..located.end], "Alpha");
+
+        let claims = evidence_verify_claims(
+            state_arg(&state),
+            conv_id.clone(),
+            vec![
+                ClaimVerifyInput {
+                    claim_id: "ci-match".into(),
+                    claim_text: "alpha".into(),
+                    snapshot_ids: vec![snap_id.clone(), snap_id.clone()],
+                    max_age_days: Some(180),
+                },
+                ClaimVerifyInput {
+                    claim_id: "blank-claim".into(),
+                    claim_text: "   ".into(),
+                    snapshot_ids: vec![snap_id.clone()],
+                    max_age_days: Some(180),
+                },
+                ClaimVerifyInput {
+                    claim_id: "cross-skip".into(),
+                    claim_text: "Other".into(),
+                    snapshot_ids: vec![snap_other.clone()],
+                    max_age_days: Some(180),
+                },
+                ClaimVerifyInput {
+                    claim_id: "empty-snapshots".into(),
+                    claim_text: "anything".into(),
+                    snapshot_ids: vec![],
+                    max_age_days: Some(180),
+                },
+                ClaimVerifyInput {
+                    claim_id: "bad-date".into(),
+                    claim_text: "Artifact".into(),
+                    snapshot_ids: vec![snap_art.clone()],
+                    max_age_days: Some(180),
+                },
+                ClaimVerifyInput {
+                    claim_id: "missing-snapshot".into(),
+                    claim_text: "anything".into(),
+                    snapshot_ids: vec!["ghost-snapshot".into()],
+                    max_age_days: Some(180),
+                },
+            ],
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(claims[0].verdict, "verified");
+        assert_eq!(claims[0].range.as_ref().unwrap().quote, "Alpha");
+        assert_eq!(claims[1].verdict, "unverified");
+        assert_eq!(claims[2].verdict, "unverified");
+        assert_eq!(claims[3].verdict, "unverified");
+        assert_eq!(claims[4].verdict, "verified");
+        assert_eq!(claims[5].verdict, "unverified");
+        let _ = (msg_binding, msg_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn d05_refresh_url_validation_and_create_refresh_edges() {
+        for ok in [
+            "https://8.8.8.8/x",
+            "https://[2606:4700:4700::1111]/x",
+            "http://localhost.localdomain/x",
+            "https://example.com/public",
+        ] {
+            assert!(validate_refresh_url(ok).is_ok(), "expected public URL ok: {ok}");
+        }
+        for bad in [
+            "https://198.51.100.1/x",
+            "https://203.0.113.1/x",
+            "https://192.88.99.1/x",
+            "http://[2002:c0a8:0101::]/x",
+            "http://[64:ff9b::c0a8:101]/x",
+            "http://[2001:db8::1]/x",
+            "http://[2001::1]/x",
+            "http://[100::1]/x",
+            "http://[fc00::1]/x",
+            "http://[fe80::1]/x",
+            "http://[fec0::1]/x",
+            "https://1.2.3.4.5/x",
+            "https://-bad.example/x",
+            "https://bad-.example/x",
+            "not a url",
+            "ftp://example.com/a",
+        ] {
+            assert!(validate_refresh_url(bad).is_err(), "expected URL blocked: {bad}");
+        }
+
+        // A 64-char DNS label exceeds the RFC limit and is rejected.
+        let long_label = format!("https://{}.example/x", "a".repeat(64));
+        assert!(validate_refresh_url(&long_label).is_err());
+        assert!(validate_refresh_url("https://./x").is_err());
+        assert!(is_disallowed_ip("2002:c0a8:0101::".parse().unwrap()));
+        assert!(is_disallowed_ip("64:ff9b::c0a8:101".parse().unwrap()));
+        assert!(is_disallowed_ip("64:ff9b::0808:0808".parse().unwrap()));
+        assert!(!is_disallowed_ip("2002:0808:0808::".parse().unwrap()));
+
+        let conn = test_conn();
+        let conv = repo::conversation::create(&conn, "refresh").unwrap();
+        let msg = repo::message::insert(
+            &conn,
+            &conv.id,
+            crate::contract::MessageRole::Assistant,
+            "answer",
+            crate::contract::MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        let old_sid = repo::new_id();
+        conn.execute(
+            "INSERT INTO source_snapshots (id, kind, title, safe_url, retrieved_at, snippet, snippet_basis, supports_facts, created_at)
+             VALUES (?1, 'web', '旧', 'https://example.com/src', 100, 'old line\nsame', 'searchSnippet', 1, 100)",
+            [&old_sid],
+        )
+        .unwrap();
+        let binding = repo::new_id();
+        conn.execute(
+            "INSERT INTO message_sources (id, message_id, source_id, local_label, label_group, position, created_at)
+             VALUES (?1, ?2, ?3, 'A1', 'manual', 0, 100)",
+            params![&binding, &msg.id, &old_sid],
+        )
+        .unwrap();
+        let new_sid = create_refreshed_snapshot(&conn, &old_sid, "new text", 200).unwrap();
+        let copied_url: String = conn
+            .query_row("SELECT safe_url FROM source_snapshots WHERE id = ?1", [&new_sid], |r| r.get(0))
+            .unwrap();
+        assert_eq!(copied_url, "https://example.com/src");
+        assert!(create_refreshed_snapshot(&conn, "missing-old", "x", 200).is_err());
+        assert_eq!(sha256_str("abc").len(), 64);
+        let diff = diff_lines("old\nkeep\n", "keep\nnew\n");
+        assert!(diff.iter().any(|d| d.kind == "removed" && d.text == "old"));
+        assert!(diff.iter().any(|d| d.kind == "added" && d.text == "new"));
+
+        // Source refresh command bindings.
+        assert!(validate_refresh_binding_scope(&conn, &binding, &old_sid, Some(&conv.id)).is_ok());
+        assert!(validate_refresh_binding_scope(&conn, "missing-binding", &old_sid, None).is_err());
+        assert!(validate_refresh_binding_scope(&conn, &binding, "wrong-snap", None).is_err());
+        assert!(validate_refresh_binding_scope(&conn, "missing-binding", &old_sid, Some("missing-conv")).is_err());
+    }
+
+    #[tokio::test]
+    async fn d05_source_refresh_command_and_confirm_update_cover_flow_and_fallback() {
+        let mut state = make_state();
+        let dir = temp_dir("refresh-cmd");
+        state.data_dir = dir.clone();
+        let (conv_id, msg_id, binding_changed, old_changed, binding_unchanged, old_unchanged, binding_weird_url, old_weird_url, binding_cancel, old_cancel, binding_fail, old_fail) = {
+            let conn = state.db.lock().unwrap();
+            let conv = repo::conversation::create(&conn, "refresh-cmd").unwrap();
+            let msg = repo::message::insert(
+                &conn,
+                &conv.id,
+                crate::contract::MessageRole::Assistant,
+                "answer",
+                crate::contract::MessageStatus::Done,
+                None,
+            )
+            .unwrap();
+            let make = |safe_url: Option<&str>, snippet: &str| -> (String, String) {
+                let sid = repo::new_id();
+                conn.execute(
+                    "INSERT INTO source_snapshots (id, kind, title, safe_url, retrieved_at, snippet, snippet_basis, supports_facts, created_at)
+                     VALUES (?1, 'web', '旧', ?2, 100, ?3, 'searchSnippet', 1, 100)",
+                    params![&sid, safe_url, snippet],
+                )
+                .unwrap();
+                let bid = repo::new_id();
+                conn.execute(
+                    "INSERT INTO message_sources (id, message_id, source_id, local_label, label_group, position, created_at)
+                     VALUES (?1, ?2, ?3, ?4, 'manual', 0, 100)",
+                    params![&bid, &msg.id, &sid, format!("L-{bid}")],
+                )
+                .unwrap();
+                (bid, sid)
+            };
+            let (bc, oc) = make(Some("https://example.com/src"), "old line\nsame");
+            let (bu, ou) = make(Some("ftp://example.com/src"), "same");
+            let (bw, ow) = make(Some("ftp://example.com/none"), "same");
+            let (bx, ox) = make(Some("https://example.com/cancel"), "cancel old");
+            let (bf, of) = make(Some("https://localhost.localdomain/fail"), "fail old");
+            (
+                conv.id, msg.id, bc, oc, bu, ou, bw, ow, bx, ox, bf, of,
+            )
+        };
+
+        let changed = source_snapshot_refresh(
+            state_arg(&state),
+            binding_changed.clone(),
+            old_changed.clone(),
+            Some("new line\nsame\nadded".into()),
+            Some(conv_id.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(changed.changed);
+        assert!(!changed.offline_fallback);
+        assert!(!changed.confirmed);
+        assert_eq!(changed.diff.iter().filter(|d| d.kind == "removed").count(), 1);
+        assert_eq!(changed.diff.iter().filter(|d| d.kind == "added").count(), 2);
+        {
+            let conn = state.db.lock().unwrap();
+            let new_sid: Option<String> = conn
+                .query_row(
+                    "SELECT new_snapshot_id FROM source_refresh_records WHERE id = ?1",
+                    [&changed.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(new_sid.is_some());
+        }
+
+        let unchanged = source_snapshot_refresh(
+            state_arg(&state),
+            binding_unchanged.clone(),
+            old_unchanged.clone(),
+            Some("same".into()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!unchanged.changed);
+        assert!(!unchanged.offline_fallback);
+        assert!(unchanged.diff.is_empty());
+        {
+            let conn = state.db.lock().unwrap();
+            let new_sid: Option<String> = conn
+                .query_row(
+                    "SELECT new_snapshot_id FROM source_refresh_records WHERE id = ?1",
+                    [&unchanged.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(new_sid.is_none());
+        }
+
+        let weird = source_snapshot_refresh(
+            state_arg(&state),
+            binding_weird_url.clone(),
+            old_weird_url.clone(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(weird.offline_fallback);
+        assert!(!weird.changed);
+
+        // Strict offline blocks even supplied content.
+        crate::runtime::set_strict_offline_active(true);
+        let offline = source_snapshot_refresh(
+            state_arg(&state),
+            binding_changed.clone(),
+            old_changed.clone(),
+            Some("ignored".into()),
+            Some(conv_id.clone()),
+        )
+        .await
+        .unwrap();
+        crate::runtime::set_strict_offline_active(false);
+        assert!(offline.offline_fallback);
+        assert!(!offline.changed);
+
+        // Cancel in-flight refresh via the inflight map.
+        let fut = source_snapshot_refresh(
+            state_arg(&state),
+            binding_cancel.clone(),
+            old_cancel.clone(),
+            None,
+            None,
+        );
+        let canceller = async {
+            loop {
+                tokio::task::yield_now().await;
+                let key = state
+                    .inflight
+                    .lock()
+                    .unwrap()
+                    .keys()
+                    .find(|k| k.starts_with(&format!("refresh:{binding_cancel}:")))
+                    .cloned();
+                if let Some(key) = key {
+                    let token = state.inflight.lock().unwrap().get(&key).unwrap().clone();
+                    token.cancel();
+                    break;
+                }
+            }
+        };
+        let (cancel_res, _) = tokio::join!(fut, canceller);
+        let cancel_err = cancel_res.unwrap_err();
+        assert_eq!(cancel_err.kind, ErrorKind::Network);
+        assert!(cancel_err.message.contains("取消"));
+        assert!(state.inflight.lock().unwrap().keys().all(|k| !k.starts_with("refresh:")));
+
+        // DNS/private resolution failure falls back to offline record and logs error audit.
+        let failed = source_snapshot_refresh(
+            state_arg(&state),
+            binding_fail.clone(),
+            old_fail.clone(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(failed.offline_fallback);
+        {
+            let conn = state.db.lock().unwrap();
+            let audits = repo::settings::list_outbound_audit(&conn, Some(100)).unwrap();
+            assert!(audits.iter().any(|a| a.category == "fetch" && a.outcome == "cancelled"));
+            assert!(audits.iter().any(|a| a.category == "fetch" && a.outcome == "error"));
+        }
+
+        // Confirm update error paths and artifact binding update via command wrapper.
+        assert!(source_binding_confirm_update(
+            state_arg(&state),
+            "missing-refresh".into(),
+            true,
+        )
+        .is_err());
+        let no_new_record = repo::new_id();
+        {
+            let conn = state.db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO source_refresh_records (id, binding_id, old_snapshot_id, new_snapshot_id, old_hash, new_hash, diff_json, changed, offline_fallback, confirmed, created_at)
+                 VALUES (?1, ?2, ?3, NULL, 'h', 'h', 'bad-json', 0, 1, 0, 1)",
+                params![&no_new_record, &binding_changed, &old_changed],
+            )
+            .unwrap();
+        }
+        assert!(source_binding_confirm_update(state_arg(&state), no_new_record.clone(), true).is_err());
+        let no_confirm = source_binding_confirm_update(state_arg(&state), no_new_record.clone(), false).unwrap();
+        assert!(!no_confirm.confirmed);
+        assert!(!no_confirm.changed);
+        assert!(no_confirm.diff.is_empty());
+
+        let missing_binding_record = repo::new_id();
+        {
+            let conn = state.db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO source_refresh_records (id, binding_id, old_snapshot_id, new_snapshot_id, old_hash, new_hash, diff_json, changed, offline_fallback, confirmed, created_at)
+                 VALUES (?1, 'no-such-binding', ?2, ?3, 'h', 'h2', '[]', 1, 0, 0, 1)",
+                params![&missing_binding_record, &old_changed, &changed.id],
+            )
+            .unwrap();
+        }
+        let missing_err = source_binding_confirm_update(state_arg(&state), missing_binding_record, true).unwrap_err();
+        assert_eq!(missing_err.kind, ErrorKind::NotFound);
+
+        // Artifact-bound confirm uses artifact_version_sources update branch.
+        let (artifact_id, version_id, artifact_snapshot_new, artifact_refresh) = {
+            let conn = state.db.lock().unwrap();
+            let doc = repo::artifact::create(
+                &conn,
+                &dir,
+                &conv_id,
+                crate::contract::ArtifactType::Markdown,
+                "Doc",
+                "body",
+                None,
+                "user",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let old_sid = repo::new_id();
+            let new_sid = repo::new_id();
+            for (sid, snippet) in [(&old_sid, "old"), (&new_sid, "new")] {
+                conn.execute(
+                    "INSERT INTO source_snapshots (id, kind, title, safe_url, retrieved_at, snippet, snippet_basis, supports_facts, created_at)
+                     VALUES (?1, 'web', 'T', 'https://example.com/a', 1, ?2, 'searchSnippet', 1, 1)",
+                    params![sid, snippet],
+                )
+                .unwrap();
+            }
+            let bind_id = repo::new_id();
+            conn.execute(
+                "INSERT INTO artifact_version_sources (id, artifact_id, version_id, source_id, local_label, label_group, position, verification_status, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 'A1', 'manual', 0, 'verified', 1)",
+                params![&bind_id, &doc.id, &doc.version_id, &old_sid],
+            )
+            .unwrap();
+            let rec_id = repo::new_id();
+            conn.execute(
+                "INSERT INTO source_refresh_records (id, binding_id, old_snapshot_id, new_snapshot_id, old_hash, new_hash, diff_json, changed, offline_fallback, confirmed, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 'h1', 'h2', '[]', 1, 0, 0, 1)",
+                params![&rec_id, &bind_id, &old_sid, &new_sid],
+            )
+            .unwrap();
+            (doc.id, doc.version_id, new_sid, (rec_id, bind_id))
+        };
+        {
+            let conn = state.db.lock().unwrap();
+            assert!(validate_refresh_binding_scope(
+                &conn,
+                &artifact_refresh.1,
+                "wrong-snapshot",
+                Some(&conv_id),
+            )
+            .is_err());
+        }
+        let confirmed = source_binding_confirm_update(state_arg(&state), artifact_refresh.0, true).unwrap();
+        assert!(confirmed.confirmed);
+        {
+            let conn = state.db.lock().unwrap();
+            let bound: String = conn
+                .query_row(
+                    "SELECT source_id FROM artifact_version_sources WHERE id = ?1",
+                    [&artifact_refresh.1],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(bound, artifact_snapshot_new);
+        }
+        // Missing old snapshot after binding lookup returns not found.
+        let (missing_binding, missing_snapshot) = {
+            let conn = state.db.lock().unwrap();
+            let sid = repo::new_id();
+            conn.execute(
+                "INSERT INTO source_snapshots (id, kind, title, safe_url, retrieved_at, snippet, snippet_basis, supports_facts, created_at)
+                 VALUES (?1, 'web', 'T', 'https://example.com/a', 1, 'old', 'searchSnippet', 1, 1)",
+                [&sid],
+            )
+            .unwrap();
+            let bid = repo::new_id();
+            conn.execute(
+                "INSERT INTO message_sources (id, message_id, source_id, local_label, label_group, position, created_at)
+                 VALUES (?1, ?2, ?3, 'MISSING', 'manual', 0, 1)",
+                params![&bid, &msg_id, &sid],
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+            conn.execute("DELETE FROM source_snapshots WHERE id = ?1", [&sid]).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+            (bid, sid)
+        };
+        let missing_snapshot_err = source_snapshot_refresh(
+            state_arg(&state),
+            missing_binding,
+            missing_snapshot,
+            Some("new".into()),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing_snapshot_err.kind, ErrorKind::NotFound);
+        let _ = (msg_id, artifact_id, version_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[tokio::test]
+    async fn d05_fetch_outcome_handles_invalid_url_cancel_dns_block_and_wrapper() {
+        assert!(fetch_source_text_http("ftp://example.com/file").await.is_none());
+        assert!(matches!(
+            fetch_source_text_http_outcome("not a url", None).await,
+            SourceFetchOutcome::Failed
+        ));
+
+        let pre_cancelled = CancellationToken::new();
+        pre_cancelled.cancel();
+        assert!(matches!(
+            fetch_source_text_http_outcome("https://8.8.8.8/x", Some(&pre_cancelled)).await,
+            SourceFetchOutcome::Cancelled
+        ));
+        assert!(matches!(
+            fetch_source_text_http_outcome("https://example.com/x", Some(&pre_cancelled)).await,
+            SourceFetchOutcome::Cancelled
+        ));
+
+        // localhost.localdomain resolves to loopback/unspecified and must be rejected after DNS.
+        let local = fetch_source_text_http_outcome("https://localhost.localdomain/x", None).await;
+        assert!(matches!(local, SourceFetchOutcome::Failed));
+        let no_dns = fetch_source_text_http_outcome("https://nonexistent.invalid/x", None).await;
+        assert!(matches!(no_dns, SourceFetchOutcome::Failed));
+        assert!(fetch_source_text_http("http://127.0.0.1/x").await.is_none());
+    }
+
+}

@@ -3015,3 +3015,2256 @@ mod q02r4_workspace_b_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod coverage_b_extra_tests {
+    use super::*;
+    use crate::contract::{
+        AssetKind, AssetParseStatus, ErrorKind, InMemoryCredentialStore, NewProvider, Protocol,
+    };
+    use tokio_util::sync::CancellationToken;
+    use crate::repo::test_conn;
+    use axum::{
+        body::Body,
+        http::{header, StatusCode},
+        response::{IntoResponse, Response},
+        routing::post,
+        Router,
+    };
+    use std::sync::Arc;
+    use tauri::State;
+
+    fn state_arg<'a>(state: &'a AppState) -> State<'a, AppState> {
+        assert_eq!(
+            std::mem::size_of::<State<'_, AppState>>(),
+            std::mem::size_of::<&AppState>()
+        );
+        unsafe { std::mem::transmute::<&'a AppState, State<'a, AppState>>(state) }
+    }
+
+    fn make_state() -> AppState {
+        AppState::new(test_conn(), Arc::new(InMemoryCredentialStore::new()))
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("mc-cov-b-{tag}-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sse_response(chunks: Vec<String>) -> Response {
+        let body = futures_util::stream::iter(chunks.into_iter().map(|s| {
+            Ok::<_, std::io::Error>(axum::body::Bytes::from(s))
+        }));
+        (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            Body::from_stream(body),
+        )
+            .into_response()
+    }
+
+    fn finished_sse(content: &str) -> String {
+        let mut out = String::new();
+        if !content.is_empty() {
+            out.push_str(&format!(
+                "data: {}\n\n",
+                serde_json::json!({"choices":[{"delta":{"content": content}}]})
+            ));
+        }
+        out.push_str("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n");
+        out.push_str("data: [DONE]\n\n");
+        out
+    }
+
+    fn mention_ref(kind: MentionKind, id: &str) -> MentionReference {
+        MentionReference {
+            kind,
+            id: id.to_owned(),
+            version_id: None,
+            scope: String::new(),
+            excerpt_hash: String::new(),
+            label: "m".into(),
+            valid: true,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn b01_artifact_tab_layout_commands_roundtrip_and_corrupt_json_fallback() {
+        let state = make_state();
+        let conv_id = {
+            let conn = state.db.lock().unwrap();
+            repo::conversation::create(&conn, "tabs").unwrap().id
+        };
+        let default = artifact_tabs_get(state_arg(&state), conv_id.clone()).unwrap();
+        assert_eq!(default.conversation_id, conv_id);
+        assert!(default.tab_ids.is_empty());
+        assert!(default.pinned.is_empty());
+        assert!(!default.split);
+        assert!(default.active_id.is_none());
+        assert!(!default.expanded);
+
+        let layout = ArtifactTabLayout {
+            conversation_id: conv_id.clone(),
+            tab_ids: vec!["a1".into(), "a2".into()],
+            pinned: vec!["a1".into()],
+            split: true,
+            active_id: Some("a1".into()),
+            expanded: true,
+        };
+        let saved = artifact_tabs_save(state_arg(&state), layout.clone()).unwrap();
+        assert_eq!(saved, layout);
+        let loaded = artifact_tabs_get(state_arg(&state), conv_id.clone()).unwrap();
+        assert_eq!(loaded, layout);
+
+        let updated = ArtifactTabLayout {
+            conversation_id: conv_id.clone(),
+            tab_ids: vec!["a3".into()],
+            pinned: vec![],
+            split: false,
+            active_id: None,
+            expanded: false,
+        };
+        assert_eq!(artifact_tabs_save(state_arg(&state), updated.clone()).unwrap(), updated);
+        assert_eq!(artifact_tabs_get(state_arg(&state), conv_id.clone()).unwrap(), updated);
+
+        {
+            let conn = state.db.lock().unwrap();
+            conn.execute(
+                "UPDATE artifact_tab_layouts SET tab_ids_json = 'bad', pinned_json = 'bad' WHERE conversation_id = ?1",
+                [&conv_id],
+            )
+            .unwrap();
+        }
+        let corrupt = artifact_tabs_get(state_arg(&state), conv_id.clone()).unwrap();
+        assert!(corrupt.tab_ids.is_empty());
+        assert!(corrupt.pinned.is_empty());
+
+        let missing = ArtifactTabLayout {
+            conversation_id: "missing-conv".into(),
+            ..layout
+        };
+        assert!(artifact_tabs_save(state_arg(&state), missing).is_err());
+    }
+
+    #[test]
+    fn b02_branch_selection_and_variant_commands_and_self_cycle_filter() {
+        let state = make_state();
+        let (conv_id, other_conv_id, parent_id, variant_id, variant_msg_id) = {
+            let conn = state.db.lock().unwrap();
+            let conv = repo::conversation::create(&conn, "branch").unwrap();
+            let other = repo::conversation::create(&conn, "other").unwrap();
+            let parent = repo::message::insert(
+                &conn,
+                &conv.id,
+                MessageRole::User,
+                "question",
+                MessageStatus::Done,
+                None,
+            )
+            .unwrap();
+            let variant = repo::message::insert(
+                &conn,
+                &conv.id,
+                MessageRole::Assistant,
+                "variant reply",
+                MessageStatus::Done,
+                None,
+            )
+            .unwrap();
+            let variant_id = "var-1".to_string();
+            conn.execute(
+                "UPDATE messages SET parent_message_id = ?1, variant_id = ?2 WHERE id = ?3",
+                params![&parent.id, &variant_id, &variant.id],
+            )
+            .unwrap();
+            (conv.id, other.id, parent.id, variant_id, variant.id)
+        };
+
+        let original = message_select_variant(
+            state_arg(&state),
+            conv_id.clone(),
+            parent_id.clone(),
+            "__original__".into(),
+        )
+        .unwrap();
+        assert_eq!(original.id, parent_id);
+        assert_eq!(
+            repo::settings::get(
+                &*state.db.lock().unwrap(),
+                &branch_selection_key(&conv_id, &parent_id)
+            )
+            .unwrap()
+            .as_deref(),
+            Some("__original__")
+        );
+        assert!(message_select_variant(
+            state_arg(&state),
+            other_conv_id.clone(),
+            parent_id.clone(),
+            "__original__".into(),
+        )
+        .is_err());
+        let selected = message_select_variant(
+            state_arg(&state),
+            conv_id.clone(),
+            parent_id.clone(),
+            variant_id.clone(),
+        )
+        .unwrap();
+        assert_eq!(selected.id, variant_msg_id);
+        assert!(message_select_variant(
+            state_arg(&state),
+            conv_id.clone(),
+            parent_id.clone(),
+            "missing-variant".into(),
+        )
+        .is_err());
+
+        // Explicit content path creates a variant and updates selection without touching manual model.
+        repo::settings::set(&*state.db.lock().unwrap(), "model.manual_id", "manual-model").unwrap();
+        let created = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(chat_branch_retry(
+                state_arg(&state),
+                conv_id.clone(),
+                parent_id.clone(),
+                "model-explicit".into(),
+                Some("second variant".into()),
+                Some("req-explicit".into()),
+            ))
+            .unwrap();
+        assert_eq!(created.content, "second variant");
+        assert_eq!(created.parent_message_id.as_deref(), Some(parent_id.as_str()));
+        assert!(created.variant_id.is_some());
+        assert_eq!(
+            repo::settings::get(
+                &*state.db.lock().unwrap(),
+                &branch_selection_key(&conv_id, &parent_id)
+            )
+            .unwrap()
+            .as_deref(),
+            created.variant_id.as_deref()
+        );
+        assert_eq!(
+            repo::settings::get(&*state.db.lock().unwrap(), "model.manual_id")
+                .unwrap()
+                .as_deref(),
+            Some("manual-model")
+        );
+        let wrong_parent = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(chat_branch_retry(
+                state_arg(&state),
+                other_conv_id.clone(),
+                parent_id.clone(),
+                "model-explicit".into(),
+                Some("bad".into()),
+                None,
+            ))
+            .unwrap_err();
+        assert_eq!(wrong_parent.kind, ErrorKind::Invalid);
+        let missing_parent = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(chat_branch_retry(
+                state_arg(&state),
+                conv_id.clone(),
+                "missing-parent".into(),
+                "model-explicit".into(),
+                Some("bad".into()),
+                None,
+            ))
+            .unwrap_err();
+        assert_eq!(missing_parent.kind, ErrorKind::NotFound);
+
+        // Branch filter edge cases: fallback when selected variant is missing and self-parent cycle.
+        let conn = state.db.lock().unwrap();
+        let p = repo::message::insert(
+            &conn,
+            &conv_id,
+            MessageRole::User,
+            "fork root",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        let mut variant_ids = Vec::new();
+        for idx in 0..2 {
+            let v = repo::message::insert(
+                &conn,
+                &conv_id,
+                MessageRole::Assistant,
+                &format!("fork variant {idx}"),
+                MessageStatus::Done,
+                None,
+            )
+            .unwrap();
+            let vid = format!("fork-{idx}");
+            conn.execute(
+                "UPDATE messages SET parent_message_id = ?1, variant_id = ?2, created_at = ?3 WHERE id = ?4",
+                params![&p.id, &vid, 100 + idx, &v.id],
+            )
+            .unwrap();
+            variant_ids.push((v.id, vid));
+        }
+        repo::settings::set(
+            &conn,
+            &branch_selection_key(&conv_id, &p.id),
+            "does-not-exist",
+        )
+        .unwrap();
+        let all = repo::message::list(&conn, &conv_id).unwrap();
+        let filtered = filter_active_branch_history(&conn, &conv_id, all);
+        let ids: Vec<&str> = filtered.iter().map(|m| m.id.as_str()).collect();
+        assert!(ids.contains(&variant_ids[1].0.as_str()), "fallback must use last variant");
+        assert!(!ids.contains(&variant_ids[0].0.as_str()));
+
+        let cycle_conv = repo::conversation::create(&conn, "cycle").unwrap();
+        let m1 = repo::message::insert(&conn, &cycle_conv.id, MessageRole::User, "a", MessageStatus::Done, None).unwrap();
+        let m2 = repo::message::insert(&conn, &cycle_conv.id, MessageRole::Assistant, "b", MessageStatus::Done, None).unwrap();
+        conn.execute(
+            "UPDATE messages SET parent_message_id = ?1 WHERE id = ?1",
+            [&m1.id],
+        )
+        .unwrap();
+        let cycle_all = repo::message::list(&conn, &cycle_conv.id).unwrap();
+        let kept = filter_active_branch_history(&conn, &cycle_conv.id, cycle_all);
+        assert_eq!(kept.len(), 2);
+        assert!(kept.iter().any(|m| m.id == m1.id));
+        assert!(kept.iter().any(|m| m.id == m2.id));
+        let single = vec![kept[0].clone()];
+        assert_eq!(filter_active_branch_history(&conn, &cycle_conv.id, single.clone()).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn b02_chat_branch_retry_real_adapter_stream_error_and_cancel_paths() {
+        let app = Router::new()
+            .route(
+                "/ok/chat/completions",
+                post(|| async {
+                    let body = format!(
+                        "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                        serde_json::json!({"choices":[{"delta":{"reasoning_content":"plan"}}]}),
+                        serde_json::json!({"choices":[{"delta":{"content":"Branch stream reply"}}]}),
+                        serde_json::json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":2}}),
+                    );
+                    sse_response(vec![body])
+                }),
+            )
+            .route(
+                "/empty/chat/completions",
+                post(|| async { sse_response(vec![finished_sse("")]) }),
+            )
+            .route(
+                "/streamerr/chat/completions",
+                post(|| async {
+                    sse_response(vec![
+                        "data: {\"error\":{\"message\":\"branch boom\"}}\n\ndata: [DONE]\n\n".into(),
+                    ])
+                }),
+            )
+            .route(
+                "/http500/chat/completions",
+                post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "branch down") }),
+            )
+            .route(
+                "/slow/chat/completions",
+                post(|| async {
+                    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                    sse_response(vec![finished_sse("late")])
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let state = AppState::new(test_conn(), Arc::new(InMemoryCredentialStore::new()));
+        let (conv_id, parent_id, model_ok, model_empty, model_streamerr, model_500, model_slow) = {
+            let conn = state.db.lock().unwrap();
+            let conv = repo::conversation::create(&conn, "retry").unwrap();
+            let parent = repo::message::insert(
+                &conn,
+                &conv.id,
+                MessageRole::User,
+                "hello",
+                MessageStatus::Done,
+                None,
+            )
+            .unwrap();
+            let mut models = Vec::new();
+            for (path, name) in [
+                ("/ok", "ok"),
+                ("/empty", "empty"),
+                ("/streamerr", "streamerr"),
+                ("/http500", "http500"),
+                ("/slow", "slow"),
+            ] {
+                let prov = repo::provider::create(
+                    &conn,
+                    &NewProvider {
+                        name: name.into(),
+                        protocol: Protocol::OpenAiChat,
+                        base_url: format!("http://{addr}{path}"),
+                        preset_id: None,
+                        api_key: None,
+                        auth_mode: None,
+                    },
+                )
+                .unwrap();
+                state.creds.set(&prov.id, "sk-branch").unwrap();
+                let model = repo::model::add(&conn, &prov.id, "remote", name).unwrap();
+                models.push(model.id);
+            }
+            (
+                conv.id,
+                parent.id,
+                models[0].clone(),
+                models[1].clone(),
+                models[2].clone(),
+                models[3].clone(),
+                models[4].clone(),
+            )
+        };
+
+        let reply = chat_branch_retry(
+            state_arg(&state),
+            conv_id.clone(),
+            parent_id.clone(),
+            model_ok.clone(),
+            None,
+            Some("req-branch-ok".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply.content, "Branch stream reply");
+        assert_eq!(reply.parent_message_id.as_deref(), Some(parent_id.as_str()));
+        assert!(reply.variant_id.is_some());
+        assert_eq!(reply.status, MessageStatus::Done);
+        assert!(state.inflight.lock().unwrap().is_empty());
+
+        let reply_no_req = chat_branch_retry(
+            state_arg(&state),
+            conv_id.clone(),
+            parent_id.clone(),
+            model_ok,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply_no_req.content, "Branch stream reply");
+        assert!(state.inflight.lock().unwrap().is_empty());
+
+        let empty_err = chat_branch_retry(
+            state_arg(&state),
+            conv_id.clone(),
+            parent_id.clone(),
+            model_empty,
+            None,
+            Some("req-branch-empty".into()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(empty_err.kind, ErrorKind::Provider);
+        assert!(empty_err.message.contains("为空"));
+        assert!(!state.inflight.lock().unwrap().contains_key("req-branch-empty"));
+
+        let stream_err = chat_branch_retry(
+            state_arg(&state),
+            conv_id.clone(),
+            parent_id.clone(),
+            model_streamerr,
+            None,
+            Some("req-branch-se".into()),
+        )
+        .await
+        .unwrap_err();
+        assert!(stream_err.message.contains("branch boom"));
+        assert!(!state.inflight.lock().unwrap().contains_key("req-branch-se"));
+
+        let http_err = chat_branch_retry(
+            state_arg(&state),
+            conv_id.clone(),
+            parent_id.clone(),
+            model_500,
+            None,
+            Some("req-branch-500".into()),
+        )
+        .await
+        .unwrap_err();
+        assert!(http_err.message.contains("500"));
+        assert!(!state.inflight.lock().unwrap().contains_key("req-branch-500"));
+
+        let other_conv_id = {
+            let conn = state.db.lock().unwrap();
+            repo::conversation::create(&conn, "other-retry").unwrap().id
+        };
+        let wrong_real_parent = chat_branch_retry(
+            state_arg(&state),
+            other_conv_id,
+            parent_id.clone(),
+            model_slow.clone(),
+            None,
+            Some("req-wrong-real".into()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(wrong_real_parent.kind, ErrorKind::Invalid);
+
+        // A slow but successful response persists a variant as well.
+        let late = chat_branch_retry(
+            state_arg(&state),
+            conv_id.clone(),
+            parent_id.clone(),
+            model_slow.clone(),
+            None,
+            Some("req-branch-late".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(late.content, "late");
+
+        let fut = chat_branch_retry(
+            state_arg(&state),
+            conv_id.clone(),
+            parent_id.clone(),
+            model_slow,
+            None,
+            Some("req-branch-cancel".into()),
+        );
+        let canceller = async {
+            loop {
+                tokio::task::yield_now().await;
+                if let Some(token) = state
+                    .inflight
+                    .lock()
+                    .unwrap()
+                    .get("req-branch-cancel")
+                    .cloned()
+                {
+                    token.cancel();
+                    break;
+                }
+            }
+        };
+        let (cancel_res, _) = tokio::join!(fut, canceller);
+        let cancel_err = cancel_res.unwrap_err();
+        assert_eq!(cancel_err.kind, ErrorKind::Network);
+        assert!(cancel_err.message.contains("取消"));
+        assert!(!state.inflight.lock().unwrap().contains_key("req-branch-cancel"));
+        let variant_count: i64 = {
+            let conn = state.db.lock().unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM messages WHERE parent_message_id = ?1 AND variant_id IS NOT NULL",
+                [&parent_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(variant_count, 3, "failed/cancelled retries must not persist variants");
+        server.abort();
+    }
+
+    #[test]
+    fn b03_mention_search_candidates_cover_all_kinds_filters_and_wrapper() {
+        let mut state = make_state();
+        let dir = temp_dir("mention-search");
+        state.data_dir = dir.clone();
+        let conn = state.db.lock().unwrap();
+        let p1 = crate::projects::repo::create(&conn, "Alpha P1", None, None).unwrap();
+        let p2 = crate::projects::repo::create(&conn, "Beta P2", None, None).unwrap();
+        let p_arch = crate::projects::repo::create(&conn, "Archived Project", None, None).unwrap();
+        crate::projects::repo::set_archived(&conn, &p_arch.id, true).unwrap();
+
+        let c1 = repo::conversation::create(&conn, "Alpha 会话").unwrap();
+        let c_same = repo::conversation::create(&conn, "Alpha 同项目").unwrap();
+        let c_priv = repo::conversation::create(&conn, "Alpha 私密").unwrap();
+        let c_trash = repo::conversation::create(&conn, "Alpha 回收").unwrap();
+        let c_cross = repo::conversation::create(&conn, "Alpha 跨项目").unwrap();
+        let c_noproject = repo::conversation::create(&conn, "No Project").unwrap();
+        let c_arch = repo::conversation::create(&conn, "Archived Conv").unwrap();
+        for (cid, pid) in [
+            (&c1.id, Some(&p1.id)),
+            (&c_same.id, Some(&p1.id)),
+            (&c_priv.id, Some(&p1.id)),
+            (&c_trash.id, Some(&p1.id)),
+            (&c_cross.id, Some(&p2.id)),
+            (&c_noproject.id, None),
+            (&c_arch.id, Some(&p_arch.id)),
+        ] {
+            conn.execute(
+                "UPDATE conversations SET project_id = ?1 WHERE id = ?2",
+                params![pid, cid],
+            )
+            .unwrap();
+        }
+        conn.execute("INSERT INTO private_sessions(id) VALUES (?1)", [&c_priv.id]).unwrap();
+        repo::conversation::trash(&conn, &c_trash.id).unwrap();
+
+        let doc = repo::artifact::create(
+            &conn,
+            &dir,
+            &c1.id,
+            crate::contract::ArtifactType::Markdown,
+            "Alpha 作品",
+            "# Alpha",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let msg_match = repo::message::insert(&conn, &c1.id, MessageRole::User, "Alpha 消息", MessageStatus::Done, None).unwrap();
+        let _msg_unrelated = repo::message::insert(&conn, &c1.id, MessageRole::User, "完全无关", MessageStatus::Done, None).unwrap();
+        let msg_empty = repo::message::insert(&conn, &c1.id, MessageRole::User, "   ", MessageStatus::Done, None).unwrap();
+        let msg_same = repo::message::insert(&conn, &c_same.id, MessageRole::User, "Alpha 同项目消息", MessageStatus::Done, None).unwrap();
+        let msg_cross = repo::message::insert(&conn, &c_cross.id, MessageRole::User, "Alpha 跨项目消息", MessageStatus::Done, None).unwrap();
+        let msg_priv = repo::message::insert(&conn, &c_priv.id, MessageRole::User, "Alpha 私密消息", MessageStatus::Done, None).unwrap();
+        let msg_trash = repo::message::insert(&conn, &c_trash.id, MessageRole::User, "Alpha 回收消息", MessageStatus::Done, None).unwrap();
+        let _ = (msg_same.id.clone(), msg_empty.id.clone());
+
+        let asset = repo::asset::upsert_by_sha256(
+            &conn,
+            repo::asset::UpsertAssetInput {
+                sha256: "b03_asset_message",
+                original_name: "AlphaMessage.txt",
+                kind: AssetKind::Text,
+                mime: "text/plain",
+                size_bytes: 5,
+                relative_path: "attachments/objects/b0/b3/alpha.txt",
+                parse_status: AssetParseStatus::Parsed,
+                parse_error: None,
+                meta: None,
+                confirmed: true,
+            },
+        )
+        .unwrap();
+        repo::asset::attach_to_message(&conn, &msg_match.id, &asset.id, Some("F1"), None, true).unwrap();
+        let asset_project = repo::asset::upsert_by_sha256(
+            &conn,
+            repo::asset::UpsertAssetInput {
+                sha256: "b03_asset_project",
+                original_name: "AlphaProjectFile.txt",
+                kind: AssetKind::Text,
+                mime: "text/plain",
+                size_bytes: 6,
+                relative_path: "attachments/objects/b0/b3/alpha-project.txt",
+                parse_status: AssetParseStatus::Parsed,
+                parse_error: None,
+                meta: None,
+                confirmed: true,
+            },
+        )
+        .unwrap();
+        repo::asset::attach_to_project(&conn, &p1.id, &asset_project.id, Some(""), None, true).unwrap();
+
+        let insert_snap = |id: &str, title: &str, url: &str, snippet: &str, run_id: Option<&str>| {
+            conn.execute(
+                "INSERT INTO source_snapshots (id, kind, title, safe_url, retrieved_at, snippet, snippet_basis, supports_facts, run_id, created_at)
+                 VALUES (?1, 'web', ?2, ?3, 1000, ?4, 'searchSnippet', 1, ?5, 1000)",
+                params![id, title, url, snippet, run_id],
+            )
+            .unwrap();
+        };
+        insert_snap("snap-visible", "Alpha Source", "https://visible.example/path", "TargetSnippet", None);
+        insert_snap("snap-unbound", "Alpha Unbound", "https://unbound.example", "unbound snippet", None);
+        insert_snap("snap-cross", "Alpha Cross", "https://cross.example", "cross", None);
+        insert_snap("snap-trash", "Alpha Trash", "https://trash.example", "trash", None);
+        insert_snap("snap-priv", "Alpha Priv", "https://priv.example", "priv", None);
+        insert_snap("snap-art", "Alpha Artifact Source", "https://artifact.example", "artifact snippet", None);
+        let run_id = repo::new_id();
+        conn.execute(
+            "INSERT INTO research_runs (id, conversation_id, goal, mode, stage, budget_limit, budget_used, turn_cap, current_turn, reconfirm_required, created_at, updated_at)
+             VALUES (?1, ?2, 'g', 'manual', 'draft', 2, 0, 2, 0, 0, 1, 1)",
+            params![&run_id, &c1.id],
+        )
+        .unwrap();
+        insert_snap("snap-research", "Alpha Research", "https://research.example", "research snippet", Some(&run_id));
+        let ghost_doc = repo::artifact::create(
+            &conn,
+            &dir,
+            &c1.id,
+            crate::contract::ArtifactType::Markdown,
+            "Ghost Doc",
+            "ghost",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let bind_msg = |mid: &str, sid: &str, label: &str| {
+            conn.execute(
+                "INSERT INTO message_sources (id, message_id, source_id, local_label, label_group, position, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 'manual', 0, 1000)",
+                params![repo::new_id(), mid, sid, label],
+            )
+            .unwrap();
+        };
+        bind_msg(&msg_match.id, "snap-visible", "S1");
+        bind_msg(&msg_cross.id, "snap-cross", "S1");
+        bind_msg(&msg_trash.id, "snap-trash", "S1");
+        bind_msg(&msg_priv.id, "snap-priv", "S1");
+        conn.execute(
+            "INSERT INTO artifact_version_sources (id, artifact_id, version_id, source_id, local_label, label_group, position, verification_status, created_at)
+             VALUES (?1, ?2, ?3, 'snap-art', 'A1', 'manual', 0, 'verified', 1000)",
+            params![repo::new_id(), &doc.id, &doc.version_id],
+        )
+        .unwrap();
+
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        conn.execute(
+            "UPDATE artifacts SET conversation_id = 'ghost-conv' WHERE id = ?1",
+            [&ghost_doc.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO artifact_version_sources (id, artifact_id, version_id, source_id, local_label, label_group, position, verification_status, created_at)
+             VALUES (?1, ?2, ?3, 'snap-ghost', 'A1', 'manual', 0, 'verified', 1000)",
+            params![repo::new_id(), &ghost_doc.id, &ghost_doc.version_id],
+        )
+        .unwrap();
+        insert_snap("snap-ghost", "Alpha Ghost", "https://ghost.example", "ghost snippet", None);
+
+        let insert_mem = |id: &str, content: &str, enabled: i64, send: i64, source: Option<&str>| {
+            conn.execute(
+                "INSERT INTO user_memories (id, category, content, enabled, send_to_model, source_conversation_id, created_at, updated_at)
+                 VALUES (?1, 'profile_context', ?2, ?3, ?4, ?5, 1, 1)",
+                params![id, content, enabled, send, source],
+            )
+            .unwrap();
+        };
+        insert_mem("mem-none", "AlphaMemory no source", 1, 1, None);
+        insert_mem("mem-valid", "AlphaMemory same project", 1, 1, Some(&c1.id));
+        insert_mem("mem-disabled", "AlphaMemory disabled", 0, 1, Some(&c1.id));
+        insert_mem("mem-nosend", "AlphaMemory no send", 1, 0, Some(&c1.id));
+        insert_mem("mem-priv", "AlphaMemory priv", 1, 1, Some(&c_priv.id));
+        insert_mem("mem-trash", "AlphaMemory trash", 1, 1, Some(&c_trash.id));
+        insert_mem("mem-cross", "AlphaMemory cross", 1, 1, Some(&c_cross.id));
+        insert_mem("mem-ghost", "AlphaMemory ghost", 1, 1, Some("ghost-conv"));
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+
+        let arts = mention_search_candidates_inner(&conn, &c1.id, "Alpha", Some(MentionKind::ArtifactVersion)).unwrap();
+        assert!(arts.iter().any(|m| m.id == doc.id && m.version_id.is_some()));
+        let convs = mention_search_candidates_inner(&conn, &c1.id, "Alpha", Some(MentionKind::Conversation)).unwrap();
+        assert!(convs.iter().any(|m| m.id == c_same.id));
+        assert!(!convs.iter().any(|m| m.id == c_priv.id || m.id == c_trash.id || m.id == c_cross.id || m.id == c_noproject.id));
+
+        let messages = mention_search_candidates_inner(&conn, &c1.id, "Alpha", Some(MentionKind::Message)).unwrap();
+        assert!(messages.iter().any(|m| m.id == msg_match.id));
+        assert!(messages.iter().any(|m| m.id == msg_same.id));
+        assert!(!messages.iter().any(|m| m.id == msg_cross.id || m.id == msg_priv.id));
+        let all_messages = mention_search_candidates_inner(&conn, &c1.id, "", Some(MentionKind::Message)).unwrap();
+        let empty_mention = all_messages.iter().find(|m| m.id == msg_empty.id).unwrap();
+        assert!(empty_mention.label.starts_with("消息 ("), "{}", empty_mention.label);
+
+        let sources = mention_search_candidates_inner(&conn, &c1.id, "Alpha", Some(MentionKind::Source)).unwrap();
+        for expected in ["snap-visible", "snap-art", "snap-research", "snap-ghost"] {
+            assert!(sources.iter().any(|m| m.id == expected), "missing {expected}: {sources:?}");
+        }
+        for hidden in ["snap-unbound", "snap-cross", "snap-trash", "snap-priv"] {
+            assert!(!sources.iter().any(|m| m.id == hidden), "leaked {hidden}");
+        }
+        let by_url = mention_search_candidates_inner(&conn, &c1.id, "visible.example", Some(MentionKind::Source)).unwrap();
+        assert!(by_url.iter().any(|m| m.id == "snap-visible"));
+        let by_snippet = mention_search_candidates_inner(&conn, &c1.id, "TargetSnippet", Some(MentionKind::Source)).unwrap();
+        assert!(by_snippet.iter().any(|m| m.id == "snap-visible"));
+
+        let files = mention_search_candidates_inner(&conn, &c1.id, "Alpha", Some(MentionKind::File)).unwrap();
+        assert!(files.iter().any(|m| m.id == asset.id));
+        assert!(files.iter().any(|m| m.id == asset_project.id));
+
+        let projects = mention_search_candidates_inner(&conn, &c1.id, "Alpha", Some(MentionKind::Project)).unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].id, p1.id);
+        let no_project_projects = mention_search_candidates_inner(&conn, &c_noproject.id, "", Some(MentionKind::Project)).unwrap();
+        assert!(no_project_projects.iter().any(|m| m.id == p1.id));
+        assert!(!no_project_projects.iter().any(|m| m.id == p_arch.id));
+        let archived_projects = mention_search_candidates_inner(&conn, &c_arch.id, "", Some(MentionKind::Project)).unwrap();
+        assert!(archived_projects.is_empty());
+
+        let memories = mention_search_candidates_inner(&conn, &c1.id, "AlphaMemory", Some(MentionKind::Memory)).unwrap();
+        assert!(memories.iter().any(|m| m.id == "mem-none"));
+        assert!(memories.iter().any(|m| m.id == "mem-valid"));
+        for hidden in ["mem-disabled", "mem-nosend", "mem-priv", "mem-trash", "mem-cross", "mem-ghost"] {
+            assert!(!memories.iter().any(|m| m.id == hidden), "leaked memory {hidden}");
+        }
+
+        let conv1 = repo::conversation::get(&conn, &c1.id).unwrap();
+        assert!(!source_accessible_from_conversation(&conn, &conv1, "snap-unbound").unwrap());
+        assert!(!source_accessible_from_conversation(&conn, &conv1, "snap-trash").unwrap());
+        assert!(!source_accessible_from_conversation(&conn, &conv1, "snap-priv").unwrap());
+        assert!(!source_accessible_from_conversation(&conn, &conv1, "snap-cross").unwrap());
+        assert!(source_accessible_from_conversation(&conn, &conv1, "snap-ghost").unwrap());
+        drop(conn);
+
+        let wrapped = mention_search_candidates(
+            state_arg(&state),
+            c1.id.clone(),
+            "Alpha".into(),
+            Some(MentionKind::Conversation),
+        )
+        .unwrap();
+        assert!(wrapped.iter().any(|m| m.id == c_same.id));
+
+        let excerpt_art = mention_excerpt_for(
+            &*state.db.lock().unwrap(),
+            &dir,
+            &c1.id,
+            MentionKind::ArtifactVersion,
+            &doc.id,
+            Some(&doc.version_id),
+        )
+        .unwrap();
+        assert!(excerpt_art.contains("Alpha 作品"));
+        let excerpt_file = mention_excerpt_for(
+            &*state.db.lock().unwrap(),
+            &dir,
+            &c1.id,
+            MentionKind::File,
+            &asset.id,
+            None,
+        )
+        .unwrap();
+        assert!(excerpt_file.contains("AlphaMessage.txt"));
+        let excerpt_conv = mention_excerpt_for(
+            &*state.db.lock().unwrap(),
+            &dir,
+            &c1.id,
+            MentionKind::Conversation,
+            &c1.id,
+            None,
+        )
+        .unwrap();
+        assert_eq!(excerpt_conv, "Alpha 会话");
+        let excerpt_proj = mention_excerpt_for(
+            &*state.db.lock().unwrap(),
+            &dir,
+            &c1.id,
+            MentionKind::Project,
+            &p1.id,
+            None,
+        )
+        .unwrap();
+        assert_eq!(excerpt_proj, "Alpha P1");
+        let excerpt_msg = mention_excerpt_for(
+            &*state.db.lock().unwrap(),
+            &dir,
+            &c1.id,
+            MentionKind::Message,
+            &msg_match.id,
+            None,
+        )
+        .unwrap();
+        assert_eq!(excerpt_msg, "Alpha 消息");
+        let excerpt_src = mention_excerpt_for(
+            &*state.db.lock().unwrap(),
+            &dir,
+            &c1.id,
+            MentionKind::Source,
+            "snap-visible",
+            None,
+        )
+        .unwrap();
+        assert!(excerpt_src.contains("Alpha Source"));
+        let excerpt_mem = mention_excerpt_for(
+            &*state.db.lock().unwrap(),
+            &dir,
+            &c1.id,
+            MentionKind::Memory,
+            "mem-valid",
+            None,
+        )
+        .unwrap();
+        assert!(excerpt_mem.contains("AlphaMemory"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b03_verify_mentions_all_kinds_boundaries_errors_and_wrapper() {
+        let mut state = make_state();
+        let dir = temp_dir("mention-verify");
+        state.data_dir = dir.clone();
+        let eph = ephemeral_session_create(Some("临时".into())).unwrap();
+        let conn = state.db.lock().unwrap();
+        let p1 = crate::projects::repo::create(&conn, "P1", None, None).unwrap();
+        let p2 = crate::projects::repo::create(&conn, "P2", None, None).unwrap();
+        let c1 = repo::conversation::create(&conn, "C1").unwrap();
+        let c_same = repo::conversation::create(&conn, "CSame").unwrap();
+        let c_priv = repo::conversation::create(&conn, "CPriv").unwrap();
+        let c_trash = repo::conversation::create(&conn, "CTrash").unwrap();
+        let c_cross = repo::conversation::create(&conn, "CCross").unwrap();
+        let c_noproject = repo::conversation::create(&conn, "CNoProject").unwrap();
+        let c_private_current = repo::conversation::create(&conn, "CPrivateCurrent").unwrap();
+        let c_other_noproject = repo::conversation::create(&conn, "COtherNoProject").unwrap();
+        for (cid, pid) in [
+            (&c1.id, Some(&p1.id)),
+            (&c_same.id, Some(&p1.id)),
+            (&c_priv.id, Some(&p1.id)),
+            (&c_trash.id, Some(&p1.id)),
+            (&c_cross.id, Some(&p2.id)),
+            (&c_noproject.id, None),
+            (&c_private_current.id, Some(&p1.id)),
+            (&c_other_noproject.id, None),
+        ] {
+            conn.execute(
+                "UPDATE conversations SET project_id = ?1 WHERE id = ?2",
+                params![pid, cid],
+            )
+            .unwrap();
+        }
+        conn.execute("INSERT INTO private_sessions(id) VALUES (?1)", [&c_priv.id]).unwrap();
+        conn.execute("INSERT INTO private_sessions(id) VALUES (?1)", [&c_private_current.id]).unwrap();
+        repo::conversation::trash(&conn, &c_trash.id).unwrap();
+
+        let doc = repo::artifact::create(
+            &conn,
+            &dir,
+            &c1.id,
+            crate::contract::ArtifactType::Markdown,
+            "Doc",
+            "# Body",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let msg1 = repo::message::insert(&conn, &c1.id, MessageRole::User, "m1", MessageStatus::Done, None).unwrap();
+        let msg_same = repo::message::insert(&conn, &c_same.id, MessageRole::User, "ms", MessageStatus::Done, None).unwrap();
+        let msg_priv = repo::message::insert(&conn, &c_priv.id, MessageRole::User, "mp", MessageStatus::Done, None).unwrap();
+        let msg_trash = repo::message::insert(&conn, &c_trash.id, MessageRole::User, "mt", MessageStatus::Done, None).unwrap();
+        let msg_cross = repo::message::insert(&conn, &c_cross.id, MessageRole::User, "mc", MessageStatus::Done, None).unwrap();
+
+        let asset_ok = repo::asset::upsert_by_sha256(
+            &conn,
+            repo::asset::UpsertAssetInput {
+                sha256: "b03_verify_ok",
+                original_name: "ok.txt",
+                kind: AssetKind::Text,
+                mime: "text/plain",
+                size_bytes: 2,
+                relative_path: "attachments/objects/o/k/ok.txt",
+                parse_status: AssetParseStatus::Parsed,
+                parse_error: None,
+                meta: None,
+                confirmed: true,
+            },
+        )
+        .unwrap();
+        repo::asset::attach_to_message(&conn, &msg1.id, &asset_ok.id, Some("F1"), None, true).unwrap();
+        let asset_foreign = repo::asset::upsert_by_sha256(
+            &conn,
+            repo::asset::UpsertAssetInput {
+                sha256: "b03_verify_foreign",
+                original_name: "foreign.txt",
+                kind: AssetKind::Text,
+                mime: "text/plain",
+                size_bytes: 2,
+                relative_path: "attachments/objects/f/o/foreign.txt",
+                parse_status: AssetParseStatus::Parsed,
+                parse_error: None,
+                meta: None,
+                confirmed: true,
+            },
+        )
+        .unwrap();
+        repo::asset::attach_to_message(&conn, &msg_same.id, &asset_foreign.id, Some("F1"), None, true).unwrap();
+
+        let insert_snap = |id: &str, run_id: Option<&str>| {
+            conn.execute(
+                "INSERT INTO source_snapshots (id, kind, title, safe_url, retrieved_at, snippet, snippet_basis, supports_facts, run_id, created_at)
+                 VALUES (?1, 'web', 'T', 'https://example.com', 1, 'snip', 'searchSnippet', 1, ?2, 1)",
+                params![id, run_id],
+            )
+            .unwrap();
+        };
+        insert_snap("snap-ok", None);
+        insert_snap("snap-unbound", None);
+        insert_snap("snap-priv", None);
+        insert_snap("snap-trash", None);
+        insert_snap("snap-cross", None);
+        let run_id = repo::new_id();
+        conn.execute(
+            "INSERT INTO research_runs (id, conversation_id, goal, mode, stage, budget_limit, budget_used, turn_cap, current_turn, reconfirm_required, created_at, updated_at)
+             VALUES (?1, ?2, 'g', 'manual', 'draft', 2, 0, 2, 0, 0, 1, 1)",
+            params![&run_id, &c1.id],
+        )
+        .unwrap();
+        insert_snap("snap-research", Some(&run_id));
+        let bind = |mid: &str, sid: &str| {
+            conn.execute(
+                "INSERT INTO message_sources (id, message_id, source_id, local_label, label_group, position, created_at)
+                 VALUES (?1, ?2, ?3, 'S1', 'manual', 0, 1)",
+                params![repo::new_id(), mid, sid],
+            )
+            .unwrap();
+        };
+        bind(&msg1.id, "snap-ok");
+        bind(&msg_priv.id, "snap-priv");
+        bind(&msg_trash.id, "snap-trash");
+        bind(&msg_cross.id, "snap-cross");
+
+        let insert_mem = |id: &str, enabled: i64, send: i64, source: Option<&str>| {
+            conn.execute(
+                "INSERT INTO user_memories (id, category, content, enabled, send_to_model, source_conversation_id, created_at, updated_at)
+                 VALUES (?1, 'preference', ?2, ?3, ?4, ?5, 1, 1)",
+                params![id, format!("memory {id}"), enabled, send, source],
+            )
+            .unwrap();
+        };
+        insert_mem("mem-none", 1, 1, None);
+        insert_mem("mem-ok", 1, 1, Some(&c1.id));
+        insert_mem("mem-disabled", 0, 1, Some(&c1.id));
+        insert_mem("mem-nosend", 1, 0, Some(&c1.id));
+        insert_mem("mem-priv", 1, 1, Some(&c_priv.id));
+        insert_mem("mem-trash", 1, 1, Some(&c_trash.id));
+        insert_mem("mem-cross", 1, 1, Some(&c_cross.id));
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        insert_mem("mem-ghost", 1, 1, Some("ghost-conv"));
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+
+        let check = |conv: &str, mentions: Vec<MentionReference>| {
+            mention_resolve_and_verify_inner(&conn, &dir, conv, mentions, None).unwrap()
+        };
+
+        let mut valid_art = mention_ref(MentionKind::ArtifactVersion, &doc.id);
+        valid_art.version_id = Some(doc.version_id.clone());
+        let mut bad_art = valid_art.clone();
+        bad_art.version_id = Some("wrong-version".into());
+        let checked_art = check(&c1.id, vec![valid_art, bad_art]);
+        assert!(checked_art[0].valid);
+        assert!(!checked_art[0].excerpt_hash.is_empty());
+        assert!(!checked_art[1].valid);
+
+        let checked_files = check(
+            &c1.id,
+            vec![
+                mention_ref(MentionKind::File, &asset_ok.id),
+                mention_ref(MentionKind::File, &asset_foreign.id),
+            ],
+        );
+        assert!(checked_files[0].valid);
+        assert!(!checked_files[1].valid);
+
+        let checked_convs = check(
+            &c1.id,
+            vec![
+                mention_ref(MentionKind::Conversation, &c_same.id),
+                mention_ref(MentionKind::Conversation, &c_priv.id),
+                mention_ref(MentionKind::Conversation, &c_trash.id),
+                mention_ref(MentionKind::Conversation, &c_cross.id),
+                mention_ref(MentionKind::Conversation, &eph.id),
+            ],
+        );
+        assert!(checked_convs[0].valid);
+        assert!(checked_convs[1..].iter().all(|m| !m.valid), "{checked_convs:?}");
+        assert!(checked_convs[2].error.as_deref().unwrap().contains("回收站"));
+
+        let checked_projects = check(
+            &c1.id,
+            vec![
+                mention_ref(MentionKind::Project, &p1.id),
+                mention_ref(MentionKind::Project, &p2.id),
+            ],
+        );
+        assert!(checked_projects[0].valid);
+        assert!(!checked_projects[1].valid);
+        let checked_no_project = check(
+            &c_noproject.id,
+            vec![
+                mention_ref(MentionKind::Project, &p1.id),
+                mention_ref(MentionKind::Project, "missing-project"),
+            ],
+        );
+        assert!(checked_no_project[0].valid);
+        assert!(!checked_no_project[1].valid);
+
+        crate::projects::repo::set_archived(&conn, &p1.id, true).unwrap();
+        let archived_check = check(&c1.id, vec![mention_ref(MentionKind::Project, &p1.id)]);
+        assert!(!archived_check[0].valid);
+        crate::projects::repo::set_archived(&conn, &p1.id, false).unwrap();
+
+        let checked_messages = check(
+            &c1.id,
+            vec![
+                mention_ref(MentionKind::Message, &msg1.id),
+                mention_ref(MentionKind::Message, &msg_same.id),
+                mention_ref(MentionKind::Message, &msg_trash.id),
+                mention_ref(MentionKind::Message, &msg_cross.id),
+                mention_ref(MentionKind::Message, &msg_priv.id),
+            ],
+        );
+        assert!(checked_messages[0].valid && checked_messages[1].valid);
+        assert!(checked_messages[2..].iter().all(|m| !m.valid), "{checked_messages:?}");
+        let checked_private_current = check(
+            &c_private_current.id,
+            vec![mention_ref(MentionKind::Message, &msg_same.id)],
+        );
+        assert!(!checked_private_current[0].valid);
+        let checked_noproject_current = check(
+            &c_other_noproject.id,
+            vec![mention_ref(MentionKind::Message, &msg_same.id)],
+        );
+        assert!(!checked_noproject_current[0].valid);
+
+        let checked_memories = check(
+            &c1.id,
+            vec![
+                mention_ref(MentionKind::Memory, "mem-none"),
+                mention_ref(MentionKind::Memory, "mem-ok"),
+                mention_ref(MentionKind::Memory, "mem-disabled"),
+                mention_ref(MentionKind::Memory, "mem-nosend"),
+                mention_ref(MentionKind::Memory, "mem-priv"),
+                mention_ref(MentionKind::Memory, "mem-trash"),
+                mention_ref(MentionKind::Memory, "mem-cross"),
+                mention_ref(MentionKind::Memory, "mem-ghost"),
+                mention_ref(MentionKind::Memory, "missing-memory"),
+            ],
+        );
+        assert!(checked_memories[0].valid && checked_memories[1].valid);
+        assert!(checked_memories[2..].iter().all(|m| !m.valid), "{checked_memories:?}");
+        assert!(checked_memories[6].error.as_deref().unwrap().contains("cross-project"));
+        assert!(checked_memories[7].error.as_deref().unwrap().contains("no longer exists"));
+
+        let checked_sources = check(
+            &c1.id,
+            vec![
+                mention_ref(MentionKind::Source, "snap-ok"),
+                mention_ref(MentionKind::Source, "snap-research"),
+                mention_ref(MentionKind::Source, "snap-unbound"),
+                mention_ref(MentionKind::Source, "snap-priv"),
+                mention_ref(MentionKind::Source, "snap-trash"),
+                mention_ref(MentionKind::Source, "snap-cross"),
+                mention_ref(MentionKind::Source, "missing-source"),
+            ],
+        );
+        assert!(checked_sources[0].valid && checked_sources[1].valid);
+        assert!(checked_sources[2..].iter().all(|m| !m.valid), "{checked_sources:?}");
+        assert!(checked_sources[6].error.as_deref().unwrap().contains("不存在"));
+
+        assert!(mention_resolve_and_verify_inner(
+            &conn,
+            &dir,
+            &c1.id,
+            vec![mention_ref(MentionKind::Conversation, "missing-conv")],
+            None,
+        )
+        .is_err());
+        assert!(mention_resolve_and_verify_inner(
+            &conn,
+            &dir,
+            &c1.id,
+            vec![mention_ref(MentionKind::Message, "missing-msg")],
+            None,
+        )
+        .is_err());
+
+        // Explicit persist target writes verified mentions.
+        let persisted = mention_resolve_and_verify_inner(
+            &conn,
+            &dir,
+            &c1.id,
+            vec![
+                mention_ref(MentionKind::Message, &msg1.id),
+                mention_ref(MentionKind::Memory, "mem-disabled"),
+            ],
+            Some(&msg1.id),
+        )
+        .unwrap();
+        assert!(persisted[0].valid);
+        assert!(!persisted[1].valid);
+        let persisted_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM message_mentions WHERE message_id = ?1",
+                [&msg1.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(persisted_count, 1);
+        drop(conn);
+
+        let wrapped = mention_resolve_and_verify(
+            state_arg(&state),
+            c1.id.clone(),
+            vec![mention_ref(MentionKind::Message, &msg1.id)],
+        )
+        .unwrap();
+        assert!(wrapped[0].valid);
+        ephemeral_session_close(eph.id).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b04_project_brand_commands_and_preview_diff_cover_validation_and_fonts() {
+        let state = make_state();
+        let p1 = {
+            let conn = state.db.lock().unwrap();
+            crate::projects::repo::create(&conn, "Brand P1", None, None).unwrap()
+        };
+        assert_eq!(project_brand_get(state_arg(&state), "missing-project".into()).unwrap_err().kind, ErrorKind::NotFound);
+
+        let empty = project_brand_get(state_arg(&state), p1.id.clone()).unwrap();
+        assert_eq!(empty.palette, serde_json::json!({}));
+        assert!(empty.font_refs.is_empty());
+        assert!(empty.asset_ids.is_empty());
+        assert!(empty.missing_fonts.is_empty());
+        assert_eq!(empty.updated_at, 0);
+
+        {
+            let conn = state.db.lock().unwrap();
+            assert!(project_brand_save_inner(&conn, &p1.id, serde_json::json!([1, 2]), vec![], vec![]).is_err());
+            assert!(project_brand_save_inner(&conn, "missing-project", serde_json::json!({}), vec![], vec![]).is_err());
+            let asset = repo::asset::upsert_by_sha256(
+                &conn,
+                repo::asset::UpsertAssetInput {
+                    sha256: "b04_brand_asset",
+                    original_name: "logo.png",
+                    kind: AssetKind::Image,
+                    mime: "image/png",
+                    size_bytes: 10,
+                    relative_path: "attachments/objects/b0/4/logo.png",
+                    parse_status: AssetParseStatus::Parsed,
+                    parse_error: None,
+                    meta: None,
+                    confirmed: true,
+                },
+            )
+            .unwrap();
+            repo::asset::attach_to_project(&conn, &p1.id, &asset.id, None, None, false).unwrap();
+            assert!(project_brand_save_inner(
+                &conn,
+                &p1.id,
+                serde_json::json!({"primary": "#111111"}),
+                vec![],
+                vec!["missing-asset".into()],
+            )
+            .is_err());
+            // Corrupt stored asset ids JSON should still allow a fresh save.
+            conn.execute(
+                "INSERT INTO project_brands (project_id, palette_json, font_refs_json, asset_ids_json, updated_at)
+                 VALUES (?1, '{}', '[]', 'bad-json', 1)
+                 ON CONFLICT(project_id) DO UPDATE SET asset_ids_json = 'bad-json'",
+                [&p1.id],
+            )
+            .unwrap();
+            let saved = project_brand_save_inner(
+                &conn,
+                &p1.id,
+                serde_json::json!({"primary": "#111111"}),
+                vec![
+                    "".into(),
+                    "  ".into(),
+                    "Noto Sans SC".into(),
+                    "Google Sans".into(),
+                    "Custom Font".into(),
+                ],
+                vec!["".into(), "   ".into(), asset.id.clone(), asset.id.clone()],
+            )
+            .unwrap();
+            assert_eq!(saved.asset_ids, vec![asset.id.clone()]);
+            assert_eq!(saved.missing_fonts, vec!["Custom Font"]);
+        }
+
+        let saved = project_brand_save(
+            state_arg(&state),
+            p1.id.clone(),
+            serde_json::json!({"primary": "#222222"}),
+            vec!["Custom Font".into()],
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(saved.missing_fonts, vec!["Custom Font"]);
+        let loaded = project_brand_get(state_arg(&state), p1.id.clone()).unwrap();
+        assert_eq!(loaded.palette, serde_json::json!({"primary": "#222222"}));
+        assert_eq!(loaded.missing_fonts, vec!["Custom Font"]);
+
+        {
+            let conn = state.db.lock().unwrap();
+            conn.execute(
+                "UPDATE project_brands SET palette_json = 'bad', font_refs_json = 'bad', asset_ids_json = 'bad' WHERE project_id = ?1",
+                [&p1.id],
+            )
+            .unwrap();
+        }
+        let corrupt = project_brand_get(state_arg(&state), p1.id.clone()).unwrap();
+        assert_eq!(corrupt.palette, serde_json::json!({}));
+        assert!(corrupt.font_refs.is_empty());
+        assert!(corrupt.asset_ids.is_empty());
+
+        let unchanged = project_brand_preview_diff(
+            state_arg(&state),
+            p1.id.clone(),
+            serde_json::json!({}),
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        assert!(unchanged.changes[0].contains("无变更"));
+        assert!(unchanged.font_fallbacks.is_empty());
+
+        let changed = project_brand_preview_diff(
+            state_arg(&state),
+            p1.id.clone(),
+            serde_json::json!({"primary": "#333333"}),
+            vec!["Missing Font".into()],
+            vec!["asset-1".into()],
+        )
+        .unwrap();
+        assert!(changed.changes.iter().any(|c| c.contains("色板")));
+        assert!(changed.changes.iter().any(|c| c.contains("字体栈")));
+        assert!(changed.changes.iter().any(|c| c.contains("品牌资产数")));
+        assert!(changed.font_fallbacks.iter().any(|f| f.contains("Missing Font")));
+        assert!(project_brand_preview_diff(
+            state_arg(&state),
+            "missing-project".into(),
+            serde_json::json!({}),
+            vec![],
+            vec![],
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn b05_template_commands_cover_list_save_render_export_and_import() {
+        let state = make_state();
+        assert!(template_list(state_arg(&state)).unwrap().is_empty());
+        let mut defaults = BTreeMap::new();
+        defaults.insert("name".to_string(), "World".to_string());
+        let saved = template_save(
+            state_arg(&state),
+            TemplateSaveInput {
+                id: None,
+                name: "Greeting".into(),
+                artifact_type: "markdown".into(),
+                content: "Hello {{name}}".into(),
+                params: vec![TemplateParamDef {
+                    key: "name".into(),
+                    label: "Name".into(),
+                    kind: "text".into(),
+                    required: false,
+                    default_value: None,
+                }],
+                defaults,
+                asset_hashes: vec!["abc".into()],
+            },
+        )
+        .unwrap();
+        assert!(!saved.id.is_empty());
+        assert_eq!(saved.name, "Greeting");
+        assert_eq!(template_list(state_arg(&state)).unwrap().len(), 1);
+        let mut values = BTreeMap::new();
+        values.insert("name".to_string(), "Alice".to_string());
+        let rendered = template_render(state_arg(&state), saved.id.clone(), values).unwrap();
+        assert!(rendered.content.contains("Alice"));
+        assert_eq!(rendered.artifact_type, "markdown");
+        let exported = template_export(state_arg(&state), saved.id.clone()).unwrap();
+        assert!(exported.contains("Greeting"));
+        let imported = template_import(state_arg(&state), exported).unwrap();
+        assert!(imported.name.contains("Greeting"));
+        let updated = template_save(
+            state_arg(&state),
+            TemplateSaveInput {
+                id: Some(saved.id.clone()),
+                name: "Greeting Updated".into(),
+                artifact_type: "markdown".into(),
+                content: "Hi {{name}}".into(),
+                params: vec![],
+                defaults: BTreeMap::new(),
+                asset_hashes: vec![],
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.id, saved.id);
+        assert_eq!(updated.name, "Greeting Updated");
+        assert!(template_import(state_arg(&state), "{bad".into()).is_err());
+    }
+
+    #[test]
+    fn b06_context_budgets_plan_policy_and_summary_commands_cover_all_paths() {
+        let state = make_state();
+        let (
+            conv_id,
+            conv_explicit_id,
+            conv_pref_id,
+            model_id,
+            model_budget,
+            conv_summary_id,
+            conv_null_prev_id,
+        ) = {
+            let conn = state.db.lock().unwrap();
+            let prov = repo::provider::create(
+                &conn,
+                &NewProvider {
+                    name: "OpenAI".into(),
+                    protocol: Protocol::OpenAiChat,
+                    base_url: "https://api.openai.com/v1".into(),
+                    preset_id: Some("openai".into()),
+                    api_key: None,
+                    auth_mode: None,
+                },
+            )
+            .unwrap();
+            let model = repo::model::add(&conn, &prov.id, "gpt-4o", "GPT-4o").unwrap();
+            let conv = repo::conversation::create(&conn, "Budget").unwrap();
+            let conv_explicit = repo::conversation::create(&conn, "Explicit").unwrap();
+            conn.execute(
+                "UPDATE conversations SET context_budget_tokens = 999 WHERE id = ?1",
+                [&conv_explicit.id],
+            )
+            .unwrap();
+            let conv_pref = repo::conversation::create(&conn, "Preferred").unwrap();
+            conn.execute(
+                "UPDATE conversations SET preferred_model_id = ?1 WHERE id = ?2",
+                params![&model.id, &conv_pref.id],
+            )
+            .unwrap();
+
+            let model_budget = context_budget_for_model(&conn, &conv.id, &model.id, None).unwrap();
+            assert!(model_budget > 0);
+            let cached_budget =
+                context_budget_for_model(&conn, &conv.id, &model.id, Some(&state.model_meta_cache)).unwrap();
+            assert_eq!(cached_budget, model_budget);
+            assert_eq!(context_budget_for_model(&conn, &conv_explicit.id, &model.id, None).unwrap(), 999);
+            assert!(context_budget_for_model(&conn, &conv.id, "missing-model", None).is_err());
+            assert_eq!(context_budget_for_model(&conn, &conv_explicit.id, "missing-model", None).unwrap(), 999);
+
+            assert_eq!(
+                context_budget_for_conversation(&conn, &conv_explicit.id, Some(&model.id), None).unwrap(),
+                999
+            );
+            assert_eq!(
+                context_budget_for_conversation(&conn, &conv.id, Some(&model.id), None).unwrap(),
+                model_budget
+            );
+            assert_eq!(
+                context_budget_for_conversation(&conn, &conv.id, Some("   "), None).unwrap(),
+                crate::runtime::DEFAULT_CONTEXT_BUDGET_TOKENS
+            );
+            assert_eq!(
+                context_budget_for_conversation(&conn, &conv_pref.id, None, None).unwrap(),
+                model_budget
+            );
+            repo::settings::set(&conn, repo::settings::KEY_MANUAL_MODEL_ID, &model.id).unwrap();
+            assert_eq!(
+                context_budget_for_conversation(&conn, &conv.id, None, None).unwrap(),
+                model_budget
+            );
+            repo::settings::set(&conn, repo::settings::KEY_MANUAL_MODEL_ID, "   ").unwrap();
+            assert_eq!(
+                context_budget_for_conversation(&conn, &conv.id, None, None).unwrap(),
+                crate::runtime::DEFAULT_CONTEXT_BUDGET_TOKENS
+            );
+
+            // Negative stored estimate clamps to zero; existing summary is surfaced in plan.
+            conn.execute(
+                "INSERT INTO conversation_context_items (id, conversation_id, item_id, item_kind, pinned, excluded, token_estimate, updated_at)
+                 VALUES (?1, ?2, 'neg-item', 'message', 1, 0, -5, 1)",
+                params![repo::new_id(), &conv.id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO context_summaries (conversation_id, revision, summary_text, previous_summary_text, updated_at)
+                 VALUES (?1, 3, 'stored summary', NULL, 1)",
+                [&conv.id],
+            )
+            .unwrap();
+            let built = build_context_plan_with_budget(&conn, &conv.id, 100).unwrap();
+            let neg = built.items.iter().find(|i| i.item_id == "neg-item").unwrap();
+            assert_eq!(neg.token_estimate, 0);
+            assert_eq!(built.summary_revision, 3);
+            assert_eq!(built.summary_text, "stored summary");
+            let direct_built = build_context_plan(&conn, &conv.id).unwrap();
+            assert_eq!(direct_built.conversation_id, conv.id);
+
+            let conv_summary = repo::conversation::create(&conn, "Summary").unwrap();
+            let conv_null_prev = repo::conversation::create(&conn, "NullPrev").unwrap();
+            conn.execute(
+                "INSERT INTO context_summaries (conversation_id, revision, summary_text, previous_summary_text, updated_at)
+                 VALUES (?1, 1, 'only', NULL, 1)",
+                [&conv_null_prev.id],
+            )
+            .unwrap();
+            (
+                conv.id,
+                conv_explicit.id,
+                conv_pref.id,
+                model.id,
+                model_budget,
+                conv_summary.id,
+                conv_null_prev.id,
+            )
+        };
+
+        let plan_wrapper = context_plan_inspect(
+            state_arg(&state),
+            conv_id.clone(),
+            Some(model_id.clone()),
+        )
+        .unwrap();
+        assert_eq!(plan_wrapper.budget_tokens, model_budget);
+        assert_eq!(plan_wrapper.summary_revision, 3);
+        assert!(context_plan_inspect(state_arg(&state), "missing-conv".into(), None).is_err());
+
+        assert!(context_item_set_policy(
+            state_arg(&state),
+            "missing-conv".into(),
+            "item".into(),
+            "message".into(),
+            true,
+            false,
+            None,
+            None,
+        )
+        .is_err());
+        let policy_plan = context_item_set_policy(
+            state_arg(&state),
+            conv_id.clone(),
+            "item-1".into(),
+            "message".into(),
+            true,
+            false,
+            Some(50),
+            Some(model_id.clone()),
+        )
+        .unwrap();
+        assert!(policy_plan.pinned.contains(&"item-1".to_string()));
+        let item1 = policy_plan.items.iter().find(|i| i.item_id == "item-1").unwrap();
+        assert_eq!(item1.token_estimate, 50);
+        let policy_excluded = context_item_set_policy(
+            state_arg(&state),
+            conv_id.clone(),
+            "item-1".into(),
+            "message".into(),
+            false,
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(policy_excluded.excluded.contains(&"item-1".to_string()));
+        let item1_excluded = policy_excluded.items.iter().find(|i| i.item_id == "item-1").unwrap();
+        assert_eq!(item1_excluded.token_estimate, 50);
+        let policy_excluded_override = context_item_set_policy(
+            state_arg(&state),
+            conv_id.clone(),
+            "item-1".into(),
+            "message".into(),
+            true,
+            true,
+            Some(10),
+            None,
+        )
+        .unwrap();
+        let item1_override = policy_excluded_override
+            .items
+            .iter()
+            .find(|i| i.item_id == "item-1")
+            .unwrap();
+        assert!(!item1_override.pinned);
+        assert!(item1_override.excluded);
+        let policy_default = context_item_set_policy(
+            state_arg(&state),
+            conv_id,
+            "item-2".into(),
+            "message".into(),
+            true,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        let item2 = policy_default.items.iter().find(|i| i.item_id == "item-2").unwrap();
+        assert_eq!(item2.token_estimate, 256);
+
+        assert!(context_summary_update(
+            state_arg(&state),
+            "missing-conv".into(),
+            "x".into(),
+            None,
+            None,
+        )
+        .is_err());
+        // Undo with no existing summary is a no-op.
+        let undo_noop = context_summary_update(
+            state_arg(&state),
+            conv_summary_id.clone(),
+            "ignored".into(),
+            Some(true),
+            None,
+        )
+        .unwrap();
+        assert_eq!(undo_noop.summary_revision, 1);
+        assert!(undo_noop.summary_text.is_empty());
+        let first = context_summary_update(
+            state_arg(&state),
+            conv_summary_id.clone(),
+            "first".into(),
+            None,
+            Some(model_id.clone()),
+        )
+        .unwrap();
+        assert_eq!(first.summary_revision, 1);
+        assert_eq!(first.summary_text, "first");
+        let second = context_summary_update(
+            state_arg(&state),
+            conv_summary_id.clone(),
+            "second".into(),
+            Some(false),
+            None,
+        )
+        .unwrap();
+        assert_eq!(second.summary_revision, 2);
+        assert_eq!(second.summary_text, "second");
+        let undone = context_summary_update(
+            state_arg(&state),
+            conv_summary_id.clone(),
+            "ignored".into(),
+            Some(true),
+            None,
+        )
+        .unwrap();
+        assert_eq!(undone.summary_revision, 3);
+        assert_eq!(undone.summary_text, "first");
+
+        // Undo with existing summary but no previous text does nothing.
+        let no_prev = context_summary_update(
+            state_arg(&state),
+            conv_null_prev_id,
+            "ignored".into(),
+            Some(true),
+            None,
+        )
+        .unwrap();
+        assert_eq!(no_prev.summary_revision, 1);
+        assert_eq!(no_prev.summary_text, "only");
+        let _ = (conv_explicit_id, conv_pref_id);
+    }
+
+    #[test]
+    fn b07_ephemeral_session_helpers_cover_inflight_messages_audit_and_close() {
+        let default_conv = ephemeral_session_create(Some("   ".into())).unwrap();
+        assert_eq!(default_conv.title, "临时会话（零落盘）");
+        assert!(default_conv.ephemeral);
+        assert!(is_ephemeral_session(&default_conv.id));
+        assert!(!is_ephemeral_session("missing-ephemeral"));
+        assert!(get_ephemeral_messages(&default_conv.id).unwrap().is_empty());
+        assert!(get_ephemeral_messages("missing-ephemeral").is_none());
+
+        let conv = ephemeral_session_create(Some("  My Title  ".into())).unwrap();
+        assert_eq!(conv.title, "My Title");
+        let draft = preview_draft_message(&conv.id, "hello", Vec::new());
+        assert!(!push_ephemeral_message("missing-ephemeral", draft.clone()));
+        assert!(push_ephemeral_message(&conv.id, draft.clone()));
+        assert_eq!(get_ephemeral_messages(&conv.id).unwrap().len(), 1);
+        assert!(is_ephemeral_message(&draft.id));
+        assert!(!is_ephemeral_message("missing-message"));
+
+        let audit = crate::contract::OutboundAuditEntry {
+            id: repo::new_id(),
+            timestamp: 1,
+            destination: "example.com".into(),
+            category: "model".into(),
+            bytes: 10,
+            outcome: "allowed".into(),
+            conversation_id: Some(conv.id.clone()),
+            request_id: None,
+        };
+        record_ephemeral_audit("missing-ephemeral", audit.clone());
+        record_ephemeral_audit(&conv.id, audit);
+        assert_eq!(
+            EPHEMERAL_SESSIONS
+                .lock()
+                .unwrap()
+                .get(&conv.id)
+                .unwrap()
+                .audit_entries
+                .len(),
+            1
+        );
+        let toml_unknown = CancellationToken::new();
+        register_ephemeral_inflight("missing-ephemeral", "req-x", toml_unknown);
+        unregister_ephemeral_inflight("missing-ephemeral", "req-x");
+        assert_eq!(ephemeral_inflight_count("missing-ephemeral"), 0);
+        let token = CancellationToken::new();
+        register_ephemeral_inflight(&conv.id, "req-1", token.clone());
+        assert_eq!(ephemeral_inflight_count(&conv.id), 1);
+        unregister_ephemeral_inflight(&conv.id, "req-1");
+        assert_eq!(ephemeral_inflight_count(&conv.id), 0);
+        register_ephemeral_inflight(&conv.id, "req-2", token.clone());
+        assert!(ephemeral_session_close(conv.id.clone()).unwrap());
+        assert!(token.is_cancelled());
+        assert!(!is_ephemeral_session(&conv.id));
+        assert!(!ephemeral_session_close(conv.id).unwrap());
+        assert!(ephemeral_session_close(default_conv.id).unwrap());
+    }
+
+    #[test]
+    fn b07_chat_preview_wrapper_cover_summary_task_artifact_edit_target_and_empty_system() {
+        let dir = temp_dir("preview");
+        let creds = Arc::new(InMemoryCredentialStore::new());
+        let mut state = AppState::new_with_data_dir(test_conn(), creds, dir.clone()).unwrap();
+        let (conv_id, conv_plain_id, model_id, plain_model_id, doc_id, doc_version_id, edit_ref) = {
+            let conn = state.db.lock().unwrap();
+            let prov = repo::provider::create(
+                &conn,
+                &NewProvider {
+                    name: "OpenAI".into(),
+                    protocol: Protocol::OpenAiChat,
+                    base_url: "https://api.openai.com/v1".into(),
+                    preset_id: Some("openai".into()),
+                    api_key: None,
+                    auth_mode: None,
+                },
+            )
+            .unwrap();
+            state.creds.set(&prov.id, "sk-preview").unwrap();
+            let model = repo::model::add(&conn, &prov.id, "gpt-4o", "GPT-4o").unwrap();
+            let plain = repo::model::add(&conn, &prov.id, "text-embedding-3-small", "Plain").unwrap();
+            let conv = repo::conversation::create(&conn, "Preview").unwrap();
+            let conv_plain = repo::conversation::create(&conn, "PlainPreview").unwrap();
+            conn.execute(
+                "INSERT INTO context_summaries (conversation_id, revision, summary_text, previous_summary_text, updated_at)
+                 VALUES (?1, 2, 'Summary text', NULL, 1)",
+                [&conv.id],
+            )
+            .unwrap();
+            repo::task_progress::create_or_replace_plan(
+                &conn,
+                &conv.id,
+                None,
+                None,
+                "Plan",
+                &["step one".to_string()],
+                Some(1),
+            )
+            .unwrap();
+            repo::settings::update_runtime_preferences(
+                &conn,
+                &crate::contract::RuntimePreferencesPatch {
+                    tools_enabled: Some(true),
+                    artifact_enabled: Some(true),
+                    web_search_mode: Some(crate::contract::WebSearchMode::Off),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let doc = repo::artifact::create(
+                &conn,
+                &dir,
+                &conv.id,
+                crate::contract::ArtifactType::Markdown,
+                "Report",
+                "# Title\n\nBody paragraph",
+                None,
+                "user",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let target = crate::contract::ArtifactEditTarget {
+                kind: crate::contract::ArtifactTargetKind::WholeDocument,
+                node_id: None,
+                start_line: None,
+                end_line: None,
+                paragraph_index: None,
+                occurrence: None,
+                heading_path: Vec::new(),
+                preview_text: None,
+            };
+            let located = repo::artifact::locate_target_contract(
+                &conn,
+                &dir,
+                &conv.id,
+                &doc.id,
+                &doc.version_id,
+                &target,
+            )
+            .unwrap();
+            let edit_ref = crate::contract::ArtifactEditTargetRef {
+                conversation_id: conv.id.clone(),
+                artifact_id: doc.id.clone(),
+                version_id: doc.version_id.clone(),
+                artifact_title: doc.title.clone(),
+                artifact_type: doc.r#type,
+                target,
+                original_hash: located.original_hash.clone(),
+                original_fragment: located.original_fragment.clone(),
+            };
+            (
+                conv.id,
+                conv_plain.id,
+                model.id,
+                plain.id,
+                doc.id,
+                doc.version_id,
+                edit_ref,
+            )
+        };
+
+        let preview = chat_preview_redacted_request(
+            state_arg(&state),
+            conv_id.clone(),
+            model_id.clone(),
+            "Please edit".into(),
+            Some(false),
+            None,
+            None,
+            Some(edit_ref),
+            Some(crate::contract::ActiveArtifactContext {
+                artifact_id: doc_id.clone(),
+                displayed_version_id: Some(doc_version_id.clone()),
+            }),
+            None,
+            Some(false),
+            Some(ToolApprovalPolicy::Allow),
+        )
+        .unwrap();
+        let system = preview.redacted_preview["system"].as_str().unwrap_or("");
+        assert!(system.contains("confirmed context summary"), "{system}");
+        assert!(system.contains("Active workspace artifact reference"), "{system}");
+        assert!(system.contains("Targeted edit target selected"), "{system}");
+        assert!(!preview.ephemeral);
+        assert!(preview.budget_tokens.is_some());
+        assert!(preview.blocked_reason.is_none());
+
+        // Unknown plain model / no system layers should render a null system block.
+        let plain_preview = chat_preview_redacted_request_inner(
+            &state,
+            conv_plain_id.clone(),
+            plain_model_id,
+            "hello".into(),
+            Some(false),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(false),
+            Some(ToolApprovalPolicy::Deny),
+        );
+        let plain_preview = plain_preview.unwrap();
+        assert!(plain_preview.redacted_preview["system"].is_null());
+        assert!(plain_preview.redacted_preview["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["content"].as_str().unwrap_or("").contains("hello")));
+
+        // Ephemeral preview with blank draft creates no draft message; existing messages are kept.
+        let eph = ephemeral_session_create(None).unwrap();
+        let empty_preview = chat_preview_redacted_request_inner(
+            &state,
+            eph.id.clone(),
+            model_id.clone(),
+            "   ".into(),
+            Some(true),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(empty_preview.ephemeral);
+        assert!(empty_preview.redacted_preview["messages"].as_array().unwrap().is_empty());
+
+        let stored = preview_draft_message(&eph.id, "stored message", Vec::new());
+        assert!(push_ephemeral_message(&eph.id, stored));
+        let with_history = chat_preview_redacted_request_inner(
+            &state,
+            eph.id.clone(),
+            model_id,
+            "new draft".into(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(with_history.redacted_preview["messages"].as_array().unwrap().len(), 2);
+        ephemeral_session_close(eph.id).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = &mut state;
+    }
+
+    #[test]
+    fn database_error_paths_for_tabs_brands_context_and_mentions() {
+        use crate::contract::{MemoryCategory, UserMemoryInput};
+
+        // finished_sse covers non-empty content formatting.
+        assert!(finished_sse("hello").contains("hello"));
+
+        // Tab layout query and execute errors.
+        let state = make_state();
+        {
+            let conn = state.db.lock().unwrap();
+            conn.execute_batch("DROP TABLE artifact_tab_layouts;").unwrap();
+        }
+        assert!(artifact_tabs_get(state_arg(&state), "c".into()).is_err());
+        let state = make_state();
+        {
+            let conn = state.db.lock().unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_tab_save BEFORE INSERT ON artifact_tab_layouts
+                 BEGIN SELECT RAISE(ABORT, 'tab save failed'); END;",
+            )
+            .unwrap();
+        }
+        let conv_id = {
+            let conn = state.db.lock().unwrap();
+            repo::conversation::create(&conn, "tabs").unwrap().id
+        };
+        assert!(artifact_tabs_save(
+            state_arg(&state),
+            ArtifactTabLayout {
+                conversation_id: conv_id,
+                tab_ids: vec![],
+                pinned: vec![],
+                split: false,
+                active_id: None,
+                expanded: false,
+            }
+        )
+        .is_err());
+
+        // Variant lookup query error when messages table is missing.
+        let state = make_state();
+        {
+            let conn = state.db.lock().unwrap();
+            conn.execute_batch("DROP TABLE messages;").unwrap();
+        }
+        assert!(message_select_variant(
+            state_arg(&state),
+            "c".into(),
+            "p".into(),
+            "v".into()
+        )
+        .is_err());
+
+        // Branch retry explicit-content insert error.
+        let state = make_state();
+        let (conv_id, parent_id) = {
+            let conn = state.db.lock().unwrap();
+            let conv = repo::conversation::create(&conn, "retry-insert").unwrap();
+            let parent = repo::message::insert(
+                &conn,
+                &conv.id,
+                MessageRole::User,
+                "hi",
+                MessageStatus::Done,
+                None,
+            )
+            .unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_branch_insert BEFORE INSERT ON messages
+                 WHEN NEW.parent_message_id IS NOT NULL
+                 BEGIN SELECT RAISE(ABORT, 'branch insert failed'); END;",
+            )
+            .unwrap();
+            (conv.id, parent.id)
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let err = chat_branch_retry(
+                state_arg(&state),
+                conv_id,
+                parent_id,
+                "model".into(),
+                Some("explicit".into()),
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(!err.message.is_empty());
+        });
+
+        // Brand query/save error propagation.
+        let state = make_state();
+        {
+            let conn = state.db.lock().unwrap();
+            conn.execute_batch("DROP TABLE projects;").unwrap();
+        }
+        assert!(project_brand_get(state_arg(&state), "p".into()).is_err());
+        assert!(project_brand_save_inner(
+            &state.db.lock().unwrap(),
+            "p",
+            serde_json::json!({}),
+            vec![],
+            vec![]
+        )
+        .is_err());
+
+        let state = make_state();
+        let proj_id = {
+            let conn = state.db.lock().unwrap();
+            crate::projects::repo::create(&conn, "BrandProj", None, None)
+                .unwrap()
+                .id
+        };
+        {
+            let conn = state.db.lock().unwrap();
+            conn.execute_batch("DROP TABLE project_brands;").unwrap();
+        }
+        assert!(project_brand_get(state_arg(&state), proj_id.clone()).is_err());
+        assert!(project_brand_save_inner(
+            &state.db.lock().unwrap(),
+            &proj_id,
+            serde_json::json!({}),
+            vec![],
+            vec![]
+        )
+        .is_err());
+
+        let state = make_state();
+        let proj_id = {
+            let conn = state.db.lock().unwrap();
+            crate::projects::repo::create(&conn, "BrandAssets", None, None)
+                .unwrap()
+                .id
+        };
+        {
+            let conn = state.db.lock().unwrap();
+            conn.execute_batch("DROP TABLE project_assets;").unwrap();
+        }
+        assert!(project_brand_save_inner(
+            &state.db.lock().unwrap(),
+            &proj_id,
+            serde_json::json!({}),
+            vec![],
+            vec!["asset-1".into()]
+        )
+        .is_err());
+
+        let state = make_state();
+        let proj_id = {
+            let conn = state.db.lock().unwrap();
+            crate::projects::repo::create(&conn, "BrandTrigger", None, None)
+                .unwrap()
+                .id
+        };
+        {
+            let conn = state.db.lock().unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_brand_insert BEFORE INSERT ON project_brands
+                 BEGIN SELECT RAISE(ABORT, 'brand insert failed'); END;",
+            )
+            .unwrap();
+        }
+        assert!(project_brand_save_inner(
+            &state.db.lock().unwrap(),
+            &proj_id,
+            serde_json::json!({}),
+            vec![],
+            vec![]
+        )
+        .is_err());
+
+        // Context plan item decoding error and summary query errors.
+        let state = make_state();
+        let conv_id = {
+            let conn = state.db.lock().unwrap();
+            let conv = repo::conversation::create(&conn, "context").unwrap();
+            conn.execute(
+                "INSERT INTO conversation_context_items
+                 (id, conversation_id, item_id, item_kind, pinned, excluded, token_estimate, updated_at)
+                 VALUES (?1, ?2, ?3, 'message', 0, 0, 0, 1)",
+                params![repo::new_id(), &conv.id, vec![0u8]],
+            )
+            .unwrap();
+            conv.id
+        };
+        {
+            let conn = state.db.lock().unwrap();
+            assert!(build_context_plan_with_budget(&conn, &conv_id, 100).is_err());
+        }
+
+        let state = make_state();
+        let conv_id = {
+            let conn = state.db.lock().unwrap();
+            let conv = repo::conversation::create(&conn, "context-summary").unwrap();
+            conn.execute_batch("DROP TABLE context_summaries;").unwrap();
+            conv.id
+        };
+        {
+            let conn = state.db.lock().unwrap();
+            assert!(build_context_plan_with_budget(&conn, &conv_id, 100).is_err());
+        }
+        assert!(context_summary_update(
+            state_arg(&state),
+            conv_id,
+            "summary".into(),
+            None,
+            None
+        )
+        .is_err());
+
+        let state = make_state();
+        let conv_id = {
+            let conn = state.db.lock().unwrap();
+            conn.execute_batch(
+                "DROP TABLE context_summaries;",
+            )
+            .unwrap();
+            repo::conversation::create(&conn, "ctx-trigger").unwrap().id
+        };
+        {
+            let conn = state.db.lock().unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_ctx_item BEFORE INSERT ON conversation_context_items
+                 BEGIN SELECT RAISE(ABORT, 'ctx item failed'); END;",
+            )
+            .unwrap();
+        }
+        assert!(context_item_set_policy(
+            state_arg(&state),
+            conv_id,
+            "item".into(),
+            "message".into(),
+            true,
+            false,
+            None,
+            None
+        )
+        .is_err());
+
+        // Mention excerpt query error, message search row decoding error.
+        let conn = test_conn();
+        let dir = temp_dir("b-errors");
+        let conv = repo::conversation::create(&conn, "mentions").unwrap();
+        conn.execute_batch("DROP TABLE source_snapshots;").unwrap();
+        assert!(mention_excerpt_for(
+            &conn,
+            &dir,
+            &conv.id,
+            MentionKind::Source,
+            "s",
+            None
+        )
+        .is_err());
+
+        let conn = test_conn();
+        let conv = repo::conversation::create(&conn, "msg-decode").unwrap();
+        let msg = repo::message::insert(
+            &conn,
+            &conv.id,
+            MessageRole::User,
+            "hello",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        conn.execute("UPDATE messages SET content = X'00' WHERE id = ?1", [&msg.id])
+            .unwrap();
+        assert!(mention_search_candidates_inner(
+            &conn,
+            &conv.id,
+            "",
+            Some(MentionKind::Message)
+        )
+        .is_err());
+
+        // Project mention lookup query error for project-scoped conversation.
+        let conn = test_conn();
+        let conv = repo::conversation::create(&conn, "proj-query").unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        conn.execute(
+            "UPDATE conversations SET project_id = 'missing-project' WHERE id = ?1",
+            [&conv.id],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE projects;").unwrap();
+        assert!(mention_search_candidates_inner(
+            &conn,
+            &conv.id,
+            "",
+            Some(MentionKind::Project)
+        )
+        .is_err());
+
+        // Mention verification project query errors for both scoped and unscoped conversations.
+        let conn = test_conn();
+        let conv = repo::conversation::create(&conn, "verify-proj").unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        conn.execute(
+            "UPDATE conversations SET project_id = 'p' WHERE id = ?1",
+            [&conv.id],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE projects;").unwrap();
+        assert!(mention_verify_only_inner(
+            &conn,
+            &dir,
+            &conv.id,
+            vec![mention_ref(MentionKind::Project, "p")]
+        )
+        .is_err());
+
+        let conn = test_conn();
+        let conv = repo::conversation::create(&conn, "verify-proj-none").unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE projects;").unwrap();
+        assert!(mention_verify_only_inner(
+            &conn,
+            &dir,
+            &conv.id,
+            vec![mention_ref(MentionKind::Project, "p")]
+        )
+        .is_err());
+
+        // Memory verification query error after the source conversation lookup.
+        let conn = test_conn();
+        let conv = repo::conversation::create(&conn, "verify-mem").unwrap();
+        let mem = repo::memory::create(
+            &conn,
+            &UserMemoryInput {
+                category: MemoryCategory::Preference,
+                content: "prefer dark mode".into(),
+                enabled: Some(true),
+                send_to_model: Some(true),
+            },
+            Some(&conv.id),
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE conversations;").unwrap();
+        let mut mem_ref = mention_ref(MentionKind::Memory, &mem.id);
+        assert!(verify_single_mention(&conn, &dir, &conv.id, &conv, &mut mem_ref).is_err());
+
+        // Source mention verification query error when source_snapshots is missing.
+        let conn = test_conn();
+        let conv = repo::conversation::create(&conn, "verify-source").unwrap();
+        conn.execute_batch("DROP TABLE source_snapshots;").unwrap();
+        assert!(mention_verify_only_inner(
+            &conn,
+            &dir,
+            &conv.id,
+            vec![mention_ref(MentionKind::Source, "s")]
+        )
+        .is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

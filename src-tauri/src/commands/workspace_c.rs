@@ -1073,7 +1073,9 @@ mod tests {
         assert_eq!(repo::artifact::history(&conn, &doc.id).unwrap().len(), 1);
         let stored = repo::artifact::proposal_list(&conn, &conv.id, Some(&doc.id)).unwrap();
         assert_eq!(stored[0].status, crate::contract::ArtifactProposalStatus::Pending);
-        let leaked: Vec<_> = std::fs::read_dir(dir.join("artifacts"))
+        let artifacts_dir = dir.join("artifacts");
+        std::fs::create_dir_all(&artifacts_dir).unwrap();
+        let leaked: Vec<_> = std::fs::read_dir(&artifacts_dir)
             .map(|rd| rd.filter_map(Result::ok).collect())
             .unwrap_or_default();
         assert!(leaked.is_empty(), "回滚后不应遗留落盘文件: {leaked:?}");
@@ -1574,6 +1576,1564 @@ mod tests {
             .unwrap();
         assert_eq!(before_props, after_props);
         assert_eq!(before_anns, after_anns);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn command_state<'a>(state: &'a crate::AppState) -> tauri::State<'a, crate::AppState> {
+        assert_eq!(
+            std::mem::size_of::<tauri::State<'static, crate::AppState>>(),
+            std::mem::size_of::<&'static crate::AppState>()
+        );
+        assert_eq!(
+            std::mem::align_of::<tauri::State<'static, crate::AppState>>(),
+            std::mem::align_of::<&'static crate::AppState>()
+        );
+        unsafe {
+            std::mem::transmute::<&'a crate::AppState, tauri::State<'a, crate::AppState>>(state)
+        }
+    }
+
+    fn create_test_asset(
+        conn: &rusqlite::Connection,
+        dir: &std::path::Path,
+        msg_id: &str,
+        name: &str,
+        mime: &str,
+        bytes: &[u8],
+        confirmed: bool,
+    ) -> String {
+        use crate::contract::{AssetKind, AssetParseStatus};
+        use sha2::Digest as _;
+        let sha = format!("{:x}", sha2::Sha256::digest(bytes));
+        let rel = format!("attachments/objects/cc/cc/{name}");
+        let abs = dir.join(&rel);
+        if let Some(parent) = abs.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&abs, bytes).unwrap();
+        let asset = repo::asset::upsert_by_sha256(
+            conn,
+            repo::asset::UpsertAssetInput {
+                sha256: &sha,
+                original_name: name,
+                kind: AssetKind::Image,
+                mime,
+                size_bytes: bytes.len() as u64,
+                relative_path: &rel,
+                parse_status: AssetParseStatus::Parsed,
+                parse_error: None,
+                meta: None,
+                confirmed,
+            },
+        )
+        .unwrap();
+        if confirmed {
+            repo::asset::attach_to_message(conn, msg_id, &asset.id, None, None, true).unwrap();
+        }
+        asset.id
+    }
+
+    #[test]
+    fn visual_patch_assets_reject_invalid_and_support_raster_mimes() {
+        use crate::contract::{MessageRole, MessageStatus};
+        let conn = repo::test_conn();
+        let dir = temp_dir("c01-assets-edge");
+        let conv = repo::conversation::create(&conn, "C01E").unwrap();
+        let msg = repo::message::insert(
+            &conn,
+            &conv.id,
+            MessageRole::User,
+            "attach",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        let unconfirmed = create_test_asset(
+            &conn,
+            &dir,
+            &msg.id,
+            "unconfirmed.png",
+            "image/png",
+            b"unconfirmed-bytes",
+            false,
+        );
+        let err = resolve_visual_patch_assets(&conn, &dir, &conv.id, &unconfirmed).unwrap_err();
+        assert!(err.message.contains("尚未确认"), "{}", err.message);
+
+        let big = vec![b'a'; 300 * 1024 + 1];
+        let big_id =
+            create_test_asset(&conn, &dir, &msg.id, "big.png", "image/png", &big, true);
+        let err = resolve_visual_patch_assets(&conn, &dir, &conv.id, &big_id).unwrap_err();
+        assert!(err.message.contains("体积过大"), "{}", err.message);
+
+        let bad_utf8 = create_test_asset(
+            &conn,
+            &dir,
+            &msg.id,
+            "bad.svg",
+            "image/svg+xml",
+            &[0xff, 0xfe, 0xfd],
+            true,
+        );
+        let err = resolve_visual_patch_assets(&conn, &dir, &conv.id, &bad_utf8).unwrap_err();
+        assert!(err.message.contains("UTF-8"), "{}", err.message);
+
+        let script_svg = create_test_asset(
+            &conn,
+            &dir,
+            &msg.id,
+            "script.svg",
+            "image/svg+xml",
+            b"<svg><script>alert(1)</script></svg>",
+            true,
+        );
+        let err = resolve_visual_patch_assets(&conn, &dir, &conv.id, &script_svg).unwrap_err();
+        assert!(err.message.contains("可执行脚本"), "{}", err.message);
+        let js_svg = create_test_asset(
+            &conn,
+            &dir,
+            &msg.id,
+            "js.svg",
+            "image/svg+xml",
+            b"<svg><a href=\"javascript:alert(1)\"/></svg>",
+            true,
+        );
+        assert!(resolve_visual_patch_assets(&conn, &dir, &conv.id, &js_svg).is_err());
+
+        for (name, mime, bytes) in [
+            ("a.png", " IMAGE/PNG ", &b"\x89PNG\r\n\x1a\n"[..]),
+            ("b.jpg", "image/jpeg", &b"\xff\xd8\xff"[..]),
+            ("c.jpeg", "image/jpg", &b"jpeg-bytes"[..]),
+            ("d.webp", "image/webp", &b"RIFF....WEBP"[..]),
+        ] {
+            let id = create_test_asset(&conn, &dir, &msg.id, name, mime, bytes, true);
+            let (svg, url) = resolve_visual_patch_assets(&conn, &dir, &conv.id, &id).unwrap();
+            let svg = svg.unwrap();
+            let url = url.unwrap();
+            assert!(
+                url.starts_with(&format!(
+                    "data:{};base64,",
+                    mime.trim().to_ascii_lowercase()
+                )),
+                "{url}"
+            );
+            assert!(svg.contains("<svg") && svg.contains(&url));
+        }
+
+        let gif = create_test_asset(
+            &conn,
+            &dir,
+            &msg.id,
+            "x.gif",
+            "image/gif",
+            b"GIF89a",
+            true,
+        );
+        let err = resolve_visual_patch_assets(&conn, &dir, &conv.id, &gif).unwrap_err();
+        assert!(err.message.contains("仅支持"), "{}", err.message);
+
+        let other = repo::conversation::create(&conn, "Other").unwrap();
+        let png = create_test_asset(
+            &conn,
+            &dir,
+            &msg.id,
+            "other.png",
+            "image/png",
+            b"other-png",
+            true,
+        );
+        assert!(resolve_visual_patch_assets(&conn, &dir, &other.id, &png).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn composition_region_layout_and_estimators_cover_all_node_shapes() {
+        use serde_json::json;
+        assert!(region_node_rect(&json!({})).is_none());
+        assert!(region_node_rect(&json!({"rect": 3})).is_none());
+        assert!(region_node_rect(&json!({"rect": {"x": 1}})).is_none());
+        assert!(region_node_rect(
+            &json!({"rect": {"x": "1", "y": 0, "width": 1, "height": 1}})
+        )
+        .is_none());
+        assert!(region_node_rect(
+            &json!({"rect": {"x": 0, "y": 0, "width": 0, "height": 1}})
+        )
+        .is_none());
+        assert!(region_node_rect(
+            &json!({"rect": {"x": 0, "y": 0, "width": 1, "height": -1}})
+        )
+        .is_none());
+        assert_eq!(
+            region_node_rect(&json!({"rect": {"x": 1, "y": 2, "width": 3, "height": 4}})),
+            Some((1.0, 2.0, 3.0, 4.0))
+        );
+
+        assert_eq!(region_gap_px(&json!({"gap": "sm"})), 10.0);
+        assert_eq!(region_gap_px(&json!({"gap": "lg"})), 24.0);
+        assert_eq!(region_gap_px(&json!({})), 16.0);
+
+        assert_eq!(
+            estimate_composition_header_height(&json!({"type": "Page", "title": "T"})),
+            72.0
+        );
+        assert_eq!(
+            estimate_composition_header_height(&json!({"type": "Page", "subtitle": "S"})),
+            72.0
+        );
+        assert_eq!(
+            estimate_composition_header_height(&json!({"type": "Page", "title": "  "})),
+            0.0
+        );
+        assert_eq!(
+            estimate_composition_header_height(&json!({"type": "Section", "title": "T"})),
+            48.0
+        );
+        assert_eq!(
+            estimate_composition_header_height(&json!({"type": "Section", "description": "D"})),
+            48.0
+        );
+        assert_eq!(
+            estimate_composition_header_height(&json!({"type": "Section"})),
+            0.0
+        );
+        assert_eq!(
+            estimate_composition_header_height(&json!({"type": "Grid"})),
+            0.0
+        );
+
+        let h = |v: Value| estimate_composition_leaf_height(&v);
+        assert_eq!(h(json!({"type": "Heading"})), 44.0);
+        assert_eq!(h(json!({"type": "Text", "text": "x".repeat(120)})), 80.0);
+        assert_eq!(
+            h(json!({"type": "Text", "text": "x".repeat(100_000)})),
+            400.0
+        );
+        assert_eq!(h(json!({"type": "Text"})), 40.0);
+        assert_eq!(
+            h(json!({"type": "Markdown", "content": "x".repeat(160)})),
+            124.0
+        );
+        assert_eq!(
+            h(json!({"type": "Markdown", "content": "x".repeat(100_000)})),
+            900.0
+        );
+        assert_eq!(h(json!({"type": "Markdown"})), 80.0);
+        assert_eq!(h(json!({"type": "Callout"})), 84.0);
+        assert_eq!(h(json!({"type": "Quote"})), 72.0);
+        assert_eq!(h(json!({"type": "Code", "code": "a\nb"})), 92.0);
+        assert_eq!(h(json!({"type": "Code", "code": ""})), 74.0);
+        assert_eq!(
+            h(json!({"type": "Code", "code": "x\n".repeat(200)})),
+            700.0
+        );
+        assert_eq!(h(json!({"type": "Code"})), 74.0);
+        assert_eq!(h(json!({"type": "Badge"})), 28.0);
+        assert_eq!(h(json!({"type": "Divider"})), 24.0);
+        assert_eq!(h(json!({"type": "Icon"})), 48.0);
+        assert_eq!(h(json!({"type": "List", "items": [1, 2]})), 92.0);
+        assert_eq!(h(json!({"type": "List"})), 64.0);
+        assert_eq!(h(json!({"type": "List", "items": vec![1; 100]})), 700.0);
+        assert_eq!(h(json!({"type": "Timeline", "items": [1, 2]})), 132.0);
+        assert_eq!(h(json!({"type": "Timeline"})), 84.0);
+        assert_eq!(
+            h(json!({"type": "Timeline", "items": vec![1; 100]})),
+            900.0
+        );
+        assert_eq!(h(json!({"type": "Steps", "items": [1, 2]})), 124.0);
+        assert_eq!(h(json!({"type": "Steps"})), 80.0);
+        assert_eq!(h(json!({"type": "Steps", "items": vec![1; 100]})), 900.0);
+        assert_eq!(h(json!({"type": "Metric"})), 92.0);
+        assert_eq!(h(json!({"type": "Progress"})), 64.0);
+        assert_eq!(h(json!({"type": "Table", "rows": [1, 2]})), 112.0);
+        assert_eq!(h(json!({"type": "Table"})), 84.0);
+        assert_eq!(h(json!({"type": "Table", "rows": vec![1; 100]})), 1200.0);
+        assert_eq!(h(json!({"type": "Chart"})), 280.0);
+        assert_eq!(h(json!({"type": "Svg"})), 240.0);
+        assert_eq!(h(json!({"type": "Svg", "height": 10.0})), 40.0);
+        assert_eq!(h(json!({"type": "Svg", "height": 5000.0})), 1600.0);
+        assert_eq!(h(json!({"type": "Svg", "height": "bad"})), 240.0);
+        assert_eq!(h(json!({"type": "Html"})), 220.0);
+        assert_eq!(h(json!({"type": "Chat"})), 160.0);
+        assert_eq!(h(json!({"type": "ChatSnapshot"})), 160.0);
+        assert_eq!(h(json!({"type": "Image"})), 220.0);
+        assert_eq!(h(json!({"type": "Mystery"})), 72.0);
+        assert_eq!(h(json!({})), 72.0);
+
+        let mut boxes = Vec::new();
+        let leaf_h = layout_composition_region_node(
+            &json!({"type": "Text", "text": "x"}),
+            0.0,
+            0.0,
+            100.0,
+            0,
+            &mut boxes,
+        );
+        assert!(boxes.is_empty());
+        assert_eq!(leaf_h, 40.0);
+        let page_h = layout_composition_region_node(
+            &json!({"id": "page-only", "type": "Page"}),
+            0.0,
+            0.0,
+            100.0,
+            0,
+            &mut boxes,
+        );
+        assert!(boxes.is_empty());
+        assert_eq!(page_h, 72.0);
+
+        let tree = json!({
+            "id": "page", "type": "Page", "title": "T",
+            "rect": {"x": 0.0, "y": 0.0, "width": 600.0, "height": 800.0},
+            "children": [
+                {"id": "sec", "type": "Section", "title": "S",
+                 "rect": {"x": 0.0, "y": 100.0, "width": 600.0, "height": 300.0},
+                 "children": [
+                    {"id": "a", "type": "Text", "text": "a",
+                     "rect": {"x": 0.0, "y": 150.0, "width": 100.0, "height": 40.0}},
+                    {"id": "b", "type": "Heading", "text": "b"}
+                 ]},
+                {"id": "grid", "type": "Grid", "columns": 2, "gap": "sm",
+                 "children": [
+                    {"id": "g1", "type": "Badge"},
+                    {"id": "g2", "type": "Divider"},
+                    {"id": "g3", "type": "Icon"}
+                 ]},
+                {"id": "hstack", "type": "Stack", "direction": "horizontal", "gap": "lg",
+                 "children": [
+                    {"id": "h1", "type": "Text", "text": "h"},
+                    {"id": "h2", "type": "Text", "text": "h2"}
+                 ]},
+                {"id": "vstack", "type": "Stack", "children": [
+                    {"id": "v1", "type": "Quote"}
+                ]},
+                {"id": "empty", "type": "Section", "children": []},
+                {"id": "explicit", "type": "Section",
+                 "rect": {"x": 5.0, "y": 5.0, "width": 50.0, "height": 50.0},
+                 "children": [
+                    {"id": "deep", "type": "Text", "text": "d",
+                     "rect": {"x": 5.0, "y": 5.0, "width": 50.0, "height": 50.0}}
+                 ]},
+                {"id": "shallow", "type": "Text", "text": "s",
+                 "rect": {"x": 5.0, "y": 5.0, "width": 50.0, "height": 50.0}}
+            ]
+        });
+        let mut boxes = Vec::new();
+        let total_h = layout_composition_region_node(&tree, 0.0, 0.0, 600.0, 0, &mut boxes);
+        assert!(total_h > 0.0);
+        let ids: std::collections::HashMap<&str, &RegionNodeBox> =
+            boxes.iter().map(|b| (b.id.as_str(), b)).collect();
+        assert!(!ids.contains_key("page"));
+        assert!(ids.contains_key("sec") && !ids["sec"].is_leaf);
+        assert!(ids.contains_key("a") && ids["a"].is_leaf);
+        assert!(ids.contains_key("b") && ids["b"].is_leaf);
+        assert!(ids.contains_key("grid") && !ids["grid"].is_leaf);
+        assert!(ids.contains_key("g1") && ids["g1"].is_leaf);
+        assert!(ids.contains_key("h1") && ids.contains_key("h2"));
+        assert!(ids.contains_key("v1"));
+        assert!(ids.contains_key("empty"));
+        assert!(ids.contains_key("explicit") && !ids["explicit"].is_leaf);
+        assert!(ids.contains_key("deep") && ids["deep"].depth == 2);
+        assert!(ids.contains_key("shallow") && ids["shallow"].depth == 1);
+
+        let mut boxes = Vec::new();
+        layout_composition_region_node(
+            &json!({"id": "g0", "type": "Grid", "children": [
+                {"id": "c", "type": "Text", "text": "x"}
+            ]}),
+            0.0,
+            0.0,
+            100.0,
+            0,
+            &mut boxes,
+        );
+        assert!(boxes.iter().any(|b| b.id == "c"));
+        let mut boxes = Vec::new();
+        layout_composition_region_node(
+            &json!({"id": "g5", "type": "Grid", "columns": 99, "children": [
+                {"id": "c1", "type": "Text", "text": "x"},
+                {"id": "c2", "type": "Text", "text": "x"},
+                {"id": "c3", "type": "Text", "text": "x"},
+                {"id": "c4", "type": "Text", "text": "x"},
+                {"id": "c5", "type": "Text", "text": "x"}
+            ]}),
+            0.0,
+            0.0,
+            400.0,
+            0,
+            &mut boxes,
+        );
+        assert_eq!(boxes.iter().filter(|b| b.is_leaf).count(), 5);
+
+        let region = |x: f64, y: f64, width: f64, height: f64| AnnotationRegion {
+            x,
+            y,
+            width,
+            height,
+            label: None,
+        };
+        let rendered_no_rect = json!({
+            "id": "page", "type": "Page", "children": [
+                {"id": "only", "type": "Text", "text": "x",
+                 "rect": {"x": 0, "y": 0, "width": 100, "height": 50}}
+            ]
+        });
+        assert_eq!(
+            resolve_composition_region_node(
+                &rendered_no_rect,
+                &region(10.0, 10.0, 10.0, 10.0),
+                None
+            )
+            .unwrap(),
+            "only"
+        );
+        let allowed: std::collections::HashSet<String> =
+            ["only".to_owned()].into_iter().collect();
+        assert_eq!(
+            resolve_composition_region_node(
+                &rendered_no_rect,
+                &region(10.0, 10.0, 10.0, 10.0),
+                Some(&allowed)
+            )
+            .unwrap(),
+            "only"
+        );
+        let empty_allowed = std::collections::HashSet::new();
+        assert!(resolve_composition_region_node(
+            &rendered_no_rect,
+            &region(10.0, 10.0, 10.0, 10.0),
+            Some(&empty_allowed)
+        )
+        .is_err());
+        assert!(resolve_composition_region_node(
+            &json!({"id": "page", "type": "Page", "children": []}),
+            &region(0.0, 0.0, 10.0, 10.0),
+            None
+        )
+        .is_err());
+        assert!(resolve_composition_region_node(
+            &json!({"id": "page", "type": "Page", "children": [
+                {"id": "", "type": "Text", "text": "x"}
+            ]}),
+            &region(0.0, 0.0, 10.0, 10.0),
+            None
+        )
+        .is_err());
+
+        let tie = json!({
+            "id": "page", "type": "Page", "children": [
+                {"id": "shallow", "type": "Text", "text": "s",
+                 "rect": {"x": 5, "y": 5, "width": 50, "height": 50}},
+                {"id": "sec", "type": "Section", "children": [
+                    {"id": "deep", "type": "Text", "text": "d",
+                     "rect": {"x": 5, "y": 5, "width": 50, "height": 50}}
+                ]}
+            ]
+        });
+        assert_eq!(
+            resolve_composition_region_node(&tie, &region(5.0, 5.0, 50.0, 50.0), None)
+                .unwrap(),
+            "deep"
+        );
+        assert_eq!(
+            resolve_composition_region_node(&tie, &region(2000.0, 2000.0, 10.0, 10.0), None)
+                .unwrap(),
+            "deep"
+        );
+
+        let overlap_order = json!({
+            "id": "page", "type": "Page", "children": [
+                {"id": "small", "type": "Text", "text": "s",
+                 "rect": {"x": 0, "y": 0, "width": 10, "height": 10}},
+                {"id": "big", "type": "Text", "text": "b",
+                 "rect": {"x": 0, "y": 0, "width": 100, "height": 100}}
+            ]
+        });
+        assert_eq!(
+            resolve_composition_region_node(
+                &overlap_order,
+                &region(0.0, 0.0, 100.0, 100.0),
+                None
+            )
+            .unwrap(),
+            "big"
+        );
+        let overlap_big_first = json!({
+            "id": "page", "type": "Page", "children": [
+                {"id": "big", "type": "Text", "text": "b",
+                 "rect": {"x": 0, "y": 0, "width": 100, "height": 100}},
+                {"id": "small", "type": "Text", "text": "s",
+                 "rect": {"x": 0, "y": 0, "width": 10, "height": 10}}
+            ]
+        });
+        assert_eq!(
+            resolve_composition_region_node(
+                &overlap_big_first,
+                &region(0.0, 0.0, 100.0, 100.0),
+                None
+            )
+            .unwrap(),
+            "big"
+        );
+        assert!(resolve_composition_region_node(
+            &tree,
+            &region(0.0, 0.0, 600.0, 800.0),
+            None
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn region_annotations_validate_inputs_and_composition_variants() {
+        use rusqlite::params;
+        use sha2::Digest as _;
+        let conn = repo::test_conn();
+        let dir = temp_dir("c03-validate");
+        let conv = repo::conversation::create(&conn, "C03V").unwrap();
+        let md = repo::artifact::create(
+            &conn,
+            &dir,
+            &conv.id,
+            ArtifactType::Markdown,
+            "Doc",
+            "alpha\nbeta\n",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let draft = |x: f64,
+                     y: f64,
+                     w: f64,
+                     h: f64,
+                     note: &str,
+                     fragment: Option<&str>| RegionAnnotationDraft {
+            region: AnnotationRegion {
+                x,
+                y,
+                width: w,
+                height: h,
+                label: None,
+            },
+            note: note.into(),
+            proposed_fragment: fragment.map(str::to_owned),
+        };
+        assert!(artifact_region_annotations_batch_inner(
+            &conn,
+            &dir,
+            &conv.id,
+            &md.id,
+            &md.version_id,
+            vec![]
+        )
+        .is_err());
+        let err = artifact_region_annotations_batch_inner(
+            &conn,
+            &dir,
+            &conv.id,
+            &md.id,
+            &md.version_id,
+            vec![draft(0.0, 0.0, 10.0, 10.0, "   ", None)],
+        )
+        .unwrap_err();
+        assert!(err.message.contains("批注说明不能为空"), "{}", err.message);
+        for (x, y, w, h) in [
+            (0.0, 0.0, 0.0, 10.0),
+            (0.0, 0.0, 10.0, 0.0),
+            (f64::NAN, 0.0, 10.0, 10.0),
+            (0.0, f64::INFINITY, 10.0, 10.0),
+            (0.0, 0.0, f64::NAN, 10.0),
+            (0.0, 0.0, 10.0, f64::INFINITY),
+            (2_000_000.0, 0.0, 10.0, 10.0),
+            (0.0, -2_000_000.0, 10.0, 10.0),
+            (0.0, 0.0, 2_000_000.0, 10.0),
+            (0.0, 0.0, 10.0, 2_000_000.0),
+        ] {
+            let err = artifact_region_annotations_batch_inner(
+                &conn,
+                &dir,
+                &conv.id,
+                &md.id,
+                &md.version_id,
+                vec![draft(x, y, w, h, "note", None)],
+            )
+            .unwrap_err();
+            assert!(
+                err.message.contains("坐标或宽高不合法"),
+                "{}",
+                err.message
+            );
+        }
+        let ok = artifact_region_annotations_batch_inner(
+            &conn,
+            &dir,
+            &conv.id,
+            &md.id,
+            &md.version_id,
+            vec![draft(0.0, 1_000_000.0, 10.0, 10.0, "note", Some("replacement"))],
+        )
+        .unwrap();
+        let prop = repo::artifact::proposal_get(
+            &conn,
+            &conv.id,
+            ok[0].proposal_id.as_deref().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(prop.target.start_line, Some(2));
+
+        let set_content = |doc: &crate::contract::ArtifactDocument, content: &str| {
+            let sha = format!("{:x}", sha2::Sha256::digest(content.as_bytes()));
+            conn.execute(
+                "UPDATE artifact_versions SET content = ?1, file_path = NULL, sha256 = ?2 WHERE id = ?3",
+                params![content, sha, doc.version_id],
+            )
+            .unwrap();
+        };
+        let make_comp = |title: &str| {
+            repo::artifact::create(
+                &conn,
+                &dir,
+                &conv.id,
+                ArtifactType::Composition,
+                title,
+                r#"{"schemaVersion":1,"root":{"id":"page","type":"Page","children":[{"id":"n1","type":"Text","text":"hi"}]}}"#,
+                None,
+                "user",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let bad_comp = make_comp("BadComp");
+        set_content(&bad_comp, "not json");
+        let err = artifact_region_annotations_batch_inner(
+            &conn,
+            &dir,
+            &conv.id,
+            &bad_comp.id,
+            &bad_comp.version_id,
+            vec![draft(30.0, 30.0, 10.0, 10.0, "note", None)],
+        )
+        .unwrap_err();
+        assert!(err.message.contains("Composition JSON 无效"), "{}", err.message);
+        let no_root = make_comp("NoRoot");
+        set_content(&no_root, r#"{"schemaVersion":1}"#);
+        let err = artifact_region_annotations_batch_inner(
+            &conn,
+            &dir,
+            &conv.id,
+            &no_root.id,
+            &no_root.version_id,
+            vec![draft(30.0, 30.0, 10.0, 10.0, "note", None)],
+        )
+        .unwrap_err();
+        assert!(err.message.contains("缺少 root 节点"), "{}", err.message);
+        let no_nodes = make_comp("NoNodes");
+        set_content(
+            &no_nodes,
+            r#"{"schemaVersion":1,"root":{"id":"page","type":"Page","children":[]}}"#,
+        );
+        let err = artifact_region_annotations_batch_inner(
+            &conn,
+            &dir,
+            &conv.id,
+            &no_nodes.id,
+            &no_nodes.version_id,
+            vec![draft(30.0, 30.0, 10.0, 10.0, "note", None)],
+        )
+        .unwrap_err();
+        assert!(err.message.contains("未找到可批注"), "{}", err.message);
+
+        let comp = make_comp("Comp");
+        let err = artifact_region_annotations_batch_inner(
+            &conn,
+            &dir,
+            &conv.id,
+            &comp.id,
+            &comp.version_id,
+            vec![draft(30.0, 30.0, 10.0, 10.0, "note", Some("{bad"))],
+        )
+        .unwrap_err();
+        assert!(err.message.contains("合法节点 JSON"), "{}", err.message);
+        let err = artifact_region_annotations_batch_inner(
+            &conn,
+            &dir,
+            &conv.id,
+            &comp.id,
+            &comp.version_id,
+            vec![draft(
+                30.0,
+                30.0,
+                10.0,
+                10.0,
+                "note",
+                Some(r#"{"id":"other","type":"Text","text":"x"}"#),
+            )],
+        )
+        .unwrap_err();
+        assert!(err.message.contains("必须保留目标节点 id"), "{}", err.message);
+        let created = artifact_region_annotations_batch_inner(
+            &conn,
+            &dir,
+            &conv.id,
+            &comp.id,
+            &comp.version_id,
+            vec![draft(
+                30.0,
+                30.0,
+                10.0,
+                10.0,
+                "note",
+                Some(r#"{"id":"n1","type":"Text","text":"changed"}"#),
+            )],
+        )
+        .unwrap();
+        let prop = repo::artifact::proposal_get(
+            &conn,
+            &conv.id,
+            created[0].proposal_id.as_deref().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(prop.target.node_id.as_deref(), Some("n1"));
+        assert!(prop.proposed_fragment.contains("changed"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proposal_batch_handles_reject_keep_noop_fallback_and_validation_errors() {
+        let conn = repo::test_conn();
+        let dir = temp_dir("c03-batch-branches");
+        let conv = repo::conversation::create(&conn, "C03B").unwrap();
+        let doc = repo::artifact::create(
+            &conn,
+            &dir,
+            &conv.id,
+            ArtifactType::Markdown,
+            "Doc",
+            "alpha\nbeta\n",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let batch = |proposal_ids: Vec<&str>, decisions: Vec<(&str, &str)>, base: &str| {
+            ArtifactProposalBatchDecisionInput {
+                conversation_id: conv.id.clone(),
+                artifact_id: doc.id.clone(),
+                base_version_id: base.to_owned(),
+                proposal_ids: proposal_ids.into_iter().map(str::to_owned).collect(),
+                decisions: decisions
+                    .into_iter()
+                    .map(|(id, decision)| ProposalDecisionEntry {
+                        proposal_id: id.to_owned(),
+                        decision: decision.to_owned(),
+                    })
+                    .collect(),
+            }
+        };
+        let stale = artifact_proposal_resolve_batch_inner(
+            &conn,
+            &dir,
+            &batch(vec![], vec![], "stale-version"),
+        )
+        .unwrap_err();
+        assert!(stale.message.contains("过期"), "{}", stale.message);
+
+        let p1 = repo::artifact::proposal_create(
+            &conn,
+            &dir,
+            &markdown_proposal(&conv.id, &doc.id, &doc.version_id, 1, "ALPHA"),
+        )
+        .unwrap();
+        let err = artifact_proposal_resolve_batch_inner(
+            &conn,
+            &dir,
+            &batch(vec![], vec![(&p1.id, "accept")], &doc.version_id),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("不在本次批处理列表中"), "{}", err.message);
+
+        let err = artifact_proposal_resolve_batch_inner(
+            &conn,
+            &dir,
+            &batch(vec!["nope"], vec![("nope", "accept")], &doc.version_id),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("不存在"), "{}", err.message);
+
+        conn.execute(
+            "UPDATE artifact_edit_proposals SET status = 'rejected' WHERE id = ?1",
+            [&p1.id],
+        )
+        .unwrap();
+        let err = artifact_proposal_resolve_batch_inner(
+            &conn,
+            &dir,
+            &batch(vec![&p1.id], vec![(&p1.id, "accept")], &doc.version_id),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("非待处理状态"), "{}", err.message);
+
+        let p_bad_target = repo::artifact::proposal_create(
+            &conn,
+            &dir,
+            &markdown_proposal(&conv.id, &doc.id, &doc.version_id, 1, "X"),
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE artifact_edit_proposals SET target_json = '{bad' WHERE id = ?1",
+            [&p_bad_target.id],
+        )
+        .unwrap();
+        let err = artifact_proposal_resolve_batch_inner(
+            &conn,
+            &dir,
+            &batch(
+                vec![&p_bad_target.id],
+                vec![(&p_bad_target.id, "accept")],
+                &doc.version_id,
+            ),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("提案目标描述无效"), "{}", err.message);
+
+        let p_rej = repo::artifact::proposal_create(
+            &conn,
+            &dir,
+            &markdown_proposal(&conv.id, &doc.id, &doc.version_id, 1, "R"),
+        )
+        .unwrap();
+        let rejected = artifact_proposal_resolve_batch_inner(
+            &conn,
+            &dir,
+            &batch(vec![&p_rej.id], vec![(&p_rej.id, "reject")], &doc.version_id),
+        )
+        .unwrap();
+        assert_eq!(rejected.rejected_ids, vec![p_rej.id.clone()]);
+        assert!(rejected.applied_version_id.is_none());
+        assert_eq!(
+            repo::artifact::proposal_get(&conn, &conv.id, &p_rej.id)
+                .unwrap()
+                .status,
+            crate::contract::ArtifactProposalStatus::Rejected
+        );
+        for ids in [vec!["missing-rej"], vec![p_rej.id.as_str()]] {
+            let id = ids[0];
+            let err = artifact_proposal_resolve_batch_inner(
+                &conn,
+                &dir,
+                &batch(vec![id], vec![(id, "reject")], &doc.version_id),
+            )
+            .unwrap_err();
+            assert!(err.message.contains("不存在或已被处理"), "{}", err.message);
+        }
+
+        let p_keep = repo::artifact::proposal_create(
+            &conn,
+            &dir,
+            &markdown_proposal(&conv.id, &doc.id, &doc.version_id, 1, "K"),
+        )
+        .unwrap();
+        let kept = artifact_proposal_resolve_batch_inner(
+            &conn,
+            &dir,
+            &batch(vec![&p_keep.id], vec![(&p_keep.id, " keep ")], &doc.version_id),
+        )
+        .unwrap();
+        assert_eq!(kept.kept_ids, vec![p_keep.id.clone()]);
+        assert_eq!(
+            repo::artifact::proposal_get(&conn, &conv.id, &p_keep.id)
+                .unwrap()
+                .status,
+            crate::contract::ArtifactProposalStatus::Pending
+        );
+        let err = artifact_proposal_resolve_batch_inner(
+            &conn,
+            &dir,
+            &batch(vec![&p_keep.id], vec![(&p_keep.id, "bogus")], &doc.version_id),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("不支持的提案决策"), "{}", err.message);
+
+        let p_noop = repo::artifact::proposal_create(
+            &conn,
+            &dir,
+            &markdown_proposal(&conv.id, &doc.id, &doc.version_id, 1, "alpha"),
+        )
+        .unwrap();
+        let noop = artifact_proposal_resolve_batch_inner(
+            &conn,
+            &dir,
+            &batch(
+                vec![&p_noop.id],
+                vec![(&p_noop.id, "accept")],
+                &doc.version_id,
+            ),
+        )
+        .unwrap();
+        assert_eq!(noop.accepted_ids, vec![p_noop.id.clone()]);
+        assert!(noop.applied_version_id.is_none());
+        assert_eq!(
+            repo::artifact::proposal_get(&conn, &conv.id, &p_noop.id)
+                .unwrap()
+                .status,
+            crate::contract::ArtifactProposalStatus::Cancelled
+        );
+        assert_eq!(repo::artifact::history(&conn, &doc.id).unwrap().len(), 1);
+
+        let p_fallback = repo::artifact::proposal_create(
+            &conn,
+            &dir,
+            &markdown_proposal(&conv.id, &doc.id, &doc.version_id, 1, "ALPHA2"),
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE artifact_edit_proposals SET change_summary = '   ' WHERE id = ?1",
+            [&p_fallback.id],
+        )
+        .unwrap();
+        let applied = artifact_proposal_resolve_batch_inner(
+            &conn,
+            &dir,
+            &batch(
+                vec![&p_fallback.id],
+                vec![(&p_fallback.id, " Accept ")],
+                &doc.version_id,
+            ),
+        )
+        .unwrap();
+        assert!(applied.applied_version_id.is_some());
+        let latest = repo::artifact::read(&conn, &dir, &doc.id, None).unwrap();
+        assert!(latest.content.starts_with("ALPHA2"));
+        assert_eq!(
+            latest.change_summary.as_deref(),
+            Some("批量接受修改提案")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proposal_batch_rejects_stale_proposal_base_and_accepts_v2_composition() {
+        let conn = repo::test_conn();
+        let dir = temp_dir("c03-batch-v2");
+        let conv = repo::conversation::create(&conn, "C03V2").unwrap();
+        let md = repo::artifact::create(
+            &conn,
+            &dir,
+            &conv.id,
+            ArtifactType::Markdown,
+            "Doc",
+            "alpha\n",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let old_prop = repo::artifact::proposal_create(
+            &conn,
+            &dir,
+            &markdown_proposal(&conv.id, &md.id, &md.version_id, 1, "old"),
+        )
+        .unwrap();
+        let md_v2 = repo::artifact::update(
+            &conn,
+            &dir,
+            &md.id,
+            &md.version_id,
+            "beta\n",
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let err = artifact_proposal_resolve_batch_inner(
+            &conn,
+            &dir,
+            &ArtifactProposalBatchDecisionInput {
+                conversation_id: conv.id.clone(),
+                artifact_id: md.id.clone(),
+                base_version_id: md_v2.version_id.clone(),
+                proposal_ids: vec![old_prop.id.clone()],
+                decisions: vec![ProposalDecisionEntry {
+                    proposal_id: old_prop.id.clone(),
+                    decision: "accept".into(),
+                }],
+            },
+        )
+        .unwrap_err();
+        assert!(err.message.contains("过期的基线版本"), "{}", err.message);
+
+        let comp_content = r#"{
+          "schemaVersion": 2,
+          "components": {
+            "01950000-0000-7000-8000-000000000001": {"name": "First", "type": "Text", "props": {"text": "First block", "rect": {"x": 0, "y": 0, "width": 200, "height": 100}}}
+          },
+          "layout": {"id": "page", "type": "Page", "children": [
+            {"ref": "01950000-0000-7000-8000-000000000001"}
+          ]},
+          "tray": []
+        }"#;
+        let comp = repo::artifact::create(
+            &conn,
+            &dir,
+            &conv.id,
+            ArtifactType::Composition,
+            "Comp",
+            comp_content,
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let proposal = repo::artifact::proposal_create(
+            &conn,
+            &dir,
+            &ArtifactEditProposalCreateInput {
+                conversation_id: conv.id.clone(),
+                artifact_id: comp.id.clone(),
+                base_version_id: comp.version_id.clone(),
+                target: ArtifactEditTarget {
+                    kind: ArtifactTargetKind::CompositionNode,
+                    node_id: Some("01950000-0000-7000-8000-000000000001".into()),
+                    start_line: None,
+                    end_line: None,
+                    paragraph_index: None,
+                    occurrence: None,
+                    heading_path: Vec::new(),
+                    preview_text: None,
+                },
+                proposed_fragment: r#"{"id":"01950000-0000-7000-8000-000000000001","type":"Text","text":"Changed","rect":{"x":0,"y":0,"width":200,"height":100}}"#.into(),
+                proposed_title: None,
+                change_summary: Some("更新组件".into()),
+                request_id: None,
+                call_id: None,
+            },
+        )
+        .unwrap();
+        let result = artifact_proposal_resolve_batch_inner(
+            &conn,
+            &dir,
+            &ArtifactProposalBatchDecisionInput {
+                conversation_id: conv.id.clone(),
+                artifact_id: comp.id.clone(),
+                base_version_id: comp.version_id.clone(),
+                proposal_ids: vec![proposal.id.clone()],
+                decisions: vec![ProposalDecisionEntry {
+                    proposal_id: proposal.id.clone(),
+                    decision: "accept".into(),
+                }],
+            },
+        )
+        .unwrap();
+        assert_eq!(result.accepted_ids, vec![proposal.id.clone()]);
+        assert!(result.applied_version_id.is_some());
+        let updated = repo::artifact::read(&conn, &dir, &comp.id, None).unwrap();
+        assert!(updated.content.contains("Changed"), "{}", updated.content);
+        assert_eq!(repo::artifact::history(&conn, &comp.id).unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proposal_batch_rolls_back_cleans_large_file_on_concurrent_status_change() {
+        let conn = repo::test_conn();
+        let dir = temp_dir("c03-batch-cleanup");
+        let conv = repo::conversation::create(&conn, "C03C").unwrap();
+        let doc = repo::artifact::create(
+            &conn,
+            &dir,
+            &conv.id,
+            ArtifactType::Markdown,
+            "Doc",
+            "alpha\n",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let huge = "x".repeat(300 * 1024);
+        let prop = repo::artifact::proposal_create(
+            &conn,
+            &dir,
+            &markdown_proposal(&conv.id, &doc.id, &doc.version_id, 1, &huge),
+        )
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER mark_applied AFTER INSERT ON artifact_versions BEGIN
+               UPDATE artifact_edit_proposals SET status = 'applied'
+               WHERE artifact_id = NEW.artifact_id AND status = 'pending';
+             END;",
+        )
+        .unwrap();
+        let err = artifact_proposal_resolve_batch_inner(
+            &conn,
+            &dir,
+            &ArtifactProposalBatchDecisionInput {
+                conversation_id: conv.id.clone(),
+                artifact_id: doc.id.clone(),
+                base_version_id: doc.version_id.clone(),
+                proposal_ids: vec![prop.id.clone()],
+                decisions: vec![ProposalDecisionEntry {
+                    proposal_id: prop.id.clone(),
+                    decision: "accept".into(),
+                }],
+            },
+        )
+        .unwrap_err();
+        assert!(err.message.contains("已被并发处理"), "{}", err.message);
+        assert_eq!(repo::artifact::history(&conn, &doc.id).unwrap().len(), 1);
+        assert_eq!(
+            repo::artifact::read(&conn, &dir, &doc.id, None)
+                .unwrap()
+                .content,
+            "alpha\n"
+        );
+        let leaked = std::fs::read_dir(dir.join("artifacts"))
+            .map(|rd| rd.count())
+            .unwrap_or(0);
+        assert_eq!(leaked, 0, "rolled back large version file must be cleaned up");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_c_command_wrappers_cover_visual_node_region_proposal_and_isolated_paths() {
+        use crate::contract::{
+            InMemoryCredentialStore, IsolatedVisualEditInput, SourceByteRange,
+            VisualNodeOperation, VisualNodeRect,
+        };
+        use std::sync::Arc;
+        let dir = temp_dir("c-wrappers");
+        let mut state =
+            crate::AppState::new(repo::test_conn(), Arc::new(InMemoryCredentialStore::new()));
+        state.data_dir = dir.clone();
+        let (
+            conv_id,
+            comp_id,
+            comp_version,
+            md_id,
+            md_version,
+            asset_id,
+            html_id,
+            html_version,
+            svg_id,
+            svg_version,
+        ) = {
+            let conn = state.db.lock().unwrap();
+            let conv = repo::conversation::create(&conn, "Wrap").unwrap();
+            let msg = repo::message::insert(
+                &conn,
+                &conv.id,
+                crate::contract::MessageRole::User,
+                "attach",
+                crate::contract::MessageStatus::Done,
+                None,
+            )
+            .unwrap();
+            let svg_bytes = br#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="8" height="8"/></svg>"#;
+            let asset_id = create_test_asset(
+                &conn,
+                &dir,
+                &msg.id,
+                "wrap.svg",
+                "image/svg+xml",
+                svg_bytes,
+                true,
+            );
+            let content = r##"{"schemaVersion":1,"root":{"id":"page","type":"Page","children":[{"id":"pic","type":"Svg","content":"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"},{"id":"t1","type":"Text","text":"hello"}]}}"##;
+            let comp = repo::artifact::create(
+                &conn,
+                &dir,
+                &conv.id,
+                ArtifactType::Composition,
+                "Comp",
+                content,
+                None,
+                "user",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let md = repo::artifact::create(
+                &conn,
+                &dir,
+                &conv.id,
+                ArtifactType::Markdown,
+                "Doc",
+                "alpha\nbeta\n",
+                None,
+                "user",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let html = repo::artifact::create(
+                &conn,
+                &dir,
+                &conv.id,
+                ArtifactType::Html,
+                "Html",
+                r#"<div id="a">hello</div><p>world</p>"#,
+                None,
+                "user",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let svg = repo::artifact::create(
+                &conn,
+                &dir,
+                &conv.id,
+                ArtifactType::Svg,
+                "Svg",
+                r##"<svg xmlns="http://www.w3.org/2000/svg"><rect id="r1" width="10" height="10" fill="#000"/></svg>"##,
+                None,
+                "user",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            (
+                conv.id,
+                comp.id,
+                comp.version_id,
+                md.id,
+                md.version_id,
+                asset_id,
+                html.id,
+                html.version_id,
+                svg.id,
+                svg.version_id,
+            )
+        };
+
+        let patched = artifact_apply_visual_patch(
+            command_state(&state),
+            conv_id.clone(),
+            comp_id.clone(),
+            comp_version.clone(),
+            CompositionVisualPatch {
+                node_ids: vec!["pic".into()],
+                text: None,
+                style_patch: None,
+                asset_id: Some(asset_id.clone()),
+            },
+        )
+        .unwrap();
+        assert_eq!(patched.version_number, 2);
+        assert!(patched.content.contains("<rect"), "{}", patched.content);
+        assert!(
+            patched.content.contains(&format!("图片 {asset_id}")),
+            "{}",
+            patched.content
+        );
+        let patched_text = artifact_apply_visual_patch(
+            command_state(&state),
+            conv_id.clone(),
+            comp_id.clone(),
+            patched.version_id.clone(),
+            CompositionVisualPatch {
+                node_ids: vec!["t1".into()],
+                text: Some("updated".into()),
+                style_patch: None,
+                asset_id: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(patched_text.version_number, 3);
+        assert!(patched_text.content.contains("updated"));
+        let non_comp_err = artifact_apply_visual_patch(
+            command_state(&state),
+            conv_id.clone(),
+            md_id.clone(),
+            md_version.clone(),
+            CompositionVisualPatch {
+                node_ids: vec!["x".into()],
+                text: None,
+                style_patch: None,
+                asset_id: None,
+            },
+        )
+        .unwrap_err();
+        assert!(non_comp_err.message.contains("仅适用于 Composition"));
+
+        let resized = artifact_apply_node_ops(
+            command_state(&state),
+            conv_id.clone(),
+            comp_id.clone(),
+            patched_text.version_id.clone(),
+            vec![VisualNodeOperation {
+                op: "resize".into(),
+                node_id: "t1".into(),
+                parent_id: None,
+                index: None,
+                rect: Some(VisualNodeRect {
+                    x: 10.0,
+                    y: 20.0,
+                    width: 120.0,
+                    height: 40.0,
+                }),
+                locked: None,
+            }],
+        )
+        .unwrap();
+        assert_eq!(resized.version_number, 4);
+        assert!(resized.content.contains("\"width\": 120.0") || resized.content.contains("\"width\":120.0"));
+        let node_non_comp = artifact_apply_node_ops(
+            command_state(&state),
+            conv_id.clone(),
+            md_id.clone(),
+            md_version.clone(),
+            vec![VisualNodeOperation {
+                op: "lock".into(),
+                node_id: "x".into(),
+                parent_id: None,
+                index: None,
+                rect: None,
+                locked: Some(true),
+            }],
+        )
+        .unwrap_err();
+        assert!(node_non_comp.message.contains("仅适用于 Composition"));
+
+        let annotations = artifact_region_annotations_batch(
+            command_state(&state),
+            conv_id.clone(),
+            md_id.clone(),
+            md_version.clone(),
+            vec![RegionAnnotationDraft {
+                region: AnnotationRegion {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 10.0,
+                    height: 10.0,
+                    label: None,
+                },
+                note: "wrapper annotation".into(),
+                proposed_fragment: Some("ALPHA".into()),
+            }],
+        )
+        .unwrap();
+        assert_eq!(annotations.len(), 1);
+        let resolved = artifact_proposal_resolve_batch(
+            command_state(&state),
+            ArtifactProposalBatchDecisionInput {
+                conversation_id: conv_id.clone(),
+                artifact_id: md_id.clone(),
+                base_version_id: md_version.clone(),
+                proposal_ids: vec![annotations[0].proposal_id.clone().unwrap()],
+                decisions: vec![ProposalDecisionEntry {
+                    proposal_id: annotations[0].proposal_id.clone().unwrap(),
+                    decision: "accept".into(),
+                }],
+            },
+        )
+        .unwrap();
+        assert_eq!(resolved.accepted_ids.len(), 1);
+        assert!(resolved.applied_version_id.is_some());
+
+        let tree = artifact_isolated_inspect_tree(
+            command_state(&state),
+            conv_id.clone(),
+            html_id.clone(),
+            Some(html_version.clone()),
+        )
+        .unwrap();
+        let div = tree.iter().find(|n| n.tag == "div").unwrap();
+        let inspect_non_isolated = artifact_isolated_inspect_tree(
+            command_state(&state),
+            conv_id.clone(),
+            md_id.clone(),
+            None,
+        )
+        .unwrap_err();
+        assert!(inspect_non_isolated.message.contains("仅支持对 HTML 或 SVG"));
+
+        let nonce = artifact_isolated_issue_nonce(command_state(&state)).unwrap();
+        assert!(!nonce.is_empty());
+        let bad_nonce = artifact_isolated_apply_edits(
+            command_state(&state),
+            IsolatedVisualEditInput {
+                conversation_id: conv_id.clone(),
+                artifact_id: html_id.clone(),
+                base_version_id: html_version.clone(),
+                source_range: div.source_range.clone(),
+                node_fingerprint: div.node_fingerprint.clone(),
+                nonce: "forged".into(),
+                operations: vec![IsolatedEditOp {
+                    op: "setText".into(),
+                    text: Some("changed".into()),
+                    attr_name: None,
+                    attr_value: None,
+                }],
+            },
+        )
+        .unwrap_err();
+        assert!(bad_nonce.message.contains("nonce"));
+
+        let nonce = artifact_isolated_issue_nonce(command_state(&state)).unwrap();
+        let non_html_err = artifact_isolated_apply_edits(
+            command_state(&state),
+            IsolatedVisualEditInput {
+                conversation_id: conv_id.clone(),
+                artifact_id: md_id.clone(),
+                base_version_id: md_version.clone(),
+                source_range: SourceByteRange { start: 0, end: 1 },
+                node_fingerprint: "x".into(),
+                nonce,
+                operations: vec![],
+            },
+        )
+        .unwrap_err();
+        assert!(non_html_err.message.contains("仅支持对 HTML 或 SVG"));
+
+        let nonce = artifact_isolated_issue_nonce(command_state(&state)).unwrap();
+        let edited = artifact_isolated_apply_edits(
+            command_state(&state),
+            IsolatedVisualEditInput {
+                conversation_id: conv_id.clone(),
+                artifact_id: html_id.clone(),
+                base_version_id: html_version.clone(),
+                source_range: div.source_range.clone(),
+                node_fingerprint: div.node_fingerprint.clone(),
+                nonce,
+                operations: vec![IsolatedEditOp {
+                    op: "setText".into(),
+                    text: Some("changed".into()),
+                    attr_name: None,
+                    attr_value: None,
+                }],
+            },
+        )
+        .unwrap();
+        assert_eq!(edited.version_number, 2);
+        assert!(edited.content.contains("changed"));
+
+        let svg_nodes = artifact_isolated_inspect_tree(
+            command_state(&state),
+            conv_id.clone(),
+            svg_id.clone(),
+            Some(svg_version.clone()),
+        )
+        .unwrap();
+        let rect = svg_nodes.iter().find(|n| n.tag == "rect").unwrap();
+        let nonce = artifact_isolated_issue_nonce(command_state(&state)).unwrap();
+        let edited_svg = artifact_isolated_apply_edits(
+            command_state(&state),
+            IsolatedVisualEditInput {
+                conversation_id: conv_id.clone(),
+                artifact_id: svg_id.clone(),
+                base_version_id: svg_version.clone(),
+                source_range: rect.source_range.clone(),
+                node_fingerprint: rect.node_fingerprint.clone(),
+                nonce,
+                operations: vec![IsolatedEditOp {
+                    op: "setAttr".into(),
+                    text: None,
+                    attr_name: Some("id".into()),
+                    attr_value: Some("r2".into()),
+                }],
+            },
+        )
+        .unwrap();
+        assert_eq!(edited_svg.version_number, 2);
+        assert!(edited_svg.content.contains(r#"id="r2""#));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn region_annotation_insert_failure_and_proposal_query_failure_propagate() {
+        use crate::contract::AnnotationRegion;
+        let conn = repo::test_conn();
+        let dir = temp_dir("c-error-branches");
+        let conv = repo::conversation::create(&conn, "Errors").unwrap();
+        let doc = repo::artifact::create(
+            &conn,
+            &dir,
+            &conv.id,
+            ArtifactType::Markdown,
+            "Doc",
+            "alpha\nbeta\n",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        // Force the annotation INSERT to fail after the proposal was created in the transaction.
+        conn.execute_batch(
+            "CREATE TRIGGER fail_annotation_insert BEFORE INSERT ON artifact_region_annotations
+             BEGIN SELECT RAISE(ABORT, 'annotation insert failed'); END;",
+        )
+        .unwrap();
+        let err = artifact_region_annotations_batch_inner(
+            &conn,
+            &dir,
+            &conv.id,
+            &doc.id,
+            &doc.version_id,
+            vec![RegionAnnotationDraft {
+                region: AnnotationRegion {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 10.0,
+                    height: 10.0,
+                    label: None,
+                },
+                note: "note".into(),
+                proposed_fragment: Some("ALPHA".into()),
+            }],
+        )
+        .unwrap_err();
+        assert!(!err.message.is_empty());
+        conn.execute_batch("DROP TRIGGER fail_annotation_insert;").unwrap();
+
+        // A missing proposal table surfaces as an error from the accept query.
+        conn.execute_batch("DROP TABLE artifact_edit_proposals;").unwrap();
+        let err = artifact_proposal_resolve_batch_inner(
+            &conn,
+            &dir,
+            &ArtifactProposalBatchDecisionInput {
+                conversation_id: conv.id.clone(),
+                artifact_id: doc.id.clone(),
+                base_version_id: doc.version_id.clone(),
+                proposal_ids: vec!["p1".into()],
+                decisions: vec![ProposalDecisionEntry {
+                    proposal_id: "p1".into(),
+                    decision: "accept".into(),
+                }],
+            },
+        )
+        .unwrap_err();
+        assert!(!err.message.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

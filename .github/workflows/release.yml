@@ -22,6 +22,10 @@ permissions:
   contents: read
 
 jobs:
+  quality:
+    name: Complete frontend and platform Rust gates
+    uses: ./.github/workflows/ci.yml
+
   verify:
     name: Verify metadata and frontend gates
     runs-on: ubuntu-latest
@@ -97,12 +101,15 @@ jobs:
       - name: Typecheck
         run: bun run typecheck
 
-      - name: Run frontend tests
-        run: bun test
+      - name: Run frontend tests with coverage
+        run: bun test --isolate --coverage --coverage-reporter=text --coverage-reporter=lcov --coverage-dir=coverage
+
+      - name: Enforce frontend coverage thresholds
+        run: bun scripts/check-frontend-coverage.mjs coverage/lcov.info --min-lines=100 --min-funcs=100
 
   build:
     name: Build (${{ matrix.label }})
-    needs: verify
+    needs: [verify, quality]
     strategy:
       fail-fast: false
       matrix:
@@ -174,42 +181,6 @@ jobs:
       - name: Install frontend dependencies
         run: bun install --frozen-lockfile
 
-      - name: Build and stage musecanvas_pyworker sidecar
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo build --manifest-path src-tauri/Cargo.toml --release --target "${{ matrix.target }}" --bin musecanvas_pyworker
-          mkdir -p src-tauri/binaries
-          SRC="src-tauri/target/${{ matrix.target }}/release/musecanvas_pyworker${{ matrix.worker_ext }}"
-          DST="src-tauri/binaries/musecanvas_pyworker-${{ matrix.target }}${{ matrix.worker_ext }}"
-          cp "${SRC}" "${DST}"
-          if [[ "${RUNNER_OS}" != "Windows" ]]; then
-            chmod +x "${DST}"
-          fi
-          ls -lh "${DST}"
-
-      - name: Smoke-test staged release musecanvas_pyworker binary
-        if: matrix.run_sandbox_tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          BIN="src-tauri/binaries/musecanvas_pyworker-${{ matrix.target }}${{ matrix.worker_ext }}"
-          TMP_DIR=$(mktemp -d)
-          trap 'rm -rf "${TMP_DIR}"' EXIT
-          TMP_CWASM="${TMP_DIR}/python.cwasm"
-          "${BIN}" --precompile \
-            src-tauri/resources/python-wasm/cpython-3.15.3/python.wasm \
-            "${TMP_CWASM}"
-          CWASM_JSON="${TMP_CWASM}"
-          if [[ "${RUNNER_OS}" == "Windows" ]]; then
-            CWASM_JSON=$(cygpath -m "${TMP_CWASM}")
-          fi
-          PAYLOAD=$(printf '{"code":"import math; emit_result(math.factorial(6))","timeoutMs":10000,"memoryLimitBytes":67108864,"maxStdoutBytes":65536,"maxStderrBytes":65536,"wasmPath":"src-tauri/resources/python-wasm/cpython-3.15.3/python.wasm","libPath":"src-tauri/resources/python-wasm/cpython-3.15.3/lib","cwasmPath":"%s"}' "${CWASM_JSON}")
-          RESP=$(printf '%s' "${PAYLOAD}" | "${BIN}")
-          echo "${RESP}"
-          echo "${RESP}" | grep -q '"status":"ok"'
-          echo "${RESP}" | grep -q '"structuredResultJson":"720"'
-
       - name: Build Tauri bundles
         shell: bash
         env:
@@ -235,10 +206,53 @@ jobs:
               unset "$v"
             fi
           done
-          bun x tauri build \
+          bun run app:build \
             --target "${{ matrix.target }}" \
-            --bundles "${{ matrix.bundles }}" \
-            --config src-tauri/tauri.release.conf.json
+            --bundles "${{ matrix.bundles }}"
+
+      - name: Smoke-test staged release musecanvas_pyworker binary
+        if: matrix.run_sandbox_tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="src-tauri/binaries/musecanvas_pyworker-${{ matrix.target }}${{ matrix.worker_ext }}"
+          TMP_DIR=$(mktemp -d)
+          trap 'rm -rf "${TMP_DIR}"' EXIT
+          TMP_CWASM="${TMP_DIR}/python.cwasm"
+          "${BIN}" --precompile \
+            src-tauri/resources/python-wasm/cpython-3.15.3/python.wasm \
+            "${TMP_CWASM}"
+          CWASM_JSON="${TMP_CWASM}"
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            CWASM_JSON=$(cygpath -m "${TMP_CWASM}")
+          fi
+          PAYLOAD=$(printf '{"code":"import math; emit_result(math.factorial(6))","timeoutMs":10000,"memoryLimitBytes":67108864,"maxStdoutBytes":65536,"maxStderrBytes":65536,"wasmPath":"src-tauri/resources/python-wasm/cpython-3.15.3/python.wasm","libPath":"src-tauri/resources/python-wasm/cpython-3.15.3/lib","cwasmPath":"%s"}' "${CWASM_JSON}")
+          RESP=$(printf '%s' "${PAYLOAD}" | "${BIN}")
+          echo "${RESP}"
+          echo "${RESP}" | grep -q '"status":"ok"'
+          echo "${RESP}" | grep -q '"structuredResultJson":"720"'
+
+      - name: Require signed Windows installer for publishing
+        if: runner.os == 'Windows' && needs.verify.outputs.dry_run != 'true'
+        shell: pwsh
+        run: |
+          $files = @(Get-ChildItem "src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe")
+          if ($files.Count -eq 0) { throw "No Windows installer to verify" }
+          foreach ($file in $files) {
+            $signature = Get-AuthenticodeSignature $file.FullName
+            if ($signature.Status -ne 'Valid') { throw "Installer lacks a valid trusted signature: $($file.Name)" }
+          }
+
+      - name: Require macOS signature and notarization for publishing
+        if: runner.os == 'macOS' && needs.verify.outputs.dry_run != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          find "src-tauri/target/${{ matrix.target }}/release/bundle/macos" -maxdepth 1 -name '*.app' -print0 | while IFS= read -r -d '' app; do
+            codesign --verify --deep --strict --verbose=2 "$app"
+            spctl --assess --type execute --verbose=2 "$app"
+          done
+          test -n "$(find "src-tauri/target/${{ matrix.target }}/release/bundle/macos" -maxdepth 1 -name '*.app' -print -quit)"
 
       - name: Collect release artifacts
         shell: bash
@@ -323,6 +337,6 @@ jobs:
             - **Checksums**: `SHA256SUMS.txt`
 
             ### Notes
-            - Unsigned preview builds: on macOS you may need to allow the app in **System Settings → Privacy & Security**; on Windows click **More info → Run anyway** if SmartScreen prompts.
-            - Offline Composition PDF export currently uses native WebView2 (Windows) and WKWebView (macOS); Linux displays an unsupported notice.
+            - Publishing requires valid Windows installer signatures and verified macOS code signing and notarization.
+            - Offline Composition PDF export uses native WebView2 (Windows) and WKWebView (macOS); JSON export is available on Linux.
           files: release-assets/*

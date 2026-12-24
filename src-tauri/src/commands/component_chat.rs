@@ -89,6 +89,7 @@ pub async fn component_ask(state: State<'_, AppState>, input: Input) -> AppResul
 }
 
 async fn component_ask_impl(state: &AppState, input: Input) -> AppResult<Value> {
+    let _admission = crate::backup::maintenance::begin_operation(&state.db)?;
     let i = &input;
     if i.prompt.trim().is_empty() || i.prompt.len() > 16000 {
         return Err(AppError::invalid("提问不能为空或超过 16 KB"));
@@ -485,6 +486,25 @@ mod tests {
             .unwrap();
             assert_eq!(edits[0]["type"], component_type);
         }
+
+        // Updating a non-editable component type is rejected even when listed.
+        let mut non_editable = make_input(&fixture);
+        non_editable.read = vec!["diagram".into()];
+        non_editable.update = vec!["diagram".into()];
+        let with_diagram = json!({
+            "layout": {"id": "page"},
+            "components": {"diagram": {"name": "Flow", "type": "Diagram"}}
+        });
+        assert_eq!(
+            authorize(
+                &with_diagram,
+                &non_editable,
+                &[json!({"op": "update", "id": "diagram", "props": {}})]
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::Invalid
+        );
     }
 
     #[test]
@@ -788,6 +808,14 @@ mod tests {
                                     "{\"answer\":\"   \",\"operations\":[]}",
                                 )))
                                 .unwrap(),
+                            "slow" => {
+                                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_TYPE, "text/event-stream")
+                                    .body(Body::from(sse_body("迟到的回答")))
+                                    .unwrap()
+                            }
                             other => Response::builder()
                                 .status(StatusCode::OK)
                                 .header(CONTENT_TYPE, "text/event-stream")
@@ -928,6 +956,145 @@ mod tests {
         *scenario.lock().unwrap() = "plain".into();
         assert_eq!(
             component_ask_impl(&state, base_input()).await.unwrap_err().kind,
+            ErrorKind::Invalid
+        );
+        assert!(state.inflight.lock().unwrap().is_empty());
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn component_ask_context_validation_edit_commit_and_history_race() {
+        let scenario = Arc::new(std::sync::Mutex::new(String::new()));
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (base, server) = spawn_component_mock(scenario.clone(), captured.clone()).await;
+        let (state, dir) = temp_state("ask-success");
+        let mut fixture = create_chat_fixture(&state, &dir);
+        let model = add_local_model(&state, &base);
+
+        // Invalid read references: missing component and Chat component are both rejected.
+        let mut missing_read = make_input(&fixture);
+        missing_read.model_id = model.id.clone();
+        missing_read.read = vec!["missing-component".into()];
+        assert_eq!(
+            component_ask_impl(&state, missing_read).await.unwrap_err().kind,
+            ErrorKind::Invalid
+        );
+        let mut chat_read = make_input(&fixture);
+        chat_read.model_id = model.id.clone();
+        chat_read.read = vec![fixture.chat_id.clone()];
+        assert_eq!(
+            component_ask_impl(&state, chat_read).await.unwrap_err().kind,
+            ErrorKind::Invalid
+        );
+
+        // Plain query with a readable context component succeeds and persists history.
+        let mut query = make_input(&fixture);
+        query.model_id = model.id.clone();
+        query.read = vec![fixture.markdown_id.clone()];
+        *scenario.lock().unwrap() = "plain".into();
+        let answer = component_ask_impl(&state, query).await.unwrap();
+        assert_eq!(answer["answer"], "plain");
+        assert!(answer["versionId"].is_null());
+        let history = component_history_impl(
+            &state,
+            &fixture.artifact_id,
+            &fixture.chat_id,
+            &fixture.version_id,
+        )
+        .unwrap();
+        assert_eq!(history.as_array().unwrap().len(), 1);
+        assert_eq!(history[0]["answer"], "plain");
+        let last_request = captured.lock().unwrap().last().cloned().unwrap();
+        let request_text = last_request.to_string();
+        assert!(request_text.contains("Intro"));
+        assert!(request_text.contains("You cannot modify this work"));
+
+        // Writable edit request applies operations and creates a new artifact version.
+        let mut edit = make_input(&fixture);
+        edit.model_id = model.id.clone();
+        edit.create = true;
+        *scenario.lock().unwrap() = "edit_ok".into();
+        let edited = component_ask_impl(&state, edit).await.unwrap();
+        assert_eq!(edited["answer"], "已更新");
+        let new_version = edited["versionId"].as_str().unwrap().to_string();
+        assert_ne!(new_version, fixture.version_id);
+        let doc = {
+            let conn = state.db.lock().unwrap();
+            repo::artifact::read(&conn, &dir, &fixture.artifact_id, None).unwrap()
+        };
+        assert!(doc.content.contains("新增段落"));
+        assert_eq!(doc.version_id, new_version);
+        fixture.version_id = new_version;
+
+        // Oversized read context is rejected before any model call.
+        let big_ids: Vec<String> = (0..3).map(|_| uuid::Uuid::now_v7().to_string()).collect();
+        {
+            let conn = state.db.lock().unwrap();
+            let doc = repo::artifact::read(&conn, &dir, &fixture.artifact_id, None).unwrap();
+            let mut value: Value = serde_json::from_str(&doc.content).unwrap();
+            for (index, id) in big_ids.iter().enumerate() {
+                value["components"][id] = json!({
+                    "name": format!("Big{index}"),
+                    "type": "Markdown",
+                    "props": {"content": "x".repeat(50_000)}
+                });
+                value["layout"]["children"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"ref": id}));
+            }
+            let updated = repo::artifact::update(
+                &conn,
+                &dir,
+                &fixture.artifact_id,
+                &doc.version_id,
+                &value.to_string(),
+                "user",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            fixture.version_id = updated.version_id;
+        }
+        let mut too_big = make_input(&fixture);
+        too_big.model_id = model.id.clone();
+        too_big.read = big_ids;
+        assert_eq!(
+            component_ask_impl(&state, too_big).await.unwrap_err().kind,
+            ErrorKind::Invalid
+        );
+
+        // History appended while the model is streaming invalidates the pending edit.
+        let state = Arc::new(state);
+        let mut race = make_input(&fixture);
+        race.model_id = model.id.clone();
+        *scenario.lock().unwrap() = "slow".into();
+        let st = state.clone();
+        let before = captured.lock().unwrap().len();
+        let handle = tokio::spawn(async move { component_ask_impl(&st, race).await });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while captured.lock().unwrap().len() == before {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        {
+            let conn = state.db.lock().unwrap();
+            repo::component_chat::append(
+                &conn,
+                &fixture.artifact_id,
+                &fixture.chat_id,
+                "并发问题",
+                "并发回答",
+                &fixture.version_id,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            handle.await.unwrap().unwrap_err().kind,
             ErrorKind::Invalid
         );
         assert!(state.inflight.lock().unwrap().is_empty());

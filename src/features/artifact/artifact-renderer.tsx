@@ -12,6 +12,7 @@ import { buttonClass } from '@/components/ui/button'
 import { iconSize } from '@/components/ui/size'
 import { cn } from '@/lib/cn'
 import { api } from '@/lib/backend'
+import { useStore } from '@/state/store'
 import { isTauriDesktop } from '@/lib/desktop'
 import type {
   ArtifactDocument,
@@ -30,7 +31,6 @@ import {
   DEVICE_VIEWPORT_PRESETS,
   HTML_PREVIEW_SANDBOX,
   injectPreviewStyle,
-  resolveManagedPreviewSources,
   rotateViewport,
   useHtmlPreview,
   type PreviewPaneState,
@@ -48,6 +48,7 @@ import { sha256Hex } from './target-locator'
 import { ImageArtifactView } from './image'
 import { SheetArtifactView } from './sheet'
 import { SlidesArtifactView } from './slides'
+import { WebAppArtifactView } from './webapp/webapp-view'
 
 const LazyEChartsRenderer = lazy(() =>
   import('./echarts-renderer').then((m) => ({ default: m.EChartsRenderer })),
@@ -83,6 +84,7 @@ export function verifyOverlayMessageNonce(nonce: string, expectedNonce: string):
 
 export interface ArtifactRendererProps {
   live?: boolean
+  previewActive?: boolean
   artifact: ArtifactDocument
   customArtifactType?: CustomArtifactTypeDefinition | null
   onSelectTarget?: (targetRef: ArtifactEditTargetRef) => void
@@ -311,6 +313,13 @@ function InvalidSpecFallback({
   )
 }
 
+function PreviewNetworkControl({ blocked, allowed, onChange }: { blocked: boolean; allowed: boolean; onChange: () => void }) {
+  return <div className="flex items-center justify-between gap-3 border-b border-border px-3 py-2 text-xs text-muted-foreground">
+    <span>{allowed ? '此预览可加载外部资源并向外部网站发送数据。' : '默认显示安全静态预览；允许联网后将运行页面脚本。'}</span>
+    <button type="button" disabled={blocked} className={buttonClass('ghost', 'sm')} onClick={onChange}>{allowed ? '撤回联网授权' : '允许此预览联网'}</button>
+  </div>
+}
+
 /**
  * Controller-managed HTML preview driven by `preview-recovery.ts`.
  * Captures each mounted frame's `PreviewTargetIdentity` so a late `load` event from an
@@ -340,53 +349,15 @@ function ManagedHtmlArtifactPreview({
   const effectiveIdentity = managedPreview.displayedAttempt
   const desktop = isTauriDesktop()
   const rawHtml = managedPreview.displayedContent ?? effectiveSrcDoc
-  const [themedSrc, setThemedSrc] = useState<string | null>(null)
-  const [themeError, setThemeError] = useState<string | null>(null)
-
-  useEffect(() => {
-    if (!desktop || pane.theme === 'system' || !rawHtml) {
-      setThemedSrc(null)
-      setThemeError(null)
-      return
-    }
-    let cancelled = false
-    let registrationId: string | null = null
-    setThemedSrc(null)
-    setThemeError(null)
-    const css = buildScopedThemeStyle(pane.theme, pane.paneId)
-    const themedHtml = injectPreviewStyle(rawHtml, css)
-    void api
-      .artifactPreviewRegister(themedHtml)
-      .then((registration) => {
-        if (cancelled) {
-          void api.artifactPreviewRelease(registration.id).catch(() => {})
-          return
-        }
-        registrationId = registration.id
-        setThemedSrc(registration.url)
-      })
-      .catch((error: unknown) => {
-        if (cancelled) return
-        setThemeError(error instanceof Error ? error.message : '独立主题预览注册失败')
-      })
-    return () => {
-      cancelled = true
-      if (registrationId) void api.artifactPreviewRelease(registrationId).catch(() => {})
-    }
-  }, [desktop, pane.theme, pane.paneId, rawHtml])
-
-  const resolvedSources = resolveManagedPreviewSources({
-    desktop,
-    theme: pane.theme,
-    paneId: pane.paneId,
-    rawHtml,
-    previewSrc: effectiveSrc,
-    previewSrcDoc: effectiveSrcDoc,
-    themedSrc,
-  })
-  const effectiveIframeSrc = resolvedSources.src
-  const effectiveIframeSrcDoc = resolvedSources.srcDoc
-  const waitingForThemedFrame = desktop && pane.theme !== 'system' && Boolean(rawHtml) && !themedSrc && !themeError
+  const blocked = useStore((state) => state.strictOffline || state.webappPreviewOfflineBlocked)
+  const [networkConsent, setNetworkConsent] = useState<string | null>(null)
+  const allowNetwork = networkConsent === rawHtml && !blocked
+  const consentPreview = useHtmlPreview(rawHtml ? injectPreviewStyle(rawHtml, buildScopedThemeStyle(pane.theme, pane.paneId)) : '', allowNetwork)
+  useEffect(() => { if (blocked) setNetworkConsent(null) }, [blocked])
+  const effectiveIframeSrc = rawHtml ? consentPreview.src : effectiveSrc
+  const effectiveIframeSrcDoc = rawHtml ? consentPreview.srcDoc : effectiveSrcDoc
+  const themeError = consentPreview.error
+  const waitingForThemedFrame = desktop && Boolean(rawHtml) && !consentPreview.ready
 
   const hasError = !isContentPhase && managedPreview.stage === 'error' && managedPreview.errorMessage
   const showStatus = !isContentPhase && (managedPreview.stage === 'loading' || managedPreview.stage === 'slow')
@@ -441,6 +412,7 @@ function ManagedHtmlArtifactPreview({
           ))}
         </div>
       </div>
+      <PreviewNetworkControl blocked={blocked} allowed={allowNetwork} onChange={() => setNetworkConsent(allowNetwork ? null : rawHtml)} />
       {showStatus && (
         <PreviewStatusBanner
           slow={isSlow}
@@ -450,7 +422,7 @@ function ManagedHtmlArtifactPreview({
           onViewSource={onViewSource}
         />
       )}
-      {hasError ? (
+      {blocked ? <div role="status" className="p-4 text-sm text-muted-foreground">严格离线已停用 HTML 预览，仍可查看源码和导出。</div> : hasError ? (
         <div role="alert" className="flex flex-wrap items-center justify-between gap-3 p-5 text-xs text-warning">
           <span className="rounded-control bg-warning-soft px-3 py-2">HTML 预览不可用：{managedPreview.errorMessage}</span>
           <div className="flex shrink-0 items-center gap-2">
@@ -485,7 +457,7 @@ function ManagedHtmlArtifactPreview({
       ) : effectiveIframeSrc || effectiveIframeSrcDoc ? (
         <div className="flex min-h-0 flex-1 items-start justify-center overflow-auto bg-canvas/40 p-2">
           <iframe
-            key={`${attemptKey}:${pane.paneId}:${pane.theme}`}
+            key={String(attemptKey) + pane.paneId + pane.theme + allowNetwork}
             title={title}
             sandbox={HTML_PREVIEW_SANDBOX}
             referrerPolicy="no-referrer"
@@ -542,7 +514,11 @@ function HtmlArtifactPreview({
     const css = buildScopedThemeStyle(pane.theme, pane.paneId)
     return css ? injectPreviewStyle(rawHtml, css) : rawHtml
   }, [rawHtml, pane.theme, pane.paneId])
-  const preview = useHtmlPreview(html)
+  const blocked = useStore((state) => state.strictOffline || state.webappPreviewOfflineBlocked)
+  const [networkConsent, setNetworkConsent] = useState<string | null>(null)
+  const allowNetwork = networkConsent === rawHtml && !blocked
+  useEffect(() => { if (blocked) setNetworkConsent(null) }, [blocked])
+  const preview = useHtmlPreview(html, allowNetwork)
   const [iframeLoaded, setIframeLoaded] = useState(false)
   const [slow, setSlow] = useState(false)
   const [waitingDismissed, setWaitingDismissed] = useState(false)
@@ -620,6 +596,7 @@ function HtmlArtifactPreview({
           ))}
         </div>
       </div>
+      <PreviewNetworkControl blocked={blocked} allowed={allowNetwork} onChange={() => setNetworkConsent(allowNetwork ? null : rawHtml)} />
       {overflowNotice && (
         <div role="status" className="border-b border-border/60 bg-tonal/60 px-3 py-1 text-xs text-muted-foreground">
           {overflowNotice}
@@ -633,7 +610,7 @@ function HtmlArtifactPreview({
           onViewSource={onViewSource}
         />
       )}
-      {preview.error ? (
+      {blocked ? <div role="status" className="p-4 text-sm text-muted-foreground">严格离线已停用 HTML 预览，仍可查看源码和导出。</div> : preview.error ? (
         <div role="alert" className="flex flex-wrap items-center justify-between gap-3 p-5 text-xs text-warning">
           <span className="rounded-control bg-warning-soft px-3 py-2">HTML 预览不可用：{preview.error}</span>
           <div className="flex shrink-0 items-center gap-2">
@@ -661,7 +638,7 @@ function HtmlArtifactPreview({
         </div>
       ) : preview.ready && (preview.src || preview.srcDoc) ? (
         <iframe
-          key={attemptKey}
+          key={String(attemptKey) + allowNetwork}
           title={title}
           sandbox={HTML_PREVIEW_SANDBOX}
           referrerPolicy="no-referrer"
@@ -818,6 +795,7 @@ function SourcesFooter({
 
 export function ArtifactRenderer({
   live,
+  previewActive,
   artifact,
   customArtifactType,
   onSelectTarget,
@@ -915,6 +893,8 @@ export function ArtifactRenderer({
   )
 
   switch (artifact.type) {
+    case 'webapp':
+      return withSourcesFooter(<WebAppArtifactView artifact={artifact} previewActive={previewActive} onViewFiles={onViewSource} />)
     case 'markdown':
       return withSourcesFooter(
         <div className="h-full overflow-auto bg-surface">

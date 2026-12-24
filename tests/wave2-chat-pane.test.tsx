@@ -1767,7 +1767,7 @@ describe('ChatPane main rendering', () => {
     await waitFor(() =>
       expect(ipc.calls.some((c) => c.cmd === 'research_run_execute' && c.args.runId === 'run-create')).toBe(true),
     )
-    expect(ipc.calls.some((c) => c.cmd === 'research_run_get')).toBe(true)
+    await waitFor(() => expect(ipc.calls.some((c) => c.cmd === 'research_run_get')).toBe(true))
     expect(getState().messageSources['research-msg']?.[0]?.localLabel).toBe('R1')
     expect(getState().drafts[fx.convId]?.text).toBe('')
     await waitFor(() =>

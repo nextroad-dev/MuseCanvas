@@ -30,6 +30,12 @@ fn normalize_base_url(url: &str) -> AppResult<String> {
     if trimmed.is_empty() {
         return non_empty(trimmed, "baseUrl");
     }
+    let parsed = url::Url::parse(trimmed).map_err(|_| crate::contract::AppError::invalid("模型端点地址无效"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none()
+        || !parsed.username().is_empty() || parsed.password().is_some()
+        || parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(crate::contract::AppError::invalid("模型端点只支持 HTTP(S)，请移除地址中的凭据、查询参数和片段"));
+    }
     Ok(trimmed.to_owned())
 }
 

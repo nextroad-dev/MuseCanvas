@@ -331,7 +331,7 @@ describe('012 · US1: new conversation navigation, sidebar scroll target, and fo
     const chatPane = readFileSync(join(root, 'src', 'features', 'chat', 'chat-pane.tsx'), 'utf8')
 
     // App coordinates view return, unexpanding artifact panel, sidebar scroll, and composer focus for both button & Ctrl+N.
-    expect(app).toContain('const handleNewConversation = useCallback(async () => {')
+    expect(app).toContain('const handleNewConversation = useCallback(async () => requestEditorLeave(async () => {')
     expect(app).toContain("setSidebarView('chat')")
     expect(app).toContain('setExpanded(false)')
     expect(app).toContain('onNewConversation: () => void handleNewConversation()')

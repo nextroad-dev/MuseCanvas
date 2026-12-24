@@ -69,6 +69,7 @@ export function BackupSettings({
 
   const restoreResultCounts = state.restoreResult ? formatBackupCountsSummary(state.restoreResult.counts) : ''
   const restoreResultReconfigure = state.restoreResult ? formatReconfigureSummary(state.restoreResult.reconfigureNotices) : []
+  const handleStartRestorePick = () => void wf?.startRestorePick()
 
   return (
     <>
@@ -166,7 +167,7 @@ export function BackupSettings({
           <button
             type="button"
             disabled={state.inspectBusy || state.restoreBusy}
-            onClick={() => void wf?.startRestorePick()}
+            onClick={handleStartRestorePick}
             className={buttonClass('tonal', 'sm')}
           >
             {state.restoreBusy ? '正在恢复…' : state.inspectBusy ? '正在校验…' : '选择备份文件…'}
@@ -189,7 +190,7 @@ export function BackupSettings({
               <button
                 type="button"
                 disabled={state.inspectBusy || state.restoreBusy}
-                onClick={() => void wf?.startRestorePick()}
+                onClick={handleStartRestorePick}
                 className={buttonClass('tonal', 'sm', 'h-(--control-xs) px-2 text-xs')}
               >
                 重新选择文件…

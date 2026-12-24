@@ -234,4 +234,54 @@ mod tests {
             ErrorKind::Invalid
         );
     }
+
+    fn command_state(state: &AppState) -> State<'_, AppState> {
+        assert_eq!(
+            std::mem::size_of::<State<'_, AppState>>(),
+            std::mem::size_of::<&AppState>()
+        );
+        // SAFETY: `tauri::State` is a single-field wrapper around `&T`; tests invoke commands
+        // directly without a Tauri runtime.
+        unsafe { std::mem::transmute::<&AppState, State<'_, AppState>>(state) }
+    }
+
+    #[test]
+    fn task_progress_command_wrappers_cover_list_cancel_resume_dismiss() {
+        let state = state();
+        let conv_id = {
+            let conn = state.db.lock().unwrap();
+            let conv = repo::conversation::create(&conn, "命令任务会话").unwrap();
+            let task = repo::task_progress::create_or_replace_plan(
+                &conn,
+                &conv.id,
+                Some("req-command"),
+                None,
+                "命令任务",
+                &["第一步".to_string(), "第二步".to_string()],
+                Some(1),
+            )
+            .unwrap();
+            assert_eq!(task.status, TaskStepStatus::Running);
+            conv.id
+        };
+        let listed = task_progress_list(command_state(&state), conv_id.clone()).unwrap();
+        assert_eq!(listed.len(), 1);
+        let task_id = listed[0].id.clone();
+
+        let cancelled =
+            task_progress_cancel(command_state(&state), conv_id.clone(), task_id.clone()).unwrap();
+        assert_eq!(cancelled.status, TaskStepStatus::Cancelled);
+
+        let resumed = task_progress_prepare_resume(
+            command_state(&state),
+            conv_id.clone(),
+            task_id.clone(),
+        )
+        .unwrap();
+        assert_eq!(resumed.task.status, TaskStepStatus::Pending);
+        assert!(resumed.resume_prompt.contains("命令任务"));
+
+        task_progress_dismiss(command_state(&state), conv_id.clone(), task_id.clone()).unwrap();
+        assert!(task_progress_list(command_state(&state), conv_id).unwrap().is_empty());
+    }
 }

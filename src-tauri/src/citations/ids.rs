@@ -150,3 +150,37 @@ mod tests {
         assert!(!is_valid_local_label("B1x"));
     }
 }
+
+#[cfg(test)]
+mod coverage_gaps {
+    use super::*;
+
+    #[test]
+    fn label_groups_and_reserved_labels_cover_all_variants() {
+        assert_eq!(LabelGroup::Manual.prefix(), "A");
+        assert_eq!(LabelGroup::AutoBatch.prefix(), "B");
+        assert_eq!(LabelGroup::Attachment.prefix(), "F");
+        assert_eq!(LabelGroup::Manual.as_str(), "manual");
+        assert_eq!(LabelGroup::AutoBatch.as_str(), "autoBatch");
+        assert_eq!(LabelGroup::Attachment.as_str(), "attachment");
+        assert_eq!(LabelGroup::parse("manual"), Some(LabelGroup::Manual));
+        assert_eq!(LabelGroup::parse("autoBatch"), Some(LabelGroup::AutoBatch));
+        assert_eq!(LabelGroup::parse("attachment"), Some(LabelGroup::Attachment));
+        assert_eq!(LabelGroup::parse("other"), None);
+
+        let mut alloc = LabelAllocator::new();
+        alloc.reserve("   ");
+        alloc.reserve(" x1 ");
+        alloc.reserve("a2");
+        alloc.reserve("B5");
+        alloc.reserve("F3");
+        assert_eq!(alloc.next(LabelGroup::Manual), "A3");
+        assert_eq!(alloc.next(LabelGroup::AutoBatch), "B6");
+        assert_eq!(alloc.next(LabelGroup::Attachment), "F4");
+        assert_eq!(parse_label_parts(""), None);
+        assert_eq!(parse_label_parts("Z1"), None);
+        assert_eq!(parse_label_parts("A"), None);
+        assert_eq!(parse_label_parts("A1x"), None);
+        assert_eq!(parse_label_parts("A999999999999999999999999999999"), None);
+    }
+}

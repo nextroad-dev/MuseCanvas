@@ -380,3 +380,252 @@ mod e01 {
         server_handle.abort();
     }
 }
+
+#[cfg(test)]
+mod coverage_gaps {
+    use super::*;
+    use crate::contract::{ErrorKind, ImageGenerateInput};
+    use axum::http::{header, HeaderMap, StatusCode};
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use serde_json::{json, Value};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn input(prompt: &str, count: u32, refs: Vec<String>, consent: bool) -> ImageGenerateInput {
+        ImageGenerateInput {
+            conversation_id: "conv".into(),
+            prompt: prompt.into(),
+            reference_ids: refs,
+            count,
+            seed: Some(7),
+            model_id: "img-model".into(),
+            consent_granted: consent,
+        }
+    }
+
+    async fn spawn(app: Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), task)
+    }
+
+    #[test]
+    fn validate_image_generation_input_rejects_each_invalid_field() {
+        let conn = crate::repo::test_conn();
+        let conv = crate::repo::conversation::create(&conn, "img").unwrap();
+        let mut base = input("chair", 1, Vec::new(), true);
+        base.conversation_id = conv.id.clone();
+        validate_image_generation_input(&conn, &base, "http://127.0.0.1:9/gen").unwrap();
+
+        assert!(validate_image_generation_input(&conn, &ImageGenerateInput { prompt: "   ".into(), ..base.clone() }, "http://x")
+            .unwrap_err()
+            .message
+            .contains("提示词不能为空"));
+        assert!(validate_image_generation_input(&conn, &ImageGenerateInput { count: 0, ..base.clone() }, "http://x")
+            .unwrap_err()
+            .message
+            .contains("1 到 8"));
+        assert!(validate_image_generation_input(&conn, &ImageGenerateInput { count: 9, ..base.clone() }, "http://x")
+            .unwrap_err()
+            .message
+            .contains("1 到 8"));
+        assert!(validate_image_generation_input(&conn, &ImageGenerateInput { reference_ids: vec!["r".into()], consent_granted: false, ..base.clone() }, "http://x")
+            .unwrap_err()
+            .message
+            .contains("授权"));
+        assert!(validate_image_generation_input(&conn, &base, "   ")
+            .unwrap_err()
+            .message
+            .contains("接口地址"));
+    }
+
+    #[tokio::test]
+    async fn image_generation_covers_failure_modes_and_cancel() {
+        let png = synthesize_candidate_png(8, 6, 3).unwrap();
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        let png_b64_for_route = png_b64.clone();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_route = hits.clone();
+        let app = Router::new()
+            .route(
+                "/ok",
+                post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                    let png_b64 = png_b64_for_route.clone();
+                    async move {
+                        assert_eq!(headers.get(header::AUTHORIZATION).unwrap(), "Bearer key");
+                        assert!(body["reference_images"].is_array());
+                        Json(json!({"data": [{"b64_json": png_b64}]}))
+                    }
+                }),
+            )
+            .route(
+                "/png_base64",
+                post(move || {
+                    let png_b64 = png_b64.clone();
+                    async move { Json(json!({"pngBase64": png_b64})) }
+                }),
+            )
+            .route(
+                "/invalid_json",
+                post(|| async { (StatusCode::OK, "not json") }),
+            )
+            .route(
+                "/missing_b64",
+                post(|| async { Json(json!({"data": []})) }),
+            )
+            .route(
+                "/invalid_b64",
+                post(|| async { Json(json!({"data": [{"b64_json": "!!!bad!!!"}]})) }),
+            )
+            .route(
+                "/non_png",
+                post(|| async {
+                    let bad = base64::engine::general_purpose::STANDARD
+                        .encode(b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00");
+                    Json(json!({"data": [{"b64_json": bad}]}))
+                }),
+            )
+            .route(
+                "/bad_image",
+                post(|| async {
+                    let bad = base64::engine::general_purpose::STANDARD.encode(b"hello world");
+                    Json(json!({"data": [{"b64_json": bad}]}))
+                }),
+            )
+            .route(
+                "/status_seq",
+                post(move || {
+                    let n = hits_route.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        let code = match n {
+                            0 => StatusCode::UNAUTHORIZED,
+                            1 => StatusCode::TOO_MANY_REQUESTS,
+                            _ => StatusCode::BAD_GATEWAY,
+                        };
+                        (code, "err")
+                    }
+                }),
+            )
+            .route(
+                "/slow",
+                post(|| async {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    Json(json!({"data": []}))
+                }),
+            );
+        let (base, server) = spawn(app).await;
+
+        // Success with reference images, pngBase64 fallback, and empty api key.
+        let mut req = input("chair", 1, vec!["ref-1".into()], true);
+        req.seed = None;
+        let result = generate_candidates_http_with_refs(
+            &req,
+            "remote-model",
+            &format!("{base}/ok"),
+            Some("key"),
+            &["ref-b64".into()],
+        )
+        .await
+        .unwrap();
+        assert!(!result.partial_failure);
+        assert_eq!(result.candidates[0].status, "ready");
+        assert_eq!(result.candidates[0].seed, 1001);
+
+        let fallback = generate_candidates_http_with_refs_cancelable(
+            &input("chair", 1, Vec::new(), true),
+            "remote",
+            &format!("{base}/png_base64"),
+            Some("   "),
+            &[],
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fallback.candidates[0].status, "ready");
+
+        // Each malformed success response becomes a failed candidate.
+        for (path, expected) in [
+            ("/invalid_json", "解析图片响应失败"),
+            ("/missing_b64", "未返回 b64_json"),
+            ("/invalid_b64", "Base64 无效"),
+            ("/non_png", "非 PNG 格式"),
+            ("/bad_image", "纯文本"),
+        ] {
+            let res = generate_candidates_http(
+                &input("chair", 1, Vec::new(), true),
+                &format!("{base}{path}"),
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(res.partial_failure, "{path}");
+            assert_eq!(res.candidates[0].status, "failed", "{path}");
+            assert!(res.candidates[0].error.as_deref().unwrap().contains(expected), "{path}: {:?}", res.candidates[0].error);
+        }
+
+        // HTTP 401 / 429 / other mapping.
+        let statuses = generate_candidates_http(
+            &input("chair", 3, Vec::new(), true),
+            &format!("{base}/status_seq"),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(statuses.partial_failure);
+        assert!(statuses.candidates[0].error.as_deref().unwrap().contains("认证失败"));
+        assert!(statuses.candidates[1].error.as_deref().unwrap().contains("限流"));
+        assert!(statuses.candidates[2].error.as_deref().unwrap().contains("候选生成失败"));
+
+        // Network transport error.
+        let net_err = generate_candidates_http(
+            &input("chair", 1, Vec::new(), true),
+            "http://127.0.0.1:9/gen",
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(net_err.partial_failure);
+        assert!(net_err.candidates[0].error.as_deref().unwrap().contains("网络传输错误"));
+
+        // Pre-cancelled token rejects before any request.
+        let cancelled = tokio_util::sync::CancellationToken::new();
+        cancelled.cancel();
+        let err = generate_candidates_http_with_refs_cancelable(
+            &input("chair", 1, Vec::new(), true),
+            "remote",
+            &format!("{base}/slow"),
+            None,
+            &[],
+            cancelled,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Network);
+
+        // In-flight cancellation during send.
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let cancel2 = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            cancel2.cancel();
+        });
+        let err = generate_candidates_http_with_refs_cancelable(
+            &input("chair", 1, Vec::new(), true),
+            "remote",
+            &format!("{base}/slow"),
+            None,
+            &[],
+            cancel,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Network);
+        assert!(err.message.contains("取消"));
+
+        server.abort();
+    }
+}

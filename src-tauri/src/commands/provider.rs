@@ -16,6 +16,27 @@ use crate::repo;
 use crate::AppState;
 use tauri::State;
 
+fn confirm_endpoint(next: &str, previous: Option<&str>, has_key: bool, confirmed: bool) -> AppResult<()> {
+    let next = url::Url::parse(next).map_err(|_| AppError::invalid("模型端点地址无效"))?;
+    let local = next.host_str().is_some_and(|host| host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()));
+    let changes_origin = previous.and_then(|old| url::Url::parse(old).ok()).is_some_and(|old| old.origin() != next.origin());
+    if !confirmed && ((next.scheme() == "http" && !local) || (has_key && changes_origin)) {
+        return Err(AppError::invalid("请先确认新的模型端点：远程明文连接或携凭据更换站点需要单独授权"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn endpoint_origin_confirmation_is_bound_to_transport_and_credentials() {
+    assert!(confirm_endpoint("http://127.0.0.1:1234/v1", None, true, false).is_ok());
+    assert!(confirm_endpoint("http://remote.invalid/v1", None, false, false).is_err());
+    assert!(confirm_endpoint("http://remote.invalid/v1", None, false, true).is_ok());
+    assert!(confirm_endpoint("https://new.invalid/v1", Some("https://old.invalid/v1"), true, false).is_err());
+    assert!(confirm_endpoint("https://new.invalid/v1", Some("https://old.invalid/v1"), true, true).is_ok());
+    assert!(confirm_endpoint("https://old.invalid/v2", Some("https://old.invalid/v1"), true, false).is_ok());
+}
+
 fn with_key(state: &AppState, rec: ProviderRecord) -> AppResult<Provider> {
     let has_key = match rec.auth_mode {
         AuthMode::ApiKey => state.creds.get(&rec.id)?.is_some(),
@@ -51,7 +72,8 @@ fn list(state: &AppState) -> AppResult<Vec<Provider>> {
 }
 
 #[tauri::command]
-pub fn provider_create(state: State<'_, AppState>, input: NewProvider) -> AppResult<Provider> {
+pub fn provider_create(state: State<'_, AppState>, input: NewProvider, endpoint_confirmed: Option<bool>) -> AppResult<Provider> {
+    confirm_endpoint(&input.base_url, None, input.api_key.as_ref().is_some_and(|key| !key.trim().is_empty()), endpoint_confirmed.unwrap_or(false))?;
     create(&state, input)
 }
 
@@ -78,7 +100,13 @@ pub fn provider_update(
     state: State<'_, AppState>,
     id: String,
     patch: ProviderPatch,
+    endpoint_confirmed: Option<bool>,
 ) -> AppResult<Provider> {
+    if let Some(url) = &patch.base_url {
+        let current = get_record(&state, &id)?;
+        let has_key = with_key(&state, current.clone())?.has_key;
+        confirm_endpoint(url, Some(&current.base_url), has_key, endpoint_confirmed.unwrap_or(false))?;
+    }
     update(&state, &id, &patch)
 }
 
@@ -143,7 +171,10 @@ pub fn provider_set_key(
     state: State<'_, AppState>,
     id: String,
     key: String,
+    endpoint_confirmed: Option<bool>,
 ) -> AppResult<Provider> {
+    let current = get_record(&state, &id)?;
+    confirm_endpoint(&current.base_url, None, true, endpoint_confirmed.unwrap_or(false))?;
     set_key(&state, &id, &key)
 }
 
@@ -222,6 +253,7 @@ impl Drop for InflightGuard<'_> {
 }
 
 async fn fetch_models(state: &AppState, id: &str) -> AppResult<Vec<RemoteModel>> {
+    let _maintenance_operation = crate::backup::maintenance::begin_operation(&state.db)?;
     let rec = get_record(state, id)?;
     {
         let conn = lock_db(state)?;
@@ -406,6 +438,7 @@ pub fn capability_catalog_status(
 pub async fn capability_catalog_sync(
     state: State<'_, AppState>,
 ) -> AppResult<CapabilityCatalogStatus> {
+    let _maintenance_operation = crate::backup::maintenance::begin_operation(&state.db)?;
     {
         let conn = lock_db(&state)?;
         crate::runtime::ensure_outbound_allowed(&conn, "models.dev", "catalog", None, None)?;
@@ -480,6 +513,7 @@ async fn probe_model(
     model_id: &str,
     thinking: Option<ThinkingSetting>,
 ) -> AppResult<ModelProbeResult> {
+    let _maintenance_operation = crate::backup::maintenance::begin_operation(&state.db)?;
     let (target, adapter) = {
         let conn = lock_db(state)?;
         let model = repo::model::get(&conn, model_id)?;
@@ -585,11 +619,16 @@ async fn probe_model(
         Ok::<(bool, usize), AppError>((response_text_observed, output_bytes))
     };
     let probe_res = tokio::select! {
+        biased;
         _ = cancel.cancelled() => Err(AppError::new(
             crate::contract::ErrorKind::Network,
             "capability probe cancelled",
         )),
         res = tokio::time::timeout(std::time::Duration::from_secs(20), check) => match res {
+            Ok(Ok(_)) if cancel.is_cancelled() => Err(AppError::new(
+                crate::contract::ErrorKind::Network,
+                "capability probe cancelled",
+            )),
             Ok(Ok(v)) => Ok(v),
             Ok(Err(err)) => Err(err),
             Err(_) => Err(AppError::new(
@@ -1559,6 +1598,640 @@ mod tests {
             .unwrap();
         assert_eq!(ev_count, 0, "backup restore must scrub legacy model_capability_evidence rows");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod coverage_gaps {
+    use super::*;
+    use crate::contract::{
+        CredentialStore, ErrorKind, InMemoryCredentialStore, NewProvider, Protocol,
+    };
+    use crate::repo;
+    use axum::extract::State as AxumState;
+    use axum::http::{header::CONTENT_TYPE, StatusCode};
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use serde_json::{json, Value};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct FailingStore;
+
+    impl CredentialStore for FailingStore {
+        fn set(&self, _provider_id: &str, _secret: &str) -> AppResult<()> {
+            Err(AppError::internal("credential store unavailable"))
+        }
+        fn get(&self, _provider_id: &str) -> AppResult<Option<String>> {
+            Ok(None)
+        }
+        fn delete(&self, _provider_id: &str) -> AppResult<()> {
+            Ok(())
+        }
+    }
+
+    fn state_with_creds(
+        creds: Arc<dyn CredentialStore>,
+    ) -> (AppState, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("mc-provider-cov-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = AppState::new(repo::test_conn(), creds);
+        state.data_dir = dir.clone();
+        (state, dir)
+    }
+
+    fn state_ref(state: &AppState) -> State<'_, AppState> {
+        assert_eq!(
+            std::mem::size_of::<State<'_, AppState>>(),
+            std::mem::size_of::<&AppState>()
+        );
+        unsafe { std::mem::transmute::<&AppState, State<'_, AppState>>(state) }
+    }
+
+    fn oauth_provider(base_url: &str) -> NewProvider {
+        NewProvider {
+            name: "Codex".into(),
+            protocol: Protocol::OpenAiResponses,
+            base_url: base_url.into(),
+            preset_id: Some("openai-codex".into()),
+            api_key: None,
+            auth_mode: Some(AuthMode::CodexOAuth),
+        }
+    }
+
+    #[test]
+    fn create_rolls_back_provider_when_credential_store_fails() {
+        let state = AppState::new(repo::test_conn(), Arc::new(FailingStore));
+        let mut input = repo::provider::sample("fail");
+        input.api_key = Some("sk".into());
+        let err = create(&state, input).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Internal);
+        assert!(list(&state).unwrap().is_empty());
+    }
+
+    #[test]
+    fn with_key_checks_oauth_refresh_and_access_keys_and_provider_config() {
+        let (state, creds) = {
+            let creds = Arc::new(InMemoryCredentialStore::new());
+            (state_with_creds(creds.clone()).0, creds)
+        };
+        let created = create(
+            &state,
+            oauth_provider("https://chatgpt.com/backend-api/codex"),
+        )
+        .unwrap();
+        assert!(!created.has_key);
+
+        creds
+            .set(&codex::codex_access_key(&created.id), "access-only")
+            .unwrap();
+        assert!(list(&state).unwrap()[0].has_key);
+
+        creds.delete(&codex::codex_access_key(&created.id)).unwrap();
+        creds
+            .set(&codex::codex_refresh_key(&created.id), "refresh-only")
+            .unwrap();
+        assert!(list(&state).unwrap()[0].has_key);
+
+        let cfg = provider_config(&state, &created.id).unwrap();
+        assert_eq!(cfg.auth_mode, AuthMode::CodexOAuth);
+        assert_eq!(cfg.api_key, "");
+        assert_eq!(cfg.account_id, None);
+
+        creds
+            .set(&codex::codex_access_key(&created.id), "access-token")
+            .unwrap();
+        let rec = repo::provider::set_account_meta(
+            &*lock_db(&state).unwrap(),
+            &created.id,
+            Some(&crate::contract::AccountMeta {
+                email: None,
+                plan_type: None,
+                account_id: Some("acct-1".into()),
+                expires_at: None,
+            }),
+        )
+        .unwrap();
+        let cfg = provider_config(&state, &rec.id).unwrap();
+        assert_eq!(cfg.api_key, "access-token");
+        assert_eq!(cfg.account_id.as_deref(), Some("acct-1"));
+    }
+
+    #[test]
+    fn delete_keeps_unrelated_default_model_and_handles_missing_default() {
+        let (state, _) = {
+            let creds = Arc::new(InMemoryCredentialStore::new());
+            (state_with_creds(creds.clone()).0, creds)
+        };
+        let (provider_a, provider_b, model_b) = {
+            let conn = lock_db(&state).unwrap();
+            let a = repo::provider::create(&conn, &repo::provider::sample("A")).unwrap();
+            let b = repo::provider::create(&conn, &repo::provider::sample("B")).unwrap();
+            let _model_a = repo::model::add(&conn, &a.id, "gpt-a", "Model A").unwrap();
+            let model_b = repo::model::add(&conn, &b.id, "gpt-b", "Model B").unwrap();
+            repo::settings::set(&conn, repo::settings::KEY_DEFAULT_MODEL_ID, &model_b.id).unwrap();
+            (a, b, model_b)
+        };
+        delete(&state, &provider_a.id).unwrap();
+        let conn = lock_db(&state).unwrap();
+        assert_eq!(
+            repo::settings::get(&conn, repo::settings::KEY_DEFAULT_MODEL_ID).unwrap(),
+            Some(model_b.id.clone())
+        );
+        drop(conn);
+        delete(&state, &provider_b.id).unwrap();
+    }
+
+    #[tokio::test]
+    async fn fetch_models_success_failure_cancel_and_codex_oauth_paths() {
+        let model_hits = Arc::new(AtomicUsize::new(0));
+        let hits = model_hits.clone();
+        let app = Router::new()
+            .route(
+                "/v1/models",
+                get(move |AxumState(hits): AxumState<Arc<AtomicUsize>>| async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({
+                        "data": [
+                            {"id": "model-a", "name": "Model A", "context_window": 1000},
+                            {"id": "model-b", "display_name": "Model B"}
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/bad/models",
+                get(|| async {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({"error": {"message": "boom"}})),
+                    )
+                }),
+            )
+            .route(
+                "/slow/models",
+                get(|| async {
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    Json(json!({"data": []}))
+                }),
+            )
+            .route(
+                "/codex/models",
+                get(|| async {
+                    Json(json!({
+                        "models": [
+                            {"slug": "gpt-5.4", "display_name": "GPT-5.4", "context_window": 400000}
+                        ]
+                    }))
+                }),
+            )
+            .with_state(hits);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let (state, _dir) = state_with_creds(Arc::new(InMemoryCredentialStore::new()));
+        let mut input = repo::provider::sample("Local");
+        input.base_url = format!("http://{addr}/v1");
+        let provider = create(&state, input).unwrap();
+        let models = fetch_models(&state, &provider.id).await.unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].remote_id, "model-a");
+        assert_eq!(model_hits.load(Ordering::SeqCst), 1);
+        assert!(state.inflight.lock().unwrap().is_empty());
+        let status = sync_status(&state, &provider.id).unwrap();
+        assert!(status.last_synced_at.is_some());
+
+        let mut bad_input = repo::provider::sample("Bad");
+        bad_input.base_url = format!("http://{addr}/bad");
+        let bad_provider = create(&state, bad_input).unwrap();
+        let err = fetch_models(&state, &bad_provider.id).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Provider);
+        let status = sync_status(&state, &bad_provider.id).unwrap();
+        assert!(status.last_error.is_some());
+
+        // Codex OAuth path uses the stored access token (no refresh network call needed).
+        let oauth = create(&state, oauth_provider(&format!("http://{addr}/codex"))).unwrap();
+        {
+            let conn = lock_db(&state).unwrap();
+            repo::provider::set_account_meta(
+                &conn,
+                &oauth.id,
+                Some(&crate::contract::AccountMeta {
+                    email: None,
+                    plan_type: None,
+                    account_id: Some("acct".into()),
+                    expires_at: Some(repo::now_ms() + 3_600_000),
+                }),
+            )
+            .unwrap();
+        }
+        state
+            .creds
+            .set(&codex::codex_access_key(&oauth.id), "access")
+            .unwrap();
+        let oauth_models = fetch_models(&state, &oauth.id).await.unwrap();
+        assert_eq!(oauth_models.len(), 1);
+        assert_eq!(oauth_models[0].remote_id, "gpt-5.4");
+
+        // Cancellation path: cancel the in-flight token while the server sleeps.
+        let mut slow_input = repo::provider::sample("Slow");
+        slow_input.base_url = format!("http://{addr}/slow");
+        let slow_provider = create(&state, slow_input).unwrap();
+        let state = Arc::new(state);
+        let slow_id = slow_provider.id.clone();
+        let task = tokio::spawn({
+            let state = state.clone();
+            async move { fetch_models(state.as_ref(), &slow_id).await }
+        });
+        for _ in 0..100 {
+            let key = state
+                .inflight
+                .lock()
+                .unwrap()
+                .keys()
+                .find(|k| k.starts_with("models:"))
+                .cloned();
+            if let Some(key) = key {
+                if let Some(token) = state.inflight.lock().unwrap().get(&key).cloned() {
+                    token.cancel();
+                }
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let cancelled = task.await.unwrap().unwrap_err();
+        assert_eq!(cancelled.kind, ErrorKind::Network);
+        assert!(cancelled.message.contains("取消"));
+        assert!(state.inflight.lock().unwrap().is_empty());
+
+        server.abort();
+    }
+
+    async fn probe_scenario(
+        AxumState(reqs): AxumState<Arc<Mutex<Vec<Value>>>>,
+        Json(body): Json<Value>,
+    ) -> Response {
+        let model = body["model"].as_str().unwrap_or("").to_owned();
+        reqs.lock().unwrap().push(body);
+        let sse = match model.as_str() {
+            "tool" => "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"foo\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n".to_owned(),
+            "reason" => "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\ndata: [DONE]\n\n".to_owned(),
+            "huge" => format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({"choices": [{"delta": {"content": "x".repeat(5000)}}]})
+            ),
+            "huge_reason" => format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({"choices": [{"delta": {"reasoning_content": "y".repeat(5000)}}]})
+            ),
+            "error" => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": {"message": "server exploded"}})),
+                )
+                    .into_response();
+            }
+            _ => "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\ndata: [DONE]\n\n".to_owned(),
+        };
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "text/event-stream")
+            .body(axum::body::Body::from(sse))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn probe_model_handles_reasoning_tool_calls_oversize_and_error_responses() {
+        let reqs = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route("/v1/chat/completions", post(probe_scenario))
+            .with_state(reqs.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let (state, _dir) = state_with_creds(Arc::new(InMemoryCredentialStore::new()));
+        let mut input = repo::provider::sample("Probe");
+        input.base_url = format!("http://{addr}/v1");
+        input.api_key = Some("key".into());
+        let provider = create(&state, input).unwrap();
+        let add = |remote: &str| {
+            repo::model::add(&*lock_db(&state).unwrap(), &provider.id, remote, remote).unwrap()
+        };
+
+        let reason_model = add("reason");
+        let reason = probe_model(&state, &reason_model.id, None).await.unwrap();
+        assert!(reason.response_text_observed);
+
+        // Probe requests carry no tools/reasoning flag, so tool-call and reasoning-only
+        // deltas are ignored by the OpenAI-chat stream parser.
+        let tool_model = add("tool");
+        let tool_result = probe_model(&state, &tool_model.id, None).await.unwrap();
+        assert!(!tool_result.response_text_observed);
+
+        let huge_model = add("huge");
+        let huge_err = probe_model(&state, &huge_model.id, None).await.unwrap_err();
+        assert!(huge_err.message.contains("4 KiB"));
+
+        let huge_reason_model = add("huge_reason");
+        let huge_reason_result = probe_model(&state, &huge_reason_model.id, None)
+            .await
+            .unwrap();
+        assert!(!huge_reason_result.response_text_observed);
+
+        let err_model = add("error");
+        let err = probe_model(&state, &err_model.id, None).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Provider);
+
+        let ok_model = add("ok");
+        let ok = model_probe(state_ref(&state), ok_model.id.clone(), None)
+            .await
+            .unwrap();
+        assert!(ok.request_accepted);
+        assert!(ok.response_text_observed);
+
+        assert_eq!(
+            probe_model(&state, "missing-model", None).await.unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+        assert!(state.inflight.lock().unwrap().is_empty());
+        assert!(!reqs.lock().unwrap().is_empty());
+        server.abort();
+    }
+
+    #[test]
+    fn setting_key_for_legacy_remote_http_endpoint_requires_confirmation() {
+        let (state, _dir) = state_with_creds(Arc::new(InMemoryCredentialStore::new()));
+        // Restored and older profiles can predate endpoint confirmation.
+        let provider = create(&state, NewProvider {
+            name: "Legacy HTTP".into(),
+            protocol: Protocol::OpenAiChat,
+            base_url: "http://legacy.invalid/v1".into(),
+            preset_id: None,
+            api_key: None,
+            auth_mode: None,
+        }).unwrap();
+        let error = provider_set_key(state_ref(&state), provider.id.clone(), "legacy-key-example".into(), None).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid);
+        assert!(state.creds.get(&provider.id).unwrap().is_none());
+        assert!(provider_set_key(state_ref(&state), provider.id.clone(), "legacy-key-example".into(), Some(true)).unwrap().has_key);
+        assert_eq!(state.creds.get(&provider.id).unwrap().as_deref(), Some("legacy-key-example"));
+    }
+
+    #[tokio::test]
+    async fn provider_command_wrappers_cover_crud_model_and_catalog_paths() {
+        let (mut state, _dir) = state_with_creds(Arc::new(InMemoryCredentialStore::new()));
+        let created = provider_create(
+            state_ref(&state),
+            NewProvider {
+                name: "Wrapper".into(),
+                protocol: Protocol::OpenAiChat,
+                base_url: "https://example.invalid/v1".into(),
+                preset_id: None,
+                api_key: Some("sk-wrap".into()),
+                auth_mode: None,
+            },
+            None,
+        )
+        .unwrap();
+        assert!(created.has_key);
+        assert_eq!(provider_list(state_ref(&state)).unwrap().len(), 1);
+        assert!(provider_update(
+            state_ref(&state),
+            created.id.clone(),
+            ProviderPatch {
+                name: Some("Renamed".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap()
+        .name
+            == "Renamed");
+        assert!(provider_set_key(
+            state_ref(&state),
+            created.id.clone(),
+            "sk-new".into(),
+            None,
+        )
+        .unwrap()
+        .has_key);
+        assert!(!provider_clear_key(state_ref(&state), created.id.clone())
+            .unwrap()
+            .has_key);
+        assert_eq!(provider_sync_status(state_ref(&state), created.id.clone()).unwrap().source, crate::contract::ModelSyncSource::Unknown);
+        assert_eq!(provider_fetch_models(state_ref(&state), "missing".into()).await.unwrap_err().kind, ErrorKind::NotFound);
+
+        let model = model_add(
+            state_ref(&state),
+            created.id.clone(),
+            "remote-1".into(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(model.name, "remote-1");
+        assert_eq!(
+            model_list(state_ref(&state), created.id.clone()).unwrap().len(),
+            1
+        );
+        let caps = model_capabilities(state_ref(&state), model.id.clone()).unwrap();
+        assert_eq!(caps.streaming, crate::contract::CapabilityState::Supported);
+        model_delete(state_ref(&state), model.id.clone()).unwrap();
+        assert!(model_list(state_ref(&state), created.id.clone())
+            .unwrap()
+            .is_empty());
+
+        let status = capability_catalog_status(state_ref(&state)).unwrap();
+        assert_eq!(status.entry_count, 0);
+
+        // Force catalog sync failure through a dead local proxy (no external network).
+        state.http = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all("http://127.0.0.1:9").unwrap())
+            .build()
+            .unwrap();
+        let err = capability_catalog_sync(state_ref(&state)).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Network);
+        assert!(state.inflight.lock().unwrap().is_empty());
+
+        provider_delete(state_ref(&state), created.id.clone()).unwrap();
+        assert!(provider_list(state_ref(&state)).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn provider_network_jobs_reject_maintenance_before_any_lookup_or_inflight_registration() {
+        let (state, _) = state_with_creds(Arc::new(InMemoryCredentialStore::new()));
+        let maintenance = crate::backup::maintenance::begin_maintenance(&state.db).unwrap();
+        let list = fetch_models(&state, "missing-provider").await.unwrap_err();
+        assert_eq!(list.kind, ErrorKind::Invalid);
+        assert!(list.message.contains("维护"));
+        let catalog = capability_catalog_sync(state_ref(&state)).await.unwrap_err();
+        assert_eq!(catalog.kind, ErrorKind::Invalid);
+        assert!(catalog.message.contains("维护"));
+        let probe = probe_model(&state, "missing-model", None).await.unwrap_err();
+        assert_eq!(probe.kind, ErrorKind::Invalid);
+        assert!(probe.message.contains("维护"));
+        assert!(state.inflight.lock().unwrap().is_empty());
+        drop(maintenance);
+        assert_eq!(fetch_models(&state, "missing-provider").await.unwrap_err().kind, ErrorKind::NotFound);
+    }
+}
+
+#[cfg(test)]
+mod coverage_extra {
+    use super::*;
+    use crate::contract::{InMemoryCredentialStore, NewProvider, Protocol};
+    use axum::{routing::post, Json, Router};
+    use serde_json::json;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn state_ref(state: &AppState) -> State<'_, AppState> {
+        assert_eq!(
+            std::mem::size_of::<State<'_, AppState>>(),
+            std::mem::size_of::<&AppState>()
+        );
+        unsafe { std::mem::transmute::<&AppState, State<'_, AppState>>(state) }
+    }
+
+    fn poisoned_state() -> (Arc<AppState>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("mc-provider-poison-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = AppState::new(
+            repo::test_conn(),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        state.data_dir = dir.clone();
+        let state = Arc::new(state);
+        let poison = state.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poison.inflight.lock().unwrap();
+            panic!("poison inflight");
+        })
+        .join();
+        (state, dir)
+    }
+
+    #[tokio::test]
+    async fn poisoned_inflight_lock_is_reported_for_fetch_catalog_and_probe() {
+        let (state, dir) = poisoned_state();
+        let provider = create(
+            &state,
+            NewProvider {
+                name: "Local".into(),
+                protocol: Protocol::OpenAiChat,
+                base_url: "http://127.0.0.1:9/v1".into(),
+                preset_id: None,
+                api_key: Some("key".into()),
+                auth_mode: None,
+            },
+        )
+        .unwrap();
+        let fetch_err = fetch_models(&state, &provider.id).await.unwrap_err();
+        assert_eq!(fetch_err.kind, crate::contract::ErrorKind::Internal);
+        assert!(fetch_err.message.contains("inflight"));
+
+        let catalog_err = capability_catalog_sync(state_ref(&state)).await.unwrap_err();
+        assert_eq!(catalog_err.kind, crate::contract::ErrorKind::Internal);
+        assert!(catalog_err.message.contains("inflight"));
+
+        let model = model_add(
+            state_ref(&state),
+            provider.id.clone(),
+            "remote".into(),
+            Some("Remote".into()),
+        )
+        .unwrap();
+        let probe_err = probe_model(&state, &model.id, None).await.unwrap_err();
+        assert_eq!(probe_err.kind, crate::contract::ErrorKind::Internal);
+        assert!(probe_err.message.contains("inflight"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn probe_model_cancellation_records_network_error_and_clears_inflight() {
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entered_route = entered.clone();
+        let app = Router::new().route(
+            "/v1/messages",
+            post(move || {
+                let entered = entered_route.clone();
+                async move {
+                    entered.store(true, std::sync::atomic::Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    Json(json!({"content": []}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let dir = std::env::temp_dir().join(format!("mc-provider-cancel-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = AppState::new(
+            repo::test_conn(),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        state.data_dir = dir.clone();
+        let provider = create(
+            &state,
+            NewProvider {
+                name: "Anthropic".into(),
+                protocol: Protocol::Anthropic,
+                base_url: format!("http://{addr}/v1"),
+                preset_id: None,
+                api_key: Some("key".into()),
+                auth_mode: None,
+            },
+        )
+        .unwrap();
+        let model = model_add(
+            state_ref(&state),
+            provider.id.clone(),
+            "claude-test".into(),
+            None,
+        )
+        .unwrap();
+        let state = Arc::new(state);
+        let task_state = state.clone();
+        let model_id = model.id.clone();
+        let handle = tokio::spawn(async move {
+            probe_model(task_state.as_ref(), &model_id, None).await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if entered.load(std::sync::atomic::Ordering::SeqCst) {
+                    let token = state
+                        .inflight
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .find(|(k, _)| k.starts_with("probe:"))
+                        .map(|(_, v)| v.clone());
+                    if let Some(token) = token {
+                        token.cancel();
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let err = handle.await.unwrap().unwrap_err();
+        assert_eq!(err.kind, crate::contract::ErrorKind::Network);
+        assert!(err.message.contains("取消") || err.message.contains("cancel"));
+        assert!(state.inflight.lock().unwrap().is_empty());
+        server.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

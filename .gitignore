@@ -33,6 +33,7 @@ next-env.d.ts
 test-results/
 playwright-report/
 blob-report/
+src-tauri/rust-lcov.info
 
 # Logs
 *.log

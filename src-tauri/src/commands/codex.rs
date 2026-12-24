@@ -287,8 +287,23 @@ pub async fn codex_logout(state: State<'_, AppState>, provider_id: String) -> Ap
 
 #[cfg(test)]
 mod tests {
-    use super::validate_external_http_url;
-    use crate::contract::ErrorKind;
+    use super::*;
+    use crate::contract::{
+        AuthMode, CodexAuthState, ErrorKind, InMemoryCredentialStore, NewProvider, Protocol,
+    };
+    use crate::repo;
+    use crate::AppState;
+    use std::sync::Arc;
+
+    fn state_arg(state: &AppState) -> tauri::State<'_, AppState> {
+        assert_eq!(
+            std::mem::size_of::<tauri::State<'_, AppState>>(),
+            std::mem::size_of::<&AppState>()
+        );
+        // SAFETY: `tauri::State` is a single-reference wrapper around a managed value;
+        // tests construct it directly instead of booting a full Tauri runtime.
+        unsafe { std::mem::transmute::<&AppState, tauri::State<'_, AppState>>(state) }
+    }
 
     #[test]
     fn validate_external_http_url_allows_http_and_https() {
@@ -343,5 +358,131 @@ mod tests {
                 "resolved browser path must exist: {exe}"
             );
         }
+    }
+
+    #[test]
+    fn login_status_and_cancel_commands_delegate_and_propagate_errors() {
+        let state = AppState::new(
+            repo::test_conn(),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        assert_eq!(
+            codex_login_status(state_arg(&state), "missing".into())
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            codex_login_cancel(state_arg(&state), "missing".into())
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+
+        let token = tokio_util::sync::CancellationToken::new();
+        let pending = crate::auth::codex::PendingLogin {
+            login_id: "login-1".into(),
+            provider_id: None,
+            state_param: "state-1".into(),
+            code_verifier: "verifier-1".into(),
+            redirect_uri: "http://localhost:1455/auth/callback".into(),
+            status: CodexAuthState::Pending,
+            provider: None,
+            error: Some(AppError::new(ErrorKind::Auth, "pending detail")),
+            cancel: token.clone(),
+            config: CodexOAuthConfig::default(),
+        };
+        state
+            .codex_logins
+            .lock()
+            .unwrap()
+            .insert("login-1".into(), pending);
+        let exchange = tokio_util::sync::CancellationToken::new();
+        let models = tokio_util::sync::CancellationToken::new();
+        let unrelated = tokio_util::sync::CancellationToken::new();
+        {
+            let mut map = state.inflight.lock().unwrap();
+            map.insert("codex-login:login-1:exchange".into(), exchange.clone());
+            map.insert("codex-models:login-1:list".into(), models.clone());
+            map.insert("other:key".into(), unrelated.clone());
+        }
+
+        let status = codex_login_status(state_arg(&state), "login-1".into()).unwrap();
+        assert_eq!(status.state, CodexAuthState::Pending);
+        assert_eq!(status.error.unwrap().message, "pending detail");
+
+        codex_login_cancel(state_arg(&state), "login-1".into()).unwrap();
+        assert!(token.is_cancelled());
+        assert!(exchange.is_cancelled());
+        assert!(models.is_cancelled());
+        assert!(!unrelated.is_cancelled());
+        let status = codex_login_status(state_arg(&state), "login-1".into()).unwrap();
+        assert_eq!(status.state, CodexAuthState::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn complete_url_and_logout_commands_delegate() {
+        let state = AppState::new(
+            repo::test_conn(),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        let err = codex_login_complete_url(
+            state_arg(&state),
+            "missing-login".into(),
+            "http://localhost:1455/auth/callback?code=x&state=y".into(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotFound);
+
+        let provider = {
+            let conn = state.db.lock().unwrap();
+            repo::provider::create(
+                &conn,
+                &NewProvider {
+                    name: "ChatGPT Codex".into(),
+                    protocol: Protocol::OpenAiResponses,
+                    base_url: "https://chatgpt.com/backend-api/codex".into(),
+                    preset_id: Some("openai-codex".into()),
+                    api_key: None,
+                    auth_mode: Some(AuthMode::CodexOAuth),
+                },
+            )
+            .unwrap()
+        };
+        state
+            .creds
+            .set(&codex::codex_access_key(&provider.id), "access-token")
+            .unwrap();
+        state
+            .creds
+            .set(&codex::codex_refresh_key(&provider.id), "refresh-token")
+            .unwrap();
+
+        let logged_out = codex_logout(state_arg(&state), provider.id.clone())
+            .await
+            .unwrap();
+        assert_eq!(logged_out.id, provider.id);
+        assert!(!logged_out.has_key);
+        assert_eq!(logged_out.account_meta, None);
+        assert_eq!(
+            state
+                .creds
+                .get(&codex::codex_access_key(&provider.id))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            state
+                .creds
+                .get(&codex::codex_refresh_key(&provider.id))
+                .unwrap(),
+            None
+        );
+
+        let err = codex_logout(state_arg(&state), "missing-provider".into())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotFound);
     }
 }

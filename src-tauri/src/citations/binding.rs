@@ -1046,3 +1046,308 @@ mod batch_tests {
         assert_eq!(resolve_scoped_binding_id(&conn, &scope_a, &snap_b_only.id).unwrap(), None);
     }
 }
+
+#[cfg(test)]
+mod coverage_gaps {
+    use super::*;
+    use crate::contract::{ArtifactType, MessageRole, MessageStatus};
+    use crate::repo::{artifact, conversation, message, test_conn};
+    use std::path::{Path, PathBuf};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("tmp")
+            .join(format!("musecanvas-binding-{label}-{}", crate::repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn snapshot_input(tag: &str) -> SourceSnapshotInput {
+        SourceSnapshotInput {
+            kind: SourceKind::Web,
+            origin_key: Some(format!("binding-cov:{tag}")),
+            title: format!("Source {tag}"),
+            safe_url: Some(format!("https://example.invalid/{tag}")),
+            canonical_url: Some(format!("https://example.invalid/{tag}")),
+            domain: Some("example.invalid".to_owned()),
+            retrieved_at: 1000,
+            published_at: None,
+            provider_id: None,
+            provider_display_name: None,
+            provider_kind: None,
+            batch_id: None,
+            run_id: None,
+            query_text: None,
+            snippet: format!("Snippet {tag}"),
+            snippet_basis: SnippetBasis::SearchSnippet,
+            supports_facts: true,
+            asset_id: None,
+            asset_sha256: None,
+            asset_name: None,
+            locator: None,
+            warnings: Vec::new(),
+            duplicate_of_source_id: None,
+            republication_of_source_id: None,
+        }
+    }
+
+    fn seed(conn: &Connection, tag: &str) -> SourceSnapshot {
+        insert_source_snapshot(conn, &snapshot_input(tag)).unwrap()
+    }
+
+    fn make_artifact(
+        conn: &Connection,
+        dir: &Path,
+        conv_id: &str,
+        title: &str,
+    ) -> crate::contract::ArtifactDocument {
+        artifact::create(
+            conn,
+            dir,
+            conv_id,
+            ArtifactType::Markdown,
+            title,
+            "# body",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    }
+
+    fn draft(source_id: &str, label: &str) -> SourceBindingDraft {
+        SourceBindingDraft {
+            source_id: source_id.to_owned(),
+            local_label: label.to_owned(),
+            label_group: CitationLabelGroup::Manual,
+            position: Some(0),
+            anchor: None,
+        }
+    }
+
+    #[test]
+    fn snapshot_origin_idempotency_and_insert_error_paths() {
+        let conn = test_conn();
+        let first = insert_source_snapshot(&conn, &snapshot_input("dup")).unwrap();
+        let second = insert_source_snapshot(&conn, &snapshot_input("dup")).unwrap();
+        assert_eq!(first.id, second.id);
+
+        // Query error on origin_key lookup.
+        let bad = test_conn();
+        bad.execute_batch("DROP TABLE source_snapshots;").unwrap();
+        assert!(insert_source_snapshot(&bad, &snapshot_input("x")).is_err());
+
+        // Execute error when inserting with no origin_key.
+        let bad2 = test_conn();
+        bad2.execute_batch(
+            "CREATE TRIGGER fail_snapshot_insert BEFORE INSERT ON source_snapshots
+             BEGIN SELECT RAISE(ABORT, 'snapshot insert blocked'); END;",
+        )
+        .unwrap();
+        let mut input = snapshot_input("no-origin");
+        input.origin_key = None;
+        let err = insert_source_snapshot(&bad2, &input).unwrap_err();
+        assert!(err.message.contains("snapshot insert blocked"));
+    }
+
+    #[test]
+    fn bind_duplicate_labels_and_empty_batch_ids_are_rejected() {
+        let conn = test_conn();
+        let conv = conversation::create(&conn, "重复标签").unwrap();
+        let msg = message::insert(
+            &conn,
+            &conv.id,
+            MessageRole::Assistant,
+            "[A1]",
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        let snap = seed(&conn, "dup-label");
+        let drafts = vec![draft(&snap.id, "A1"), draft(&snap.id, "A1")];
+        let err = bind_sources_to_message(&conn, &msg.id, &drafts).unwrap_err();
+        assert!(err.message.contains("duplicate local citation label"));
+
+        // Blank message IDs are filtered to an empty set and short-circuit.
+        let map = list_messages_sources(
+            &conn,
+            &conv.id,
+            &["".to_owned(), "".to_owned()],
+        )
+        .unwrap();
+        assert!(map.is_empty());
+
+        let dir = temp_dir("dup-version");
+        let art = make_artifact(&conn, &dir, &conv.id, "作品");
+        let err = bind_sources_to_version(&conn, &art.id, &art.version_id, &drafts).unwrap_err();
+        assert!(err.message.contains("duplicate citation label in artifact version"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_explicit_binding_query_errors_and_artifact_filters() {
+        // Explicit binding lookup on message_sources fails.
+        let conn = test_conn();
+        conn.execute_batch("DROP TABLE message_sources;").unwrap();
+        let scope = SourceBindingScope {
+            binding_id: Some("b1"),
+            ..SourceBindingScope::conversation("conv")
+        };
+        assert!(resolve_scoped_binding_id(&conn, &scope, "snap").is_err());
+
+        // Message lookup returns none, then artifact lookup fails.
+        let conn = test_conn();
+        conn.execute_batch("DROP TABLE artifact_version_sources;").unwrap();
+        assert!(resolve_scoped_binding_id(&conn, &scope, "snap").is_err());
+
+        // Artifact binding resolution respects artifact/version filters.
+        let dir = temp_dir("artifact-filters");
+        let conn = test_conn();
+        let conv = conversation::create(&conn, "过滤").unwrap();
+        let art = make_artifact(&conn, &dir, &conv.id, "过滤作品");
+        let snap = seed(&conn, "filter");
+        let bound = bind_sources_to_version(
+            &conn,
+            &art.id,
+            &art.version_id,
+            &[draft(&snap.id, "A1")],
+        )
+        .unwrap();
+        let binding_id = bound[0].binding_id.clone();
+
+        let wrong_artifact = SourceBindingScope {
+            conversation_id: &conv.id,
+            binding_id: None,
+            message_id: None,
+            artifact_id: Some("other-artifact"),
+            version_id: None,
+        };
+        assert_eq!(
+            resolve_scoped_binding_id(&conn, &wrong_artifact, &snap.id).unwrap(),
+            None
+        );
+        let wrong_version = SourceBindingScope {
+            conversation_id: &conv.id,
+            binding_id: None,
+            message_id: None,
+            artifact_id: Some(&art.id),
+            version_id: Some("other-version"),
+        };
+        assert_eq!(
+            resolve_scoped_binding_id(&conn, &wrong_version, &snap.id).unwrap(),
+            None
+        );
+        let exact = SourceBindingScope {
+            conversation_id: &conv.id,
+            binding_id: None,
+            message_id: None,
+            artifact_id: Some(&art.id),
+            version_id: Some(&art.version_id),
+        };
+        assert_eq!(
+            resolve_scoped_binding_id(&conn, &exact, &snap.id).unwrap().as_deref(),
+            Some(binding_id.as_str())
+        );
+
+        // Unbound snapshots remain accessible without entity filters.
+        let unbound = seed(&conn, "unbound");
+        assert!(snapshot_accessible_in_scope(
+            &conn,
+            &SourceBindingScope::conversation(&conv.id),
+            &unbound.id
+        )
+        .unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scoped_version_listing_and_revalidation_cover_all_status_branches() {
+        let dir = temp_dir("statuses");
+        let conn = test_conn();
+        let conv = conversation::create(&conn, "状态会话").unwrap();
+        let art = make_artifact(&conn, &dir, &conv.id, "状态作品");
+
+        let normal = seed(&conn, "normal");
+        let mut missing_input = snapshot_input("missing");
+        missing_input.kind = SourceKind::AttachmentPage;
+        missing_input.asset_name = Some("gone.csv".to_owned());
+        let missing = insert_source_snapshot(&conn, &missing_input).unwrap();
+        let mut lead_input = snapshot_input("lead");
+        let lead = {
+            lead_input.snippet_basis = SnippetBasis::LinkLeadOnly;
+            lead_input.supports_facts = false;
+            insert_source_snapshot(&conn, &lead_input).unwrap()
+        };
+
+        bind_sources_to_version(
+            &conn,
+            &art.id,
+            &art.version_id,
+            &[
+                draft(&normal.id, "A1"),
+                draft(&missing.id, "A2"),
+                draft(&lead.id, "A3"),
+            ],
+        )
+        .unwrap();
+
+        // Make A1 stored status invalid/unverified and metadata corrupt to exercise fallbacks.
+        conn.execute_batch("PRAGMA ignore_check_constraints = ON;").unwrap();
+        conn.execute(
+            "UPDATE artifact_version_sources
+             SET label_group = 'bogusGroup', anchor_json = 'not-json', verification_status = 'bogusStatus'
+             WHERE local_label = 'A1'",
+            [],
+        )
+        .unwrap();
+        let scoped = list_version_sources_scoped(&conn, &conv.id, &art.id, &art.version_id).unwrap();
+        assert_eq!(scoped.len(), 3);
+        let a1 = scoped.iter().find(|b| b.local_label == "A1").unwrap();
+        assert_eq!(a1.label_group, CitationLabelGroup::AutoBatch);
+        assert_eq!(a1.anchor, None);
+        assert_eq!(a1.verification_status, SourceVerificationStatus::Verified);
+        let a2 = scoped.iter().find(|b| b.local_label == "A2").unwrap();
+        assert_eq!(a2.verification_status, SourceVerificationStatus::AssetMissing);
+        let a3 = scoped.iter().find(|b| b.local_label == "A3").unwrap();
+        assert_eq!(a3.verification_status, SourceVerificationStatus::LinkLeadOnly);
+
+        // Stored unverified status overrides a live Verified snapshot.
+        conn.execute(
+            "UPDATE artifact_version_sources SET verification_status = 'unverified'
+             WHERE local_label = 'A1'",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA ignore_check_constraints = OFF;").unwrap();
+        let scoped = list_version_sources_scoped(&conn, &conv.id, &art.id, &art.version_id).unwrap();
+        let a1 = scoped.iter().find(|b| b.local_label == "A1").unwrap();
+        assert_eq!(a1.verification_status, SourceVerificationStatus::Unverified);
+
+        // Revalidate with duplicate unresolved markers, all status classes, unreferenced labels.
+        let report = revalidate_version_bindings(
+            &conn,
+            &art.id,
+            &art.version_id,
+            "引用 [A1] [A2] [A3] 未知 [B99] [B99]",
+        )
+        .unwrap();
+        assert_eq!(report.unresolved_labels, vec!["B99".to_owned()]);
+        assert_eq!(report.missing_asset_labels, vec!["A2".to_owned()]);
+        assert_eq!(report.link_lead_labels, vec!["A3".to_owned()]);
+        assert!(report.verified_labels.is_empty());
+        assert!(report.unreferenced_bound_labels.is_empty());
+
+        // Only A1 referenced -> A2 and A3 reported unreferenced.
+        let report2 = revalidate_version_bindings(&conn, &art.id, &art.version_id, "[A1]").unwrap();
+        assert_eq!(
+            report2.unreferenced_bound_labels,
+            vec!["A2".to_owned(), "A3".to_owned()]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

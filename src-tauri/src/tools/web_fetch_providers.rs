@@ -1354,3 +1354,857 @@ mod tests {
         server.abort();
     }
 }
+
+#[cfg(test)]
+mod coverage_gaps {
+    use super::*;
+    use crate::contract::InMemoryCredentialStore;
+    use axum::body::Body;
+    use axum::http::{header, StatusCode};
+    use axum::response::Response;
+    use axum::routing::post;
+    use axum::Router;
+    use futures_util::stream;
+    use tokio::net::TcpListener;
+
+    async fn spawn(app: Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), handle)
+    }
+
+    fn adapter(kind: FetchProviderKind) -> HttpRemoteFetchAdapter {
+        HttpRemoteFetchAdapter::new(
+            RemoteFetchConfig {
+                kind,
+                display_name: kind_display_name(kind).to_owned(),
+                endpoint: "http://127.0.0.1:9/scrape".into(),
+                credential_ref: None,
+                auth_optional: true,
+            },
+            Arc::new(InMemoryCredentialStore::new()),
+        )
+        .unwrap()
+    }
+
+    fn parse_ok(kind: FetchProviderKind, content_type: &str, body: Value) -> (String, Option<String>, String) {
+        adapter(kind)
+            .parse_response(
+                "https://requested.example/page",
+                content_type,
+                body.to_string().as_bytes(),
+            )
+            .unwrap_or_else(|e| panic!("{} parse failed: {}", kind.as_str(), e.message))
+    }
+
+    fn parse_err(kind: FetchProviderKind, content_type: &str, body: &[u8]) -> AppError {
+        adapter(kind)
+            .parse_response("https://requested.example/page", content_type, body)
+            .unwrap_err()
+    }
+
+    #[test]
+    fn endpoint_resolution_and_cost_notes_cover_all_branches() {
+        assert_eq!(
+            resolve_endpoint_url(FetchProviderKind::Firecrawl, None, None).unwrap(),
+            "https://api.firecrawl.dev/v2/scrape"
+        );
+        assert_eq!(
+            resolve_endpoint_url(FetchProviderKind::Firecrawl, Some("  "), None).unwrap(),
+            "https://api.firecrawl.dev/v2/scrape"
+        );
+        assert_eq!(
+            resolve_endpoint_url(FetchProviderKind::Firecrawl, Some("https://fc.example/"), None).unwrap(),
+            "https://fc.example/v2/scrape"
+        );
+        assert_eq!(
+            resolve_endpoint_url(FetchProviderKind::Firecrawl, Some("https://fc.example/v2/scrape"), None).unwrap(),
+            "https://fc.example/v2/scrape"
+        );
+        assert_eq!(
+            resolve_endpoint_url(FetchProviderKind::Firecrawl, Some("https://fc.example/v1/scrape"), None).unwrap(),
+            "https://fc.example/v1/scrape"
+        );
+        for (kind, expected) in [
+            (FetchProviderKind::Jina, JINA_ENDPOINT),
+            (FetchProviderKind::Tavily, TAVILY_EXTRACT_ENDPOINT),
+            (FetchProviderKind::Exa, EXA_CONTENTS_ENDPOINT),
+            (FetchProviderKind::Zhipu, ZHIPU_READER_ENDPOINT),
+            (FetchProviderKind::Unifuncs, UNIFUNCS_READER_ENDPOINT),
+            (FetchProviderKind::Spider, SPIDER_SCRAPE_ENDPOINT),
+            (FetchProviderKind::Olostep, OLOSTEP_SCRAPE_ENDPOINT),
+            (FetchProviderKind::Parallel, PARALLEL_EXTRACT_ENDPOINT),
+        ] {
+            assert_eq!(resolve_endpoint_url(kind, None, None).unwrap(), expected);
+        }
+
+        let missing = resolve_endpoint_url(FetchProviderKind::Cloudflare, None, None).unwrap_err();
+        assert!(missing.message.contains("Account ID"));
+        let blank = resolve_endpoint_url(FetchProviderKind::Cloudflare, None, Some("  ")).unwrap_err();
+        assert!(blank.message.contains("Account ID"));
+        let bad = resolve_endpoint_url(FetchProviderKind::Cloudflare, None, Some("bad/id")).unwrap_err();
+        assert!(bad.message.contains("格式无效"));
+        assert_eq!(
+            resolve_endpoint_url(FetchProviderKind::Cloudflare, None, Some("acc_1-a")).unwrap(),
+            "https://api.cloudflare.com/client/v4/accounts/acc_1-a/browser-run/markdown"
+        );
+
+        let no_base = resolve_endpoint_url(FetchProviderKind::Crawl4ai, None, None).unwrap_err();
+        assert!(no_base.message.contains("Base URL"));
+        let blank_base = resolve_endpoint_url(FetchProviderKind::Crawl4ai, Some("  "), None).unwrap_err();
+        assert!(blank_base.message.contains("Base URL"));
+        assert_eq!(
+            resolve_endpoint_url(FetchProviderKind::Crawl4ai, Some("http://c4.local/"), None).unwrap(),
+            "http://c4.local/md"
+        );
+        assert_eq!(
+            resolve_endpoint_url(FetchProviderKind::Crawl4ai, Some("http://c4.local/md"), None).unwrap(),
+            "http://c4.local/md"
+        );
+
+        assert!(cost_note_for(FetchProviderKind::Jina, FetchCostTier::FreeRemote, false).contains("免费"));
+        assert!(cost_note_for(FetchProviderKind::Jina, FetchCostTier::PaidApi, true).contains("Token"));
+        assert!(cost_note_for(FetchProviderKind::Cloudflare, FetchCostTier::PaidApi, false).contains("Cloudflare"));
+        assert!(cost_note_for(FetchProviderKind::Tavily, FetchCostTier::ReusedQuota, true).contains("Tavily"));
+        assert!(cost_note_for(FetchProviderKind::Exa, FetchCostTier::ReusedQuota, true).contains("Exa"));
+        assert!(cost_note_for(FetchProviderKind::Zhipu, FetchCostTier::ReusedQuota, true).contains("智谱"));
+        assert!(cost_note_for(FetchProviderKind::Unifuncs, FetchCostTier::FreeLocal, false).contains("本地"));
+        assert!(cost_note_for(FetchProviderKind::Unifuncs, FetchCostTier::ReusedQuota, true).contains("复用"));
+        assert!(cost_note_for(FetchProviderKind::Spider, FetchCostTier::PaidApi, true).contains("Spider.cloud"));
+
+        for kind in [
+            FetchProviderKind::Firecrawl,
+            FetchProviderKind::Jina,
+            FetchProviderKind::Tavily,
+            FetchProviderKind::Exa,
+            FetchProviderKind::Zhipu,
+            FetchProviderKind::Unifuncs,
+            FetchProviderKind::Spider,
+            FetchProviderKind::Olostep,
+            FetchProviderKind::Parallel,
+            FetchProviderKind::Cloudflare,
+            FetchProviderKind::Crawl4ai,
+        ] {
+            assert!(!kind_display_name(kind).is_empty());
+        }
+
+        let invalid = match HttpRemoteFetchAdapter::new(
+            RemoteFetchConfig {
+                kind: FetchProviderKind::Firecrawl,
+                display_name: "bad".into(),
+                endpoint: "not a url".into(),
+                credential_ref: None,
+                auth_optional: true,
+            },
+            Arc::new(InMemoryCredentialStore::new()),
+        ) {
+            Ok(_) => panic!("invalid endpoint URL must be rejected"),
+            Err(err) => err,
+        };
+        assert!(invalid.message.contains("URL 无效"));
+    }
+
+    #[test]
+    fn parse_response_covers_firecrawl_jina_tavily_exa_and_zhipu_variants() {
+        // Firecrawl
+        let err = parse_err(FetchProviderKind::Firecrawl, "application/json", b"not-json");
+        assert!(err.message.contains("无法解析"));
+        let err = parse_err(
+            FetchProviderKind::Firecrawl,
+            "application/json",
+            br#"{"success":false,"error":"bad<ctrl>\u0001input"}"#,
+        );
+        assert!(err.message.contains("bad"));
+        let err = parse_err(
+            FetchProviderKind::Firecrawl,
+            "application/json",
+            br#"{"success":false}"#,
+        );
+        assert!(err.message.contains("抓取失败"));
+        let err = parse_err(FetchProviderKind::Firecrawl, "application/json", br#"{"success":true}"#);
+        assert!(err.message.contains("未返回页面数据"));
+        let err = parse_err(
+            FetchProviderKind::Firecrawl,
+            "application/json",
+            br#"{"data":{"markdown":"   "}}"#,
+        );
+        assert!(err.message.contains("Markdown"));
+        let (url, title, md) = parse_ok(
+            FetchProviderKind::Firecrawl,
+            "application/json",
+            json!({"data":{"markdown":" hi ","metadata":{"title":"  ","url":"https://u"}}}),
+        );
+        assert_eq!(url, "https://u");
+        assert_eq!(title, None);
+        assert_eq!(md, "hi");
+        let (url, title, md) = parse_ok(
+            FetchProviderKind::Firecrawl,
+            "application/json",
+            json!({"data":{"markdown":"hi","metadata":{"title":"T","sourceURL":" "}}}),
+        );
+        assert_eq!(url, "https://requested.example/page");
+        assert_eq!(title, Some("T".into()));
+        assert_eq!(md, "hi");
+
+        // Jina
+        let (url, title, md) = parse_ok(FetchProviderKind::Jina, "text/plain; charset=utf-8", json!("  raw  "));
+        // json! string serializes with quotes; test raw bytes directly instead.
+        let _ = (url, title, md);
+        let adapter_jina = adapter(FetchProviderKind::Jina);
+        let (url, title, md) = adapter_jina
+            .parse_response("https://requested.example/page", "text/markdown", b"  raw text  ")
+            .unwrap();
+        assert_eq!(url, "https://requested.example/page");
+        assert_eq!(title, None);
+        assert_eq!(md, "raw text");
+        let err = adapter_jina
+            .parse_response("https://requested.example/page", "text/plain", b"  \n ")
+            .unwrap_err();
+        assert!(err.message.contains("内容为空"));
+        let err = parse_err(FetchProviderKind::Jina, "application/json", b"not-json");
+        assert!(err.message.contains("无法解析"));
+        let err = parse_err(FetchProviderKind::Jina, "application/json", br#"{}"#);
+        assert!(err.message.contains("未返回页面内容"));
+        let err = parse_err(
+            FetchProviderKind::Jina,
+            "application/json",
+            br#"{"data":{"content":"  "}}"#,
+        );
+        assert!(err.message.contains("正文为空"));
+        let (url, title, md) = parse_ok(
+            FetchProviderKind::Jina,
+            "application/json",
+            json!({"data":{"content":" body ","title":"T","url":""}}),
+        );
+        assert_eq!(url, "https://requested.example/page");
+        assert_eq!(title, Some("T".into()));
+        assert_eq!(md, "body");
+
+        // Tavily
+        let err = parse_err(FetchProviderKind::Tavily, "application/json", b"bad");
+        assert!(err.message.contains("无法解析"));
+        let err = parse_err(
+            FetchProviderKind::Tavily,
+            "application/json",
+            br#"{"results":[{"url":"https://x","raw_content":"  "}]}"#,
+        );
+        assert!(err.message.contains("正文为空"));
+        let (url, _, md) = parse_ok(
+            FetchProviderKind::Tavily,
+            "application/json",
+            json!({"results":[{"raw_content":" content "}]}),
+        );
+        assert_eq!(url, "https://requested.example/page");
+        assert_eq!(md, "content");
+        let err = parse_err(
+            FetchProviderKind::Tavily,
+            "application/json",
+            br#"{"results":[],"failed_results":[{"error":"denied"}]}"#,
+        );
+        assert!(err.message.contains("denied"));
+        let err = parse_err(
+            FetchProviderKind::Tavily,
+            "application/json",
+            br#"{"results":[],"failed_results":[]}"#,
+        );
+        assert!(err.message.contains("未能提取目标网页"));
+
+        // Exa
+        let err = parse_err(FetchProviderKind::Exa, "application/json", b"bad");
+        assert!(err.message.contains("无法解析"));
+        let (url, title, md) = parse_ok(
+            FetchProviderKind::Exa,
+            "application/json",
+            json!({"results":[{"text":" body ","title":" ","url":""}]}),
+        );
+        assert_eq!(url, "https://requested.example/page");
+        assert_eq!(title, None);
+        assert_eq!(md, "body");
+        let err = parse_err(
+            FetchProviderKind::Exa,
+            "application/json",
+            br#"{"results":[],"statuses":[{"status":"ok"},{"status":"error","error":{"tag":"too big"}}]}"#,
+        );
+        assert!(err.message.contains("too big"));
+        let err = parse_err(
+            FetchProviderKind::Exa,
+            "application/json",
+            br#"{"results":[{"text":"   "}]}"#,
+        );
+        assert!(err.message.contains("未能获取网页正文"));
+
+        // Zhipu
+        let err = parse_err(FetchProviderKind::Zhipu, "application/json", b"bad");
+        assert!(err.message.contains("无法解析"));
+        let err = parse_err(
+            FetchProviderKind::Zhipu,
+            "application/json",
+            br#"{"error":{"message":"quota"}}"#,
+        );
+        assert!(err.message.contains("quota"));
+        let err = parse_err(
+            FetchProviderKind::Zhipu,
+            "application/json",
+            br#"{"error":{}}"#,
+        );
+        assert!(err.message.contains("接口返回错误"));
+        let err = parse_err(FetchProviderKind::Zhipu, "application/json", br#"{}"#);
+        assert!(err.message.contains("reader_result"));
+        let err = parse_err(
+            FetchProviderKind::Zhipu,
+            "application/json",
+            br#"{"reader_result":{"content":"  "}}"#,
+        );
+        assert!(err.message.contains("正文为空"));
+        let (url, title, md) = parse_ok(
+            FetchProviderKind::Zhipu,
+            "application/json",
+            json!({"reader_result":{"content":" body ","title":"T","url":""}}),
+        );
+        assert_eq!(url, "https://requested.example/page");
+        assert_eq!(title, Some("T".into()));
+        assert_eq!(md, "body");
+    }
+
+    #[test]
+    fn parse_response_covers_unifuncs_spider_olostep_parallel_cloudflare_crawl4ai_variants() {
+        // UniFuncs
+        let err = parse_err(
+            FetchProviderKind::Unifuncs,
+            "application/json",
+            br#"{"error":"bad key"}"#,
+        );
+        assert!(err.message.contains("bad key"));
+        let err = parse_err(
+            FetchProviderKind::Unifuncs,
+            "application/json",
+            br#"{"error":{"message":"object bad"}}"#,
+        );
+        assert!(err.message.contains("object bad"));
+        let err = parse_err(
+            FetchProviderKind::Unifuncs,
+            "application/json",
+            br#"{"message":"message bad"}"#,
+        );
+        assert!(err.message.contains("message bad"));
+        let (url, title, md) = parse_ok(
+            FetchProviderKind::Unifuncs,
+            "application/json",
+            json!({"markdown":" md ","title":"T"}),
+        );
+        assert_eq!(url, "https://requested.example/page");
+        assert_eq!(title, Some("T".into()));
+        assert_eq!(md, "md");
+        let (_, title, md) = parse_ok(
+            FetchProviderKind::Unifuncs,
+            "application/json",
+            json!({"content":" body ","data":{"title":"DT"}}),
+        );
+        assert_eq!(title, Some("DT".into()));
+        assert_eq!(md, "body");
+        let (_, title, md) = parse_ok(
+            FetchProviderKind::Unifuncs,
+            "application/json",
+            json!({"data":{"markdown":" data md ","title":"  "}}),
+        );
+        assert_eq!(title, None);
+        assert_eq!(md, "data md");
+        let (_, _, md) = parse_ok(
+            FetchProviderKind::Unifuncs,
+            "application/json",
+            json!({"data":{"content":" data content "}}),
+        );
+        assert_eq!(md, "data content");
+        let (_, _, raw_json_md) = parse_ok(
+            FetchProviderKind::Unifuncs,
+            "application/json",
+            json!({"foo":1}),
+        );
+        assert_eq!(raw_json_md, "{\"foo\":1}");
+        let err = parse_err(FetchProviderKind::Unifuncs, "text/plain", b"   ");
+        assert!(err.message.contains("返回正文为空"));
+        let (_, _, md) = parse_ok(FetchProviderKind::Unifuncs, "text/plain", json!(" raw "));
+        // json string body is `" raw "` (with quotes), still non-empty raw text.
+        assert!(!md.is_empty());
+        let adapter_uf = adapter(FetchProviderKind::Unifuncs);
+        let (_, _, md) = adapter_uf
+            .parse_response("https://r", "text/plain", b"  raw markdown  ")
+            .unwrap();
+        assert_eq!(md, "raw markdown");
+
+        // Spider
+        let err = parse_err(FetchProviderKind::Spider, "application/json", b"bad");
+        assert!(err.message.contains("无法解析"));
+        let err = parse_err(FetchProviderKind::Spider, "application/json", b"[]");
+        assert!(err.message.contains("空结果数组"));
+        let err = parse_err(FetchProviderKind::Spider, "application/json", b"123");
+        assert!(err.message.contains("响应结构无效"));
+        let err = parse_err(
+            FetchProviderKind::Spider,
+            "application/json",
+            br#"[{"error":"blocked"}]"#,
+        );
+        assert!(err.message.contains("blocked"));
+        let err = parse_err(
+            FetchProviderKind::Spider,
+            "application/json",
+            br#"{"content":"   "}"#,
+        );
+        assert!(err.message.contains("Markdown"));
+        let (url, title, md) = parse_ok(
+            FetchProviderKind::Spider,
+            "application/json",
+            json!({"content":" body ","url":""}),
+        );
+        assert_eq!(url, "https://requested.example/page");
+        assert_eq!(title, None);
+        assert_eq!(md, "body");
+        let (url, _, md) = parse_ok(
+            FetchProviderKind::Spider,
+            "application/json",
+            json!({"content":" body ","url":"https://u"}),
+        );
+        assert_eq!(url, "https://u");
+        assert_eq!(md, "body");
+
+        // Olostep
+        let err = parse_err(FetchProviderKind::Olostep, "application/json", b"bad");
+        assert!(err.message.contains("无法解析"));
+        let err = parse_err(FetchProviderKind::Olostep, "application/json", br#"{}"#);
+        assert!(err.message.contains("未返回抓取结果"));
+        let (url, title, md) = parse_ok(
+            FetchProviderKind::Olostep,
+            "application/json",
+            json!({"result":{"text_content":" fallback ","page_metadata":{"title":"T"}}}),
+        );
+        assert_eq!(url, "https://requested.example/page");
+        assert_eq!(title, Some("T".into()));
+        assert_eq!(md, "fallback");
+        let err = parse_err(
+            FetchProviderKind::Olostep,
+            "application/json",
+            br#"{"result":{"markdown_content":"  ","text_content":""}}"#,
+        );
+        assert!(err.message.contains("正文为空"));
+
+        // Parallel
+        let err = parse_err(FetchProviderKind::Parallel, "application/json", b"bad");
+        assert!(err.message.contains("无法解析"));
+        let err = parse_err(FetchProviderKind::Parallel, "application/json", br#"{"results":[]}"#);
+        assert!(err.message.contains("未返回任何提取结果"));
+        let err = parse_err(
+            FetchProviderKind::Parallel,
+            "application/json",
+            br#"{"results":[{"success":false,"error":"nope"}]}"#,
+        );
+        assert!(err.message.contains("nope"));
+        let err = parse_err(
+            FetchProviderKind::Parallel,
+            "application/json",
+            br#"{"results":[{"success":false}]}"#,
+        );
+        assert!(err.message.contains("提取失败"));
+        let (url, title, md) = parse_ok(
+            FetchProviderKind::Parallel,
+            "application/json",
+            json!({"results":[{"markdown":"","excerpts":[" a "," ","b"],"title":"T","url":""}]}),
+        );
+        assert_eq!(url, "https://requested.example/page");
+        assert_eq!(title, Some("T".into()));
+        assert_eq!(md, "a\n\nb");
+        let err = parse_err(
+            FetchProviderKind::Parallel,
+            "application/json",
+            br#"{"results":[{"markdown":" ","excerpts":["  "]}]}"#,
+        );
+        assert!(err.message.contains("正文为空"));
+
+        // Cloudflare
+        let err = parse_err(FetchProviderKind::Cloudflare, "application/json", b"bad");
+        assert!(err.message.contains("无法解析"));
+        let err = parse_err(
+            FetchProviderKind::Cloudflare,
+            "application/json",
+            br#"{"success":false,"errors":[{"message":"denied"}]}"#,
+        );
+        assert!(err.message.contains("denied"));
+        let err = parse_err(
+            FetchProviderKind::Cloudflare,
+            "application/json",
+            br#"{"success":false,"errors":[]}"#,
+        );
+        assert!(err.message.contains("渲染失败"));
+        let err = parse_err(
+            FetchProviderKind::Cloudflare,
+            "application/json",
+            br#"{"success":true,"result":"  "}"#,
+        );
+        assert!(err.message.contains("Markdown 为空"));
+        let (url, title, md) = parse_ok(
+            FetchProviderKind::Cloudflare,
+            "application/json",
+            json!({"success":true,"result":" body "}),
+        );
+        assert_eq!(url, "https://requested.example/page");
+        assert_eq!(title, None);
+        assert_eq!(md, "body");
+
+        // Crawl4AI
+        let err = parse_err(FetchProviderKind::Crawl4ai, "application/json", b"bad");
+        assert!(err.message.contains("无法解析"));
+        let err = parse_err(
+            FetchProviderKind::Crawl4ai,
+            "application/json",
+            br#"{"success":false,"error":"blocked"}"#,
+        );
+        assert!(err.message.contains("blocked"));
+        let err = parse_err(
+            FetchProviderKind::Crawl4ai,
+            "application/json",
+            br#"{"success":false}"#,
+        );
+        assert!(err.message.contains("抓取失败"));
+        let err = parse_err(
+            FetchProviderKind::Crawl4ai,
+            "application/json",
+            br#"{"success":true,"markdown":123}"#,
+        );
+        assert!(err.message.contains("Markdown 为空"));
+        let (url, title, md) = parse_ok(
+            FetchProviderKind::Crawl4ai,
+            "application/json",
+            json!({"markdown":" raw ","metadata":{"title":"T"},"url":"https://u"}),
+        );
+        assert_eq!(url, "https://u");
+        assert_eq!(title, Some("T".into()));
+        assert_eq!(md, "raw");
+        let (url, _, md) = parse_ok(
+            FetchProviderKind::Crawl4ai,
+            "application/json",
+            json!({"markdown":{"raw_markdown":" raw md "}}),
+        );
+        assert_eq!(url, "https://requested.example/page");
+        assert_eq!(md, "raw md");
+        let (_, _, md) = parse_ok(
+            FetchProviderKind::Crawl4ai,
+            "application/json",
+            json!({"markdown":{"markdown":" nested "}}),
+        );
+        assert_eq!(md, "nested");
+        let err = parse_err(
+            FetchProviderKind::Crawl4ai,
+            "application/json",
+            br#"{"markdown":{"fit_markdown":"  "}}"#,
+        );
+        assert!(err.message.contains("Markdown 为空"));
+
+        // Helper edge cases
+        assert_eq!(extract_json_markdown(&json!({})), None);
+        assert_eq!(
+            extract_json_markdown(&json!({"data":{"content":" x "}})),
+            Some("x".into())
+        );
+        assert_eq!(extract_json_markdown(&json!({"markdown": 1})), None);
+        assert_eq!(extract_crawl4ai_markdown(json!("")), None);
+        assert_eq!(extract_crawl4ai_markdown(json!(" s ")), Some("s".into()));
+        assert_eq!(extract_crawl4ai_markdown(json!({"fit_markdown":" f "})), Some("f".into()));
+        assert_eq!(extract_crawl4ai_markdown(json!({"markdown": 5})), None);
+        assert_eq!(extract_crawl4ai_markdown(json!([])), None);
+        assert_eq!(mime_essence(" Text/HTML ; charset=utf-8"), "text/html");
+        assert_eq!(sanitize_error(" a\u{0001}b \n"), "ab");
+    }
+
+    #[tokio::test]
+    async fn fetch_markdown_missing_auth_timeout_network_stream_error_and_cancel() {
+        let app = Router::new()
+            .route(
+                "/slow",
+                post(|| async {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    axum::Json(json!({"markdown":"late"}))
+                }),
+            )
+            .route(
+                "/stream_err",
+                post(|| async {
+                    let err_stream = stream::iter(vec![
+                        Ok::<axum::body::Bytes, std::io::Error>(axum::body::Bytes::from_static(b"partial")),
+                        Err(std::io::Error::new(std::io::ErrorKind::Other, "stream broke")),
+                    ]);
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/markdown")
+                        .body(Body::from_stream(err_stream))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/stream_cancel",
+                post(|| async {
+                    let first = stream::once(async {
+                        Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"partial"))
+                    });
+                    let never = stream::pending::<Result<axum::body::Bytes, std::io::Error>>();
+                    let body = Body::from_stream(first.chain(never));
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/markdown")
+                        .body(body)
+                        .unwrap()
+                }),
+            )
+            .route("/empty_ok", post(|| async { StatusCode::NO_CONTENT }));
+        let (base, server) = spawn(app).await;
+        let creds = Arc::new(InMemoryCredentialStore::new());
+
+        // Missing required credential -> Auth before any request.
+        let missing_key = HttpRemoteFetchAdapter::new(
+            RemoteFetchConfig {
+                kind: FetchProviderKind::Firecrawl,
+                display_name: "Firecrawl".into(),
+                endpoint: format!("{base}/slow"),
+                credential_ref: None,
+                auth_optional: false,
+            },
+            creds.clone(),
+        )
+        .unwrap();
+        let err = missing_key
+            .fetch_markdown("https://example.com", &RemoteFetchOptions::default(), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Auth);
+
+        // Timeout path.
+        let mut timeout_adapter = HttpRemoteFetchAdapter::new(
+            RemoteFetchConfig {
+                kind: FetchProviderKind::Firecrawl,
+                display_name: "Firecrawl".into(),
+                endpoint: format!("{base}/slow"),
+                credential_ref: None,
+                auth_optional: true,
+            },
+            creds.clone(),
+        )
+        .unwrap();
+        timeout_adapter.timeout = Duration::from_millis(50);
+        let err = timeout_adapter
+            .fetch_markdown("https://example.com", &RemoteFetchOptions::default(), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Network);
+        assert!(err.message.contains("超时"));
+        let mut slow_success_adapter = HttpRemoteFetchAdapter::new(
+            RemoteFetchConfig {
+                kind: FetchProviderKind::Unifuncs,
+                display_name: "UniFuncs".into(),
+                endpoint: format!("{base}/slow"),
+                credential_ref: None,
+                auth_optional: true,
+            },
+            creds.clone(),
+        )
+        .unwrap();
+        slow_success_adapter.timeout = Duration::from_secs(5);
+        let slow_ok = slow_success_adapter
+            .fetch_markdown("https://example.com", &RemoteFetchOptions::default(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(slow_ok.markdown.contains("late"));
+
+        // Axum stream route error.
+        let stream_route_err = HttpRemoteFetchAdapter::new(
+            RemoteFetchConfig {
+                kind: FetchProviderKind::Unifuncs,
+                display_name: "UniFuncs".into(),
+                endpoint: format!("{base}/stream_err"),
+                credential_ref: None,
+                auth_optional: true,
+            },
+            creds.clone(),
+        )
+        .unwrap()
+        .fetch_markdown("https://example.com", &RemoteFetchOptions::default(), CancellationToken::new())
+        .await
+        .unwrap_err();
+        assert_eq!(stream_route_err.kind, ErrorKind::Network, "got: {}", stream_route_err.message);
+        assert!(
+            stream_route_err.message.contains("网络请求失败")
+                || stream_route_err.message.contains("响应流读取失败"),
+            "got: {}",
+            stream_route_err.message
+        );
+
+        // Connection refused -> generic network failure.
+        let refused = HttpRemoteFetchAdapter::new(
+            RemoteFetchConfig {
+                kind: FetchProviderKind::Firecrawl,
+                display_name: "Firecrawl".into(),
+                endpoint: "http://127.0.0.1:9/scrape".into(),
+                credential_ref: None,
+                auth_optional: true,
+            },
+            creds.clone(),
+        )
+        .unwrap();
+        let err = refused
+            .fetch_markdown("https://example.com", &RemoteFetchOptions::default(), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Network);
+        assert!(err.message.contains("网络请求失败"));
+
+        // Stream read error: raw TCP server advertises a longer body then closes early.
+        let raw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let raw_addr = raw_listener.local_addr().unwrap();
+        let raw_server = tokio::spawn(async move {
+            let (mut socket, _) = raw_listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await;
+            let _ = tokio::io::AsyncWriteExt::write_all(
+                &mut socket,
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/markdown\r\nContent-Length: 100\r\n\r\npartial",
+            )
+            .await;
+        });
+        let stream_err = HttpRemoteFetchAdapter::new(
+            RemoteFetchConfig {
+                kind: FetchProviderKind::Unifuncs,
+                display_name: "UniFuncs".into(),
+                endpoint: format!("http://{raw_addr}/stream_err"),
+                credential_ref: None,
+                auth_optional: true,
+            },
+            creds.clone(),
+        )
+        .unwrap();
+        let err = stream_err
+            .fetch_markdown("https://example.com", &RemoteFetchOptions::default(), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Network);
+        assert!(err.message.contains("响应流读取失败"), "got: {}", err.message);
+        let _ = raw_server.await;
+
+        // Cancellation while reading a stalled stream.
+        let cancel_adapter = HttpRemoteFetchAdapter::new(
+            RemoteFetchConfig {
+                kind: FetchProviderKind::Unifuncs,
+                display_name: "UniFuncs".into(),
+                endpoint: format!("{base}/stream_cancel"),
+                credential_ref: None,
+                auth_optional: true,
+            },
+            creds.clone(),
+        )
+        .unwrap();
+        let token = CancellationToken::new();
+        let token2 = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            token2.cancel();
+        });
+        let err = cancel_adapter
+            .fetch_markdown("https://example.com", &RemoteFetchOptions::default(), token)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Network);
+        assert!(err.message.contains("取消"));
+
+        // 204 empty body -> parser error from Unifuncs empty text.
+        let empty_adapter = HttpRemoteFetchAdapter::new(
+            RemoteFetchConfig {
+                kind: FetchProviderKind::Unifuncs,
+                display_name: "UniFuncs".into(),
+                endpoint: format!("{base}/empty_ok"),
+                credential_ref: None,
+                auth_optional: true,
+            },
+            creds,
+        )
+        .unwrap();
+        let err = empty_adapter
+            .fetch_markdown("https://example.com", &RemoteFetchOptions::default(), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("正文为空"));
+
+        server.abort();
+    }
+
+    #[test]
+    fn adapter_trait_methods_and_authenticated_requests_cover_all_provider_headers() {
+        let all = [
+            FetchProviderKind::Firecrawl,
+            FetchProviderKind::Jina,
+            FetchProviderKind::Tavily,
+            FetchProviderKind::Exa,
+            FetchProviderKind::Zhipu,
+            FetchProviderKind::Unifuncs,
+            FetchProviderKind::Spider,
+            FetchProviderKind::Olostep,
+            FetchProviderKind::Parallel,
+            FetchProviderKind::Cloudflare,
+            FetchProviderKind::Crawl4ai,
+        ];
+        for kind in all {
+            let a = adapter(kind);
+            assert_eq!(RemoteFetchAdapter::kind(&a), kind);
+            assert_eq!(RemoteFetchAdapter::display_name(&a), kind_display_name(kind));
+            assert_eq!(RemoteFetchAdapter::endpoint_url(&a), "http://127.0.0.1:9/scrape");
+            let request = a
+                .build_request(
+                    "https://target.example/page",
+                    Some("secret-token"),
+                    &RemoteFetchOptions::default(),
+                )
+                .build()
+                .unwrap();
+            match kind {
+                FetchProviderKind::Exa | FetchProviderKind::Parallel => {
+                    assert_eq!(
+                        request.headers().get("x-api-key").and_then(|v| v.to_str().ok()),
+                        Some("secret-token"),
+                        "{kind:?}"
+                    );
+                }
+                _ => {
+                    assert_eq!(
+                        request.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()),
+                        Some("Bearer secret-token"),
+                        "{kind:?}"
+                    );
+                }
+            }
+            if kind == FetchProviderKind::Jina {
+                assert_eq!(
+                    request.headers().get(header::ACCEPT).and_then(|v| v.to_str().ok()),
+                    Some("application/json")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unifuncs_error_with_markdown_and_json_without_markdown_fallbacks() {
+        let (url, title, md) = parse_ok(
+            FetchProviderKind::Unifuncs,
+            "application/json",
+            json!({"error": "warning only", "markdown": " recovered "}),
+        );
+        assert_eq!(url, "https://requested.example/page");
+        assert_eq!(title, None);
+        assert_eq!(md, "recovered");
+
+        let (url, _, md) = parse_ok(
+            FetchProviderKind::Unifuncs,
+            "application/json",
+            json!({"foo": "bar"}),
+        );
+        assert_eq!(url, "https://requested.example/page");
+        assert_eq!(md, "{\"foo\":\"bar\"}");
+    }
+}

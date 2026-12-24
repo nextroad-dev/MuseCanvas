@@ -662,3 +662,151 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod coverage_gaps {
+    use super::*;
+    use crate::contract::InMemoryCredentialStore;
+    use crate::repo;
+    use rusqlite::params;
+    use std::sync::Arc;
+    use tauri::State;
+
+    fn state_ref(state: &AppState) -> State<'_, AppState> {
+        assert_eq!(
+            std::mem::size_of::<State<'_, AppState>>(),
+            std::mem::size_of::<&AppState>()
+        );
+        unsafe { std::mem::transmute::<&AppState, State<'_, AppState>>(state) }
+    }
+
+    #[test]
+    fn all_project_command_wrappers_delegate_to_repository() {
+        let state = AppState::new(
+            repo::test_conn(),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        let created = project_create(
+            state_ref(&state),
+            "包装项目".into(),
+            Some("描述".into()),
+            Some("规则".into()),
+            Some("rocket".into()),
+        )
+        .unwrap();
+        let pid = created.id.clone();
+        assert_eq!(project_list(state_ref(&state), None).unwrap().len(), 1);
+        assert_eq!(project_list(state_ref(&state), Some(true)).unwrap().len(), 1);
+        assert_eq!(project_get(state_ref(&state), pid.clone()).unwrap().project.id, pid);
+
+        assert_eq!(
+            project_update_icon(state_ref(&state), pid.clone(), "star".into())
+                .unwrap()
+                .icon,
+            "star"
+        );
+        assert_eq!(
+            project_rename(state_ref(&state), pid.clone(), "新名字".into())
+                .unwrap()
+                .name,
+            "新名字"
+        );
+        assert_eq!(
+            project_update_description(state_ref(&state), pid.clone(), "新描述".into())
+                .unwrap()
+                .description,
+            "新描述"
+        );
+        assert!(project_set_archived(state_ref(&state), pid.clone(), true)
+            .unwrap()
+            .archived);
+        assert!(!project_set_archived(state_ref(&state), pid.clone(), false)
+            .unwrap()
+            .archived);
+        assert_eq!(
+            project_update_style_override(state_ref(&state), pid.clone(), None)
+                .unwrap()
+                .style_override,
+            None
+        );
+        assert!(project_update_instructions(
+            state_ref(&state),
+            pid.clone(),
+            "v2".into(),
+        )
+        .unwrap()
+        .revision
+            == 2);
+        assert_eq!(
+            project_list_instruction_revisions(state_ref(&state), pid.clone())
+                .unwrap()
+                .len(),
+            2
+        );
+        let conv = {
+            let conn = state.db.lock().unwrap();
+            repo::conversation::create(&conn, "c").unwrap()
+        };
+        assert_eq!(
+            project_move_conversation(
+                state_ref(&state),
+                conv.id.clone(),
+                Some(pid.clone()),
+            )
+            .unwrap()
+            .project_id
+            .as_deref(),
+            Some(pid.as_str())
+        );
+
+        let asset_id = repo::new_id();
+        {
+            let conn = state.db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO assets (id, sha256, original_name, kind, mime, size_bytes, relative_path, parse_status, ref_count, confirmed, created_at, updated_at)
+                 VALUES (?1, 'sha-project-cov', 'a.csv', 'csv', 'text/csv', 10, 'assets/a.csv', 'parsed', 0, 1, 1, 1)",
+                params![asset_id],
+            )
+            .unwrap();
+        }
+        let binding = project_attach_asset(
+            state_ref(&state),
+            pid.clone(),
+            asset_id.clone(),
+            Some("资产".into()),
+            None,
+            Some(true),
+        )
+        .unwrap();
+        assert!(binding.selected_for_context);
+        assert_eq!(
+            project_list_assets(state_ref(&state), pid.clone())
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            project_set_asset_selected(
+                state_ref(&state),
+                pid.clone(),
+                asset_id.clone(),
+                false,
+                None,
+            )
+            .unwrap()
+            .selected_for_context
+                == false
+        );
+        let _ = project_detach_asset(state_ref(&state), pid.clone(), asset_id).unwrap();
+
+        assert_eq!(
+            project_delete_impact(state_ref(&state), pid.clone())
+                .unwrap()
+                .conversation_count,
+            1
+        );
+        let deleted = project_delete(state_ref(&state), pid.clone()).unwrap();
+        assert_eq!(deleted.deleted_project_id, pid);
+        assert!(project_list(state_ref(&state), None).unwrap().is_empty());
+    }
+}

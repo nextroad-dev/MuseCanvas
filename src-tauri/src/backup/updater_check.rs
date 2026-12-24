@@ -144,3 +144,105 @@ pub fn decode_public_key_base64(raw: &str) -> AppResult<Vec<u8>> {
     }
     Ok(bytes)
 }
+
+#[cfg(test)]
+mod coverage_gaps {
+    use super::*;
+
+    #[test]
+    fn semver_url_key_and_signature_validation_errors() {
+        assert!(parse_semver("").unwrap_err().message.contains("invalid major"));
+        assert!(parse_semver("1").unwrap_err().message.contains("invalid version"));
+        assert!(parse_semver("1.x").unwrap_err().message.contains("invalid minor"));
+        assert!(parse_semver("1.2").unwrap_err().message.contains("invalid version"));
+        assert!(parse_semver("1.2.x").unwrap_err().message.contains("invalid patch"));
+        assert!(parse_semver("1.2.3.4")
+            .unwrap_err()
+            .message
+            .contains("extra segments"));
+        assert_eq!(
+            parse_semver(" v1.2.3-beta ").unwrap(),
+            SimpleSemver { major: 1, minor: 2, patch: 3 }
+        );
+
+        assert!(validate_update_url("not a url").unwrap_err().message.contains("invalid"));
+        assert!(validate_update_url("http://example.com/a")
+            .unwrap_err()
+            .message
+            .contains("HTTPS"));
+        assert!(validate_update_url("https://user:pass@example.com/a")
+            .unwrap_err()
+            .message
+            .contains("credentials"));
+        validate_update_url("https://example.com/update").unwrap();
+
+        assert!(decode_public_key_base64("!!!").unwrap_err().message.contains("base64"));
+        assert!(decode_public_key_base64("AAAA").unwrap_err().message.contains("32 bytes"));
+        let key = [7u8; 32];
+        assert_eq!(decode_public_key_base64(&STANDARD.encode(key)).unwrap(), key);
+
+        let bytes = b"artifact";
+        let sha = sha256_bytes(bytes);
+        let base_desc = UpdateArtifactDescriptor {
+            version: "2.0.0".into(),
+            platform: "linux-x86_64".into(),
+            url: "https://example.com/app.bin".into(),
+            sha256: sha.clone(),
+            signature_base64: STANDARD.encode([0u8; 64]),
+        };
+        assert!(verify_update_package("1.0.0", &base_desc, bytes, &[1u8; 31])
+            .unwrap_err()
+            .message
+            .contains("32 bytes"));
+        assert!(verify_update_package("bad", &base_desc, bytes, &key).is_err());
+        let mut d = base_desc.clone();
+        d.version = "1.0.0".into();
+        assert!(verify_update_package("1.0.0", &d, bytes, &key)
+            .unwrap_err()
+            .message
+            .contains("downgrade"));
+        let mut d = base_desc.clone();
+        d.platform = "  ".into();
+        assert!(verify_update_package("1.0.0", &d, bytes, &key)
+            .unwrap_err()
+            .message
+            .contains("platform"));
+        let mut d = base_desc.clone();
+        d.url = "http://example.com/app.bin".into();
+        assert!(verify_update_package("1.0.0", &d, bytes, &key).is_err());
+        let mut d = base_desc.clone();
+        d.sha256 = "zz".into();
+        assert!(verify_update_package("1.0.0", &d, bytes, &key)
+            .unwrap_err()
+            .message
+            .contains("SHA-256 is invalid"));
+        let mut d = base_desc.clone();
+        d.sha256 = sha256_bytes(b"other");
+        assert!(verify_update_package("1.0.0", &d, bytes, &key)
+            .unwrap_err()
+            .message
+            .contains("mismatch"));
+        let mut d = base_desc.clone();
+        d.signature_base64 = "  ".into();
+        assert!(verify_update_package("1.0.0", &d, bytes, &key)
+            .unwrap_err()
+            .message
+            .contains("missing"));
+        let mut d = base_desc.clone();
+        d.signature_base64 = "!!!".into();
+        assert!(verify_update_package("1.0.0", &d, bytes, &key)
+            .unwrap_err()
+            .message
+            .contains("base64"));
+        let mut d = base_desc.clone();
+        d.signature_base64 = STANDARD.encode([0u8; 10]);
+        assert!(verify_update_package("1.0.0", &d, bytes, &key)
+            .unwrap_err()
+            .message
+            .contains("64 bytes"));
+        assert!(verify_update_package("1.0.0", &base_desc, bytes, &key)
+            .unwrap_err()
+            .message
+            .contains("signature verification failed"));
+    }
+}

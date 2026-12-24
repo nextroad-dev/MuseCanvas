@@ -2039,4 +2039,53 @@ mod tests {
             &Url::parse("https://example.com/short").unwrap()
         ));
     }
+
+    struct BrowserOfflineReset;
+    impl Drop for BrowserOfflineReset {
+        fn drop(&mut self) {
+            crate::runtime::set_strict_offline_active(false);
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_offline_blocks_browse_and_fallback_and_short_cursor_is_valid() {
+        assert!(matches!(
+            parse_args(json!({
+                "url": "https://example.com/page",
+                "cursor": "abc123:2"
+            }))
+            .unwrap(),
+            ParsedBrowseTarget::Url { cursor: Some(ref c), .. } if c == "abc123:2"
+        ));
+
+        let _guard = BrowserOfflineReset;
+        crate::runtime::set_strict_offline_active(true);
+        let backend = MockBrowserBackend::new(vec![]);
+        let err = execute_web_browse(
+            &backend,
+            json!({"url": "https://example.com/page"}),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Network);
+        assert!(err.message.contains("严格离线模式已开启"));
+        assert!(backend.recorded_requests().is_empty());
+
+        let err = execute_web_browse_fallback(
+            &backend,
+            &WebFetchArgs {
+                url: "https://example.com/page".into(),
+                cursor: None,
+                max_chars: None,
+                extract_depth: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Network);
+        assert!(err.message.contains("严格离线模式已开启"));
+        assert!(backend.recorded_requests().is_empty());
+    }
 }

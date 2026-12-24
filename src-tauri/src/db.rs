@@ -4,12 +4,19 @@
 //! applied in order. `PRAGMA user_version` records the last applied migration.
 
 use rusqlite::Connection;
+use std::fs;
 use std::path::Path;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error("database schema v{found} is newer than supported v{supported}; use a compatible app version")]
+    NewerSchema { found: i64, supported: i64 },
+    #[error("interrupted restore recovery failed: {0}")]
+    Recovery(String),
 }
 
 const MIGRATIONS: &[&str] = &[
@@ -43,13 +50,49 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0028_agent_and_evidence_d01_d05.sql"),
     include_str!("../migrations/0029_new_artifacts_e01_e06.sql"),
     include_str!("../migrations/0030_project_platform_and_sync_f01_f08.sql"),
+    include_str!("../migrations/0031_webapp_artifact.sql"),
 ];
 
 pub fn open(path: &Path) -> Result<Connection, DbError> {
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) {
+        crate::backup::rollback::recover_interrupted_restore(parent, name)
+            .map_err(|e| DbError::Recovery(e.message))?;
+    }
+    open_without_recovery(path)
+}
+
+/// Restore already owns the persisted recovery journal until all resources and
+/// the reopened database have been checked. Normal callers must use `open`.
+pub(crate) fn open_without_recovery(path: &Path) -> Result<Connection, DbError> {
     let mut conn = Connection::open(path)?;
+    let current = schema_version(&conn)?;
+    check_supported_schema(current)?;
+    if current > 0 && current < latest_schema_version() && path.is_file() {
+        capture_pre_upgrade_snapshot(&conn, path, current)?;
+    }
     conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
     migrate(&mut conn)?;
     Ok(conn)
+}
+
+fn check_supported_schema(current: i64) -> Result<(), DbError> {
+    if current > latest_schema_version() {
+        return Err(DbError::NewerSchema { found: current, supported: latest_schema_version() });
+    }
+    Ok(())
+}
+
+fn capture_pre_upgrade_snapshot(conn: &Connection, path: &Path, current: i64) -> Result<(), DbError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let directory = parent.join(".upgrade");
+    fs::create_dir_all(&directory)?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let snapshot = directory.join(format!("{name}.v{current}-{}.db", uuid::Uuid::now_v7()));
+    conn.execute("VACUUM INTO ?1", [snapshot.to_string_lossy().as_ref()])?;
+    fs::OpenOptions::new().write(true).open(&snapshot)?.sync_all()?;
+    #[cfg(unix)]
+    fs::File::open(&directory)?.sync_all()?;
+    Ok(())
 }
 
 pub fn schema_version(conn: &Connection) -> Result<i64, DbError> {
@@ -61,7 +104,9 @@ pub fn latest_schema_version() -> i64 {
 }
 
 fn migrate(conn: &mut Connection) -> Result<(), DbError> {
-    let current = schema_version(conn)? as usize;
+    let current = schema_version(conn)?;
+    check_supported_schema(current)?;
+    let current = current as usize;
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(current) {
         let toggle_fk = sql.contains("-- requires-foreign-keys-off");
         let fk_was_on: i64 = if toggle_fk {
@@ -104,6 +149,73 @@ fn migrate(conn: &mut Connection) -> Result<(), DbError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_rejects_newer_schema_without_mutating_the_database() {
+        let root = std::env::temp_dir().join(format!("mc-newer-schema-{}", uuid::Uuid::now_v7()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("musecanvas.db");
+        let connection = Connection::open(&path).unwrap();
+        connection.pragma_update(None, "user_version", latest_schema_version() + 1).unwrap();
+        drop(connection);
+        let before = fs::read(&path).unwrap();
+        assert!(matches!(open(&path), Err(DbError::NewerSchema { .. })));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(!root.join(".upgrade").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn upgrade_captures_a_wal_consistent_pre_migration_database() {
+        let root = std::env::temp_dir().join(format!("mc-upgrade-snapshot-{}", uuid::Uuid::now_v7()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("musecanvas.db");
+        let old = Connection::open(&path).unwrap();
+        old.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        for sql in MIGRATIONS.iter().take(30) { old.execute_batch(sql).unwrap(); }
+        old.execute_batch("PRAGMA user_version=30; PRAGMA journal_mode=WAL; INSERT INTO conversations(id,title,created_at,updated_at) VALUES('before-upgrade','preserved',1,1);").unwrap();
+        let upgraded = open(&path).unwrap();
+        assert_eq!(schema_version(&upgraded).unwrap(), latest_schema_version());
+        let snapshots: Vec<_> = fs::read_dir(root.join(".upgrade")).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(snapshots.len(), 1);
+        let snapshot = Connection::open(&snapshots[0]).unwrap();
+        assert_eq!(schema_version(&snapshot).unwrap(), 30);
+        assert_eq!(snapshot.query_row("SELECT title FROM conversations WHERE id='before-upgrade'", [], |r| r.get::<_, String>(0)).unwrap(), "preserved");
+        drop(snapshot); drop(upgraded); drop(old);
+        let reopened = open(&path).unwrap();
+        assert_eq!(fs::read_dir(root.join(".upgrade")).unwrap().count(), 1);
+        drop(reopened);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn migration_0031_webapp_preserves_artifact_versions_and_foreign_keys() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        for sql in MIGRATIONS.iter().take(30) {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.execute_batch("PRAGMA user_version = 30; PRAGMA foreign_keys = ON;
+            INSERT INTO conversations(id,title,created_at,updated_at) VALUES('webapp-c','c',1,1);
+            INSERT INTO artifacts(id,conversation_id,type,title,current_version_id,created_at,updated_at)
+              VALUES('webapp-old','webapp-c','html','old','webapp-v',1,1);
+            INSERT INTO artifact_versions(id,artifact_id,source,content,sha256,created_at)
+              VALUES('webapp-v','webapp-old','user','<p>old</p>','unchanged',1);").unwrap();
+        migrate(&mut conn).unwrap();
+        conn.execute("INSERT INTO artifacts(id,conversation_id,type,title,created_at,updated_at)
+            VALUES('webapp-new','webapp-c','webapp','dist',2,2)", []).unwrap();
+        let content: String = conn.query_row(
+            "SELECT content FROM artifact_versions WHERE id='webapp-v'", [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(content, "<p>old</p>");
+        assert_eq!(conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        let violations = conn.prepare("PRAGMA foreign_key_check").unwrap()
+            .query_map([], |_| Ok(())).unwrap().count();
+        assert_eq!(violations, 0);
+        migrate(&mut conn).unwrap();
+        assert!(conn.execute("INSERT INTO artifacts(id,conversation_id,type,title,created_at,updated_at)
+            VALUES('webapp-bad','webapp-c','arbitrary-executable','bad',2,2)", []).is_err());
+    }
 
     #[test]
     fn migration_smart_memory_preserves_privacy_and_links() {

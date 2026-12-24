@@ -168,7 +168,10 @@ pub fn copy_artifact_to_conversation(
         crate::repo::artifact::read(conn, data_dir, source_artifact_id, source_version_id)?;
     let summary = format!("复制自 v{}", source_doc.version_number);
 
-    let created = crate::repo::artifact::create_with_summary(
+    let created = if source_doc.r#type == crate::contract::ArtifactType::WebApp {
+        crate::repo::artifact::copy_imported_webapp(conn, data_dir, &source_doc.id,
+            &source_doc.version_id, target_conversation_id)?
+    } else { crate::repo::artifact::create_with_summary(
         conn,
         data_dir,
         target_conversation_id,
@@ -182,7 +185,7 @@ pub fn copy_artifact_to_conversation(
         None,
         None,
         None,
-    )?;
+    )? };
 
     let finalize = (|| -> AppResult<()> {
         let tx = conn.unchecked_transaction()?;

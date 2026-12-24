@@ -38,7 +38,7 @@ pub const ARTIFACT_PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-i
 pub const ARTIFACT_STATIC_PRINT_CSP: &str = "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src 'none'; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
 
 /// Strict zero-external-network CSP used for HTML preview while Strict Offline mode is active.
-pub const ARTIFACT_OFFLINE_PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
+pub const ARTIFACT_OFFLINE_PREVIEW_CSP: &str = "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
 
 const MAX_ENTRIES: usize = 64;
 const MAX_HTML_BYTES: usize = 8 * 1024 * 1024;
@@ -48,14 +48,16 @@ const ENTRY_TTL: Duration = Duration::from_secs(30 * 60);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EntryPolicy {
     Preview,
+    NetworkPreview,
     StaticPrint,
 }
 
 impl EntryPolicy {
     fn csp(self, strict_offline: bool) -> &'static str {
         match self {
-            Self::Preview if strict_offline => ARTIFACT_OFFLINE_PREVIEW_CSP,
-            Self::Preview => ARTIFACT_PREVIEW_CSP,
+            Self::Preview => ARTIFACT_OFFLINE_PREVIEW_CSP,
+            Self::NetworkPreview if strict_offline => ARTIFACT_OFFLINE_PREVIEW_CSP,
+            Self::NetworkPreview => ARTIFACT_PREVIEW_CSP,
             Self::StaticPrint => ARTIFACT_STATIC_PRINT_CSP,
         }
     }
@@ -101,6 +103,13 @@ impl Registry {
     }
     pub fn register(&mut self, html: String, now: Instant) -> AppResult<String> {
         self.register_with_policy(html, EntryPolicy::Preview, MAX_HTML_BYTES, now)
+    }
+
+    pub fn register_network(&mut self, html: String, now: Instant) -> AppResult<String> {
+        if self.strict_offline {
+            return Err(AppError::invalid("严格离线模式已开启，无法允许预览联网"));
+        }
+        self.register_with_policy(html, EntryPolicy::NetworkPreview, MAX_HTML_BYTES, now)
     }
 
     pub fn register_pane(
@@ -197,12 +206,12 @@ impl Registry {
         };
         self.prune_expired(now);
         match self.entries.get(&id) {
-            Some(entry) => build_response_with_csp(
-                StatusCode::OK,
-                entry.html.as_bytes().to_vec(),
-                "text/html; charset=utf-8",
-                entry.policy.csp(self.strict_offline),
-            ),
+            Some(entry) => {
+                let body = if entry.policy == EntryPolicy::Preview || (entry.policy == EntryPolicy::NetworkPreview && self.strict_offline) {
+                    crate::export::safe_static::sanitize_html_copy(&entry.html).content.into_bytes()
+                } else { entry.html.as_bytes().to_vec() };
+                build_response_with_csp(StatusCode::OK, body, "text/html; charset=utf-8", entry.policy.csp(self.strict_offline))
+            },
             None => text_response(StatusCode::NOT_FOUND, "not found"),
         }
     }
@@ -239,6 +248,10 @@ fn with_registry<T>(f: impl FnOnce(&mut Registry) -> T) -> AppResult<T> {
 /// Registers a preview document and returns the id used by the preview URL.
 pub fn register(html: String) -> AppResult<String> {
     with_registry(|registry| registry.register(html, Instant::now()))?
+}
+
+pub fn register_network(html: String) -> AppResult<String> {
+    with_registry(|registry| registry.register_network(html, Instant::now()))?
 }
 
 /// Registers an HTML preview document bound to a specific device pane and scoped theme.
@@ -851,7 +864,9 @@ pub fn release(id: &str) {
 /// Switches preview registry into or out of Strict Offline mode.
 /// Enabling strict offline immediately destroys all active online preview entries.
 pub fn set_strict_offline(offline: bool) -> usize {
+    let webapp_removed = crate::webapp::preview::set_strict_offline(offline);
     with_registry(|registry| registry.set_strict_offline(offline)).unwrap_or(0)
+        .saturating_add(webapp_removed)
 }
 
 pub fn is_strict_offline() -> bool {
@@ -860,6 +875,9 @@ pub fn is_strict_offline() -> bool {
 
 /// Builds the protocol response for a preview request.
 pub fn respond(request: &Request<Vec<u8>>) -> Response<Vec<u8>> {
+    if request.uri().path() == "/webapp" || request.uri().path().starts_with("/webapp/") {
+        return crate::webapp::preview::respond(request);
+    }
     match with_registry(|registry| registry.respond(request, Instant::now())) {
         Ok(response) => response,
         Err(_) => text_response(StatusCode::INTERNAL_SERVER_ERROR, "preview unavailable"),
@@ -937,9 +955,9 @@ mod tests {
         );
 
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.body(), html.as_bytes());
+        assert_eq!(response.body(), crate::export::safe_static::sanitize_html_copy(&html).content.as_bytes());
         assert_eq!(header_value(&response, "content-type"), "text/html; charset=utf-8");
-        assert_eq!(header_value(&response, "content-security-policy"), ARTIFACT_PREVIEW_CSP);
+        assert_eq!(header_value(&response, "content-security-policy"), ARTIFACT_OFFLINE_PREVIEW_CSP);
         assert_eq!(header_value(&response, "x-content-type-options"), "nosniff");
         assert_eq!(header_value(&response, "referrer-policy"), "no-referrer");
         assert_eq!(header_value(&response, "cache-control"), "no-store");
@@ -1128,10 +1146,10 @@ mod tests {
             &preview_url(&id),
         ));
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.body(), b"<p>global preview</p>");
+        assert_eq!(response.body(), crate::export::safe_static::sanitize_html_copy("<p>global preview</p>").content.as_bytes());
         assert_eq!(
             header_value(&response, "content-security-policy"),
-            ARTIFACT_PREVIEW_CSP
+            ARTIFACT_OFFLINE_PREVIEW_CSP
         );
         release(&id);
         let gone = respond(&request(Method::GET, &preview_url(&id)));
@@ -1186,7 +1204,7 @@ mod a04 {
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
             resp.headers().get("content-security-policy").unwrap().to_str().unwrap(),
-            ARTIFACT_PREVIEW_CSP
+            ARTIFACT_OFFLINE_PREVIEW_CSP
         );
     }
 
@@ -1473,5 +1491,298 @@ mod q02r4_c04_quoted_gt {
         assert!(!nonce.trim().is_empty());
         assert!(verify_overlay_message_nonce(&nonce));
         assert!(!verify_overlay_message_nonce(&nonce));
+    }
+}
+#[cfg(test)]
+mod coverage_extra {
+    use super::*;
+    use crate::contract::ArtifactPreviewViewport;
+
+    fn request(method: Method, uri: &str) -> Request<Vec<u8>> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(Vec::new())
+            .expect("request builds")
+    }
+
+    fn viewport() -> ArtifactPreviewViewport {
+        ArtifactPreviewViewport {
+            pane_id: "pane".into(),
+            width: 800,
+            height: 600,
+            rotated: false,
+            theme: "light".into(),
+        }
+    }
+
+    #[test]
+    fn registry_viewport_and_pane_registration_paths() {
+        let mut registry = Registry::default();
+        let now = Instant::now();
+        let pane = registry
+            .register_pane("<p>pane</p>".into(), viewport(), now)
+            .unwrap();
+        assert_eq!(
+            registry.viewport_of(&pane.id, now).as_ref().map(|v| v.pane_id.as_str()),
+            Some("pane")
+        );
+        assert!(registry.viewport_of("missing", now).is_none());
+
+        let public = register_pane("<p>public pane</p>".into(), viewport()).unwrap();
+        assert!(public.url.ends_with(&public.id));
+        assert_eq!(public.viewport.pane_id, "pane");
+        release(&public.id);
+        assert_eq!(respond(&request(Method::GET, &preview_url(&public.id))).status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn measure_layout_selector_fallback_and_invalid_css_units() {
+        let fallback = measure_html_layout("width:500px", 400, 300, 1000);
+        assert_eq!(fallback.overflow_rects.len(), 1);
+        assert_eq!(fallback.overflow_rects[0].selector, "element@0");
+        assert_eq!(fallback.overflow_rects[0].overflow_px, 100.0);
+
+        let invalid = measure_html_layout(
+            "width:abcpx height:abcpx width:500em height:500em height:1000000px",
+            400,
+            300,
+            1000,
+        );
+        assert!(invalid.overflow_rects.is_empty());
+        assert_eq!(invalid.full_height, 100_000);
+        assert_eq!(invalid.tile_count, 100);
+    }
+
+    #[test]
+    fn overlay_nonce_registry_clears_when_large() {
+        let first = issue_overlay_nonce();
+        for _ in 0..260 {
+            let nonce = issue_overlay_nonce();
+            assert!(!nonce.is_empty());
+        }
+        assert!(!verify_overlay_message_nonce(&first));
+        let fresh = issue_overlay_nonce();
+        assert!(verify_overlay_message_nonce(&fresh));
+        assert!(!verify_overlay_message_nonce(&fresh));
+    }
+
+    #[test]
+    fn inspect_tree_handles_style_script_unclosed_and_declaration_edges() {
+        let unclosed = inspect_isolated_source_tree("<p>unclosed", false);
+        assert_eq!(unclosed.len(), 1);
+        assert_eq!(unclosed[0].tag, "p");
+        assert_eq!(unclosed[0].source_range.end, 3);
+
+        let with_style = inspect_isolated_source_tree("<style>.a{}</style><p id=x>ok</p>", false);
+        assert!(with_style.iter().all(|n| n.tag != "style"));
+        let p = with_style.iter().find(|n| n.tag == "p").unwrap();
+        assert_eq!(p.id_attr.as_deref(), Some("x"));
+
+        let self_closing_style = inspect_isolated_source_tree("<style/><p>ok</p>", false);
+        assert_eq!(self_closing_style.len(), 1);
+        assert_eq!(self_closing_style[0].tag, "p");
+
+        let with_comment = inspect_isolated_source_tree("<div><!-- x --><p>hi</p></div>", false);
+        assert_eq!(with_comment.len(), 2);
+        assert!(with_comment.iter().any(|n| n.tag == "div"));
+        assert!(with_comment.iter().any(|n| n.tag == "p"));
+
+        let open_comment = inspect_isolated_source_tree("<div><!-- never", false);
+        assert_eq!(open_comment.len(), 1);
+        assert_eq!(open_comment[0].source_range.end, 5);
+
+        let declaration = inspect_isolated_source_tree("<div><!DOCTYPE html><p>x</p></div>", false);
+        assert!(declaration.iter().any(|n| n.tag == "p"));
+        let bad_declaration = inspect_isolated_source_tree("<div><!oops", false);
+        assert_eq!(bad_declaration.len(), 1);
+        let malformed = inspect_isolated_source_tree("<div><span", false);
+        assert_eq!(malformed.len(), 1);
+        let malformed_close = inspect_isolated_source_tree("<div></div", false);
+        assert_eq!(malformed_close.len(), 1);
+
+        assert!(find_tag_close("no-close", 0).is_none());
+        assert!(find_tag_close("<p title='x", 0).is_none());
+        assert!(find_matching_close_tag("abc", "p", 0).is_none());
+    }
+
+    #[test]
+    fn attr_name_and_event_handler_parser_edges() {
+        assert!(!is_safe_attr_name(""));
+        assert!(!is_safe_attr_name(&"a".repeat(65)));
+        assert!(!is_safe_attr_name("1abc"));
+        assert!(!is_safe_attr_name("a b"));
+        assert!(!is_safe_attr_name("onclick"));
+        assert!(!is_safe_attr_name("href"));
+        assert!(!is_safe_attr_name("data"));
+        assert!(!is_safe_attr_name("codebase"));
+        assert!(is_safe_attr_name("class"));
+        assert!(is_safe_attr_name("aria-label"));
+
+        assert!(!tag_header_has_event_handler("plain"));
+        assert!(!tag_header_has_event_handler("<p class='x' id=\"y\">"));
+        assert!(tag_header_has_event_handler("<p onclick=\"x\">"));
+        assert!(!tag_header_has_event_handler("<p on>"));
+        assert!(!tag_header_has_event_handler("<p / disabled>"));
+        assert!(!tag_header_has_event_handler("<p =bad>"));
+        assert!(!tag_header_has_event_handler("<p data-x=unquoted>"));
+        assert!(!tag_header_has_event_handler("<p data-x = 'q'>"));
+        assert!(tag_header_has_event_handler("<p title=a onclick=b>"));
+    }
+
+    #[test]
+    fn upsert_attribute_and_extract_attribute_edges() {
+        assert!(upsert_tag_attribute("<p", "x", "v").is_none());
+
+        let replaced_unquoted = upsert_tag_attribute("<p class=foo>", "class", "bar").unwrap();
+        assert_eq!(replaced_unquoted, "<p class=\"bar\">");
+        let replaced_boolean = upsert_tag_attribute("<p disabled>", "disabled", "true").unwrap();
+        assert_eq!(replaced_boolean, "<p disabled=\"true\">");
+        let spaced = upsert_tag_attribute("<p data-x = 'y'>", "id", "z").unwrap();
+        assert_eq!(spaced, "<p data-x = 'y' id=\"z\">");
+        let replaced_spaced = upsert_tag_attribute("<p class = \"old\">", "class", "new").unwrap();
+        assert_eq!(replaced_spaced, "<p class=\"new\">");
+        let self_closing = upsert_tag_attribute("<br/>", "role", "none").unwrap();
+        assert_eq!(self_closing, "<br role=\"none\"/>");
+
+        assert!(extract_attr("p class=x", "id").is_none());
+        assert_eq!(extract_attr("p id=foo class=bar", "id").as_deref(), Some("foo"));
+        assert_eq!(extract_attr("p id='quoted'", "id").as_deref(), Some("quoted"));
+        assert!(extract_attr("p id=", "id").is_none());
+    }
+
+    #[test]
+    fn isolated_source_edits_cover_validation_and_operation_errors() {
+        let source = "<p id=\"a\">old</p>";
+        let nodes = inspect_isolated_source_tree(source, false);
+        let node = &nodes[0];
+        let range = &node.source_range;
+
+        let empty_range = SourceByteRange { start: 2, end: 2 };
+        assert!(apply_isolated_source_edits(source, false, &empty_range, &node.node_fingerprint, &[]).is_err());
+        let beyond = SourceByteRange { start: 0, end: source.len() + 1 };
+        assert!(apply_isolated_source_edits(source, false, &beyond, &node.node_fingerprint, &[]).is_err());
+        let unicode = "中<p>x</p>";
+        let bad_boundary = SourceByteRange { start: 1, end: unicode.len() };
+        assert!(apply_isolated_source_edits(unicode, false, &bad_boundary, "x", &[]).is_err());
+        assert!(apply_isolated_source_edits(source, false, range, "wrong", &[]).is_err());
+
+        let missing_text = apply_isolated_source_edits(
+            source,
+            false,
+            range,
+            &node.node_fingerprint,
+            &[IsolatedEditOp {
+                op: "setText".into(),
+                text: None,
+                attr_name: None,
+                attr_value: None,
+            }],
+        );
+        assert!(missing_text.unwrap_err().message.contains("需要 text"));
+
+        let self_closing_src = "<img />";
+        let img_nodes = inspect_isolated_source_tree(self_closing_src, false);
+        let unchanged = apply_isolated_source_edits(
+            self_closing_src,
+            false,
+            &img_nodes[0].source_range,
+            &img_nodes[0].node_fingerprint,
+            &[IsolatedEditOp {
+                op: "setText".into(),
+                text: Some("x".into()),
+                attr_name: None,
+                attr_value: None,
+            }],
+        )
+        .unwrap();
+        assert_eq!(unchanged, self_closing_src);
+
+        let missing_attr = apply_isolated_source_edits(
+            source,
+            false,
+            range,
+            &node.node_fingerprint,
+            &[IsolatedEditOp {
+                op: "setAttr".into(),
+                text: None,
+                attr_name: Some("   ".into()),
+                attr_value: Some("x".into()),
+            }],
+        );
+        assert!(missing_attr.unwrap_err().message.contains("需要 attrName"));
+
+        for (attr, value) in [
+            ("title", "javascript:alert(1)"),
+            ("title", "vbscript:msgbox(1)"),
+            ("style", "background:url(http://x)"),
+            ("style", "width:expression(1)"),
+            ("style", "@import 'x'"),
+            ("style", "behavior:url(#x)"),
+        ] {
+            let err = apply_isolated_source_edits(
+                source,
+                false,
+                range,
+                &node.node_fingerprint,
+                &[IsolatedEditOp {
+                    op: "setAttr".into(),
+                    text: None,
+                    attr_name: Some(attr.into()),
+                    attr_value: Some(value.into()),
+                }],
+            )
+            .unwrap_err();
+            assert!(err.message.contains("不安全"), "{attr}={value}");
+        }
+
+        let unsupported = apply_isolated_source_edits(
+            source,
+            false,
+            range,
+            &node.node_fingerprint,
+            &[IsolatedEditOp {
+                op: "delete".into(),
+                text: None,
+                attr_name: None,
+                attr_value: None,
+            }],
+        );
+        assert!(unsupported.unwrap_err().message.contains("不支持的隔离编辑操作"));
+
+        let attr_replaced = apply_isolated_source_edits(
+            source,
+            false,
+            range,
+            &node.node_fingerprint,
+            &[IsolatedEditOp {
+                op: "setAttr".into(),
+                text: None,
+                attr_name: Some("id".into()),
+                attr_value: Some("b".into()),
+            }],
+        )
+        .unwrap();
+        assert!(attr_replaced.contains("id=\"b\""));
+    }
+}
+
+#[cfg(test)]
+mod consent_tests {
+    use super::*;
+    #[test]
+    fn external_network_requires_independent_consent_and_is_revoked_offline() {
+        let mut registry = Registry::default();
+        let now = Instant::now();
+        let local = registry.register("<p>local</p>".into(), now).unwrap();
+        let online = registry.register_network("<p>online</p>".into(), now).unwrap();
+        let req = |id: &str| Request::builder().uri(preview_url(id)).body(Vec::new()).unwrap();
+        assert_eq!(registry.respond(&req(&local), now).headers()["content-security-policy"], ARTIFACT_OFFLINE_PREVIEW_CSP);
+        assert_eq!(registry.respond(&req(&online), now).headers()["content-security-policy"], ARTIFACT_PREVIEW_CSP);
+        registry.set_strict_offline(true);
+        assert_eq!(registry.respond(&req(&online), now).status(), StatusCode::NOT_FOUND);
+        assert!(registry.register_network("<p>blocked</p>".into(), now).is_err());
+        registry.set_strict_offline(false);
+        assert_eq!(registry.respond(&req(&online), now).status(), StatusCode::NOT_FOUND);
     }
 }

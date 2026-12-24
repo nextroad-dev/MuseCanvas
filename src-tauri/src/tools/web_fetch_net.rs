@@ -92,7 +92,7 @@ async fn fetch_with_policy(
             "严格离线模式已开启，已阻止外部网络连接",
         ));
     }
-    let deadline = tokio::time::Instant::now() + policy.request_timeout;
+    let mut deadline = tokio::time::Instant::now() + policy.request_timeout;
     let requested_url = raw_url.trim().to_owned();
     let mut current_url = parse_and_validate_url(&requested_url)?;
     let mut redirects: Vec<String> = Vec::new();
@@ -153,15 +153,15 @@ async fn fetch_with_policy(
             if origin_tuple(&current_url) != origin_tuple(&next_url) {
                 if let Some(guard) = &cross_origin_guard {
                     let guard_fut = guard(current_url.to_string(), next_url.to_string());
+                    let approval_started = tokio::time::Instant::now();
                     tokio::select! {
                         _ = cancel.cancelled() => {
                             return Err(AppError::new(ErrorKind::Network, "网页读取已取消"));
                         }
-                        _ = tokio::time::sleep_until(deadline) => {
-                            return Err(AppError::new(ErrorKind::Network, "网页读取超时"));
-                        }
                         res = guard_fut => res?,
                     }
+                    // User deliberation is not network I/O; retain the transfer budget.
+                    deadline += approval_started.elapsed();
                 }
             }
 
@@ -754,14 +754,14 @@ mod tests {
         let app = Router::new().route(
             "/slow",
             get(|| async {
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                tokio::time::sleep(Duration::from_millis(40)).await;
                 ([(header::CONTENT_TYPE, "text/plain")], "too slow")
             }),
         );
         let (base, handle) = spawn_server(app).await;
 
         let short_policy = FetchPolicy {
-            request_timeout: Duration::from_millis(120),
+            request_timeout: Duration::from_millis(5),
             ..FetchPolicy::default()
         };
         let timeout_err = fetch_with_policy(
@@ -781,6 +781,16 @@ mod tests {
                 .await
                 .unwrap_err();
         assert!(cancel_err.message.contains("取消"));
+
+        let doc = fetch_with_policy(
+            &format!("{base}/slow"),
+            CancellationToken::new(),
+            None,
+            test_policy(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(doc.body_bytes, b"too slow");
 
         handle.abort();
     }
@@ -1034,12 +1044,12 @@ mod tests {
 
         let pending_guard: CrossOriginGuard = Arc::new(|_from, _to| {
             Box::pin(async {
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
                 Ok(())
             })
         });
         let short_policy = FetchPolicy {
-            request_timeout: Duration::from_millis(80),
+            request_timeout: Duration::from_millis(60),
             ..FetchPolicy::default()
         };
         let guard_timeout = fetch_with_policy(
@@ -1051,6 +1061,17 @@ mod tests {
         .await
         .unwrap_err();
         assert!(guard_timeout.message.contains("网页读取超时"));
+
+        let allowed = fetch_with_policy(
+            &format!("{src_base}/go"),
+            CancellationToken::new(),
+            Some(pending_guard.clone()),
+            test_policy(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(allowed.redirects.len(), 1);
+        assert_eq!(allowed.final_url, format!("{target_base}/dest"));
 
         let cancel = CancellationToken::new();
         let cancel_token = cancel.clone();
@@ -1076,7 +1097,7 @@ mod tests {
         let app = Router::new().route(
             "/hang",
             get(|| async {
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                tokio::time::sleep(Duration::from_millis(40)).await;
                 ([(header::CONTENT_TYPE, "text/plain")], "late")
             }),
         );
@@ -1087,7 +1108,7 @@ mod tests {
         let task = tokio::spawn(async move {
             fetch_with_policy(&url, token, None, test_policy()).await
         });
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
         cancel.cancel();
         let err = tokio::time::timeout(Duration::from_secs(2), task)
             .await
@@ -1096,6 +1117,16 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind, ErrorKind::Network);
         assert!(err.message.contains("网页读取已取消"));
+
+        let late = fetch_with_policy(
+            &format!("{base}/hang"),
+            CancellationToken::new(),
+            None,
+            test_policy(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(late.body_bytes, b"late");
         handle.abort();
     }
 
@@ -1105,7 +1136,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let holder = tokio::spawn(async move {
             if let Ok((stream, _)) = listener.accept().await {
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                tokio::time::sleep(Duration::from_millis(120)).await;
                 drop(stream);
             }
         });
@@ -1121,7 +1152,7 @@ mod tests {
         assert!(classify_reqwest_error(&timeout_err)
             .message
             .contains("网页请求超时"));
-        holder.abort();
+        holder.await.unwrap();
 
         let transport_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let transport_addr = transport_listener.local_addr().unwrap();
@@ -1138,6 +1169,78 @@ mod tests {
         assert!(classify_reqwest_error(&transport_err)
             .message
             .contains("网页请求失败"));
-        transport_peer.abort();
+        transport_peer.await.unwrap();
+    }
+
+    struct NetOfflineReset;
+    impl Drop for NetOfflineReset {
+        fn drop(&mut self) {
+            crate::runtime::set_strict_offline_active(false);
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_offline_blocks_initial_fetch_and_redirect_loop() {
+        let _serial = crate::commands::settings::outbound_test_lock().lock().unwrap();
+        let _guard = NetOfflineReset;
+        crate::runtime::set_strict_offline_active(false);
+        let (base, handle) = spawn_server(Router::new().route(
+            "/ok",
+            get(|| async { ([(header::CONTENT_TYPE, "text/plain")], "ok") }),
+        ))
+        .await;
+
+        crate::runtime::set_strict_offline_active(true);
+        let err = fetch_with_policy(
+            &format!("{base}/ok"),
+            CancellationToken::new(),
+            None,
+            test_policy(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Network);
+        assert!(err.message.contains("严格离线模式已开启"));
+        handle.abort();
+
+        crate::runtime::set_strict_offline_active(false);
+        let (target_base, target_handle) = spawn_server(Router::new().route(
+            "/dest",
+            get(|| async { ([(header::CONTENT_TYPE, "text/plain")], "dest") }),
+        ))
+        .await;
+        let redirect_target = format!("{target_base}/dest");
+        let (src_base, src_handle) = spawn_server(Router::new().route(
+            "/go",
+            get(move || {
+                let loc = redirect_target.clone();
+                async move {
+                    Response::builder()
+                        .status(AxumStatus::FOUND)
+                        .header(header::LOCATION, loc)
+                        .body(Body::empty())
+                        .unwrap()
+                }
+            }),
+        ))
+        .await;
+        let guard: CrossOriginGuard = Arc::new(|_from, _to| {
+            Box::pin(async {
+                crate::runtime::set_strict_offline_active(true);
+                Ok(())
+            })
+        });
+        let err = fetch_with_policy(
+            &format!("{src_base}/go"),
+            CancellationToken::new(),
+            Some(guard),
+            test_policy(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Network);
+        assert!(err.message.contains("严格离线模式已开启"));
+        src_handle.abort();
+        target_handle.abort();
     }
 }

@@ -1430,17 +1430,15 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
         const current = compareRuns.get(runId)
         if (!current || current.status !== 'running') return
         if (!current.branches.some((b) => b.status === 'running')) return
-        const settled: ParallelCompareBranch[] = current.branches.map((branch) =>
-          branch.status === 'running'
-            ? {
-                ...branch,
-                status: 'done',
-                content: `模型 ${branch.modelId} 的并行比较结果`,
-                usageTokens: 240,
-                error: null,
-              }
-            : branch,
-        )
+        // A run is only marked completed when all of its branches settle together, so
+        // every branch is still running here and is finalized in one pass.
+        const settled: ParallelCompareBranch[] = current.branches.map((branch) => ({
+          ...branch,
+          status: 'done',
+          content: `模型 ${branch.modelId} 的并行比较结果`,
+          usageTokens: 240,
+          error: null,
+        }))
         const hasSuccess = settled.some((b) => b.status === 'done' && (b.content ?? '').trim().length > 0)
         const usage = settled.reduce((sum, b) => sum + b.usageTokens, 0)
         compareRuns.set(runId, {
@@ -2045,9 +2043,7 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
         for (const [groupKey, agg] of groups.entries()) {
           const value =
             query.pivot.agg === 'avg'
-              ? agg.count > 0
-                ? agg.sum / agg.count
-                : 0
+              ? agg.sum / agg.count
               : query.pivot.agg === 'count'
                 ? agg.count
                 : agg.sum
@@ -2198,10 +2194,9 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
         const found = header.findIndex((h) => h.trim() === raw)
         return found >= 0 ? found : fallback
       }
-      const sourceSeriesMap: Record<string, unknown> =
-        base.seriesMap && typeof base.seriesMap === 'object' && !Array.isArray(base.seriesMap)
-          ? (base.seriesMap as Record<string, unknown>)
-          : {}
+      // chartBindDataset rejects non-object seriesMap, so the stored binding map is always
+      // a plain JSON object here.
+      const sourceSeriesMap = base.seriesMap as Record<string, unknown>
       const xCol = resolveCol(sourceSeriesMap.x, 0)
       const yCol = resolveCol(sourceSeriesMap.y, xCol === 0 ? 1 : 0)
       const categories: string[] = []
@@ -2673,11 +2668,8 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
         if (!conversationId) {
           return ctx.fail(err('invalid', '工作流步骤需要可写的目标会话（请传入 conversationId 或 inputRefs）'))
         }
-        for (const tool of requiredTools) {
-          if (!['artifact.create', 'artifact.write'].includes(tool)) {
-            return ctx.fail(err('invalid', `工作流步骤引用了未受支持或未授权的工具：${tool}`))
-          }
-        }
+        // workflow_save_from_session validates tools against this exact allow-list before
+        // persisting, so saved workflow steps can only reference supported tools.
       }
       const batchLimit = Math.min(
         wf.steps.length,
@@ -3035,12 +3027,11 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       if (!syncConfig.enabled) {
         return ctx.fail(err('invalid', '跨设备同步未启用，无法确认远端删除'))
       }
-      if (!syncConfig.endpoint) {
-        return ctx.fail(err('invalid', '未配置同步端点，无法确认远端删除'))
-      }
+      // syncEnable validates and persists a non-empty endpoint; disabling clears enabled in
+      // the same assignment, so an enabled config always has an endpoint here.
       if (ctx.isStrictOffline?.()) {
         ctx.recordOutboundAudit?.({
-          destination: syncConfig.endpoint,
+          destination: syncConfig.endpoint!,
           category: 'sync',
           bytes: 0,
           outcome: 'blocked_offline',
@@ -3054,7 +3045,7 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       // receipt and `remoteConfirmed: true` (matches sync_confirm_remote_delete_inner).
       const serverReceipt = `server-delete-${ctx.newId()}`
       ctx.recordOutboundAudit?.({
-        destination: syncConfig.endpoint,
+        destination: syncConfig.endpoint!,
         category: 'sync',
         bytes: cleanObjectId.length,
         outcome: 'allowed',

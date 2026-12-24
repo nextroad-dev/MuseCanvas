@@ -368,6 +368,32 @@ describe('providerStatusLabel & NewProviderPanel', () => {
 })
 
 describe('ProviderDetailPanel api-key form and models section', () => {
+  it('requires endpoint confirmation before setting a key on a recovered remote HTTP provider', async () => {
+    const user = userEvent.setup()
+    const current = makeProvider({ id: 'recovered-http', name: 'Recovered', baseUrl: 'http://models.example/v1', hasKey: false })
+    const setKey = mock(async () => ({ ...current, hasKey: true }))
+    patchApi({ providerSetKey: setKey, providerSyncStatus: async () => makeSyncStatus() })
+    await setProviders([current])
+    render(<ProviderDetailPanel provider={current} onAdd={() => {}} />)
+    const address = screen.getByLabelText('服务地址')
+    fireEvent.change(address, { target: { value: 'not a URL' } })
+    expect((screen.getByRole('button', { name: '保存' }) as HTMLButtonElement).disabled).toBe(true)
+    fireEvent.change(address, { target: { value: current.baseUrl } })
+    await user.type(screen.getByLabelText('API Key'), 'recovered-secret')
+    await user.click(screen.getByRole('button', { name: '保存' }))
+    let dialog = await screen.findByRole('alertdialog', { name: '确认模型连接地址？' })
+    expect(dialog.textContent).toContain(current.baseUrl)
+    expect(setKey).not.toHaveBeenCalled()
+    await user.click(within(dialog).getByRole('button', { name: '取消' }))
+    await waitUntil(() => screen.queryByRole('alertdialog') === null)
+    expect((screen.getByLabelText('API Key') as HTMLInputElement).value).toBe('recovered-secret')
+    await user.click(screen.getByRole('button', { name: '保存' }))
+    dialog = await screen.findByRole('alertdialog', { name: '确认模型连接地址？' })
+    await user.click(within(dialog).getByRole('button', { name: '确认连接' }))
+    await waitUntil(() => setKey.mock.calls.length === 1)
+    expect(setKey).toHaveBeenCalledWith(current.id, 'recovered-secret', true)
+  })
+
   it('handles key-only save, field updates, clear-key, delete, and all error branches', async () => {
     const user = userEvent.setup()
     let current = makeProvider({ id: 'p1', name: 'OpenAI', baseUrl: 'https://api.openai.com/v1', hasKey: true })
@@ -433,6 +459,10 @@ describe('ProviderDetailPanel api-key form and models section', () => {
     expect(urlInput.value).toBe('https://custom.example/v1')
     await user.type(screen.getByLabelText('API Key'), 'sk-two')
     await user.click(screen.getByRole('button', { name: '保存' }))
+    const endpointDialog = await screen.findByRole('alertdialog', { name: '确认模型连接地址？' })
+    expect(endpointDialog.textContent).toContain('https://custom.example/v1')
+    expect(updateCalls).toHaveLength(0)
+    await user.click(within(endpointDialog).getByRole('button', { name: '确认连接' }))
     await waitUntil(() => updateCalls.length === 1)
     expect(updateCalls[0]).toEqual({
       id: 'p1',

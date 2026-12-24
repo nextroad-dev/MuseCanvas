@@ -24,7 +24,8 @@ import { SettingsModal } from '@/features/settings/settings-modal'
 import { Sidebar, type SidebarView } from '@/features/sidebar/sidebar'
 import { SourcePanel } from '@/features/sources/source-panel'
 import { initAppearance } from '@/lib/appearance'
-import { installDesktopGuards, isTauriDesktop } from '@/lib/desktop'
+import { requestEditorLeave } from '@/lib/editor-leave-guard'
+import { installDesktopGuards, isTauriDesktop, normalizeShortcutChord } from '@/lib/desktop'
 import { api } from '@/lib/backend'
 import { escapeLayerTransition } from '@/lib/escape-layers'
 import { SPRING_PANEL, TRANSITION_EXIT, viewFadeVariants } from '@/lib/motion'
@@ -158,7 +159,10 @@ export function App() {
   const lastArtifactEvent = useStore((s) => s.lastArtifactEvent)
   const lastTimelineReset = useStore((s) => s.lastTimelineReset)
   const [initialSidebarUi] = useState<SidebarUiState>(loadSidebarUi)
-  const [sidebarView, setSidebarView] = useState<SidebarView>(initialSidebarUi.view)
+  const [sidebarView, setSidebarViewNow] = useState<SidebarView>(initialSidebarUi.view)
+  const setSidebarView = useCallback((view: SidebarView) => {
+    void requestEditorLeave(() => setSidebarViewNow(view))
+  }, [])
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(initialSidebarUi.selectedProjectId)
   const [collapsed, setCollapsed] = useState(initialSidebarUi.collapsed)
   const [expanded, setExpanded] = useState(false)
@@ -268,19 +272,20 @@ export function App() {
   useEffect(() => {
     const effectiveChord = (commandId: string) => {
       const saved = shortcutBindings.find((b) => b.commandId === commandId)
-      return (saved?.chord ?? DEFAULT_COMMAND_CHORDS[commandId] ?? '').toLowerCase()
+      return normalizeShortcutChord(saved?.chord ?? DEFAULT_COMMAND_CHORDS[commandId] ?? '')
     }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return
       const chord = formatKeyEventChord(e)
-      if (chord && chord.toLowerCase() === (effectiveChord('command.palette') || 'mod+k')) {
+      const normalizedChord = chord ? normalizeShortcutChord(chord) : null
+      if (normalizedChord && normalizedChord === (effectiveChord('command.palette') || 'mod+k')) {
         e.preventDefault()
         setCommandPaletteOpen((v) => !v)
         return
       }
-      if (chord) {
+      if (normalizedChord) {
         const matched = Object.keys(DEFAULT_COMMAND_CHORDS).find(
-          (id) => id !== 'command.palette' && effectiveChord(id) === chord.toLowerCase(),
+          (id) => id !== 'command.palette' && effectiveChord(id) === normalizedChord,
         )
         if (matched) {
           // chat.new / sidebar.toggle / settings.open are dispatched by installDesktopGuards
@@ -342,6 +347,7 @@ export function App() {
   const docsByResultRef = useRef<WeakMap<object, ArtifactDocument>>(new WeakMap())
   const pendingJumpRef = useRef<{ conversationId: string; preferredId: string; preferredVersionId: string | null } | null>(null)
   const metaTokenRef = useRef(0)
+  const saveTokenRef = useRef(0)
   const versionsRef = useRef<ArtifactVersion[]>([])
   const pendingAutoOpenRef = useRef(false)
   const currentArtifactRef = useRef<ArtifactDocument | null>(null)
@@ -499,7 +505,7 @@ export function App() {
     }
   }, [])
 
-  const handleNewConversation = useCallback(async () => {
+  const handleNewConversation = useCallback(async () => requestEditorLeave(async () => {
     const op = ++newChatNavOpRef.current
     setSidebarView('chat')
     setExpanded(false)
@@ -507,7 +513,7 @@ export function App() {
     if (op !== newChatNavOpRef.current) return
     setSidebarScrollSeq((n) => n + 1)
     scheduleComposerFocus(op)
-  }, [scheduleComposerFocus])
+  }), [scheduleComposerFocus])
 
   useEffect(() => {
     return installDesktopGuards({
@@ -720,47 +726,53 @@ export function App() {
     if (!activeId || !currentArtifact) {
       throw new Error('当前没有可保存的作品')
     }
+    const targetConversationId = activeId
+    const targetArtifactId = currentArtifact.id
+    let navigationToken = metaTokenRef.current
+    const saveToken = ++saveTokenRef.current
+    const stillCurrent = () => activeIdRef.current === targetConversationId
+      && currentArtifactRef.current?.id === targetArtifactId
+      && metaTokenRef.current === navigationToken && saveTokenRef.current === saveToken
     setActionError(null)
     let updated: ArtifactDocument
     try {
-      updated = await api.artifactUpdate(currentArtifact.id, baseVersionId, content, title, null)
+      updated = await api.artifactUpdate(targetArtifactId, baseVersionId, content, title, null)
     } catch (err) {
       const appErr = toAppError(err)
-      if (appErr.kind === 'invalid' && /版本|冲突|过期|conflict|stale/i.test(appErr.message)) {
+      if (stillCurrent() && appErr.kind === 'invalid' && /版本|冲突|过期|conflict|stale/i.test(appErr.message)) {
         setWindowConflict({
-          conversationId: activeId,
-          artifactId: currentArtifact.id,
-          message: `保存发生并发冲突：${appErr.message}。请重新加载最新版本避免覆盖。`,
+          conversationId: targetConversationId,
+          artifactId: targetArtifactId,
+          message: '保存发生并发冲突：' + appErr.message + '。请重新加载最新版本避免覆盖。',
         })
       }
       throw err
     }
-    setWindowConflict(null)
     try {
-      localStorage.setItem(
-        WINDOW_SYNC_KEY,
-        JSON.stringify({
-          conversationId: activeId,
-          artifactId: updated.id,
-          versionId: updated.versionId,
-          ts: Date.now(),
-        }),
-      )
-    } catch {
-      // ignore storage quota errors
-    }
+      localStorage.setItem(WINDOW_SYNC_KEY, JSON.stringify({
+        conversationId: targetConversationId, artifactId: updated.id, versionId: updated.versionId, ts: Date.now(),
+      }))
+    } catch { /* A committed save remains successful when local notification storage is full. */ }
     docsByResultRef.current.set(updated, updated)
-    const [list, history] = await Promise.all([
-      api.artifactList(activeId),
-      api.artifactHistory(updated.id),
-    ])
-    if (activeIdRef.current === activeId) {
-      setArtifacts(list)
+    if (stillCurrent()) {
+      setWindowConflict(null)
       setCurrentArtifact(updated)
       setDisplayedArtifact(updated)
-      setVersions(history)
       getController().syncDocument(updated, { isLatest: true, startPreview: false })
+      navigationToken = metaTokenRef.current
     }
+    // The write has committed. Metadata refresh is recoverable and must never
+    // turn that successful write into an error or cause a duplicate retry.
+    void Promise.allSettled([
+      api.artifactList(targetConversationId), api.artifactHistory(updated.id),
+    ]).then(([list, history]) => {
+      if (!stillCurrent()) return
+      if (list.status === 'fulfilled') setArtifacts(list.value)
+      if (history.status === 'fulfilled') setVersions(history.value)
+      if (list.status === 'rejected' || history.status === 'rejected') {
+        setActionError('作品已保存，版本列表刷新失败；可重新加载列表。')
+      }
+    })
     return updated
   }
 
@@ -776,7 +788,7 @@ export function App() {
   }
 
   const handleOpenJumpArtifact = useCallback(
-    async (conversationId: string, artifactId: string, versionId: string | null) => {
+    async (conversationId: string, artifactId: string, versionId: string | null) => requestEditorLeave(async () => {
       setSidebarView('chat')
       setArtifactUi((prev) => ({
         panelOpen: { ...prev.panelOpen, [conversationId]: true },
@@ -796,11 +808,11 @@ export function App() {
         preferredId: artifactId,
         preferredVersionId: versionId,
       })
-    },
+    }),
     [loadArtifacts],
   )
 
-  const handleOpenJumpMessage = useCallback(async (conversationId: string, messageId: string) => {
+  const handleOpenJumpMessage = useCallback(async (conversationId: string, messageId: string) => requestEditorLeave(async () => {
     setSidebarView('chat')
     if (activeIdRef.current !== conversationId) {
       selectConversation(conversationId, { skipMessages: true })
@@ -811,7 +823,7 @@ export function App() {
     } else {
       setHighlightMessageId(null)
     }
-  }, [])
+  }), [])
 
   const handleSelectArtifactTarget = useCallback((targetRef: ArtifactEditTargetRef) => {
     setPendingArtifactTarget(targetRef)
@@ -989,9 +1001,6 @@ export function App() {
       }),
     'view.fullscreen': () =>
       setViewMode((cur) => (cur === 'fullscreen' ? (focusMode ? 'focus' : 'normal') : 'fullscreen')),
-    'chat.new': () => void handleNewConversation(),
-    'sidebar.toggle': () => setCollapsed((v) => !v),
-    'settings.open': () => toggleSettings(),
     'window.detachConversation': () => {
       if (!activeId) return
       void api
@@ -1101,7 +1110,6 @@ export function App() {
         {!focusMode && !isDetachedWindow && (
           <Sidebar
             collapsed={collapsed}
-            onToggleCollapse={() => setCollapsed((v) => !v)}
             activeView={sidebarView}
             onChangeView={setSidebarView}
             onNewConversation={() => void handleNewConversation()}

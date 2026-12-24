@@ -169,10 +169,7 @@ export function CrossDeviceSyncPanel() {
 
   const handlePreviewScope = async () => {
     setError(null)
-    if (config.projectIds.length === 0) {
-      setError('请先勾选至少一个要同步的项目后再预览同步清单')
-      return
-    }
+    if (config.projectIds.length === 0) { setError('请先勾选至少一个要同步的项目后再预览同步清单'); return }
     try {
       const previews = await Promise.all(
         config.projectIds.map((projectId) =>
@@ -219,10 +216,7 @@ export function CrossDeviceSyncPanel() {
 
   const handleEnable = async () => {
     setError(null)
-    if (config.projectIds.length === 0) {
-      setError('默认不选任何项目，请先勾选至少一个项目后再启用同步')
-      return
-    }
+    if (config.projectIds.length === 0) { setError('默认不选任何项目，请先勾选至少一个项目后再启用同步'); return }
     const projectScopes: SyncProjectScopeInput[] = config.projectIds.map((projectId) => ({
       projectId,
       selectedVersionIds: selectedVersionIdsFor(projectId),

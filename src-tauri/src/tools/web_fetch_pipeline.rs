@@ -475,6 +475,17 @@ pub async fn execute_resolved_step(
     browser: Option<&dyn BrowserBackend>,
     cancel: CancellationToken,
 ) -> AppResult<WebFetchExecution> {
+    execute_resolved_step_with_redirect_guard(step, args, inner_cursor, browser, cancel, None).await
+}
+
+pub(crate) async fn execute_resolved_step_with_redirect_guard(
+    step: &ResolvedFetchStep,
+    args: &WebFetchArgs,
+    inner_cursor: Option<&str>,
+    browser: Option<&dyn BrowserBackend>,
+    cancel: CancellationToken,
+    redirect_guard: Option<super::web_fetch_net::CrossOriginGuard>,
+) -> AppResult<WebFetchExecution> {
     match &step.executor {
         ResolvedFetchExecutor::LocalHttp => {
             let local_args = WebFetchArgs {
@@ -483,7 +494,11 @@ pub async fn execute_resolved_step(
                 max_chars: args.max_chars,
                 extract_depth: args.extract_depth.clone(),
             };
-            execute_web_fetch_with_cursor_step(local_args, Some(&step.id), cancel, None).await
+            let guard = redirect_guard.unwrap_or_else(|| std::sync::Arc::new(|_, to| Box::pin(async move {
+                let target = url::Url::parse(&to).ok().map(|u| u.origin().ascii_serialization()).unwrap_or_default();
+                Err(AppError::invalid(format!("网页重定向到新的站点 {target}；请确认目标后直接读取该地址")))
+            })));
+            execute_web_fetch_with_cursor_step(local_args, Some(&step.id), cancel, Some(guard)).await
         }
         ResolvedFetchExecutor::LocalBrowser => {
             let Some(backend) = browser else {
@@ -934,6 +949,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_http_production_step_stops_cross_origin_redirect_without_fallback() {
+        use axum::{body::Body, http::{header, Response, StatusCode}, routing::get, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+        let _serial = crate::commands::settings::outbound_test_lock().lock().unwrap();
+        let _guard = ResetOffline;
+        crate::runtime::set_strict_offline_active(false);
+        let db = Arc::new(std::sync::Mutex::new(repo::test_conn()));
+        crate::commands::settings::register_outbound_db(&db);
+        let destination_hits = Arc::new(AtomicUsize::new(0));
+        let hits = destination_hits.clone();
+        let destination = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let destination_origin = format!("http://{}", destination.local_addr().unwrap());
+        let target_app = Router::new().route("/destination", get(move || {
+            hits.fetch_add(1, Ordering::SeqCst);
+            async { "Destination response must never be requested" }
+        }));
+        let target_handle = tokio::spawn(async move { axum::serve(destination, target_app).await.unwrap() });
+        let location = format!("{destination_origin}/destination");
+        let source = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source_origin = format!("http://{}", source.local_addr().unwrap());
+        let source_app = Router::new().route("/redirect", get(move || {
+            let location = location.clone();
+            async move {
+                Response::builder().status(StatusCode::FOUND)
+                    .header(header::LOCATION, location).body(Body::empty()).unwrap()
+            }
+        }));
+        let source_handle = tokio::spawn(async move { axum::serve(source, source_app).await.unwrap() });
+        let cancel = CancellationToken::new();
+        let args = WebFetchArgs {
+            url: format!("{source_origin}/redirect"), cursor: None,
+            max_chars: Some(4_000), extract_depth: None,
+        };
+        let error = execute_resolved_step(
+            &local_http_step("consented-source"), &args, None, None, cancel.clone(),
+        ).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid);
+        assert!(error.message.contains(&destination_origin));
+        assert!(error.message.contains("确认目标"));
+        assert!(!should_continue_pipeline_fallback(&error, &cancel),
+            "a denied origin change must not reach another fetch backend");
+        assert_eq!(destination_hits.load(Ordering::SeqCst), 0);
+        source_handle.abort();
+        target_handle.abort();
+    }
+
+    #[tokio::test]
     async fn remote_pipeline_step_enforces_db_offline_and_audits_allowed_error_cancelled() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let _serial = crate::commands::settings::outbound_test_lock().lock().unwrap();
@@ -1043,5 +1106,736 @@ mod tests {
         assert_eq!(error_row.bytes, 0);
         let cancelled_row = by_outcome("cancelled").unwrap();
         assert_eq!(cancelled_row.bytes, 0);
+    }
+
+    #[test]
+    fn resolve_and_overview_cover_disabled_missing_mismatch_and_unavailable_reasons() {
+        let conn = repo::test_conn();
+        let creds = Arc::new(InMemoryCredentialStore::new());
+
+        let zhipu = repo::provider::create(
+            &conn,
+            &NewProvider {
+                name: "智谱可用".into(),
+                protocol: Protocol::OpenAiChat,
+                base_url: "https://open.bigmodel.cn/api/paas/v4".into(),
+                preset_id: Some("zhipu".into()),
+                api_key: None,
+                auth_mode: None,
+            },
+        )
+        .unwrap();
+        creds.set(&zhipu.id, "zp-key").unwrap();
+        let zhipu_disabled = repo::provider::create(
+            &conn,
+            &NewProvider {
+                name: "智谱停用".into(),
+                protocol: Protocol::OpenAiChat,
+                base_url: "https://open.bigmodel.cn/api/paas/v4".into(),
+                preset_id: Some("zhipu".into()),
+                api_key: None,
+                auth_mode: None,
+            },
+        )
+        .unwrap();
+        creds.set(&zhipu_disabled.id, "zp-disabled-key").unwrap();
+        repo::provider::update(
+            &conn,
+            &zhipu_disabled.id,
+            &crate::contract::ProviderPatch {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let zhipu_nokey = repo::provider::create(
+            &conn,
+            &NewProvider {
+                name: "智谱缺密钥".into(),
+                protocol: Protocol::OpenAiChat,
+                base_url: "https://open.bigmodel.cn/api/paas/v4".into(),
+                preset_id: Some("zhipu".into()),
+                api_key: None,
+                auth_mode: None,
+            },
+        )
+        .unwrap();
+        let openai = repo::provider::create(
+            &conn,
+            &NewProvider {
+                name: "OpenAI 不可复用".into(),
+                protocol: Protocol::OpenAiResponses,
+                base_url: "https://api.openai.com/v1".into(),
+                preset_id: Some("openai".into()),
+                api_key: None,
+                auth_mode: None,
+            },
+        )
+        .unwrap();
+        creds.set(&openai.id, "oa-key").unwrap();
+
+        let tavily = repo::search::create(&conn, SearchProviderKind::Tavily, "Tavily 可用").unwrap();
+        creds.set(&tavily.credential_ref, "tv-key").unwrap();
+        let tavily_nokey =
+            repo::search::create(&conn, SearchProviderKind::Tavily, "Tavily 缺密钥").unwrap();
+        let brave = repo::search::create(&conn, SearchProviderKind::Brave, "Brave 不可复用").unwrap();
+        creds.set(&brave.credential_ref, "br-key").unwrap();
+
+        let firecrawl_nokey = repo::fetch::create(
+            &conn,
+            &FetchProviderCreateInput {
+                kind: FetchProviderKind::Firecrawl,
+                name: "Firecrawl 缺密钥".into(),
+                api_key: None,
+                base_url: None,
+                account_id: None,
+                auth_optional: false,
+                add_to_pipeline: false,
+            },
+        )
+        .unwrap();
+        let jina_optional = repo::fetch::create(
+            &conn,
+            &FetchProviderCreateInput {
+                kind: FetchProviderKind::Jina,
+                name: "Jina 无密钥".into(),
+                api_key: None,
+                base_url: None,
+                account_id: None,
+                auth_optional: true,
+                add_to_pipeline: false,
+            },
+        )
+        .unwrap();
+        let cloudflare = repo::fetch::create(
+            &conn,
+            &FetchProviderCreateInput {
+                kind: FetchProviderKind::Cloudflare,
+                name: "Cloudflare 损坏账号".into(),
+                api_key: None,
+                base_url: None,
+                account_id: Some("valid-account".into()),
+                auth_optional: false,
+                add_to_pipeline: false,
+            },
+        )
+        .unwrap();
+        creds.set(&cloudflare.credential_ref, "cf-key").unwrap();
+        conn.execute(
+            "UPDATE fetch_providers SET account_id = 'bad account!' WHERE id = ?1",
+            [cloudflare.id.as_str()],
+        )
+        .unwrap();
+
+        let cfg = FetchPipelineConfig {
+            paid_fallback_policy: FetchPaidFallbackPolicy::AutoFallback,
+            steps: vec![
+                FetchPipelineStep {
+                    id: "disabled-local-http".into(),
+                    target: FetchStepTarget::LocalHttp,
+                    enabled: false,
+                },
+                FetchPipelineStep {
+                    id: "enabled-local-browser".into(),
+                    target: FetchStepTarget::LocalBrowser,
+                    enabled: true,
+                },
+                FetchPipelineStep {
+                    id: "model-ok".into(),
+                    target: FetchStepTarget::ReusedModelProvider {
+                        provider_id: zhipu.id.clone(),
+                        adapter_kind: FetchProviderKind::Zhipu,
+                    },
+                    enabled: true,
+                },
+                FetchPipelineStep {
+                    id: "model-missing".into(),
+                    target: FetchStepTarget::ReusedModelProvider {
+                        provider_id: "missing-model-provider".into(),
+                        adapter_kind: FetchProviderKind::Zhipu,
+                    },
+                    enabled: true,
+                },
+                FetchPipelineStep {
+                    id: "model-disabled".into(),
+                    target: FetchStepTarget::ReusedModelProvider {
+                        provider_id: zhipu_disabled.id.clone(),
+                        adapter_kind: FetchProviderKind::Zhipu,
+                    },
+                    enabled: true,
+                },
+                FetchPipelineStep {
+                    id: "model-nokey".into(),
+                    target: FetchStepTarget::ReusedModelProvider {
+                        provider_id: zhipu_nokey.id.clone(),
+                        adapter_kind: FetchProviderKind::Zhipu,
+                    },
+                    enabled: true,
+                },
+                FetchPipelineStep {
+                    id: "model-wrong-kind".into(),
+                    target: FetchStepTarget::ReusedModelProvider {
+                        provider_id: openai.id.clone(),
+                        adapter_kind: FetchProviderKind::Zhipu,
+                    },
+                    enabled: true,
+                },
+                FetchPipelineStep {
+                    id: "search-ok".into(),
+                    target: FetchStepTarget::ReusedSearchProvider {
+                        search_provider_id: tavily.id.clone(),
+                        adapter_kind: FetchProviderKind::Tavily,
+                    },
+                    enabled: true,
+                },
+                FetchPipelineStep {
+                    id: "search-missing".into(),
+                    target: FetchStepTarget::ReusedSearchProvider {
+                        search_provider_id: "missing-search-provider".into(),
+                        adapter_kind: FetchProviderKind::Tavily,
+                    },
+                    enabled: true,
+                },
+                FetchPipelineStep {
+                    id: "search-wrong-kind".into(),
+                    target: FetchStepTarget::ReusedSearchProvider {
+                        search_provider_id: brave.id.clone(),
+                        adapter_kind: FetchProviderKind::Tavily,
+                    },
+                    enabled: true,
+                },
+                FetchPipelineStep {
+                    id: "search-nokey".into(),
+                    target: FetchStepTarget::ReusedSearchProvider {
+                        search_provider_id: tavily_nokey.id.clone(),
+                        adapter_kind: FetchProviderKind::Tavily,
+                    },
+                    enabled: true,
+                },
+                FetchPipelineStep {
+                    id: "fetch-missing".into(),
+                    target: FetchStepTarget::FetchProvider {
+                        fetch_provider_id: "missing-fetch-provider".into(),
+                    },
+                    enabled: true,
+                },
+                FetchPipelineStep {
+                    id: "fetch-nokey".into(),
+                    target: FetchStepTarget::FetchProvider {
+                        fetch_provider_id: firecrawl_nokey.id.clone(),
+                    },
+                    enabled: true,
+                },
+                FetchPipelineStep {
+                    id: "fetch-bad-endpoint".into(),
+                    target: FetchStepTarget::FetchProvider {
+                        fetch_provider_id: cloudflare.id.clone(),
+                    },
+                    enabled: true,
+                },
+                FetchPipelineStep {
+                    id: "fetch-optional".into(),
+                    target: FetchStepTarget::FetchProvider {
+                        fetch_provider_id: jina_optional.id.clone(),
+                    },
+                    enabled: true,
+                },
+            ],
+        };
+        repo::fetch::save_pipeline_config(&conn, cfg).unwrap();
+        let resolved = ResolvedFetchPipeline::resolve_from_db(&conn, creds.clone()).unwrap();
+        let ids: Vec<&str> = resolved.steps.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["enabled-local-browser", "model-ok", "search-ok", "fetch-optional"]
+        );
+        assert_eq!(resolved.paid_fallback_policy, FetchPaidFallbackPolicy::AutoFallback);
+        assert_eq!(resolved.steps[0].cost_tier, FetchCostTier::FreeLocal);
+        assert_eq!(resolved.steps[1].cost_tier, FetchCostTier::ReusedQuota);
+        assert_eq!(resolved.steps[2].cost_tier, FetchCostTier::ReusedQuota);
+        assert_eq!(resolved.steps[3].cost_tier, FetchCostTier::FreeRemote);
+
+        let overview = build_fetch_overview(&conn, creds.as_ref()).unwrap();
+        assert_eq!(overview.model_candidates.len(), 3);
+        assert!(overview.model_candidates.iter().all(|c| {
+            c.source_name != "OpenAI 不可复用"
+        }));
+        let disabled = overview
+            .model_candidates
+            .iter()
+            .find(|c| c.source_name == "智谱停用")
+            .unwrap();
+        assert!(!disabled.available);
+        assert_eq!(disabled.unavailable_reason.as_deref(), Some("该模型厂商已停用"));
+        let nokey = overview
+            .model_candidates
+            .iter()
+            .find(|c| c.source_name == "智谱缺密钥")
+            .unwrap();
+        assert_eq!(nokey.unavailable_reason.as_deref(), Some("尚未设置 API Key"));
+        let available = overview
+            .model_candidates
+            .iter()
+            .find(|c| c.source_name == "智谱可用")
+            .unwrap();
+        assert!(available.available);
+        assert_eq!(available.unavailable_reason, None);
+        assert!(available.enabled_in_pipeline);
+
+        assert_eq!(overview.search_candidates.len(), 2);
+        let avail_search = overview
+            .search_candidates
+            .iter()
+            .find(|c| c.source_name == "Tavily 可用")
+            .unwrap();
+        assert!(avail_search.available);
+        assert_eq!(avail_search.unavailable_reason, None);
+        assert!(avail_search.enabled_in_pipeline);
+        let unavailable_search = overview
+            .search_candidates
+            .iter()
+            .find(|c| c.source_name == "Tavily 缺密钥")
+            .unwrap();
+        assert!(!unavailable_search.available);
+        assert_eq!(
+            unavailable_search.unavailable_reason.as_deref(),
+            Some("尚未设置 API Key")
+        );
+        assert_eq!(overview.fetch_providers.len(), 3);
+    }
+
+    #[test]
+    fn cost_labels_confirmations_fallbacks_cursor_edges_and_step_summary() {
+        assert_eq!(cost_tier_label(FetchCostTier::FreeLocal), "免费 · 本地");
+        assert_eq!(cost_tier_label(FetchCostTier::FreeRemote), "免费 · 云端限额");
+        assert_eq!(cost_tier_label(FetchCostTier::ReusedQuota), "复用已有额度");
+        assert_eq!(cost_tier_label(FetchCostTier::PaidApi), "独立付费 API");
+
+        let local = local_http_step("local-http");
+        let browser = local_browser_step("local-browser");
+        let adapter = CountingRemoteAdapter {
+            endpoint: "https://remote.example.test/fetch",
+            markdown: "# T\n\nbody".into(),
+            fail: false,
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        assert_eq!(adapter.kind(), FetchProviderKind::Firecrawl);
+        assert_eq!(adapter.display_name(), "Remote Test");
+        assert_eq!(adapter.endpoint_url(), "https://remote.example.test/fetch");
+        let paid = ResolvedFetchStep {
+            id: "paid".into(),
+            target: FetchStepTarget::FetchProvider {
+                fetch_provider_id: "p".into(),
+            },
+            display_name: "Remote Test".into(),
+            source_label: "检索提供商".into(),
+            cost_tier: FetchCostTier::PaidApi,
+            endpoint_display: "https://remote.example.test/fetch".into(),
+            is_local_endpoint: false,
+            cost_note: String::new(),
+            adapter_kind: Some(FetchProviderKind::Firecrawl),
+            executor: ResolvedFetchExecutor::Remote(Arc::new(adapter)),
+        };
+
+        assert!(step_requires_confirmation(
+            &browser,
+            FetchPaidFallbackPolicy::AskBeforePaid,
+            ToolApprovalPolicy::Ask,
+            true
+        ));
+        assert!(!step_requires_confirmation(
+            &browser,
+            FetchPaidFallbackPolicy::AskBeforePaid,
+            ToolApprovalPolicy::Ask,
+            false
+        ));
+        assert!(!step_requires_confirmation(
+            &paid,
+            FetchPaidFallbackPolicy::LocalOnly,
+            ToolApprovalPolicy::Ask,
+            true
+        ));
+        assert!(!step_requires_confirmation(
+            &paid,
+            FetchPaidFallbackPolicy::AskBeforePaid,
+            ToolApprovalPolicy::Ask,
+            false
+        ));
+        assert!(step_requires_confirmation(
+            &paid,
+            FetchPaidFallbackPolicy::AutoFallback,
+            ToolApprovalPolicy::Ask,
+            true
+        ));
+
+        let cancel = CancellationToken::new();
+        assert!(!should_continue_pipeline_fallback(
+            &AppError::new(ErrorKind::Internal, "internal"),
+            &cancel
+        ));
+        assert!(should_continue_pipeline_fallback(
+            &AppError::new(ErrorKind::Provider, "provider transient"),
+            &cancel
+        ));
+        assert!(!should_continue_pipeline_fallback(
+            &AppError::invalid("分页游标格式无效"),
+            &cancel
+        ));
+        assert!(!should_continue_pipeline_fallback(
+            &AppError::invalid("URL 格式无效"),
+            &cancel
+        ));
+        assert!(!should_continue_pipeline_fallback(
+            &AppError::invalid("不支持的协议"),
+            &cancel
+        ));
+        assert!(should_continue_pipeline_fallback(
+            &AppError::invalid("不支持的网页内容类型 'application/pdf'"),
+            &cancel
+        ));
+        assert!(!should_continue_pipeline_fallback(
+            &AppError::invalid("other invalid"),
+            &cancel
+        ));
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(!should_continue_pipeline_fallback(
+            &AppError::new(ErrorKind::Provider, "provider transient"),
+            &cancelled
+        ));
+
+        assert_eq!(parse_step_cursor(None), (None, None));
+        assert_eq!(parse_step_cursor(Some("   ")), (None, None));
+        assert_eq!(parse_step_cursor(Some("s:|1:2")), (None, Some("s:|1:2")));
+        assert_eq!(parse_step_cursor(Some("s:step|")), (None, Some("s:step|")));
+        assert_eq!(parse_step_cursor(Some("s:nopipe")), (None, Some("s:nopipe")));
+        assert_eq!(encode_step_cursor("", "raw:1"), "raw:1");
+        assert_eq!(encode_step_cursor("step", "s:other|1:2"), "s:other|1:2");
+        let long_step = "s".repeat(130);
+        let raw = "version:1";
+        assert_eq!(encode_step_cursor(&long_step, raw), raw);
+
+        assert!(describe_step_summary(&paid).contains("独立付费 API"));
+        assert!(describe_step_summary(&paid).contains("Firecrawl"));
+        let local_summary = describe_step_summary(&local);
+        assert!(local_summary.contains("本地静态抓取"));
+        assert!(local_summary.contains("免费 · 本地"));
+
+        let conn = repo::test_conn();
+        let creds = Arc::new(InMemoryCredentialStore::new());
+        assert_eq!(
+            target_cost_tier_from_db(&conn, creds.as_ref(), &FetchStepTarget::LocalHttp),
+            FetchCostTier::FreeLocal
+        );
+        assert_eq!(
+            target_cost_tier_from_db(&conn, creds.as_ref(), &FetchStepTarget::LocalBrowser),
+            FetchCostTier::FreeLocal
+        );
+        assert_eq!(
+            target_cost_tier_from_db(
+                &conn,
+                creds.as_ref(),
+                &FetchStepTarget::ReusedModelProvider {
+                    provider_id: "p".into(),
+                    adapter_kind: FetchProviderKind::Zhipu,
+                }
+            ),
+            FetchCostTier::ReusedQuota
+        );
+        assert_eq!(
+            target_cost_tier_from_db(
+                &conn,
+                creds.as_ref(),
+                &FetchStepTarget::ReusedSearchProvider {
+                    search_provider_id: "s".into(),
+                    adapter_kind: FetchProviderKind::Tavily,
+                }
+            ),
+            FetchCostTier::ReusedQuota
+        );
+        assert_eq!(
+            target_cost_tier_from_db(
+                &conn,
+                creds.as_ref(),
+                &FetchStepTarget::FetchProvider {
+                    fetch_provider_id: "missing".into()
+                }
+            ),
+            FetchCostTier::PaidApi
+        );
+        let jina = repo::fetch::create(
+            &conn,
+            &FetchProviderCreateInput {
+                kind: FetchProviderKind::Jina,
+                name: "Jina".into(),
+                api_key: None,
+                base_url: None,
+                account_id: None,
+                auth_optional: true,
+                add_to_pipeline: false,
+            },
+        )
+        .unwrap();
+        let target = FetchStepTarget::FetchProvider {
+            fetch_provider_id: jina.id.clone(),
+        };
+        assert_eq!(
+            target_cost_tier_from_db(&conn, creds.as_ref(), &target),
+            FetchCostTier::FreeRemote
+        );
+        creds.set(&jina.credential_ref, "jina-key").unwrap();
+        assert_eq!(
+            target_cost_tier_from_db(&conn, creds.as_ref(), &target),
+            FetchCostTier::PaidApi
+        );
+        let _ = paid;
+        let _ = browser;
+    }
+
+    struct PipelineBrowser {
+        page: super::super::web_browser::BrowserRenderedPage,
+    }
+
+    #[async_trait::async_trait]
+    impl super::super::web_browser::BrowserBackend for PipelineBrowser {
+        async fn load_page(
+            &self,
+            _request: super::super::web_browser::BrowserLoadRequest,
+            _cancel: CancellationToken,
+        ) -> AppResult<super::super::web_browser::BrowserRenderedPage> {
+            Ok(self.page.clone())
+        }
+    }
+
+    struct EdgeRemoteAdapter {
+        endpoint: &'static str,
+        markdown: String,
+        final_url_override: Option<String>,
+        error: Option<AppError>,
+        cancel_token: Option<CancellationToken>,
+    }
+
+    #[async_trait::async_trait]
+    impl RemoteFetchAdapter for EdgeRemoteAdapter {
+        fn kind(&self) -> FetchProviderKind {
+            FetchProviderKind::Firecrawl
+        }
+
+        fn display_name(&self) -> &str {
+            "Edge Remote"
+        }
+
+        fn endpoint_url(&self) -> &str {
+            self.endpoint
+        }
+
+        async fn fetch_markdown(
+            &self,
+            url: &str,
+            _options: &RemoteFetchOptions,
+            _cancel: CancellationToken,
+        ) -> AppResult<super::super::web_fetch_providers::RemoteFetchedPage> {
+            if let Some(token) = &self.cancel_token {
+                token.cancel();
+            }
+            if let Some(err) = &self.error {
+                return Err(err.clone());
+            }
+            Ok(super::super::web_fetch_providers::RemoteFetchedPage {
+                final_url: self
+                    .final_url_override
+                    .clone()
+                    .unwrap_or_else(|| url.to_owned()),
+                title: Some("Edge Title".into()),
+                markdown: self.markdown.clone(),
+                retrieved_at: 1_700_000_000_000,
+                provider_display_name: "Edge Remote".into(),
+                retrieval_mode: "thirdPartyApi:firecrawl".into(),
+            })
+        }
+    }
+
+    fn remote_step(id: &str, endpoint_display: &str, adapter: EdgeRemoteAdapter) -> ResolvedFetchStep {
+        ResolvedFetchStep {
+            id: id.into(),
+            target: FetchStepTarget::FetchProvider {
+                fetch_provider_id: "edge".into(),
+            },
+            display_name: "Edge Remote".into(),
+            source_label: "检索提供商".into(),
+            cost_tier: FetchCostTier::PaidApi,
+            endpoint_display: endpoint_display.into(),
+            is_local_endpoint: false,
+            cost_note: String::new(),
+            adapter_kind: Some(FetchProviderKind::Firecrawl),
+            executor: ResolvedFetchExecutor::Remote(Arc::new(adapter)),
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_local_browser_step_without_backend_and_wraps_next_cursor() {
+        let args = WebFetchArgs {
+            url: "https://example.com/article".into(),
+            cursor: None,
+            max_chars: Some(200),
+            extract_depth: None,
+        };
+        let browser_step = local_browser_step("browser-step");
+        let err = execute_resolved_step(
+            &browser_step,
+            &args,
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Network);
+        assert!(err.message.contains("未启用本地内部浏览器后端"));
+
+        let first_para = "第一段网页正文内容足够长用于翻页测试，".repeat(5);
+        let second_para = "第二段网页正文内容继续补充以便产生下一页游标，".repeat(5);
+        let html = format!("<html><body><p>{first_para}</p><p>{second_para}</p></body></html>");
+        let backend = PipelineBrowser {
+            page: super::super::web_browser::BrowserRenderedPage {
+                requested_url: "https://example.com/article".into(),
+                final_url: "https://example.com/article".into(),
+                title: "翻页页面".into(),
+                html,
+                inner_text: String::new(),
+                search_hits: Vec::new(),
+                challenge_detected: None,
+                retrieved_at: 1_700_000_000_000,
+            },
+        };
+        let exec = execute_resolved_step(
+            &browser_step,
+            &args,
+            None,
+            Some(&backend),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let cursor = exec.snapshot.next_cursor.expect("page must truncate");
+        assert!(cursor.starts_with("s:browser-step|"));
+        assert!(exec.output.content.contains(&format!("Next Cursor: {cursor}")));
+    }
+
+    #[tokio::test]
+    async fn execute_remote_step_covers_empty_endpoint_offline_error_cancel_and_invalid_final_url() {
+        let _serial = crate::commands::settings::outbound_test_lock().lock().unwrap();
+        let _guard = ResetOffline;
+        crate::runtime::set_strict_offline_active(false);
+        let conn = repo::test_conn();
+        let db = Arc::new(std::sync::Mutex::new(conn));
+        crate::commands::settings::register_outbound_db(&db);
+        let markdown = "# Edge\n\nRemote body content for edge coverage.".to_owned();
+        let args = WebFetchArgs {
+            url: "https://example.com/article".into(),
+            cursor: None,
+            max_chars: Some(4_000),
+            extract_depth: None,
+        };
+
+        let step = remote_step(
+            "edge-empty-endpoint",
+            "https://display.example.test/fetch",
+            EdgeRemoteAdapter {
+                endpoint: "",
+                markdown: markdown.clone(),
+                final_url_override: None,
+                error: None,
+                cancel_token: None,
+            },
+        );
+        let exec = execute_resolved_step(&step, &args, None, None, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(exec.output.content.contains("Remote body content"));
+        {
+            let conn = db.lock().unwrap();
+            let logs = repo::settings::list_outbound_audit(&conn, Some(20)).unwrap();
+            let row = logs
+                .iter()
+                .find(|l| l.request_id.as_deref() == Some("edge-empty-endpoint"))
+                .unwrap();
+            assert_eq!(row.destination, "display.example.test");
+            assert_eq!(row.outcome, "allowed");
+        }
+
+        let offline_step = remote_step(
+            "edge-offline-message",
+            "https://display.example.test/fetch",
+            EdgeRemoteAdapter {
+                endpoint: "https://api.remote.example.test/scrape",
+                markdown: markdown.clone(),
+                final_url_override: None,
+                error: Some(AppError::new(
+                    ErrorKind::Network,
+                    "严格离线模式已开启，已阻止外部网络连接",
+                )),
+                cancel_token: None,
+            },
+        );
+        let err = execute_resolved_step(
+            &offline_step,
+            &args,
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("离线"));
+        {
+            let conn = db.lock().unwrap();
+            let logs = repo::settings::list_outbound_audit(&conn, Some(20)).unwrap();
+            assert!(!logs.iter().any(|l| l.request_id.as_deref() == Some("edge-offline-message")));
+        }
+
+        let token = CancellationToken::new();
+        let cancel_step = remote_step(
+            "edge-cancel-during-fetch",
+            "https://display.example.test/fetch",
+            EdgeRemoteAdapter {
+                endpoint: "https://api.remote.example.test/scrape",
+                markdown: markdown.clone(),
+                final_url_override: None,
+                error: Some(AppError::new(ErrorKind::Network, "网页抓取已取消")),
+                cancel_token: Some(token.clone()),
+            },
+        );
+        let err = execute_resolved_step(&cancel_step, &args, None, None, token)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("取消"));
+        {
+            let conn = db.lock().unwrap();
+            let logs = repo::settings::list_outbound_audit(&conn, Some(20)).unwrap();
+            let row = logs
+                .iter()
+                .find(|l| l.request_id.as_deref() == Some("edge-cancel-during-fetch"))
+                .unwrap();
+            assert_eq!(row.outcome, "cancelled");
+            assert_eq!(row.bytes, 0);
+        }
+
+        let bad_url_step = remote_step(
+            "edge-invalid-final-url",
+            "https://display.example.test/fetch",
+            EdgeRemoteAdapter {
+                endpoint: "",
+                markdown,
+                final_url_override: Some("not a valid url".into()),
+                error: None,
+                cancel_token: None,
+            },
+        );
+        let exec = execute_resolved_step(&bad_url_step, &args, None, None, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(exec.snapshot.final_url, "not a valid url");
+        assert_eq!(exec.snapshot.domain, "not a valid url");
     }
 }

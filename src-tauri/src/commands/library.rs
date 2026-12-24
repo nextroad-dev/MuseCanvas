@@ -443,4 +443,81 @@ mod tests {
             ErrorKind::Internal
         );
     }
+
+    #[tokio::test]
+    async fn tauri_state_wrappers_delegate_to_impls() {
+        use tauri::State;
+
+        fn state_ref<'a>(state: &'a AppState) -> State<'a, AppState> {
+            assert_eq!(
+                std::mem::size_of::<State<'_, AppState>>(),
+                std::mem::size_of::<&AppState>()
+            );
+            unsafe { std::mem::transmute::<&AppState, State<'_, AppState>>(state) }
+        }
+
+        let dir = temp_data_dir("wrappers");
+        let state = state_with_dir(&dir);
+
+        let capability = library_search_capability(state_ref(&state)).unwrap();
+        assert!(!capability.note.is_empty());
+
+        let sid = format!("wrapper-search-{}", repo::new_id());
+        let found = library_search(state_ref(&state), search_query("wrapper", Some(&sid)))
+            .await
+            .unwrap();
+        assert!(!found.cancelled);
+        assert!(!library_search_cancel(sid).unwrap());
+        let cancel_id = format!("wrapper-cancel-{}", repo::new_id());
+        let token = search_cancel_registry().register(&cancel_id);
+        assert!(library_search_cancel(cancel_id.clone()).unwrap());
+        assert!(token.is_cancelled());
+        search_cancel_registry().finish(&cancel_id);
+
+        let rebuilt = library_search_rebuild(state_ref(&state), Some("  ".into()))
+            .await
+            .unwrap();
+        assert_eq!(rebuilt.indexed_artifacts, 0);
+
+        let listed = library_list_artifacts(state_ref(&state), LibraryListQuery::default()).unwrap();
+        assert_eq!(listed.total, 0);
+
+        let conv = {
+            let conn = state.db.lock().unwrap();
+            repo::conversation::create(&conn, "目标会话").unwrap()
+        };
+        let artifact = {
+            let conn = state.db.lock().unwrap();
+            repo::artifact::create(
+                &conn,
+                &dir,
+                &conv.id,
+                ArtifactType::Markdown,
+                "源文档",
+                "# 内容",
+                None,
+                "user",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let target = {
+            let conn = state.db.lock().unwrap();
+            repo::conversation::create(&conn, "复制目标").unwrap()
+        };
+        let copied = library_copy_artifact(
+            state_ref(&state),
+            artifact.id.clone(),
+            None,
+            target.id.clone(),
+        )
+        .unwrap();
+        assert_eq!(copied.artifact.conversation_id, target.id);
+        assert_eq!(copied.copied_from_artifact_id, artifact.id);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

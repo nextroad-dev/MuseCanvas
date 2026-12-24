@@ -341,7 +341,6 @@ export function ChatPane({
   const [toolAvailability, setToolAvailability] = useState<ToolAvailability | null>(null)
   const [thinkingOptionId, setThinkingOptionId] = useState<string | null>(null)
   const [thinkingFallbackNotice, setThinkingFallbackNotice] = useState(false)
-  const [searchPopoverOpen, setSearchPopoverOpen] = useState(false)
   const [toolMenuOpen, setToolMenuOpen] = useState(false)
   const [sendError, setSendError] = useState<string | null>(null)
   const [searchSetupNotice, setSearchSetupNotice] = useState<string | null>(null)
@@ -527,7 +526,7 @@ export function ChatPane({
         setWorkspaceToolNotice(`已基于消息创建分支变体（模型：${nextModelId}），未改动全局手选模型`)
         return res
       } catch (e) {
-        await loadMessages(activeId).catch(() => {})
+        await loadMessages(activeId)
         setWorkspaceToolNotice(e instanceof Error ? e.message : '分支重答失败')
         return null
       } finally {
@@ -556,10 +555,7 @@ export function ChatPane({
       if (sid) await api.ephemeralSessionClose(sid).catch(() => {})
       // A newer ephemeral session was created while teardown was awaiting: leave its state intact.
       if (ephemeralGenRef.current !== teardownGen) return
-      const draftKeyToClear = ephemeralDraftKeyRef.current || `__ephemeral__:${sid ?? 'pending'}`
-      const clearKey = draftKeyToClear.startsWith('__ephemeral__:')
-        ? draftKeyToClear
-        : `__ephemeral__:${sid ?? 'pending'}`
+      const clearKey = ephemeralDraftKeyRef.current || `__ephemeral__:${sid ?? 'pending'}`
       updateDraftText(clearKey, '')
       updateDraftSources(clearKey, [])
       updateDraftTempSearchProvider(clearKey, null)
@@ -950,7 +946,6 @@ export function ChatPane({
 
   // Dismiss transient popovers, preview, and inline-edit state when switching conversations.
   useEffect(() => {
-    setSearchPopoverOpen(false)
     setToolMenuOpen(false)
     setSendError(null)
     setSearchSetupNotice(null)
@@ -1650,7 +1645,7 @@ export function ChatPane({
         }
       } catch (error) {
         setSendError(toAppError(error).message)
-        await refreshResearchCard(runId).catch(() => {})
+        await refreshResearchCard(runId)
       } finally {
         executingRef.current = false
         setExecuting(false)
@@ -1661,7 +1656,8 @@ export function ChatPane({
 
   const onSend = useCallback(async () => {
     const text = draft.text.trim()
-    if (!text || !modelId || streaming || ephemeralStreaming || submittingRef.current) return
+    const hasAttachment = stagedAssets.some((item) => item.status === 'ready' && item.selectedForSend && item.selectedSlice !== null && item.asset !== null)
+    if ((!text && !hasAttachment) || !modelId || streaming || ephemeralStreaming || submittingRef.current) return
     // B07: Ephemeral sessions MUST route exclusively through ephemeralSessionId in memory (zero DB/localStorage writes)
     if (ephemeralMode && ephemeralSessionId) {
       if (
@@ -2046,15 +2042,7 @@ export function ChatPane({
   const handleRequestSubmitEdit = useCallback(
     (message: Message) => {
       if (!activeId || streaming || executing || editingSubmitting || rollingBackId !== null) return
-      if (!modelId) {
-        setEditingError('请先选择可用模型后再重新发送。')
-        return
-      }
       const currentEditingDraft = editingDraftRef.current
-      if (!canSubmitEditedUserMessage(currentEditingDraft, message)) {
-        setEditingError('消息内容不能为空。')
-        return
-      }
       const impact = computeUserMessageTruncationImpact(messagesRef.current, message.id)
       if (impact.needsEditConfirm || hasNewer) {
         setPendingConfirm({
@@ -2221,6 +2209,10 @@ export function ChatPane({
               className="flex h-full flex-col items-center justify-center px-6 pb-12 text-center"
             >
               <h2 className="text-section">有什么可以帮你？</h2>
+              <p className="mt-3 max-w-reading text-sm text-muted-foreground">试着创建第一件作品，生成后可在画布中预览、修改并导出。</p>
+              <button type="button" onClick={() => updateDraftText(draftKey, '请帮我制作一份一周学习计划，生成可编辑的 Markdown 作品。')} className={cn(buttonClass('tonal', 'sm'), 'mt-4')}>
+                制作一周学习计划
+              </button>
             </motion.div>
           ) : (
             <ol ref={messageListRef} className="mx-auto flex max-w-reading flex-col gap-(--space-message-gap) px-6 py-5 select-text">
@@ -2574,30 +2566,6 @@ export function ChatPane({
         </div>
       )}
 
-      <AnimatePresence initial={false}>
-        {searchPopoverOpen && (
-          <motion.div
-            key={`manual-search-${draftKey}`}
-            variants={messageEnterVariants}
-            initial="initial"
-            animate="animate"
-            exit="exit"
-          >
-            <ManualSearchPopover
-              streaming={streaming}
-              searchMode={preferences.webSearchMode}
-              providers={searchProviders}
-              defaultProviderId={preferences.defaultSearchProviderId}
-              tempProviderId={draft.tempSearchProviderId}
-              attachedSources={draft.sources}
-              onChangeTempProvider={(pid) => updateDraftTempSearchProvider(draftKey, pid)}
-              onAttachSources={(sources) => updateDraftSources(draftKey, sources)}
-              onClose={() => setSearchPopoverOpen(false)}
-            />
-          </motion.div>
-        )}
-      </AnimatePresence>
-
       <Composer
         draft={draft.text}
         onDraftChange={(text) => updateDraftText(draftKey, text)}
@@ -2621,10 +2589,6 @@ export function ChatPane({
           setStagedAssets((prev) =>
             prev.map((a) => (a.localId === localId ? { ...a, selectedForSend: nextSend } : a)),
           )
-        }}
-        onCancelStagedAsset={(localId) => {
-          void api.attachmentCancelParse(localId).catch(() => {})
-          setStagedAssets((prev) => prev.map((a) => (a.localId === localId ? { ...a, status: 'cancelled' } : a)))
         }}
         onRemoveStagedAsset={(localId) => setStagedAssets((prev) => prev.filter((a) => a.localId !== localId))}
         tempSearchProvider={draft.tempSearchProviderId ? activeSearchProvider : null}
@@ -2896,10 +2860,8 @@ export function ChatPane({
                             setCaptureNotice('临时会话不支持提交截图附件（不会写入本地磁盘）')
                             return
                           }
-                          const canvas = captureCanvasRef.current
-                          const flattenedPngBase64 = canvas
-                            ? canvas.toDataURL('image/png').split(',')[1] ?? null
-                            : null
+                          const flattenedPngBase64 =
+                            captureCanvasRef.current?.toDataURL('image/png').split(',')[1] ?? null
                           void api
                             .captureCommitAnnotated(
                               {
@@ -2937,7 +2899,11 @@ export function ChatPane({
                                 selectedSlice: null,
                                 selectedForSend: true,
                               }
-                              setStagedAssets((prev) => [...prev.filter((a) => a.localId !== res.attachmentId), attachedItem])
+                              setStagedAssets((prev) => {
+                                const remaining: StagedAttachment[] = []
+                                for (const item of prev) if (item.localId !== res.attachmentId) remaining.push(item)
+                                return [...remaining, attachedItem]
+                              })
                               setStagedCapture(null)
                               setCaptureOverlay(createEmptyCaptureOverlayState())
                               setCaptureNotice(`已打码扁平化并附加到发送队列（仅发送合成图，附件 ${res.attachmentId.slice(0, 8)}）`)
@@ -4952,7 +4918,7 @@ export interface ComposerProps {
   stagedAssets: StagedAttachment[]
   onPreviewStagedAsset: (localId: string) => void
   onToggleStagedAssetSend: (localId: string, send: boolean) => void
-  onCancelStagedAsset: (localId: string) => void
+  onCancelStagedAsset?: (localId: string) => void
   onRemoveStagedAsset: (localId: string) => void
   tempSearchProvider: SearchProviderInfo | null
   onResetTempSearchProvider: () => void
@@ -5000,7 +4966,8 @@ export function Composer({
     ref.current?.focus()
   }, [focusKey])
 
-  const canSend = !disabled && !streaming && !sending && draft.trim().length > 0
+  const hasAttachment = stagedAssets.some((item) => item.status === 'ready' && item.selectedForSend && item.selectedSlice !== null && item.asset !== null)
+  const canSend = !disabled && !streaming && !sending && (draft.trim().length > 0 || hasAttachment)
   const isGenerating = streaming || sending
   const submit = () => {
     if (!canSend) return

@@ -1,4 +1,4 @@
-import { describe, expect, it, mock } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { ExportDialog, type ExportSubmitPayload } from '@/features/artifact/export-dialog'
@@ -12,6 +12,45 @@ import type {
   ArtifactExportResult,
   ArtifactVersion,
 } from '@/lib/contract'
+
+const originalTauriInternals = Object.getOwnPropertyDescriptor(window, '__TAURI_INTERNALS__')
+
+function installExportPreviewInvoke() {
+  Object.defineProperty(window, '__TAURI_INTERNALS__', {
+    value: {
+      invoke: (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === 'artifact_export_preview') {
+          const mode = String(args?.mode ?? 'raw')
+          const pageBreaks = [...new Set(((args?.pageBreaks as number[] | null) ?? []).filter((n) => n > 0))].sort((a, b) => a - b)
+          return Promise.resolve({
+            artifactId: String(args?.artifactId ?? 'art-1'),
+            versionId: String(args?.versionId ?? 'v-1'),
+            mode,
+            pageBreaks,
+            pageCount: pageBreaks.length + 1,
+            manifest: [],
+            digest: `preview-${mode}-digest`,
+            hasInlineScripts: false,
+            missingImages: [],
+            externalLinks: [],
+          })
+        }
+        return Promise.resolve(undefined)
+      },
+      transformCallback: () => 0,
+    },
+    configurable: true,
+    writable: true,
+  })
+}
+
+function restoreTauriInternals() {
+  if (originalTauriInternals) {
+    Object.defineProperty(window, '__TAURI_INTERNALS__', originalTauriInternals)
+  } else {
+    Reflect.deleteProperty(window, '__TAURI_INTERNALS__')
+  }
+}
 
 function makeDoc(overrides: Partial<ArtifactDocument> = {}): ArtifactDocument {
   return {
@@ -315,6 +354,14 @@ describe('VersionCompareModal', () => {
 })
 
 describe('ExportDialog extra branches', () => {
+  beforeEach(() => {
+    installExportPreviewInvoke()
+  })
+
+  afterEach(() => {
+    restoreTauriInternals()
+  })
+
   const baseProps = {
     open: true,
     draftDirty: false,
@@ -323,13 +370,18 @@ describe('ExportDialog extra branches', () => {
     lastResult: null,
   }
 
-  it('renders composition PDF-only dialog and submits pdf payload', async () => {
+  it('renders composition PDF with a portable JSON fallback and submits either format', async () => {
     const user = userEvent.setup()
     const onSubmit = mock(async (_payload: ExportSubmitPayload) => {})
     render(
       <ExportDialog
         {...baseProps}
-        artifact={makeDoc({ type: 'composition', title: '组合', content: '{}', versionNumber: 4 })}
+        artifact={makeDoc({
+          type: 'composition',
+          title: '组合',
+          content: JSON.stringify({ schemaVersion: 1, root: { id: 'page', type: 'Page', children: [] } }),
+          versionNumber: 4,
+        })}
         initialMode={null}
         onSaveDraftFirst={mock(async () => true)}
         onSubmit={onSubmit}
@@ -343,16 +395,53 @@ describe('ExportDialog extra branches', () => {
     expect(within(dialog).queryByRole('radio', { name: /原始文件/ })).toBeNull()
     const pdfRadio = within(dialog).getByRole('radio', { name: /PDF 文档/ }) as HTMLInputElement
     expect(pdfRadio.checked).toBe(true)
+    await within(dialog).findByText(/导出预检/)
     await user.type(within(dialog).getByLabelText('保存位置'), 'C:\\out\\report.pdf')
+    await waitFor(() =>
+      expect((within(dialog).getByRole('button', { name: /确认导出/ }) as HTMLButtonElement).disabled).toBe(false),
+    )
     await user.click(within(dialog).getByRole('button', { name: /确认导出/ }))
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1))
-    expect(onSubmit).toHaveBeenCalledWith({
-      mode: 'pdf',
-      targetPath: 'C:\\out\\report.pdf',
-      allowOverwrite: false,
-      sourcesFormat: 'none',
-      acknowledgeRawUntrusted: false,
-    })
+    expect(onSubmit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        mode: 'pdf',
+        targetPath: 'C:\\out\\report.pdf',
+        allowOverwrite: false,
+        sourcesFormat: 'none',
+        acknowledgeRawUntrusted: false,
+        pageBreaks: [],
+        allowTiledLongScreenshot: false,
+        previewDigest: 'preview-pdf-digest',
+      }),
+    )
+    expect(onSubmit.mock.calls[0][0].pdfHtml).toContain('组合')
+  })
+
+  it('exports composition JSON and keeps keyboard focus inside the dialog before returning to its opener', async () => {
+    const user = userEvent.setup()
+    const onSubmit = mock(async (_payload: ExportSubmitPayload) => {})
+    const opener = document.createElement('button')
+    document.body.append(opener)
+    opener.focus()
+    const props = { ...baseProps, artifact: makeDoc({ type: 'composition', content: JSON.stringify({ schemaVersion: 1, root: { id: 'page', type: 'Page', children: [] } }) }), onSaveDraftFirst: async () => true, onSubmit, onClose: () => {} }
+    const view = render(<ExportDialog {...props} />)
+    await user.click(screen.getByRole('radio', { name: /组合页面 JSON/ }))
+    await user.type(screen.getByLabelText('保存位置'), '/tmp/composition.json')
+    const submit = screen.getByRole('button', { name: '确认导出' })
+    await waitFor(() => expect((submit as HTMLButtonElement).disabled).toBe(false))
+    submit.focus()
+    fireEvent.keyDown(submit, { key: 'Tab' })
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: '关闭导出窗口' }))
+    fireEvent.keyDown(document.activeElement!, { key: 'Tab', shiftKey: true })
+    expect(document.activeElement).toBe(submit)
+    fireEvent.click(submit)
+    await waitFor(() => expect(onSubmit).toHaveBeenCalled())
+    expect(onSubmit.mock.calls[0]?.[0].mode).toBe('raw')
+    expect(onSubmit.mock.calls[0]?.[0].targetPath).toBe('/tmp/composition.json')
+    view.rerender(<ExportDialog {...props} open={false} />)
+    expect(document.activeElement).toBe(opener)
+    view.unmount()
+    opener.remove()
   })
 
   it('shows chart descriptions, safeStatic/raw and PNG options for svg and chart and respects initialMode', async () => {
@@ -390,19 +479,35 @@ describe('ExportDialog extra branches', () => {
     await user.click(rawRadio)
     expect(svgDialog.textContent).toContain('保留原始代码，打开前请确认内容可信。')
     expect(within(svgDialog).getByRole('checkbox', { name: /我了解原始文件未经过滤/ })).toBeTruthy()
+    await waitFor(() =>
+      expect(svgDialog.querySelector('[data-export-digest="preview-raw-digest"]')).not.toBeNull(),
+    )
     const ack = within(svgDialog).getByRole('checkbox', { name: /我了解原始文件未经过滤/ })
     await user.click(ack)
     await user.type(within(svgDialog).getByLabelText('保存位置'), 'C:\\out\\v.svg')
+    await waitFor(() =>
+      expect((within(svgDialog).getByRole('button', { name: /确认导出/ }) as HTMLButtonElement).disabled).toBe(false),
+    )
     await user.click(within(svgDialog).getByRole('button', { name: /确认导出/ }))
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1))
-    expect(onSubmit.mock.calls[0][0]).toMatchObject({ mode: 'raw', acknowledgeRawUntrusted: true })
+    expect(onSubmit.mock.calls[0][0]).toMatchObject({
+      mode: 'raw',
+      acknowledgeRawUntrusted: true,
+      pageBreaks: [],
+      allowTiledLongScreenshot: false,
+      previewDigest: 'preview-raw-digest',
+      pdfHtml: null,
+    })
     svgView.unmount()
 
     // Composition ignores non-pdf initialMode and keeps default pdf
     render(
       <ExportDialog
         {...baseProps}
-        artifact={makeDoc({ type: 'composition', content: '{}' })}
+        artifact={makeDoc({
+          type: 'composition',
+          content: JSON.stringify({ schemaVersion: 1, root: { id: 'page', type: 'Page', children: [] } }),
+        })}
         initialMode="raw"
         onSaveDraftFirst={mock(async () => true)}
         onSubmit={onSubmit}

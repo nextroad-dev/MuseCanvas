@@ -788,9 +788,11 @@ describe('ProjectsView · detail conversations, menu and errors', () => {
     await waitUntil(() => screen.queryByRole('button', { name: '新建会话' }) !== null)
     createSpy.mockRejectedValueOnce(new Error('新建失败'))
     await user.click(screen.getByRole('button', { name: '新建会话' }))
-    await waitUntil(() => screen.queryByText('新建失败') !== null)
+    await waitUntil(() => getState().loadError?.message === '新建失败')
+    await waitUntil(() => screen.queryByText('新建会话失败。') !== null)
     createSpy.mockRejectedValueOnce('bad')
     await user.click(screen.getByRole('button', { name: '新建会话' }))
+    await waitUntil(() => getState().loadError?.message === 'bad')
     await waitUntil(() => screen.queryByText('新建会话失败。') !== null)
 
     // Conversations tab rows and open actions.

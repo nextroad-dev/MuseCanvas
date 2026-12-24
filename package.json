@@ -12,8 +12,10 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "app:dev": "tauri dev --config src-tauri/tauri.dev.conf.json",
-    "app:build": "tauri build",
-    "check:tokens": "bun scripts/check-design-tokens.mjs"
+    "app:build": "bun scripts/build-app.mjs",
+    "app:stage-worker": "bun scripts/stage-pyworker.mjs",
+    "check:tokens": "bun scripts/check-design-tokens.mjs",
+    "verify:frontend": "bun run check:tokens && bun run typecheck && bun test --isolate --coverage --coverage-reporter=text --coverage-reporter=lcov --coverage-dir=coverage && bun scripts/check-frontend-coverage.mjs coverage/lcov.info --min-lines=100 --min-funcs=100 && bun run build"
   },
   "dependencies": {
     "@fontsource-variable/google-sans": "^5.3.5",

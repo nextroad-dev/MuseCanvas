@@ -17,6 +17,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 fn default_true() -> bool {
@@ -93,6 +94,18 @@ struct ProjectTransferBundle {
     context_summaries: Vec<TransferContextSummary>,
     #[serde(default)]
     region_annotations: Vec<TransferRegionAnnotation>,
+    /// Optional for old bundles. References are only meaningful through typed
+    /// webapp version manifests; physical destinations are always hash-derived.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    webapp_blobs: Vec<TransferWebAppBlob>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TransferWebAppBlob {
+    sha256: String,
+    size_bytes: u64,
+    blob_key: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -672,6 +685,11 @@ pub fn export_project_transfer_with_data_dir(
     target_path: &str,
     allow_overwrite: bool,
 ) -> AppResult<ProjectTransferManifest> {
+    if !data_dir.as_os_str().is_empty() {
+        crate::backup::snapshot::validate_export_destination(
+            Path::new(target_path), data_dir, allow_overwrite,
+        )?;
+    }
     let proj: Option<(String, String, String, Option<String>, Option<String>)> = conn
         .query_row(
             "SELECT name, description, icon, current_instruction_revision_id, style_override_json
@@ -720,6 +738,7 @@ pub fn export_project_transfer_with_data_dir(
     let mut referenced_asset_ids: BTreeSet<String> = BTreeSet::new();
     let mut referenced_source_ids: BTreeSet<String> = BTreeSet::new();
     let mut extra_blobs: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut webapp_blobs: BTreeMap<String, TransferWebAppBlob> = BTreeMap::new();
 
     for c in &conversations {
         let mut m_stmt = conn.prepare(
@@ -881,6 +900,21 @@ pub fn export_project_transfer_with_data_dir(
                         let blob_key = format!("blobs/artifact-{}.bin", v.id);
                         extra_blobs.insert(blob_key.clone(), bytes);
                         v.disk_blob_key = Some(blob_key);
+                    }
+                }
+                if a.r#type == "webapp" {
+                    let manifest = transfer_webapp_manifest(&v, &extra_blobs)?;
+                    for reference in crate::webapp::store::referenced_blobs(&manifest)? {
+                        if let Some(previous) = webapp_blobs.get(&reference.sha256) {
+                            if previous.size_bytes != reference.size_bytes { return Err(AppError::invalid("webapp digest has inconsistent historical sizes")); }
+                            continue;
+                        }
+                        let bytes = crate::webapp::store::read_blob_by_hash(data_dir, &reference.sha256, reference.size_bytes)?;
+                        let key = format!("blobs/webapp-{}.bin", reference.sha256);
+                        extra_blobs.insert(key.clone(), bytes);
+                        webapp_blobs.insert(reference.sha256.clone(), TransferWebAppBlob {
+                            sha256: reference.sha256, size_bytes: reference.size_bytes, blob_key: key,
+                        });
                     }
                 }
                 let mut avs_stmt = conn.prepare(
@@ -1483,6 +1517,7 @@ pub fn export_project_transfer_with_data_dir(
         context_items,
         context_summaries,
         region_annotations,
+        webapp_blobs: webapp_blobs.into_values().collect(),
     };
 
     let data_bytes = serde_json::to_vec_pretty(&bundle)?;
@@ -1534,10 +1569,92 @@ pub fn export_project_transfer_with_data_dir(
     Ok(manifest)
 }
 
+fn transfer_webapp_manifest(
+    version: &TransferArtifactVersion,
+    blobs: &BTreeMap<String, Vec<u8>>,
+) -> AppResult<crate::webapp::WebAppManifest> {
+    let content = match (&version.content, &version.disk_blob_key) {
+        (Some(content), None) => content.as_str(),
+        (None, Some(key)) => {
+            let bytes = blobs.get(key).ok_or_else(|| AppError::invalid("迁移包缺少 webapp 版本清单（零写入）"))?;
+            if bytes.len() > crate::webapp::MAX_MANIFEST_BYTES { return Err(AppError::invalid("webapp manifest exceeds size limit")); }
+            std::str::from_utf8(bytes).map_err(|_| AppError::invalid("webapp manifest must be UTF-8"))?
+        }
+        _ => return Err(AppError::invalid("webapp version must have exactly one manifest payload")),
+    };
+    if version.sha256.as_deref() != Some(sha256_bytes(content.as_bytes()).as_str()) {
+        return Err(AppError::invalid("webapp version manifest SHA-256 mismatch（零写入）"));
+    }
+    crate::webapp::parse_manifest(content)
+}
+
+fn validate_webapp_bundle_blobs(bundle: &ProjectTransferBundle, blobs: &BTreeMap<String, Vec<u8>>) -> AppResult<()> {
+    let typed_ids: BTreeSet<&str> = bundle.artifacts.iter().filter(|artifact| artifact.r#type == "webapp")
+        .map(|artifact| artifact.id.as_str()).collect();
+    let mut current_versions = BTreeMap::new();
+    for artifact in &bundle.artifacts {
+        if typed_ids.contains(artifact.id.as_str()) {
+            if artifact.r#type != "webapp" || current_versions.insert(artifact.id.clone(), artifact.current_version_id.clone()).is_some() {
+                return Err(AppError::invalid("webapp bundle has duplicate artifact identities（零写入）"));
+            }
+        }
+    }
+    let mut version_links = BTreeMap::new();
+    let mut expected = BTreeMap::new();
+    for version in &bundle.artifact_versions {
+        if !typed_ids.contains(version.artifact_id.as_str()) { continue; }
+        if version_links.insert(version.id.clone(), crate::webapp::store::VersionLink {
+            artifact_id: version.artifact_id.clone(), parent_id: version.parent_id.clone(),
+            reverted_from_version_id: version.reverted_from_version_id.clone(),
+        }).is_some() {
+            return Err(AppError::invalid("webapp bundle has duplicate version identities（零写入）"));
+        }
+        let manifest = transfer_webapp_manifest(version, blobs)?;
+        for file in &manifest.files {
+            if !file.text { continue; }
+            let key = format!("blobs/webapp-{}.bin", file.sha256);
+            let bytes = blobs.get(&key).ok_or_else(|| AppError::invalid("迁移包缺少 webapp 文本文件（零写入）"))?;
+            std::str::from_utf8(bytes).map_err(|_| AppError::invalid("webapp text file must be UTF-8（零写入）"))?;
+        }
+        for reference in crate::webapp::store::referenced_blobs(&manifest)? {
+            if expected.insert(reference.sha256.clone(), reference.size_bytes).is_some_and(|size| size != reference.size_bytes) {
+                return Err(AppError::invalid("webapp bundle has inconsistent digest sizes"));
+            }
+        }
+    }
+    crate::webapp::store::validate_version_links(&current_versions, &version_links)?;
+    let mut seen = BTreeSet::new();
+    for blob in &bundle.webapp_blobs {
+        let canonical_key = format!("blobs/webapp-{}.bin", blob.sha256);
+        if !seen.insert(&blob.sha256) || blob.blob_key != canonical_key
+            || expected.get(&blob.sha256) != Some(&blob.size_bytes) {
+            return Err(AppError::invalid("webapp bundle has unexpected/duplicate blob metadata（零写入）"));
+        }
+        let bytes = blobs.get(&canonical_key).ok_or_else(|| AppError::invalid("迁移包缺少 webapp blob（零写入）"))?;
+        if bytes.len() as u64 != blob.size_bytes || sha256_bytes(bytes) != blob.sha256 {
+            return Err(AppError::invalid("webapp blob integrity verification failed（零写入）"));
+        }
+    }
+    if seen.len() != expected.len() { return Err(AppError::invalid("迁移包缺少 webapp 文件（零写入）")); }
+    Ok(())
+}
+
+fn validate_transfer_asset_path(relative: &str) -> AppResult<()> {
+    validate_archive_rel_path(relative)?;
+    // A bundle controls asset metadata, not the rest of application storage.
+    // In particular it must not overwrite an immutable webapp blob/manifest (or
+    // the live SQLite file) after those objects have already been verified.
+    if !relative.starts_with("assets/") && !relative.starts_with("attachments/objects/") {
+        return Err(AppError::invalid("迁移资产路径不在私有资产目录内（零写入）"));
+    }
+    Ok(())
+}
+
 fn validate_bundle_blobs(
     bundle: &ProjectTransferBundle,
     blobs: &BTreeMap<String, Vec<u8>>,
 ) -> AppResult<()> {
+    validate_webapp_bundle_blobs(bundle, blobs)?;
     for v in &bundle.artifact_versions {
         if v.content.is_none() && v.disk_blob_key.is_none() {
             return Err(AppError::invalid(format!(
@@ -1574,6 +1691,7 @@ fn validate_bundle_blobs(
         assets_by_id.insert(asset.id.as_str(), asset);
     }
     for asset in &bundle.assets {
+        validate_transfer_asset_path(&asset.relative_path)?;
         let key = asset.blob_key.as_deref().ok_or_else(|| {
             AppError::invalid(format!(
                 "迁移包损坏：资产 {} 缺少二进制数据引用，已拒绝导入（零写入）",
@@ -1746,6 +1864,25 @@ struct PendingTransferFile {
     materialized: bool,
 }
 
+fn transfer_file_parent(path: &Path) -> AppResult<(crate::webapp::store::SafeDir, &str)> {
+    let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let name = path.file_name().and_then(|name| name.to_str())
+        .ok_or_else(|| AppError::invalid("invalid transfer file name"))?;
+    Ok((crate::webapp::store::SafeDir::open(parent, false)?, name))
+}
+
+fn rename_transfer_file(from: &Path, to: &Path) -> AppResult<()> {
+    let (source, name) = transfer_file_parent(from)?;
+    let (target, next) = transfer_file_parent(to)?;
+    source.rename_child_to(name, &target, next)
+}
+
+fn remove_transfer_file(path: &Path) {
+    if let Ok((directory, name)) = transfer_file_parent(path) {
+        directory.remove_file(name);
+    }
+}
+
 /// Two-phase staged file materialization:
 /// 1. Stage all blobs as temp files (tracking any directories created).
 /// 2. Materialize every temp file to its final path before DB commit, keeping backups of overwritten files.
@@ -1770,7 +1907,7 @@ impl PendingTransferFiles {
         let Some(parent) = final_path.parent() else {
             return Ok(());
         };
-        if parent.as_os_str().is_empty() || parent.exists() {
+        if parent.as_os_str().is_empty() {
             return Ok(());
         }
         let mut missing: Vec<PathBuf> = Vec::new();
@@ -1782,8 +1919,9 @@ impl PendingTransferFiles {
                 _ => break,
             }
         }
-        std::fs::create_dir_all(parent)
-            .map_err(|e| AppError::internal(format!("创建迁移目标目录失败：{e}")))?;
+        // Never follow a parent link into a webapp tree (or outside private
+        // storage). Creation also stays anchored to non-link directory handles.
+        crate::webapp::store::SafeDir::open(parent, true)?;
         missing.reverse();
         self.created_dirs.extend(missing);
         Ok(())
@@ -1792,9 +1930,16 @@ impl PendingTransferFiles {
     fn stage(&mut self, final_path: PathBuf, bytes: &[u8]) -> AppResult<()> {
         self.ensure_parent_dirs(&final_path)?;
         let tmp = final_path.with_file_name(format!(".xfer-{}.tmp", repo::new_id()));
-        if let Err(e) = std::fs::write(&tmp, bytes) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(AppError::internal(format!("写入迁移暂存文件失败：{e}")));
+        let (directory, name) = transfer_file_parent(&tmp)?;
+        let staged = (|| -> AppResult<()> {
+            let mut file = directory.create_file(name)?;
+            file.write_all(bytes).and_then(|()| file.sync_all())
+                .map_err(|e| AppError::internal(format!("写入迁移暂存文件失败：{e}")))?;
+            Ok(())
+        })();
+        if let Err(error) = staged {
+            directory.remove_file(name);
+            return Err(error);
         }
         self.files.push(PendingTransferFile {
             tmp,
@@ -1811,21 +1956,27 @@ impl PendingTransferFiles {
                 let backup = self.files[i]
                     .final_path
                     .with_file_name(format!(".xfer-{}.bak", repo::new_id()));
-                if let Err(e) = std::fs::rename(&self.files[i].final_path, &backup) {
+                if let Err(e) = rename_transfer_file(&self.files[i].final_path, &backup) {
                     self.rollback();
                     return Err(AppError::internal(format!(
-                        "提交迁移落盘文件前备份旧文件失败：{e}"
+                        "提交迁移落盘文件前备份旧文件失败：{}", e.message
                     )));
                 }
                 self.files[i].backup = Some(backup);
             }
-            match std::fs::rename(&self.files[i].tmp, &self.files[i].final_path) {
+            match rename_transfer_file(&self.files[i].tmp, &self.files[i].final_path) {
                 Ok(()) => {
                     self.files[i].materialized = true;
+                    let synced = transfer_file_parent(&self.files[i].final_path)
+                        .and_then(|(directory, _)| directory.sync());
+                    if let Err(error) = synced {
+                        self.rollback();
+                        return Err(error);
+                    }
                 }
                 Err(e) => {
                     self.rollback();
-                    return Err(AppError::internal(format!("提交迁移落盘文件失败：{e}")));
+                    return Err(AppError::internal(format!("提交迁移落盘文件失败：{}", e.message)));
                 }
             }
         }
@@ -1835,15 +1986,15 @@ impl PendingTransferFiles {
     fn rollback(&mut self) {
         for file in self.files.iter_mut().rev() {
             if file.materialized {
-                let _ = std::fs::remove_file(&file.final_path);
+                remove_transfer_file(&file.final_path);
                 file.materialized = false;
             }
             if let Some(backup) = file.backup.take() {
                 if backup.exists() {
-                    let _ = std::fs::rename(&backup, &file.final_path);
+                    let _ = rename_transfer_file(&backup, &file.final_path);
                 }
             }
-            let _ = std::fs::remove_file(&file.tmp);
+            remove_transfer_file(&file.tmp);
         }
         for dir in self.created_dirs.iter().rev() {
             let _ = std::fs::remove_dir(dir);
@@ -1855,7 +2006,7 @@ impl PendingTransferFiles {
     fn finalize(mut self) {
         for file in &mut self.files {
             if let Some(backup) = file.backup.take() {
-                let _ = std::fs::remove_file(backup);
+                remove_transfer_file(&backup);
             }
         }
         self.finished = true;
@@ -1878,6 +2029,10 @@ pub fn import_project_transfer_with_data_dir(
     let (manifest, bundle, blobs) = read_and_verify_bundle(archive_path)?;
     // Defensive second validation before any DB transaction or disk staging.
     validate_bundle_blobs(&bundle, &blobs)?;
+
+    if !bundle.webapp_blobs.is_empty() && data_dir.as_os_str().is_empty() {
+        return Err(AppError::invalid("导入 webapp 需要应用管理的数据目录"));
+    }
 
     let mut pending_files = PendingTransferFiles::new();
     let exists: bool = conn.query_row(
@@ -2203,7 +2358,9 @@ pub fn import_project_transfer_with_data_dir(
                 ))
             })?;
             if !data_dir.as_os_str().is_empty() {
-                let rel = format!("artifacts/{new_aid}/{new_vid}.content");
+                // Match the repository's flat immutable-content layout. Local
+                // storage names are generated here, never from bundle IDs.
+                let rel = format!("artifacts/{}.txt", repo::new_id());
                 let abs = data_dir.join(&rel);
                 pending_files.stage(abs, bytes)?;
                 (None, Some(rel))
@@ -2311,6 +2468,7 @@ pub fn import_project_transfer_with_data_dir(
             )
             .optional()?;
         if let Some((eid, existing_rel_path)) = existing_asset {
+            validate_transfer_asset_path(&existing_rel_path)?;
             // Reuse the existing DB row, but still materialize the blob if the target data
             // directory does not yet contain it (e.g. same DB imported with a fresh data dir).
             if let Some(ref key) = asset.blob_key {
@@ -2806,6 +2964,13 @@ pub fn import_project_transfer_with_data_dir(
                 run.updated_at,
             ],
         )?;
+    }
+
+    // Publish immutable webapp objects before DB references. Never overwrite or
+    // remove a shared digest on compensation: failed publication/DB commit can
+    // leave unreferenced bytes, intentionally retained until a future typed GC.
+    for blob in &bundle.webapp_blobs {
+        crate::webapp::store::persist_blob(data_dir, &blob.sha256, &blobs[&blob.blob_key])?;
     }
 
     // Two-phase commit: materialize all files first, then commit DB. If either fails, compensate.
@@ -3717,9 +3882,17 @@ mod tests {
         // Collision import clears duplicate tool idempotency pair to avoid unique-index conflicts.
         assert_eq!(c_req, None);
         let c_rel = c_file_path.unwrap();
-        assert!(c_rel.contains(&new_art));
-        assert!(c_rel.contains(&new_ver2));
+        // Storage filenames are local identities, not embedded bundle IDs. What
+        // matters is that remapped history uses a safe repository-readable path
+        // and is still attached to the remapped artifact/conversation/version.
+        assert_eq!(Path::new(&c_rel).components().count(), 2);
+        assert!(c_rel.starts_with("artifacts/"));
         assert_eq!(std::fs::read(src_dir.join(&c_rel)).unwrap(), fx.disk_bytes);
+        let copied = repo::artifact::read(&conn, &src_dir, &new_art, Some(&new_ver2)).unwrap();
+        assert_eq!(copied.content.as_bytes(), fx.disk_bytes);
+        assert_eq!(copied.id, new_art);
+        assert_eq!(copied.conversation_id, new_conv);
+        assert_eq!(copied.version_id, new_ver2);
 
         let (c_prop_art, c_prop_base, c_prop_result, c_ann_prop): (String, String, Option<String>, Option<String>) = conn
             .query_row(
@@ -4570,5 +4743,1158 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&src_dir);
         let _ = std::fs::remove_dir_all(&dst_dir);
+    }
+
+    fn rezip_project(
+        zip: &Path,
+        dir: &Path,
+        label: &str,
+        mutate: impl FnOnce(&mut Value),
+    ) -> PathBuf {
+        let entries = read_zip_entries(zip);
+        let mut project: Value =
+            serde_json::from_slice(entries.get("project.json").unwrap()).unwrap();
+        mutate(&mut project);
+        let out = dir.join(format!("{label}-{}.museproject.zip", repo::new_id()));
+        write_zip_with_project_json(&out, &entries, &project);
+        out
+    }
+
+    fn conn_with_insert_trigger(table: &str) -> Connection {
+        let conn = repo::test_conn();
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER fail_{table} BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT, 'injected {table} failure'); END;"
+        ))
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn serde_defaults_and_json_remap_helpers_cover_all_branches() {
+        let run: TransferWorkflowRun = serde_json::from_value(serde_json::json!({
+            "runId": "r1", "workflowId": "w1", "createdAt": 1, "updatedAt": 2
+        }))
+        .unwrap();
+        assert_eq!(run.input_refs_json, "[]");
+        assert_eq!(run.param_values_json, "{}");
+        assert_eq!(run.status, "running");
+        assert_eq!(run.completed_step_ids_json, "[]");
+        assert_eq!(run.outputs_json, "{}");
+
+        let research: TransferResearchRun = serde_json::from_value(serde_json::json!({
+            "id": "rr", "conversationId": "c", "mode": "manual", "stage": "draft",
+            "createdAt": 1, "updatedAt": 2
+        }))
+        .unwrap();
+        assert_eq!(research.subquestions_json, "[]");
+        assert_eq!(research.budget_limit, 2);
+        assert_eq!(research.turn_cap, 2);
+
+        let batch: TransferSearchBatch = serde_json::from_value(serde_json::json!({
+            "id": "b", "runId": "r", "seq": 1, "queryHash": "h", "status": "pending",
+            "createdAt": 1
+        }))
+        .unwrap();
+        assert_eq!(batch.turn_index, 1);
+        assert_eq!(batch.filters_json, "{}");
+
+        // Empty map returns raw text unchanged.
+        assert_eq!(remap_json_text("raw old", &BTreeMap::new()), "raw old");
+
+        // Invalid JSON falls back to textual replacement and skips identical mappings.
+        let mut map = BTreeMap::new();
+        map.insert("old".to_string(), "new".to_string());
+        map.insert("same".to_string(), "same".to_string());
+        assert_eq!(remap_json_text("old and same", &map), "new and same");
+
+        // JSON values that do not match any ID (including unknown conversation prefix) stay unchanged.
+        let raw = serde_json::to_string(&serde_json::json!([
+            "conversation:unknown",
+            "unmapped",
+            {"nested": "conversation:unknown"},
+            ["plain"],
+            42
+        ]))
+        .unwrap();
+        assert_eq!(remap_json_text(&raw, &map), raw);
+
+        // Mapped conversation prefix and direct ID are rewritten in JSON.
+        let raw2 = serde_json::to_string(&serde_json::json!([
+            "conversation:old",
+            "old"
+        ]))
+        .unwrap();
+        let remapped: Value = serde_json::from_str(&remap_json_text(&raw2, &map)).unwrap();
+        assert_eq!(remapped[0], "conversation:new");
+        assert_eq!(remapped[1], "new");
+        assert_eq!(remap_optional_json_text(&None, &map), None);
+        assert_eq!(
+            remap_optional_json_text(&Some("old".into()), &map),
+            Some("new".into())
+        );
+    }
+
+    #[test]
+    fn export_errors_cover_missing_data_dir_missing_blobs_and_malformed_rows() {
+        // Missing project id.
+        let empty = crate::repo::test_conn();
+        let root = temp_dir("export-missing");
+        let err = export_project_transfer_with_data_dir(
+            &empty,
+            &root,
+            "missing-project",
+            root.join("missing.zip").to_str().unwrap(),
+            true,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("不存在"));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let cases: Vec<(&str, Box<dyn Fn(&Fixture) -> String>)> = vec![
+            ("projects", Box::new(|_| "UPDATE projects SET name = x'ff'".into())),
+            ("conversations", Box::new(|_| "UPDATE conversations SET title = x'ff'".into())),
+            ("messages", Box::new(|_| "UPDATE messages SET content = x'ff'".into())),
+            ("message_assets", Box::new(|_| "UPDATE message_assets SET local_label = x'ff'".into())),
+            ("message_sources", Box::new(|_| "UPDATE message_sources SET local_label = x'ff'".into())),
+            ("artifacts", Box::new(|_| "UPDATE artifacts SET title = x'ff'".into())),
+            ("artifact_versions", Box::new(|_| "UPDATE artifact_versions SET title = x'ff'".into())),
+            ("artifact_version_sources", Box::new(|_| "UPDATE artifact_version_sources SET local_label = x'ff'".into())),
+            ("project_assets", Box::new(|_| "UPDATE project_assets SET display_name = x'ff'".into())),
+            ("source_snapshots", Box::new(|_| "UPDATE source_snapshots SET title = x'ff'".into())),
+            ("search_batches", Box::new(|_| "UPDATE search_batches SET query_text = x'ff'".into())),
+            ("research_runs", Box::new(|_| "UPDATE research_runs SET goal = x'ff'".into())),
+            ("project_brands", Box::new(|_| "UPDATE project_brands SET palette_json = x'ff'".into())),
+            ("assets", Box::new(|_| "UPDATE assets SET original_name = x'ff'".into())),
+            ("instruction_revisions", Box::new(|_| "UPDATE project_instruction_revisions SET content = x'ff'".into())),
+            ("proposals", Box::new(|_| "UPDATE artifact_edit_proposals SET proposed_fragment = x'ff'".into())),
+            ("region_annotations", Box::new(|_| "UPDATE artifact_region_annotations SET note = x'ff'".into())),
+            ("boards", Box::new(|_| "UPDATE project_boards SET nodes_json = x'ff'".into())),
+            ("workflows", Box::new(|_| "UPDATE project_workflows SET name = x'ff'".into())),
+            ("workflow_runs", Box::new(|_| "UPDATE workflow_runs SET input_refs_json = x'ff'".into())),
+            (
+                "message_mentions",
+                Box::new(|fx| {
+                    format!(
+                        "INSERT INTO message_mentions (id, conversation_id, message_id, kind, target_id, version_id, scope, excerpt_hash, created_at)
+                         VALUES ('m-err', '{}', '{}', 'file', '{}', NULL, 'conversation', 'h', 1);
+                         UPDATE message_mentions SET scope = x'ff';",
+                        fx.conv_archived, fx.msg, fx.asset_id
+                    )
+                }),
+            ),
+            (
+                "artifact_dependencies",
+                Box::new(|fx| {
+                    format!(
+                        "INSERT INTO artifact_dependencies (id, source_artifact_id, target_artifact_id, pinned_version_id, stale, created_at)
+                         VALUES ('d-err', '{}', '{}', NULL, 0, 1);
+                         UPDATE artifact_dependencies SET created_at = x'ff';",
+                        fx.art, fx.art
+                    )
+                }),
+            ),
+            (
+                "conversation_tags",
+                Box::new(|fx| {
+                    format!(
+                        "INSERT INTO conversation_tags (conversation_id, tag, created_at) VALUES ('{}', 't', 1);
+                         UPDATE conversation_tags SET created_at = x'ff';",
+                        fx.conv_archived
+                    )
+                }),
+            ),
+            (
+                "context_items",
+                Box::new(|fx| {
+                    format!(
+                        "INSERT INTO conversation_context_items (id, conversation_id, item_id, item_kind, pinned, excluded, token_estimate, updated_at)
+                         VALUES ('ci-err', '{}', '{}', 'artifact', 0, 0, 1, 1);
+                         UPDATE conversation_context_items SET token_estimate = x'ff';",
+                        fx.conv_archived, fx.art
+                    )
+                }),
+            ),
+            (
+                "context_summaries",
+                Box::new(|fx| {
+                    format!(
+                        "INSERT INTO context_summaries (conversation_id, revision, summary_text, previous_summary_text, updated_at)
+                         VALUES ('{}', 1, 'sum', NULL, 1);
+                         UPDATE context_summaries SET summary_text = x'ff';",
+                        fx.conv_archived
+                    )
+                }),
+            ),
+        ];
+
+        for (label, make_sql) in cases {
+            let conn = crate::repo::test_conn();
+            let dir = temp_dir(&format!("export-err-{label}"));
+            let fx = seed_full_project(&conn, &dir);
+            conn.execute_batch(&make_sql(&fx)).unwrap();
+            let zip = dir.join("out.zip");
+            let err = export_project_transfer_with_data_dir(
+                &conn,
+                &dir,
+                &fx.project_id,
+                zip.to_str().unwrap(),
+                true,
+            )
+            .unwrap_err();
+            assert!(!err.message.is_empty(), "{label} should fail export");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Disk-backed artifact version requires data_dir.
+        let conn = crate::repo::test_conn();
+        let src_dir = temp_dir("export-no-data");
+        let (pid, _aid, _vid, _disk_bytes, _asset_sha, asset_bytes) =
+            seed_simple_blob_project(&conn, &src_dir);
+        let err = export_project_transfer(
+            &conn,
+            &pid,
+            src_dir.join("no-data.zip").to_str().unwrap(),
+            true,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("未提供数据目录"));
+
+        // Asset packaging requires data_dir when no disk artifact blocks first.
+        conn.execute(
+            "UPDATE artifact_versions SET content = 'inline', file_path = NULL, sha256 = NULL",
+            [],
+        )
+        .unwrap();
+        let err = export_project_transfer(
+            &conn,
+            &pid,
+            src_dir.join("no-data-asset.zip").to_str().unwrap(),
+            true,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("需要数据目录以打包二进制文件"));
+
+        // Missing asset file surfaces read error.
+        let asset_rel: String = conn
+            .query_row("SELECT relative_path FROM assets LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        std::fs::remove_file(src_dir.join(&asset_rel)).unwrap();
+        let err = export_project_transfer_with_data_dir(
+            &conn,
+            &src_dir,
+            &pid,
+            src_dir.join("missing-asset.zip").to_str().unwrap(),
+            true,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("无法读取资产"));
+        std::fs::write(src_dir.join(&asset_rel), &asset_bytes).unwrap();
+
+        // Version with neither content nor file_path is exported without a blob.
+        conn.execute(
+            "UPDATE artifact_versions SET content = NULL, file_path = NULL, sha256 = NULL",
+            [],
+        )
+        .unwrap();
+        let ok_zip = src_dir.join("no-blob-version.zip");
+        export_project_transfer_with_data_dir(
+            &conn,
+            &src_dir,
+            &pid,
+            ok_zip.to_str().unwrap(),
+            true,
+        )
+        .unwrap();
+        assert!(ok_zip.is_file());
+
+        // Dangling referenced asset id is skipped via optional query.
+        conn.execute("PRAGMA foreign_keys = OFF", []).unwrap();
+        conn.execute(
+            "INSERT INTO project_assets (project_id, asset_id, display_name, selected_for_context, added_at)
+             VALUES (?1, 'ghost-asset', NULL, 0, 1)",
+            [&pid],
+        )
+        .unwrap();
+        conn.execute("PRAGMA foreign_keys = ON", []).unwrap();
+        let skip_zip = src_dir.join("skip-ghost-asset.zip");
+        export_project_transfer_with_data_dir(
+            &conn,
+            &src_dir,
+            &pid,
+            skip_zip.to_str().unwrap(),
+            true,
+        )
+        .unwrap();
+        assert!(skip_zip.is_file());
+        let _ = std::fs::remove_dir_all(&src_dir);
+    }
+
+    #[test]
+    fn export_branches_cover_mentions_snapshot_cycles_dependencies_and_extra_metadata() {
+        let conn = crate::repo::test_conn();
+        let src_dir = temp_dir("export-branches-src");
+        let fx = seed_full_project(&conn, &src_dir);
+        conn.execute("PRAGMA foreign_keys = OFF", []).unwrap();
+        // Mentions of both file and source kinds.
+        conn.execute(
+            "INSERT INTO message_mentions (id, conversation_id, message_id, kind, target_id, version_id, scope, excerpt_hash, created_at)
+             VALUES ('m-file', ?1, ?2, 'file', ?3, NULL, 'conversation', 'h1', 1),
+                    ('m-source', ?1, ?2, 'source', ?4, NULL, 'conversation', 'h2', 2),
+                    ('m-ghost', ?1, ?2, 'source', 'ghost-source', NULL, 'conversation', 'h3', 3)",
+            params![&fx.conv_archived, &fx.msg, &fx.asset_id, &fx.snap1],
+        )
+        .unwrap();
+        // Self duplicate/republication references hit already-seen branches.
+        conn.execute(
+            "UPDATE source_snapshots SET duplicate_of_source_id = id, republication_of_source_id = id WHERE id = ?1",
+            [&fx.snap0],
+        )
+        .unwrap();
+        // Snapshot pointing at missing batch/run ids hits optional-query None branches.
+        let missing_snap = repo::new_id();
+        conn.execute(
+            "INSERT INTO source_snapshots
+             (id, kind, title, retrieved_at, snippet, snippet_basis, supports_facts, batch_id, run_id, created_at)
+             VALUES (?1, 'manual', '缺失批次来源', 1, 's', 'manualEntry', 1, 'ghost-batch', 'ghost-run', 1)",
+            [&missing_snap],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message_sources (id, message_id, source_id, local_label, label_group, created_at)
+             VALUES ('ms-missing', ?1, ?2, '2', 'manual', 1)",
+            params![&fx.msg, &missing_snap],
+        )
+        .unwrap();
+        // Dependency both exported and one filtered out because target artifact is not in bundle.
+        conn.execute(
+            "INSERT INTO artifact_dependencies (id, source_artifact_id, target_artifact_id, pinned_version_id, stale, created_at)
+             VALUES ('dep-ok', ?1, ?1, ?2, 0, 1), ('dep-skip', ?1, 'ghost-artifact', NULL, 0, 2)",
+            params![&fx.art, &fx.ver2],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_tags (conversation_id, tag, created_at) VALUES (?1, 'tag-a', 1)",
+            [&fx.conv_archived],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_context_items (id, conversation_id, item_id, item_kind, pinned, excluded, token_estimate, updated_at)
+             VALUES ('ctx-1', ?1, ?2, 'artifact', 1, 0, 10, 1)",
+            params![&fx.conv_archived, &fx.art],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO context_summaries (conversation_id, revision, summary_text, previous_summary_text, updated_at)
+             VALUES (?1, 1, '摘要', NULL, 1)",
+            [&fx.conv_archived],
+        )
+        .unwrap();
+        conn.execute("PRAGMA foreign_keys = ON", []).unwrap();
+
+        let zip = src_dir.join("branches.museproject.zip");
+        let manifest = export_project_transfer_with_data_dir(
+            &conn,
+            &src_dir,
+            &fx.project_id,
+            zip.to_str().unwrap(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(manifest.project_id, fx.project_id);
+        let entries = read_zip_entries(&zip);
+        let project: Value = serde_json::from_slice(entries.get("project.json").unwrap()).unwrap();
+        assert_eq!(project["artifactDependencies"].as_array().unwrap().len(), 1);
+        assert_eq!(project["messageMentions"].as_array().unwrap().len(), 3);
+        assert_eq!(project["conversationTags"].as_array().unwrap().len(), 1);
+        assert_eq!(project["contextItems"].as_array().unwrap().len(), 1);
+        assert_eq!(project["contextSummaries"].as_array().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&src_dir);
+    }
+
+    #[test]
+    fn import_validation_rejects_bundle_manifest_and_blob_corruption() {
+        let src_conn = crate::repo::test_conn();
+        let src_dir = temp_dir("import-val-src");
+        let (pid, _aid, _vid, _disk_bytes, _asset_sha, _asset_bytes) =
+            seed_simple_blob_project(&src_conn, &src_dir);
+        let simple_zip = src_dir.join("simple.museproject.zip");
+        export_project_transfer_with_data_dir(
+            &src_conn,
+            &src_dir,
+            &pid,
+            simple_zip.to_str().unwrap(),
+            true,
+        )
+        .unwrap();
+        let entries = read_zip_entries(&simple_zip);
+        let manifest: ProjectTransferManifest =
+            serde_json::from_slice(entries.get("manifest.json").unwrap()).unwrap();
+        let project_val: Value =
+            serde_json::from_slice(entries.get("project.json").unwrap()).unwrap();
+        let check_dir = temp_dir("import-val-zips");
+
+        // Missing manifest.json.
+        let mut no_manifest = BTreeMap::new();
+        no_manifest.insert("project.json".into(), entries["project.json"].clone());
+        let p = check_dir.join("no-manifest.zip");
+        write_zip_entries(&p, &no_manifest);
+        assert!(inspect_project_transfer(&p)
+            .unwrap_err()
+            .message
+            .contains("缺少 manifest.json"));
+
+        // Invalid manifest JSON.
+        let mut bad_manifest = BTreeMap::new();
+        bad_manifest.insert("manifest.json".into(), b"{bad".to_vec());
+        let p = check_dir.join("bad-manifest.zip");
+        write_zip_entries(&p, &bad_manifest);
+        assert!(inspect_project_transfer(&p)
+            .unwrap_err()
+            .message
+            .contains("manifest.json 无法解析"));
+
+        // Missing project.json.
+        let mut no_project = BTreeMap::new();
+        no_project.insert(
+            "manifest.json".into(),
+            serde_json::to_vec(&manifest).unwrap(),
+        );
+        let p = check_dir.join("no-project.zip");
+        write_zip_entries(&p, &no_project);
+        assert!(inspect_project_transfer(&p)
+            .unwrap_err()
+            .message
+            .contains("缺少 project.json"));
+
+        // Missing project.json checksum.
+        let mut no_checksum = entries.clone();
+        let mut mf = manifest.clone();
+        mf.checksums.remove("project.json");
+        no_checksum.insert("manifest.json".into(), serde_json::to_vec(&mf).unwrap());
+        let p = check_dir.join("no-checksum.zip");
+        write_zip_entries(&p, &no_checksum);
+        assert!(inspect_project_transfer(&p)
+            .unwrap_err()
+            .message
+            .contains("缺少校验和"));
+
+        // project.json checksum mismatch.
+        let mut bad_checksum = entries.clone();
+        bad_checksum.insert("project.json".into(), b"{}".to_vec());
+        let p = check_dir.join("bad-checksum.zip");
+        write_zip_entries(&p, &bad_checksum);
+        assert!(inspect_project_transfer(&p)
+            .unwrap_err()
+            .message
+            .contains("校验和不匹配"));
+
+        // Valid checksum but structurally invalid project.json.
+        let mut bad_structure = entries.clone();
+        let mut mf = manifest.clone();
+        mf.checksums
+            .insert("project.json".into(), sha256_bytes(b"{}"));
+        bad_structure.insert("project.json".into(), b"{}".to_vec());
+        bad_structure.insert("manifest.json".into(), serde_json::to_vec(&mf).unwrap());
+        let p = check_dir.join("bad-structure.zip");
+        write_zip_entries(&p, &bad_structure);
+        assert!(inspect_project_transfer(&p)
+            .unwrap_err()
+            .message
+            .contains("project.json 结构无效"));
+
+        let run_import_err = |zip: &Path| -> String {
+            let fresh = crate::repo::test_conn();
+            let target = temp_dir("import-val-target");
+            let err = import_project_transfer_with_data_dir(&fresh, &target, zip).unwrap_err();
+            let _ = std::fs::remove_dir_all(&target);
+            err.message
+        };
+
+        // Artifact blob hash mismatch in bundle metadata.
+        let bad_artifact = rezip_project(&simple_zip, &check_dir, "bad-artifact-sha", |project| {
+            project["artifactVersions"][0]["sha256"] = Value::String("0".repeat(64));
+        });
+        assert!(run_import_err(&bad_artifact).contains("作品版本"));
+        assert!(run_import_err(&bad_artifact).contains("校验和不匹配"));
+
+        // Asset blob hash mismatch in bundle metadata.
+        let bad_asset = rezip_project(&simple_zip, &check_dir, "bad-asset-sha", |project| {
+            project["assets"][0]["sha256"] = Value::String("0".repeat(64));
+        });
+        assert!(run_import_err(&bad_asset).contains("资产"));
+        assert!(run_import_err(&bad_asset).contains("校验和不匹配"));
+
+        // Invalid brand asset list JSON.
+        let bad_brand = rezip_project(&simple_zip, &check_dir, "bad-brand", |project| {
+            project["projectBrand"] = serde_json::json!({
+                "paletteJson": "{}",
+                "fontRefsJson": "[]",
+                "assetIdsJson": "not-json",
+                "updatedAt": 1
+            });
+        });
+        assert!(run_import_err(&bad_brand).contains("项目品牌资产列表无法解析"));
+
+        // Project asset references missing asset.
+        let missing_asset_ref = rezip_project(&simple_zip, &check_dir, "missing-asset-ref", |project| {
+            project["projectAssets"][0]["assetId"] = Value::String("ghost-asset".into());
+        });
+        assert!(run_import_err(&missing_asset_ref).contains("项目资产"));
+        assert!(run_import_err(&missing_asset_ref).contains("缺失"));
+
+        // File mention references missing asset.
+        let conv_id = project_val["conversations"][0]["id"].as_str().unwrap().to_owned();
+        let missing_mention_asset = rezip_project(&simple_zip, &check_dir, "missing-mention-asset", |project| {
+            project["messageMentions"] = serde_json::json!([{
+                "id": "mention-1",
+                "conversationId": conv_id,
+                "messageId": Value::Null,
+                "kind": "file",
+                "targetId": "ghost-asset",
+                "versionId": Value::Null,
+                "scope": "conversation",
+                "excerptHash": "h",
+                "createdAt": 1
+            }]);
+        });
+        assert!(run_import_err(&missing_mention_asset).contains("消息提及"));
+
+        // Full bundle source snapshot dangling references.
+        let full_conn = crate::repo::test_conn();
+        let full_dir = temp_dir("import-val-full-src");
+        let fx = seed_full_project(&full_conn, &full_dir);
+        let full_zip = full_dir.join("full.museproject.zip");
+        export_project_transfer_with_data_dir(
+            &full_conn,
+            &full_dir,
+            &fx.project_id,
+            full_zip.to_str().unwrap(),
+            true,
+        )
+        .unwrap();
+        let snapshot_cases: Vec<(&str, &str, Box<dyn Fn(&mut Value)>)> = vec![
+            (
+                "dup",
+                "重复来源",
+                Box::new(|p| p["sourceSnapshots"][0]["duplicateOfSourceId"] = Value::String("ghost-source".into())),
+            ),
+            (
+                "rep",
+                "转载来源",
+                Box::new(|p| p["sourceSnapshots"][0]["republicationOfSourceId"] = Value::String("ghost-source".into())),
+            ),
+            (
+                "batch",
+                "检索批次",
+                Box::new(|p| p["sourceSnapshots"][0]["batchId"] = Value::String("ghost-batch".into())),
+            ),
+            (
+                "run",
+                "研究运行",
+                Box::new(|p| p["sourceSnapshots"][0]["runId"] = Value::String("ghost-run".into())),
+            ),
+            (
+                "snap-asset",
+                "来源快照",
+                Box::new(|p| p["sourceSnapshots"][0]["assetId"] = Value::String("ghost-asset".into())),
+            ),
+        ];
+        for (label, needle, mutate) in snapshot_cases {
+            let zip = rezip_project(&full_zip, &check_dir, label, |project| mutate(project));
+            let msg = run_import_err(&zip);
+            assert!(msg.contains(needle), "{label}: {msg}");
+        }
+        let _ = std::fs::remove_dir_all(&check_dir);
+        let _ = std::fs::remove_dir_all(&full_dir);
+        let _ = std::fs::remove_dir_all(&src_dir);
+    }
+
+    #[test]
+    fn import_rejects_dangling_references_and_constraint_failures() {
+        let src_conn = crate::repo::test_conn();
+        let src_dir = temp_dir("import-dangling-src");
+        let fx = seed_full_project(&src_conn, &src_dir);
+        let full_zip = src_dir.join("full.museproject.zip");
+        export_project_transfer_with_data_dir(
+            &src_conn,
+            &src_dir,
+            &fx.project_id,
+            full_zip.to_str().unwrap(),
+            true,
+        )
+        .unwrap();
+        let zips_dir = temp_dir("import-dangling-zips");
+
+        let run_err = |label: &str, mutate: &dyn Fn(&mut Value)| -> String {
+            let zip = rezip_project(&full_zip, &zips_dir, label, |project| mutate(project));
+            let fresh = crate::repo::test_conn();
+            let target = temp_dir(&format!("import-dangling-target-{label}"));
+            let err = import_project_transfer_with_data_dir(&fresh, &target, &zip).unwrap_err();
+            let _ = std::fs::remove_dir_all(&target);
+            err.message
+        };
+
+        let cases: Vec<(&str, &str, Box<dyn Fn(&mut Value)>)> = vec![
+            ("rr-conv", "研究运行引用的会话", Box::new(|p| p["researchRuns"][0]["conversationId"] = Value::String("ghost".into()))),
+            ("batch-run", "检索批次引用的研究运行", Box::new(|p| p["searchBatches"][0]["runId"] = Value::String("ghost".into()))),
+            ("msg-conv", "消息引用的会话", Box::new(|p| p["messages"][0]["conversationId"] = Value::String("ghost".into()))),
+            ("art-conv", "作品引用的会话", Box::new(|p| p["artifacts"][0]["conversationId"] = Value::String("ghost".into()))),
+            ("ver-art", "作品版本引用的作品", Box::new(|p| p["artifactVersions"][0]["artifactId"] = Value::String("ghost".into()))),
+            ("ver-parent", "父版本", Box::new(|p| p["artifactVersions"][0]["parentId"] = Value::String("ghost".into()))),
+            ("ver-revert", "回退目标版本", Box::new(|p| p["artifactVersions"][0]["revertedFromVersionId"] = Value::String("ghost".into()))),
+            ("art-current", "当前版本", Box::new(|p| p["artifacts"][0]["currentVersionId"] = Value::String("ghost".into()))),
+            ("ma-msg", "消息附件引用的消息", Box::new(|p| p["messageAssets"][0]["messageId"] = Value::String("ghost".into()))),
+            ("snap-kind", "", Box::new(|p| p["sourceSnapshots"][0]["kind"] = Value::String("bogus".into()))),
+            ("ms-msg", "来源绑定引用的消息", Box::new(|p| p["messageSources"][0]["messageId"] = Value::String("ghost".into()))),
+            ("ms-source", "来源绑定引用的来源快照", Box::new(|p| p["messageSources"][0]["sourceId"] = Value::String("ghost".into()))),
+            ("avs-art", "版本来源绑定引用的作品", Box::new(|p| p["artifactVersionSources"][0]["artifactId"] = Value::String("ghost".into()))),
+            ("avs-ver", "版本来源绑定引用的版本", Box::new(|p| p["artifactVersionSources"][0]["versionId"] = Value::String("ghost".into()))),
+            ("avs-source", "版本来源绑定引用的来源快照", Box::new(|p| p["artifactVersionSources"][0]["sourceId"] = Value::String("ghost".into()))),
+            (
+                "mention-conv",
+                "提及引用的会话",
+                Box::new(|p| {
+                    p["messageMentions"] = serde_json::json!([{
+                        "id": "m1", "conversationId": "ghost", "messageId": Value::Null,
+                        "kind": "project", "targetId": "any", "versionId": Value::Null,
+                        "scope": "conversation", "excerptHash": "h", "createdAt": 1
+                    }]);
+                }),
+            ),
+            ("prop-conv", "编辑提案引用的会话", Box::new(|p| p["artifactEditProposals"][0]["conversationId"] = Value::String("ghost".into()))),
+            ("prop-art", "编辑提案引用的作品", Box::new(|p| p["artifactEditProposals"][0]["artifactId"] = Value::String("ghost".into()))),
+            ("prop-base", "编辑提案引用的基础版本", Box::new(|p| p["artifactEditProposals"][0]["baseVersionId"] = Value::String("ghost".into()))),
+            ("wf-run", "工作流运行引用的流程", Box::new(|p| p["workflowRuns"][0]["workflowId"] = Value::String("ghost".into()))),
+        ];
+        for (label, needle, mutate) in cases {
+            let msg = run_err(label, &*mutate);
+            assert!(!msg.is_empty(), "{label} must fail");
+            if !needle.is_empty() {
+                assert!(msg.contains(needle), "{label}: {msg}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&zips_dir);
+        let _ = std::fs::remove_dir_all(&src_dir);
+    }
+
+    #[test]
+    fn import_trigger_schema_and_commit_failures_roll_back_safely() {
+        let src_conn = crate::repo::test_conn();
+        let src_dir = temp_dir("import-trigger-src");
+        let fx = seed_full_project(&src_conn, &src_dir);
+        let full_zip = src_dir.join("full.museproject.zip");
+        export_project_transfer_with_data_dir(
+            &src_conn,
+            &src_dir,
+            &fx.project_id,
+            full_zip.to_str().unwrap(),
+            true,
+        )
+        .unwrap();
+        let zips_dir = temp_dir("import-trigger-zips");
+
+        let tables = [
+            "conversations",
+            "research_runs",
+            "search_batches",
+            "messages",
+            "artifact_versions",
+            "assets",
+            "project_assets",
+            "message_assets",
+            "source_snapshots",
+            "project_brands",
+        ];
+        for table in tables {
+            let conn = conn_with_insert_trigger(table);
+            let target = temp_dir(&format!("import-trigger-{table}"));
+            let err = import_project_transfer_with_data_dir(&conn, &target, &full_zip).unwrap_err();
+            assert!(err.message.contains("injected"), "{table}: {}", err.message);
+            let _ = std::fs::remove_dir_all(&target);
+        }
+
+        let dep_zip = rezip_project(&full_zip, &zips_dir, "with-dep", |project| {
+            let art = project["artifacts"][0]["id"].as_str().unwrap().to_owned();
+            project["artifactDependencies"] = serde_json::json!([{
+                "id": "dep-1",
+                "sourceArtifactId": art,
+                "targetArtifactId": art,
+                "pinnedVersionId": Value::Null,
+                "stale": false,
+                "createdAt": 1
+            }]);
+        });
+        let dep_conn = conn_with_insert_trigger("artifact_dependencies");
+        let dep_target = temp_dir("import-trigger-dep");
+        let err = import_project_transfer_with_data_dir(&dep_conn, &dep_target, &dep_zip).unwrap_err();
+        assert!(err.message.contains("injected"), "{}", err.message);
+        let _ = std::fs::remove_dir_all(&dep_target);
+
+        let ctx_zip = rezip_project(&full_zip, &zips_dir, "with-ctx", |project| {
+            let conv = project["conversations"][0]["id"].as_str().unwrap().to_owned();
+            project["contextItems"] = serde_json::json!([{
+                "id": "ci-1",
+                "conversationId": conv,
+                "itemId": "item-1",
+                "itemKind": "artifact",
+                "pinned": false,
+                "excluded": false,
+                "tokenEstimate": 1,
+                "updatedAt": 1
+            }]);
+        });
+        let ctx_conn = conn_with_insert_trigger("conversation_context_items");
+        let ctx_target = temp_dir("import-trigger-ctx");
+        let err = import_project_transfer_with_data_dir(&ctx_conn, &ctx_target, &ctx_zip).unwrap_err();
+        assert!(err.message.contains("injected"), "{}", err.message);
+        let _ = std::fs::remove_dir_all(&ctx_target);
+
+        // Bare connection lacks projects table -> exists query fails before any transaction.
+        let bare = Connection::open_in_memory().unwrap();
+        let target = temp_dir("import-bare");
+        assert!(import_project_transfer_with_data_dir(&bare, &target, &full_zip).is_err());
+        let _ = std::fs::remove_dir_all(&target);
+
+        // Projects table exists but assets table is missing -> pre-register asset query fails.
+        let projects_only = Connection::open_in_memory().unwrap();
+        projects_only
+            .execute_batch("CREATE TABLE projects (id TEXT PRIMARY KEY);")
+            .unwrap();
+        let target = temp_dir("import-projects-only");
+        assert!(import_project_transfer_with_data_dir(&projects_only, &target, &full_zip).is_err());
+        let _ = std::fs::remove_dir_all(&target);
+
+        // Renaming request_id breaks the duplicate tool-call query.
+        let renamed_request = crate::repo::test_conn();
+        renamed_request
+            .execute_batch("ALTER TABLE artifact_versions RENAME COLUMN request_id TO request_id_old;")
+            .unwrap();
+        let target = temp_dir("import-renamed-request");
+        assert!(import_project_transfer_with_data_dir(&renamed_request, &target, &full_zip).is_err());
+        let _ = std::fs::remove_dir_all(&target);
+
+        // Renaming assets.relative_path breaks the existing-asset lookup query.
+        let renamed_asset = crate::repo::test_conn();
+        renamed_asset
+            .execute_batch("ALTER TABLE assets RENAME COLUMN relative_path TO relative_path_old;")
+            .unwrap();
+        let target = temp_dir("import-renamed-asset");
+        assert!(import_project_transfer_with_data_dir(&renamed_asset, &target, &full_zip).is_err());
+        let _ = std::fs::remove_dir_all(&target);
+
+        // Deferred foreign key violation only fails at commit, exercising compensation.
+        let ghost_ctx_zip = rezip_project(&full_zip, &zips_dir, "ghost-ctx", |project| {
+            project["contextItems"] = serde_json::json!([{
+                "id": "ci-ghost",
+                "conversationId": "ghost-conversation",
+                "itemId": "item-1",
+                "itemKind": "artifact",
+                "pinned": false,
+                "excluded": false,
+                "tokenEstimate": 1,
+                "updatedAt": 1
+            }]);
+        });
+        let commit_conn = crate::repo::test_conn();
+        commit_conn
+            .pragma_update(None, "defer_foreign_keys", "ON")
+            .unwrap();
+        let deferred: i64 = commit_conn
+            .query_row("PRAGMA defer_foreign_keys", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(deferred, 1);
+        let commit_target = temp_dir("import-commit-fail");
+        let err = import_project_transfer_with_data_dir(&commit_conn, &commit_target, &ghost_ctx_zip)
+            .unwrap_err();
+        assert!(
+            err.message.to_ascii_lowercase().contains("foreign key")
+                || err.message.to_ascii_lowercase().contains("constraint"),
+            "{}",
+            err.message
+        );
+        let _ = std::fs::remove_dir_all(&commit_target);
+        let _ = std::fs::remove_dir_all(&zips_dir);
+        let _ = std::fs::remove_dir_all(&src_dir);
+    }
+
+    #[test]
+    fn import_success_branches_cover_optional_refs_mentions_deps_annotations_and_assets() {
+        let src_conn = crate::repo::test_conn();
+        let src_dir = temp_dir("import-success-src");
+        let fx = seed_full_project(&src_conn, &src_dir);
+        let full_zip = src_dir.join("full.museproject.zip");
+        export_project_transfer_with_data_dir(
+            &src_conn,
+            &src_dir,
+            &fx.project_id,
+            full_zip.to_str().unwrap(),
+            true,
+        )
+        .unwrap();
+        let zips_dir = temp_dir("import-success-zips");
+
+        let conv = fx.conv_archived.clone();
+        let msg = fx.msg.clone();
+        let art = fx.art.clone();
+        let ver = fx.ver1.clone();
+        let asset = fx.asset_id.clone();
+        let project = fx.project_id.clone();
+        let rich_zip = rezip_project(&full_zip, &zips_dir, "rich", move |p| {
+            p["currentInstructionRevisionId"] = Value::String("ghost-rev".into());
+            p["conversations"][0]["originalProjectId"] = Value::String("external-project".into());
+            p["searchBatches"][0]["reusedFromBatchId"] = Value::String("ghost-batch".into());
+            p["artifacts"][0]["currentVersionId"] = Value::Null;
+            p["messageMentions"] = serde_json::json!([
+                {
+                    "id": "m-project", "conversationId": conv, "messageId": Value::Null,
+                    "kind": "project", "targetId": project, "versionId": Value::Null,
+                    "scope": "conversation", "excerptHash": "h1", "createdAt": 1
+                },
+                {
+                    "id": "m-ghost-msg", "conversationId": conv, "messageId": "ghost-message",
+                    "kind": "project", "targetId": project, "versionId": Value::Null,
+                    "scope": "conversation", "excerptHash": "h2", "createdAt": 2
+                },
+                {
+                    "id": "m-ghost-target", "conversationId": conv, "messageId": Value::Null,
+                    "kind": "source", "targetId": "ghost-target", "versionId": Value::Null,
+                    "scope": "conversation", "excerptHash": "h3", "createdAt": 3
+                },
+                {
+                    "id": "m-file", "conversationId": conv, "messageId": msg,
+                    "kind": "file", "targetId": asset, "versionId": Value::Null,
+                    "scope": "conversation", "excerptHash": "h4", "createdAt": 4
+                }
+            ]);
+            p["artifactDependencies"] = serde_json::json!([
+                {
+                    "id": "dep-ok", "sourceArtifactId": art, "targetArtifactId": art,
+                    "pinnedVersionId": ver, "stale": false, "createdAt": 1
+                },
+                {
+                    "id": "dep-miss-src", "sourceArtifactId": "ghost-src", "targetArtifactId": art,
+                    "pinnedVersionId": Value::Null, "stale": false, "createdAt": 2
+                },
+                {
+                    "id": "dep-miss-dst", "sourceArtifactId": art, "targetArtifactId": "ghost-dst",
+                    "pinnedVersionId": Value::Null, "stale": false, "createdAt": 3
+                }
+            ]);
+            p["conversationTags"] = serde_json::json!([{
+                "conversationId": conv, "tag": "tag-x", "createdAt": 1
+            }]);
+            p["contextItems"] = serde_json::json!([{
+                "id": "ci-ok", "conversationId": conv, "itemId": art,
+                "itemKind": "artifact", "pinned": true, "excluded": false,
+                "tokenEstimate": 10, "updatedAt": 1
+            }]);
+            p["contextSummaries"] = serde_json::json!([{
+                "conversationId": conv, "revision": 1, "summaryText": "sum",
+                "previousSummaryText": Value::Null, "updatedAt": 1
+            }]);
+            let mut anns = p["regionAnnotations"].as_array().cloned().unwrap_or_default();
+            anns.push(serde_json::json!({
+                "id": "ann-skip", "conversationId": conv, "artifactId": "ghost-art",
+                "baseVersionId": ver, "regionJson": "{}", "note": "skip",
+                "proposalId": Value::Null, "status": "open", "createdAt": 1
+            }));
+            anns.push(serde_json::json!({
+                "id": "ann-fallback", "conversationId": conv, "artifactId": art,
+                "baseVersionId": "ghost-version", "regionJson": "{}", "note": "fallback",
+                "proposalId": Value::Null, "status": "open", "createdAt": 2
+            }));
+            p["regionAnnotations"] = Value::Array(anns);
+        });
+
+        let fresh = crate::repo::test_conn();
+        let fresh_dir = temp_dir("import-success-fresh");
+        let imp = import_project_transfer_with_data_dir(&fresh, &fresh_dir, &rich_zip).unwrap();
+        let new_pid = imp.imported_project_id.clone();
+        let cur_rev: Option<String> = fresh
+            .query_row(
+                "SELECT current_instruction_revision_id FROM projects WHERE id = ?1",
+                [&new_pid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cur_rev, None);
+        let orig_proj: Option<String> = fresh
+            .query_row(
+                "SELECT original_project_id FROM conversations WHERE id = ?1",
+                [&imp.id_map[&fx.conv_archived]],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(orig_proj.as_deref(), Some("external-project"));
+        let current_ver: Option<String> = fresh
+            .query_row(
+                "SELECT current_version_id FROM artifacts WHERE id = ?1",
+                [&imp.id_map[&fx.art]],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(current_ver, None);
+        let mention_count: i64 = fresh
+            .query_row("SELECT COUNT(*) FROM message_mentions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mention_count, 2);
+        let project_mention_target: String = fresh
+            .query_row(
+                "SELECT target_id FROM message_mentions WHERE id = 'm-project'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(project_mention_target, new_pid);
+        let dep_count: i64 = fresh
+            .query_row("SELECT COUNT(*) FROM artifact_dependencies", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(dep_count, 1);
+        let ann_base: String = fresh
+            .query_row(
+                "SELECT base_version_id FROM artifact_region_annotations WHERE id = 'ann-fallback'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ann_base, "ghost-version");
+        let ann_count: i64 = fresh
+            .query_row("SELECT COUNT(*) FROM artifact_region_annotations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ann_count, 2);
+        let tag_count: i64 = fresh
+            .query_row("SELECT COUNT(*) FROM conversation_tags", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tag_count, 1);
+        let ctx_count: i64 = fresh
+            .query_row("SELECT COUNT(*) FROM conversation_context_items", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ctx_count, 1);
+        let summary_count: i64 = fresh
+            .query_row("SELECT COUNT(*) FROM context_summaries", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(summary_count, 1);
+
+        // Simple blob project without data_dir imports binary version as UTF-8 text.
+        let simple_conn = crate::repo::test_conn();
+        let simple_dir = temp_dir("import-success-simple");
+        let (simple_pid, _aid, _vid, disk_bytes, asset_sha, asset_bytes) =
+            seed_simple_blob_project(&simple_conn, &simple_dir);
+        let simple_zip = simple_dir.join("simple.museproject.zip");
+        export_project_transfer_with_data_dir(
+            &simple_conn,
+            &simple_dir,
+            &simple_pid,
+            simple_zip.to_str().unwrap(),
+            true,
+        )
+        .unwrap();
+        let no_data_conn = crate::repo::test_conn();
+        let no_data_imp = import_project_transfer(&no_data_conn, &simple_zip).unwrap();
+        let imported_content: Option<String> = no_data_conn
+            .query_row(
+                "SELECT content FROM artifact_versions WHERE artifact_id = ?1",
+                [&no_data_imp.id_map.values().next().unwrap().clone()],
+                |r| r.get(0),
+            )
+            .ok();
+        // Query by the remapped artifact version id instead (id_map has all ids).
+        let _ = imported_content;
+        let any_version_content: String = no_data_conn
+            .query_row("SELECT content FROM artifact_versions LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(any_version_content, String::from_utf8_lossy(&disk_bytes));
+        let any_asset_sha: String = no_data_conn
+            .query_row("SELECT sha256 FROM assets LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(any_asset_sha, asset_sha);
+        let _ = asset_bytes;
+
+        // Existing asset row is reused and its missing blob is materialized into a fresh data dir.
+        let existing_conn = crate::repo::test_conn();
+        let existing_rel = "assets/existing.bin";
+        existing_conn
+            .execute(
+                "INSERT INTO assets
+                 (id, sha256, original_name, kind, mime, size_bytes, relative_path, parse_status, confirmed, created_at, updated_at)
+                 VALUES ('existing-asset', ?1, 'a.bin', 'image', 'image/png', ?2, ?3, 'parsed', 1, 1, 1)",
+                params![&asset_sha, asset_bytes.len() as i64, existing_rel],
+            )
+            .unwrap();
+        let existing_dir = temp_dir("import-success-existing");
+        let existing_imp =
+            import_project_transfer_with_data_dir(&existing_conn, &existing_dir, &simple_zip).unwrap();
+        assert_eq!(existing_imp.id_map[&simple_pid], simple_pid); // project itself is fresh
+        assert_eq!(
+            std::fs::read(existing_dir.join(existing_rel)).unwrap(),
+            asset_bytes
+        );
+        let mapped_asset_id = existing_imp
+            .id_map
+            .iter()
+            .find(|(_, v)| v.as_str() == "existing-asset")
+            .map(|(k, _)| k.clone());
+        assert!(mapped_asset_id.is_some());
+
+        // Unsafe existing asset relative path is rejected before staging.
+        let bad_existing_conn = crate::repo::test_conn();
+        bad_existing_conn
+            .execute(
+                "INSERT INTO assets
+                 (id, sha256, original_name, kind, mime, size_bytes, relative_path, parse_status, confirmed, created_at, updated_at)
+                 VALUES ('bad-existing', ?1, 'a.bin', 'image', 'image/png', ?2, '../escape.bin', 'parsed', 1, 1, 1)",
+                params![&asset_sha, asset_bytes.len() as i64],
+            )
+            .unwrap();
+        let bad_existing_dir = temp_dir("import-success-bad-existing");
+        let err = import_project_transfer_with_data_dir(
+            &bad_existing_conn,
+            &bad_existing_dir,
+            &simple_zip,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("invalid") || err.message.contains("path"), "{}", err.message);
+
+        let _ = std::fs::remove_dir_all(&fresh_dir);
+        let _ = std::fs::remove_dir_all(&simple_dir);
+        let _ = std::fs::remove_dir_all(&existing_dir);
+        let _ = std::fs::remove_dir_all(&bad_existing_dir);
+        let _ = std::fs::remove_dir_all(&zips_dir);
+        let _ = std::fs::remove_dir_all(&src_dir);
+    }
+
+    #[test]
+    fn pending_transfer_files_cover_staging_materialization_rollback_and_drop() {
+        let root = temp_dir("pending-files");
+
+        // Root and relative paths without a parent component.
+        let mut p = PendingTransferFiles::new();
+        p.ensure_parent_dirs(Path::new("/")).unwrap();
+        p.ensure_parent_dirs(Path::new("bare-file.txt")).unwrap();
+
+        // Relative path with no existing ancestor reaches the loop break branch.
+        let rel_root = format!("mc-xfer-rel-{}", repo::new_id());
+        let rel_target = PathBuf::from(&rel_root).join("sub/file.bin");
+        p.ensure_parent_dirs(&rel_target).unwrap();
+        assert!(Path::new(&rel_root).join("sub").is_dir());
+        let _ = std::fs::remove_dir_all(&rel_root);
+        p.created_dirs.clear();
+
+        // Parent path blocked by a regular file -> create_dir_all error.
+        let blocking = root.join("blocking");
+        std::fs::write(&blocking, b"x").unwrap();
+        assert!(p.ensure_parent_dirs(&blocking.join("child/file.bin")).is_err());
+
+        // Stage failure: parent is an existing file, so writing the temp file fails.
+        let mut stage_fail = PendingTransferFiles::new();
+        assert!(stage_fail
+            .stage(blocking.join("child.bin"), b"data")
+            .is_err());
+
+        // Stage success then drop unfinished -> rollback removes temp file and created dirs.
+        let mut drop_pending = PendingTransferFiles::new();
+        let drop_final = root.join("drop-dir/file.bin");
+        drop_pending.stage(drop_final.clone(), b"data").unwrap();
+        let drop_tmp = drop_pending.files[0].tmp.clone();
+        assert!(drop_tmp.is_file());
+        drop(drop_pending);
+        assert!(!drop_tmp.exists());
+        assert!(!drop_final.exists());
+        assert!(!root.join("drop-dir").exists());
+
+        // Materialize failure while renaming tmp into place (missing parent).
+        let mut rename_fail = PendingTransferFiles::new();
+        let tmp = root.join("tmp-rename-fail");
+        std::fs::write(&tmp, b"new").unwrap();
+        rename_fail.files.push(PendingTransferFile {
+            tmp: tmp.clone(),
+            final_path: root.join("no-such-parent/file.bin"),
+            backup: None,
+            materialized: false,
+        });
+        let err = rename_fail.materialize().unwrap_err();
+        assert!(err.message.contains("提交迁移落盘文件失败"));
+        assert!(!tmp.exists());
+        assert!(rename_fail.finished);
+
+        // Materialize backs up an existing file, then restores it when a later rename fails.
+        let mut restore = PendingTransferFiles::new();
+        let existing = root.join("existing.bin");
+        std::fs::write(&existing, b"old").unwrap();
+        let tmp1 = root.join("tmp1");
+        std::fs::write(&tmp1, b"new").unwrap();
+        let tmp2 = root.join("tmp2");
+        std::fs::write(&tmp2, b"new2").unwrap();
+        let created_dir = root.join("created-dir");
+        std::fs::create_dir_all(&created_dir).unwrap();
+        restore.files.push(PendingTransferFile {
+            tmp: tmp1,
+            final_path: existing.clone(),
+            backup: None,
+            materialized: false,
+        });
+        restore.files.push(PendingTransferFile {
+            tmp: tmp2,
+            final_path: root.join("missing-parent2/file.bin"),
+            backup: None,
+            materialized: false,
+        });
+        restore.created_dirs.push(created_dir.clone());
+        let err = restore.materialize().unwrap_err();
+        assert!(err.message.contains("提交迁移落盘文件失败"));
+        assert_eq!(std::fs::read(&existing).unwrap(), b"old");
+        assert!(!created_dir.exists());
+        assert!(restore.finished);
+
+        // Rollback with a missing backup path skips restore.
+        let mut missing_backup = PendingTransferFiles::new();
+        missing_backup.files.push(PendingTransferFile {
+            tmp: root.join("nonexistent-tmp"),
+            final_path: root.join("nonexistent-final"),
+            backup: Some(root.join("nonexistent-backup")),
+            materialized: false,
+        });
+        missing_backup.rollback();
+        assert!(missing_backup.finished);
+
+        // Successful materialize + finalize deletes the old-file backup.
+        let mut finalize = PendingTransferFiles::new();
+        let final_path = root.join("finalize.bin");
+        std::fs::write(&final_path, b"old-final").unwrap();
+        let tmp = root.join("tmp-finalize");
+        std::fs::write(&tmp, b"new-final").unwrap();
+        finalize.files.push(PendingTransferFile {
+            tmp,
+            final_path: final_path.clone(),
+            backup: None,
+            materialized: false,
+        });
+        finalize.materialize().unwrap();
+        let backup_path = finalize.files[0].backup.clone().unwrap();
+        assert!(backup_path.exists());
+        assert_eq!(std::fs::read(&final_path).unwrap(), b"new-final");
+        finalize.finalize();
+        assert!(!backup_path.exists());
+        assert_eq!(std::fs::read(&final_path).unwrap(), b"new-final");
+
+        #[cfg(target_os = "linux")]
+        {
+            // /proc/self/status exists but cannot be renamed aside.
+            let mut backup_fail = PendingTransferFiles::new();
+            let tmp = root.join("tmp-backup-fail");
+            std::fs::write(&tmp, b"new").unwrap();
+            backup_fail.files.push(PendingTransferFile {
+                tmp: tmp.clone(),
+                final_path: PathBuf::from("/proc/self/status"),
+                backup: None,
+                materialized: false,
+            });
+            let err = backup_fail.materialize().unwrap_err();
+            assert!(err.message.contains("备份旧文件失败"));
+            assert!(!tmp.exists());
+            assert!(backup_fail.finished);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

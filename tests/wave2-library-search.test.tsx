@@ -287,7 +287,7 @@ describe('SearchView', () => {
     await waitUntil(() => screen.queryByText('已复制「复制后的作品」') !== null)
     expect(copyArtifact).toHaveBeenCalledWith('art-1', 'v1', 'c2')
     expect(onArtifactCopied).toHaveBeenCalledWith('c2', 'copy-id')
-    expect(screen.queryByRole('dialog')).toBeNull()
+    await waitUntil(() => screen.queryByRole('dialog') === null)
 
     // Load more appends offset hits.
     await user.click(screen.getByRole('button', { name: '加载更多' }))

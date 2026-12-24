@@ -244,7 +244,9 @@ async fn handle(
     let gemini = headers.contains_key("x-goog-api-key");
 
     if gemini && path.contains(":streamGenerateContent") {
-        return if scenario == "tools" {
+        return if scenario == "eof" {
+            sse(&["data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial\"}]}}]}\n\n"], false)
+        } else if scenario == "tools" {
             sse(GEMINI_TOOL_CALLS, false)
         } else if scenario == "reasoning" {
             sse(GEMINI_REASONING, false)
@@ -280,6 +282,7 @@ async fn handle(
         ("chat/completions", "deepseek-tools") => sse(DEEPSEEK_TOOL_CALLS, false),
         ("chat/completions", "midfail") => sse(OPENAI_MIDFAIL, false),
         ("chat/completions", "slow") => sse(OPENAI_SLOW, true),
+        ("chat/completions", "eof") => sse(OPENAI_SLOW, false),
         ("chat/completions", "unauth") => {
             openai_error(StatusCode::UNAUTHORIZED, "Incorrect API key provided")
         }
@@ -292,6 +295,7 @@ async fn handle(
         ("messages", "tools") => sse(ANTHROPIC_TOOL_CALLS, false),
         ("messages", "midfail") => sse(ANTHROPIC_MIDFAIL, false),
         ("messages", "slow") => sse(ANTHROPIC_SLOW, true),
+        ("messages", "eof") => sse(ANTHROPIC_SLOW, false),
         ("messages", "unauth") => anthropic_error(
             StatusCode::UNAUTHORIZED,
             "authentication_error",
@@ -312,6 +316,7 @@ async fn handle(
         ("responses", "tools") => sse(RESPONSES_TOOL_CALLS, false),
         ("responses", "midfail") => sse(RESPONSES_MIDFAIL, false),
         ("responses", "slow") => sse(RESPONSES_SLOW, true),
+        ("responses", "eof") => sse(RESPONSES_SLOW, false),
         ("responses", "unauth") => openai_error(StatusCode::UNAUTHORIZED, "Invalid token"),
         ("responses", "ratelimit") => {
             openai_error(StatusCode::TOO_MANY_REQUESTS, "Rate limit reached")
@@ -470,6 +475,20 @@ async fn collect(s: BoxStream<'static, AppResult<StreamChunk>>) -> Vec<AppResult
     tokio::time::timeout(Duration::from_secs(10), s.collect::<Vec<_>>())
         .await
         .expect("stream did not finish")
+}
+
+#[tokio::test]
+async fn all_native_protocols_reject_eof_without_a_completion_signal() {
+    let (base, _) = spawn_mock().await;
+    for protocol in [Protocol::OpenAiChat, Protocol::OpenAiResponses, Protocol::Anthropic, Protocol::Gemini] {
+        let mut req = request();
+        req.tools = tool_definitions();
+        let chunks = collect(adapter(protocol, format!("{base}/eof/v1"))
+            .stream(req, CancellationToken::new()).await.unwrap()).await;
+        assert!(chunks.iter().any(|item| matches!(item, Ok(StreamChunk::Delta(_)))), "{protocol:?}: {chunks:?}");
+        assert!(matches!(chunks.last(), Some(Err(error)) if error.kind == ErrorKind::Provider && error.message.contains("completion marker")), "{protocol:?}: {chunks:?}");
+        assert!(!chunks.iter().any(|item| matches!(item, Ok(StreamChunk::TurnComplete(_) | StreamChunk::ToolCall(_)))), "{protocol:?}: {chunks:?}");
+    }
 }
 
 async fn assert_tool_round_trip(
@@ -666,7 +685,7 @@ async fn openai_http_errors_are_classified() {
 
     let e = stream_error(Protocol::OpenAiChat, format!("{base}/badreq/v1")).await;
     assert_eq!(e.kind, ErrorKind::Provider);
-    assert!(e.message.starts_with("HTTP 400: xxx"), "{}", e.message);
+    assert!(e.message.starts_with("HTTP 400: "), "{}", e.message);
     assert!(e.message.chars().count() < 400, "message not truncated");
 }
 

@@ -836,3 +836,469 @@ mod b06 {
         );
     }
 }
+
+#[cfg(test)]
+mod coverage_gaps {
+    use super::*;
+
+    fn base_v2() -> String {
+        normalize(
+            r#"{"schemaVersion":2,"components":{"intro":{"name":"Intro","type":"Markdown","props":{"content":"First"}}},"layout":{"id":"page","type":"Page","children":[{"ref":"intro"}]},"tray":[]}"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn leaf_expand_and_validate_error_branches() {
+        let empty = json!({"components": {}});
+        assert!(leaf(&empty, "x").unwrap_err().message.contains("missing component"));
+        for bad_props in [json!("not object"), json!({"id": "x"}), json!({"type": "x"}), json!({"children": []})] {
+            let v = json!({"components": {"x": {"name": "X", "type": "Markdown", "props": bad_props}}});
+            assert!(leaf(&v, "x").unwrap_err().message.contains("props must be an object"));
+        }
+
+        // expand errors
+        let mut seen = HashSet::new();
+        let v = json!({"components": {}});
+        let deep = {
+            let mut node = json!({"ref": "x"});
+            for i in 0..9 {
+                node = json!({"id": format!("n{i}"), "type": "Section", "children": [node]});
+            }
+            node
+        };
+        assert!(expand(&v, &deep, &mut seen, 1)
+            .unwrap_err()
+            .message
+            .contains("nesting depth exceeds 8"));
+        assert!(expand(&v, &json!({"ref": 1}), &mut seen, 1)
+            .unwrap_err()
+            .message
+            .contains("ref must be a string"));
+        assert!(expand(&v, &json!({"ref": "x", "extra": 1}), &mut seen, 1)
+            .unwrap_err()
+            .message
+            .contains("only contain ref"));
+        let v_with_x = json!({"components": {"x": {"name": "X", "type": "Markdown", "props": {"content": "a"}}}});
+        let mut seen = HashSet::new();
+        expand(&v_with_x, &json!({"ref": "x"}), &mut seen, 1).unwrap();
+        assert!(expand(&v_with_x, &json!({"ref": "x"}), &mut seen, 1)
+            .unwrap_err()
+            .message
+            .contains("more than once"));
+        let mut seen = HashSet::new();
+        assert!(expand(&v_with_x, &json!({"ref": "missing"}), &mut seen, 1)
+            .unwrap_err()
+            .message
+            .contains("no matching key"));
+        let mut seen = HashSet::new();
+        assert!(expand(&v_with_x, &json!({"id": "c", "type": "Unknown", "children": []}), &mut seen, 1)
+            .unwrap_err()
+            .message
+            .contains("unsupported container type"));
+        let mut seen = HashSet::new();
+        assert!(expand(&v_with_x, &json!({"id": "c", "type": "Page"}), &mut seen, 1)
+            .unwrap_err()
+            .message
+            .contains("children"));
+    }
+
+    #[test]
+    fn validate_inner_variants_components_theme_and_placement_errors() {
+        let mut v = parse_json(&base_v2()).unwrap();
+        // Too many variants
+        let mut variants = Map::new();
+        for i in 0..7 {
+            variants.insert(
+                format!("v{i}"),
+                json!({"layout": v["layout"], "tray": v["tray"], "theme": {}}),
+            );
+        }
+        v["variants"] = Value::Object(variants);
+        assert!(validate(&v).unwrap_err().message.contains("at most 6 variants"));
+        // Reserved / blank / long variant names
+        for name in ["", "  ", "__proto__", "constructor", "prototype"] {
+            let mut vv = parse_json(&base_v2()).unwrap();
+            let mut variants = Map::new();
+            variants.insert(
+                name.to_owned(),
+                json!({"layout": vv["layout"], "tray": vv["tray"], "theme": {}}),
+            );
+            vv["variants"] = Value::Object(variants);
+            assert!(validate(&vv).unwrap_err().message.contains("variant names"), "name {name}");
+        }
+        let mut vv = parse_json(&base_v2()).unwrap();
+        let mut variants = Map::new();
+        variants.insert(
+            "x".repeat(97),
+            json!({"layout": vv["layout"], "tray": vv["tray"], "theme": {}}),
+        );
+        vv["variants"] = Value::Object(variants);
+        assert!(validate(&vv).unwrap_err().message.contains("variant names"));
+        // Variant candidate non-object and invalid nested layout
+        let mut vv = parse_json(&base_v2()).unwrap();
+        vv["variants"] = json!({"bad": 1});
+        assert!(validate(&vv).unwrap_err().message.contains("variants.bad"));
+        let mut vv = parse_json(&base_v2()).unwrap();
+        let mut bad_layout = vv["layout"].clone();
+        bad_layout["type"] = json!("Section");
+        vv["variants"] = json!({"bad": {"layout": bad_layout, "tray": [], "theme": {}}});
+        assert!(validate(&vv).unwrap_err().message.contains("layout root must have type"));
+
+        // >200 components
+        let mut vv = parse_json(&base_v2()).unwrap();
+        let mut comps = Map::new();
+        for i in 0..201 {
+            comps.insert(
+                format!("c{i}"),
+                json!({"name": "X", "type": "Markdown", "props": {"content": "x"}}),
+            );
+        }
+        vv["components"] = Value::Object(comps);
+        assert!(validate_inner(&vv, false)
+            .unwrap_err()
+            .message
+            .contains("at most 200 components"));
+
+        // layout root not Page
+        let mut vv = parse_json(&base_v2()).unwrap();
+        vv["layout"]["type"] = json!("Section");
+        assert!(validate(&vv).unwrap_err().message.contains("layout root must have type \"Page\""));
+
+        // require_uuid rejections: alias, v4 UUID, uppercase UUID
+        let alias = json!({
+            "schemaVersion": 2,
+            "components": {"intro": {"name":"Intro","type":"Markdown","props":{"content":"x"}}},
+            "layout": {"id":"page","type":"Page","children":[{"ref":"intro"}]},
+            "tray": []
+        });
+        assert!(validate(&alias).unwrap_err().message.contains("component keys must be the UUIDs"));
+        let mut vv = parse_json(&base_v2()).unwrap();
+        let intro_key = vv["components"].as_object().unwrap().keys().next().unwrap().clone();
+        let intro_val = vv["components"][&intro_key].clone();
+        let fresh = uuid::Uuid::now_v7().to_string();
+        vv["components"] = json!({fresh.clone(): intro_val});
+        vv["layout"]["children"] = json!([{"ref": fresh}]);
+        validate(&vv).unwrap();
+        let v4 = uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap().to_string();
+        let mut vv = parse_json(&base_v2()).unwrap();
+        let mut comps = vv["components"].as_object().unwrap().clone();
+        let second_key = comps.keys().next().unwrap().clone();
+        let val = comps.remove(&second_key).unwrap();
+        comps.insert(v4.clone(), val);
+        vv["components"] = Value::Object(comps);
+        let mut layout = vv["layout"].clone();
+        layout["children"] = json!([{"ref": v4}]);
+        vv["layout"] = layout;
+        assert!(validate(&vv).unwrap_err().message.contains("canonical UUID v7"));
+
+        // alias key validation
+        for bad_key in ["", &"a".repeat(65), "bad key", "中文"] {
+            let mut comps = Map::new();
+            comps.insert(
+                bad_key.to_owned(),
+                json!({"name":"X","type":"Markdown","props":{"content":"x"}}),
+            );
+            let raw = json!({
+                "schemaVersion": 2,
+                "components": comps,
+                "layout": {"id":"p","type":"Page","children":[{"ref": bad_key}]},
+                "tray": []
+            });
+            let error = validate_inner(&raw, false).unwrap_err();
+            assert!(error.message.contains("alias keys may contain only"), "{bad_key:?}: {}", error.message);
+        }
+
+        // theme branches
+        let mut vv = parse_json(&base_v2()).unwrap();
+        vv["theme"] = json!({"accent": 1});
+        assert!(validate(&vv).unwrap_err().message.contains("accent must be"));
+        let mut vv = parse_json(&base_v2()).unwrap();
+        vv["theme"] = json!({"accent": "#12345"});
+        assert!(validate(&vv).unwrap_err().message.contains("#RRGGBB"));
+        let mut vv = parse_json(&base_v2()).unwrap();
+        vv["theme"] = json!({
+            "accent": "#aBc123",
+            "mode": "auto",
+            "font": "serif",
+            "width": "narrow",
+            "spacing": "relaxed",
+            "radius": "square"
+        });
+        validate(&vv).unwrap();
+        let mut vv = parse_json(&base_v2()).unwrap();
+        vv["theme"] = json!({"unknown": "x"});
+        assert!(validate(&vv).unwrap_err().message.contains("unknown theme key"));
+        let mut vv = parse_json(&base_v2()).unwrap();
+        vv["theme"] = json!({"mode": "purple"});
+        assert!(validate(&vv).unwrap_err().message.contains("must be one of"));
+
+        // tray entry non-string, unplaced component, locked ids validation
+        let mut vv = parse_json(&base_v2()).unwrap();
+        vv["tray"] = json!([1]);
+        assert!(validate(&vv).unwrap_err().message.contains("tray entries"));
+        let mut vv = parse_json(&base_v2()).unwrap();
+        let intro_key = vv["layout"]["children"][0]["ref"].as_str().unwrap().to_owned();
+        vv["components"][uuid::Uuid::now_v7().to_string()] =
+            json!({"name":"Extra","type":"Markdown","props":{"content":"x"}});
+        vv["layout"]["children"] = json!([{"ref": intro_key}]);
+        assert!(validate(&vv).unwrap_err().message.contains("placed neither in layout nor tray"));
+        let mut vv = parse_json(&base_v2()).unwrap();
+        vv["_lockedNodeIds"] = json!(["bad id"]);
+        assert!(validate(&vv).is_err());
+    }
+
+    #[test]
+    fn visible_normalize_and_nested_layout_helpers() {
+        // visible passes through non-v2 unchanged.
+        let v1 = r#"{"schemaVersion":1,"root":{"id":"p","type":"Page","children":[]}}"#;
+        assert_eq!(visible(v1).unwrap(), v1);
+        // normalize passes through non-v2 unchanged.
+        assert_eq!(normalize(v1).unwrap(), v1);
+
+        // Nested containers and alias remapping in both layout and tray.
+        let raw = r#"{
+            "schemaVersion": 2,
+            "components": {
+                "a": {"name":"A","type":"Markdown","props":{"content":"A"}},
+                "b": {"name":"B","type":"Markdown","props":{"content":"B"}},
+                "s": {"name":"S","type":"Section","props":{}}
+            },
+            "layout": {"id":"p","type":"Page","children":[
+                {"id":"s1","type":"Section","children":[{"ref":"a"}]},
+                {"ref":"b"}
+            ]},
+            "tray": ["s"]
+        }"#;
+        // Note: "s" is both a container component and in tray -> invalid composition; use valid tray alias below.
+        let err = normalize(raw).unwrap_err();
+        assert!(!err.message.is_empty());
+        let raw = r#"{
+            "schemaVersion": 2,
+            "components": {
+                "a": {"name":"A","type":"Markdown","props":{"content":"A"}},
+                "b": {"name":"B","type":"Markdown","props":{"content":"B"}},
+                "s": {"name":"S","type":"Markdown","props":{"content":"S"}}
+            },
+            "layout": {"id":"p","type":"Page","children":[
+                {"id":"s1","type":"Section","children":[{"ref":"a"}]},
+                {"ref":"b"}
+            ]},
+            "tray": ["s"]
+        }"#;
+        let out = normalize(raw).unwrap();
+        let v = parse_json(&out).unwrap();
+        assert_eq!(v["layout"]["children"][0]["children"][0]["ref"].as_str().unwrap().len(), 36);
+        assert_eq!(v["tray"][0].as_str().unwrap().len(), 36);
+
+        // Normalizing already-canonical UUID v7 keys preserves them.
+        let base = base_v2();
+        let v = parse_json(&base).unwrap();
+        let id = v["layout"]["children"][0]["ref"].as_str().unwrap();
+        assert!(base.contains(id));
+
+        // rendered nested output.
+        let tree = rendered(&v).unwrap();
+        assert_eq!(tree["type"], "Page");
+    }
+
+    #[test]
+    fn patch_error_branches_for_ops_and_legacy_upgrade() {
+        let base = base_v2();
+        assert!(patch(&base, &[]).unwrap_err().message.contains("between 1 and 200"));
+        let too_many: Vec<Value> = (0..201).map(|_| json!({"op":"move","id":"x"})).collect();
+        assert!(patch(&base, &too_many).unwrap_err().message.contains("between 1 and 200"));
+        assert!(patch(&base, &[json!({"op":"nope"})])
+            .unwrap_err()
+            .message
+            .contains("unsupported op"));
+        assert!(patch(&base, &[json!({"op":"put"})])
+            .unwrap_err()
+            .message
+            .contains("put requires id"));
+        assert!(patch(&base, &[json!({"op":"put","id":"x","type":1,"name":"N","props":{}})])
+            .unwrap_err()
+            .message
+            .contains("requires type"));
+        assert!(patch(&base, &[json!({"op":"setLayout","layout":1,"tray":[]})])
+            .unwrap_err()
+            .message
+            .contains("requires a layout object"));
+        assert!(patch(&base, &[json!({"op":"setLayout","layout":{"id":"p","type":"Page","children":[]}})])
+            .unwrap_err()
+            .message
+            .contains("requires tray"));
+
+        // Legacy v1 upgrade missing id / non-object.
+        let bad_v1 = r#"{"schemaVersion":1,"root":{"id":"p","type":"Page","children":[{"type":"Markdown","content":"x"}]}}"#;
+        assert!(patch(bad_v1, &[json!({"op":"put","id":"b","type":"Chat","name":"AI","props":{}})])
+            .unwrap_err()
+            .message
+            .contains("legacy v1 node is missing id"));
+        let bad_v1_root = r#"{"schemaVersion":1,"root":"not object"}"#;
+        assert!(patch(bad_v1_root, &[json!({"op":"put","id":"b","type":"Chat","name":"AI","props":{}})])
+            .is_err());
+
+        // Schema version other than 1/2 hits v2-disabled fallback arms.
+        let odd = r#"{"schemaVersion":0,"root":{"id":"p","type":"Page","children":[]}}"#;
+        assert!(patch(odd, &[json!({"op":"put","id":"x","type":"Chat","name":"AI","props":{}})])
+            .unwrap_err()
+            .message
+            .contains("only available for v2"));
+        assert!(patch(odd, &[json!({"op":"place","id":"x"})])
+            .unwrap_err()
+            .message
+            .contains("only available for v2"));
+
+        // parentId not container; beforeId missing; afterId missing
+        let intro = parse_json(&base).unwrap()["layout"]["children"][0]["ref"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(patch(&base, &[json!({"op":"move","id":intro,"parentId":"ghost"})])
+            .unwrap_err()
+            .message
+            .contains("not a container"));
+        assert!(patch(&base, &[json!({"op":"move","id":intro,"beforeId":"ghost"})])
+            .unwrap_err()
+            .message
+            .contains("beforeId \"ghost\""));
+    }
+
+    #[test]
+    fn patch_put_variants_layout_shelve_swap_and_place_paths() {
+        let base = base_v2();
+        let intro = parse_json(&base).unwrap()["layout"]["children"][0]["ref"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Put alias twice in same batch + variant tray updates + nested placement + setLayout remap.
+        let out = patch(
+            &base,
+            &[
+                json!({"op":"saveVariant","name":"V1"}),
+                json!({"op":"put","id":"new","type":"Markdown","name":"N","props":{"content":"x"}}),
+                json!({"op":"put","id":"new","type":"Markdown","name":"N2","props":{"content":"y"}}),
+                json!({"op":"put","id":"nested","type":"Markdown","name":"C","props":{"content":"z"},"position":"last"}),
+            ],
+        )
+        .unwrap();
+        let v = parse_json(&out).unwrap();
+        assert_eq!(v["layout"]["children"].as_array().unwrap().len(), 2);
+        assert_eq!(v["tray"].as_array().unwrap().len(), 1);
+        // The saved variant tray received newly put ids.
+        assert!(v["variants"]["V1"]["tray"].as_array().unwrap().len() >= 2);
+
+        // setLayout remaps alias refs in both layout and tray.
+        let out = patch(
+            &base,
+            &[
+                json!({"op":"put","id":"new","type":"Markdown","name":"N","props":{"content":"x"}}),
+                json!({"op":"setLayout","layout":{"id":"page","type":"Page","children":[{"ref":intro},{"ref":"new"}]},"tray":[]}),
+            ],
+        )
+        .unwrap();
+        let v = parse_json(&out).unwrap();
+        assert_eq!(v["layout"]["children"].as_array().unwrap().len(), 2);
+        assert!(v["tray"].as_array().unwrap().is_empty());
+
+        // saveVariant missing name; useVariant missing name; useVariant lists saved variants.
+        assert!(patch(&base, &[json!({"op":"saveVariant","name":"  "})])
+            .unwrap_err()
+            .message
+            .contains("requires name"));
+        assert!(patch(&base, &[json!({"op":"useVariant"})])
+            .unwrap_err()
+            .message
+            .contains("requires name"));
+        let with_variant = patch(&base, &[json!({"op":"saveVariant","name":"Alpha"})]).unwrap();
+        let err = patch(&with_variant, &[json!({"op":"useVariant","name":"Missing"})])
+            .unwrap_err();
+        assert!(err.message.contains("saved variants: Alpha"));
+
+        // setTheme non-object.
+        assert!(patch(&base, &[json!({"op":"setTheme","theme":"dark"})])
+            .unwrap_err()
+            .message
+            .contains("requires a theme object"));
+
+        // Shelve/swap error branches.
+        assert!(patch(&base, &[json!({"op":"swap","id":intro})])
+            .unwrap_err()
+            .message
+            .contains("requires with"));
+        assert!(patch(&base, &[json!({"op":"shelve","id":"missing"})])
+            .unwrap_err()
+            .message
+            .contains("requires a leaf component"));
+        // shelving a container fails (nested Section id)
+        let with_container = patch(
+            &base,
+            &[json!({"op":"setLayout","layout":{"id":"page","type":"Page","children":[{"ref":intro},{"id":"sec","type":"Section","children":[]}]},"tray":[]})],
+        )
+        .unwrap();
+        assert!(patch(&with_container, &[json!({"op":"shelve","id":"sec"})])
+            .unwrap_err()
+            .message
+            .contains("only leaf components"));
+        assert!(patch(&base, &[json!({"op":"swap","id":intro,"with":"ghost"})])
+            .unwrap_err()
+            .message
+            .contains("swap target \"ghost\" is not in tray"));
+        // shelve to tray then place back
+        let shelved = patch(&base, &[json!({"op":"shelve","id":intro})]).unwrap();
+        let err = patch(&shelved, &[json!({"op":"place","id":"missing"})])
+            .unwrap_err();
+        assert!(err.message.contains("requires an id that is in tray"));
+        let placed = patch(&shelved, &[json!({"op":"place","id":intro,"position":"first"})]).unwrap();
+        assert!(parse_json(&placed).unwrap()["tray"].as_array().unwrap().is_empty());
+
+        // Move nested leaf inside a Section container.
+        let nested_base = patch(
+            &base,
+            &[json!({"op":"put","id":"leaf","type":"Markdown","name":"L","props":{"content":"L"},"position":"last"})],
+        )
+        .unwrap();
+        let v = parse_json(&nested_base).unwrap();
+        let leaf_id = v["layout"]["children"].as_array().unwrap().last().unwrap()["ref"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let with_section = patch(
+            &nested_base,
+            &[json!({"op":"setLayout","layout":{"id":"page","type":"Page","children":[{"ref":intro},{"ref":leaf_id},{"id":"sec","type":"Section","children":[]}]},"tray":[]})],
+        )
+        .unwrap();
+        let v = parse_json(&with_section).unwrap();
+        let sec_id = v["layout"]["children"].as_array().unwrap().last().unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let moved = patch(
+            &with_section,
+            &[json!({"op":"move","id":leaf_id,"parentId":sec_id,"afterId":leaf_id})],
+        );
+        // afterId references a child of the container; leaf isn't there yet -> error branch.
+        assert!(moved.is_err());
+        let moved = patch(
+            &with_section,
+            &[json!({"op":"move","id":leaf_id,"parentId":sec_id})],
+        )
+        .unwrap();
+        let v = parse_json(&moved).unwrap();
+        assert_eq!(v["layout"]["children"][1]["children"][0]["ref"], leaf_id);
+
+        // Put an existing component with placement when it is missing from both tray and layout.
+        let mut v = parse_json(&base).unwrap();
+        let stray = uuid::Uuid::now_v7().to_string();
+        v["components"][&stray] = json!({"name":"Stray","type":"Markdown","props":{"content":"s"}});
+        let raw = v.to_string();
+        let err = patch(
+            &raw,
+            &[json!({"op":"put","id":stray,"type":"Markdown","name":"Stray","props":{"content":"s"},"beforeId":intro})],
+        )
+        .unwrap_err();
+        assert!(err.message.contains("found in neither tray nor layout"));
+    }
+}

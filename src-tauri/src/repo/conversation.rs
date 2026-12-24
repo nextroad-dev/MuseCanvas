@@ -1042,3 +1042,456 @@ mod q02r2_05_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod coverage_conversation_tests {
+    use super::*;
+    use crate::contract::{ConversationBatchInput, ErrorKind};
+    use crate::repo::test_conn;
+
+    fn temp_export_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "musecanvas-conv-{name}-{}",
+            crate::repo::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn batch(
+        conn: &Connection,
+        request_id: &str,
+        ids: Vec<String>,
+        action: &str,
+        target: Option<&str>,
+    ) -> ConversationBatchResult {
+        batch_action(
+            conn,
+            &ConversationBatchInput {
+                request_id: request_id.to_owned(),
+                ids,
+                action: action.to_owned(),
+                target: target.map(str::to_owned),
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn tags_move_archive_and_invalid_action_paths_are_covered() {
+        let conn = test_conn();
+        let conv = create(&conn, "标签会话").unwrap();
+        let trashed = create(&conn, "回收会话").unwrap();
+        trash(&conn, &trashed.id).unwrap();
+
+        // Blank tag targets abort the batch with validation errors.
+        let blank_tag = batch_action(
+            &conn,
+            &ConversationBatchInput {
+                request_id: "req-tag-blank".into(),
+                ids: vec![conv.id.clone()],
+                action: "tag".into(),
+                target: Some("   ".into()),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(blank_tag.kind, ErrorKind::Invalid);
+        let blank_untag = batch_action(
+            &conn,
+            &ConversationBatchInput {
+                request_id: "req-untag-blank".into(),
+                ids: vec![conv.id.clone()],
+                action: "untag".into(),
+                target: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(blank_untag.kind, ErrorKind::Invalid);
+
+        // Successful tag hydrates through get/list (sorted).
+        let tagged = batch(&conn, "req-tag-1", vec![conv.id.clone()], "tag", Some("重点"));
+        assert!(tagged.item_results[0].ok);
+        let tagged2 = batch(&conn, "req-tag-2", vec![conv.id.clone()], "tag", Some("归档"));
+        assert!(tagged2.item_results[0].ok);
+        let loaded = get(&conn, &conv.id).unwrap();
+        assert_eq!(loaded.tags, vec!["归档".to_owned(), "重点".to_owned()]);
+        let listed = list(&conn).unwrap();
+        assert!(listed.iter().find(|c| c.id == conv.id).unwrap().tags.contains(&"重点".to_owned()));
+
+        // Trashed conversations cannot be tagged/untagged.
+        assert!(!batch(&conn, "req-tag-trash", vec![trashed.id.clone()], "tag", Some("x")).item_results[0].ok);
+        assert!(!batch(&conn, "req-untag-trash", vec![trashed.id.clone()], "untag", Some("x")).item_results[0].ok);
+
+        // Successful untag removes all matching tags.
+        assert!(batch(&conn, "req-untag-1", vec![conv.id.clone()], "untag", Some("重点")).item_results[0].ok);
+        assert_eq!(get(&conn, &conv.id).unwrap().tags, vec!["归档".to_owned()]);
+
+        // Move validation branches.
+        let project = crate::projects::repo::create(&conn, "项目甲", None, None).unwrap();
+        let archived_project = crate::projects::repo::create(&conn, "归档项目", None, None).unwrap();
+        conn.execute(
+            "UPDATE projects SET archived = 1 WHERE id = ?1",
+            [&archived_project.id],
+        )
+        .unwrap();
+        assert!(!batch(&conn, "req-move-missing", vec![conv.id.clone()], "move", Some("missing-project")).item_results[0].ok);
+        assert!(!batch(&conn, "req-move-archived", vec![conv.id.clone()], "move", Some(&archived_project.id)).item_results[0].ok);
+        assert!(batch(&conn, "req-move-ok", vec![conv.id.clone()], "move", Some(&project.id)).item_results[0].ok);
+        assert_eq!(get(&conn, &conv.id).unwrap().project_id.as_deref(), Some(project.id.as_str()));
+        assert!(batch(&conn, "req-move-none", vec![conv.id.clone()], "move", None).item_results[0].ok);
+        assert_eq!(get(&conn, &conv.id).unwrap().project_id, None);
+
+        // Archive/unarchive item actions.
+        assert!(batch(&conn, "req-archive", vec![conv.id.clone()], "archive", None).item_results[0].ok);
+        assert!(get(&conn, &conv.id).unwrap().archived);
+        assert!(batch(&conn, "req-unarchive", vec![conv.id.clone()], "unarchive", None).item_results[0].ok);
+        assert!(!get(&conn, &conv.id).unwrap().archived);
+
+        // Unsupported action is reported per item.
+        let invalid = batch(&conn, "req-invalid-action", vec![conv.id.clone()], "explode", None);
+        assert!(!invalid.item_results[0].ok);
+        assert!(invalid.item_results[0].error.as_deref().unwrap().contains("explode"));
+    }
+
+    #[test]
+    fn batch_export_edges_and_malformed_cached_replay_are_covered() {
+        let conn = test_conn();
+        let dir = temp_export_dir("export-edges");
+
+        // Malformed cached result is ignored and overwritten by fresh execution.
+        let conv = create(&conn, "缓存损坏").unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO conversation_batch_requests (request_id, action, result_json, created_at)
+             VALUES ('bad-cache', 'archive', '{not-json', 1)",
+            [],
+        )
+        .unwrap();
+        let rerun = batch(&conn, "bad-cache", vec![conv.id.clone()], "archive", None);
+        assert!(!rerun.idempotent_replay);
+        assert!(rerun.item_results[0].ok);
+
+        // Empty safe conversation id is rejected for export.
+        let weird = create(&conn, "奇怪ID").unwrap();
+        conn.execute(
+            "UPDATE conversations SET id = '@@' WHERE id = ?1",
+            [&weird.id],
+        )
+        .unwrap();
+        let weird_res = batch(
+            &conn,
+            "req-export-weird",
+            vec!["@@".to_owned()],
+            "export",
+            Some(&dir.to_string_lossy()),
+        );
+        assert!(!weird_res.item_results[0].ok);
+        assert!(weird_res.item_results[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("无法用于导出文件名"));
+
+        // Existing directory at the destination file path is rejected.
+        let safe_id: String = conv
+            .id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        let target_file = dir.join(format!("conversation-{safe_id}.json"));
+        std::fs::create_dir_all(&target_file).unwrap();
+        let dir_res = batch(
+            &conn,
+            "req-export-dir",
+            vec![conv.id.clone()],
+            "export",
+            Some(&dir.to_string_lossy()),
+        );
+        assert!(!dir_res.item_results[0].ok);
+        assert!(dir_res.item_results[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("符号链接或目录"));
+        std::fs::remove_dir_all(&target_file).unwrap();
+
+        // Existing symlink at the destination file path is rejected.
+        let link_target = dir.join("actual.txt");
+        std::fs::write(&link_target, b"keep").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&link_target, &target_file).unwrap();
+        let link_res = batch(
+            &conn,
+            "req-export-link",
+            vec![conv.id.clone()],
+            "export",
+            Some(&dir.to_string_lossy()),
+        );
+        assert!(!link_res.item_results[0].ok);
+        assert!(link_res.item_results[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("符号链接或目录"));
+        let _ = std::fs::remove_file(&target_file);
+
+        // Cached lookup query error propagates.
+        let conn2 = test_conn();
+        conn2
+            .execute_batch("DROP TABLE conversation_batch_requests;")
+            .unwrap();
+        assert!(batch_action(
+            &conn2,
+            &ConversationBatchInput {
+                request_id: "req-drop".into(),
+                ids: vec![],
+                action: "archive".into(),
+                target: None,
+            }
+        )
+        .is_err());
+
+        // Active conversation query errors for tag/untag propagate from batch_action.
+        let conn3 = test_conn();
+        conn3
+            .execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE conversations;")
+            .unwrap();
+        assert!(batch_action(
+            &conn3,
+            &ConversationBatchInput {
+                request_id: "req-tag-drop".into(),
+                ids: vec!["x".into()],
+                action: "tag".into(),
+                target: Some("t".into()),
+            }
+        )
+        .is_err());
+        assert!(batch_action(
+            &conn3,
+            &ConversationBatchInput {
+                request_id: "req-untag-drop".into(),
+                ids: vec!["x".into()],
+                action: "untag".into(),
+                target: Some("t".into()),
+            }
+        )
+        .is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_update_errors_and_hydration_corruption_are_covered() {
+        // create insert failure.
+        let conn = test_conn();
+        conn.execute_batch(
+            "CREATE TRIGGER abort_conv_insert BEFORE INSERT ON conversations
+             BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+        )
+        .unwrap();
+        assert!(create(&conn, "失败").is_err());
+
+        // set_archived update failure.
+        let conn2 = test_conn();
+        let conv2 = create(&conn2, "归档失败").unwrap();
+        conn2
+            .execute_batch(
+                "CREATE TRIGGER abort_conv_update BEFORE UPDATE ON conversations
+                 BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+            )
+            .unwrap();
+        assert!(set_archived(&conn2, &conv2.id, true).is_err());
+        assert!(set_web_search_enabled(&conn2, &conv2.id, false).is_err());
+
+        // Overlong conversation instructions are rejected.
+        let err = configure(
+            &conn2,
+            &conv2.id,
+            SystemPromptMode::Append,
+            Some(&"x".repeat(crate::repo::settings::MAX_INSTRUCTIONS_CHARS + 1)),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+
+        // Corrupt tag row fails hydration.
+        let conn3 = test_conn();
+        let conv3 = create(&conn3, "标签损坏").unwrap();
+        conn3
+            .execute(
+                "INSERT INTO conversation_tags (conversation_id, tag, created_at) VALUES (?1, X'ff', 1)",
+                [&conv3.id],
+            )
+            .unwrap();
+        assert!(get(&conn3, &conv3.id).is_err());
+    }
+
+    #[test]
+    fn batch_archive_update_error_and_create_or_reuse_error_paths_are_covered() {
+        // Batch archive update error propagates from batch_action.
+        let conn = test_conn();
+        let conv = create(&conn, "批归档失败").unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER abort_batch_archive BEFORE UPDATE ON conversations
+             BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+        )
+        .unwrap();
+        let err = batch_action(
+            &conn,
+            &ConversationBatchInput {
+                request_id: "req-archive-fail".into(),
+                ids: vec![conv.id.clone()],
+                action: "archive".into(),
+                target: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Internal);
+
+        // create_or_reuse_empty: missing project.
+        let conn2 = test_conn();
+        assert_eq!(
+            create_or_reuse_empty(&conn2, "新会话", Some("missing-project"))
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+
+        // create_or_reuse_empty: projects query failure.
+        let conn3 = test_conn();
+        conn3
+            .execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE projects;")
+            .unwrap();
+        assert!(create_or_reuse_empty(&conn3, "新会话", Some("p")).is_err());
+
+        // create_or_reuse_empty: reusable lookup failures for project and global branches.
+        let conn4 = test_conn();
+        conn4
+            .execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE conversations;")
+            .unwrap();
+        assert!(create_or_reuse_empty(&conn4, "新会话", None).is_err());
+
+        let conn5 = test_conn();
+        let project = crate::projects::repo::create(&conn5, "复用项目", None, None).unwrap();
+        conn5
+            .execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE conversations;")
+            .unwrap();
+        assert!(create_or_reuse_empty(&conn5, "新会话", Some(&project.id)).is_err());
+
+        // create_or_reuse_empty: insert failure on new non-default conversation.
+        let conn6 = test_conn();
+        conn6
+            .execute_batch(
+                "CREATE TRIGGER abort_reuse_insert BEFORE INSERT ON conversations
+                 BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+            )
+            .unwrap();
+        assert!(create_or_reuse_empty(&conn6, "全新标题", None).is_err());
+    }
+
+    #[test]
+    fn restore_explicit_original_fallback_and_missing_paths_are_covered() {
+        let conn = test_conn();
+        let project = crate::projects::repo::create(&conn, "恢复目标", None, None).unwrap();
+
+        // Explicit existing fallback project.
+        let explicit = create(&conn, "显式恢复").unwrap();
+        trash(&conn, &explicit.id).unwrap();
+        let restored = restore(&conn, &explicit.id, Some(&project.id)).unwrap();
+        assert_eq!(restored.project_id.as_deref(), Some(project.id.as_str()));
+        assert_eq!(restored.deleted_at, None);
+        assert_eq!(restored.original_project_id, None);
+
+        // Explicit missing fallback project.
+        assert_eq!(
+            restore(&conn, &explicit.id, Some("missing-project"))
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+
+        // Original project still exists -> restored to it.
+        let original = create(&conn, "原项目恢复").unwrap();
+        conn.execute(
+            "UPDATE conversations SET project_id = ?1 WHERE id = ?2",
+            params![project.id, original.id],
+        )
+        .unwrap();
+        trash(&conn, &original.id).unwrap();
+        let restored_orig = restore(&conn, &original.id, None).unwrap();
+        assert_eq!(restored_orig.project_id.as_deref(), Some(project.id.as_str()));
+
+        // Original project deleted -> fallback to unassigned (None).
+        let orphan = create(&conn, "原项目已删").unwrap();
+        trash(&conn, &orphan.id).unwrap();
+        conn.execute(
+            "UPDATE conversations SET original_project_id = 'gone-project' WHERE id = ?1",
+            [&orphan.id],
+        )
+        .unwrap();
+        let restored_orphan = restore(&conn, &orphan.id, None).unwrap();
+        assert_eq!(restored_orphan.project_id, None);
+        assert_eq!(restored_orphan.deleted_at, None);
+    }
+
+    #[test]
+    fn restore_query_errors_batch_move_error_and_export_overwrite_are_covered() {
+        // Explicit fallback project lookup SQL error.
+        let conn = test_conn();
+        let conv = create(&conn, "显式查询失败").unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE projects;")
+            .unwrap();
+        assert!(restore(&conn, &conv.id, Some("p")).is_err());
+
+        // Original project lookup SQL error.
+        let conn2 = test_conn();
+        let conv2 = create(&conn2, "原项目查询失败").unwrap();
+        conn2
+            .execute(
+                "UPDATE conversations SET original_project_id = 'orig' WHERE id = ?1",
+                [&conv2.id],
+            )
+            .unwrap();
+        conn2
+            .execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE projects;")
+            .unwrap();
+        assert!(restore(&conn2, &conv2.id, None).is_err());
+
+        // Batch move project existence query SQL error.
+        let conn3 = test_conn();
+        let conv3 = create(&conn3, "移动查询失败").unwrap();
+        conn3
+            .execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE projects;")
+            .unwrap();
+        assert!(batch_action(
+            &conn3,
+            &ConversationBatchInput {
+                request_id: "req-move-drop".into(),
+                ids: vec![conv3.id.clone()],
+                action: "move".into(),
+                target: Some("p".into()),
+            }
+        )
+        .is_err());
+
+        // Export overwriting an existing regular file succeeds.
+        let conn4 = test_conn();
+        let conv4 = create(&conn4, "覆盖导出").unwrap();
+        let dir = temp_export_dir("overwrite");
+        let first = batch(
+            &conn4,
+            "req-overwrite-1",
+            vec![conv4.id.clone()],
+            "export",
+            Some(&dir.to_string_lossy()),
+        );
+        assert!(first.item_results[0].ok);
+        let second = batch(
+            &conn4,
+            "req-overwrite-2",
+            vec![conv4.id.clone()],
+            "export",
+            Some(&dir.to_string_lossy()),
+        );
+        assert!(second.item_results[0].ok);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

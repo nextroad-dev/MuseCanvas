@@ -154,6 +154,7 @@ pub fn export(
     destination_path: &str,
     allow_overwrite: bool,
 ) -> AppResult<BackupExportResult> {
+    let _operation = crate::backup::maintenance::begin_operation(&state.db)?;
     let trimmed = destination_path.trim();
     if trimmed.is_empty() {
         return Err(AppError::invalid("请选择备份保存路径"));
@@ -205,6 +206,7 @@ pub fn restore_confirm(
     if trimmed.is_empty() {
         return Err(AppError::invalid("请选择要恢复的备份文件"));
     }
+    let _maintenance = crate::backup::maintenance::begin_maintenance(&state.db)?;
     ensure_idle(state)?;
     let max_schema = max_supported_schema(state)?;
     let result = {
@@ -299,6 +301,9 @@ mod tests {
             ErrorKind::Invalid
         );
         state.inflight.lock().unwrap().clear();
+        let operation = crate::backup::maintenance::begin_operation(&state.db).unwrap();
+        assert!(restore_confirm(&state, "whatever.zip", "sha").unwrap_err().message.contains("正在运行的任务"));
+        drop(operation);
 
         // Export, inspect, and restore round-trip against the temp data dir.
         let archive = dir.join("roundtrip.zip");
@@ -312,5 +317,93 @@ mod tests {
 
         assert!(inspect(&state, dir.join("missing.zip").to_string_lossy().as_ref()).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn command_state(state: &AppState) -> State<'_, AppState> {
+        assert_eq!(
+            std::mem::size_of::<State<'_, AppState>>(),
+            std::mem::size_of::<&AppState>()
+        );
+        // SAFETY: `tauri::State` is a single-field wrapper around `&T`; tests invoke commands
+        // directly without a Tauri runtime.
+        unsafe { std::mem::transmute::<&AppState, State<'_, AppState>>(state) }
+    }
+
+    #[test]
+    fn backup_command_wrappers_export_inspect_restore_and_error_paths() {
+        let dir = std::env::temp_dir().join(format!("mc-commands-backup-wrap-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = db::open(&dir.join(DB_FILE_NAME)).unwrap();
+        let state = AppState::new_with_data_dir(
+            conn,
+            Arc::new(InMemoryCredentialStore::new()),
+            dir.clone(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            backup_export(command_state(&state), "   ".into(), None)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        );
+        assert_eq!(
+            backup_inspect_archive(command_state(&state), "  ".into())
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        );
+        assert_eq!(
+            backup_restore_confirm(command_state(&state), "  ".into(), "sha".into())
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        );
+
+        let archive = dir.join("wrapped.zip");
+        let archive_str = archive.to_string_lossy().into_owned();
+        let exported = backup_export(
+            command_state(&state),
+            archive_str.clone(),
+            Some(false),
+        )
+        .unwrap();
+        assert!(archive.exists());
+        assert_eq!(exported.path, archive_str);
+
+        let preview = backup_inspect_archive(command_state(&state), archive_str.clone()).unwrap();
+        assert_eq!(preview.archive_sha256, exported.sha256);
+        let restored = backup_restore_confirm(
+            command_state(&state),
+            archive_str,
+            preview.archive_sha256.clone(),
+        )
+        .unwrap();
+        assert_eq!(restored.schema_version, preview.manifest.schema_version);
+
+        // A poisoned inflight lock surfaces as an internal error before touching the archive.
+        let poisoned_dir =
+            std::env::temp_dir().join(format!("mc-commands-backup-poison-{}", repo::new_id()));
+        std::fs::create_dir_all(&poisoned_dir).unwrap();
+        let conn = db::open(&poisoned_dir.join(DB_FILE_NAME)).unwrap();
+        let poisoned = AppState::new_with_data_dir(
+            conn,
+            Arc::new(InMemoryCredentialStore::new()),
+            poisoned_dir.clone(),
+        )
+        .unwrap();
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                let _guard = poisoned.inflight.lock().unwrap();
+                panic!("poison inflight lock");
+            });
+            let _ = handle.join();
+        });
+        let err = restore_confirm(&poisoned, "whatever.zip", "sha").unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Internal);
+        assert!(err.message.contains("inflight lock poisoned"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&poisoned_dir);
     }
 }

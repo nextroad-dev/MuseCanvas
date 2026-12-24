@@ -8,7 +8,7 @@ import type {
   ArtifactVersion,
   SourceBindingView,
 } from '@/lib/contract'
-import { useHtmlPreview } from '@/features/artifact/html-preview'
+import { useHtmlPreview, restrictPreviewNetwork } from '@/features/artifact/html-preview'
 import { parseSvgDimensions, SvgPreview } from '@/features/artifact/svg-preview'
 import { ArtifactRenderer, type ManagedPreviewState } from '@/features/artifact/artifact-renderer'
 import {
@@ -19,7 +19,7 @@ import { ComponentChat, ChatScope } from '@/features/artifact/component-chat'
 import { DraftPreview } from '@/features/artifact/draft-preview'
 import { ChartDataTable, EChartsRenderer } from '@/features/artifact/echarts-renderer'
 import type { ChartSpec, CompositionNode, CompositionSpec } from '@/features/artifact/spec'
-import { __setStoreApiForTest, loadProviders, selectModel } from '@/state/store'
+import { __setStoreApiForTest, getState, loadProviders, selectModel, setStrictOffline } from '@/state/store'
 
 function makeDoc(overrides: Partial<ArtifactDocument> = {}): ArtifactDocument {
   return {
@@ -157,8 +157,8 @@ afterEach(() => {
   localStorage.clear()
 })
 
-function HtmlProbe({ html }: { html: string }) {
-  const state = useHtmlPreview(html)
+function HtmlProbe({ html, allowNetwork = false }: { html: string; allowNetwork?: boolean }) {
+  const state = useHtmlPreview(html, allowNetwork)
   return (
     <div
       data-testid="html-probe"
@@ -173,17 +173,53 @@ function HtmlProbe({ html }: { html: string }) {
 }
 
 describe('html-preview hook (browser and desktop)', () => {
-  it('browser mode returns raw srcDoc and updates when html changes', async () => {
+  it('browser mode prepends an offline policy before HTML and updates the protected document', async () => {
     setDesktopFlag(false)
     const { rerender } = render(<HtmlProbe html="<p>one</p>" />)
     const probe = screen.getByTestId('html-probe')
-    expect(probe.getAttribute('data-srcdoc')).toBe('<p>one</p>')
+    expect(probe.getAttribute('data-srcdoc')).toBe(restrictPreviewNetwork('<p>one</p>'))
     expect(probe.getAttribute('data-ready')).toBe('true')
     expect(probe.getAttribute('data-src')).toBe('')
     rerender(<HtmlProbe html="<p>two</p>" />)
     await waitFor(() => {
-      expect(screen.getByTestId('html-probe').getAttribute('data-srcdoc')).toBe('<p>two</p>')
+      expect(screen.getByTestId('html-probe').getAttribute('data-srcdoc')).toBe(restrictPreviewNetwork('<p>two</p>'))
     })
+  })
+
+  it('static preview removes scripts, meta refresh, event handlers and external resource URLs before parsing', () => {
+    const original = '<html><head><meta http-equiv="refresh" content="0;url=https://blocked.invalid/refresh"></head><body onload="location.href=\'https://blocked.invalid/event\'"><p>Readable content</p><script>location.href="https://blocked.invalid/script"</script><img src="https://blocked.invalid/image"><a href="https://blocked.invalid/link">External link</a></body></html>'
+    const restricted = restrictPreviewNetwork(original)
+    expect(restricted).toContain('Readable content')
+    expect(restricted).toContain("script-src 'none'")
+    expect(restricted).not.toContain('<script')
+    expect(restricted).not.toContain('http-equiv="refresh"')
+    expect(restricted).not.toContain('onload=')
+    expect(restricted).not.toContain('https://blocked.invalid')
+  })
+
+  it('passes explicit network consent to the desktop registry and releases the old registration on revocation', async () => {
+    const registrations: Array<{ html: unknown; allowNetwork: unknown }> = []
+    const released: string[] = []
+    installTauriInvoke(async (cmd, args) => {
+      if (cmd === 'artifact_preview_register') {
+        registrations.push({ html: args?.html, allowNetwork: args?.allowNetwork })
+        return { id: 'registry-' + registrations.length, url: 'about:blank#' + registrations.length }
+      }
+      if (cmd === 'artifact_preview_release') released.push(String(args?.id))
+    })
+    const view = render(<HtmlProbe html="<p>network probe</p>" />)
+    await waitFor(() => expect(registrations).toHaveLength(1))
+    expect(Boolean(registrations[0]?.allowNetwork)).toBe(false)
+    view.rerender(<HtmlProbe html="<p>network probe</p>" allowNetwork />)
+    await waitFor(() => expect(registrations).toHaveLength(2))
+    expect(registrations[1]?.allowNetwork).toBe(true)
+    expect(released).toContain('registry-1')
+    view.rerender(<HtmlProbe html="<p>network probe</p>" />)
+    await waitFor(() => expect(registrations).toHaveLength(3))
+    expect(Boolean(registrations[2]?.allowNetwork)).toBe(false)
+    expect(released).toContain('registry-2')
+    view.unmount()
+    await waitFor(() => expect(released).toContain('registry-3'))
   })
 
   it('desktop mode registers, releases on unmount, and handles success and errors', async () => {
@@ -599,6 +635,54 @@ describe('ArtifactRenderer all artifact types, sources and repair', () => {
     failed2.unmount()
   })
 
+  for (const managed of [false, true]) {
+    it((managed ? 'managed' : 'standalone') + ' HTML requires consent, replaces frames on revocation, and cannot regain consent after offline mode', async () => {
+      const document = makeDoc({ title: '联网权限测试', content: '<html><body><img src="https://blocked.invalid/image.png"><script>fetch("https://blocked.invalid/probe")</script></body></html>' })
+      const identity = { conversationId: document.conversationId, artifactId: document.id, versionId: document.versionId, attempt: 1 }
+      const preview = managed ? makeManaged({ stage: 'ready', phase: 'content', previewSrcDoc: document.content, displayedContent: document.content, displayedAttempt: identity }) : undefined
+      const preferences = getState().preferences
+      __setStoreApiForTest({ strictOfflineSet: async (offline) => ({ ...preferences, strictOffline: offline }) })
+      const view = render(<ArtifactRenderer artifact={document} managedPreview={preview} />)
+      try {
+        const original = await screen.findByTitle(document.title) as HTMLIFrameElement
+        expect(original.getAttribute('sandbox')).toBe('allow-scripts')
+        expect(original.getAttribute('srcdoc')).toContain("connect-src 'none'")
+        expect(original.getAttribute('srcdoc')?.indexOf('Content-Security-Policy')).toBeLessThan(original.getAttribute('srcdoc')?.indexOf('<img') ?? 0)
+        fireEvent.click(screen.getByRole('button', { name: '允许此预览联网' }))
+        const online = await screen.findByTitle(document.title) as HTMLIFrameElement
+        expect(online).not.toBe(original)
+        expect(original.isConnected).toBe(false)
+        expect(online.getAttribute('srcdoc')).not.toContain("connect-src 'none'")
+        expect(screen.getByRole('button', { name: '撤回联网授权' })).toBeTruthy()
+        fireEvent.click(screen.getByRole('button', { name: '撤回联网授权' }))
+        const revoked = await screen.findByTitle(document.title) as HTMLIFrameElement
+        expect(online.isConnected).toBe(false)
+        expect(revoked.getAttribute('srcdoc')).toContain("connect-src 'none'")
+        fireEvent.click(screen.getByRole('button', { name: '允许此预览联网' }))
+        const active = await screen.findByTitle(document.title) as HTMLIFrameElement
+        fireEvent.load(active)
+        let acknowledge!: (preferences: typeof preferences) => void
+        __setStoreApiForTest({ strictOfflineSet: () => new Promise((resolve) => { acknowledge = resolve }) })
+        let offline!: ReturnType<typeof setStrictOffline>
+        act(() => { offline = setStrictOffline(true) })
+        expect(active.isConnected).toBe(false)
+        expect(screen.queryByTitle(document.title)).toBeNull()
+        expect((screen.getByRole('button', { name: '允许此预览联网' }) as HTMLButtonElement).disabled).toBe(true)
+        await act(async () => { acknowledge({ ...preferences, strictOffline: true }); await offline })
+        __setStoreApiForTest({ strictOfflineSet: async (value) => ({ ...preferences, strictOffline: value }) })
+        await act(async () => { await setStrictOffline(false) })
+        const resumed = await screen.findByTitle(document.title) as HTMLIFrameElement
+        expect(resumed).not.toBe(active)
+        expect(resumed.getAttribute('srcdoc')).toContain("connect-src 'none'")
+        expect(screen.queryByRole('button', { name: '撤回联网授权' })).toBeNull()
+      } finally {
+        view.unmount()
+        Object.assign(getState(), { strictOffline: false, webappPreviewOfflineBlocked: false })
+        __setStoreApiForTest(null)
+      }
+    })
+  }
+
   it('managed HTML preview reflects stage, phase, error, src/srcDoc and iframe load identity', async () => {
     const user = userEvent.setup()
     const onContinueWaiting = mock(() => {})
@@ -681,7 +765,7 @@ describe('ArtifactRenderer all artifact types, sources and repair', () => {
     )
     const frame2 = screen.getByTitle('托管网页') as HTMLIFrameElement
     expect(frame2.getAttribute('src')).toBeNull()
-    expect(frame2.getAttribute('srcdoc')).toBe('<p>srcDoc</p>')
+    expect(frame2.getAttribute('srcdoc')).toBe(restrictPreviewNetwork('<p>srcDoc</p>'))
     fireEvent.load(frame2)
     expect(onIframeLoad).toHaveBeenCalledTimes(1)
 

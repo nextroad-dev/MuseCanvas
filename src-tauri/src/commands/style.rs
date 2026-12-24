@@ -185,4 +185,43 @@ mod tests {
             Some(ProjectStyleOverride::Custom { .. })
         ));
     }
+
+    fn command_state(state: &AppState) -> State<'_, AppState> {
+        assert_eq!(
+            std::mem::size_of::<State<'_, AppState>>(),
+            std::mem::size_of::<&AppState>()
+        );
+        // SAFETY: `tauri::State` is a single-field wrapper around `&T`; tests invoke commands
+        // directly without a Tauri runtime.
+        unsafe { std::mem::transmute::<&AppState, State<'_, AppState>>(state) }
+    }
+
+    #[test]
+    fn style_pack_command_wrappers_cover_list_create_update_impact_delete() {
+        let state = state();
+        assert!(style_pack_list(command_state(&state)).unwrap().is_empty());
+
+        let created = style_pack_create(command_state(&state), sample_input("命令风格")).unwrap();
+        assert_eq!(created.name, "命令风格");
+        assert_eq!(
+            style_pack_list(command_state(&state)).unwrap(),
+            vec![created.clone()]
+        );
+
+        let updated = style_pack_update(
+            command_state(&state),
+            created.id.clone(),
+            sample_input("命令风格-更新"),
+        )
+        .unwrap();
+        assert_eq!(updated.id, created.id);
+        assert_eq!(updated.name, "命令风格-更新");
+
+        let impact = style_pack_delete_impact(command_state(&state), created.id.clone()).unwrap();
+        assert_eq!(impact.pack_id, created.id);
+
+        let deleted = style_pack_delete(command_state(&state), created.id.clone()).unwrap();
+        assert_eq!(deleted.deleted_pack_id, created.id);
+        assert!(style_pack_list(command_state(&state)).unwrap().is_empty());
+    }
 }

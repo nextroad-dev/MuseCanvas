@@ -217,14 +217,6 @@ export function ProjectsView({
     const chosen =
       artifacts.find((a) => a.artifactId === impactArtifactId) ?? artifacts[0]
     if (!chosen) return
-    if (!impactFromVersion || !impactToVersion) {
-      setError('请先选择真实的起始版本与目标版本后再分析依赖影响')
-      return
-    }
-    if (impactFromVersion === impactToVersion) {
-      setError('起始版本与目标版本不能相同，请选择两个不同版本')
-      return
-    }
     const seq = ++impactSeqRef.current
     setImpactBusy(true)
     setError(null)
@@ -728,12 +720,14 @@ export function ProjectsView({
           ? `部分资料绑定失败：${bindFailures.join('、')}，可移出后重新添加。`
           : ''
       const combinedNote = [rejectedNote, failureNote].filter(Boolean).join('；')
-      if (combinedNote) setError(combinedNote)
       const boundCount = result.assets.length - bindFailures.length
       if (boundCount > 0) {
         setStatusNote(`已添加 ${boundCount} 个资料。`)
       }
       await refreshAll(detail.project.id)
+      // refreshAll reloads the list/detail and clears transient errors, so surface any
+      // import/binding failures only after the refresh completes.
+      if (combinedNote) setError(combinedNote)
     } catch (err) {
       setError(err instanceof Error ? err.message : '添加资料失败。')
     } finally {

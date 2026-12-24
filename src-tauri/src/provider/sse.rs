@@ -6,10 +6,12 @@
 
 use super::http::network_error;
 use super::StreamChunk;
-use crate::contract::AppResult;
+use crate::contract::{AppError, AppResult, ErrorKind};
 use futures_util::stream::{self, BoxStream, Stream, StreamExt};
 use std::collections::VecDeque;
 use std::pin::Pin;
+use std::time::Duration;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,7 +127,12 @@ impl Flow {
 pub trait SseHandler: Send + 'static {
     /// An `Err` is yielded as the stream's last item.
     fn on_event(&mut self, ev: SseEvent) -> AppResult<Flow>;
-    /// Called once when the response ends normally (done or end of body); not on
+    /// Some protocols signal completion in a final data event rather than a
+    /// standalone terminator. EOF is successful only after that explicit signal.
+    fn completed_at_eof(&self) -> bool {
+        false
+    }
+    /// Called once when the response ends normally after a completion signal; not on
     /// errors or cancellation. Typically yields the accumulated usage.
     fn on_end(&mut self) -> Vec<StreamChunk>;
 }
@@ -139,6 +146,9 @@ struct State<H> {
     handler: H,
     cancel: CancellationToken,
     finished: bool,
+    idle_timeout: Duration,
+    idle_deadline: Instant,
+    total_deadline: Instant,
 }
 
 impl<H: SseHandler> State<H> {
@@ -180,6 +190,23 @@ pub fn sse_stream<H: SseHandler>(
     handler: H,
 ) -> BoxStream<'static, AppResult<StreamChunk>> {
     let body: ByteStream = Box::pin(resp.bytes_stream().map(|r| r.map(|b| b.to_vec())));
+    stream_body(
+        body,
+        cancel,
+        handler,
+        super::STREAM_IDLE_TIMEOUT,
+        super::STREAM_TOTAL_TIMEOUT,
+    )
+}
+
+fn stream_body<H: SseHandler>(
+    body: ByteStream,
+    cancel: CancellationToken,
+    handler: H,
+    idle_timeout: Duration,
+    total_timeout: Duration,
+) -> BoxStream<'static, AppResult<StreamChunk>> {
+    let now = Instant::now();
     let state = State {
         body,
         parser: SseParser::default(),
@@ -187,6 +214,9 @@ pub fn sse_stream<H: SseHandler>(
         handler,
         cancel,
         finished: false,
+        idle_timeout,
+        idle_deadline: now + idle_timeout,
+        total_deadline: now + total_timeout,
     };
     stream::unfold(state, |mut st| async move {
         loop {
@@ -202,10 +232,23 @@ pub fn sse_stream<H: SseHandler>(
             let next = tokio::select! {
                 biased;
                 _ = st.cancel.cancelled() => return None,
+                _ = tokio::time::sleep_until(st.total_deadline) => {
+                    st.pending.push_back(Err(AppError::new(ErrorKind::Network, "provider stream exceeded its total time budget")));
+                    st.finished = true;
+                    continue;
+                },
+                _ = tokio::time::sleep_until(st.idle_deadline) => {
+                    st.pending.push_back(Err(AppError::new(ErrorKind::Network, "provider stream timed out waiting for data")));
+                    st.finished = true;
+                    continue;
+                },
                 next = st.body.next() => next,
             };
             match next {
                 Some(Ok(bytes)) => {
+                    if !bytes.is_empty() {
+                        st.idle_deadline = Instant::now() + st.idle_timeout;
+                    }
                     for ev in st.parser.push(&bytes) {
                         if st.dispatch(ev) {
                             break;
@@ -220,7 +263,17 @@ pub fn sse_stream<H: SseHandler>(
                     if let Some(ev) = st.parser.finish() {
                         st.dispatch(ev);
                     }
-                    st.end();
+                    if !st.finished {
+                        if st.handler.completed_at_eof() {
+                            st.end();
+                        } else {
+                            st.pending.push_back(Err(AppError::new(
+                                ErrorKind::Provider,
+                                "provider stream ended before its completion marker",
+                            )));
+                            st.finished = true;
+                        }
+                    }
                 }
             }
         }
@@ -355,6 +408,9 @@ mod tests {
             handler: DoneHandler,
             cancel: CancellationToken::new(),
             finished: false,
+            idle_timeout: super::super::STREAM_IDLE_TIMEOUT,
+            idle_deadline: Instant::now() + super::super::STREAM_IDLE_TIMEOUT,
+            total_deadline: Instant::now() + super::super::STREAM_TOTAL_TIMEOUT,
         };
         assert!(state.dispatch(ev(None, "first")));
         assert!(state.finished);
@@ -382,7 +438,9 @@ mod tests {
         )
         .collect::<Vec<_>>()
         .await;
-        assert!(chunks.is_empty());
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].as_ref().unwrap_err().kind, ErrorKind::Provider);
+        assert!(chunks[0].as_ref().unwrap_err().message.contains("completion marker"));
         assert_eq!(*seen.lock().unwrap(), vec!["tail".to_owned()]);
     }
 
@@ -405,6 +463,58 @@ mod tests {
             .await;
         assert!(chunks.is_empty());
         assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn missing_completion_marker_never_flushes_end_chunks() {
+        struct Handler;
+        impl SseHandler for Handler {
+            fn on_event(&mut self, event: SseEvent) -> AppResult<Flow> {
+                Ok(Flow::chunk(StreamChunk::Delta(event.data)))
+            }
+            fn on_end(&mut self) -> Vec<StreamChunk> {
+                vec![StreamChunk::TurnComplete(super::super::TurnFinishReason::ToolCalls)]
+            }
+        }
+        let body: ByteStream = Box::pin(stream::iter(vec![Ok(b"data: partial\n\n".to_vec())]));
+        let chunks = stream_body(body, CancellationToken::new(), Handler, Duration::from_secs(1), Duration::from_secs(2))
+            .collect::<Vec<_>>().await;
+        assert_eq!(chunks.len(), 2);
+        assert!(matches!(&chunks[0], Ok(StreamChunk::Delta(text)) if text == "partial"));
+        assert_eq!(chunks[1].as_ref().unwrap_err().kind, ErrorKind::Provider);
+    }
+
+    #[tokio::test]
+    async fn trailing_explicit_marker_completes_successfully() {
+        let body: ByteStream = Box::pin(stream::iter(vec![Ok(b"data: done".to_vec())]));
+        let chunks = stream_body(body, CancellationToken::new(), DoneHandler, Duration::from_secs(1), Duration::from_secs(2))
+            .collect::<Vec<_>>().await;
+        assert!(chunks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn idle_stream_returns_one_timeout_and_ends() {
+        let body: ByteStream = Box::pin(stream::pending());
+        let chunks = stream_body(body, CancellationToken::new(), DoneHandler, Duration::from_millis(5), Duration::from_secs(1))
+            .collect::<Vec<_>>().await;
+        assert_eq!(chunks.len(), 1);
+        let error = chunks[0].as_ref().unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Network);
+        assert!(error.message.contains("waiting for data"));
+    }
+
+    #[tokio::test]
+    async fn heartbeat_data_does_not_reset_total_budget() {
+        let body: ByteStream = Box::pin(stream::unfold((), |_| async {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            Some((Ok(b": heartbeat\n\n".to_vec()), ()))
+        }));
+        let chunks = stream_body(body, CancellationToken::new(), DoneHandler, Duration::from_secs(1), Duration::from_millis(10))
+            .collect::<Vec<_>>().await;
+        assert_eq!(chunks.len(), 1);
+        let error = chunks[0].as_ref().unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Network);
+        assert!(error.message.contains("total time budget"));
     }
 
     #[tokio::test]

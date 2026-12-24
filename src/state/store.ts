@@ -2,6 +2,7 @@
 // `useSyncExternalStore`; no state library needed at this size.
 
 import { useSyncExternalStore } from 'react'
+import { requestEditorLeave } from '@/lib/editor-leave-guard'
 import { classifyChatTaskKind } from '@/features/chat/task-kind'
 import { api as defaultApi, type Api } from '@/lib/backend'
 
@@ -504,6 +505,8 @@ export interface State {
   toolApprovalPolicy: ToolApprovalPolicy
   /** Strict Offline mode: blocks all outbound network requests and cancels inflight tasks immediately. */
   strictOffline: boolean
+  /** Imported frames stop on offline intent, even before acknowledgement or if enabling fails. */
+  webappPreviewOfflineBlocked: boolean
   providersLoaded: boolean
   providers: Provider[]
   models: Record<string, Model[]>
@@ -583,6 +586,7 @@ let state: State = {
   pendingToolApprovals: [],
   toolApprovalPolicy: 'ask',
   strictOffline: false,
+  webappPreviewOfflineBlocked: false,
   providersLoaded: false,
   providers: [],
   models: {},
@@ -966,8 +970,14 @@ export async function updateRuntimePreferences(patch: RuntimePreferencesPatch): 
   }
 }
 
+let strictOfflineRequestSeq = 0
+
 export async function setStrictOffline(offline: boolean): Promise<RuntimePreferences | null> {
+  const requestSeq = ++strictOfflineRequestSeq
   if (offline) {
+    // Stop imported frames immediately without claiming native policy has already
+    // succeeded. A failed acknowledgement must not silently resume those frames.
+    set({ webappPreviewOfflineBlocked: true })
     const inflightIds = Object.keys(state.inflight)
     for (const mid of inflightIds) {
       void cancel(mid)
@@ -975,15 +985,17 @@ export async function setStrictOffline(offline: boolean): Promise<RuntimePrefere
   }
   try {
     const preferences = await api.strictOfflineSet(offline)
+    if (requestSeq !== strictOfflineRequestSeq) return preferences
     set({
       strictOffline: Boolean(preferences.strictOffline),
+      webappPreviewOfflineBlocked: offline || Boolean(preferences.strictOffline),
       preferences,
       preferencesLoaded: true,
       loadError: null,
     })
     return preferences
   } catch (e) {
-    set({ loadError: toAppError(e) })
+    if (requestSeq === strictOfflineRequestSeq) set({ loadError: toAppError(e) })
     return null
   }
 }
@@ -1287,6 +1299,40 @@ function persistedBounds(messages: readonly Message[]): {
   }
 }
 
+const MAX_LOADED_MESSAGES = 240
+const MAX_LOADED_MESSAGE_CHARS = 2_000_000
+
+function boundedMessageWindow(messages: Message[], inflight: Record<string, Inflight>, keep: 'older' | 'newer') {
+  const next = [...messages]
+  let chars = next.reduce((sum, m) => sum + m.content.length + (m.reasoningContent?.length ?? 0) + JSON.stringify(m.blocks ?? []).length, 0)
+  let removedOlder = false
+  let removedNewer = false
+  const removedIds: string[] = []
+  while ((next.length > MAX_LOADED_MESSAGES || chars > MAX_LOADED_MESSAGE_CHARS) && next.length > 1) {
+    const canEvict = (m: Message) => !inflight[m.id] && !isLocalId(m.id)
+    const index = keep === 'older' ? next.length - 1 : 0
+    // Keep a contiguous cursor window. A live boundary temporarily softens
+    // the budget rather than creating an unrecoverable gap around that turn.
+    if (!canEvict(next[index])) break
+    const [removed] = next.splice(index, 1)
+    removedIds.push(removed.id)
+    stableMessageKeys.delete(removed.id)
+    conversationSourceMessageIds.get(removed.conversationId)?.delete(removed.id)
+    conversationLifecycles.get(removed.conversationId)?.sourceSeqByMsgId.delete(removed.id)
+    chars -= removed.content.length + (removed.reasoningContent?.length ?? 0) + JSON.stringify(removed.blocks ?? []).length
+    if (keep === 'older') removedNewer = true
+    else removedOlder = true
+  }
+  return { messages: next, removedOlder, removedNewer, removedIds }
+}
+
+function withoutEvictedSources(sources: Record<string, SourceBindingView[]>, removedIds: string[]) {
+  if (removedIds.length === 0) return sources
+  const next = { ...sources }
+  for (const id of removedIds) delete next[id]
+  return next
+}
+
 /** Merges an incoming paginated slice (older or newer) with existing messages without duplicates or ordering drift. */
 export function mergeMessagePage(
   existing: Message[],
@@ -1358,6 +1404,9 @@ export async function loadMessages(
           nextList = mergeLoadedMessages(page.messages, existing, s.inflight)
         }
 
+        const window = boundedMessageWindow(nextList, s.inflight, 'newer')
+        nextList = window.messages
+        hasOlder ||= window.removedOlder
         const bounds = persistedBounds(nextList)
         const messageLoadErrors = s.messageLoadErrors[conversationId]
           ? { ...s.messageLoadErrors, [conversationId]: null }
@@ -1367,6 +1416,7 @@ export async function loadMessages(
             ...s.messages,
             [conversationId]: nextList,
           },
+          messageSources: withoutEvictedSources(s.messageSources, window.removedIds),
           messagePagination: {
             ...s.messagePagination,
             [conversationId]: {
@@ -1382,7 +1432,8 @@ export async function loadMessages(
           messageLoadErrors,
         }
       })
-      const citeIds = extractCiteCandidateIds(page.messages)
+      const loadedIds = new Set((state.messages[conversationId] ?? []).map((message) => message.id))
+      const citeIds = extractCiteCandidateIds(page.messages.filter((message) => loadedIds.has(message.id)))
       if (citeIds.length > 0) {
         await loadSourcesForMessages(conversationId, citeIds, lifecycle)
       }
@@ -1431,21 +1482,23 @@ export async function loadOlderMessages(
       const existing = s.messages[conversationId] ?? []
       const existingIds = new Set(existing.map((m) => m.id))
       addedCount = page.messages.filter((m) => !existingIds.has(m.id)).length
-      const merged = mergeMessagePage(existing, page.messages, s.inflight)
+      const window = boundedMessageWindow(mergeMessagePage(existing, page.messages, s.inflight), s.inflight, 'older')
+      const merged = window.messages
       const bounds = persistedBounds(merged)
       const prev = s.messagePagination[conversationId]
       return {
         messages: { ...s.messages, [conversationId]: merged },
+        messageSources: withoutEvictedSources(s.messageSources, window.removedIds),
         messagePagination: {
           ...s.messagePagination,
           [conversationId]: {
             hasOlder: page.hasOlder,
-            hasNewer: prev?.hasNewer ?? false,
+            hasNewer: window.removedNewer || (prev?.hasNewer ?? false),
             oldestCursor: bounds.oldestCursor ?? page.oldestCursor ?? prev?.oldestCursor ?? null,
             newestCursor: bounds.newestCursor ?? prev?.newestCursor ?? null,
             loadingOlder: false,
             loadingNewer: prev?.loadingNewer ?? false,
-            detachedFromTail: prev?.detachedFromTail ?? false,
+            detachedFromTail: window.removedNewer || (prev?.detachedFromTail ?? false),
           },
         },
         messageLoadErrors: s.messageLoadErrors[conversationId]
@@ -1453,7 +1506,8 @@ export async function loadOlderMessages(
           : s.messageLoadErrors,
       }
     })
-    const citeIds = extractCiteCandidateIds(page.messages)
+    const loadedIds = new Set((state.messages[conversationId] ?? []).map((message) => message.id))
+    const citeIds = extractCiteCandidateIds(page.messages.filter((message) => loadedIds.has(message.id)))
     if (citeIds.length > 0) {
       void loadSourcesForMessages(conversationId, citeIds, lifecycle)
     }
@@ -1500,15 +1554,17 @@ export async function loadNewerMessages(
       const existing = s.messages[conversationId] ?? []
       const existingIds = new Set(existing.map((m) => m.id))
       addedCount = page.messages.filter((m) => !existingIds.has(m.id)).length
-      const merged = mergeMessagePage(existing, page.messages, s.inflight)
+      const window = boundedMessageWindow(mergeMessagePage(existing, page.messages, s.inflight), s.inflight, 'newer')
+      const merged = window.messages
       const bounds = persistedBounds(merged)
       const prev = s.messagePagination[conversationId]
       return {
         messages: { ...s.messages, [conversationId]: merged },
+        messageSources: withoutEvictedSources(s.messageSources, window.removedIds),
         messagePagination: {
           ...s.messagePagination,
           [conversationId]: {
-            hasOlder: prev?.hasOlder ?? false,
+            hasOlder: window.removedOlder || (prev?.hasOlder ?? false),
             hasNewer: page.hasNewer,
             oldestCursor: bounds.oldestCursor ?? prev?.oldestCursor ?? null,
             newestCursor: bounds.newestCursor ?? page.newestCursor ?? prev?.newestCursor ?? null,
@@ -1522,7 +1578,8 @@ export async function loadNewerMessages(
           : s.messageLoadErrors,
       }
     })
-    const citeIds = extractCiteCandidateIds(page.messages)
+    const loadedIds = new Set((state.messages[conversationId] ?? []).map((message) => message.id))
+    const citeIds = extractCiteCandidateIds(page.messages.filter((message) => loadedIds.has(message.id)))
     if (citeIds.length > 0) {
       void loadSourcesForMessages(conversationId, citeIds, lifecycle)
     }
@@ -1613,8 +1670,15 @@ export async function loadLatestMessages(conversationId: string): Promise<void> 
 }
 
 export function selectConversation(id: string, options?: { skipMessages?: boolean }) {
-  set({ activeId: id, settingsOpen: false })
-  void hydrateActivatedConversation(id, { skipMessages: options?.skipMessages })
+  const activate = () => {
+    set({ activeId: id, settingsOpen: false })
+    void hydrateActivatedConversation(id, { skipMessages: options?.skipMessages })
+  }
+  if (state.activeId === id) {
+    activate()
+    return
+  }
+  void requestEditorLeave(activate)
 }
 
 export async function loadMemoryProposals(conversationId: string) {
@@ -1720,7 +1784,7 @@ export async function dismissConversationTask(conversationId: string, taskId: st
   }))
 }
 
-export async function createConversation(
+async function createConversationNow(
   title: string = DEFAULT_TITLE,
   projectId: string | null = null,
 ): Promise<Conversation | null> {
@@ -1753,6 +1817,10 @@ export async function createConversation(
   return c
 }
 
+export async function createConversation(title: string = DEFAULT_TITLE, projectId: string | null = null): Promise<Conversation | null> {
+  return (await requestEditorLeave(() => createConversationNow(title, projectId))) ?? null
+}
+
 /** "New conversation": reuse the existing blank default conversation via backend guard. */
 export async function newConversation() {
   const s = state
@@ -1775,6 +1843,11 @@ export async function newConversation() {
 }
 
 export async function archiveConversation(id: string): Promise<Conversation | null> {
+  if (state.activeId !== id) return archiveConversationNow(id)
+  return (await requestEditorLeave(() => archiveConversationNow(id))) ?? null
+}
+
+async function archiveConversationNow(id: string): Promise<Conversation | null> {
   const target = state.conversations.find((c) => c.id === id)
   if (!target) return null
   if (isStreaming(state, id)) {
@@ -1868,20 +1941,38 @@ function markConversationActiveLocally(conversationId: string) {
   }))
 }
 
+const renameOperations = new Map<string, symbol>()
+
 export async function renameConversation(id: string, title: string) {
   const trimmed = title.trim()
-  if (!trimmed) return
-  const prev = state.conversations
+  const previous = state.conversations.find((c) => c.id === id)
+  if (!trimmed || !previous) return
+  const operation = Symbol(id)
+  const lifecycle = getOrCreateLifecycle(id)
+  renameOperations.set(id, operation)
+  const ownsRename = () => renameOperations.get(id) === operation && isLifecycleAlive(id, lifecycle)
   set((s) => ({ conversations: s.conversations.map((c) => (c.id === id ? { ...c, title: trimmed } : c)) }))
   try {
-    const c = await api.conversationRename(id, trimmed)
-    set((s) => ({ conversations: s.conversations.map((x) => (x.id === id ? c : x)) }))
+    const updated = await api.conversationRename(id, trimmed)
+    if (!ownsRename()) return
+    set((s) => ({ conversations: s.conversations.map((c) => c.id === id ? { ...c, title: updated.title, updatedAt: updated.updatedAt } : c) }))
   } catch (e) {
-    set({ conversations: prev, loadError: toAppError(e) })
+    if (!ownsRename()) return
+    set((s) => ({
+      conversations: s.conversations.map((c) => c.id === id && c.title === trimmed ? { ...c, title: previous.title } : c),
+      loadError: toAppError(e),
+    }))
+  } finally {
+    if (renameOperations.get(id) === operation) renameOperations.delete(id)
   }
 }
 
 export async function deleteConversation(id: string) {
+  if (state.activeId !== id) return deleteConversationNow(id)
+  return requestEditorLeave(() => deleteConversationNow(id))
+}
+
+async function deleteConversationNow(id: string) {
   if (deletingConversations.has(id)) return
   deletingConversations.add(id)
   try {
@@ -1990,12 +2081,17 @@ export async function deleteConversation(id: string) {
 export async function loadProviders() {
   try {
     const providers = await api.providerList()
-    const lists = await Promise.all(providers.map((p) => api.modelList(p.id).catch(() => [] as Model[])))
-    set({
+    const lists = await Promise.allSettled(providers.map((p) => api.modelList(p.id)))
+    const failed = lists.find((result) => result.status === 'rejected')
+    set((s) => ({
       providers,
-      models: Object.fromEntries(providers.map((p, i) => [p.id, lists[i]])),
+      models: Object.fromEntries(providers.map((p, i) => {
+        const result = lists[i]
+        return [p.id, result.status === 'fulfilled' ? result.value : s.models[p.id] ?? []]
+      })),
       providersLoaded: true,
-    })
+      loadError: failed?.status === 'rejected' ? toAppError(failed.reason) : null,
+    }))
   } catch (e) {
     set({ providersLoaded: true, loadError: toAppError(e) })
   }
@@ -2288,10 +2384,7 @@ function eventHandler(conversationId: string, ref: { id: string }, lifecycle: Co
             cancelled ? '已取消工具调用' : '未继续执行该工具',
           )
           const nextStatus = cancelled || m.status === 'cancelled' ? 'cancelled' : 'done'
-          if (nextStatus && toolCalls) return { status: nextStatus, toolCalls }
-          if (nextStatus) return { status: nextStatus }
-          if (toolCalls) return { toolCalls }
-          return {}
+          return toolCalls ? { status: nextStatus, toolCalls } : { status: nextStatus }
         })
         finish(conversationId, mid, lifecycle)
         break

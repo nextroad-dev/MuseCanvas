@@ -550,3 +550,141 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod coverage_style_tests {
+    use super::*;
+    use crate::contract::{
+        CustomStylePackInput, EmojiPolicy, ErrorKind, LanguageStyle, ProjectStyleOverride,
+        ReplyLanguage, StyleConfig, WorkStyle,
+    };
+    use crate::repo::{settings, test_conn};
+
+    fn sample_input(name: &str) -> CustomStylePackInput {
+        CustomStylePackInput {
+            name: name.into(),
+            description: "用于周报".into(),
+            config: StyleConfig {
+                language_style: LanguageStyle::Professional,
+                work_style: WorkStyle::Structured,
+                reply_language: ReplyLanguage::ZhCn,
+                direct_conclusion: true,
+                emoji_policy: EmojiPolicy::Minimal,
+                extra_note: "按进展/阻塞/计划三段输出".into(),
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn update_sync_and_delete_error_branches_are_covered() {
+        // 1. Global settings write failure while updating a bound pack.
+        let conn = test_conn();
+        let pack = create(&conn, &sample_input("周报同步")).unwrap();
+        let pack_ref = format!("custom:{}", pack.id);
+        settings::set(
+            &conn,
+            settings::KEY_STYLE_PROFILE,
+            &serde_json::to_string(&StyleProfile {
+                active_pack_id: Some(pack_ref.clone()),
+                config: pack.config.clone(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER abort_style_settings BEFORE UPDATE ON settings
+             WHEN NEW.key = 'agent.styleProfile'
+             BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+        )
+        .unwrap();
+        let mut edited = sample_input("周报同步");
+        edited.config.reply_language = ReplyLanguage::En;
+        assert!(update(&conn, &pack.id, &edited).is_err());
+        conn.execute_batch("DROP TRIGGER abort_style_settings").unwrap();
+
+        // 2. Project snapshot write failure while updating a bound pack.
+        let project = crate::projects::repo::create(&conn, "项目同步", None, None).unwrap();
+        crate::projects::repo::update_style_override(
+            &conn,
+            &project.id,
+            Some(&ProjectStyleOverride::Pack {
+                pack_id: pack_ref.clone(),
+                snapshot: StyleConfig::default(),
+            }),
+        )
+        .unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER abort_style_project BEFORE UPDATE ON projects
+             WHEN NEW.id = '{}'
+             BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+            project.id
+        ))
+        .unwrap();
+        assert!(update(&conn, &pack.id, &edited).is_err());
+        conn.execute_batch("DROP TRIGGER abort_style_project").unwrap();
+
+        // 3. Delete fails when detaching the global binding cannot be persisted.
+        conn.execute_batch(
+            "CREATE TRIGGER abort_style_delete_settings BEFORE UPDATE ON settings
+             WHEN NEW.key = 'agent.styleProfile'
+             BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+        )
+        .unwrap();
+        assert!(delete(&conn, &pack.id).is_err());
+        conn.execute_batch("DROP TRIGGER abort_style_delete_settings").unwrap();
+
+        // 4. A malformed global binding is ignored by delete (Err parse branch).
+        settings::set(&conn, settings::KEY_STYLE_PROFILE, "{bad").unwrap();
+        let deleted = delete(&conn, &pack.id).unwrap();
+        assert!(!deleted.detached_global);
+        assert_eq!(deleted.detached_project_count, 1);
+
+        // 5. Delete fails when downgrading a bound project cannot be persisted.
+        let conn2 = test_conn();
+        let pack2 = create(&conn2, &sample_input("项目删除失败")).unwrap();
+        let pack2_ref = format!("custom:{}", pack2.id);
+        let project2 = crate::projects::repo::create(&conn2, "项目二", None, None).unwrap();
+        crate::projects::repo::update_style_override(
+            &conn2,
+            &project2.id,
+            Some(&ProjectStyleOverride::Pack {
+                pack_id: pack2_ref,
+                snapshot: StyleConfig::default(),
+            }),
+        )
+        .unwrap();
+        conn2
+            .execute_batch(
+                "CREATE TRIGGER abort_delete_project BEFORE UPDATE ON projects
+                 BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+            )
+            .unwrap();
+        assert!(delete(&conn2, &pack2.id).is_err());
+        conn2.execute_batch("DROP TRIGGER abort_delete_project").unwrap();
+
+        // Validation error helper still reports Invalid for empty names.
+        assert_eq!(
+            create(&conn2, &sample_input("   ")).unwrap_err().kind,
+            ErrorKind::Invalid
+        );
+
+        // Updating a pack while the valid global binding points to another pack skips sync.
+        let conn3 = test_conn();
+        let pack3 = create(&conn3, &sample_input("非当前全局")).unwrap();
+        settings::set(
+            &conn3,
+            settings::KEY_STYLE_PROFILE,
+            &serde_json::to_string(&StyleProfile {
+                active_pack_id: Some("custom:other-pack".into()),
+                config: StyleConfig::default(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let mut edited3 = sample_input("非当前全局");
+        edited3.config.reply_language = ReplyLanguage::En;
+        let updated3 = update(&conn3, &pack3.id, &edited3).unwrap();
+        assert_eq!(updated3.config.reply_language, ReplyLanguage::En);
+    }
+}

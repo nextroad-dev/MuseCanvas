@@ -2155,3 +2155,372 @@ mod f07 {
         );
     }
 }
+
+#[cfg(test)]
+mod coverage_extra {
+    use super::*;
+    use crate::contract::CompositionVisualPatch;
+
+    fn page_with(children: Value) -> String {
+        serde_json::json!({
+            "schemaVersion": 1,
+            "root": {"id": "root", "type": "Page", "children": children}
+        })
+        .to_string()
+    }
+
+    fn patch(
+        node_ids: Vec<&str>,
+        text: Option<&str>,
+        style_patch: Option<Value>,
+        asset_id: Option<&str>,
+    ) -> CompositionVisualPatch {
+        CompositionVisualPatch {
+            node_ids: node_ids.into_iter().map(str::to_owned).collect(),
+            text: text.map(str::to_owned),
+            style_patch,
+            asset_id: asset_id.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn validation_covers_dangerous_keys_rect_locked_ids_and_nonfinite_edges() {
+        let top_proto = r#"{"__proto__":1,"schemaVersion":1,"root":{"id":"r","type":"Page","children":[]}}"#;
+        assert!(validate_composition_json(top_proto)
+            .unwrap_err()
+            .message
+            .contains("forbidden object key"));
+        let chart_proto = r#"{"__proto__":1,"schemaVersion":1,"kind":"bar","categories":["A"],"series":[{"name":"S","values":[1]}]}"#;
+        assert!(validate_chart_json(chart_proto)
+            .unwrap_err()
+            .message
+            .contains("forbidden object key"));
+
+        let rect_oob = page_with(serde_json::json!([{
+            "id": "n", "type": "Text", "text": "x",
+            "rect": {"x": 2_000_000.0, "y": 0, "width": 10, "height": 10}
+        }]));
+        assert!(validate_composition_json(&rect_oob)
+            .unwrap_err()
+            .message
+            .contains("rect coordinate must be within"));
+        let rect_zero = page_with(serde_json::json!([{
+            "id": "n", "type": "Text", "text": "x",
+            "rect": {"x": 0, "y": 0, "width": 0, "height": 10}
+        }]));
+        assert!(validate_composition_json(&rect_zero)
+            .unwrap_err()
+            .message
+            .contains("rect width and height must be greater than 0"));
+
+        let many_locked: Vec<Value> = (0..=MAX_NODES)
+            .map(|i| Value::String(format!("id{i}")))
+            .collect();
+        let too_many = serde_json::json!({
+            "schemaVersion": 1, "_lockedNodeIds": many_locked,
+            "root": {"id": "r", "type": "Page", "children": []}
+        });
+        assert!(validate_composition_json(&too_many.to_string())
+            .unwrap_err()
+            .message
+            .contains("at most"));
+        let non_string = r#"{"schemaVersion":1,"_lockedNodeIds":[1],"root":{"id":"r","type":"Page","children":[]}}"#;
+        assert!(validate_composition_json(non_string)
+            .unwrap_err()
+            .message
+            .contains("locked node id must be a string"));
+        let duplicate = r#"{"schemaVersion":1,"_lockedNodeIds":["a","a"],"root":{"id":"r","type":"Page","children":[]}}"#;
+        assert!(validate_composition_json(duplicate)
+            .unwrap_err()
+            .message
+            .contains("duplicate locked node id"));
+        let invalid_id = r#"{"schemaVersion":1,"_lockedNodeIds":["bad id"],"root":{"id":"r","type":"Page","children":[]}}"#;
+        assert!(validate_composition_json(invalid_id).is_err());
+
+        let locked_non_bool = page_with(serde_json::json!([{
+            "id": "n", "type": "Text", "text": "x", "locked": "yes"
+        }]));
+        assert!(validate_composition_json(&locked_non_bool)
+            .unwrap_err()
+            .message
+            .contains("must be a boolean"));
+        let heading_no_level = page_with(serde_json::json!([{
+            "id": "h", "type": "Heading", "text": "T"
+        }]));
+        validate_composition_json(&heading_no_level).unwrap();
+
+        assert!(require_finite_f64(&serde_json::json!(1.5), "$.x").is_ok());
+        assert!(require_finite_f64(&serde_json::json!("x"), "$.x")
+            .unwrap_err()
+            .message
+            .contains("expected finite number"));
+        let finite_num = serde_json::Number::from_f64(1.0).unwrap();
+        assert!(require_finite_f64(&Value::Number(finite_num), "$.x").is_ok());
+    }
+
+    #[test]
+    fn chart_array_type_errors_cover_all_kinds() {
+        let cases = [
+            r#"{"schemaVersion":1,"kind":"bar","categories":["A"],"series":"bad"}"#,
+            r#"{"schemaVersion":1,"kind":"bar","categories":["A"],"series":[{"name":"S","values":"bad"}]}"#,
+            r#"{"schemaVersion":1,"kind":"pie","data":"bad"}"#,
+            r#"{"schemaVersion":1,"kind":"scatter","series":"bad"}"#,
+            r#"{"schemaVersion":1,"kind":"scatter","series":[{"name":"S","points":"bad"}]}"#,
+            r#"{"schemaVersion":1,"kind":"radar","indicators":"bad"}"#,
+            r#"{"schemaVersion":1,"kind":"radar","indicators":[{"name":"A","max":1},{"name":"B","max":1},{"name":"C","max":1}],"series":"bad"}"#,
+            r#"{"schemaVersion":1,"kind":"radar","indicators":[{"name":"A","max":1},{"name":"B","max":1},{"name":"C","max":1}],"series":[{"name":"S","values":"bad"}]}"#,
+            r#"{"schemaVersion":1,"kind":"heatmap","xCategories":"bad","yCategories":["A"]}"#,
+            r#"{"schemaVersion":1,"kind":"heatmap","xCategories":["A"],"yCategories":"bad"}"#,
+            r#"{"schemaVersion":1,"kind":"heatmap","xCategories":["A"],"yCategories":["B"],"values":"bad"}"#,
+        ];
+        for case in cases {
+            let err = validate_chart_json(case).unwrap_err();
+            assert!(err.message.contains("expected JSON array"), "{case}: {}", err.message);
+        }
+    }
+
+    #[test]
+    fn visual_patch_argument_validation_errors() {
+        let doc = page_with(serde_json::json!([{"id": "t", "type": "Text", "text": "x"}]));
+        let err = apply_visual_patch(&doc, &patch(vec![], Some("x"), None, None)).unwrap_err();
+        assert!(err.message.contains("至少选择一个节点"));
+        let err = apply_visual_patch(
+            &doc,
+            &patch(vec!["t"], None, Some(serde_json::json!("not-object")), None),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("stylePatch 必须是 JSON 对象"));
+        for bad_asset in ["", "   ", "../x", "a/b", "a\\b"] {
+            let err = apply_visual_patch(&doc, &patch(vec!["t"], None, None, Some(bad_asset)))
+                .unwrap_err();
+            assert!(err.message.contains("非法的图片资源标识"), "asset {bad_asset}");
+        }
+        let err = apply_visual_patch(
+            "{not json",
+            &patch(vec!["t"], Some("x"), None, None),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("Composition JSON 解析失败"));
+    }
+
+    #[test]
+    fn v2_visual_patch_covers_locks_props_text_styles_assets_and_containers() {
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"2\" height=\"2\"/></svg>";
+        let data_url = "data:image/png;base64,AAAA";
+        let component_id = "01950000-0000-7000-8000-000000000001";
+        let svg_id = "01950000-0000-7000-8000-000000000002";
+        let md_id = "01950000-0000-7000-8000-000000000003";
+        let missing_props_id = "01950000-0000-7000-8000-000000000004";
+
+        let doc = serde_json::json!({
+            "schemaVersion": 2,
+            "components": {
+                component_id: {"name": "Text", "type": "Text", "props": {"text": "Old", "size": "sm"}},
+                svg_id: {"name": "Svg", "type": "Svg", "props": {"content": svg}},
+                md_id: {"name": "Md", "type": "Markdown", "props": {"content": "# Hi"}}
+            },
+            "layout": {
+                "id": "page", "type": "Page", "children": [
+                    {"ref": component_id},
+                    {"ref": svg_id},
+                    {"ref": md_id},
+                    {"id": "grid", "type": "Grid", "columns": 2, "gap": "md", "children": []}
+                ]
+            },
+            "tray": [],
+            "_lockedNodeIds": ["locked-node"]
+        })
+        .to_string();
+
+        let locked = apply_visual_patch(&doc, &patch(vec!["locked-node"], Some("x"), None, None))
+            .unwrap_err();
+        assert!(locked.message.contains("已锁定"));
+
+        let broken_doc = serde_json::json!({
+            "schemaVersion": 2,
+            "components": {
+                missing_props_id: {"name": "Broken", "type": "Text"}
+            },
+            "layout": {"id": "page", "type": "Page", "children": []},
+            "tray": []
+        })
+        .to_string();
+        let missing_props = apply_visual_patch(
+            &broken_doc,
+            &patch(vec![missing_props_id], None, Some(serde_json::json!({"tone": "accent"})), None),
+        )
+        .unwrap_err();
+        assert!(missing_props.message.contains("缺少 props"));
+
+        let text_patched = apply_visual_patch(
+            &doc,
+            &patch(vec![component_id], Some("New"), Some(serde_json::json!({"tone": "accent", "size": "md"})), None),
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&text_patched).unwrap();
+        assert_eq!(parsed["components"][component_id]["props"]["text"], "New");
+        assert_eq!(parsed["components"][component_id]["props"]["tone"], "accent");
+        assert_eq!(parsed["components"][component_id]["props"]["size"], "base");
+        validate_composition_json(&text_patched).unwrap();
+
+        let bad_style = apply_visual_patch(
+            &doc,
+            &patch(vec![component_id], None, Some(serde_json::json!({"level": 2})), None),
+        )
+        .unwrap_err();
+        assert!(bad_style.message.contains("不支持所选样式属性"));
+
+        let bad_text = apply_visual_patch(
+            &doc,
+            &patch(vec![svg_id], Some("nope"), None, None),
+        )
+        .unwrap_err();
+        assert!(bad_text.message.contains("不支持文本替换补丁"));
+
+        let svg_asset = apply_visual_patch_with_assets(
+            &doc,
+            &patch(vec![svg_id], None, None, Some("pic")),
+            Some(svg),
+            None,
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&svg_asset).unwrap();
+        assert_eq!(parsed["components"][svg_id]["props"]["content"], svg);
+        assert_eq!(parsed["components"][svg_id]["props"]["title"], "图片 pic");
+
+        let svg_asset_no_content = apply_visual_patch(
+            &doc,
+            &patch(vec![svg_id], None, None, Some("pic2")),
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&svg_asset_no_content).unwrap();
+        assert_eq!(parsed["components"][svg_id]["props"]["title"], "图片 pic2");
+        assert_eq!(parsed["components"][svg_id]["props"]["content"], svg);
+
+        let md_asset = apply_visual_patch_with_assets(
+            &doc,
+            &patch(vec![md_id], None, None, Some("pic")),
+            None,
+            Some(data_url),
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&md_asset).unwrap();
+        assert!(parsed["components"][md_id]["props"]["content"]
+            .as_str()
+            .unwrap()
+            .contains(data_url));
+        let md_fallback = apply_visual_patch(
+            &doc,
+            &patch(vec![md_id], None, None, Some("pic3")),
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&md_fallback).unwrap();
+        assert!(parsed["components"][md_id]["props"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("asset://pic3"));
+        let bad_asset = apply_visual_patch(
+            &doc,
+            &patch(vec![component_id], None, None, Some("pic")),
+        )
+        .unwrap_err();
+        assert!(bad_asset.message.contains("不支持图片资源补丁"));
+
+        let container_bad_style = apply_visual_patch(
+            &doc,
+            &patch(vec!["grid"], None, Some(serde_json::json!({"align": "center"})), None),
+        )
+        .unwrap_err();
+        assert!(container_bad_style.message.contains("v2 容器"));
+
+        let page_text = apply_visual_patch(
+            &doc,
+            &patch(vec!["page"], Some("Tip"), None, None),
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&page_text).unwrap();
+        assert_eq!(parsed["layout"]["title"], "Tip");
+        validate_composition_json(&page_text).unwrap();
+
+        let grid_text = apply_visual_patch(
+            &doc,
+            &patch(vec!["grid"], Some("nope"), None, None),
+        )
+        .unwrap_err();
+        assert!(grid_text.message.contains("不支持文本替换补丁"));
+        let grid_asset = apply_visual_patch(
+            &doc,
+            &patch(vec!["grid"], None, None, Some("pic")),
+        )
+        .unwrap_err();
+        assert!(grid_asset.message.contains("不支持图片资源补丁"));
+    }
+
+    #[test]
+    fn v1_visual_patch_covers_non_object_root_text_style_and_asset_branches() {
+        let non_object_root = r#"{"schemaVersion":1,"root":[]}"#;
+        let err = apply_visual_patch(
+            non_object_root,
+            &patch(vec!["missing"], Some("x"), None, None),
+        )
+        .unwrap_err();
+        assert!(err.kind == crate::contract::ErrorKind::NotFound);
+        let missing_root = r#"{"schemaVersion":1}"#;
+        assert!(apply_visual_patch(
+            missing_root,
+            &patch(vec!["missing"], Some("x"), None, None),
+        )
+        .is_err());
+
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"1\" height=\"1\"/></svg>";
+        let doc = serde_json::json!({
+            "schemaVersion": 1,
+            "root": {
+                "id": "root", "type": "Page", "children": [
+                    {"id": "sec", "type": "Section", "children": []},
+                    {"id": "md", "type": "Markdown", "content": "# Old"},
+                    {"id": "svg", "type": "Svg", "content": svg},
+                    {"id": "text", "type": "Text", "text": "keep"}
+                ]
+            }
+        })
+        .to_string();
+
+        let section_text = apply_visual_patch(&doc, &patch(vec!["sec"], Some("Sec Title"), None, None)).unwrap();
+        let parsed: Value = serde_json::from_str(&section_text).unwrap();
+        assert_eq!(parsed["root"]["children"][0]["title"], "Sec Title");
+        let root_text = apply_visual_patch(&doc, &patch(vec!["root"], Some("Page Title"), None, None)).unwrap();
+        let parsed: Value = serde_json::from_str(&root_text).unwrap();
+        assert_eq!(parsed["root"]["title"], "Page Title");
+        let md_text = apply_visual_patch(&doc, &patch(vec!["md"], Some("# New"), None, None)).unwrap();
+        let parsed: Value = serde_json::from_str(&md_text).unwrap();
+        assert_eq!(parsed["root"]["children"][1]["content"], "# New");
+        let unsupported_text = apply_visual_patch(&doc, &patch(vec!["svg"], Some("ignored"), None, None)).unwrap();
+        let parsed: Value = serde_json::from_str(&unsupported_text).unwrap();
+        assert_eq!(parsed["root"]["children"][2]["content"], svg);
+
+        let unsupported_style = apply_visual_patch(
+            &doc,
+            &patch(vec!["svg"], None, Some(serde_json::json!({"tone": "accent"})), None),
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&unsupported_style).unwrap();
+        assert!(parsed["root"]["children"][2].get("tone").is_none());
+
+        let svg_asset = apply_visual_patch(&doc, &patch(vec!["svg"], None, None, Some("asset-1"))).unwrap();
+        let parsed: Value = serde_json::from_str(&svg_asset).unwrap();
+        assert_eq!(parsed["root"]["children"][2]["title"], "图片 asset-1");
+        assert_eq!(parsed["root"]["children"][2]["content"], svg);
+
+        let md_asset = apply_visual_patch(&doc, &patch(vec!["md"], None, None, Some("asset-2"))).unwrap();
+        let parsed: Value = serde_json::from_str(&md_asset).unwrap();
+        assert!(parsed["root"]["children"][1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("asset://asset-2"));
+
+        let text_asset = apply_visual_patch(&doc, &patch(vec!["text"], None, None, Some("asset-3"))).unwrap();
+        let parsed: Value = serde_json::from_str(&text_asset).unwrap();
+        assert_eq!(parsed["root"]["children"][3]["text"], "keep");
+    }
+}

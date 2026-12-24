@@ -36,11 +36,6 @@ export function useOverlayExit(open: boolean, exitDurationMs: number): { mounted
   const timerRef = useRef<number | null>(null)
 
   useEffect(() => {
-    if (timerRef.current !== null) {
-      window.clearTimeout(timerRef.current)
-      timerRef.current = null
-    }
-
     if (open) {
       setMounted(true)
       setClosing(false)

@@ -1425,6 +1425,7 @@ pub fn storage_cleanup_commit(
     state: State<'_, AppState>,
     preview_id: String,
 ) -> AppResult<StorageCleanupPreview> {
+    let _operation = crate::backup::maintenance::begin_operation(&state.db)?;
     let conn = lock_db(&state)?;
     crate::backup::storage::commit_storage_cleanup(&conn, &state.data_dir, &preview_id)
 }
@@ -1434,6 +1435,7 @@ pub fn backup_retention_apply(
     state: State<'_, AppState>,
     policy: BackupRetentionPolicy,
 ) -> AppResult<Vec<String>> {
+    let _operation = crate::backup::maintenance::begin_operation(&state.db)?;
     let backup_dir = state.data_dir.join("backups");
     crate::backup::storage::apply_backup_retention(&backup_dir, &policy)
 }
@@ -1447,6 +1449,7 @@ pub fn project_transfer_export(
     target_path: String,
     allow_overwrite: Option<bool>,
 ) -> AppResult<ProjectTransferManifest> {
+    let _operation = crate::backup::maintenance::begin_operation(&state.db)?;
     let conn = lock_db(&state)?;
     crate::backup::project_transfer::export_project_transfer_with_data_dir(
         &conn,
@@ -1467,6 +1470,7 @@ pub fn project_transfer_import(
     state: State<'_, AppState>,
     archive_path: String,
 ) -> AppResult<ProjectTransferImportResult> {
+    let _operation = crate::backup::maintenance::begin_operation(&state.db)?;
     let conn = lock_db(&state)?;
     crate::backup::project_transfer::import_project_transfer_with_data_dir(
         &conn,
@@ -2816,6 +2820,1520 @@ mod tests {
             None,
         );
         assert!(legacy_run.is_err(), "artifact.update must not be authorized without execution support");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn command_state<'a>(state: &'a crate::AppState) -> tauri::State<'a, crate::AppState> {
+        assert_eq!(
+            std::mem::size_of::<tauri::State<'static, crate::AppState>>(),
+            std::mem::size_of::<&'static crate::AppState>()
+        );
+        assert_eq!(
+            std::mem::align_of::<tauri::State<'static, crate::AppState>>(),
+            std::mem::align_of::<&'static crate::AppState>()
+        );
+        unsafe {
+            std::mem::transmute::<&'a crate::AppState, tauri::State<'a, crate::AppState>>(state)
+        }
+    }
+
+    #[test]
+    fn workflow_helpers_validate_normalize_render_resolve_and_create() {
+        use crate::repo::settings;
+        let conn = test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-f03-helpers-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let step = |id: &str, title: &str, tool: Option<&str>| WorkflowStepDef {
+            id: id.into(),
+            title: title.into(),
+            tool_name: tool.map(str::to_owned),
+        };
+        let param = |key: &str, required: bool, default: Option<&str>| WorkflowParamDef {
+            key: key.into(),
+            label: "L".into(),
+            required,
+            default_value: default.map(str::to_owned),
+        };
+
+        assert!(normalize_and_validate_workflow(vec![], vec![]).is_err());
+        let err = normalize_and_validate_workflow(vec![step("  ", "t", None)], vec![]).unwrap_err();
+        assert!(err.message.contains("缺少非空"), "{}", err.message);
+        let long_id = "a".repeat(65);
+        let err = normalize_and_validate_workflow(vec![step(&long_id, "t", None)], vec![]).unwrap_err();
+        assert!(err.message.contains("超过 64"), "{}", err.message);
+        let err = normalize_and_validate_workflow(
+            vec![step("s", "t1", None), step(" s ", "t2", None)],
+            vec![],
+        )
+        .unwrap_err();
+        assert!(err.message.contains("重复"), "{}", err.message);
+        let err = normalize_and_validate_workflow(vec![step("s", "  ", None)], vec![]).unwrap_err();
+        assert!(err.message.contains("标题不能为空"), "{}", err.message);
+        let err = normalize_and_validate_workflow(
+            vec![step("s", "t", Some("artifact.update"))],
+            vec![],
+        )
+        .unwrap_err();
+        assert!(err.message.contains("未受支持"), "{}", err.message);
+        let (steps, params) = normalize_and_validate_workflow(
+            vec![
+                step(" s1 ", " Title ", Some("  ")),
+                step("s2", "T2", Some(" artifact.write ")),
+            ],
+            vec![param(" k ", false, Some("d")), param("k2", true, None)],
+        )
+        .unwrap();
+        assert_eq!(steps[0].id, "s1");
+        assert_eq!(steps[0].title, "Title");
+        assert_eq!(steps[0].tool_name, None);
+        assert_eq!(steps[1].tool_name.as_deref(), Some("artifact.write"));
+        assert_eq!(params[0].key, "k");
+
+        let err = normalize_and_validate_workflow(
+            vec![step("s", "t", None)],
+            vec![param("  ", false, None)],
+        )
+        .unwrap_err();
+        assert!(err.message.contains("缺少非空的参数键名"), "{}", err.message);
+        let long_key = "k".repeat(65);
+        let err = normalize_and_validate_workflow(
+            vec![step("s", "t", None)],
+            vec![param(&long_key, false, None)],
+        )
+        .unwrap_err();
+        assert!(err.message.contains("参数键名超过 64"), "{}", err.message);
+        for bad_key in ["a b", "a{b", "a}b", "a\u{0001}b"] {
+            let err = normalize_and_validate_workflow(
+                vec![step("s", "t", None)],
+                vec![param(bad_key, false, None)],
+            )
+            .unwrap_err();
+            assert!(err.message.contains("不能包含空白"), "{}", err.message);
+        }
+        let err = normalize_and_validate_workflow(
+            vec![step("s", "t", None)],
+            vec![param("k", false, None), param(" k ", false, None)],
+        )
+        .unwrap_err();
+        assert!(err.message.contains("流程参数键名重复"), "{}", err.message);
+
+        let rendered = render_workflow_step_prompt(
+            "{{topic}}/{{tone}}/{{missing}}/{{extra}}/{{unknown}}",
+            &BTreeMap::from([
+                ("topic".to_owned(), "AI".to_owned()),
+                ("extra".to_owned(), "X".to_owned()),
+            ]),
+            &[param("topic", true, None), param("tone", false, Some("专业")), param("missing", false, None)],
+        );
+        assert_eq!(rendered, "AI/专业//X/{{unknown}}");
+
+        let project_a = crate::projects::repo::create(&conn, "PA", None, None).unwrap();
+        let project_b = crate::projects::repo::create(&conn, "PB", None, None).unwrap();
+        let conv_a = conversation::create(&conn, "conv-a").unwrap();
+        let conv_b = conversation::create(&conn, "conv-b").unwrap();
+        let conv_none = conversation::create(&conn, "conv-none").unwrap();
+        for (cid, pid) in [(&conv_a.id, &project_a.id), (&conv_b.id, &project_b.id)] {
+            conn.execute(
+                "UPDATE conversations SET project_id = ?1 WHERE id = ?2",
+                params![pid, cid],
+            )
+            .unwrap();
+        }
+        let art_a = repo::artifact::create(&conn, &dir, &conv_a.id, ArtifactType::Markdown, "A", "a", None, "user", None, None, None, None).unwrap();
+        let art_b = repo::artifact::create(&conn, &dir, &conv_b.id, ArtifactType::Markdown, "B", "b", None, "user", None, None, None, None).unwrap();
+
+        assert!(resolve_workflow_conversation(&conn, Some("missing"), &[], &BTreeMap::new()).is_err());
+        assert!(resolve_workflow_conversation(
+            &conn,
+            None,
+            &[],
+            &BTreeMap::from([("conversationId".into(), "missing".into())]),
+        )
+        .unwrap()
+        .is_none());
+        let err = resolve_workflow_conversation(
+            &conn,
+            Some(&project_a.id),
+            &[],
+            &BTreeMap::from([("conversationId".into(), "missing".into())]),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("不存在或不可访问"), "{}", err.message);
+        let err = resolve_workflow_conversation(
+            &conn,
+            Some(&project_a.id),
+            &[],
+            &BTreeMap::from([("conversationId".into(), conv_b.id.clone())]),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("不属于该工作流所属项目"), "{}", err.message);
+        assert_eq!(
+            resolve_workflow_conversation(
+                &conn,
+                Some(&project_a.id),
+                &[],
+                &BTreeMap::from([("conversationId".into(), format!(" {} ", conv_a.id))]),
+            )
+            .unwrap()
+            .as_deref(),
+            Some(conv_a.id.as_str())
+        );
+        assert!(resolve_workflow_conversation(
+            &conn,
+            None,
+            &["  ".into(), "conversation:missing".into()],
+            &BTreeMap::new(),
+        )
+        .unwrap()
+        .is_none());
+        let err = resolve_workflow_conversation(
+            &conn,
+            Some(&project_a.id),
+            &["conversation:missing".into()],
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("不存在的会话"), "{}", err.message);
+        let err = resolve_workflow_conversation(
+            &conn,
+            Some(&project_a.id),
+            &[art_b.id.clone()],
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("输入引用所属作品"), "{}", err.message);
+        assert_eq!(
+            resolve_workflow_conversation(
+                &conn,
+                Some(&project_a.id),
+                &[
+                    conv_a.id.clone(),
+                    conv_a.id.clone(),
+                    art_a.id.clone(),
+                ],
+                &BTreeMap::new(),
+            )
+            .unwrap()
+            .as_deref(),
+            Some(conv_a.id.as_str())
+        );
+        assert_eq!(
+            resolve_workflow_conversation(
+                &conn,
+                None,
+                &[format!("conversation:{}", conv_none.id)],
+                &BTreeMap::new(),
+            )
+            .unwrap()
+            .as_deref(),
+            Some(conv_none.id.as_str())
+        );
+        assert_eq!(
+            resolve_workflow_conversation(&conn, None, &[art_a.id.clone()], &BTreeMap::new())
+                .unwrap()
+                .as_deref(),
+            Some(conv_a.id.as_str())
+        );
+
+        assert!(create_workflow_artifact_in_tx(&conn, &conv_a.id, "   ", "x").is_err());
+        let long_title = "T".repeat(257);
+        assert!(create_workflow_artifact_in_tx(&conn, &conv_a.id, &long_title, "x").is_err());
+        let huge = "x".repeat(2 * 1024 * 1024 + 1);
+        assert!(create_workflow_artifact_in_tx(&conn, &conv_a.id, "Title", &huge).is_err());
+        assert!(create_workflow_artifact_in_tx(&conn, "missing-conv", "Title", "x").is_err());
+        let long_name = "N".repeat(161);
+        let err = workflow_save_from_session_inner(
+            &conn,
+            None,
+            long_name,
+            vec![step("s", "t", None)],
+            vec![],
+        )
+        .unwrap_err();
+        assert!(err.message.contains("流程名称超过 160 个字符"), "{}", err.message);
+        let err = workflow_save_from_session_inner(
+            &conn,
+            Some("   ".into()),
+            "name".into(),
+            vec![step("s", "t", None)],
+            vec![],
+        )
+        .unwrap_err();
+        assert!(err.message.contains("所属项目 ID 不能为空"), "{}", err.message);
+        let (aid, vid) = create_workflow_artifact_in_tx(&conn, &conv_a.id, " Title ", "content").unwrap();
+        let doc = repo::artifact::read(&conn, &dir, &aid, Some(&vid)).unwrap();
+        assert_eq!(doc.title, "Title");
+        assert_eq!(doc.content, "content");
+        assert_eq!(doc.change_summary.as_deref(), Some("参数化工作流执行"));
+
+        assert_eq!(
+            execute_workflow_step(&conn, &conv_a.id, &step("s1", "t", None), "p", &BTreeMap::new(), &[])
+                .unwrap(),
+            (None, None)
+        );
+        assert_eq!(
+            execute_workflow_step(&conn, &conv_a.id, &step("s1", "t", Some("  ")), "p", &BTreeMap::new(), &[])
+                .unwrap(),
+            (None, None)
+        );
+        assert!(execute_workflow_step(&conn, &conv_a.id, &step("s1", "t", Some("artifact.update")), "p", &BTreeMap::new(), &[]).is_err());
+        let (out_a, out_v) = execute_workflow_step(
+            &conn,
+            &conv_a.id,
+            &step("s1", "t", Some("artifact.write")),
+            "prompt",
+            &BTreeMap::from([("k".into(), "v".into())]),
+            &[serde_json::json!({}), serde_json::json!({"outputArtifactId": "upstream-id"})],
+        )
+        .unwrap();
+        assert!(out_a.is_some() && out_v.is_some());
+        let created = repo::artifact::read(&conn, &dir, out_a.as_deref().unwrap(), None).unwrap();
+        assert!(created.content.contains("上游产物：upstream-id"));
+        assert!(created.content.contains("参数：`{\"k\":\"v\"}`"));
+        let (out_a2, _) = execute_workflow_step(
+            &conn,
+            &conv_a.id,
+            &step("s2", "t2", Some("artifact.create")),
+            &"L".repeat(100),
+            &BTreeMap::new(),
+            &[],
+        )
+        .unwrap();
+        let created2 = repo::artifact::read(&conn, &dir, out_a2.as_deref().unwrap(), None).unwrap();
+        assert!(created2.content.contains("上游产物：无"));
+        assert_eq!(created2.title.chars().count(), 80);
+
+        let conv_deleted = conversation::create(&conn, "deleted").unwrap();
+        conn.execute("UPDATE conversations SET deleted_at = 1 WHERE id = ?1", [&conv_deleted.id]).unwrap();
+        let conv_deny = conversation::create(&conn, "deny").unwrap();
+        conn.execute("UPDATE conversations SET tool_approval_policy = 'deny' WHERE id = ?1", [&conv_deny.id]).unwrap();
+        let tool_step = vec![step("s", "t", Some("artifact.write"))];
+        let plain_step = vec![step("s", "t", None)];
+        assert!(authorize_workflow_execution(&conn, None, &tool_step, Some("missing-conv"), true).is_err());
+        assert!(authorize_workflow_execution(&conn, Some(&project_a.id), &tool_step, Some(&conv_b.id), true).is_err());
+        assert!(authorize_workflow_execution(&conn, None, &tool_step, Some(&conv_deleted.id), true).is_err());
+        assert!(authorize_workflow_execution(&conn, None, &plain_step, None, false).is_ok());
+        let err = authorize_workflow_execution(&conn, None, &tool_step, Some(&conv_a.id), false).unwrap_err();
+        assert!(err.message.contains("重新确认工具授权"), "{}", err.message);
+        let err = authorize_workflow_execution(&conn, None, &tool_step, None, true).unwrap_err();
+        assert!(err.message.contains("可写的目标会话"), "{}", err.message);
+        let err = authorize_workflow_execution(&conn, None, &tool_step, Some(&conv_deny.id), true).unwrap_err();
+        assert!(err.message.contains("拒绝工具授权"), "{}", err.message);
+        settings::set(&conn, settings::KEY_TOOLS_ENABLED, "false").unwrap();
+        let err = authorize_workflow_execution(&conn, None, &tool_step, Some(&conv_a.id), true).unwrap_err();
+        assert!(err.message.contains("工具功能已关闭"), "{}", err.message);
+        settings::set(&conn, settings::KEY_TOOLS_ENABLED, "true").unwrap();
+        let unsupported = vec![step("s", "t", Some("artifact.update"))];
+        let err = authorize_workflow_execution(&conn, None, &unsupported, Some(&conv_a.id), true).unwrap_err();
+        assert!(err.message.contains("未受支持"), "{}", err.message);
+        settings::set(&conn, settings::KEY_ARTIFACT_ENABLED, "false").unwrap();
+        settings::set(&conn, settings::KEY_ALLOWED_TOOLS, "[]").unwrap();
+        let err = authorize_workflow_execution(&conn, None, &tool_step, Some(&conv_a.id), true).unwrap_err();
+        assert!(err.message.contains("未获得后端工具策略授权"), "{}", err.message);
+        settings::set(&conn, settings::KEY_ARTIFACT_ENABLED, "true").unwrap();
+        settings::set(&conn, settings::KEY_ALLOWED_TOOLS, r#"["artifact.create","artifact.write"]"#).unwrap();
+        assert!(authorize_workflow_execution(&conn, None, &tool_step, Some(&conv_a.id), true).is_ok());
+        let create_only = vec![step("s", "t", Some("artifact.create"))];
+        assert!(authorize_workflow_execution(&conn, None, &create_only, Some(&conv_a.id), true).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workflow_run_start_and_resume_error_and_fallback_branches() {
+        let conn = test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-f03-run-edge-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let step = |id: &str, title: &str, tool: Option<&str>| WorkflowStepDef {
+            id: id.into(),
+            title: title.into(),
+            tool_name: tool.map(str::to_owned),
+        };
+        let missing = workflow_run_start_inner(
+            &conn,
+            &dir,
+            WorkflowRunInput {
+                workflow_id: "missing".into(),
+                param_values: BTreeMap::new(),
+                input_refs: vec![],
+                tool_authorized: false,
+                max_steps_before_checkpoint: None,
+            },
+            None,
+        )
+        .unwrap_err();
+        assert!(missing.message.contains("工作流定义不存在"), "{}", missing.message);
+
+        let bad_steps_wf = repo::new_id();
+        conn.execute(
+            "INSERT INTO project_workflows (id, project_id, name, steps_json, params_json, created_at, updated_at)
+             VALUES (?1, NULL, 'bad-steps', 'not-json', '[]', 1, 1)",
+            [&bad_steps_wf],
+        )
+        .unwrap();
+        let err = workflow_run_start_inner(
+            &conn,
+            &dir,
+            WorkflowRunInput {
+                workflow_id: bad_steps_wf.clone(),
+                param_values: BTreeMap::new(),
+                input_refs: vec![],
+                tool_authorized: false,
+                max_steps_before_checkpoint: None,
+            },
+            None,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("工作流步骤定义无效"), "{}", err.message);
+        conn.execute(
+            "UPDATE project_workflows SET steps_json = ?1, params_json = 'not-json' WHERE id = ?2",
+            params![serde_json::to_string(&vec![step("s1", "x", None)]).unwrap(), &bad_steps_wf],
+        )
+        .unwrap();
+        let err = workflow_run_start_inner(
+            &conn,
+            &dir,
+            WorkflowRunInput {
+                workflow_id: bad_steps_wf.clone(),
+                param_values: BTreeMap::new(),
+                input_refs: vec![],
+                tool_authorized: false,
+                max_steps_before_checkpoint: None,
+            },
+            None,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("工作流参数定义无效"), "{}", err.message);
+
+        let plain_wf = repo::new_id();
+        conn.execute(
+            "INSERT INTO project_workflows (id, project_id, name, steps_json, params_json, created_at, updated_at)
+             VALUES (?1, NULL, 'plain', ?2, '[]', 1, 1)",
+            params![plain_wf, serde_json::to_string(&vec![step("s1", "Step {{topic}}", None)]).unwrap()],
+        )
+        .unwrap();
+        let run = workflow_run_start_inner(
+            &conn,
+            &dir,
+            WorkflowRunInput {
+                workflow_id: plain_wf.clone(),
+                param_values: BTreeMap::from([("topic".into(), "T".into())]),
+                input_refs: vec![],
+                tool_authorized: false,
+                max_steps_before_checkpoint: Some(1),
+            },
+            Some(1),
+        )
+        .unwrap();
+        assert_eq!(run.status, "completed");
+        assert_eq!(run.completed_step_ids, vec!["s1"]);
+        assert!(run.outputs["steps"][0]["outputArtifactId"].is_null());
+
+        let conv = conversation::create(&conn, "wf-tool").unwrap();
+        let tool_wf = repo::new_id();
+        conn.execute(
+            "INSERT INTO project_workflows (id, project_id, name, steps_json, params_json, created_at, updated_at)
+             VALUES (?1, NULL, 'tool', ?2, '[]', 1, 1)",
+            params![tool_wf, serde_json::to_string(&vec![step("s1", "Write", Some("artifact.write"))]).unwrap()],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_versions BEFORE INSERT ON artifact_versions BEGIN
+               SELECT RAISE(ABORT, 'boom');
+             END;",
+        )
+        .unwrap();
+        let err = workflow_run_start_inner(
+            &conn,
+            &dir,
+            WorkflowRunInput {
+                workflow_id: tool_wf.clone(),
+                param_values: BTreeMap::from([("conversationId".into(), conv.id.clone())]),
+                input_refs: vec![format!("conversation:{}", conv.id)],
+                tool_authorized: true,
+                max_steps_before_checkpoint: None,
+            },
+            None,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("boom") || !err.message.is_empty());
+        let paused_status: String = conn
+            .query_row(
+                "SELECT status FROM workflow_runs WHERE workflow_id = ?1",
+                [&tool_wf],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(paused_status, "paused");
+        conn.execute_batch("DROP TRIGGER fail_versions;").unwrap();
+
+        assert!(workflow_run_resume_inner(&conn, &dir, "missing-run", true).is_err());
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        conn.execute(
+            "INSERT INTO workflow_runs (run_id, workflow_id, input_refs_json, param_values_json, status, completed_step_ids_json, checkpoint, outputs_json, created_at, updated_at)
+             VALUES ('orphan-run', 'missing-wf', '[]', '{}', 'paused', '[]', NULL, '{}', 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        let err = workflow_run_resume_inner(&conn, &dir, "orphan-run", true).unwrap_err();
+        assert!(err.message.contains("工作流定义不存在或已被删除"), "{}", err.message);
+
+        let bad_wf = repo::new_id();
+        conn.execute(
+            "INSERT INTO project_workflows (id, project_id, name, steps_json, params_json, created_at, updated_at)
+             VALUES (?1, NULL, 'bad', 'not-json', '[]', 1, 1)",
+            [&bad_wf],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO workflow_runs (run_id, workflow_id, input_refs_json, param_values_json, status, completed_step_ids_json, checkpoint, outputs_json, created_at, updated_at)
+             VALUES ('bad-wf-run', ?1, '[]', '{}', 'paused', '[]', NULL, '{}', 1, 1)",
+            [&bad_wf],
+        )
+        .unwrap();
+        let err = workflow_run_resume_inner(&conn, &dir, "bad-wf-run", true).unwrap_err();
+        assert!(err.message.contains("工作流步骤定义无效"), "{}", err.message);
+        conn.execute(
+            "UPDATE project_workflows SET steps_json = ?1, params_json = 'not-json' WHERE id = ?2",
+            params![serde_json::to_string(&vec![step("s1", "x", None)]).unwrap(), &bad_wf],
+        )
+        .unwrap();
+        let err = workflow_run_resume_inner(&conn, &dir, "bad-wf-run", true).unwrap_err();
+        assert!(err.message.contains("工作流参数定义无效"), "{}", err.message);
+
+        conn.execute(
+            "INSERT INTO workflow_runs (run_id, workflow_id, input_refs_json, param_values_json, status, completed_step_ids_json, checkpoint, outputs_json, created_at, updated_at)
+             VALUES ('malformed-run', ?1, '[]', 'bad-json', 'paused', 'bad-json', NULL, 'bad-json', 1, 1)",
+            [&plain_wf],
+        )
+        .unwrap();
+        let resumed = workflow_run_resume_inner(&conn, &dir, "malformed-run", true).unwrap();
+        assert_eq!(resumed.status, "completed");
+        assert_eq!(resumed.completed_step_ids, vec!["s1"]);
+        assert!(resumed.outputs["steps"].is_array());
+
+        conn.execute(
+            "INSERT INTO workflow_runs (run_id, workflow_id, input_refs_json, param_values_json, status, completed_step_ids_json, checkpoint, outputs_json, created_at, updated_at)
+             VALUES ('non-object-run', ?1, '[]', '{}', 'paused', '[\"s1\"]', 's1', '[]', 1, 1)",
+            [&plain_wf],
+        )
+        .unwrap();
+        let non_object = workflow_run_resume_inner(&conn, &dir, "non-object-run", true).unwrap();
+        assert_eq!(non_object.status, "completed");
+        assert_eq!(non_object.completed_step_ids, vec!["s1"]);
+        assert!(non_object.outputs.is_array());
+
+        conn.execute(
+            "INSERT INTO workflow_runs (run_id, workflow_id, input_refs_json, param_values_json, status, completed_step_ids_json, checkpoint, outputs_json, created_at, updated_at)
+             VALUES ('weird-outputs-run', ?1, '[]', '{}', 'paused', '[\"s1\"]', 's1', ?2, 1, 1)",
+            params![
+                &plain_wf,
+                serde_json::json!({"steps": [{"stepId": "s1"}], "inputRefs": [1, "  "]}).to_string()
+            ],
+        )
+        .unwrap();
+        let weird = workflow_run_resume_inner(&conn, &dir, "weird-outputs-run", true).unwrap();
+        assert_eq!(weird.status, "completed");
+        assert_eq!(weird.outputs["steps"].as_array().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dependency_provenance_covers_html_code_svg_custom_and_non_object_types() {
+        let conn = test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-f02-types-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conv = conversation::create(&conn, "prov-types").unwrap();
+        let src = repo::artifact::create(&conn, &dir, &conv.id, ArtifactType::Markdown, "Src", "s1", None, "user", None, None, None, None).unwrap();
+        let src_v2 = repo::artifact::update(&conn, &dir, &src.id, &src.version_id, "s2", "user", None, None, None, None).unwrap();
+        let mk = |ty: ArtifactType, title: &str, content: &str| {
+            repo::artifact::create(&conn, &dir, &conv.id, ty, title, content, None, "user", None, None, None, None).unwrap()
+        };
+        let html = mk(ArtifactType::Html, "H", "<h1>x</h1>");
+        let code = mk(ArtifactType::Code, "C", "fn main() {}");
+        let svg = mk(ArtifactType::Svg, "S", r#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="2" height="2"/></svg>"#);
+        let chart = mk(
+            ArtifactType::Chart,
+            &"T".repeat(256),
+            r#"{"schemaVersion":1,"kind":"bar","categories":["A"],"series":[{"name":"S","values":[1]}]}"#,
+        );
+        let comp = mk(
+            ArtifactType::Composition,
+            "Comp",
+            r#"{"schemaVersion":1,"root":{"id":"page","type":"Page","children":[{"id":"n1","type":"Text","text":"hi"}]}}"#,
+        );
+        let custom_type: ArtifactType = "custom:storyboard_card".parse().unwrap();
+        let custom = mk(custom_type, "Custom", r#"{"title":"x"}"#);
+        let sheet = mk(ArtifactType::Sheet, "Sheet", r#"{"rows":[]}"#);
+        let slides = mk(ArtifactType::Slides, "Slides", "[]");
+
+        let mut created_files = Vec::new();
+        let html_marker = format!("<!-- dependency-update:{}@{} -->", src.id, src_v2.version_id);
+        let code_marker = format!("// dependency-update:{}@{}", src.id, src_v2.version_id);
+        let title_marker = format!("（依赖更新 {}@{}）", src.id, src_v2.version_id);
+        for (doc, expected_needle) in [
+            (&html, html_marker.as_str()),
+            (&code, code_marker.as_str()),
+            (&svg, html_marker.as_str()),
+            (&chart, title_marker.as_str()),
+            (&comp, title_marker.as_str()),
+            (&custom, title_marker.as_str()),
+            (&sheet, "dependencySourceVersion"),
+            (&slides, html_marker.as_str()),
+        ] {
+            let vid = append_dependency_provenance(
+                &conn,
+                &dir,
+                &doc.id,
+                &src.id,
+                &src_v2.version_id,
+                &mut created_files,
+            )
+            .unwrap();
+            assert_ne!(vid, doc.version_id, "{} should get a new version", doc.title);
+            let updated = repo::artifact::read(&conn, &dir, &doc.id, None).unwrap();
+            let is_title_type = matches!(
+                &updated.r#type,
+                ArtifactType::Chart | ArtifactType::Composition | ArtifactType::Custom(_)
+            );
+            let haystack = if is_title_type {
+                updated.title.clone()
+            } else {
+                updated.content.clone()
+            };
+            assert!(haystack.contains(expected_needle), "{:?} missing {expected_needle}: {haystack}", updated.r#type);
+            let rerun = append_dependency_provenance(
+                &conn,
+                &dir,
+                &doc.id,
+                &src.id,
+                &src_v2.version_id,
+                &mut created_files,
+            )
+            .unwrap();
+            assert_eq!(rerun, vid, "same source@version must be idempotent");
+            assert_eq!(repo::artifact::history(&conn, &doc.id).unwrap().len(), 2);
+        }
+        let chart_after = repo::artifact::read(&conn, &dir, &chart.id, None).unwrap();
+        assert!(chart_after.title.chars().count() <= 250);
+        assert!(chart_after.title.contains(&title_marker));
+        assert!(created_files.is_empty());
+
+        // update_selected_dependencies_inner rejects wrong owner and missing version.
+        let err = update_selected_dependencies_inner(
+            &conn,
+            &dir,
+            &DependencyUpdateInput {
+                artifact_id: src.id.clone(),
+                from_version: src.version_id.clone(),
+                to_version: html.version_id.clone(),
+                update_set: vec![html.id.clone()],
+            },
+        )
+        .unwrap_err();
+        assert!(err.message.contains("不属于指定源作品"), "{}", err.message);
+        let err = update_selected_dependencies_inner(
+            &conn,
+            &dir,
+            &DependencyUpdateInput {
+                artifact_id: src.id.clone(),
+                from_version: src.version_id.clone(),
+                to_version: "missing-version".into(),
+                update_set: vec![html.id.clone()],
+            },
+        )
+        .unwrap_err();
+        assert!(err.message.contains("目标版本不存在"), "{}", err.message);
+
+        // A -> B -> C, only C selected: B stays stale and C's edge to B keeps old pinned version.
+        let a = mk(ArtifactType::Markdown, "A2", "a");
+        let a_v2 = repo::artifact::update(&conn, &dir, &a.id, &a.version_id, "a2", "user", None, None, None, None).unwrap();
+        let b = mk(ArtifactType::Markdown, "B2", "b");
+        let c = mk(ArtifactType::Markdown, "C2", "c");
+        for (s, t, pinned) in [
+            (&a.id, &b.id, &a.version_id),
+            (&b.id, &c.id, &b.version_id),
+        ] {
+            conn.execute(
+                "INSERT INTO artifact_dependencies (id, source_artifact_id, target_artifact_id, pinned_version_id, stale, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 0, 1)",
+                params![repo::new_id(), s, t, pinned],
+            )
+            .unwrap();
+        }
+        let res = update_selected_dependencies_inner(
+            &conn,
+            &dir,
+            &DependencyUpdateInput {
+                artifact_id: a.id.clone(),
+                from_version: a.version_id.clone(),
+                to_version: a_v2.version_id.clone(),
+                update_set: vec![c.id.clone()],
+            },
+        )
+        .unwrap();
+        assert_eq!(res.updated_ids, vec![c.id.clone()]);
+        assert_eq!(res.stale_ids, vec![b.id.clone()]);
+        let (pinned, stale): (String, i64) = conn
+            .query_row(
+                "SELECT pinned_version_id, stale FROM artifact_dependencies WHERE source_artifact_id = ?1 AND target_artifact_id = ?2",
+                params![&b.id, &c.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(pinned, b.version_id);
+        assert_eq!(stale, 1);
+        let c_after = repo::artifact::read(&conn, &dir, &c.id, None).unwrap();
+        assert!(c_after
+            .content
+            .contains(&format!("dependency-update:{}@{}", a.id, a_v2.version_id)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dependency_update_error_cleans_created_large_files() {
+        let conn = test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-f02-cleanup-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conv = conversation::create(&conn, "prov-cleanup").unwrap();
+        let mk = |title: &str, content: &str| {
+            repo::artifact::create(&conn, &dir, &conv.id, ArtifactType::Markdown, title, content, None, "user", None, None, None, None).unwrap()
+        };
+        let a = mk("A", "a");
+        let a_v2 = repo::artifact::update(&conn, &dir, &a.id, &a.version_id, "a2", "user", None, None, None, None).unwrap();
+        let large = "b".repeat(300 * 1024);
+        let b = mk("B", &large);
+        let c = mk("C", "c");
+        for (s, t, pinned) in [
+            (&a.id, &b.id, &a.version_id),
+            (&b.id, &c.id, &b.version_id),
+        ] {
+            conn.execute(
+                "INSERT INTO artifact_dependencies (id, source_artifact_id, target_artifact_id, pinned_version_id, stale, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 0, 1)",
+                params![repo::new_id(), s, t, pinned],
+            )
+            .unwrap();
+        }
+        let files_before = std::fs::read_dir(dir.join("artifacts")).unwrap().count();
+        assert_eq!(files_before, 1);
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER fail_c BEFORE INSERT ON artifact_versions
+             WHEN NEW.artifact_id = '{}' BEGIN SELECT RAISE(ABORT, 'fail-c'); END;",
+            c.id
+        ))
+        .unwrap();
+        let err = update_selected_dependencies_inner(
+            &conn,
+            &dir,
+            &DependencyUpdateInput {
+                artifact_id: a.id.clone(),
+                from_version: a.version_id.clone(),
+                to_version: a_v2.version_id.clone(),
+                update_set: vec![b.id.clone(), c.id.clone()],
+            },
+        )
+        .unwrap_err();
+        assert!(err.message.contains("fail-c") || !err.message.is_empty());
+        conn.execute_batch("DROP TRIGGER fail_c;").unwrap();
+        assert_eq!(repo::artifact::history(&conn, &b.id).unwrap().len(), 1);
+        assert_eq!(repo::artifact::history(&conn, &c.id).unwrap().len(), 1);
+        let files_after = std::fs::read_dir(dir.join("artifacts")).unwrap().count();
+        assert_eq!(files_after, files_before, "created large version file must be cleaned up on rollback");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_declarative_custom_type_rejects_all_invalid_shapes() {
+        let good = CustomArtifactTypeDefinition {
+            type_key: "card".into(),
+            schema_version: 1,
+            renderer: json!({"layout": "card", "fields": ["title"]}),
+            export_modes: vec!["raw".into()],
+            active: true,
+        };
+        let check = |renderer: Value| {
+            validate_declarative_custom_type(&CustomArtifactTypeDefinition {
+                renderer,
+                ..good.clone()
+            })
+        };
+        assert!(validate_declarative_custom_type(&good).is_ok());
+        assert!(validate_declarative_custom_type(&CustomArtifactTypeDefinition {
+            type_key: " card ".into(),
+            ..good.clone()
+        })
+        .is_ok());
+        let long_key = "a".repeat(49);
+        for key in ["", long_key.as_str(), "Bad", "a.b", "a b"] {
+            let def = CustomArtifactTypeDefinition {
+                type_key: key.into(),
+                ..good.clone()
+            };
+            assert!(validate_declarative_custom_type(&def).is_err(), "key={key}");
+        }
+        assert!(check(json!([])).is_err());
+        assert!(check(json!({"unknown": 1})).is_err());
+        assert!(check(json!({"onclick": "x"})).is_err());
+        assert!(check(json!({"layout": 1})).is_err());
+        assert!(check(json!({"layout": "unknown"})).is_err());
+        for layout in ["card", "list", "table", "grid", "stack", "kanban"] {
+            assert!(check(json!({"layout": layout})).is_ok(), "layout={layout}");
+        }
+        assert!(check(json!({"fields": "title"})).is_err());
+        let too_many_fields: Vec<String> = (0..65).map(|i| format!("f{i}")).collect();
+        assert!(check(json!({"fields": too_many_fields})).is_err());
+        assert!(check(json!({"fields": [1]})).is_err());
+        assert!(check(json!({"fields": [""]})).is_err());
+        assert!(check(json!({"fields": ["a".repeat(49)]})).is_err());
+        assert!(check(json!({"fields": ["bad<name"]})).is_err());
+        assert!(check(json!({"fields": ["ok_name"]})).is_ok());
+        assert!(check(json!({"titleField": 1})).is_err());
+        assert!(check(json!({"titleField": "bad(name)"})).is_err());
+        assert!(check(json!({"subtitleField": 1})).is_err());
+        assert!(check(json!({"subtitleField": "ok"})).is_ok());
+        assert!(check(json!({"columns": "2"})).is_err());
+        assert!(check(json!({"columns": 0})).is_err());
+        assert!(check(json!({"columns": 13})).is_err());
+        assert!(check(json!({"columns": 1})).is_ok());
+        assert!(check(json!({"columns": 12})).is_ok());
+        assert!(check(json!({"theme": []})).is_err());
+        let many_theme: serde_json::Map<String, Value> = (0..25)
+            .map(|i| (format!("accent{i}"), json!("x")))
+            .collect();
+        assert!(check(json!({"theme": Value::Object(many_theme)})).is_err());
+        assert!(check(json!({"theme": {"onclick": "x"}})).is_err());
+        assert!(check(json!({"theme": {"evil": "x"}})).is_err());
+        assert!(check(json!({"theme": {"font": []}})).is_err());
+        assert!(check(json!({"theme": {"font": "x".repeat(129)}})).is_err());
+        for bad in [
+            "<",
+            ">",
+            "`",
+            "\\",
+            "{",
+            "}",
+            "javascript:x",
+            "vbscript:x",
+            "data:x",
+            "expression(x)",
+            "url(x)",
+            "srcdoc",
+            "iframe",
+            "script",
+        ] {
+            assert!(
+                check(json!({"theme": {"font": bad}})).is_err(),
+                "bad={bad}"
+            );
+        }
+        assert!(check(json!({"theme": {"font": "Inter", "radius": 8, "border": true}})).is_ok());
+        assert!(check(json!({"cardStyle": 1})).is_err());
+        assert!(check(json!({"cardStyle": {"evil": "x"}})).is_err());
+        assert!(check(json!({"cardStyle": {"radius": "8px", "border": true}})).is_ok());
+        assert!(check(json!({"sections": {}})).is_err());
+        let many_sections: Vec<Value> = (0..49).map(|_| json!({})).collect();
+        assert!(check(json!({"sections": many_sections})).is_err());
+        assert!(check(json!({"sections": [1]})).is_err());
+        assert!(check(json!({"sections": [{"title": 1}]})).is_err());
+        assert!(check(json!({"sections": [{"title": "<b>"}]})).is_err());
+        assert!(check(json!({"sections": [{"fields": "x"}]})).is_err());
+        assert!(check(json!({"sections": [{"other": "x"}]})).is_err());
+        assert!(check(json!({"sections": [{"title": "Details", "fields": ["notes"]}]})).is_ok());
+        for bad in [
+            "eval(x)",
+            "function(x)",
+            "new function",
+            "onload=",
+            "onerror=",
+            "onclick=",
+            "onmouseover=",
+        ] {
+            assert!(
+                check(json!({"theme": {"font": bad}})).is_err(),
+                "raw bad={bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_f_board_and_dependency_command_wrappers() {
+        use crate::contract::{BoardNode, InMemoryCredentialStore};
+        use std::sync::Arc;
+        let dir = std::env::temp_dir().join(format!("mc-f-wrappers-dep-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = crate::AppState::new(test_conn(), Arc::new(InMemoryCredentialStore::new()));
+        state.data_dir = dir.clone();
+        let (proj_id, conv_id, a_id, a_version, b_id, b_version) = {
+            let conn = state.db.lock().unwrap();
+            let proj = crate::projects::repo::create(&conn, "BoardProj", None, None).unwrap();
+            let conv = conversation::create(&conn, "Deps").unwrap();
+            conn.execute(
+                "UPDATE conversations SET project_id = ?1 WHERE id = ?2",
+                params![proj.id, conv.id],
+            )
+            .unwrap();
+            let a = repo::artifact::create(&conn, &dir, &conv.id, ArtifactType::Markdown, "A", "a", None, "user", None, None, None, None).unwrap();
+            let b = repo::artifact::create(&conn, &dir, &conv.id, ArtifactType::Markdown, "B", "b", None, "user", None, None, None, None).unwrap();
+            (proj.id, conv.id, a.id, a.version_id, b.id, b.version_id)
+        };
+
+        let empty = project_board_get(command_state(&state), proj_id.clone()).unwrap();
+        assert!(empty.nodes.is_empty() && empty.updated_at == 0);
+        let saved = project_board_save(
+            command_state(&state),
+            ProjectBoardState {
+                project_id: proj_id.clone(),
+                nodes: vec![BoardNode {
+                    id: "n1".into(),
+                    kind: "note".into(),
+                    label: "Note".into(),
+                    x: 1.0,
+                    y: 2.0,
+                    width: 100.0,
+                    height: 50.0,
+                    ref_id: None,
+                }],
+                edges: vec![crate::contract::BoardEdge {
+                    id: "e1".into(),
+                    from_id: "n1".into(),
+                    to_id: "n1".into(),
+                    label: None,
+                }],
+                transform: BoardTransform { x: 1.0, y: 2.0, scale: 1.5 },
+                updated_at: 0,
+            },
+        )
+        .unwrap();
+        assert!(saved.updated_at > 0);
+        let loaded = project_board_get(command_state(&state), proj_id.clone()).unwrap();
+        assert_eq!(loaded.nodes.len(), 1);
+        assert_eq!(loaded.edges.len(), 1);
+        assert_eq!(loaded.transform.scale, 1.5);
+        assert_eq!(loaded.updated_at, saved.updated_at);
+
+        assert!(project_board_build_ai_preview(command_state(&state), proj_id.clone(), vec![]).is_err());
+        let preview = project_board_build_ai_preview(
+            command_state(&state),
+            proj_id.clone(),
+            vec!["n1".into(), "missing".into()],
+        )
+        .unwrap();
+        assert_eq!(preview.preview_items.len(), 1);
+        assert_eq!(preview.preview_items[0].id, "n1");
+        assert!(preview.consent_required);
+        let no_board_preview = project_board_build_ai_preview(
+            command_state(&state),
+            "no-board".into(),
+            vec!["x".into()],
+        )
+        .unwrap();
+        assert!(no_board_preview.preview_items.is_empty());
+
+        {
+            let conn = state.db.lock().unwrap();
+            conn.execute(
+                "UPDATE project_boards SET nodes_json = 'bad', edges_json = 'bad', transform_json = 'bad' WHERE project_id = ?1",
+                [&proj_id],
+            )
+            .unwrap();
+        }
+        let fallback = project_board_get(command_state(&state), proj_id.clone()).unwrap();
+        assert!(fallback.nodes.is_empty() && fallback.edges.is_empty());
+        assert_eq!(fallback.transform.scale, 1.0);
+        assert_eq!(fallback.updated_at, saved.updated_at);
+
+        assert!(artifact_dependency_link(
+            command_state(&state),
+            a_id.clone(),
+            a_id.clone(),
+            None,
+        )
+        .unwrap_err()
+        .message
+        .contains("禁止自环"));
+        assert!(artifact_dependency_link(
+            command_state(&state),
+            a_id.clone(),
+            b_id.clone(),
+            Some(b_version.clone()),
+        )
+        .unwrap());
+        let impact = artifact_dependency_impact(
+            command_state(&state),
+            a_id.clone(),
+            a_version.clone(),
+            a_version.clone(),
+        )
+        .unwrap();
+        assert_eq!(impact.affected_ids, vec![b_id.clone()]);
+        assert!(artifact_dependency_link(
+            command_state(&state),
+            b_id.clone(),
+            a_id.clone(),
+            None,
+        )
+        .is_err());
+        {
+            let conn = state.db.lock().unwrap();
+            let reverse: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM artifact_dependencies WHERE source_artifact_id = ?1 AND target_artifact_id = ?2",
+                    params![&b_id, &a_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(reverse, 0);
+        }
+        let a_v2 = {
+            let conn = state.db.lock().unwrap();
+            repo::artifact::update(&conn, &dir, &a_id, &a_version, "a2", "user", None, None, None, None).unwrap()
+        };
+        let updated = artifact_dependency_update_selected(
+            command_state(&state),
+            DependencyUpdateInput {
+                artifact_id: a_id.clone(),
+                from_version: a_version.clone(),
+                to_version: a_v2.version_id.clone(),
+                update_set: vec![b_id.clone()],
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.updated_ids, vec![b_id.clone()]);
+        {
+            let conn = state.db.lock().unwrap();
+            let b_doc = repo::artifact::read(&conn, &dir, &b_id, None).unwrap();
+            assert!(b_doc.content.contains(&format!("dependency-update:{}@{}", a_id, a_v2.version_id)));
+        }
+        assert!(artifact_dependency_update_selected(
+            command_state(&state),
+            DependencyUpdateInput {
+                artifact_id: a_id,
+                from_version: a_version,
+                to_version: "missing-version".into(),
+                update_set: vec![b_id],
+            },
+        )
+        .is_err());
+        let _ = conv_id;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_f_workflow_storage_transfer_and_custom_type_command_wrappers() {
+        use crate::contract::{InMemoryCredentialStore, WorkflowParamDef};
+        use sha2::Digest as _;
+        use std::sync::Arc;
+        let dir = std::env::temp_dir().join(format!("mc-f-wrappers-misc-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = crate::AppState::new(test_conn(), Arc::new(InMemoryCredentialStore::new()));
+        state.data_dir = dir.clone();
+        let step = |id: &str| WorkflowStepDef {
+            id: id.into(),
+            title: format!("Step {id}"),
+            tool_name: None,
+        };
+        let wf = workflow_save_from_session(
+            command_state(&state),
+            None,
+            "  Flow  ".into(),
+            vec![step("s1"), step("s2")],
+            vec![WorkflowParamDef {
+                key: "k".into(),
+                label: "K".into(),
+                required: false,
+                default_value: None,
+            }],
+        )
+        .unwrap();
+        assert_eq!(wf.name, "Flow");
+        assert!(wf.project_id.is_none());
+        assert!(workflow_save_from_session(
+            command_state(&state),
+            None,
+            "   ".into(),
+            vec![step("s1")],
+            vec![],
+        )
+        .is_err());
+        assert_eq!(
+            workflow_list(command_state(&state), Some("missing-project".into()))
+                .unwrap()
+                .len(),
+            0
+        );
+        let all_list = workflow_list(command_state(&state), None).unwrap();
+        assert!(all_list.iter().any(|w| w.id == wf.id));
+
+        let proj_id = {
+            let conn = state.db.lock().unwrap();
+            let proj = crate::projects::repo::create(&conn, "WFProj", None, None).unwrap();
+            conn.execute(
+                "INSERT INTO project_workflows (id, project_id, name, steps_json, params_json, created_at, updated_at)
+                 VALUES (?1, ?2, 'corrupt', 'bad-json', 'bad-json', 1, 1)",
+                params![repo::new_id(), proj.id],
+            )
+            .unwrap();
+            proj.id
+        };
+        let project_list = workflow_list(command_state(&state), Some(proj_id.clone())).unwrap();
+        assert_eq!(project_list.len(), 1);
+        assert!(project_list[0].steps.is_empty() && project_list[0].params.is_empty());
+
+        let started = workflow_run_start(
+            command_state(&state),
+            WorkflowRunInput {
+                workflow_id: wf.id.clone(),
+                input_refs: vec![],
+                param_values: BTreeMap::new(),
+                tool_authorized: false,
+                max_steps_before_checkpoint: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(started.status, "paused");
+        assert_eq!(started.completed_step_ids, vec!["s1"]);
+        let resumed = workflow_run_resume(
+            command_state(&state),
+            started.run_id.clone(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(resumed.status, "completed");
+        assert_eq!(resumed.completed_step_ids, vec!["s1", "s2"]);
+
+        let sha = {
+            let bytes = b"cleanup-me";
+            let sha = format!("{:x}", sha2::Sha256::digest(bytes));
+            let rel = "assets/cleanup-me.bin";
+            let abs = dir.join(rel);
+            std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+            std::fs::write(&abs, bytes).unwrap();
+            let conn = state.db.lock().unwrap();
+            repo::asset::upsert_by_sha256(
+                &conn,
+                repo::asset::UpsertAssetInput {
+                    sha256: &sha,
+                    original_name: "cleanup-me.bin",
+                    kind: crate::contract::AssetKind::Other,
+                    mime: "application/octet-stream",
+                    size_bytes: bytes.len() as u64,
+                    relative_path: rel,
+                    parse_status: crate::contract::AssetParseStatus::Parsed,
+                    parse_error: None,
+                    meta: None,
+                    confirmed: true,
+                },
+            )
+            .unwrap();
+            sha
+        };
+        let report = storage_usage_report(command_state(&state)).unwrap();
+        assert!(report.iter().any(|e| e.hash == sha));
+        let preview = storage_cleanup_preview(command_state(&state)).unwrap();
+        assert!(preview.quarantined_hashes.contains(&sha));
+        let committed = storage_cleanup_commit(
+            command_state(&state),
+            preview.preview_id.clone(),
+        )
+        .unwrap();
+        assert!(committed.committed);
+        assert!(!dir.join("assets/cleanup-me.bin").exists());
+        assert!(storage_cleanup_commit(command_state(&state), "missing-preview".into()).is_err());
+        let retention = backup_retention_apply(
+            command_state(&state),
+            BackupRetentionPolicy {
+                retention: 1,
+                keep_latest: true,
+            },
+        )
+        .unwrap();
+        assert!(retention.is_empty());
+
+        let zip_path = dir.join("transfer.zip");
+        let export_proj = {
+            let conn = state.db.lock().unwrap();
+            crate::projects::repo::create(&conn, "TransferProj", None, None).unwrap()
+        };
+        let manifest = project_transfer_export(
+            command_state(&state),
+            export_proj.id.clone(),
+            zip_path.to_string_lossy().into_owned(),
+            Some(true),
+        )
+        .unwrap();
+        assert_eq!(manifest.project_id, export_proj.id);
+        let inspected = project_transfer_inspect(zip_path.to_string_lossy().into_owned()).unwrap();
+        assert_eq!(inspected.project_id, export_proj.id);
+        let imported = project_transfer_import(
+            command_state(&state),
+            zip_path.to_string_lossy().into_owned(),
+        )
+        .unwrap();
+        assert!(imported.remapped_for_collision);
+        assert_ne!(imported.imported_project_id, export_proj.id);
+        assert!(project_transfer_export(
+            command_state(&state),
+            export_proj.id,
+            zip_path.to_string_lossy().into_owned(),
+            Some(false),
+        )
+        .is_err());
+
+        let def = CustomArtifactTypeDefinition {
+            type_key: "card".into(),
+            schema_version: 1,
+            renderer: json!({"layout": "card", "fields": ["title"]}),
+            export_modes: vec!["raw".into()],
+            active: false,
+        };
+        let registered = custom_artifact_type_register(command_state(&state), def.clone()).unwrap();
+        assert!(registered.active);
+        let updated_def = CustomArtifactTypeDefinition {
+            schema_version: 2,
+            renderer: json!({"layout": "grid", "fields": ["title", "notes"]}),
+            ..def
+        };
+        custom_artifact_type_register(command_state(&state), updated_def).unwrap();
+        {
+            let conn = state.db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO custom_artifact_types (type_key, schema_version, renderer_json, export_modes_json, active, created_at, updated_at)
+                 VALUES ('bad_type', 0, 'not-json', 'not-json', 0, 1, 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let listed = custom_artifact_type_list(command_state(&state)).unwrap();
+        let card = listed.iter().find(|d| d.type_key == "card").unwrap();
+        assert_eq!(card.schema_version, 2);
+        assert_eq!(card.renderer["layout"], "grid");
+        assert!(card.active);
+        let bad = listed.iter().find(|d| d.type_key == "bad_type").unwrap();
+        assert_eq!(bad.schema_version, 1);
+        assert_eq!(bad.renderer, Value::Null);
+        assert!(bad.export_modes.is_empty());
+        assert!(!bad.active);
+        assert!(custom_artifact_type_unregister(command_state(&state), "card".into()).unwrap());
+        assert!(!custom_artifact_type_unregister(command_state(&state), "missing".into()).unwrap());
+        let after_unregister = custom_artifact_type_list(command_state(&state)).unwrap();
+        assert!(!after_unregister.iter().find(|d| d.type_key == "card").unwrap().active);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn database_failure_paths_propagate_through_boards_workflows_types_and_dependencies() {
+        use crate::contract::InMemoryCredentialStore;
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!("mc-f-errors-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let make_state = || {
+            let mut state = crate::AppState::new(
+                test_conn(),
+                Arc::new(InMemoryCredentialStore::new()),
+            );
+            state.data_dir = dir.clone();
+            state
+        };
+
+        // Board query, preview and save error propagation.
+        let board_state = make_state();
+        {
+            let conn = board_state.db.lock().unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_board_insert BEFORE INSERT ON project_boards
+                 BEGIN SELECT RAISE(ABORT, 'board insert failed'); END;",
+            )
+            .unwrap();
+        }
+        let board = ProjectBoardState {
+            project_id: "p".into(),
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            transform: BoardTransform { x: 0.0, y: 0.0, scale: 1.0 },
+            updated_at: 0,
+        };
+        assert!(project_board_save(command_state(&board_state), board).is_err());
+        {
+            let conn = board_state.db.lock().unwrap();
+            conn.execute_batch("DROP TABLE project_boards;").unwrap();
+        }
+        assert!(project_board_get(command_state(&board_state), "p".into()).is_err());
+        assert!(project_board_build_ai_preview(
+            command_state(&board_state),
+            "p".into(),
+            vec!["n".into()]
+        )
+        .is_err());
+
+        let step = |id: &str| WorkflowStepDef {
+            id: id.into(),
+            title: format!("Step {id}"),
+            tool_name: None,
+        };
+        let run_input = |workflow_id: &str| WorkflowRunInput {
+            workflow_id: workflow_id.into(),
+            input_refs: Vec::new(),
+            param_values: BTreeMap::new(),
+            tool_authorized: false,
+            max_steps_before_checkpoint: None,
+        };
+
+        // Workflow save insert error.
+        let save_state = make_state();
+        let save_conn = save_state.db.lock().unwrap();
+        save_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_wf_insert BEFORE INSERT ON project_workflows
+                 BEGIN SELECT RAISE(ABORT, 'wf insert failed'); END;",
+            )
+            .unwrap();
+        assert!(workflow_save_from_session_inner(
+            &save_conn,
+            None,
+            "Flow".into(),
+            vec![step("s1")],
+            Vec::new(),
+        )
+        .is_err());
+        save_conn
+            .execute_batch("DROP TRIGGER fail_wf_insert;")
+            .unwrap();
+        let wf = workflow_save_from_session_inner(
+            &save_conn,
+            None,
+            "Flow".into(),
+            vec![step("s1"), step("s2")],
+            Vec::new(),
+        )
+        .unwrap();
+
+        // Start fails on workflow_runs insert, then on step update.
+        save_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_run_insert BEFORE INSERT ON workflow_runs
+                 BEGIN SELECT RAISE(ABORT, 'run insert failed'); END;",
+            )
+            .unwrap();
+        assert!(workflow_run_start_inner(&save_conn, &dir, run_input(&wf.id), Some(1)).is_err());
+        save_conn
+            .execute_batch("DROP TRIGGER fail_run_insert;")
+            .unwrap();
+        save_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_run_update BEFORE UPDATE ON workflow_runs
+                 BEGIN SELECT RAISE(ABORT, 'run update failed'); END;",
+            )
+            .unwrap();
+        assert!(workflow_run_start_inner(&save_conn, &dir, run_input(&wf.id), Some(1)).is_err());
+        save_conn
+            .execute_batch("DROP TRIGGER fail_run_update;")
+            .unwrap();
+
+        // Resume step update failure and final all-done update failure.
+        let steps_json = serde_json::to_string(&vec![step("s1"), step("s2")]).unwrap();
+        save_conn
+            .execute(
+                "INSERT INTO workflow_runs (run_id, workflow_id, input_refs_json, param_values_json, status, completed_step_ids_json, checkpoint, outputs_json, created_at, updated_at)
+                 VALUES ('resume-update', ?1, '[]', '{}', 'paused', '[]', NULL, '{}', 1, 1)",
+                [&wf.id],
+            )
+            .unwrap();
+        save_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_resume_update BEFORE UPDATE ON workflow_runs
+                 BEGIN SELECT RAISE(ABORT, 'resume update failed'); END;",
+            )
+            .unwrap();
+        assert!(workflow_run_resume_inner(&save_conn, &dir, "resume-update", true).is_err());
+        save_conn
+            .execute_batch("DROP TRIGGER fail_resume_update;")
+            .unwrap();
+        let all_done_ids = serde_json::to_string(&vec!["s1", "s2"]).unwrap();
+        save_conn
+            .execute(
+                "INSERT INTO workflow_runs (run_id, workflow_id, input_refs_json, param_values_json, status, completed_step_ids_json, checkpoint, outputs_json, created_at, updated_at)
+                 VALUES ('resume-done', ?1, '[]', '{}', 'paused', ?2, 's2', '{}', 1, 1)",
+                params![&wf.id, all_done_ids],
+            )
+            .unwrap();
+        save_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_final_update BEFORE UPDATE ON workflow_runs
+                 BEGIN SELECT RAISE(ABORT, 'final update failed'); END;",
+            )
+            .unwrap();
+        assert!(workflow_run_resume_inner(&save_conn, &dir, "resume-done", true).is_err());
+        save_conn
+            .execute_batch("DROP TRIGGER fail_final_update;")
+            .unwrap();
+        let _ = steps_json;
+
+        // Resume query error when workflow_runs table is missing.
+        let query_state = make_state();
+        {
+            let conn = query_state.db.lock().unwrap();
+            conn.execute_batch("DROP TABLE workflow_runs;").unwrap();
+            assert!(workflow_run_resume_inner(&conn, &dir, "any", true).is_err());
+            assert!(workflow_run_start_inner(&conn, &dir, run_input("missing"), None).is_err());
+        }
+
+        // Resume workflow lookup error when project_workflows is missing.
+        let lookup_state = make_state();
+        {
+            let conn = lookup_state.db.lock().unwrap();
+            let wf_id = repo::new_id();
+            conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+            conn.execute(
+                "INSERT INTO workflow_runs (run_id, workflow_id, input_refs_json, param_values_json, status, completed_step_ids_json, checkpoint, outputs_json, created_at, updated_at)
+                 VALUES ('orphan-lookup', ?1, '[]', '{}', 'paused', '[]', NULL, '{}', 1, 1)",
+                [&wf_id],
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE project_workflows;").unwrap();
+            assert!(workflow_run_resume_inner(&conn, &dir, "orphan-lookup", true).is_err());
+        }
+
+        // Custom artifact type insert and list-row decoding failures.
+        let type_state = make_state();
+        {
+            let conn = type_state.db.lock().unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_custom_insert BEFORE INSERT ON custom_artifact_types
+                 BEGIN SELECT RAISE(ABORT, 'custom insert failed'); END;",
+            )
+            .unwrap();
+        }
+        let def = CustomArtifactTypeDefinition {
+            type_key: "card".into(),
+            schema_version: 1,
+            renderer: json!({"layout": "card"}),
+            export_modes: vec!["raw".into()],
+            active: true,
+        };
+        assert!(custom_artifact_type_register(command_state(&type_state), def).is_err());
+        {
+            let conn = type_state.db.lock().unwrap();
+            conn.execute_batch("DROP TRIGGER fail_custom_insert;").unwrap();
+            conn.execute(
+                "INSERT INTO custom_artifact_types (type_key, schema_version, renderer_json, export_modes_json, active, created_at, updated_at)
+                 VALUES ('broken', 1, X'00', '[]', 1, 1, 1)",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(custom_artifact_type_list(command_state(&type_state)).is_err());
+
+        // Dependency query row-decoding failures for impact and incoming-edge queries.
+        let dep_conn = test_conn();
+        let conv = conversation::create(&dep_conn, "deps-errors").unwrap();
+        let a = repo::artifact::create(
+            &dep_conn,
+            &dir,
+            &conv.id,
+            ArtifactType::Markdown,
+            "A",
+            "a",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let _b = repo::artifact::create(
+            &dep_conn,
+            &dir,
+            &conv.id,
+            ArtifactType::Markdown,
+            "B",
+            "b",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        // Deliberately corrupt the referenced id to exercise row decoding rather
+        // than SQLite's earlier foreign-key validation.
+        dep_conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        dep_conn
+            .execute(
+                "INSERT INTO artifact_dependencies (id, source_artifact_id, target_artifact_id, pinned_version_id, stale, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 0, 1)",
+                params![repo::new_id(), &a.id, vec![0u8], &a.version_id],
+            )
+            .unwrap();
+        assert!(analyze_dependency_impact_inner(&dep_conn, &a.id, &a.version_id, &a.version_id).is_err());
+
+        let dep_conn2 = test_conn();
+        let conv2 = conversation::create(&dep_conn2, "deps-errors-2").unwrap();
+        let a2 = repo::artifact::create(
+            &dep_conn2,
+            &dir,
+            &conv2.id,
+            ArtifactType::Markdown,
+            "A2",
+            "a",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let a2_v2 = repo::artifact::update(
+            &dep_conn2,
+            &dir,
+            &a2.id,
+            &a2.version_id,
+            "a2",
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let b2 = repo::artifact::create(
+            &dep_conn2,
+            &dir,
+            &conv2.id,
+            ArtifactType::Markdown,
+            "B2",
+            "b",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        dep_conn2
+            .execute(
+                "INSERT INTO artifact_dependencies (id, source_artifact_id, target_artifact_id, pinned_version_id, stale, created_at)
+                 VALUES (?4, ?1, ?2, ?3, 0, 1)",
+                params![&a2.id, &b2.id, &a2.version_id, vec![0u8]],
+            )
+            .unwrap();
+        assert!(update_selected_dependencies_inner(
+            &dep_conn2,
+            &dir,
+            &DependencyUpdateInput {
+                artifact_id: a2.id.clone(),
+                from_version: a2.version_id.clone(),
+                to_version: a2_v2.version_id.clone(),
+                update_set: vec![b2.id.clone()],
+            },
+        )
+        .is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

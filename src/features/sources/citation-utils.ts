@@ -52,7 +52,8 @@ export function isSafeHttpUrl(raw: string | null | undefined): raw is string {
     const parsed = new URL(raw.trim())
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
     if (parsed.username || parsed.password) return false
-    const host = parsed.hostname.toLowerCase()
+    const rawHost = parsed.hostname.toLowerCase()
+    const host = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost
     if (!host || host === 'localhost' || host.endsWith('.local') || host === '0.0.0.0' || host === '::1') {
       return false
     }
@@ -64,30 +65,23 @@ export function isSafeHttpUrl(raw: string | null | undefined): raw is string {
 
 export function canonicalizeUrlForDedup(raw: string): string | null {
   if (!isSafeHttpUrl(raw)) return null
-  try {
-    const parsed = new URL(raw.trim())
-    parsed.hash = ''
-    parsed.hostname = parsed.hostname.toLowerCase()
-    if ((parsed.protocol === 'http:' && parsed.port === '80') || (parsed.protocol === 'https:' && parsed.port === '443')) {
-      parsed.port = ''
+  const parsed = new URL(raw.trim())
+  parsed.hash = ''
+  parsed.hostname = parsed.hostname.toLowerCase()
+  const kept: Array<[string, string]> = []
+  parsed.searchParams.forEach((value, key) => {
+    const lower = key.toLowerCase()
+    if (!lower.startsWith('utm_') && !TRACKING_PARAMS.has(lower)) {
+      kept.push([key, value])
     }
-    const kept: Array<[string, string]> = []
-    parsed.searchParams.forEach((value, key) => {
-      const lower = key.toLowerCase()
-      if (!lower.startsWith('utm_') && !TRACKING_PARAMS.has(lower)) {
-        kept.push([key, value])
-      }
-    })
-    kept.sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]))
-    parsed.search = ''
-    for (const [k, v] of kept) parsed.searchParams.append(k, v)
-    if (parsed.pathname.length > 1 && parsed.pathname.endsWith('/')) {
-      parsed.pathname = parsed.pathname.replace(/\/+$/, '')
-    }
-    return parsed.toString()
-  } catch {
-    return null
+  })
+  kept.sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]))
+  parsed.search = ''
+  for (const [k, v] of kept) parsed.searchParams.append(k, v)
+  if (parsed.pathname.length > 1 && parsed.pathname.endsWith('/')) {
+    parsed.pathname = parsed.pathname.replace(/\/+$/, '')
   }
+  return parsed.toString()
 }
 
 /**

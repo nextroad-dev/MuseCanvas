@@ -27,8 +27,9 @@ describe('082 · 全量 api.ts 新增方法生产 UI 可达性门禁', () => {
     const added = extractExportedFunctions(newSrc).filter((n) => !oldSet.has(n))
     expect(added.length).toBeGreaterThanOrEqual(100)
 
-    const prodFiles = execSync('git ls-files src/', { cwd: ROOT, encoding: 'utf8' })
-      .split(/\r?\n/)
+    // New production files must be checked before they are staged, too.
+    const prodFiles = [...new Set(execSync('git ls-files -z --cached --others --exclude-standard -- src/', { cwd: ROOT, encoding: 'utf8' })
+      .split('\0'))]
       .filter(
         (f) =>
           Boolean(f) &&

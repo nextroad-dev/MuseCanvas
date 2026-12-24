@@ -1687,4 +1687,445 @@ mod tests {
         assert!(outcomes.iter().any(|(o, b, r)| o == "error" && *b == 0 && r.as_deref() == Some("req-3")));
         assert!(outcomes.iter().any(|(o, b, r)| o == "cancelled" && *b == 0 && r.as_deref() == Some("req-4")));
     }
+
+    #[test]
+    fn provider_helpers_cover_brave_branches_language_and_time_mappings() {
+        assert_eq!(endpoint_for(SearchProviderKind::Brave), BRAVE_ENDPOINT);
+        assert_eq!(host_for(SearchProviderKind::Brave), "api.search.brave.com");
+        assert_eq!(kind_display_name(SearchProviderKind::Brave), "Brave Search");
+
+        let strict_tavily = SearchQuery::with_options("q", None, None, None, true).unwrap();
+        assert_eq!(
+            preview_unsupported_filters(SearchProviderKind::Tavily, &strict_tavily),
+            vec!["filterByLanguage"]
+        );
+        let strict_exa = SearchQuery::with_options("q", None, None, None, true).unwrap();
+        assert_eq!(
+            preview_unsupported_filters(SearchProviderKind::Exa, &strict_exa),
+            vec!["filterByLanguage"]
+        );
+        let strict_brave = SearchQuery::with_options("q", None, None, None, true).unwrap();
+        assert_eq!(
+            preview_unsupported_filters(SearchProviderKind::Brave, &strict_brave),
+            vec!["filterByLanguage"]
+        );
+
+        let cases = [
+            ("en", Some("en")),
+            ("english", Some("en")),
+            ("en-us", Some("en-us")),
+            ("en-gb", Some("en-gb")),
+            ("en-uk", Some("en-gb")),
+            ("zh", Some("zh")),
+            ("chinese", Some("zh")),
+            ("cn", Some("zh")),
+            ("zh-cn", Some("zh-cn")),
+            ("zh-hans", Some("zh-cn")),
+            ("zh_hans_cn", Some("zh-cn")),
+            ("zh-sg", Some("zh-cn")),
+            ("zh-tw", Some("zh-tw")),
+            ("zh-hant", Some("zh-tw")),
+            ("zh-hant-tw", Some("zh-tw")),
+            ("zh-hk", Some("zh-tw")),
+            ("ja", Some("ja")),
+            ("jp", Some("ja")),
+            ("japanese", Some("ja")),
+            ("ko", Some("ko")),
+            ("kr", Some("ko")),
+            ("korean", Some("ko")),
+            ("fr", Some("fr")),
+            ("french", Some("fr")),
+            ("de", Some("de")),
+            ("german", Some("de")),
+            ("es", Some("es")),
+            ("spanish", Some("es")),
+            ("pt", Some("pt")),
+            ("pt-br", Some("pt")),
+            ("pt-pt", Some("pt")),
+            ("portuguese", Some("pt")),
+            ("ru", Some("ru")),
+            ("russian", Some("ru")),
+            ("xx", None),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(normalize_language(raw), expected, "language {raw}");
+        }
+        assert_eq!(validate_time_range("day").unwrap(), "day");
+        assert_eq!(validate_time_range("year").unwrap(), "year");
+        assert!(validate_time_range("decade").is_err());
+        assert!(exa_start_published_date("day").is_some());
+        assert!(exa_start_published_date("week").is_some());
+        assert!(exa_start_published_date("month").is_some());
+        assert!(exa_start_published_date("year").is_some());
+        assert_eq!(exa_start_published_date("decade"), None);
+
+        let brave_cases = [
+            ("zh", ("zh-hans", None)),
+            ("zh-cn", ("zh-hans", Some("CN"))),
+            ("zh-tw", ("zh-hant", Some("TW"))),
+            ("en", ("en", None)),
+            ("en-us", ("en", Some("US"))),
+            ("en-gb", ("en", Some("GB"))),
+            ("ja", ("jp", None)),
+            ("ko", ("ko", None)),
+            ("fr", ("fr", None)),
+            ("de", ("de", None)),
+            ("es", ("es", None)),
+            ("pt", ("pt-br", None)),
+            ("ru", ("ru", None)),
+            ("unknown", ("en", None)),
+        ];
+        for (lang, expected) in brave_cases {
+            assert_eq!(map_brave_language_and_country(lang), expected, "brave {lang}");
+        }
+    }
+
+    #[tokio::test]
+    async fn tavily_provider_trait_methods_and_invalid_response_are_reported() {
+        let no_key = TavilySearchProvider::new(Arc::new(InMemoryCredentialStore::new())).unwrap();
+        assert_eq!(no_key.id(), "tavily");
+        assert_eq!(no_key.display_name(), "Tavily");
+        assert_eq!(no_key.endpoint_url(), TAVILY_ENDPOINT);
+        let err = no_key
+            .search(
+                &SearchQuery::new("test", None, None, None).unwrap(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Auth);
+
+        for kind in [
+            SearchProviderKind::Tavily,
+            SearchProviderKind::Exa,
+            SearchProviderKind::Brave,
+        ] {
+            let (provider, _state, server) = mock_provider_raw(
+                kind,
+                "id",
+                "Inst",
+                "k",
+                StatusCode::OK,
+                b"{not-valid-json".to_vec(),
+                Duration::ZERO,
+                REQUEST_TIMEOUT,
+                None,
+                Duration::ZERO,
+            )
+            .await;
+            assert_eq!(provider.id(), kind.as_str());
+            assert_eq!(provider.display_name(), "Inst");
+            assert!(provider.endpoint_url().contains("/"));
+            let err = provider
+                .search(
+                    &SearchQuery::new("bad", None, None, None).unwrap(),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Provider);
+            assert!(err.message.contains("invalid search response"));
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn exa_and_brave_build_request_cover_optional_filters_and_invalid_exa_range() {
+        let (exa, _state, server) = mock_provider(
+            SearchProviderKind::Exa,
+            "exa",
+            "Exa",
+            "k",
+            StatusCode::OK,
+            json!({"results": []}),
+            Duration::ZERO,
+        )
+        .await;
+        let no_range = SearchQuery::with_options("q", None, None, None, false).unwrap();
+        let (builder, _depth, unsupported) = exa.build_request("k", &no_range);
+        assert!(builder.build().is_ok());
+        assert!(unsupported.is_empty());
+        let mut unknown_range = no_range.clone();
+        unknown_range.time_range = Some("decade".into());
+        let (builder, _depth, _unsupported) = exa.build_request("k", &unknown_range);
+        assert!(builder.build().is_ok());
+        server.abort();
+
+        let (brave, state, server) = mock_provider(
+            SearchProviderKind::Brave,
+            "brave",
+            "Brave",
+            "k",
+            StatusCode::OK,
+            json!({"web": {"results": []}}),
+            Duration::ZERO,
+        )
+        .await;
+        for (language, range, expected_fresh, expected_lang, expected_country) in [
+            (Some("zh"), Some("day"), "pd", Some("zh-hans"), None),
+            (Some("zh-tw"), Some("month"), "pm", Some("zh-hant"), Some("TW")),
+            (None, Some("year"), "py", None, None),
+        ] {
+            let query =
+                SearchQuery::with_options("q", language, range, Some(2), false).unwrap();
+            brave.search(&query, CancellationToken::new()).await.unwrap();
+            let payload = state.captured_body.lock().unwrap().clone().unwrap();
+            assert_eq!(payload["freshness"], expected_fresh);
+            assert_eq!(payload["search_lang"].as_str(), expected_lang);
+            assert_eq!(payload["country"].as_str(), expected_country);
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn search_stream_fully_consumed_and_truncated_snippet_warning() {
+        let payload = serde_json::to_vec(&json!({
+            "results": [{
+                "title": "Chunked",
+                "url": "https://example.com/chunked",
+                "content": "short"
+            }]
+        }))
+        .unwrap();
+        let mid = payload.len() / 2;
+        let (provider, _state, server) = mock_provider_raw(
+            SearchProviderKind::Tavily,
+            "chunk",
+            "Chunk",
+            "k",
+            StatusCode::OK,
+            Vec::new(),
+            Duration::ZERO,
+            REQUEST_TIMEOUT,
+            Some(vec![payload[..mid].to_vec(), payload[mid..].to_vec()]),
+            Duration::ZERO,
+        )
+        .await;
+        let result = provider
+            .search(
+                &SearchQuery::new("stream", None, None, None).unwrap(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.sources.len(), 1);
+        assert_eq!(result.sources[0].title, "Chunked");
+        server.abort();
+
+        let (provider, _state, server) = mock_provider(
+            SearchProviderKind::Tavily,
+            "long",
+            "Long",
+            "k",
+            StatusCode::OK,
+            json!({
+                "results": [{
+                    "title": "Long",
+                    "url": "https://example.com/long",
+                    "content": "x".repeat(MAX_SNIPPET_CHARS + 50)
+                }]
+            }),
+            Duration::ZERO,
+        )
+        .await;
+        let result = provider
+            .search(
+                &SearchQuery::new("long", None, None, None).unwrap(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.sources[0].snippet.chars().count(), MAX_SNIPPET_CHARS);
+        assert!(result.sources[0].warnings.iter().any(|w| w == "truncated"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn search_request_transport_failure_and_register_helper_executes_tool() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let credentials = Arc::new(InMemoryCredentialStore::new());
+        credentials.set("cred:closed", "key").unwrap();
+        let provider = HttpSearchProvider {
+            kind: SearchProviderKind::Tavily,
+            instance_id: Some("closed".into()),
+            instance_name: "Closed".into(),
+            revision: Some(1),
+            credential_ref: "cred:closed".into(),
+            credentials,
+            http: build_http_client().unwrap(),
+            endpoint: Url::parse(&format!("http://{address}/search")).unwrap(),
+            request_timeout: REQUEST_TIMEOUT,
+        };
+        let err = provider
+            .search(
+                &SearchQuery::new("closed", None, None, None).unwrap(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Network);
+        assert!(err.message.contains("search request failed"));
+
+        let registry = crate::tools::ToolRegistry::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counting = CountingSearchProvider {
+            endpoint: "https://api.search.example.test/v1/search",
+            result: Ok(sample_search_result()),
+            calls: calls.clone(),
+        };
+        assert_eq!(counting.id(), "counting");
+        register(&registry, Arc::new(counting)).unwrap();
+        let tool = registry.resolve_wire_name("mc_web_search").unwrap();
+        assert_eq!(tool.descriptor.name, "web.search");
+        let output = tool
+            .execute(context(), json!({"query": "registered"}), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(output.content.contains("Result"));
+        assert!(output.summary.contains("1 条来源"));
+    }
+
+    struct CancelThenFailProvider;
+
+    #[async_trait]
+    impl SearchProvider for CancelThenFailProvider {
+        fn id(&self) -> &'static str {
+            "cancel-then-fail"
+        }
+
+        async fn search(
+            &self,
+            _query: &SearchQuery,
+            cancel: CancellationToken,
+        ) -> AppResult<WebSearchResult> {
+            cancel.cancel();
+            Err(AppError::new(ErrorKind::Network, "upstream cancelled"))
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_audits_invalid_query_provider_errors_and_oversized_output() {
+        let conn = crate::repo::test_conn();
+        let db = Arc::new(std::sync::Mutex::new(conn));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let ok_provider = CountingSearchProvider {
+            endpoint: "https://api.search.example.test/v1/search",
+            result: Ok(sample_search_result()),
+            calls: calls.clone(),
+        };
+
+        let err = execute_with_provider_inner(
+            &ok_provider,
+            json!({"query": "   "}),
+            CancellationToken::new(),
+            Some(&db),
+            Some("conv-q"),
+            Some("req-q"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        {
+            let conn = db.lock().unwrap();
+            let logs = crate::repo::settings::list_outbound_audit(&conn, Some(10)).unwrap();
+            let row = logs.iter().find(|l| l.request_id.as_deref() == Some("req-q")).unwrap();
+            assert_eq!(row.category, "search");
+            assert_eq!(row.outcome, "error");
+            assert_eq!(row.bytes, 0);
+        }
+
+        let strict_provider = CountingSearchProvider {
+            endpoint: "https://api.search.example.test/v1/search",
+            result: Err(AppError::new(ErrorKind::Network, "严格离线模式已开启，已阻止外部网络连接")),
+            calls: calls.clone(),
+        };
+        let err = execute_with_provider_inner(
+            &strict_provider,
+            json!({"query": "hello"}),
+            CancellationToken::new(),
+            Some(&db),
+            None,
+            Some("req-offline"),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("离线"));
+        {
+            let conn = db.lock().unwrap();
+            let logs = crate::repo::settings::list_outbound_audit(&conn, Some(20)).unwrap();
+            assert!(!logs.iter().any(|l| l.request_id.as_deref() == Some("req-offline")));
+        }
+
+        let err = execute_with_provider_inner(
+            &CancelThenFailProvider,
+            json!({"query": "hello"}),
+            CancellationToken::new(),
+            Some(&db),
+            None,
+            Some("req-cancel-error"),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("cancelled"));
+        {
+            let conn = db.lock().unwrap();
+            let logs = crate::repo::settings::list_outbound_audit(&conn, Some(20)).unwrap();
+            let row = logs
+                .iter()
+                .find(|l| l.request_id.as_deref() == Some("req-cancel-error"))
+                .unwrap();
+            assert_eq!(row.outcome, "cancelled");
+            assert_eq!(row.bytes, 0);
+        }
+
+        let mut huge = sample_search_result();
+        huge.sources = (0..80)
+            .map(|idx| WebSearchSource {
+                id: format!("S{idx}"),
+                title: format!("Title {idx}"),
+                url: format!("https://example.com/{idx}"),
+                snippet: "y".repeat(700),
+                published_at: None,
+                retrieved_at: 1_700_000_000_000,
+                provider_id: None,
+                provider_name: None,
+                snippet_basis: None,
+                supports_facts: None,
+                domain: None,
+                canonical_url: None,
+                warnings: Vec::new(),
+                source_id: None,
+                local_label: None,
+                duplicate_of: None,
+                republication_of: None,
+            })
+            .collect();
+        let huge_provider = CountingSearchProvider {
+            endpoint: "https://api.search.example.test/v1/search",
+            result: Ok(huge),
+            calls: calls.clone(),
+        };
+        let err = execute_with_provider_inner(
+            &huge_provider,
+            json!({"query": "huge"}),
+            CancellationToken::new(),
+            Some(&db),
+            None,
+            Some("req-huge"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Provider);
+        assert!(err.message.contains("exceeded the output limit"));
+        {
+            let conn = db.lock().unwrap();
+            let logs = crate::repo::settings::list_outbound_audit(&conn, Some(20)).unwrap();
+            let row = logs.iter().find(|l| l.request_id.as_deref() == Some("req-huge")).unwrap();
+            assert_eq!(row.outcome, "error");
+            assert!(row.bytes > MAX_RESULT_BYTES as u64);
+        }
+    }
 }

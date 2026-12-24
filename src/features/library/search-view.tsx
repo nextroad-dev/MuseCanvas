@@ -75,6 +75,7 @@ const ARTIFACT_FORMAT_OPTIONS: Array<{ value: ArtifactType; label: string }> = [
   { value: 'svg', label: 'SVG' },
   { value: 'chart', label: '图表' },
   { value: 'composition', label: '组合页面' },
+  { value: 'webapp', label: '网页产物' },
 ]
 
 const TIME_OPTIONS: Array<{ value: TimeRangePreset; label: string }> = [

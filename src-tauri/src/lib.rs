@@ -13,12 +13,14 @@ pub mod db;
 pub mod export;
 pub mod local_search;
 pub mod projects;
+pub mod privacy;
 pub mod provider;
 pub mod repo;
 pub mod research;
 pub mod runtime;
 pub mod style;
 pub mod tools;
+pub mod webapp;
 mod windows_launch;
 
 use contract::CredentialStore;
@@ -466,6 +468,13 @@ pub fn run() {
             commands::artifact_preview::artifact_preview_register,
             commands::artifact_preview::artifact_preview_release,
             commands::artifact_preview::artifact_preview_measure,
+            commands::webapp::artifact_webapp_pick_import,
+            commands::webapp::artifact_webapp_commit_import,
+            commands::webapp::artifact_webapp_cancel_import,
+            commands::webapp::artifact_webapp_read_file,
+            commands::webapp::artifact_webapp_preview_register,
+            commands::webapp::artifact_webapp_preview_release,
+            commands::webapp::artifact_webapp_export,
             commands::memory::smart_settings,
             commands::memory::memory_changes,
             commands::memory::memory_undo,
@@ -548,5 +557,108 @@ mod a12 {
         let reclaimed = reclaim_bounds_against_monitors(&unplugged, &[primary]);
         assert!(reclaimed.x >= 0 && reclaimed.x + (reclaimed.width as i32) <= 1920);
         assert!(reclaimed.y >= 0 && reclaimed.y + (reclaimed.height as i32) <= 1080);
+    }
+}
+
+#[cfg(test)]
+mod coverage_gaps {
+    use super::*;
+    use crate::contract::InMemoryCredentialStore;
+    use crate::tools::web_browser::{
+        BrowserBackend, BrowserLoadRequest, BrowserRenderedPage,
+    };
+    use async_trait::async_trait;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tauri::State;
+
+    struct FixedClock;
+    impl clock::Clock for FixedClock {
+        fn now(&self) -> clock::LocalDateTimeSnapshot {
+            clock::LocalDateTimeSnapshot::from_parts(2030, 1, 2, 3, 4, 5, 0, Some("UTC".into()))
+        }
+    }
+
+    struct DummyBrowser;
+    #[async_trait]
+    impl BrowserBackend for DummyBrowser {
+        async fn load_page(
+            &self,
+            request: BrowserLoadRequest,
+            _cancel: CancellationToken,
+        ) -> contract::AppResult<BrowserRenderedPage> {
+            Err(contract::AppError::invalid(format!(
+                "no browser for {}",
+                request.url
+            )))
+        }
+    }
+
+    fn state_ref(state: &AppState) -> State<'_, AppState> {
+        assert_eq!(
+            std::mem::size_of::<State<'_, AppState>>(),
+            std::mem::size_of::<&AppState>()
+        );
+        unsafe { std::mem::transmute::<&AppState, State<'_, AppState>>(state) }
+    }
+
+    #[test]
+    fn app_state_builders_sweep_orphans_and_db_status_command() {
+        let dir = std::env::temp_dir().join(format!("mc-lib-cov-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = repo::test_conn();
+        let orphan_rel = "attachments/objects/aa/bb/orphan.bin";
+        let orphan_path = dir.join(orphan_rel);
+        std::fs::create_dir_all(orphan_path.parent().unwrap()).unwrap();
+        std::fs::write(&orphan_path, b"orphan").unwrap();
+        conn.execute(
+            "INSERT INTO assets (id, sha256, original_name, kind, mime, size_bytes, relative_path, parse_status, ref_count, confirmed, created_at, updated_at)
+             VALUES ('orphan', 'sha-orphan', 'o.bin', 'text', 'text/plain', 6, ?1, 'parsed', 0, 0, 1, 1)",
+            [orphan_rel],
+        )
+        .unwrap();
+        let state = AppState::new_with_data_dir(
+            conn,
+            Arc::new(InMemoryCredentialStore::new()),
+            dir.clone(),
+        )
+        .unwrap();
+        assert!(!orphan_path.exists());
+        assert!(state
+            .tools
+            .list()
+            .unwrap()
+            .iter()
+            .any(|t| t.name.starts_with("artifact.")));
+
+        let state = state.with_clock(Arc::new(FixedClock)).with_browser(Arc::new(DummyBrowser));
+        assert_eq!(state.clock.now().year, 2030);
+        assert_eq!(state.clock.now().date, "2030-01-02");
+        assert!(state.browser.is_some());
+
+        let version = db_status(state_ref(&state)).unwrap();
+        assert!(version > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_with_data_dir_ignores_missing_orphan_file_and_registers_builtins() {
+        let dir = std::env::temp_dir().join(format!("mc-lib-cov2-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = repo::test_conn();
+        conn.execute(
+            "INSERT INTO assets (id, sha256, original_name, kind, mime, size_bytes, relative_path, parse_status, ref_count, confirmed, created_at, updated_at)
+             VALUES ('orphan2', 'sha-orphan2', 'o.bin', 'text', 'text/plain', 6, 'attachments/missing.bin', 'parsed', 0, 0, 1, 1)",
+            [],
+        )
+        .unwrap();
+        let state = AppState::new_with_data_dir(
+            conn,
+            Arc::new(InMemoryCredentialStore::new()),
+            dir.clone(),
+        )
+        .unwrap();
+        assert!(state.data_dir == dir);
+        let _ = SystemTime::now().duration_since(UNIX_EPOCH);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

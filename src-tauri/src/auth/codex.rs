@@ -291,6 +291,7 @@ fn persist_codex_login(
     target_provider_id: Option<&str>,
     tokens: TokenResponse,
 ) -> AppResult<Provider> {
+    let _admission = crate::backup::maintenance::begin_operation(&state.db)?;
     let meta = extract_account_meta(
         Some(&tokens.access_token),
         tokens.id_token.as_deref(),
@@ -419,6 +420,7 @@ async fn finish_login_from_url(
     login_id: &str,
     callback_url: &str,
 ) -> AppResult<Provider> {
+    let _admission = crate::backup::maintenance::begin_operation(&state.db)?;
     let (pending_provider_id, expected_state, code_verifier, cfg, cancel) = {
         let logins = state
             .codex_logins
@@ -921,6 +923,7 @@ pub fn cancel_login(state: &AppState, login_id: &str) -> AppResult<()> {
 /// Deletes Codex OAuth tokens, clears cached metadata for this provider,
 /// and clears `account_meta`.
 pub fn logout(state: &AppState, provider_id: &str) -> AppResult<Provider> {
+    let _admission = crate::backup::maintenance::begin_operation(&state.db)?;
     state.creds.delete(&codex_access_key(provider_id))?;
     state.creds.delete(&codex_refresh_key(provider_id))?;
     let conn = lock_db(state)?;
@@ -942,6 +945,7 @@ pub async fn ensure_valid_codex_token(
     provider_id: &str,
     force_refresh: bool,
 ) -> AppResult<(String, Option<String>)> {
+    let _admission = crate::backup::maintenance::begin_operation(&state.db)?;
     crate::commands::settings::register_outbound_db(&state.db);
     let lock = {
         let mut map = state
@@ -1238,6 +1242,48 @@ mod tests {
         assert_eq!(meta.plan_type.as_deref(), Some("pro"));
         assert_eq!(meta.account_id.as_deref(), Some("acct_xyz"));
         assert_eq!(meta.expires_at, Some(4_600_000));
+    }
+
+    #[tokio::test]
+    async fn maintenance_blocks_shared_oauth_exchange_refresh_and_credential_writes() {
+        let state = test_state();
+        let cfg = CodexOAuthConfig::default();
+        let provider = {
+            let conn = lock_db(&state).unwrap();
+            repo::provider::create(&conn, &NewProvider {
+                name: "Existing Codex".into(), protocol: Protocol::OpenAiResponses,
+                base_url: cfg.codex_base_url.clone(), preset_id: Some(CODEX_PRESET_ID.into()),
+                api_key: None, auth_mode: Some(AuthMode::CodexOAuth),
+            }).unwrap()
+        };
+        state.creds.set(&codex_access_key(&provider.id), "maintenance-access-original").unwrap();
+        state.creds.set(&codex_refresh_key(&provider.id), "maintenance-refresh-original").unwrap();
+        let maintenance = crate::backup::maintenance::begin_maintenance(&state.db).unwrap();
+        let errors = [
+            // Loopback callbacks and pasted callback URLs share this internal helper.
+            finish_login_from_url(&state, "unstarted-login", "http://localhost/auth/callback?code=unused")
+                .await.unwrap_err(),
+            ensure_valid_codex_token(&state, &cfg, &provider.id, true).await.unwrap_err(),
+            persist_codex_login(&state, &cfg, Some(&provider.id), TokenResponse {
+                access_token: "must-not-store-access".into(), refresh_token: Some("must-not-store-refresh".into()),
+                id_token: None, expires_in: Some(3600),
+            }).unwrap_err(),
+            logout(&state, &provider.id).unwrap_err(),
+        ];
+        assert!(errors.iter().all(|error| error.message.contains("维护")));
+        assert!(state.inflight.lock().unwrap().is_empty());
+        assert!(state.refresh_locks.lock().unwrap().is_empty());
+        assert_eq!(state.creds.get(&codex_access_key(&provider.id)).unwrap().as_deref(),
+            Some("maintenance-access-original"));
+        assert_eq!(state.creds.get(&codex_refresh_key(&provider.id)).unwrap().as_deref(),
+            Some("maintenance-refresh-original"));
+        let conn = lock_db(&state).unwrap();
+        assert_eq!(repo::provider::get(&conn, &provider.id).unwrap().name, "Existing Codex");
+        assert!(repo::settings::list_outbound_audit(&conn, Some(10)).unwrap().is_empty());
+        drop(conn);
+        drop(maintenance);
+        logout(&state, &provider.id).unwrap();
+        assert!(state.creds.get(&codex_access_key(&provider.id)).unwrap().is_none());
     }
 
     #[tokio::test]
@@ -1561,9 +1607,13 @@ mod tests {
             }
         }
 
-        let creds = Arc::new(ChunkedStore::new(
-            WinLimited(InMemoryCredentialStore::new()),
-        ));
+        let limited = WinLimited(InMemoryCredentialStore::new());
+        assert!(limited.set("too-long", &"x".repeat(1281)).is_err());
+        limited.set("direct", "value").unwrap();
+        assert_eq!(limited.get("direct").unwrap().as_deref(), Some("value"));
+        limited.delete("direct").unwrap();
+        assert_eq!(limited.get("direct").unwrap(), None);
+        let creds = Arc::new(ChunkedStore::new(limited));
         let state = AppState::new(repo::test_conn(), creds.clone());
         let access_jwt = format!("eyJ{}", "x".repeat(2397));
         let refresh_tok = format!("rt_{}", "r".repeat(1797));
@@ -1813,6 +1863,11 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert!(err.message.to_ascii_lowercase().contains("cancel"));
+        state
+            .inflight
+            .lock()
+            .unwrap()
+            .insert("unrelated-inflight".into(), CancellationToken::new());
         assert!(state
             .inflight
             .lock()
@@ -1988,4 +2043,1021 @@ mod tests {
         }
         server.abort();
     }
+
+    fn state_param_of(started: &CodexAuthStart) -> String {
+        Url::parse(&started.auth_url)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned()
+    }
+
+    async fn spawn_raw_http_once(response: Vec<u8>, hold_open_ms: u64) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(&response).await;
+                let _ = stream.flush().await;
+                if hold_open_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(hold_open_ms)).await;
+                }
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn pure_helpers_cover_errors_fallbacks_and_callback_query_edges() {
+        let bad_cfg = CodexOAuthConfig {
+            authorize_url: "not a url".to_owned(),
+            ..CodexOAuthConfig::default()
+        };
+        let err = build_authorize_url(&bad_cfg, "challenge", "state").unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(err.message.contains("invalid authorize URL"));
+
+        let access = fake_jwt(json!({
+            "email": "access@example.com",
+            "https://api.openai.com/auth": {
+                "chatgpt_plan_type": "team",
+                "chatgpt_account_id": "acct_access"
+            }
+        }));
+        let meta = extract_account_meta(Some(&access), None, None, 100);
+        assert_eq!(meta.email.as_deref(), Some("access@example.com"));
+        assert_eq!(meta.plan_type.as_deref(), Some("team"));
+        assert_eq!(meta.account_id.as_deref(), Some("acct_access"));
+        assert_eq!(meta.expires_at, None);
+
+        let id_claims_missing = fake_jwt(json!({"email": "id@example.com"}));
+        let meta2 = extract_account_meta(Some(&access), Some(&id_claims_missing), Some(5), 100);
+        assert_eq!(meta2.email.as_deref(), Some("id@example.com"));
+        assert_eq!(meta2.plan_type.as_deref(), Some("team"));
+        assert_eq!(meta2.account_id.as_deref(), Some("acct_access"));
+        assert_eq!(meta2.expires_at, Some(5_100));
+
+        let bad_meta = extract_account_meta(Some("bad.token"), Some("also.bad"), None, 100);
+        assert_eq!(bad_meta.email, None);
+        assert_eq!(bad_meta.plan_type, None);
+        assert_eq!(bad_meta.account_id, None);
+        assert_eq!(bad_meta.expires_at, None);
+        assert!(decode_jwt_claims("only-one-part").is_none());
+        assert!(decode_jwt_claims("a.!!!.c").is_none());
+
+        let e = oauth_http_error(401, r#"{"error_description":"bad description"}"#);
+        assert_eq!(e.kind, ErrorKind::Auth);
+        assert!(e.message.contains("OAuth HTTP 401: bad description"));
+        let e = oauth_http_error(429, r#"{"error":"slow down"}"#);
+        assert_eq!(e.kind, ErrorKind::RateLimit);
+        assert!(e.message.contains("OAuth HTTP 429: slow down"));
+        let e = oauth_http_error(500, "  plain failure  ");
+        assert_eq!(e.kind, ErrorKind::Provider);
+        assert!(e.message.contains("OAuth HTTP 500: plain failure"));
+        let e = oauth_http_error(403, "");
+        assert_eq!(e.kind, ErrorKind::Auth);
+        assert_eq!(e.message, "OAuth HTTP 403");
+        let e = oauth_http_error(418, r#"{"error":123}"#);
+        assert_eq!(e.kind, ErrorKind::Provider);
+        assert!(e.message.contains(r#"{"error":123}"#));
+
+        let err = parse_callback_query("::bad").unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(err.message.contains("invalid callback URL"));
+        let err = parse_callback_query(
+            "http://localhost/cb?error=access_denied&error_description=user%20denied",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Auth);
+        assert_eq!(err.message, "OAuth error: access_denied: user denied");
+        let err = parse_callback_query("http://localhost/cb?error=access_denied").unwrap_err();
+        assert_eq!(err.message, "OAuth error: access_denied");
+        let err =
+            parse_callback_query("http://localhost/cb?error=access_denied&error_description=")
+                .unwrap_err();
+        assert_eq!(err.message, "OAuth error: access_denied");
+        let (code, state, desc) =
+            parse_callback_query("http://localhost/cb?code=c1&state=s1&ignored=1").unwrap();
+        assert_eq!(code.as_deref(), Some("c1"));
+        assert_eq!(state.as_deref(), Some("s1"));
+        assert_eq!(desc, None);
+
+        assert_eq!(loopback_port("http://localhost:9999/cb"), 9999);
+        assert_eq!(loopback_port("not a url"), 1455);
+        assert_eq!(loopback_port("http://localhost/cb"), 1455);
+    }
+
+    #[tokio::test]
+    async fn post_token_form_covers_network_read_http_and_json_errors() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // Connection refused -> request error.
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        let err = post_token_form(
+            &client,
+            &format!("http://{closed_addr}/oauth/token"),
+            &[("grant_type", "authorization_code")],
+            &CancellationToken::new(),
+        )
+        .await
+        .err()
+        .expect("connection must fail");
+        assert_eq!(err.kind, ErrorKind::Network);
+        assert!(err.message.contains("OAuth request failed"));
+
+        // Response read error: truncated body vs Content-Length.
+        let truncated = spawn_raw_http_once(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort".to_vec(),
+            0,
+        )
+        .await;
+        let err = post_token_form(
+            &client,
+            &format!("{truncated}/oauth/token"),
+            &[("a", "b")],
+            &CancellationToken::new(),
+        )
+        .await
+        .err()
+        .expect("truncated response must fail");
+        assert_eq!(err.kind, ErrorKind::Network);
+        assert!(err.message.contains("OAuth response read failed"));
+
+        // Response read cancellation after headers arrive.
+        let stalled = spawn_raw_http_once(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n".to_vec(),
+            600,
+        )
+        .await;
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            cancel_clone.cancel();
+        });
+        let err = post_token_form(
+            &client,
+            &format!("{stalled}/oauth/token"),
+            &[("a", "b")],
+            &cancel,
+        )
+        .await
+        .err()
+        .expect("cancelled read must fail");
+        assert_eq!(err.kind, ErrorKind::Network);
+        assert!(err.message.contains("OAuth response read cancelled"));
+
+        // HTTP error status maps via oauth_http_error.
+        let app = Router::new().route(
+            "/oauth/token",
+            post(|| async {
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    axum::Json(json!({"error": "rate limited"})),
+                )
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let err = post_token_form(
+            &client,
+            &format!("http://{addr}/oauth/token"),
+            &[("a", "b")],
+            &CancellationToken::new(),
+        )
+        .await
+        .err()
+        .expect("429 must fail");
+        assert_eq!(err.kind, ErrorKind::RateLimit);
+        assert!(err.message.contains("OAuth HTTP 429: rate limited"));
+
+        // Invalid JSON on 200.
+        let bad_json = Router::new().route(
+            "/oauth/token",
+            post(|| async { (StatusCode::OK, "not-json-at-all") }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, bad_json).await;
+        });
+        let err = post_token_form(
+            &client,
+            &format!("http://{addr}/oauth/token"),
+            &[("a", "b")],
+            &CancellationToken::new(),
+        )
+        .await
+        .err()
+        .expect("bad json must fail");
+        assert_eq!(err.kind, ErrorKind::Provider);
+        assert!(err.message.contains("invalid OAuth token JSON"));
+
+        // Minimal valid JSON response succeeds and reports byte counts.
+        let ok_json = Router::new().route(
+            "/oauth/token",
+            post(|| async { axum::Json(json!({"access_token": "a-token"})) }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, ok_json).await;
+        });
+        let result = post_token_form(
+            &client,
+            &format!("http://{addr}/oauth/token"),
+            &[("a", "b")],
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.tokens.access_token, "a-token");
+        assert!(result.request_bytes > 0);
+        assert!(result.response_bytes > 0);
+    }
+
+    #[test]
+    fn persist_codex_login_existing_provider_fallbacks_and_credential_failures() {
+        use crate::contract::CredentialStore;
+        use std::sync::atomic::AtomicUsize;
+
+        struct FailSecondSet {
+            inner: InMemoryCredentialStore,
+            calls: AtomicUsize,
+        }
+        impl CredentialStore for FailSecondSet {
+            fn set(&self, key: &str, secret: &str) -> AppResult<()> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 1 {
+                    return Err(AppError::internal("refresh credential write failed"));
+                }
+                self.inner.set(key, secret)
+            }
+            fn get(&self, key: &str) -> AppResult<Option<String>> {
+                self.inner.get(key)
+            }
+            fn delete(&self, key: &str) -> AppResult<()> {
+                self.inner.delete(key)
+            }
+        }
+
+        let state = test_state();
+        let existing = {
+            let conn = lock_db(&state).unwrap();
+            let p = repo::provider::create(
+                &conn,
+                &NewProvider {
+                    name: "Existing Codex".into(),
+                    protocol: Protocol::OpenAiResponses,
+                    base_url: "http://127.0.0.1/codex".into(),
+                    preset_id: Some("openai-codex".into()),
+                    api_key: None,
+                    auth_mode: Some(AuthMode::CodexOAuth),
+                },
+            )
+            .unwrap();
+            repo::provider::set_account_meta(
+                &conn,
+                &p.id,
+                Some(&AccountMeta {
+                    email: Some("old@example.com".into()),
+                    plan_type: Some("plus".into()),
+                    account_id: Some("old-acct".into()),
+                    expires_at: Some(1),
+                }),
+            )
+            .unwrap()
+        };
+        let updated = persist_codex_login(
+            &state,
+            &CodexOAuthConfig::default(),
+            Some(&existing.id),
+            TokenResponse {
+                access_token: "plain-access".into(),
+                refresh_token: Some("plain-refresh".into()),
+                id_token: None,
+                expires_in: Some(3600),
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.id, existing.id);
+        assert_eq!(
+            updated.account_meta.as_ref().and_then(|m| m.account_id.as_deref()),
+            None
+        );
+
+        // Different non-empty account id updates metadata without clearing cache fallback.
+        let new_id_jwt = fake_jwt(json!({
+            "email": "new@example.com",
+            "https://api.openai.com/auth": {
+                "chatgpt_plan_type": "pro",
+                "chatgpt_account_id": "new-acct"
+            }
+        }));
+        let updated2 = persist_codex_login(
+            &state,
+            &CodexOAuthConfig::default(),
+            Some(&existing.id),
+            TokenResponse {
+                access_token: "plain-access-2".into(),
+                refresh_token: None,
+                id_token: Some(new_id_jwt),
+                expires_in: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            updated2
+                .account_meta
+                .as_ref()
+                .and_then(|m| m.account_id.as_deref()),
+            Some("new-acct")
+        );
+
+        // Refresh write failure for a newly created provider cleans both credentials and provider.
+        let state_new = AppState::new(
+            repo::test_conn(),
+            Arc::new(FailSecondSet {
+                inner: InMemoryCredentialStore::new(),
+                calls: AtomicUsize::new(0),
+            }),
+        );
+        let err = persist_codex_login(
+            &state_new,
+            &CodexOAuthConfig::default(),
+            None,
+            TokenResponse {
+                access_token: "new-access".into(),
+                refresh_token: Some("new-refresh".into()),
+                id_token: None,
+                expires_in: Some(3600),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Internal);
+        assert!(err.message.contains("refresh credential write failed"));
+        assert!(repo::provider::list(&lock_db(&state_new).unwrap())
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            state_new
+                .creds
+                .get(&codex_access_key("any"))
+                .unwrap(),
+            None
+        );
+
+        // Refresh write failure for an existing provider returns error but leaves provider.
+        let state_existing = AppState::new(
+            repo::test_conn(),
+            Arc::new(FailSecondSet {
+                inner: InMemoryCredentialStore::new(),
+                calls: AtomicUsize::new(0),
+            }),
+        );
+        let target = {
+            let conn = lock_db(&state_existing).unwrap();
+            repo::provider::create(
+                &conn,
+                &NewProvider {
+                    name: "Existing".into(),
+                    protocol: Protocol::OpenAiResponses,
+                    base_url: "http://127.0.0.1/codex".into(),
+                    preset_id: Some("openai-codex".into()),
+                    api_key: None,
+                    auth_mode: Some(AuthMode::CodexOAuth),
+                },
+            )
+            .unwrap()
+        };
+        let err = persist_codex_login(
+            &state_existing,
+            &CodexOAuthConfig::default(),
+            Some(&target.id),
+            TokenResponse {
+                access_token: "a".into(),
+                refresh_token: Some("r".into()),
+                id_token: None,
+                expires_in: None,
+            },
+        )
+        .unwrap_err();
+        assert!(err.message.contains("refresh credential write failed"));
+        assert_eq!(
+            repo::provider::list(&lock_db(&state_existing).unwrap())
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Access-token write failure on an existing provider returns without deleting it.
+        let state_existing_access_fail = AppState::new(
+            repo::test_conn(),
+            Arc::new(FailSecondSet {
+                inner: InMemoryCredentialStore::new(),
+                calls: AtomicUsize::new(1),
+            }),
+        );
+        let target2 = {
+            let conn = lock_db(&state_existing_access_fail).unwrap();
+            repo::provider::create(
+                &conn,
+                &NewProvider {
+                    name: "Existing2".into(),
+                    protocol: Protocol::OpenAiResponses,
+                    base_url: "http://127.0.0.1/codex".into(),
+                    preset_id: Some("openai-codex".into()),
+                    api_key: None,
+                    auth_mode: Some(AuthMode::CodexOAuth),
+                },
+            )
+            .unwrap()
+        };
+        let err = persist_codex_login(
+            &state_existing_access_fail,
+            &CodexOAuthConfig::default(),
+            Some(&target2.id),
+            TokenResponse {
+                access_token: "a".into(),
+                refresh_token: None,
+                id_token: None,
+                expires_in: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Internal);
+        assert_eq!(
+            repo::provider::list(&lock_db(&state_existing_access_fail).unwrap())
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn login_cancel_idempotent_completion_and_manual_edge_errors() {
+        let state = test_state();
+        let cfg = CodexOAuthConfig {
+            authorize_url: "http://127.0.0.1/oauth/authorize".into(),
+            token_url: "http://127.0.0.1/oauth/token".into(),
+            codex_base_url: "http://127.0.0.1/codex".into(),
+            ..CodexOAuthConfig::default()
+        };
+
+        assert!(complete_login_url(&state, "missing", "http://localhost/cb")
+            .await
+            .unwrap_err()
+            .message
+            .contains("login session not found"));
+        assert!(cancel_login(&state, "missing")
+            .unwrap_err()
+            .message
+            .contains("login session not found"));
+        assert!(login_status(&state, "missing")
+            .unwrap_err()
+            .message
+            .contains("login session not found"));
+
+        let (started, _listener, _cancel) = start_login(&state, cfg.clone(), None).await.unwrap();
+        cancel_login(&state, &started.login_id).unwrap();
+        cancel_login(&state, &started.login_id).unwrap();
+        assert_eq!(
+            login_status(&state, &started.login_id).unwrap().state,
+            CodexAuthState::Cancelled
+        );
+        let err = complete_login_url(&state, &started.login_id, "http://localhost/cb")
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(err.message.contains("login was cancelled"));
+
+        // Bad callback URL marks the pending login failed.
+        let (started_bad, _listener, _cancel) =
+            start_login(&state, cfg.clone(), None).await.unwrap();
+        let err = complete_login_url(&state, &started_bad.login_id, "::bad")
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        let status = login_status(&state, &started_bad.login_id).unwrap();
+        assert_eq!(status.state, CodexAuthState::Failed);
+        assert!(status.error.unwrap().message.contains("invalid callback URL"));
+
+        // Matching state but missing code marks failed.
+        let (started_no_code, _listener, _cancel) =
+            start_login(&state, cfg.clone(), None).await.unwrap();
+        let state_param = state_param_of(&started_no_code);
+        let err = complete_login_url(
+            &state,
+            &started_no_code.login_id,
+            &format!("http://localhost:1455/auth/callback?state={state_param}"),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("missing authorization code"));
+        let status = login_status(&state, &started_no_code.login_id).unwrap();
+        assert_eq!(status.state, CodexAuthState::Failed);
+
+        // Invalid authorize URL fails start_login.
+        let bad_cfg = CodexOAuthConfig {
+            authorize_url: "not a url".into(),
+            ..cfg.clone()
+        };
+        let err = start_login(&state, bad_cfg, None).await.unwrap_err();
+        assert!(err.message.contains("invalid authorize URL"));
+    }
+
+    #[tokio::test]
+    async fn login_exchange_error_cancel_idempotent_provider_and_model_cancel_paths() {
+        let _serial = crate::commands::settings::outbound_test_lock().lock().unwrap();
+        let _guard = ResetOffline;
+        runtime::set_strict_offline_active(false);
+
+        // Token endpoint returns HTTP error -> audited error, login failed.
+        let err_app = Router::new().route(
+            "/oauth/token",
+            post(|| async {
+                (
+                    StatusCode::BAD_REQUEST,
+                    axum::Json(json!({"error_description": "bad grant"})),
+                )
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let err_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, err_app).await;
+        });
+        let err_base = format!("http://{err_addr}");
+        let err_cfg = CodexOAuthConfig {
+            authorize_url: format!("{err_base}/oauth/authorize"),
+            token_url: format!("{err_base}/oauth/token"),
+            codex_base_url: format!("{err_base}/codex"),
+            ..CodexOAuthConfig::default()
+        };
+        let state = test_state();
+        let (started, _l, _c) = start_login(&state, err_cfg, None).await.unwrap();
+        let sp = state_param_of(&started);
+        let err = complete_login_url(
+            &state,
+            &started.login_id,
+            &format!("http://localhost:1455/auth/callback?code=c&state={sp}"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Auth);
+        assert!(err.message.contains("OAuth HTTP 400: bad grant"));
+        assert_eq!(
+            login_status(&state, &started.login_id).unwrap().state,
+            CodexAuthState::Failed
+        );
+        {
+            let conn = lock_db(&state).unwrap();
+            let logs = repo::settings::list_outbound_audit(&conn, Some(10)).unwrap();
+            let failed = logs
+                .iter()
+                .find(|l| l.category == "oauth" && l.outcome == "error")
+                .expect("exchange error audit");
+            assert_eq!(failed.destination, host_port(&err_base));
+        }
+
+        // Cancelling during exchange records cancelled audit and fails login.
+        let slow_tok_app = Router::new().route(
+            "/oauth/token",
+            post(|| async {
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                axum::Json(json!({"access_token": "late"}))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, slow_tok_app).await;
+        });
+        let slow_cfg = CodexOAuthConfig {
+            authorize_url: format!("http://{slow_addr}/oauth/authorize"),
+            token_url: format!("http://{slow_addr}/oauth/token"),
+            codex_base_url: format!("http://{slow_addr}/codex"),
+            ..CodexOAuthConfig::default()
+        };
+        let (started, _l, _c) = start_login(&state, slow_cfg, None).await.unwrap();
+        let sp = state_param_of(&started);
+        let st = state.clone();
+        let lid = started.login_id.clone();
+        let handle = tokio::spawn(async move {
+            complete_login_url(
+                &st,
+                &lid,
+                &format!("http://localhost:1455/auth/callback?code=c&state={sp}"),
+            )
+            .await
+        });
+        let prefix = format!("codex-login:{}:", started.login_id);
+        {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let found = state
+                    .inflight
+                    .lock()
+                    .unwrap()
+                    .keys()
+                    .any(|k| k.starts_with(&prefix));
+                if found {
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    panic!("exchange inflight token was not registered");
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        cancel_login(&state, &started.login_id).unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(3), handle)
+            .await
+            .expect("cancelled exchange must finish")
+            .unwrap()
+            .unwrap_err();
+        assert!(err.message.to_ascii_lowercase().contains("cancel"));
+        {
+            let conn = lock_db(&state).unwrap();
+            let logs = repo::settings::list_outbound_audit(&conn, Some(20)).unwrap();
+            let cancelled = logs
+                .iter()
+                .find(|l| l.category == "oauth" && l.outcome == "cancelled")
+                .expect("exchange cancelled audit");
+            assert_eq!(cancelled.destination, slow_addr.to_string());
+        }
+
+        // Successful login with an existing target provider + models skips remote sync,
+        // and a repeated completion returns the stored provider idempotently.
+        let (mock_base, mock) = spawn_oauth_mock().await;
+        let success_cfg = CodexOAuthConfig {
+            authorize_url: format!("{mock_base}/oauth/authorize"),
+            token_url: format!("{mock_base}/oauth/token"),
+            codex_base_url: format!("{mock_base}/codex"),
+            ..CodexOAuthConfig::default()
+        };
+        let existing = {
+            let conn = lock_db(&state).unwrap();
+            let p = repo::provider::create(
+                &conn,
+                &NewProvider {
+                    name: "Target".into(),
+                    protocol: Protocol::OpenAiResponses,
+                    base_url: format!("{mock_base}/codex"),
+                    preset_id: None,
+                    api_key: None,
+                    auth_mode: Some(AuthMode::CodexOAuth),
+                },
+            )
+            .unwrap();
+            repo::model::add(&conn, &p.id, "existing-model", "Existing").unwrap();
+            p
+        };
+        let (started, _l, _c) = start_login(&state, success_cfg.clone(), Some(existing.id.clone()))
+            .await
+            .unwrap();
+        let sp = state_param_of(&started);
+        let cb = format!("http://localhost:1455/auth/callback?code=ok&state={sp}");
+        let provider = complete_login_url(&state, &started.login_id, &cb)
+            .await
+            .unwrap();
+        assert_eq!(provider.id, existing.id);
+        assert_eq!(mock.token_calls.load(Ordering::SeqCst), 1);
+        let again = complete_login_url(&state, &started.login_id, &cb)
+            .await
+            .unwrap();
+        assert_eq!(again.id, provider.id);
+
+        // Persist failure during login marks login failed.
+        struct AlwaysFail;
+        impl crate::contract::CredentialStore for AlwaysFail {
+            fn set(&self, _k: &str, _s: &str) -> AppResult<()> {
+                Err(AppError::internal("credential write blocked"))
+            }
+            fn get(&self, _k: &str) -> AppResult<Option<String>> {
+                Ok(None)
+            }
+            fn delete(&self, _k: &str) -> AppResult<()> {
+                Ok(())
+            }
+        }
+        let state_fail = AppState::new(repo::test_conn(), Arc::new(AlwaysFail));
+        let (started_fail, _l, _c) = start_login(&state_fail, success_cfg.clone(), None)
+            .await
+            .unwrap();
+        let sp = state_param_of(&started_fail);
+        let err = complete_login_url(
+            &state_fail,
+            &started_fail.login_id,
+            &format!("http://localhost:1455/auth/callback?code=ok&state={sp}"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Internal);
+        assert_eq!(
+            login_status(&state_fail, &started_fail.login_id)
+                .unwrap()
+                .state,
+            CodexAuthState::Failed
+        );
+
+        // Cancelling model list sync audits cancelled but completes login.
+        let slow_models_app = Router::new()
+            .route(
+                "/oauth/token",
+                post(|| async {
+                    let id_jwt = fake_jwt(json!({
+                        "email": "codex@example.com",
+                        "https://api.openai.com/auth": {
+                            "chatgpt_plan_type": "plus",
+                            "chatgpt_account_id": "acct_model_cancel"
+                        }
+                    }));
+                    axum::Json(json!({
+                        "access_token": "access",
+                        "refresh_token": "refresh",
+                        "id_token": id_jwt,
+                        "expires_in": 3600
+                    }))
+                }),
+            )
+            .route(
+                "/codex/models",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                    axum::Json(json!({"models": []}))
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model_cancel_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, slow_models_app).await;
+        });
+        let model_cancel_cfg = CodexOAuthConfig {
+            authorize_url: format!("http://{model_cancel_addr}/oauth/authorize"),
+            token_url: format!("http://{model_cancel_addr}/oauth/token"),
+            codex_base_url: format!("http://{model_cancel_addr}/codex"),
+            ..CodexOAuthConfig::default()
+        };
+        let state_model = test_state();
+        let (started_m, _l, _c) = start_login(&state_model, model_cancel_cfg, None)
+            .await
+            .unwrap();
+        let sp = state_param_of(&started_m);
+        let st = state_model.clone();
+        let lid = started_m.login_id.clone();
+        let handle = tokio::spawn(async move {
+            complete_login_url(
+                &st,
+                &lid,
+                &format!("http://localhost:1455/auth/callback?code=ok&state={sp}"),
+            )
+            .await
+        });
+        let model_prefix = format!("codex-models:{}:", started_m.login_id);
+        {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                let found = state_model
+                    .inflight
+                    .lock()
+                    .unwrap()
+                    .keys()
+                    .any(|k| k.starts_with(&model_prefix));
+                if found {
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    panic!("model list inflight token was not registered");
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        cancel_login(&state_model, &started_m.login_id).unwrap();
+        let provider_m = tokio::time::timeout(Duration::from_secs(3), handle)
+            .await
+            .expect("cancelled model list must finish")
+            .unwrap()
+            .unwrap();
+        assert_eq!(provider_m.auth_mode, AuthMode::CodexOAuth);
+        {
+            let conn = lock_db(&state_model).unwrap();
+            let logs = repo::settings::list_outbound_audit(&conn, Some(20)).unwrap();
+            let cancelled = logs
+                .iter()
+                .find(|l| l.category == "model" && l.outcome == "cancelled")
+                .expect("model cancelled audit");
+            assert_eq!(cancelled.destination, host_port(&format!("http://{model_cancel_addr}")));
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_meta_fallback_without_refresh_token_and_poisoned_locks() {
+        let _serial = crate::commands::settings::outbound_test_lock().lock().unwrap();
+        let _guard = ResetOffline;
+        runtime::set_strict_offline_active(false);
+
+        // Refresh response lacking id_token/refresh_token retains previous metadata fields.
+        let app = Router::new().route(
+            "/oauth/token",
+            post(|| async { axum::Json(json!({"access_token": "fresh-no-claims"})) }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let cfg = CodexOAuthConfig {
+            token_url: format!("http://{addr}/oauth/token"),
+            ..CodexOAuthConfig::default()
+        };
+        let state = test_state();
+        let provider = {
+            let conn = lock_db(&state).unwrap();
+            let p = repo::provider::create(
+                &conn,
+                &NewProvider {
+                    name: "Merge".into(),
+                    protocol: Protocol::OpenAiResponses,
+                    base_url: "http://127.0.0.1/codex".into(),
+                    preset_id: None,
+                    api_key: None,
+                    auth_mode: Some(AuthMode::CodexOAuth),
+                },
+            )
+            .unwrap();
+            repo::provider::set_account_meta(
+                &conn,
+                &p.id,
+                Some(&AccountMeta {
+                    email: Some("keep@example.com".into()),
+                    plan_type: Some("plus".into()),
+                    account_id: Some("keep-acct".into()),
+                    expires_at: Some(123),
+                }),
+            )
+            .unwrap()
+        };
+        state.creds.set(&codex_refresh_key(&provider.id), "refresh").unwrap();
+        let (token, account) = ensure_valid_codex_token(&state, &cfg, &provider.id, true)
+            .await
+            .unwrap();
+        assert_eq!(token, "fresh-no-claims");
+        assert_eq!(account.as_deref(), Some("keep-acct"));
+        let rec = repo::provider::get(&lock_db(&state).unwrap(), &provider.id).unwrap();
+        let meta = rec.account_meta.unwrap();
+        assert_eq!(meta.email.as_deref(), Some("keep@example.com"));
+        assert_eq!(meta.plan_type.as_deref(), Some("plus"));
+        assert_eq!(meta.expires_at, Some(123));
+        // Refresh token was not overwritten by absent response field.
+        assert_eq!(
+            state.creds.get(&codex_refresh_key(&provider.id)).unwrap().as_deref(),
+            Some("refresh")
+        );
+
+        // Poisoned DB lock reports internal error from lock_db.
+        let poisoned_db_state = test_state();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = poisoned_db_state.db.lock().unwrap();
+            panic!("poison db lock");
+        }));
+        let err = lock_db(&poisoned_db_state).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Internal);
+        assert!(err.message.contains("database lock poisoned"));
+
+        // Poisoned codex_logins lock errors for status/start/cancel/complete.
+        let poisoned_logins_state = test_state();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = poisoned_logins_state.codex_logins.lock().unwrap();
+            panic!("poison logins lock");
+        }));
+        assert!(login_status(&poisoned_logins_state, "id")
+            .unwrap_err()
+            .message
+            .contains("codex_logins lock poisoned"));
+        assert!(cancel_login(&poisoned_logins_state, "id")
+            .unwrap_err()
+            .message
+            .contains("codex_logins lock poisoned"));
+        assert!(start_login(&poisoned_logins_state, cfg.clone(), None)
+            .await
+            .unwrap_err()
+            .message
+            .contains("codex_logins lock poisoned"));
+        assert!(complete_login_url(&poisoned_logins_state, "id", "http://localhost/cb")
+            .await
+            .unwrap_err()
+            .message
+            .contains("codex_logins lock poisoned"));
+
+        // Poisoned refresh_locks lock errors before token lookup.
+        let poisoned_refresh_state = test_state();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = poisoned_refresh_state.refresh_locks.lock().unwrap();
+            panic!("poison refresh locks");
+        }));
+        let err = ensure_valid_codex_token(&poisoned_refresh_state, &cfg, "pid", true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Internal);
+        assert!(err.message.contains("refresh_locks poisoned"));
+
+        // InflightCleanup tolerates a poisoned inflight lock.
+        let poisoned_inflight_state = test_state();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = poisoned_inflight_state.inflight.lock().unwrap();
+            panic!("poison inflight lock");
+        }));
+        let guard = InflightCleanup {
+            state: &poisoned_inflight_state,
+            key: "k".into(),
+        };
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn loopback_listener_handles_dropped_connection_404_and_failed_callback() {
+        let cfg = CodexOAuthConfig {
+            authorize_url: "http://127.0.0.1/oauth/authorize".into(),
+            token_url: "http://127.0.0.1/oauth/token".into(),
+            codex_base_url: "http://127.0.0.1/codex".into(),
+            redirect_uri: "http://127.0.0.1:0/auth/callback".into(),
+            ..CodexOAuthConfig::default()
+        };
+        let state = test_state();
+        let (started, listener, cancel) = start_login(&state, cfg, None).await.unwrap();
+        let listener = listener.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st = state.clone();
+        let lid = started.login_id.clone();
+        tokio::spawn(async move {
+            run_loopback_listener(listener, &st, lid, cancel).await;
+        });
+
+        // Zero-byte connection loops without crashing.
+        let _ = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Non-callback path gets 404 response.
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        let text = String::from_utf8_lossy(&buf);
+        assert!(text.contains("404 Not Found"));
+        assert!(text.contains("Not Found"));
+
+        // Callback with wrong state gets 400 failure HTML and stops listener.
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"GET /auth/callback?code=x&state=wrong HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        let text = String::from_utf8_lossy(&buf);
+        assert!(text.contains("400 Bad Request"));
+        assert!(text.contains("登录失败"));
+    }
+
+    #[test]
+    fn mark_login_failed_ignores_unknown_and_non_pending_sessions() {
+        let state = test_state();
+        mark_login_failed(&state, "missing", AppError::internal("x"));
+        let mut pending = PendingLogin {
+            login_id: "done".into(),
+            provider_id: None,
+            state_param: "s".into(),
+            code_verifier: "v".into(),
+            redirect_uri: "http://localhost".into(),
+            status: CodexAuthState::Succeeded,
+            provider: None,
+            error: None,
+            cancel: CancellationToken::new(),
+            config: CodexOAuthConfig::default(),
+        };
+        pending.status = CodexAuthState::Succeeded;
+        state
+            .codex_logins
+            .lock()
+            .unwrap()
+            .insert("done".into(), pending);
+        mark_login_failed(&state, "done", AppError::internal("ignored"));
+        let status = login_status(&state, "done").unwrap();
+        assert_eq!(status.state, CodexAuthState::Succeeded);
+        assert!(status.error.is_none());
+    }
+
 }

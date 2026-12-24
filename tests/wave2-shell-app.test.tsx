@@ -633,6 +633,35 @@ beforeEach(() => {
   }))
   apiMock.messageListPage = stubApi('messageListPage', async () => emptyPage)
   apiMock.messageListAround = stubApi('messageListAround', async () => emptyPage)
+  apiMock.messageListFavorites = stubApi('messageListFavorites', async () => [])
+  apiMock.smartFilterList = stubApi('smartFilterList', async () => [])
+  apiMock.smartFilterSave = stubApi(
+    'smartFilterSave',
+    async (name, filterAst, projectId) => ({
+      id: 'sf-1',
+      name: String(name),
+      filterAst: (filterAst ?? {}) as Record<string, unknown>,
+      projectId: projectId == null ? null : String(projectId),
+      createdAt: 1,
+      updatedAt: 1,
+    }),
+  )
+  apiMock.smartFilterDelete = stubApi('smartFilterDelete', async () => undefined)
+  apiMock.conversationListTrash = stubApi('conversationListTrash', async () => [])
+  apiMock.conversationTrash = stubApi('conversationTrash', async (id) =>
+    makeConversation({ id: String(id) }),
+  )
+  apiMock.conversationRestore = stubApi('conversationRestore', async (id) =>
+    makeConversation({ id: String(id) }),
+  )
+  apiMock.conversationPurge = stubApi('conversationPurge', async () => undefined)
+  apiMock.conversationBatchAction = stubApi('conversationBatchAction', async (input) => ({
+    requestId: String((input as { requestId?: unknown })?.requestId ?? ''),
+    idempotentReplay: false,
+    itemResults: [],
+  }))
+  apiMock.conversationPickExportDir = stubApi('conversationPickExportDir', async () => null)
+  apiMock.shortcutBindingsGet = stubApi('shortcutBindingsGet', async () => [])
   apiMock.memoryProposalList = stubApi('memoryProposalList', async () => [])
   apiMock.taskProgressList = stubApi('taskProgressList', async () => [])
   apiMock.providerList = stubApi('providerList', async () => [])
@@ -1038,6 +1067,26 @@ describe('App shell', () => {
     fourth.unmount()
   })
 
+  it('does not apply a late save response to another artifact in the same conversation', async () => {
+    const user = userEvent.setup()
+    seedConversation(makeConversation({ id: 'c1' }))
+    localStorage.setItem('muse-artifact-ui', JSON.stringify({ panelOpen: { c1: true }, activeArtifact: { c1: 'a1' } }))
+    apiMock.artifactList.mockResolvedValue([makeArtifactSummary({ id: 'a1' }), makeArtifactSummary({ id: 'a2' })])
+    apiMock.artifactRead.mockImplementation(async (id) => makeArtifactDoc({ id: String(id), versionId: String(id) + '-v1' }))
+    const pending = makeDeferred<ArtifactDocument>()
+    apiMock.artifactUpdate.mockImplementation(() => pending.promise)
+    const view = render(<App />)
+    await waitUntil(() => screen.queryByTestId('artifact-panel')?.getAttribute('data-current') === 'a1')
+    await user.click(screen.getByTestId('ap-save'))
+    await user.click(screen.getByTestId('ap-select'))
+    await waitUntil(() => screen.getByTestId('artifact-panel').getAttribute('data-current') === 'a2')
+    await act(async () => pending.resolve(makeArtifactDoc({ id: 'a1', versionId: 'a1-v2', content: 'committed' })))
+    await waitUntil(() => stubLog.some((e) => e[0] === 'save-ok'))
+    expect(screen.getByTestId('artifact-panel').getAttribute('data-current')).toBe('a2')
+    expect(screen.getByTestId('artifact-panel').getAttribute('data-displayed')).toBe('a2-v1')
+    view.unmount()
+  })
+
   it('drives artifact panel lifecycle, saves/reverts, proposals, SVG/HTML preview and resize persistence', async () => {
     const user = userEvent.setup()
     const conv = makeConversation({ id: 'c1', title: '会话一' })
@@ -1195,6 +1244,12 @@ describe('App shell', () => {
     await waitUntil(() => panel().getAttribute('data-displayed') === 'v3')
     expect(panel().getAttribute('data-current')).toBe('a1')
     expect(panel().getAttribute('data-versions')).toContain('v3')
+    const committedSaves = stubLog.filter((e) => e[0] === 'save-ok').length
+    apiMock.artifactHistory.mockRejectedValueOnce(new Error('history refresh failed'))
+    await user.click(screen.getByTestId('ap-save'))
+    await waitUntil(() => stubLog.filter((e) => e[0] === 'save-ok').length === committedSaves + 1)
+    expect(stubLog.filter((e) => e[0] === 'save-err')).toHaveLength(0)
+    await waitUntil(() => panel().getAttribute('data-error')?.includes('作品已保存') === true)
     apiMock.artifactUpdate.mockRejectedValueOnce(new Error('save fail'))
     await user.click(screen.getByTestId('ap-save'))
     await waitUntil(() => stubLog.some((e) => e[0] === 'save-err'))

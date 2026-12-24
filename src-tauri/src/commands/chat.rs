@@ -131,8 +131,20 @@ pub(crate) fn persist_message_mentions(
     replace_existing: bool,
 ) -> AppResult<()> {
     let tx = conn.unchecked_transaction()?;
+    write_message_mentions(&tx, conversation_id, message_id, mentions, replace_existing)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn write_message_mentions(
+    conn: &Connection,
+    conversation_id: &str,
+    message_id: &str,
+    mentions: &[crate::contract::MentionReference],
+    replace_existing: bool,
+) -> AppResult<()> {
     if replace_existing {
-        tx.execute(
+        conn.execute(
             "DELETE FROM message_mentions WHERE message_id = ?1",
             [message_id],
         )?;
@@ -143,7 +155,7 @@ pub(crate) fn persist_message_mentions(
             .unwrap_or_else(|_| "\"source\"".into())
             .trim_matches('"')
             .to_owned();
-        tx.execute(
+        conn.execute(
             "INSERT INTO message_mentions
              (id, conversation_id, message_id, kind, target_id, version_id, scope, excerpt_hash, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -160,7 +172,6 @@ pub(crate) fn persist_message_mentions(
             ],
         )?;
     }
-    tx.commit()?;
     Ok(())
 }
 
@@ -319,6 +330,7 @@ fn start_ephemeral_turn(
     model_id: &str,
     content: &str,
     thinking: Option<ThinkingSetting>,
+    maintenance_operation: crate::backup::maintenance::OperationGuard,
     on_event: Channel<ChatEvent>,
 ) -> AppResult<ChatSendResult> {
     let (target, adapter, history) = prepare_ephemeral_turn(state, conversation_id, model_id)?;
@@ -346,6 +358,7 @@ fn start_ephemeral_turn(
     let req_bytes = content.len() as u64;
 
     tauri::async_runtime::spawn(async move {
+        let _maintenance_operation = maintenance_operation;
         let state = app.state::<AppState>();
         run_ephemeral_stream(
             state.inner(),
@@ -922,6 +935,7 @@ pub async fn chat_send(
     task_kind: Option<String>,
     on_event: Channel<ChatEvent>,
 ) -> AppResult<ChatSendResult> {
+    let maintenance_operation = crate::backup::maintenance::begin_operation(&state.db)?;
     // Check ephemeral FIRST so ephemeral sessions never write SQLite audit entries or touch DB
     if crate::commands::workspace_b::is_ephemeral_session(&conversation_id) {
         if attachments.as_ref().is_some_and(|a| !a.is_empty())
@@ -940,6 +954,7 @@ pub async fn chat_send(
             &model_id,
             &content,
             thinking,
+            maintenance_operation,
             on_event,
         );
     }
@@ -1013,7 +1028,7 @@ pub async fn chat_send(
         } else {
             Some(context_notes.join("\n\n"))
         };
-        let mut prepared = runtime::begin_send_with_notes_and_clock(
+        let mut prepared = runtime::begin_send_with_notes_clock_and_bindings(
             &conn,
             &conversation_id,
             &target,
@@ -1024,35 +1039,26 @@ pub async fn chat_send(
             Some(&state.model_meta_cache),
             notes_block.as_deref(),
             state.clock.as_ref(),
+            |conn, user_message_id| {
+                if let Some(target_ref) = edit_target.as_ref() {
+                    let serialized = serde_json::to_string(target_ref)
+                        .map_err(|_| AppError::internal("failed to serialize edit target"))?;
+                    repo::message::set_edit_target_json(conn, user_message_id, Some(&serialized))?;
+                }
+                for (idx, entry) in kept_attachments.iter().enumerate() {
+                    crate::repo::asset::attach_to_message(
+                        conn,
+                        user_message_id,
+                        &entry.asset_id,
+                        Some(&format!("F{}", idx + 1)),
+                        Some(&entry.slice),
+                        true,
+                    )?;
+                }
+                write_message_mentions(conn, &conversation_id, user_message_id, &verified_mentions, false)?;
+                Ok(())
+            },
         )?;
-        // D4: remember the targeted-edit context on the user message so `chat_retry` can
-        // re-apply the same note/injection after a failed or cancelled reply. Internal
-        // column only (`messages.edit_target_json`); never exposed via the Message contract.
-        if let Some(target_ref) = edit_target.as_ref() {
-            let serialized = serde_json::to_string(target_ref)
-                .map_err(|_| AppError::internal("failed to serialize edit target"))?;
-            repo::message::set_edit_target_json(&conn, &prepared.user_message_id, Some(&serialized))?;
-        }
-        for (idx, entry) in kept_attachments.iter().enumerate() {
-            let _ = crate::repo::asset::attach_to_message(
-                &conn,
-                &prepared.user_message_id,
-                &entry.asset_id,
-                Some(&format!("F{}", idx + 1)),
-                Some(&entry.slice),
-                true,
-            );
-        }
-        // Persist verified @-mentions bound to the real user message id (B03).
-        if !verified_mentions.is_empty() {
-            persist_message_mentions(
-                &conn,
-                &conversation_id,
-                &prepared.user_message_id,
-                &verified_mentions,
-                false,
-            )?;
-        }
         let offered_tools = crate::tools::artifact::with_guide_tool(
             &state.tools,
             prepared.enabled_tools.clone(),
@@ -1108,6 +1114,7 @@ pub async fn chat_send(
         message_images,
         edit_target,
         resolved_task_kind,
+        maintenance_operation,
         on_event,
     ))
 }
@@ -1130,6 +1137,7 @@ pub async fn chat_retry(
     task_kind: Option<String>,
     on_event: Channel<ChatEvent>,
 ) -> AppResult<ChatSendResult> {
+    let maintenance_operation = crate::backup::maintenance::begin_operation(&state.db)?;
     if crate::commands::workspace_b::is_ephemeral_message(&assistant_message_id) {
         return Err(AppError::invalid("临时会话消息不支持重试"));
     }
@@ -1282,6 +1290,7 @@ pub async fn chat_retry(
         Vec::new(),
         retry_edit_target,
         resolved_task_kind,
+        maintenance_operation,
         on_event,
     ))
 }
@@ -1319,6 +1328,7 @@ pub async fn chat_edit_resend(
     task_kind: Option<String>,
     on_event: Channel<ChatEvent>,
 ) -> AppResult<ChatSendResult> {
+    let maintenance_operation = crate::backup::maintenance::begin_operation(&state.db)?;
     // Ephemeral sessions have no persisted user messages and must never write DB/token rows
     // during edit-resend. Reject before any OAuth/DB side effects.
     if crate::commands::workspace_b::is_ephemeral_session(&conversation_id)
@@ -1490,6 +1500,7 @@ pub async fn chat_edit_resend(
         message_images,
         edit_target,
         resolved_task_kind,
+        maintenance_operation,
         on_event,
     ))
 }
@@ -1534,6 +1545,7 @@ fn start(
     message_images: Vec<crate::provider::MessageImages>,
     edit_target: Option<ArtifactEditTargetRef>,
     task_kind: String,
+    maintenance_operation: crate::backup::maintenance::OperationGuard,
     on_event: Channel<ChatEvent>,
 ) -> ChatSendResult {
     let request_id = repo::new_id();
@@ -1588,6 +1600,7 @@ fn start(
         cancel,
         edit_target,
         task_kind,
+        maintenance_operation,
         on_event,
     ));
     result
@@ -1622,6 +1635,7 @@ async fn stream_task(
     cancel: CancellationToken,
     edit_target: Option<ArtifactEditTargetRef>,
     task_kind: String,
+    _maintenance_operation: crate::backup::maintenance::OperationGuard,
     on_event: Channel<ChatEvent>,
 ) {
     let state = app.state::<AppState>();
@@ -2253,5 +2267,1525 @@ mod tests {
         );
         // Plain fallback is writing as well.
         assert_eq!(resolve_chat_task_kind(None, "你好", false), "writing");
+    }
+
+    fn state_arg<'a>(state: &'a AppState) -> State<'a, AppState> {
+        // SAFETY: `tauri::State` is a single-reference wrapper around a managed value;
+        // tests construct it directly instead of booting a full Tauri runtime.
+        unsafe { std::mem::transmute::<&'a AppState, State<'a, AppState>>(state) }
+    }
+
+    fn temp_state(label: &str) -> (AppState, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("mc-chat-{label}-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = AppState::new(
+            repo::test_conn(),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        state.data_dir = dir.clone();
+        (state, dir)
+    }
+
+    fn create_provider_model(
+        conn: &Connection,
+        base_url: &str,
+        remote_id: &str,
+        auth_mode: Option<AuthMode>,
+    ) -> (crate::contract::ProviderRecord, crate::contract::Model) {
+        let provider = repo::provider::create(
+            conn,
+            &NewProvider {
+                name: "Test Provider".into(),
+                protocol: Protocol::OpenAiChat,
+                base_url: base_url.into(),
+                preset_id: Some("openai".into()),
+                api_key: None,
+                auth_mode,
+            },
+        )
+        .unwrap();
+        let model = repo::model::add(conn, &provider.id, remote_id, "Test Model").unwrap();
+        (provider, model)
+    }
+
+    fn create_asset(
+        state: &AppState,
+        name: &str,
+        kind: AssetKind,
+        mime: &str,
+        store_kind: crate::attachments::sniff::AssetKind,
+        bytes: &[u8],
+        confirmed: bool,
+    ) -> crate::contract::AssetRecord {
+        let stored =
+            crate::attachments::store::store_bytes(&state.data_dir, bytes, store_kind).unwrap();
+        let conn = state.db.lock().unwrap();
+        repo::asset::upsert_by_sha256(
+            &conn,
+            repo::asset::UpsertAssetInput {
+                sha256: &stored.sha256,
+                original_name: name,
+                kind,
+                mime,
+                size_bytes: stored.size_bytes,
+                relative_path: &stored.relative_path,
+                parse_status: crate::contract::AssetParseStatus::Parsed,
+                parse_error: None,
+                meta: None,
+                confirmed,
+            },
+        )
+        .unwrap()
+    }
+
+    fn ephemeral_message(
+        conversation_id: &str,
+        id: &str,
+        role: crate::contract::MessageRole,
+        content: &str,
+    ) -> crate::contract::Message {
+        crate::contract::Message {
+            id: id.into(),
+            conversation_id: conversation_id.into(),
+            role,
+            content: content.into(),
+            reasoning_content: None,
+            status: crate::contract::MessageStatus::Done,
+            model_id: None,
+            usage: None,
+            error: None,
+            tool_calls: Vec::new(),
+            blocks: Vec::new(),
+            sources: Vec::new(),
+            attachments: Vec::new(),
+            project_instruction_revision_id: None,
+            project_instruction_revision: None,
+            favorite: false,
+            parent_message_id: None,
+            variant_id: None,
+            created_at: repo::now_ms(),
+        }
+    }
+
+    fn minimal_request(model: &str) -> ChatRequest {
+        ChatRequest {
+            model: model.into(),
+            system: None,
+            messages: Vec::new(),
+            tools: Vec::new(),
+            max_tokens: None,
+            temperature: None,
+            thinking: None,
+            reasoning_summary: crate::contract::ReasoningSummaryMode::default(),
+        }
+    }
+
+    #[test]
+    fn parse_inline_mentions_covers_kinds_versions_and_malformed_input() {
+        let content = concat!(
+            "@[Art](artifactVersion:a1@v2) ",
+            "@[File](file:f1) ",
+            "@[Conv](conversation:c1) ",
+            "@[Proj](project:p1) ",
+            "@[Msg](message:m1) ",
+            "@[Src](source:s1) ",
+            "@[Mem](memory:mem1) ",
+            "@[Unknown](unknown:x) ",
+            "@[Empty](file: ) ",
+            "@[NoColon](file) ",
+            "@[SpaceKind]( file : f2 )"
+        );
+        let mentions = parse_inline_mentions(content);
+        assert_eq!(mentions.len(), 8);
+        assert_eq!(mentions[0].kind, crate::contract::MentionKind::ArtifactVersion);
+        assert_eq!(mentions[0].id, "a1");
+        assert_eq!(mentions[0].version_id.as_deref(), Some("v2"));
+        assert_eq!(mentions[0].label, "Art");
+        assert_eq!(mentions[0].scope, "artifactVersion");
+        assert!(!mentions[0].valid);
+        assert_eq!(mentions[1].kind, crate::contract::MentionKind::File);
+        assert_eq!(mentions[2].kind, crate::contract::MentionKind::Conversation);
+        assert_eq!(mentions[3].kind, crate::contract::MentionKind::Project);
+        assert_eq!(mentions[4].kind, crate::contract::MentionKind::Message);
+        assert_eq!(mentions[5].kind, crate::contract::MentionKind::Source);
+        assert_eq!(mentions[6].kind, crate::contract::MentionKind::Memory);
+        assert_eq!(mentions[7].kind, crate::contract::MentionKind::File);
+        assert_eq!(mentions[7].id, "f2");
+        assert_eq!(mentions[7].version_id, None);
+        assert_eq!(mentions[7].scope, "file");
+
+        assert!(parse_inline_mentions("plain text").is_empty());
+        assert!(parse_inline_mentions("@[broken").is_empty());
+        assert!(parse_inline_mentions("@[broken](file").is_empty());
+        assert!(parse_inline_mentions("@[broken](file:f1").is_empty());
+    }
+
+    #[test]
+    fn verify_mentions_handles_empty_content_and_falls_back_to_label_when_excerpt_fails() {
+        let conn = crate::repo::test_conn();
+        let dir = std::env::temp_dir().join(format!("mc-chat-mention-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conv = repo::conversation::create(&conn, "Mentions").unwrap();
+        let project = crate::projects::repo::create(&conn, "P", None, None).unwrap();
+        conn.execute(
+            "UPDATE projects SET name = ?1 WHERE id = ?2",
+            rusqlite::params![vec![0x01u8, 0x02u8], project.id],
+        )
+        .unwrap();
+
+        let mut notes = Vec::new();
+        assert!(verify_mentions_into_context_notes(&conn, &dir, &conv.id, "no mentions", &mut notes)
+            .unwrap()
+            .is_empty());
+        assert!(notes.is_empty());
+
+        let content = format!("see @[Label](project:{})", project.id);
+        let checked =
+            verify_mentions_into_context_notes(&conn, &dir, &conv.id, &content, &mut notes)
+                .unwrap();
+        assert_eq!(checked.len(), 1);
+        assert!(checked[0].valid);
+        assert!(notes[0].contains("摘录=Label"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chat_tool_availability_command_resolves_overrides_and_conversation_defaults() {
+        let state = AppState::new(
+            repo::test_conn(),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        let (_, model) = {
+            let conn = state.db.lock().unwrap();
+            create_provider_model(&conn, "https://api.openai.com/v1", "gpt-4o", None)
+        };
+        let conv = repo::conversation::create(&*state.db.lock().unwrap(), "Tools").unwrap();
+
+        let denied = chat_tool_availability(
+            state_arg(&state),
+            model.id.clone(),
+            None,
+            Some(conv.id.clone()),
+            Some(false),
+            Some(ToolApprovalPolicy::Deny),
+        )
+        .unwrap();
+        assert!(denied.blockers.iter().any(|b| b.code == "policy_denied"));
+
+        let defaulted = chat_tool_availability(
+            state_arg(&state),
+            model.id.clone(),
+            None,
+            None,
+            Some(true),
+            Some(ToolApprovalPolicy::Allow),
+        )
+        .unwrap();
+        assert!(!defaulted.blockers.iter().any(|b| b.code == "policy_denied"));
+
+        let missing_conv = chat_tool_availability(
+            state_arg(&state),
+            model.id.clone(),
+            None,
+            Some("missing-conversation".into()),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!missing_conv.available || missing_conv.blockers.is_empty());
+
+        let missing_model = chat_tool_availability(
+            state_arg(&state),
+            "missing-model".into(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(missing_model.kind, crate::contract::ErrorKind::NotFound);
+    }
+
+    #[tokio::test]
+    async fn ensure_oauth_if_needed_covers_api_key_missing_model_and_codex_oauth() {
+        let state = AppState::new(
+            repo::test_conn(),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        let (_, model) = {
+            let conn = state.db.lock().unwrap();
+            create_provider_model(&conn, "https://api.openai.com/v1", "gpt-4o", None)
+        };
+        assert_eq!(ensure_oauth_if_needed(&state, &model.id).await.unwrap(), None);
+
+        let missing = ensure_oauth_if_needed(&state, "missing-model")
+            .await
+            .unwrap_err();
+        assert_eq!(missing.kind, crate::contract::ErrorKind::NotFound);
+
+        let (_, codex_model) = {
+            let conn = state.db.lock().unwrap();
+            create_provider_model(
+                &conn,
+                "https://chatgpt.com/backend-api",
+                "gpt-5",
+                Some(AuthMode::CodexOAuth),
+            )
+        };
+        let err = ensure_oauth_if_needed(&state, &codex_model.id)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, crate::contract::ErrorKind::Auth);
+    }
+
+    #[test]
+    fn lock_db_and_inflight_cleanup_report_poison_and_remove_tokens() {
+        let state = AppState::new(
+            repo::test_conn(),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        {
+            let mut map = state.inflight.lock().unwrap();
+            map.insert("cleanup-req".into(), CancellationToken::new());
+        }
+        {
+            let cleanup = InflightCleanup {
+                state: &state,
+                request_id: "cleanup-req".into(),
+            };
+            drop(cleanup);
+        }
+        assert!(!state.inflight.lock().unwrap().contains_key("cleanup-req"));
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = state.inflight.lock().unwrap();
+            panic!("poison inflight lock");
+        }));
+        drop(InflightCleanup {
+            state: &state,
+            request_id: "poisoned-cleanup".into(),
+        });
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = state.db.lock().unwrap();
+            panic!("poison database lock");
+        }));
+        let err = lock_db(&state).unwrap_err();
+        assert_eq!(err.kind, crate::contract::ErrorKind::Internal);
+        assert!(err.message.contains("database lock poisoned"));
+    }
+
+    #[tokio::test]
+    async fn chat_cancel_and_approve_tool_commands_cover_success_unknown_and_poison() {
+        let state = AppState::new(
+            repo::test_conn(),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        let token = CancellationToken::new();
+        state
+            .inflight
+            .lock()
+            .unwrap()
+            .insert("req-cancel".into(), token.clone());
+        chat_cancel(state_arg(&state), "req-cancel".into()).await.unwrap();
+        assert!(token.is_cancelled());
+        chat_cancel(state_arg(&state), "unknown".into()).await.unwrap();
+
+        let request_id = "req-approval".to_owned();
+        let call_id = "call-approval".to_owned();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let manager = state.tool_approvals.clone();
+        let req_for_task = request_id.clone();
+        let call_for_task = call_id.clone();
+        let handle = tokio::spawn(async move {
+            let ctx = ToolContext {
+                conversation_id: "conv".into(),
+                assistant_message_id: "msg".into(),
+                request_id: req_for_task,
+                call_id: call_for_task,
+            };
+            let descriptor = TestTool.descriptor();
+            let cancel = CancellationToken::new();
+            manager
+                .request_with_presentation(
+                    &ctx,
+                    &descriptor,
+                    vec!["title".into()],
+                    crate::tools::ApprovalPresentation::default(),
+                    &cancel,
+                    move |ev| {
+                        if let ChatEvent::ToolApprovalRequired { approval_id, .. } = ev {
+                            let _ = tx.send(approval_id);
+                        }
+                    },
+                )
+                .await
+        });
+        let approval_id = rx.await.unwrap();
+        chat_approve_tool(
+            state_arg(&state),
+            request_id,
+            call_id,
+            approval_id,
+            ToolApprovalDecision::AllowOnce,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            handle.await.unwrap().unwrap(),
+            ToolApprovalDecision::AllowOnce
+        );
+        let expired = chat_approve_tool(
+            state_arg(&state),
+            "req".into(),
+            "call".into(),
+            "expired".into(),
+            ToolApprovalDecision::Deny,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(expired.kind, crate::contract::ErrorKind::NotFound);
+
+        let poisoned_state = AppState::new(
+            repo::test_conn(),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = poisoned_state.inflight.lock().unwrap();
+            panic!("poison inflight lock");
+        }));
+        let poison_err = chat_cancel(state_arg(&poisoned_state), "x".into())
+            .await
+            .unwrap_err();
+        assert_eq!(poison_err.kind, crate::contract::ErrorKind::Internal);
+    }
+
+    #[test]
+    fn chat_rollback_command_removes_tail_and_restores_user_message() {
+        let state = AppState::new(
+            repo::test_conn(),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        let conv = repo::conversation::create(&*state.db.lock().unwrap(), "Rollback").unwrap();
+        let user = repo::message::insert(
+            &*state.db.lock().unwrap(),
+            &conv.id,
+            crate::contract::MessageRole::User,
+            "restore me",
+            crate::contract::MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        let assistant = repo::message::insert(
+            &*state.db.lock().unwrap(),
+            &conv.id,
+            crate::contract::MessageRole::Assistant,
+            "answer",
+            crate::contract::MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        let result = chat_rollback(state_arg(&state), conv.id.clone(), user.id.clone()).unwrap();
+        assert_eq!(result.restored_content, "restore me");
+        assert_eq!(result.removed_message_ids.len(), 2);
+        assert!(result.removed_message_ids.contains(&user.id));
+        assert!(result.removed_message_ids.contains(&assistant.id));
+        assert!(repo::message::list(&*state.db.lock().unwrap(), &conv.id)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn ephemeral_prepare_enqueue_and_offline_branches_cover_history_and_errors() {
+        let state = AppState::new(
+            repo::test_conn(),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        let (provider, model) = {
+            let conn = state.db.lock().unwrap();
+            create_provider_model(&conn, "https://api.openai.com/v1", "gpt-4o", None)
+        };
+        state
+            .creds
+            .set(&provider.id, "sk-ephemeral")
+            .unwrap();
+        let conv = crate::commands::workspace_b::ephemeral_session_create(Some("E".into()))
+            .unwrap();
+        assert!(crate::commands::workspace_b::push_ephemeral_message(
+            &conv.id,
+            ephemeral_message(
+                &conv.id,
+                "hist-1",
+                crate::contract::MessageRole::User,
+                "earlier",
+            ),
+        ));
+
+        let (target, _adapter, history) =
+            prepare_ephemeral_turn(&state, &conv.id, &model.id).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].content, "earlier");
+
+        let (req, cancel) = enqueue_ephemeral_user_turn(
+            &state,
+            &conv.id,
+            "req-enqueue",
+            "user-enqueue",
+            "new message",
+            Some(ThinkingSetting::Effort { value: "high".into() }),
+            &target,
+            history,
+        );
+        assert_eq!(req.messages.len(), 2);
+        assert_eq!(req.messages[0].content, "earlier");
+        assert_eq!(req.messages[1].content, "new message");
+        assert!(state.inflight.lock().unwrap().contains_key("req-enqueue"));
+        assert_eq!(
+            crate::commands::workspace_b::ephemeral_inflight_count(&conv.id),
+            1
+        );
+        cancel.cancel();
+
+        let missing_session = prepare_ephemeral_turn(&state, "ephemeral-missing", &model.id)
+            .err()
+            .unwrap();
+        assert_eq!(missing_session.kind, crate::contract::ErrorKind::NotFound);
+        assert!(missing_session.message.contains("临时会话不存在或已关闭"));
+
+        {
+            let conn = state.db.lock().unwrap();
+            repo::settings::set_strict_offline(&conn, true).unwrap();
+        }
+        let offline = prepare_ephemeral_turn(&state, &conv.id, &model.id)
+            .err()
+            .unwrap();
+        assert_eq!(offline.kind, crate::contract::ErrorKind::Network);
+        assert!(offline.message.contains("严格离线模式"));
+        {
+            let conn = state.db.lock().unwrap();
+            repo::settings::set_strict_offline(&conn, false).unwrap();
+        }
+
+        let bad_model = prepare_ephemeral_turn(&state, &conv.id, "missing-model")
+            .err()
+            .unwrap();
+        assert_eq!(bad_model.kind, crate::contract::ErrorKind::NotFound);
+        crate::commands::workspace_b::ephemeral_session_close(conv.id.clone()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ephemeral_helpers_tolerate_poisoned_inflight_lock() {
+        let state = AppState::new(
+            repo::test_conn(),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        let (provider, model) = {
+            let conn = state.db.lock().unwrap();
+            create_provider_model(&conn, "https://api.openai.com/v1", "gpt-4o", None)
+        };
+        state.creds.set(&provider.id, "sk-ephemeral").unwrap();
+        let conv = crate::commands::workspace_b::ephemeral_session_create(Some("Poison".into()))
+            .unwrap();
+        let target = runtime::resolve_target(
+            &*state.db.lock().unwrap(),
+            &*state.creds,
+            &model.id,
+        )
+        .unwrap();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = state.inflight.lock().unwrap();
+            panic!("poison inflight lock");
+        }));
+        let (_req, cancel) = enqueue_ephemeral_user_turn(
+            &state,
+            &conv.id,
+            "req-poison",
+            "user-poison",
+            "hello",
+            None,
+            &target,
+            Vec::new(),
+        );
+        cancel.cancel();
+        run_ephemeral_stream(
+            &state,
+            &conv.id,
+            &model.id,
+            "https://api.openai.com/v1",
+            5,
+            "req-poison",
+            "user-poison",
+            "assistant-poison",
+            Box::new(ScriptedStreamAdapter {
+                plan: StreamPlan::Items(vec![Ok(
+                    crate::provider::StreamChunk::Delta("ok".into()),
+                )]),
+            }),
+            minimal_request("gpt-4o"),
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+        crate::commands::workspace_b::ephemeral_session_close(conv.id.clone()).unwrap();
+    }
+
+    struct ScriptedStreamAdapter {
+        plan: StreamPlan,
+    }
+
+    enum StreamPlan {
+        Items(Vec<AppResult<crate::provider::StreamChunk>>),
+        StartError(AppError),
+        Pending,
+        HangAfter(Vec<crate::provider::StreamChunk>),
+    }
+
+    #[async_trait]
+    impl ProviderAdapter for ScriptedStreamAdapter {
+        async fn stream(
+            &self,
+            _req: ChatRequest,
+            _cancel: CancellationToken,
+        ) -> AppResult<futures_util::stream::BoxStream<'static, AppResult<crate::provider::StreamChunk>>>
+        {
+            use futures_util::StreamExt;
+            match &self.plan {
+                StreamPlan::Items(items) => Ok(futures_util::stream::iter(items.clone()).boxed()),
+                StreamPlan::StartError(err) => Err(err.clone()),
+                StreamPlan::Pending => {
+                    std::future::pending::<()>().await;
+                    unreachable!("pending future never resolves")
+                }
+                StreamPlan::HangAfter(items) => Ok(futures_util::stream::iter(
+                    items.clone().into_iter().map(Ok),
+                )
+                .chain(futures_util::stream::pending::<
+                    AppResult<crate::provider::StreamChunk>,
+                >())
+                .boxed()),
+            }
+        }
+
+        async fn list_models(&self) -> AppResult<Vec<crate::contract::RemoteModel>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn run_ephemeral_stream_covers_chunks_reasoning_usage_errors_cancel_and_audit() {
+        use crate::provider::StreamChunk;
+        let state = AppState::new(
+            repo::test_conn(),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+
+        // Success path with every stream chunk kind, reasoning and usage persisted.
+        let conv_ok = crate::commands::workspace_b::ephemeral_session_create(Some("ok".into()))
+            .unwrap();
+        let mut events = Vec::new();
+        run_ephemeral_stream(
+            &state,
+            &conv_ok.id,
+            "model-1",
+            "https://api.openai.com/v1",
+            12,
+            "req-ok",
+            "user-ok",
+            "assistant-ok",
+            Box::new(ScriptedStreamAdapter {
+                plan: StreamPlan::Items(vec![
+                    Ok(StreamChunk::Delta("hi".into())),
+                    Ok(StreamChunk::ReasoningDelta("think".into())),
+                    Ok(StreamChunk::Usage(crate::contract::Usage {
+                        input_tokens: 3,
+                        output_tokens: 5,
+                        reasoning_tokens: Some(2),
+                        duration_ms: Some(10),
+                        tps: Some(0.5),
+                    })),
+                    Ok(StreamChunk::ToolCallStart {
+                        id: "c1".into(),
+                        name: "artifact.create".into(),
+                    }),
+                    Ok(StreamChunk::TurnComplete(
+                        crate::provider::TurnFinishReason::Stop,
+                    )),
+                ]),
+            }),
+            minimal_request("gpt-4o"),
+            CancellationToken::new(),
+            |ev| events.push(ev),
+        )
+        .await;
+        assert!(events.iter().any(|e| matches!(e, ChatEvent::Delta { text } if text == "hi")));
+        assert!(events.iter().any(|e| matches!(e, ChatEvent::ReasoningDelta { text } if text == "think")));
+        assert!(events.iter().any(|e| matches!(e, ChatEvent::Usage(_))));
+        assert!(events.iter().any(|e| matches!(e, ChatEvent::Done)));
+        let msgs = crate::commands::workspace_b::get_ephemeral_messages(&conv_ok.id).unwrap();
+        let assistant = msgs.last().unwrap();
+        assert_eq!(assistant.content, "hi");
+        assert_eq!(assistant.reasoning_content.as_deref(), Some("think"));
+        assert!(assistant.usage.is_some());
+        assert_eq!(assistant.status, crate::contract::MessageStatus::Done);
+        assert_eq!(assistant.parent_message_id.as_deref(), Some("user-ok"));
+        crate::commands::workspace_b::ephemeral_session_close(conv_ok.id.clone()).unwrap();
+
+        // Mid-stream error item.
+        let conv_err = crate::commands::workspace_b::ephemeral_session_create(Some("err".into()))
+            .unwrap();
+        let mut events = Vec::new();
+        run_ephemeral_stream(
+            &state,
+            &conv_err.id,
+            "model-1",
+            "https://api.openai.com/v1",
+            4,
+            "req-err",
+            "user-err",
+            "assistant-err",
+            Box::new(ScriptedStreamAdapter {
+                plan: StreamPlan::Items(vec![
+                    Ok(StreamChunk::Delta("partial".into())),
+                    Err(AppError::new(
+                        crate::contract::ErrorKind::Provider,
+                        "boom",
+                    )),
+                ]),
+            }),
+            minimal_request("gpt-4o"),
+            CancellationToken::new(),
+            |ev| events.push(ev),
+        )
+        .await;
+        assert!(events.iter().any(|e| matches!(e, ChatEvent::Error { error } if error.message == "boom")));
+        assert!(!events.iter().any(|e| matches!(e, ChatEvent::Done)));
+        let msgs = crate::commands::workspace_b::get_ephemeral_messages(&conv_err.id).unwrap();
+        let assistant = msgs.last().unwrap();
+        assert_eq!(assistant.content, "partial");
+        assert_eq!(assistant.status, crate::contract::MessageStatus::Error);
+        assert_eq!(assistant.error.as_ref().unwrap().message, "boom");
+        crate::commands::workspace_b::ephemeral_session_close(conv_err.id.clone()).unwrap();
+
+        // Stream start error.
+        let conv_start = crate::commands::workspace_b::ephemeral_session_create(Some("start".into()))
+            .unwrap();
+        let mut events = Vec::new();
+        run_ephemeral_stream(
+            &state,
+            &conv_start.id,
+            "model-1",
+            "https://api.openai.com/v1",
+            4,
+            "req-start",
+            "user-start",
+            "assistant-start",
+            Box::new(ScriptedStreamAdapter {
+                plan: StreamPlan::StartError(AppError::new(
+                    crate::contract::ErrorKind::Network,
+                    "connect failed",
+                )),
+            }),
+            minimal_request("gpt-4o"),
+            CancellationToken::new(),
+            |ev| events.push(ev),
+        )
+        .await;
+        assert!(events.iter().any(|e| matches!(e, ChatEvent::Error { error } if error.message == "connect failed")));
+        let msgs = crate::commands::workspace_b::get_ephemeral_messages(&conv_start.id).unwrap();
+        assert_eq!(msgs.last().unwrap().status, crate::contract::MessageStatus::Error);
+        crate::commands::workspace_b::ephemeral_session_close(conv_start.id.clone()).unwrap();
+
+        // Cancellation before stream starts (start-error branch marks Cancelled when token cancelled).
+        let conv_pre = crate::commands::workspace_b::ephemeral_session_create(Some("pre".into()))
+            .unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let mut events = Vec::new();
+        run_ephemeral_stream(
+            &state,
+            &conv_pre.id,
+            "model-1",
+            "https://api.openai.com/v1",
+            4,
+            "req-pre",
+            "user-pre",
+            "assistant-pre",
+            Box::new(ScriptedStreamAdapter {
+                plan: StreamPlan::StartError(AppError::new(
+                    crate::contract::ErrorKind::Network,
+                    "already cancelled",
+                )),
+            }),
+            minimal_request("gpt-4o"),
+            cancel,
+            |ev| events.push(ev),
+        )
+        .await;
+        assert!(!events.iter().any(|e| matches!(e, ChatEvent::Error { .. })));
+        assert!(events.iter().any(|e| matches!(e, ChatEvent::Done)));
+        let msgs = crate::commands::workspace_b::get_ephemeral_messages(&conv_pre.id).unwrap();
+        assert_eq!(msgs.last().unwrap().status, crate::contract::MessageStatus::Cancelled);
+        crate::commands::workspace_b::ephemeral_session_close(conv_pre.id.clone()).unwrap();
+
+        // Cancellation while awaiting stream chunks hits the loop cancel branch.
+        let conv_hang = crate::commands::workspace_b::ephemeral_session_create(Some("hang".into()))
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let cancel_task = cancel.clone();
+        let canceller = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            cancel_task.cancel();
+        });
+        let mut events = Vec::new();
+        run_ephemeral_stream(
+            &state,
+            &conv_hang.id,
+            "model-1",
+            "https://api.openai.com/v1",
+            4,
+            "req-hang",
+            "user-hang",
+            "assistant-hang",
+            Box::new(ScriptedStreamAdapter {
+                plan: StreamPlan::HangAfter(vec![StreamChunk::Delta("one".into())]),
+            }),
+            minimal_request("gpt-4o"),
+            cancel,
+            |ev| events.push(ev),
+        )
+        .await;
+        canceller.await.unwrap();
+        assert!(events.iter().any(|e| matches!(e, ChatEvent::Delta { text } if text == "one")));
+        assert!(events.iter().any(|e| matches!(e, ChatEvent::Done)));
+        let msgs = crate::commands::workspace_b::get_ephemeral_messages(&conv_hang.id).unwrap();
+        assert_eq!(msgs.last().unwrap().status, crate::contract::MessageStatus::Cancelled);
+        assert_eq!(msgs.last().unwrap().content, "one");
+        crate::commands::workspace_b::ephemeral_session_close(conv_hang.id.clone()).unwrap();
+
+        // Pre-cancelled token short-circuits adapter.stream via the outer select.
+        let conv_pending = crate::commands::workspace_b::ephemeral_session_create(Some("pending".into()))
+            .unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let mut events = Vec::new();
+        run_ephemeral_stream(
+            &state,
+            &conv_pending.id,
+            "model-1",
+            "https://api.openai.com/v1",
+            4,
+            "req-pending",
+            "user-pending",
+            "assistant-pending",
+            Box::new(ScriptedStreamAdapter {
+                plan: StreamPlan::Pending,
+            }),
+            minimal_request("gpt-4o"),
+            cancel,
+            |ev| events.push(ev),
+        )
+        .await;
+        assert!(events.iter().any(|e| matches!(e, ChatEvent::Done)));
+        let msgs = crate::commands::workspace_b::get_ephemeral_messages(&conv_pending.id).unwrap();
+        assert_eq!(msgs.last().unwrap().status, crate::contract::MessageStatus::Cancelled);
+        crate::commands::workspace_b::ephemeral_session_close(conv_pending.id.clone()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn execute_ephemeral_turn_streams_through_local_mock_and_preserves_history() {
+        use axum::{extract::State as AxumState, routing::post, Json, Router};
+        use std::sync::Mutex as StdMutex;
+
+        let captured: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
+        let captured_for_route = captured.clone();
+        let app = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(
+                    move |AxumState(captured): AxumState<Arc<StdMutex<Vec<Value>>>>,
+                          Json(body): Json<Value>| {
+                        let captured = captured.clone();
+                        async move {
+                            captured.lock().unwrap().push(body);
+                            (
+                                [("content-type", "text/event-stream")],
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"ephemeral-ok\"}}]}\n\ndata: [DONE]\n\n",
+                            )
+                        }
+                    },
+                ),
+            )
+            .with_state(captured_for_route);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let conn = repo::test_conn();
+        let creds = Arc::new(InMemoryCredentialStore::new());
+        let (provider, model) = create_provider_model(
+            &conn,
+            &format!("http://{addr}/v1"),
+            "gpt-test",
+            None,
+        );
+        creds.set(&provider.id, "sk-ephemeral-test").unwrap();
+        let state = AppState::new(conn, creds);
+        let conv = crate::commands::workspace_b::ephemeral_session_create(Some("Mock".into()))
+            .unwrap();
+
+        let mut received = String::new();
+        let first = execute_ephemeral_turn(
+            &state,
+            &conv.id,
+            &model.id,
+            "first prompt",
+            None,
+            |ev| {
+                if let ChatEvent::Delta { text } = ev {
+                    received.push_str(&text);
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!first.request_id.is_empty());
+        let second = execute_ephemeral_turn(
+            &state,
+            &conv.id,
+            &model.id,
+            "second prompt",
+            None,
+            |ev| {
+                if let ChatEvent::Delta { text } = ev {
+                    received.push_str(&text);
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!second.assistant_message_id.is_empty());
+        server.abort();
+
+        assert_eq!(received, "ephemeral-okephemeral-ok");
+        let msgs = crate::commands::workspace_b::get_ephemeral_messages(&conv.id).unwrap();
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[0].content, "first prompt");
+        assert_eq!(msgs[1].content, "ephemeral-ok");
+        assert_eq!(msgs[2].content, "second prompt");
+
+        let bodies = captured.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        let second_messages = bodies[1]["messages"].as_array().unwrap();
+        assert!(second_messages
+            .iter()
+            .any(|m| m["content"].as_str() == Some("first prompt")));
+        assert!(second_messages
+            .iter()
+            .any(|m| m["content"].as_str() == Some("ephemeral-ok")));
+        assert!(second_messages
+            .iter()
+            .any(|m| m["content"].as_str() == Some("second prompt")));
+        {
+            let conn = state.db.lock().unwrap();
+            let conv_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM conversations", [], |r| r.get(0))
+                .unwrap();
+            let msg_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(conv_count, 0);
+            assert_eq!(msg_count, 0);
+        }
+        crate::commands::workspace_b::ephemeral_session_close(conv.id.clone()).unwrap();
+    }
+
+    fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for (name, data) in entries {
+            let mut hasher = crc32fast::Hasher::new();
+            hasher.update(data);
+            let crc = hasher.finalize();
+            let lfh_offset = out.len() as u32;
+            let name_bytes = name.as_bytes();
+            let size = data.len() as u32;
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+            cd.extend_from_slice(b"PK\x01\x02");
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&size.to_le_bytes());
+            cd.extend_from_slice(&size.to_le_bytes());
+            cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&lfh_offset.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    fn build_png(width: u32, height: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        out.extend_from_slice(&13u32.to_be_bytes());
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.push(8);
+        ihdr.push(6);
+        ihdr.push(0);
+        ihdr.push(0);
+        ihdr.push(0);
+        let mut h = crc32fast::Hasher::new();
+        h.update(&ihdr);
+        out.extend_from_slice(&ihdr);
+        out.extend_from_slice(&h.finalize().to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(b"IEND\xAE\x42\x60\x82");
+        out
+    }
+
+    fn build_jpeg(width: u16, height: u16) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        out.extend_from_slice(b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0");
+        out.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 0x08]);
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&width.to_be_bytes());
+        out.extend_from_slice(&[0x01, 0x01, 0x11, 0x00, 0xFF, 0xD9]);
+        out
+    }
+
+    fn build_webp(width: u32, height: u32) -> Vec<u8> {
+        let wm = width - 1;
+        let hm = height - 1;
+        let b1 = (wm & 0xFF) as u8;
+        let b2 = (((wm >> 8) & 0x3F) | ((hm & 0x03) << 6)) as u8;
+        let b3 = ((hm >> 2) & 0xFF) as u8;
+        let b4 = ((hm >> 10) & 0x0F) as u8;
+        let payload = [0x2F, b1, b2, b3, b4, 0, 0, 0];
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&((4 + 8 + payload.len()) as u32).to_le_bytes());
+        out.extend_from_slice(b"WEBP");
+        out.extend_from_slice(b"VP8L");
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    fn build_minimal_pdf() -> Vec<u8> {
+        let stream = b"BT /F1 12 Tf (Hello PDF) Tj ET";
+        let mut out = Vec::new();
+        out.extend_from_slice(b"%PDF-1.4\n");
+        out.extend_from_slice(b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n");
+        out.extend_from_slice(b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n");
+        out.extend_from_slice(b"3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n");
+        out.extend_from_slice(
+            format!("4 0 obj << /Length {} >> stream\n", stream.len()).as_bytes(),
+        );
+        out.extend_from_slice(stream);
+        out.extend_from_slice(b"\nendstream endobj\n");
+        out.extend_from_slice(b"trailer << /Root 1 0 R >>\n%%EOF\n");
+        out
+    }
+
+    fn build_multi_sheet_xlsx() -> Vec<u8> {
+        let ct = br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/></Types>"#;
+        let wb = br#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/><sheet name="Notes" sheetId="2" r:id="rId2"/></sheets></workbook>"#;
+        let wb_rels = br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>"#;
+        let sheet1 = br#"<?xml version="1.0" encoding="UTF-8"?><worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Name</t></is></c><c r="B1" t="inlineStr"><is><t>Value</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>Alpha</t></is></c><c r="B2"><v>42</v></c></row></sheetData></worksheet>"#;
+        let sheet2 = br#"<?xml version="1.0" encoding="UTF-8"?><worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Note</t></is></c><c r="B1" t="inlineStr"><is><t>Text</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>Hello</t></is></c><c r="B2" t="inlineStr"><is><t>World</t></is></c></row></sheetData></worksheet>"#;
+        build_stored_zip(&[
+            ("[Content_Types].xml", ct),
+            ("xl/workbook.xml", wb),
+            ("xl/_rels/workbook.xml.rels", wb_rels),
+            ("xl/worksheets/sheet1.xml", sheet1),
+            ("xl/worksheets/sheet2.xml", sheet2),
+        ])
+    }
+
+    fn build_minimal_docx() -> Vec<u8> {
+        let ct = br#"<?xml version="1.0" encoding="UTF-8"?><Types><Default Extension="xml" ContentType="application/xml"/></Types>"#;
+        let doc = br#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>First paragraph</w:t></w:r></w:p><w:p><w:r><w:t>Second paragraph</w:t></w:r></w:p></w:body></w:document>"#;
+        build_stored_zip(&[
+            ("[Content_Types].xml", ct),
+            ("word/document.xml", doc),
+        ])
+    }
+
+    #[test]
+    fn prepare_turn_attachments_covers_project_assets_all_kinds_and_xlsx_sheets() {
+        use crate::attachments::sniff::AssetKind as SniffKind;
+        use crate::commands::attachment::SendPreviewSliceInput;
+        use crate::contract::AssetSliceSelector;
+
+        let (state, dir) = temp_state("prepare-ok");
+        let (_, model) = {
+            let conn = state.db.lock().unwrap();
+            create_provider_model(&conn, "https://api.openai.com/v1", "gpt-4o", None)
+        };
+        let project = crate::projects::repo::create(
+            &*state.db.lock().unwrap(),
+            "Project",
+            None,
+            None,
+        )
+        .unwrap();
+        let conv = {
+            let conn = state.db.lock().unwrap();
+            let conv = repo::conversation::create(&conn, "Attachments").unwrap();
+            crate::projects::repo::move_conversation(&conn, &conv.id, Some(&project.id)).unwrap()
+        };
+        let target = runtime::ChatTarget {
+            model: model.clone(),
+            config: ProviderConfig {
+                protocol: Protocol::OpenAiChat,
+                base_url: "https://api.openai.com/v1".into(),
+                api_key: "sk-test".into(),
+                auth_mode: AuthMode::ApiKey,
+                account_id: None,
+            },
+        };
+
+        let project_asset = create_asset(
+            &state,
+            "project.txt",
+            AssetKind::Text,
+            "text/plain",
+            SniffKind::Text,
+            b"project context",
+            true,
+        );
+        let project_excluded = create_asset(
+            &state,
+            "project-excluded.txt",
+            AssetKind::Text,
+            "text/plain",
+            SniffKind::Text,
+            b"excluded project context",
+            true,
+        );
+        let selected_excluded = create_asset(
+            &state,
+            "selected-excluded.txt",
+            AssetKind::Text,
+            "text/plain",
+            SniffKind::Text,
+            b"excluded selected context",
+            true,
+        );
+
+        let png = create_asset(
+            &state,
+            "pic.png",
+            AssetKind::Image,
+            "image/png",
+            SniffKind::Png,
+            &build_png(4, 4),
+            true,
+        );
+        let jpeg = create_asset(
+            &state,
+            "pic.jpg",
+            AssetKind::Image,
+            "image/jpeg",
+            SniffKind::Jpeg,
+            &build_jpeg(4, 4),
+            true,
+        );
+        let webp = create_asset(
+            &state,
+            "pic.webp",
+            AssetKind::Image,
+            "image/webp",
+            SniffKind::Webp,
+            &build_webp(4, 4),
+            true,
+        );
+        let markdown = create_asset(
+            &state,
+            "notes.md",
+            AssetKind::Markdown,
+            "text/markdown",
+            SniffKind::Markdown,
+            b"# Title\n\nBody",
+            true,
+        );
+        let csv = create_asset(
+            &state,
+            "data.csv",
+            AssetKind::Csv,
+            "text/csv",
+            SniffKind::Csv,
+            b"name,amount\nAlpha,10\nBeta,20\n",
+            true,
+        );
+        let pdf = create_asset(
+            &state,
+            "doc.pdf",
+            AssetKind::Pdf,
+            "application/pdf",
+            SniffKind::Pdf,
+            &build_minimal_pdf(),
+            true,
+        );
+        let xlsx = create_asset(
+            &state,
+            "book.xlsx",
+            AssetKind::Xlsx,
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            SniffKind::Xlsx,
+            &build_multi_sheet_xlsx(),
+            true,
+        );
+        let docx = create_asset(
+            &state,
+            "doc.docx",
+            AssetKind::Docx,
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            SniffKind::Docx,
+            &build_minimal_docx(),
+            true,
+        );
+        let text = create_asset(
+            &state,
+            "plain.txt",
+            AssetKind::Text,
+            "text/plain",
+            SniffKind::Text,
+            b"hello\nworld",
+            true,
+        );
+        let other = create_asset(
+            &state,
+            "other.bin",
+            AssetKind::Other,
+            "application/octet-stream",
+            SniffKind::Text,
+            b"other payload",
+            true,
+        );
+
+        {
+            let conn = state.db.lock().unwrap();
+            repo::asset::attach_to_project(
+                &conn,
+                &project.id,
+                &project_asset.id,
+                Some("Project Doc"),
+                None,
+                true,
+            )
+            .unwrap();
+            repo::asset::attach_to_project(
+                &conn,
+                &project.id,
+                &project_excluded.id,
+                Some("Excluded Project Doc"),
+                None,
+                true,
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_context_items
+                 (id, conversation_id, item_id, item_kind, pinned, excluded, token_estimate, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 0, 1, 10, ?5)",
+                rusqlite::params![
+                    repo::new_id(),
+                    conv.id,
+                    project_excluded.id,
+                    "projectAsset",
+                    repo::now_ms()
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_context_items
+                 (id, conversation_id, item_id, item_kind, pinned, excluded, token_estimate, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 0, 1, 10, ?5)",
+                rusqlite::params![
+                    repo::new_id(),
+                    conv.id,
+                    format!("asset:{}", selected_excluded.id),
+                    "attachment",
+                    repo::now_ms()
+                ],
+            )
+            .unwrap();
+        }
+
+        let slice = || AssetSliceSelector::default();
+        let entries = vec![
+            SendPreviewSliceInput {
+                asset_id: png.id.clone(),
+                slice: slice(),
+            },
+            SendPreviewSliceInput {
+                asset_id: jpeg.id.clone(),
+                slice: slice(),
+            },
+            SendPreviewSliceInput {
+                asset_id: webp.id.clone(),
+                slice: slice(),
+            },
+            SendPreviewSliceInput {
+                asset_id: markdown.id.clone(),
+                slice: slice(),
+            },
+            SendPreviewSliceInput {
+                asset_id: csv.id.clone(),
+                slice: slice(),
+            },
+            SendPreviewSliceInput {
+                asset_id: pdf.id.clone(),
+                slice: slice(),
+            },
+            SendPreviewSliceInput {
+                asset_id: xlsx.id.clone(),
+                slice: AssetSliceSelector {
+                    sheet_name: Some("Notes".into()),
+                    ..slice()
+                },
+            },
+            SendPreviewSliceInput {
+                asset_id: xlsx.id.clone(),
+                slice: AssetSliceSelector {
+                    sheet_name: Some(" 1 ".into()),
+                    ..slice()
+                },
+            },
+            SendPreviewSliceInput {
+                asset_id: xlsx.id.clone(),
+                slice: AssetSliceSelector {
+                    sheet_name: Some("   ".into()),
+                    ..slice()
+                },
+            },
+            SendPreviewSliceInput {
+                asset_id: docx.id.clone(),
+                slice: slice(),
+            },
+            SendPreviewSliceInput {
+                asset_id: text.id.clone(),
+                slice: slice(),
+            },
+            SendPreviewSliceInput {
+                asset_id: other.id.clone(),
+                slice: slice(),
+            },
+        ];
+
+        let conn = state.db.lock().unwrap();
+        let prepared =
+            prepare_turn_attachments(&conn, &state, &conv.id, &target, &entries).unwrap();
+        assert!(prepared
+            .context_notes
+            .iter()
+            .any(|n| n.contains("Project Doc") && n.contains(&project_asset.sha256)));
+        assert!(!prepared
+            .context_notes
+            .iter()
+            .any(|n| n.contains("Excluded Project Doc")));
+        assert!(prepared
+            .context_notes
+            .iter()
+            .any(|n| n.contains("notes.md") && n.contains("Title")));
+        assert!(prepared
+            .context_notes
+            .iter()
+            .any(|n| n.contains("book.xlsx") && n.contains("Hello")));
+        assert_eq!(prepared.image_parts.len(), 3);
+        assert_eq!(prepared.kept_attachments.len(), entries.len());
+        assert!(!prepared.excerpt_guards.is_empty());
+
+        let preview_notes =
+            preview_turn_context_notes(&conn, &state, &conv.id, &target, &entries).unwrap();
+        assert_eq!(preview_notes, prepared.context_notes);
+
+        let bad_sheet = vec![SendPreviewSliceInput {
+            asset_id: xlsx.id.clone(),
+            slice: AssetSliceSelector {
+                sheet_name: Some("Missing".into()),
+                ..slice()
+            },
+        }];
+        let err = prepare_turn_attachments(&conn, &state, &conv.id, &target, &bad_sheet)
+            .err()
+            .unwrap();
+        assert_eq!(err.kind, crate::contract::ErrorKind::Invalid);
+        assert!(err.message.contains("找不到指定的工作表"));
+
+        let bad_index = vec![SendPreviewSliceInput {
+            asset_id: xlsx.id.clone(),
+            slice: AssetSliceSelector {
+                sheet_name: Some("99".into()),
+                ..slice()
+            },
+        }];
+        let err = prepare_turn_attachments(&conn, &state, &conv.id, &target, &bad_index)
+            .err()
+            .unwrap();
+        assert_eq!(err.kind, crate::contract::ErrorKind::Invalid);
+        assert!(err.message.contains("找不到指定的工作表"));
+
+        let skipped = vec![SendPreviewSliceInput {
+            asset_id: selected_excluded.id.clone(),
+            slice: slice(),
+        }];
+        let prepared =
+            prepare_turn_attachments(&conn, &state, &conv.id, &target, &skipped).unwrap();
+        assert!(prepared.kept_attachments.is_empty());
+        assert!(prepared.image_parts.is_empty());
+        assert!(!prepared
+            .context_notes
+            .iter()
+            .any(|n| n.contains("excluded selected context")));
+        let empty_prepared =
+            prepare_turn_attachments(&conn, &state, &conv.id, &target, &[]).unwrap();
+        assert!(empty_prepared.kept_attachments.is_empty());
+        assert!(empty_prepared
+            .context_notes
+            .iter()
+            .any(|n| n.contains("Project Doc")));
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn prepare_turn_attachments_rejects_invalid_ids_missing_unconfirmed_and_over_budget() {
+        use crate::attachments::sniff::AssetKind as SniffKind;
+        use crate::commands::attachment::SendPreviewSliceInput;
+        use crate::contract::AssetSliceSelector;
+
+        let (state, dir) = temp_state("prepare-errors");
+        let (_, model) = {
+            let conn = state.db.lock().unwrap();
+            create_provider_model(&conn, "https://api.openai.com/v1", "gpt-4o", None)
+        };
+        let conv = repo::conversation::create(&*state.db.lock().unwrap(), "Errors").unwrap();
+        let target = runtime::ChatTarget {
+            model: model.clone(),
+            config: ProviderConfig {
+                protocol: Protocol::OpenAiChat,
+                base_url: "https://api.openai.com/v1".into(),
+                api_key: "sk-test".into(),
+                auth_mode: AuthMode::ApiKey,
+                account_id: None,
+            },
+        };
+        let unconfirmed = create_asset(
+            &state,
+            "unconfirmed.txt",
+            AssetKind::Text,
+            "text/plain",
+            SniffKind::Text,
+            b"not yet confirmed",
+            false,
+        );
+        let large_text = "x".repeat(30_000);
+        let large = create_asset(
+            &state,
+            "large.txt",
+            AssetKind::Text,
+            "text/plain",
+            SniffKind::Text,
+            large_text.as_bytes(),
+            true,
+        );
+        let conn = state.db.lock().unwrap();
+        for bad in ["a/b", "a\\b", "a..b"] {
+            let err = prepare_turn_attachments(
+                &conn,
+                &state,
+                &conv.id,
+                &target,
+                &[SendPreviewSliceInput {
+                    asset_id: bad.into(),
+                    slice: AssetSliceSelector::default(),
+                }],
+            )
+            .err()
+            .unwrap();
+            assert_eq!(err.kind, crate::contract::ErrorKind::Invalid);
+            assert!(err.message.contains("无效的附件 ID"));
+        }
+        let missing = prepare_turn_attachments(
+            &conn,
+            &state,
+            &conv.id,
+            &target,
+            &[SendPreviewSliceInput {
+                asset_id: "missing-asset-id".into(),
+                slice: AssetSliceSelector::default(),
+            }],
+        )
+        .err()
+        .unwrap();
+        assert_eq!(missing.kind, crate::contract::ErrorKind::NotFound);
+
+        let denied = prepare_turn_attachments(
+            &conn,
+            &state,
+            &conv.id,
+            &target,
+            &[SendPreviewSliceInput {
+                asset_id: unconfirmed.id.clone(),
+                slice: AssetSliceSelector::default(),
+            }],
+        )
+        .err()
+        .unwrap();
+        assert_eq!(denied.kind, crate::contract::ErrorKind::Invalid);
+
+        let over_budget = prepare_turn_attachments(
+            &conn,
+            &state,
+            &conv.id,
+            &target,
+            &[SendPreviewSliceInput {
+                asset_id: large.id.clone(),
+                slice: AssetSliceSelector::default(),
+            }],
+        )
+        .err()
+        .unwrap();
+        assert_eq!(over_budget.kind, crate::contract::ErrorKind::Invalid);
+        assert!(over_budget.message.contains("超出发送预算"));
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

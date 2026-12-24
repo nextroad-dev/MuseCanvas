@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
-import { basename, join, relative, resolve } from 'node:path'
+import { basename, dirname, join, relative, resolve } from 'node:path'
 
 const DEFAULT_LCOV_PATH = 'src-tauri/rust-lcov.info'
 const DEFAULT_SRC_ROOT = 'src-tauri/src'
@@ -465,6 +465,59 @@ function buildExcludedLineSet(ranges) {
   return { excluded, lineCount }
 }
 
+function findMissingProductionSources(sourceMap, coveredSources, sourceInfo) {
+  const testOnlySources = new Set()
+
+  // Out-of-line test modules inherit cfg(test) from their declaration. They can
+  // have any name, so excluding only files named tests.rs is insufficient.
+  for (const [rel] of sourceMap) {
+    const { tokens, excluded } = sourceInfo(rel)
+    if (tokens[0]?.value === '#' && tokens[1]?.value === '!' &&
+        isCfgTestAttributeAt([tokens[0], ...tokens.slice(2)], 0)) {
+      testOnlySources.add(rel)
+    }
+    for (let i = 0; i < tokens.length - 2; i++) {
+      if (!excluded.has(tokens[i].line) || tokens[i].value !== 'mod' ||
+          tokens[i + 1].type !== 'ident' || tokens[i + 2].value !== ';') continue
+      const parent = ['lib.rs', 'main.rs', 'mod.rs'].includes(basename(rel))
+        ? dirname(rel) : rel.slice(0, -3)
+      const module = join(parent, tokens[i + 1].value)
+      for (const candidate of [module + '.rs', join(module, 'mod.rs')]) {
+        const normalized = toPosix(candidate)
+        if (sourceMap.has(normalized)) testOnlySources.add(normalized)
+      }
+    }
+  }
+
+  const missing = []
+  for (const [rel] of sourceMap) {
+    if (coveredSources.has(rel) || testOnlySources.has(rel)) continue
+    const { tokens, excluded } = sourceInfo(rel)
+    // Module re-exports, type declarations and trait signatures do not produce
+    // executable coverage lines. A function body does, even when it is never
+    // called or its entire coverage record was dropped from the report.
+    for (let i = 0; i < tokens.length - 1; i++) {
+      if (excluded.has(tokens[i].line) || tokens[i].value !== 'fn' ||
+          tokens[i + 1].type !== 'ident') continue
+      let parens = 0
+      let brackets = 0
+      let hasBody = false
+      for (let j = i + 2; j < tokens.length; j++) {
+        const value = tokens[j].value
+        if (value === '(') parens += 1
+        else if (value === ')') parens -= 1
+        else if (value === '[') brackets += 1
+        else if (value === ']') brackets -= 1
+        if (parens !== 0 || brackets !== 0) continue
+        if (value === ';') break
+        if (value === '{') { hasBody = true; break }
+      }
+      if (hasBody) { missing.push(rel); break }
+    }
+  }
+  return missing.sort()
+}
+
 function percentage(covered, total) {
   if (total <= 0) return 0
   return (covered / total) * 100
@@ -494,6 +547,15 @@ function main() {
 
   const records = parseLcov(readFileSync(lcovPath, 'utf8'))
   const rangeCache = new Map()
+  const coveredSources = new Set()
+  const sourceInfo = (rel) => {
+    if (!rangeCache.has(rel)) {
+      const source = readFileSync(sourceMap.get(rel), 'utf8')
+      const ranges = computeCfgTestRanges(source)
+      rangeCache.set(rel, { ...buildExcludedLineSet(ranges), ranges, tokens: tokenizeRust(source) })
+    }
+    return rangeCache.get(rel)
+  }
 
   let productionFiles = 0
   let totalLines = 0
@@ -515,14 +577,7 @@ function main() {
       continue
     }
 
-    let rangeInfo = rangeCache.get(rel)
-    if (!rangeInfo) {
-      const fullPath = sourceMap.get(rel)
-      const ranges = computeCfgTestRanges(readFileSync(fullPath, 'utf8'))
-      const { excluded, lineCount } = buildExcludedLineSet(ranges)
-      rangeInfo = { excluded, lineCount, ranges }
-      rangeCache.set(rel, rangeInfo)
-    }
+    const rangeInfo = sourceInfo(rel)
 
     productionFiles += 1
     excludedSourceLines += rangeInfo.lineCount
@@ -541,6 +596,7 @@ function main() {
 
     totalLines += fileTotal
     hitLines += fileHit
+    if (fileTotal > 0) coveredSources.add(rel)
     perFile.push({ rel, total: fileTotal, hit: fileHit })
   }
 
@@ -548,6 +604,11 @@ function main() {
     fail(
       `no local production Rust coverage lines found in ${lcovPath} for source root ${srcRoot}`,
     )
+  }
+
+  const missingSources = findMissingProductionSources(sourceMap, coveredSources, sourceInfo)
+  if (missingSources.length > 0) {
+    fail(`missing production Rust coverage records for ${missingSources.length} source(s):\n${missingSources.map((rel) => `  ${rel}`).join('\n')}\nRegenerate coverage for all production sources; merge platform reports when necessary.`)
   }
 
   const linePct = percentage(hitLines, totalLines)

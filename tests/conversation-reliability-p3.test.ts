@@ -221,8 +221,15 @@ describe('Phase 3: cursor pagination, jump-to-message, streaming & history edits
     expect(added3).toBe(50)
     expect(store.getState().messagePagination[cid]?.hasOlder).toBe(false)
 
-    // Verify exact 1:1 match with full 250-message dataset: no duplicates, no omissions, exact order
-    expect(store.getState().messages[cid]?.map((m) => m.id)).toEqual(db.map((m) => m.id))
+    // Keep a bounded contiguous window, then recover the evicted tail by cursor.
+    const oldestWindow = store.getState().messages[cid] ?? []
+    expect(oldestWindow.map((m) => m.id)).toEqual(db.slice(0, 240).map((m) => m.id))
+    expect(store.getState().messagePagination[cid]?.hasNewer).toBe(true)
+    await store.loadNewerMessages(cid)
+    const latestWindow = store.getState().messages[cid] ?? []
+    expect(latestWindow.map((m) => m.id)).toEqual(db.slice(10).map((m) => m.id))
+    expect(new Set([...oldestWindow, ...latestWindow].map((m) => m.id)).size).toBe(250)
+    expect(store.getState().messagePagination[cid]?.hasOlder).toBe(true)
   })
 
   it('US6.2: paging upward while streaming or receiving new messages preserves live stream and causes zero duplicates or omissions', async () => {

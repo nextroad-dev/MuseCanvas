@@ -1,4 +1,4 @@
-import { describe, expect, it, mock } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
 import { fireEvent, render, screen, within, act } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { TaskProgressCard } from '@/features/chat/task-progress-card'
@@ -30,6 +30,49 @@ async function waitUntil(check: () => boolean, timeout = 3000) {
   }
   throw new Error('Timed out waiting for condition')
 }
+
+const originalTauriInternals = Object.getOwnPropertyDescriptor(window, '__TAURI_INTERNALS__')
+
+function installExportPreviewInvoke() {
+  Object.defineProperty(window, '__TAURI_INTERNALS__', {
+    value: {
+      invoke: (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === 'artifact_export_preview') {
+          const mode = String(args?.mode ?? 'raw')
+          const pageBreaks = [...new Set(((args?.pageBreaks as number[] | null) ?? []).filter((n) => n > 0))].sort((a, b) => a - b)
+          return Promise.resolve({
+            artifactId: String(args?.artifactId ?? 'art-1'),
+            versionId: String(args?.versionId ?? 'v-1'),
+            mode,
+            pageBreaks,
+            pageCount: pageBreaks.length + 1,
+            manifest: [],
+            digest: `preview-${mode}-digest`,
+            hasInlineScripts: false,
+            missingImages: [],
+            externalLinks: [],
+          })
+        }
+        return Promise.resolve(undefined)
+      },
+      transformCallback: () => 0,
+    },
+    configurable: true,
+    writable: true,
+  })
+}
+
+beforeEach(() => {
+  installExportPreviewInvoke()
+})
+
+afterEach(() => {
+  if (originalTauriInternals) {
+    Object.defineProperty(window, '__TAURI_INTERNALS__', originalTauriInternals)
+  } else {
+    Reflect.deleteProperty(window, '__TAURI_INTERNALS__')
+  }
+})
 
 function makeStep(overrides: Partial<TaskProgressStep> = {}): TaskProgressStep {
   return {
@@ -558,7 +601,8 @@ describe('ExportDialog', () => {
     expect(exportButton.hasAttribute('disabled')).toBe(true)
     const pathInput = within(dialog).getByLabelText('保存位置')
     await user.type(pathInput, '/tmp/report.md')
-    expect(exportButton.hasAttribute('disabled')).toBe(false)
+    await waitUntil(() => !exportButton.hasAttribute('disabled'))
+    expect(within(dialog).getByText(/导出预检/)).toBeTruthy()
     await user.click(exportButton)
     await waitUntil(() => onSubmit.mock.calls.length === 1)
     expect(onSubmit).toHaveBeenCalledWith({
@@ -567,6 +611,10 @@ describe('ExportDialog', () => {
       allowOverwrite: false,
       sourcesFormat: 'none',
       acknowledgeRawUntrusted: false,
+      pageBreaks: [],
+      allowTiledLongScreenshot: false,
+      previewDigest: 'preview-raw-digest',
+      pdfHtml: null,
     })
 
     await user.click(within(dialog).getByRole('button', { name: '关闭导出窗口' }))
@@ -605,6 +653,7 @@ describe('ExportDialog', () => {
 
     await user.click(rawRadio)
     expect(rawRadio.checked).toBe(true)
+    await waitUntil(() => dialog.querySelector('[data-export-digest="preview-raw-digest"]') !== null)
     const ack = within(dialog).getByRole('checkbox', { name: /我了解原始文件未经过滤/ })
     expect(ack.hasAttribute('checked')).toBe(false)
 
@@ -619,7 +668,7 @@ describe('ExportDialog', () => {
     const exportButton = within(dialog).getByRole('button', { name: /确认导出/ })
     expect(exportButton.hasAttribute('disabled')).toBe(true)
     await user.click(ack)
-    expect(exportButton.hasAttribute('disabled')).toBe(false)
+    await waitUntil(() => !exportButton.hasAttribute('disabled'))
 
     await user.click(within(dialog).getByRole('combobox', { name: '附带来源说明格式' }))
     const listbox = await screen.findByRole('listbox', { name: '附带来源说明格式' })
@@ -632,6 +681,10 @@ describe('ExportDialog', () => {
       allowOverwrite: true,
       sourcesFormat: 'markdown',
       acknowledgeRawUntrusted: true,
+      pageBreaks: [],
+      allowTiledLongScreenshot: false,
+      previewDigest: 'preview-raw-digest',
+      pdfHtml: null,
     })
   })
 

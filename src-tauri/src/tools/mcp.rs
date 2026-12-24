@@ -1215,3 +1215,1133 @@ mod tests {
         assert!(std::str::from_utf8(&buf).is_ok());
     }
 }
+
+#[cfg(test)]
+mod coverage_gaps {
+    use super::*;
+    use crate::contract::{InMemoryCredentialStore, McpTransport};
+    use crate::repo;
+    use crate::tools::{AgentTool, ToolContext, ToolDescriptor, ToolOutput, ToolRegistry};
+    use async_trait::async_trait;
+    use axum::http::StatusCode;
+    use futures_util::Future;
+    use rmcp::model::{
+        CallToolRequestParams, CallToolResult, ContentBlock, ErrorData, ListToolsResult,
+        PaginatedRequestParams, ServerCapabilities, ServerInfo, Tool,
+    };
+    use rmcp::service::{RequestContext, RoleServer};
+    use rmcp::transport::streamable_http_server::{
+        session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
+    };
+    use rmcp::ServerHandler;
+    use serde_json::json;
+    use tokio::net::TcpListener;
+    use tokio::task::JoinHandle;
+
+    fn config(transport: McpTransport) -> McpServerConfig {
+        McpServerConfig {
+            id: "019c0000-0000-7000-8000-0000000000aa".into(),
+            name: "Fixture".into(),
+            transport,
+            enabled: true,
+            command: None,
+            args: Vec::new(),
+            working_directory: None,
+            environment_variables: Vec::new(),
+            url: None,
+            allow_private_network: true,
+        }
+    }
+
+    fn tool(name: &str) -> Tool {
+        let schema = json!({
+            "type": "object",
+            "properties": { "text": { "type": "string" } }
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        Tool::new(name.to_owned(), format!("tool {name}"), schema)
+    }
+
+    #[derive(Clone)]
+    struct FixtureServer {
+        tools: Vec<Tool>,
+        tools_enabled: bool,
+        list_fails: bool,
+        list_delay_ms: u64,
+    }
+
+    impl FixtureServer {
+        fn with_tools(tools: Vec<Tool>) -> Self {
+            Self {
+                tools,
+                tools_enabled: true,
+                list_fails: false,
+                list_delay_ms: 0,
+            }
+        }
+    }
+
+    impl ServerHandler for FixtureServer {
+        fn get_info(&self) -> ServerInfo {
+            let capabilities = if self.tools_enabled {
+                ServerCapabilities::builder().enable_tools().build()
+            } else {
+                ServerCapabilities::default()
+            };
+            ServerInfo::new(capabilities)
+        }
+
+        fn list_tools(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
+            let fails = self.list_fails;
+            let delay = self.list_delay_ms;
+            let tools = self.tools.clone();
+            async move {
+                if delay > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
+                if fails {
+                    return Err(ErrorData::internal_error("list exploded", None));
+                }
+                Ok(ListToolsResult::with_all_items(tools))
+            }
+        }
+
+        fn call_tool(
+            &self,
+            request: CallToolRequestParams,
+            _context: RequestContext<RoleServer>,
+        ) -> impl Future<Output = Result<CallToolResult, ErrorData>> + Send + '_ {
+            async move {
+                let text = request
+                    .arguments
+                    .as_ref()
+                    .and_then(|arguments| arguments.get("text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                match request.name.as_ref() {
+                    "echo" => Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+                        "fixture echoed: {text}"
+                    ))])),
+                    "fail" => Ok(CallToolResult::error(vec![ContentBlock::text(
+                        "fixture tool error",
+                    )])),
+                    "fail_empty" => Ok(CallToolResult::error(vec![])),
+                    "large" => Ok(CallToolResult::success(vec![ContentBlock::text(
+                        "x".repeat(33 * 1024),
+                    )])),
+                    "empty" => Ok(CallToolResult::success(vec![])),
+                    "structured" => {
+                        let mut result = CallToolResult::success(vec![]);
+                        result.structured_content = Some(json!({"k": "v"}));
+                        Ok(result)
+                    }
+                    "text_structured" => {
+                        let mut result =
+                            CallToolResult::success(vec![ContentBlock::text("text only")]);
+                        result.structured_content = Some(json!({"ignored": true}));
+                        Ok(result)
+                    }
+                    "wait" => {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        Ok(CallToolResult::success(vec![ContentBlock::text("done")]))
+                    }
+                    "protocol_fail" => {
+                        Err(ErrorData::internal_error("fixture exploded", None))
+                    }
+                    "non_text" => Ok(CallToolResult::success(vec![ContentBlock::image(
+                        "aGVsbG8=",
+                        "image/png",
+                    )])),
+                    _ => Ok(CallToolResult::error(vec![ContentBlock::text("unknown")])),
+                }
+            }
+        }
+    }
+
+    struct RunningServer {
+        url: String,
+        shutdown: CancellationToken,
+        task: JoinHandle<()>,
+    }
+
+    async fn start_server(fixture: FixtureServer) -> RunningServer {
+        let shutdown = CancellationToken::new();
+        let service_shutdown = shutdown.child_token();
+        let service: StreamableHttpService<FixtureServer, LocalSessionManager> =
+            StreamableHttpService::new(
+                move || Ok(fixture.clone()),
+                Default::default(),
+                StreamableHttpServerConfig::default()
+                    .with_sse_keep_alive(None)
+                    .with_cancellation_token(service_shutdown),
+            );
+        let app = axum::Router::new().nest_service("/mcp", service);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task_shutdown = shutdown.clone();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(task_shutdown.cancelled_owned())
+                .await;
+        });
+        RunningServer {
+            url: format!("http://{address}/mcp"),
+            shutdown,
+            task,
+        }
+    }
+
+    fn http_config(id: &str, url: &str) -> McpServerConfig {
+        McpServerConfig {
+            id: id.to_owned(),
+            name: "Fixture".into(),
+            transport: McpTransport::StreamableHttp,
+            enabled: true,
+            command: None,
+            args: Vec::new(),
+            working_directory: None,
+            environment_variables: Vec::new(),
+            url: Some(url.to_owned()),
+            allow_private_network: true,
+        }
+    }
+
+    fn context() -> ToolContext {
+        ToolContext {
+            conversation_id: "conv".into(),
+            assistant_message_id: "msg".into(),
+            request_id: "req".into(),
+            call_id: "call".into(),
+        }
+    }
+
+    struct DummyCollision {
+        descriptor: ToolDescriptor,
+        wire: String,
+    }
+
+    #[async_trait]
+    impl AgentTool for DummyCollision {
+        fn descriptor(&self) -> ToolDescriptor {
+            self.descriptor.clone()
+        }
+        fn wire_name_hint(&self) -> Option<String> {
+            Some(self.wire.clone())
+        }
+        async fn execute(
+            &self,
+            _context: ToolContext,
+            _arguments: Value,
+            _cancel: CancellationToken,
+        ) -> AppResult<ToolOutput> {
+            unreachable!("collision fixture is never executed")
+        }
+    }
+
+    #[test]
+    fn validation_helpers_cover_rejections_and_http_target_rules() {
+        let mut stdio = config(McpTransport::Stdio);
+        assert!(validate_server_config(&stdio).is_err()); // missing command
+        stdio.name = "  ".into();
+        assert!(validate_server_config(&stdio).is_err());
+        stdio.name = "x".repeat(81);
+        assert!(validate_server_config(&stdio).is_err());
+        stdio.name = "Fixture".into();
+        stdio.command = Some("/usr/bin/env".into());
+        stdio.args = vec!["a".repeat(4097)];
+        assert!(validate_server_config(&stdio).is_err());
+        stdio.args = vec!["a\0b".into()];
+        assert!(validate_server_config(&stdio).is_err());
+        stdio.args = (0..65).map(|i| i.to_string()).collect();
+        assert!(validate_server_config(&stdio).is_err());
+        stdio.args = Vec::new();
+        stdio.environment_variables = vec!["".into()];
+        assert!(validate_server_config(&stdio).is_err());
+        stdio.environment_variables = vec!["1ABC".into()];
+        assert!(validate_server_config(&stdio).is_err());
+        stdio.environment_variables = vec!["ABC".into(), "abc".into()];
+        assert!(validate_server_config(&stdio).is_err());
+        stdio.environment_variables = vec!["A".repeat(129)];
+        assert!(validate_server_config(&stdio).is_err());
+        stdio.environment_variables = vec!["OK".into()];
+        stdio.working_directory = Some("relative/path".into());
+        assert!(validate_server_config(&stdio).is_err());
+        stdio.working_directory = Some("  ".into());
+        assert!(validate_server_config(&stdio).is_ok());
+        stdio.working_directory = None;
+        stdio.command = Some("  ".into());
+        assert!(validate_server_config(&stdio).is_err());
+        assert!(valid_environment_name("_A1"));
+        assert!(!valid_environment_name("A-B"));
+
+        let mut http = config(McpTransport::StreamableHttp);
+        assert!(validate_server_config(&http).is_err()); // missing URL
+        http.url = Some("https://example.com/mcp".into());
+        http.command = Some("/bin/x".into());
+        assert!(validate_server_config(&http).is_err());
+        http.command = None;
+        http.args = vec!["x".into()];
+        assert!(validate_server_config(&http).is_err());
+        http.args = Vec::new();
+        http.working_directory = Some("/tmp".into());
+        assert!(validate_server_config(&http).is_err());
+        http.working_directory = None;
+        http.environment_variables = vec!["A".into()];
+        assert!(validate_server_config(&http).is_err());
+        http.environment_variables = Vec::new();
+        for bad in [
+            "ftp://example.com/mcp",
+            "https://u@example.com/mcp",
+            "https://example.com/mcp?x=1",
+            "https://example.com/mcp#frag",
+            "not a url",
+        ] {
+            assert!(validate_http_url(bad, true).is_err(), "should reject {bad}");
+        }
+        assert!(validate_http_url("http://127.0.0.1/mcp", false).is_err());
+        assert!(validate_http_url("http://127.0.0.1/mcp", true).is_ok());
+        assert!(validate_http_url("https://example.com/mcp", false).is_ok());
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let err = resolve_http_target(&Url::parse("file:///tmp/x").unwrap(), true)
+                .await
+                .unwrap_err();
+            assert!(err.message.contains("no host"));
+            let err = resolve_http_target(&Url::parse("custom://example.com/path").unwrap(), true)
+                .await
+                .unwrap_err();
+            assert!(err.message.contains("no port"));
+            let http_private = resolve_http_target(&Url::parse("http://127.0.0.1:3000/mcp").unwrap(), true)
+                .await
+                .unwrap();
+            assert_eq!(http_private.len(), 1);
+            let err = resolve_http_target(&Url::parse("http://127.0.0.1:3000/mcp").unwrap(), false)
+                .await
+                .unwrap_err();
+            assert!(err.message.contains("plain HTTP"));
+            let err = resolve_http_target(&Url::parse("http://8.8.8.8:80/mcp").unwrap(), true)
+                .await
+                .unwrap_err();
+            assert!(err.message.contains("private or loopback"));
+            let err = resolve_http_target(&Url::parse("https://127.0.0.1:443/mcp").unwrap(), false)
+                .await
+                .unwrap_err();
+            assert!(err.message.contains("private or loopback"));
+            let ok = resolve_http_target(&Url::parse("https://127.0.0.1:443/mcp").unwrap(), true)
+                .await
+                .unwrap();
+            assert_eq!(ok.len(), 1);
+            let localhost = resolve_http_target(&Url::parse("https://localhost:443/mcp").unwrap(), true)
+                .await
+                .unwrap();
+            assert!(!localhost.is_empty());
+        });
+
+        for ip in [
+            "0.1.2.3",
+            "240.1.1.1",
+            "100.64.0.1",
+            "100.127.255.255",
+            "192.0.0.1",
+            "192.0.2.1",
+            "192.88.99.1",
+            "198.18.0.1",
+            "198.19.1.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "169.254.1.1",
+            "224.0.0.1",
+            "255.255.255.255",
+        ] {
+            assert!(is_non_public_ip(ip.parse().unwrap()), "expected private: {ip}");
+        }
+        for ip in ["1.1.1.1", "8.8.4.4", "2606:4700:4700::1111"] {
+            assert!(!is_non_public_ip(ip.parse().unwrap()), "expected public: {ip}");
+        }
+
+        // append_truncated boundary paths
+        let mut buf = b"hello".to_vec();
+        let mut truncated = false;
+        append_truncated(&mut buf, "", 5, &mut truncated);
+        assert!(!truncated);
+        append_truncated(&mut buf, "x", 5, &mut truncated);
+        assert!(truncated);
+        let mut buf = b"abc".to_vec();
+        let mut truncated = false;
+        append_truncated(&mut buf, "def", 4, &mut truncated);
+        assert_eq!(buf, b"abc");
+        assert!(truncated);
+        let mut buf = b"abc".to_vec();
+        let mut truncated = false;
+        append_truncated(&mut buf, "def", 5, &mut truncated);
+        assert_eq!(buf, b"abc\nd");
+        assert!(truncated);
+        let mut buf = Vec::new();
+        let mut truncated = false;
+        append_truncated(&mut buf, "x", 0, &mut truncated);
+        assert!(truncated);
+
+        // readable wire name slug boundaries
+        let long = readable_mcp_wire_name("srv", "!!!---hello---world___extra_very_long_tool_name_here");
+        assert!(long.len() <= 64);
+        let empty_slug = readable_mcp_wire_name("srv", "!!!");
+        assert!(empty_slug.starts_with("mcp_tool_"));
+        assert_eq!(credential_id("srv", "TOKEN"), "musecanvas:mcp:srv:TOKEN");
+        assert_eq!(hex_prefix(&[0xab, 0xcd], 3), "abc");
+    }
+
+    #[tokio::test]
+    async fn connect_and_execute_remote_tools_covers_success_errors_and_truncation() {
+        let server = start_server(FixtureServer::with_tools(vec![
+            tool("echo"),
+            tool("fail"),
+            tool("fail_empty"),
+            tool("large"),
+            tool("empty"),
+            tool("structured"),
+            tool("text_structured"),
+            tool("wait"),
+        ]))
+        .await;
+        let registry = Arc::new(ToolRegistry::new());
+        let manager = McpManager::new(
+            registry.clone(),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        let db = Arc::new(Mutex::new(repo::test_conn()));
+        let cfg = http_config("srv-main", &server.url);
+        let discovery = manager
+            .connect_with(&cfg, CancellationToken::new(), Some(db.clone()), Some("req-1".into()))
+            .await
+            .unwrap();
+        assert_eq!(discovery.tools.len(), 8);
+        assert!(manager.is_connected("srv-main").unwrap());
+        assert!(!manager.is_connected("other").unwrap());
+        assert_eq!(registry.list().unwrap().len(), 8);
+        {
+            let conn = db.lock().unwrap();
+            let logs = repo::settings::list_outbound_audit(&conn, Some(10)).unwrap();
+            assert!(logs.iter().any(|l| l.category == "mcp" && l.outcome == "allowed"));
+        }
+
+        let tool_for = |remote: &str| {
+            let info = discovery.tools.iter().find(|t| t.name == remote).unwrap();
+            let reg_name = info.registry_name.as_ref().unwrap();
+            registry.resolve_model_tool_name(reg_name).unwrap()
+        };
+        let echo = tool_for("echo");
+        assert!(echo.wire_name.starts_with("mcp_echo_"));
+        let out = echo
+            .execute(context(), json!({"text": "hi"}), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(out.content.contains("fixture echoed: hi"));
+        assert!(out.summary.contains("bounded result"));
+
+        let err = tool_for("fail")
+            .execute(context(), json!({"text": "x"}), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Provider);
+        assert!(err.message.contains("fixture tool error"));
+
+        let err = tool_for("fail_empty")
+            .execute(context(), json!({}), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("MCP server reported a tool error"));
+
+        let large = tool_for("large")
+            .execute(context(), json!({}), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(large.content.ends_with("\n[MCP output truncated at 32 KiB]"));
+        assert!(large.content.len() <= MAX_RESULT_BYTES);
+
+        let empty = tool_for("empty")
+            .execute(context(), json!({}), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(empty.content.contains("no supported text content"));
+
+        let structured = tool_for("structured")
+            .execute(context(), json!({}), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(structured.content.contains("\"k\":\"v\""));
+
+        let text_structured = tool_for("text_structured")
+            .execute(context(), json!({}), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(text_structured.content.contains("text only"));
+        assert!(!text_structured.content.contains("ignored"));
+
+        let err = tool_for("echo")
+            .execute(context(), json!(["not", "object"]), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+
+        // Pre-cancelled execution records cancelled audit.
+        let token = CancellationToken::new();
+        token.cancel();
+        let err = tool_for("echo")
+            .execute(context(), json!({"text": "x"}), token)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Network);
+
+        // Cancellation while the remote call is in flight closes the session.
+        let wait = tool_for("wait");
+        let token = CancellationToken::new();
+        let token2 = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            token2.cancel();
+        });
+        let err = wait
+            .execute(context(), json!({}), token)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("cancelled"));
+        assert!(!manager.is_connected("srv-main").unwrap());
+
+        // Reconnect for strict offline + disconnect/disconnect_all coverage.
+        let discovery2 = manager
+            .connect_with(&cfg, CancellationToken::new(), Some(db.clone()), None)
+            .await
+            .unwrap();
+        let echo_name = discovery2
+            .tools
+            .iter()
+            .find(|t| t.name == "echo")
+            .unwrap()
+            .registry_name
+            .clone()
+            .unwrap();
+        {
+            let conn = db.lock().unwrap();
+            repo::settings::set_strict_offline(&conn, true).unwrap();
+        }
+        let err = registry
+            .resolve_model_tool_name(&echo_name)
+            .unwrap()
+            .execute(context(), json!({"text": "x"}), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("严格离线"));
+        {
+            let conn = db.lock().unwrap();
+            repo::settings::set_strict_offline(&conn, false).unwrap();
+        }
+
+        // Hold a tool handle across disconnect to hit the stopping-token branch.
+        let echo_handle = registry.resolve_model_tool_name(&echo_name).unwrap();
+        manager.disconnect("srv-main").await.unwrap();
+        assert!(!manager.is_connected("srv-main").unwrap());
+        assert!(registry.list().unwrap().is_empty());
+        let err = echo_handle
+            .execute(context(), json!({"text": "x"}), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("disconnected"));
+
+        manager.connect(&cfg).await.unwrap();
+        manager.disconnect_all().await.unwrap();
+        assert!(registry.list().unwrap().is_empty());
+
+        // Drop with an active connection cancels the session and unregisters tools.
+        {
+            let registry2 = Arc::new(ToolRegistry::new());
+            let manager2 = McpManager::new(
+                registry2.clone(),
+                Arc::new(InMemoryCredentialStore::new()),
+            );
+            let cfg2 = http_config("srv-drop", &server.url);
+            manager2.connect(&cfg2).await.unwrap();
+            assert_eq!(registry2.list().unwrap().len(), 8);
+        }
+
+        // Non-tool server and cancelled connect paths.
+        let no_tools_server = start_server(FixtureServer {
+            tools: Vec::new(),
+            tools_enabled: false,
+            list_fails: false,
+            list_delay_ms: 0,
+        })
+        .await;
+        let no_tools = manager
+            .connect(&http_config("srv-notools", &no_tools_server.url))
+            .await
+            .unwrap();
+        assert!(no_tools.tools.is_empty());
+        assert!(no_tools
+            .status_message
+            .as_deref()
+            .unwrap()
+            .contains("did not advertise"));
+        manager.disconnect("srv-notools").await.unwrap();
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let err = manager
+            .connect_with(
+                &cfg,
+                cancelled,
+                Some(db.clone()),
+                Some("req-cancel".into()),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("取消"));
+        {
+            let conn = db.lock().unwrap();
+            let logs = repo::settings::list_outbound_audit(&conn, Some(50)).unwrap();
+            assert!(logs
+                .iter()
+                .any(|l| l.outcome == "cancelled" && l.request_id.as_deref() == Some("req-cancel")));
+        }
+
+        // Disabled server and invalid config both audit as error.
+        let mut disabled = cfg.clone();
+        disabled.enabled = false;
+        let err = manager
+            .connect_with(&disabled, CancellationToken::new(), Some(db.clone()), None)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("enable this MCP server"));
+        let mut invalid = cfg.clone();
+        invalid.url = Some("not a url".into());
+        let err = manager
+            .connect_with(&invalid, CancellationToken::new(), Some(db.clone()), None)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("URL is invalid"));
+
+        // List failure path.
+        let fail_list_server = start_server(FixtureServer {
+            tools: vec![tool("echo")],
+            tools_enabled: true,
+            list_fails: true,
+            list_delay_ms: 0,
+        })
+        .await;
+        let err = manager
+            .connect(&http_config("srv-list-fail", &fail_list_server.url))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Network);
+
+        // Cancel while listing tools.
+        let slow_list_server = start_server(FixtureServer {
+            tools: vec![tool("echo")],
+            tools_enabled: true,
+            list_fails: false,
+            list_delay_ms: 800,
+        })
+        .await;
+        let cancel = CancellationToken::new();
+        let cancel2 = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            cancel2.cancel();
+        });
+        let err = manager
+            .connect_with(
+                &http_config("srv-slow-list", &slow_list_server.url),
+                cancel,
+                Some(db.clone()),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("取消"));
+
+        // Register collision rolls back earlier registered tools and shuts down.
+        let registry3 = Arc::new(ToolRegistry::new());
+        let manager3 = McpManager::new(
+            registry3.clone(),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        let collide_id = "srv-collide";
+        registry3
+            .register(Arc::new(DummyCollision {
+                descriptor: ToolDescriptor {
+                    name: "test.collision".into(),
+                    description: "collision".into(),
+                    input_schema: json!({"type": "object"}),
+                    permission: "mcp.call".into(),
+                    target: "local".into(),
+                    outbound_fields: Vec::new(),
+                    result_destination: "tool".into(),
+                    timeout: Duration::from_secs(1),
+                    max_result_bytes: 1024,
+                },
+                wire: readable_mcp_wire_name(collide_id, "fail"),
+            }))
+            .unwrap();
+        let err = manager3
+            .connect(&http_config(collide_id, &server.url))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("collision"));
+        assert_eq!(registry3.list().unwrap().len(), 1);
+
+        // Unsupported tool variants: duplicate, oversized schema, and >MAX_TOOLS.
+        let mut many: Vec<Tool> = vec![tool("bulk_0"), tool("bulk_0")]; // duplicate in first page
+        let mut huge = tool("huge");
+        huge.input_schema = json!({
+            "type": "object",
+            "properties": { "x": { "description": "a".repeat(600 * 1024) } }
+        })
+        .as_object()
+        .cloned()
+        .unwrap()
+        .into();
+        many.push(huge);
+        many.extend((1..130).map(|i| tool(&format!("bulk_{i}"))));
+        let unsupported_server = start_server(FixtureServer::with_tools(many)).await;
+        let discovery = manager
+            .connect(&http_config("srv-unsupported", &unsupported_server.url))
+            .await
+            .unwrap();
+        assert!(discovery.tools.iter().any(|t| !t.supported));
+        assert!(discovery
+            .status_message
+            .as_deref()
+            .unwrap()
+            .contains("not exposed"));
+        manager.disconnect("srv-unsupported").await.unwrap();
+
+        // Unauthorized HTTP server -> Auth classification through initialize error.
+        async fn unauthorized() -> impl axum::response::IntoResponse {
+            (
+                StatusCode::UNAUTHORIZED,
+                [(axum::http::header::WWW_AUTHENTICATE, "Bearer realm=\"mcp\"")],
+                "authentication required",
+            )
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let auth_app = axum::Router::new().route("/mcp", axum::routing::post(unauthorized));
+        let auth_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, auth_app).await;
+        });
+        let err = manager
+            .connect(&http_config("srv-auth", &format!("http://{addr}/mcp")))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Auth);
+        assert!(err.message.contains("OAuth is not supported"));
+        auth_task.abort();
+
+        server.shutdown.cancel();
+        no_tools_server.shutdown.cancel();
+        fail_list_server.shutdown.cancel();
+        slow_list_server.shutdown.cancel();
+        unsupported_server.shutdown.cancel();
+        server.task.abort();
+        no_tools_server.task.abort();
+        fail_list_server.task.abort();
+        slow_list_server.task.abort();
+        unsupported_server.task.abort();
+    }
+
+    #[tokio::test]
+    async fn classify_errors_and_connect_client_stdio_failures() {
+        use rmcp::transport::streamable_http_client::StreamableHttpError;
+        use std::time::Duration as StdDuration;
+
+        // Build a real reqwest::Error with status 401.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::get(|| async { StatusCode::UNAUTHORIZED }),
+        );
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(StdDuration::from_secs(5))
+            .build()
+            .unwrap();
+        let req_err = client
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap_err();
+        let dyn_err = DynamicTransportError::from_parts(
+            "streamable-http",
+            std::any::TypeId::of::<StreamableHttpClientTransport<reqwest::Client>>(),
+            Box::new(StreamableHttpError::Client(req_err)),
+        );
+        let auth = classify_transport_error(dyn_err, "fallback");
+        assert_eq!(auth.kind, ErrorKind::Auth);
+
+        let other = DynamicTransportError::from_parts(
+            "other",
+            std::any::TypeId::of::<String>(),
+            Box::new(std::io::Error::new(std::io::ErrorKind::Other, "boom")),
+        );
+        let net = classify_transport_error(other, "fallback");
+        assert_eq!(net.kind, ErrorKind::Network);
+        assert_eq!(net.message, "fallback");
+
+        let service_fallback =
+            classify_client_service_error(rmcp::service::ServiceError::TransportClosed, "svc fallback");
+        assert_eq!(service_fallback.kind, ErrorKind::Network);
+        assert_eq!(service_fallback.message, "svc fallback");
+
+        let init_fallback = classify_client_initialize_error(
+            ClientInitializeError::Cancelled,
+            "init fallback",
+        );
+        assert_eq!(init_fallback.kind, ErrorKind::Network);
+        assert_eq!(init_fallback.message, "init fallback");
+
+        // Stdio connect_client direct failure paths.
+        let creds = InMemoryCredentialStore::new();
+        let mut cfg = config(McpTransport::Stdio);
+        let err = connect_client(&cfg, &creds).await.unwrap_err();
+        assert!(err.message.contains("executable is missing"));
+
+        cfg.command = Some("/definitely/not/here/mcp".into());
+        let err = connect_client(&cfg, &creds).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotFound);
+
+        cfg.command = Some("/bin/sh".into());
+        cfg.working_directory = Some("/definitely/not/a/dir".into());
+        let err = connect_client(&cfg, &creds).await.unwrap_err();
+        assert!(err.message.contains("working directory"));
+
+        cfg.working_directory = None;
+        cfg.environment_variables = vec!["TOKEN".into()];
+        let err = connect_client(&cfg, &creds).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Auth);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!("mc-mcp-cov-{}", repo::new_id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let not_exec = dir.join("noexec.sh");
+            std::fs::write(&not_exec, "#!/bin/sh\nexit 0\n").unwrap();
+            cfg.command = Some(not_exec.to_string_lossy().into_owned());
+            cfg.environment_variables = Vec::new();
+            let err = connect_client(&cfg, &creds).await.unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Network);
+
+            let exits = dir.join("exits.sh");
+            std::fs::write(&exits, "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&exits, std::fs::Permissions::from_mode(0o755)).unwrap();
+            cfg.command = Some(exits.to_string_lossy().into_owned());
+            let err = connect_client(&cfg, &creds).await.unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Network);
+            assert!(err.message.contains("stdio initialization failed"));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // HTTP connect_client missing URL and successful auth-header path against 401 server.
+        let mut http = config(McpTransport::StreamableHttp);
+        let err = connect_client(&http, &creds).await.unwrap_err();
+        assert!(err.message.contains("URL is missing"));
+        http.url = Some(format!("http://{addr}/mcp"));
+        http.id = "srv-http-auth".into();
+        creds
+            .set(&credential_id(&http.id, MCP_HTTP_CREDENTIAL_NAME), "token-123")
+            .unwrap();
+        let err = connect_client(&http, &creds).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Network);
+
+        // Hostname URL path exercises resolve_to_addrs branch.
+        http.url = Some("https://localhost:1/mcp".into());
+        let err = connect_client(&http, &creds).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Network);
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn session_call_paths_non_text_protocol_error_and_weak_registry_cleanup() {
+        let mut titled = tool("titled");
+        titled.title = Some("  Ti\u{0001}tle  ".into());
+        let server = start_server(FixtureServer::with_tools(vec![
+            tool("echo"),
+            titled,
+            tool("non_text"),
+            tool("protocol_fail"),
+            tool("wait"),
+        ]))
+        .await;
+        let registry = Arc::new(ToolRegistry::new());
+        let manager = McpManager::new(
+            registry.clone(),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        let cfg = http_config("srv-paths", &server.url);
+        let discovery = manager
+            .connect_with(&cfg, CancellationToken::new(), None, Some("req-paths".into()))
+            .await
+            .unwrap();
+        let titled_info = discovery.tools.iter().find(|t| t.name == "titled").unwrap();
+        assert_eq!(titled_info.title.as_deref(), Some("Title"));
+        assert_eq!(discovery.status_message, None);
+        let session = manager
+            .sessions
+            .lock()
+            .unwrap()
+            .get("srv-paths")
+            .unwrap()
+            .session
+            .clone();
+
+        let ok = session
+            .call_tool("echo", json!({"text": "direct"}), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(ok.contains("fixture echoed: direct"));
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let err = session
+            .call_tool("echo", json!({}), cancelled)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Network);
+        assert!(err.message.contains("cancelled"));
+
+        let err = session
+            .call_tool("unknown", json!({}), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Provider);
+        assert!(err.message.contains("unknown"));
+
+        let non_text = session
+            .call_tool("non_text", json!({}), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(non_text.contains("no supported text content"));
+
+        let done = session
+            .call_tool("wait", json!({}), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(done, "done");
+
+        // Cancel while waiting for the client mutex guard.
+        let token = CancellationToken::new();
+        let token2 = token.clone();
+        let call_session = session.clone();
+        let guard = call_session.client.lock().await;
+        let call_session_spawn = session.clone();
+        let handle = tokio::spawn(async move {
+            call_session_spawn
+                .call_tool("echo", json!({}), token)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        token2.cancel();
+        let err = handle.await.unwrap().unwrap_err();
+        assert!(err.message.contains("cancelled"));
+        drop(guard);
+
+        // Server protocol error disconnects and unregisters the session.
+        let err = session
+            .call_tool("protocol_fail", json!({}), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Network);
+        assert!(err.message.contains("MCP tool call failed"));
+        assert!(!manager.is_connected("srv-paths").unwrap());
+        assert!(registry.list().unwrap().is_empty());
+
+        // Stopping an in-flight call returns Invalid (non-user cancellation).
+        let manager_wait = McpManager::new(
+            Arc::new(ToolRegistry::new()),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        let cfg_wait = http_config("srv-wait-stop", &server.url);
+        manager_wait.connect(&cfg_wait).await.unwrap();
+        let wait_session = manager_wait
+            .sessions
+            .lock()
+            .unwrap()
+            .get("srv-wait-stop")
+            .unwrap()
+            .session
+            .clone();
+        let wait_handle = tokio::spawn(async move {
+            wait_session
+                .call_tool("wait", json!({}), CancellationToken::new())
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        manager_wait.disconnect("srv-wait-stop").await.unwrap();
+        let err = wait_handle.await.unwrap().unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(err.message.contains("disconnected"));
+
+        // Disconnected sessions without stopping token hit missing-client guards.
+        let manager_none = McpManager::new(
+            Arc::new(ToolRegistry::new()),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        let cfg_none = http_config("srv-none", &server.url);
+        manager_none.connect(&cfg_none).await.unwrap();
+        let none_session = manager_none
+            .sessions
+            .lock()
+            .unwrap()
+            .get("srv-none")
+            .unwrap()
+            .session
+            .clone();
+        *none_session.client.lock().await = None;
+        let err = none_session.list_all_tools().await.unwrap_err();
+        assert!(err.message.contains("disconnected"));
+        let err = none_session
+            .call_tool("echo", json!({}), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("disconnected"));
+        manager_none.disconnect("srv-none").await.unwrap();
+
+        // close_locked tolerates a dropped registry (weak upgrade returns None).
+        let weak_registry = Arc::new(ToolRegistry::new());
+        let mut manager_weak = McpManager::new(
+            weak_registry.clone(),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        let cfg_weak = http_config("srv-weak", &server.url);
+        manager_weak.connect(&cfg_weak).await.unwrap();
+        let weak_session = manager_weak
+            .sessions
+            .lock()
+            .unwrap()
+            .get("srv-weak")
+            .unwrap()
+            .session
+            .clone();
+        drop(weak_registry);
+        let old_registry =
+            std::mem::replace(&mut manager_weak.registry, Arc::new(ToolRegistry::new()));
+        drop(old_registry);
+        weak_session.shutdown().await;
+
+        server.shutdown.cancel();
+        let _ = server.task.await;
+    }
+
+    #[tokio::test]
+    async fn poisoned_locks_list_cancel_and_error_classification_edges() {
+        let dyn_err = DynamicTransportError::from_parts(
+            "other",
+            std::any::TypeId::of::<String>(),
+            Box::new(std::io::Error::new(std::io::ErrorKind::Other, "boom")),
+        );
+        let service = classify_client_service_error(
+            rmcp::service::ServiceError::TransportSend(dyn_err),
+            "svc send fallback",
+        );
+        assert_eq!(service.kind, ErrorKind::Network);
+        assert_eq!(service.message, "svc send fallback");
+
+        let mut buffer = b"ab".to_vec();
+        let mut truncated = false;
+        append_truncated(&mut buffer, "", 3, &mut truncated);
+        assert_eq!(buffer, b"ab");
+        assert!(!truncated);
+
+        let dns_err = tokio::time::timeout(
+            Duration::from_secs(5),
+            resolve_http_target(&Url::parse("https://nonexistent.invalid/mcp").unwrap(), true),
+        )
+        .await
+        .expect("dns lookup should not hang")
+        .unwrap_err();
+        assert!(dns_err.message.contains("could not be resolved"));
+
+        let manager = McpManager::new(
+            Arc::new(ToolRegistry::new()),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = manager.sessions.lock().unwrap();
+            panic!("poison mcp sessions");
+        }));
+        assert_eq!(
+            manager.disconnect("x").await.unwrap_err().kind,
+            ErrorKind::Internal
+        );
+        assert_eq!(manager.is_connected("x").unwrap_err().kind, ErrorKind::Internal);
+        assert_eq!(
+            manager.disconnect_all().await.unwrap_err().kind,
+            ErrorKind::Internal
+        );
+        drop(manager);
+
+        let slow = start_server(FixtureServer {
+            tools: vec![tool("echo")],
+            tools_enabled: true,
+            list_fails: false,
+            list_delay_ms: 600,
+        })
+        .await;
+
+        let registry = Arc::new(ToolRegistry::new());
+        let racing = Arc::new(McpManager::new(
+            registry,
+            Arc::new(InMemoryCredentialStore::new()),
+        ));
+        let connector = racing.clone();
+        let cfg = http_config("srv-race", &slow.url);
+        let task = tokio::spawn(async move { connector.connect(&cfg).await });
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let poisoner = racing.clone();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = poisoner.sessions.lock().unwrap();
+            panic!("poison during connect");
+        }));
+        let err = task.await.unwrap().unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Internal);
+        assert!(err.message.contains("lock poisoned"));
+
+        let direct = McpManager::new(
+            Arc::new(ToolRegistry::new()),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        let cancel = CancellationToken::new();
+        let cancel2 = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            cancel2.cancel();
+        });
+        let err = direct
+            .connect_inner(
+                &http_config("srv-inner-cancel", &slow.url),
+                cancel,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Network);
+        assert!(err.message.contains("取消"));
+
+        slow.shutdown.cancel();
+        let _ = slow.task.await;
+    }
+}

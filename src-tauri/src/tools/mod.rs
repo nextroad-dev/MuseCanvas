@@ -1783,4 +1783,76 @@ mod tests {
             .unwrap();
         assert_eq!(result.summary, "fake execution");
     }
+
+    #[test]
+    fn normalize_and_validate_cover_scalar_coercion_enum_const_and_array_edges() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "intVal": {"type": "integer"},
+                "numVal": {"type": "number"},
+                "boolVal": {"type": "boolean"},
+                "enumVal": {"type": "string", "enum": ["alpha", "beta"]},
+                "typedArr": {"type": "array", "items": {"type": "integer"}},
+                "plainArr": {"type": "array"}
+            }
+        });
+        let mut args = json!({
+            "intVal": 4.5,
+            "numVal": " 2.5 ",
+            "boolVal": "false",
+            "enumVal": "ALPHA",
+            "typedArr": ["3", 4.5],
+            "plainArr": [1, true]
+        });
+        normalize_arguments(&schema, &mut args);
+        assert_eq!(args["intVal"], 4.5);
+        assert_eq!(args["numVal"], 2.5);
+        assert_eq!(args["boolVal"], false);
+        assert_eq!(args["enumVal"], "alpha");
+        assert_eq!(args["typedArr"], json!([3, 4.5]));
+        assert_eq!(args["plainArr"], json!([1, true]));
+
+        let mut more = json!({
+            "intVal": true,
+            "numVal": "NaN",
+            "boolVal": "maybe",
+            "enumVal": "beta"
+        });
+        normalize_arguments(&schema, &mut more);
+        assert_eq!(more["intVal"], true);
+        assert_eq!(more["numVal"], "NaN");
+        assert_eq!(more["boolVal"], "maybe");
+        assert_eq!(more["enumVal"], "beta");
+
+        let mut integer_int = json!({"intVal": 5});
+        normalize_arguments(&schema, &mut integer_int);
+        assert_eq!(integer_int["intVal"], 5);
+
+        let mut non_enum = json!({"enumVal": "gamma"});
+        normalize_arguments(&schema, &mut non_enum);
+        assert_eq!(non_enum["enumVal"], "gamma");
+
+        let mut string_int = json!({"intVal": " 7 "});
+        normalize_arguments(&schema, &mut string_int);
+        assert_eq!(string_int["intVal"], 7);
+
+        let weird_schema = json!({"type": "weird"});
+        let err = validate_schema_value(&weird_schema, &json!("x"), "arguments").unwrap_err();
+        assert!(err.message.contains("must be weird"));
+
+        let const_schema = json!({"type": "string", "const": "fixed"});
+        assert!(validate_schema_value(&const_schema, &json!("fixed"), "arguments").is_ok());
+        let err = validate_schema_value(&const_schema, &json!("other"), "arguments").unwrap_err();
+        assert!(err.message.contains("does not match its required value"));
+
+        let array_schema = json!({
+            "type": "array",
+            "items": {"type": "string", "minLength": 2}
+        });
+        assert!(validate_schema_value(&array_schema, &json!(["ok", "good"]), "arguments").is_ok());
+        let err =
+            validate_schema_value(&array_schema, &json!(["ok", "x"]), "arguments").unwrap_err();
+        assert!(err.message.contains("arguments[1]"));
+    }
 }

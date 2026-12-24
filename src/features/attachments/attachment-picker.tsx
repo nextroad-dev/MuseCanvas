@@ -251,7 +251,7 @@ export interface StagedAttachmentStripProps {
   visionBlockedReason?: string | null
   onPreview: (localId: string) => void
   onToggleSend: (localId: string, send: boolean) => void
-  onCancelParse: (localId: string) => void
+  onCancelParse?: (localId: string) => void
   onRemove: (localId: string) => void
   onOpenSendBudget?: () => void
   className?: string
@@ -325,13 +325,15 @@ export function StagedAttachmentStrip({
               {item.status === 'parsing' && (
                 <>
                   <Badge variant="info">解析中…</Badge>
-                  <button
-                    type="button"
-                    onClick={() => onCancelParse(item.localId)}
-                    className="rounded-control px-1 text-muted-foreground hover:bg-tonal-hover hover:text-foreground"
-                  >
-                    取消
-                  </button>
+                  {onCancelParse && (
+                    <button
+                      type="button"
+                      onClick={() => onCancelParse(item.localId)}
+                      className="rounded-control px-1 text-muted-foreground hover:bg-tonal-hover hover:text-foreground"
+                    >
+                      取消
+                    </button>
+                  )}
                 </>
               )}
 

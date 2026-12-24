@@ -1,3 +1,6 @@
+import { getCurrentWindow } from '@tauri-apps/api/window'
+import { isTauriDesktop } from '@/lib/desktop'
+import { registerEditorLeaveGuard } from '@/lib/editor-leave-guard'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
 import {
@@ -80,6 +83,8 @@ import type { PreviewRecoverySnapshot, PreviewTargetIdentity } from './preview-r
 import { ProposalPreviewCard } from './proposal-preview-card'
 import { parseChartSpec, parseCompositionSpec } from './spec'
 import { VersionCompareModal } from './version-compare-modal'
+import { WebAppImportButton } from './webapp/import-button'
+import { WebAppArtifactView } from './webapp/webapp-view'
 
 const AUTOSAVE_DEBOUNCE_MS = 1500
 
@@ -88,6 +93,11 @@ type SaveState = 'idle' | 'dirty' | 'saving' | 'saved' | 'error'
 const VIEW_MODE_OPTIONS = [
   { value: 'preview', label: '预览' },
   { value: 'code', label: '代码' },
+] as const
+
+const WEBAPP_VIEW_MODE_OPTIONS = [
+  { value: 'preview', label: '预览' },
+  { value: 'code', label: '文件' },
 ] as const
 
 function formatTime(ts: number): string {
@@ -182,6 +192,7 @@ export function ArtifactPanel({
   recovery,
 }: ArtifactPanelProps) {
   const [sourceMode, setSourceMode] = useState(false)
+  const [previewClosed, setPreviewClosed] = useState(false)
   // B01: Collapsible artifact tab strip (default collapsed per spec) with pin/reorder/split persistence.
   const [tabStripExpanded, setTabStripExpanded] = useState(false)
   const [tabIds, setTabIds] = useState<string[]>([])
@@ -369,6 +380,9 @@ export function ArtifactPanel({
   const [staleConflict, setStaleConflict] = useState(false)
   const [revertingId, setRevertingId] = useState<string | null>(null)
   const [pendingLeaveAction, setPendingLeaveAction] = useState<(() => void) | null>(null)
+  const pendingLeaveCancelRef = useRef<(() => void) | null>(null)
+  const leaveAttemptRef = useRef(0)
+  const [leaving, setLeaving] = useState(false)
   const [lastValidPreviewDoc, setLastValidPreviewDoc] = useState<ArtifactDocument | null>(null)
 
   // S1: Compare modal, export dialog & proposal actions
@@ -538,7 +552,8 @@ export function ArtifactPanel({
 
   const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const savingRef = useRef(false)
-  const queuedSaveRef = useRef(false)
+  const saveGenerationRef = useRef(0)
+  const savePromiseRef = useRef<Promise<boolean> | null>(null)
   const baseVersionIdRef = useRef<string | null>(null)
   const baseContentRef = useRef('')
   const baseTitleRef = useRef('')
@@ -551,7 +566,8 @@ export function ArtifactPanel({
   const active = artifacts.find((a) => a.id === activeId) ?? null
   const isEmptyCanvas = !loading && !error && artifacts.length === 0
   const viewingHistorical = !!current && !!displayed && displayed.versionId !== current.versionId
-  const editingCurrent = !!current && !!displayed && displayed.versionId === current.versionId
+  // Imported manifests are not editable source documents, including their title.
+  const editingCurrent = !!current && !!displayed && displayed.versionId === current.versionId && displayed.type !== 'webapp'
   const draftDirty = editingCurrent && (draftContent !== baseContent || draftTitle.trim() !== baseTitle)
 
   useEffect(() => {
@@ -615,6 +631,7 @@ export function ArtifactPanel({
   // Reset local editor mode when switching active artifact.
   useEffect(() => {
     setSourceMode(false)
+    setPreviewClosed(false)
     setTitleMenuOpen(false)
     setHistoryMenuOpen(false)
     setExportMenuOpen(false)
@@ -654,81 +671,71 @@ export function ArtifactPanel({
     }
   }, [displayed])
 
-  // Serial save runner: ensures rapid typing during an in-flight save queues cleanly onto the newly returned versionId.
+  // Every caller shares the same runner, which resolves only after all edits made
+  // during a write have been committed against the returned version.
   const flushSave = useCallback(async (forceRebase = false): Promise<boolean> => {
     if (autosaveTimerRef.current) {
       clearTimeout(autosaveTimerRef.current)
       autosaveTimerRef.current = null
     }
+    if (savePromiseRef.current) return savePromiseRef.current
     if (!editingCurrentRef.current) return true
     if (staleConflict && !forceRebase) return false
-    const nextTitle = draftTitleRef.current.trim()
-    const nextContent = draftContentRef.current
-    if (!nextTitle) {
-      setSaveState('error')
-      setSaveError('标题不能为空')
-      return false
-    }
-    if (currentDocRef.current?.type === 'chart') {
-      const check = parseChartSpec(nextContent)
-      if (!check.ok) {
-        setSaveState('error')
-        setSaveError(check.error)
+    const targetArtifactId = currentDocRef.current?.id
+    const saveGeneration = saveGenerationRef.current
+    const run = async (): Promise<boolean> => {
+      savingRef.current = true
+      try {
+        let rebase = forceRebase
+        while (currentDocRef.current?.id === targetArtifactId && editingCurrentRef.current) {
+          const nextTitle = draftTitleRef.current.trim()
+          const nextContent = draftContentRef.current
+          if (!nextTitle) throw new Error('标题不能为空')
+          const type = currentDocRef.current?.type
+          const check = type === 'chart' ? parseChartSpec(nextContent)
+            : type === 'composition' ? parseCompositionSpec(nextContent) : null
+          if (check && !check.ok) throw new Error(check.error)
+          if (nextContent === baseContentRef.current && nextTitle === baseTitleRef.current) {
+            setSaveState('saved')
+            setSaveError(null)
+            return true
+          }
+          const targetBase = rebase
+            ? (currentDocRef.current?.versionId ?? baseVersionIdRef.current)
+            : baseVersionIdRef.current
+          if (!targetBase) return false
+          setSaveState('saving')
+          setSaveError(null)
+          const saved = await onSave(targetBase, nextContent, nextTitle)
+          if (currentDocRef.current?.id !== targetArtifactId || saved.id !== targetArtifactId) return false
+          baseVersionIdRef.current = saved.versionId
+          baseContentRef.current = saved.content
+          baseTitleRef.current = saved.title
+          setBaseVersionId(saved.versionId)
+          setBaseContent(saved.content)
+          setBaseTitle(saved.title)
+          setStaleConflict(false)
+          setLastValidPreviewDoc(saved)
+          if (saveGenerationRef.current !== saveGeneration) return false
+          rebase = false
+        }
         return false
-      }
-    } else if (currentDocRef.current?.type === 'composition') {
-      const check = parseCompositionSpec(nextContent)
-      if (!check.ok) {
+      } catch (err) {
+        if (currentDocRef.current?.id !== targetArtifactId) return false
+        const msg = err instanceof Error ? err.message : String(err)
+        if (msg.includes('changed') || msg.includes('更改') || msg.includes('reload')) setStaleConflict(true)
         setSaveState('error')
-        setSaveError(check.error)
+        setSaveError(msg)
         return false
+      } finally {
+        savingRef.current = false
+        savePromiseRef.current = null
       }
     }
-    if (nextContent === baseContentRef.current && nextTitle === baseTitleRef.current) {
-      setSaveState('saved')
-      setSaveError(null)
-      return true
-    }
-    if (savingRef.current) {
-      queuedSaveRef.current = true
-      return true
-    }
-    const targetBase = forceRebase
-      ? (currentDocRef.current?.versionId ?? baseVersionIdRef.current)
-      : baseVersionIdRef.current
-    if (!targetBase) return false
-
-    savingRef.current = true
-    setSaveState('saving')
-    setSaveError(null)
-    try {
-      const saved = await onSave(targetBase, nextContent, nextTitle)
-      baseVersionIdRef.current = saved.versionId
-      baseContentRef.current = saved.content
-      baseTitleRef.current = saved.title
-      setBaseVersionId(saved.versionId)
-      setBaseContent(saved.content)
-      setBaseTitle(saved.title)
-      setStaleConflict(false)
-      setLastValidPreviewDoc(saved)
-      setSaveState('saved')
-      savingRef.current = false
-      if (queuedSaveRef.current || draftContentRef.current !== saved.content || draftTitleRef.current.trim() !== saved.title) {
-        queuedSaveRef.current = false
-        void flushSave(false)
-      }
-      return true
-    } catch (err) {
-      savingRef.current = false
-      queuedSaveRef.current = false
-      const msg = err instanceof Error ? err.message : String(err)
-      if (msg.includes('changed') || msg.includes('更改') || msg.includes('reload')) {
-        setStaleConflict(true)
-      }
-      setSaveState('error')
-      setSaveError(msg)
-      return false
-    }
+    // Register before starting, including synchronous validation failures.
+    const promise = Promise.resolve().then(run)
+    savePromiseRef.current = promise
+    return promise
   }, [onSave, staleConflict])
 
   // Debounced 1.5s autosave after edits pause.
@@ -822,6 +829,43 @@ export function ArtifactPanel({
     }
     setPendingLeaveAction(() => action)
   }
+
+  useEffect(() => {
+    if (!draftDirty && !savingRef.current) return
+    const unregister = registerEditorLeaveGuard((proceed, cancel) => {
+      pendingLeaveCancelRef.current?.()
+      pendingLeaveCancelRef.current = cancel
+      setPendingLeaveAction(() => proceed)
+    })
+    const beforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault()
+      event.returnValue = ''
+    }
+    window.addEventListener('beforeunload', beforeUnload)
+    let disposed = false
+    let unlisten: (() => void) | undefined
+    let closeApproved = false
+    if (isTauriDesktop() && (window as Window & { __TAURI_INTERNALS__?: { metadata?: { currentWindow?: unknown } } }).__TAURI_INTERNALS__?.metadata?.currentWindow) {
+      const nativeWindow = getCurrentWindow()
+      void nativeWindow.onCloseRequested((event) => {
+        if (closeApproved) return
+        event.preventDefault()
+        setPendingLeaveAction(() => () => {
+          closeApproved = true
+          void nativeWindow.close().catch((error) => {
+            closeApproved = false
+            setSaveError(error instanceof Error ? error.message : String(error))
+          })
+        })
+      }).then((stop) => { if (disposed) stop(); else unlisten = stop }).catch(() => {})
+    }
+    return () => {
+      disposed = true
+      unregister()
+      unlisten?.()
+      window.removeEventListener('beforeunload', beforeUnload)
+    }
+  }, [draftDirty, saveState])
 
   const revert = async (targetVersionId: string) => {
     if (!current || revertingId || targetVersionId === current.versionId) return
@@ -938,9 +982,7 @@ export function ArtifactPanel({
       if (!onExportArtifact) {
         throw new Error('当前环境尚未接入导出服务')
       }
-      if (payload.mode === 'pdf' && !payload.previewDigest?.trim()) {
-        throw new Error('PDF 导出缺少有效的预览摘要，请先执行导出预检后再导出')
-      }
+      if (payload.mode === 'pdf' && !payload.previewDigest?.trim()) throw new Error('PDF 导出缺少有效的预览摘要，请先执行导出预检后再导出')
       let pngBase64: string | null = null
       let pngTilesBase64: string[] = []
       let pdfHtml: string | null = null
@@ -983,10 +1025,7 @@ export function ArtifactPanel({
           throw new Error('PNG 导出仅支持 SVG、图表、图片或 HTML 作品')
         }
       } else if (payload.mode === 'pdf') {
-        pdfHtml =
-          payload.pdfHtml && payload.pdfHtml.trim()
-            ? payload.pdfHtml
-            : await buildPdfHtmlForDoc(doc, payload.pageBreaks ?? [])
+        pdfHtml = payload.pdfHtml?.trim() ? payload.pdfHtml : await buildPdfHtmlForDoc(doc, payload.pageBreaks ?? [])
       }
       return onExportArtifact({
         conversationId: conversationId ?? doc.conversationId,
@@ -1086,10 +1125,7 @@ export function ArtifactPanel({
   }, [displayed])
 
   const handleExportSubmit = async (payload: ExportSubmitPayload) => {
-    if (!displayed) {
-      setExportError('当前环境尚未接入导出服务')
-      return
-    }
+    if (!displayed) { setExportError('当前环境尚未接入导出服务'); return }
     setExporting(true)
     setExportError(null)
     setExportResult(null)
@@ -1527,7 +1563,7 @@ export function ArtifactPanel({
                 size="sm"
                 value={sourceMode ? 'code' : 'preview'}
                 onChange={(next) => setSourceMode(next === 'code')}
-                options={VIEW_MODE_OPTIONS}
+                options={displayed.type === 'webapp' ? WEBAPP_VIEW_MODE_OPTIONS : VIEW_MODE_OPTIONS}
               />
 
               {canManualRetryPreview && recovery && (
@@ -1549,7 +1585,7 @@ export function ArtifactPanel({
                 </button>
               )}
 
-              {versions.length >= 2 && onCompareVersions && (
+              {displayed.type !== 'webapp' && versions.length >= 2 && onCompareVersions && (
                 <button
                   type="button"
                   onClick={openCompare}
@@ -1561,7 +1597,7 @@ export function ArtifactPanel({
                 </button>
               )}
 
-              {onExportArtifact && (
+              {displayed.type !== 'webapp' && onExportArtifact && (
                 <div ref={exportWrapRef} className="relative">
                   <button
                     ref={exportBtnRef}
@@ -1823,9 +1859,18 @@ export function ArtifactPanel({
             </>
           )}
 
+          {conversationId && (
+            <WebAppImportButton
+              conversationId={conversationId}
+              onImported={(doc) => requestLeave(() => handleSelectArtifact(doc))}
+              compact
+              className={iconBtnClass}
+            />
+          )}
+
           <button
             type="button"
-            onClick={() => requestLeave(onClose)}
+            onClick={() => requestLeave(() => { setPreviewClosed(true); onClose() })}
             aria-label="关闭画布"
             title="关闭画布"
             className={iconBtnClass}
@@ -2609,6 +2654,18 @@ export function ArtifactPanel({
         )}
         <div className="flex min-h-0 min-w-0 flex-1 flex-col xl:flex-row">
           <div className={cn('min-h-0 flex-1 overflow-hidden bg-surface select-text min-w-0', !showPrimaryPane && 'hidden')}>
+            {displayed?.type === 'webapp' ? (
+              <WebAppArtifactView
+                artifact={displayed}
+                filesMode={sourceMode}
+                onViewFiles={() => setSourceMode(true)}
+                onSelectArtifact={handleSelectArtifact}
+                readOnly={!current || current.id !== displayed.id || viewingHistorical}
+                previewActive={!previewClosed && !loading && showPrimaryPane && activeId === displayed.id
+                  && (recovery?.snapshot.panelOpen ?? true)
+                  && (!recovery?.snapshot.selectedVersionId || recovery.snapshot.selectedVersionId === displayed.versionId)}
+              />
+            ) : (
             <AnimatePresence mode="wait" initial={false}>
               {!sourceMode && previewDoc ? (
                 <motion.div
@@ -2744,6 +2801,7 @@ export function ArtifactPanel({
                 </motion.div>
               ) : null}
             </AnimatePresence>
+            )}
           </div>
           {splitTabs && secondaryArtifact && (
             <aside
@@ -2767,6 +2825,8 @@ export function ArtifactPanel({
                   <ArtifactRenderer
                     key={`split:${splitDoc.id}:${splitDoc.versionId}`}
                     artifact={splitDoc}
+                    previewActive={!previewClosed && showSecondaryPane && splitDoc.id === secondaryArtifact.id
+                      && splitDoc.versionId === secondaryArtifact.currentVersionId && (recovery?.snapshot.panelOpen ?? true)}
                     customArtifactType={secondaryCustomArtifactType}
                     onDocumentUpdated={(doc) => {
                       if (doc.id !== splitDoc.id) return
@@ -2811,28 +2871,50 @@ export function ArtifactPanel({
         confirmLabel="保存并离开"
         confirmVariant="primary"
         secondaryLabel="丢弃更改"
+        confirmDisabled={leaving}
         onConfirm={() => {
           const act = pendingLeaveAction
-          setPendingLeaveAction(null)
+          const attempt = ++leaveAttemptRef.current
+          setLeaving(true)
           void flushSave(false).then((ok) => {
-            if (ok && act) act()
+            if (attempt !== leaveAttemptRef.current) return
+            setLeaving(false)
+            if (ok && act) {
+              pendingLeaveCancelRef.current = null
+              setPendingLeaveAction(null)
+              act()
+            }
           })
         }}
         onSecondary={() => {
+          const attempt = ++leaveAttemptRef.current
+          saveGenerationRef.current += 1
+          setLeaving(true)
+          pendingLeaveCancelRef.current = null
+          if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current)
           const act = pendingLeaveAction
-          setPendingLeaveAction(null)
-          if (current) {
-            setDraftContent(current.content)
-            setDraftTitle(current.title)
-            setBaseContent(current.content)
-            setBaseTitle(current.title)
-            setBaseVersionId(current.versionId)
+          // An accepted write cannot be undone locally. Wait for it, discard
+          // only the remaining draft, and never queue a compensating old write.
+          void Promise.resolve(savePromiseRef.current).then(() => {
+            if (attempt !== leaveAttemptRef.current) return
+            draftContentRef.current = baseContentRef.current
+            draftTitleRef.current = baseTitleRef.current
+            setDraftContent(baseContentRef.current)
+            setDraftTitle(baseTitleRef.current)
             setSaveState('idle')
             setSaveError(null)
-          }
-          act?.()
+            setLeaving(false)
+            setPendingLeaveAction(null)
+            act?.()
+          })
         }}
-        onCancel={() => setPendingLeaveAction(null)}
+        onCancel={() => {
+          leaveAttemptRef.current += 1
+          setLeaving(false)
+          pendingLeaveCancelRef.current?.()
+          pendingLeaveCancelRef.current = null
+          setPendingLeaveAction(null)
+        }}
       />
 
       {displayed && current && (

@@ -1,5 +1,9 @@
 import type { ShortcutBinding } from './contract'
 
+export function normalizeShortcutChord(chord: string): string {
+  return chord.trim().toLowerCase().replace(/(^|\+)ctrl(?=\+)/g, '$1mod')
+}
+
 export function isTauriDesktop(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 }
@@ -64,7 +68,7 @@ export function installDesktopGuards(handlers: DesktopShortcutHandlers): () => v
       { id: 'settings.open', defaultChord: 'Mod+,', run: handlers.onToggleSettings },
     ]
     const matched = commands.find(
-      (cmd) => resolveChord(cmd.id, cmd.defaultChord).toLowerCase() === chord.toLowerCase(),
+      (cmd) => normalizeShortcutChord(resolveChord(cmd.id, cmd.defaultChord)) === normalizeShortcutChord(chord),
     )
     if (!matched) return
     e.preventDefault()

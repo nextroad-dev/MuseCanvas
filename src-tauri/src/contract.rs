@@ -28,6 +28,7 @@ pub enum ErrorKind {
 #[error("{kind:?}: {message}")]
 pub struct AppError {
     pub kind: ErrorKind,
+    #[serde(serialize_with = "crate::privacy::serialize_diagnostic")]
     pub message: String,
 }
 
@@ -37,7 +38,7 @@ impl AppError {
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
-            message: message.into(),
+            message: crate::privacy::redact_diagnostic(&message.into()),
         }
     }
     pub fn not_found(message: impl Into<String>) -> Self {
@@ -1097,6 +1098,8 @@ pub enum ArtifactType {
     Image,
     Sheet,
     Slides,
+    /// Imported immutable static website; file access uses the scoped webapp commands.
+    WebApp,
     /// Declarative custom artifact type rendered from `custom_artifact_types` (`custom:<typeKey>`).
     Custom(CustomTypeKey),
 }
@@ -1113,6 +1116,7 @@ impl ArtifactType {
             Self::Image => "image",
             Self::Sheet => "sheet",
             Self::Slides => "slides",
+            Self::WebApp => "webapp",
             Self::Custom(key) => key.as_str(),
         }
     }
@@ -1157,6 +1161,7 @@ impl FromStr for ArtifactType {
             "image" => Ok(Self::Image),
             "sheet" => Ok(Self::Sheet),
             "slides" => Ok(Self::Slides),
+            "webapp" => Ok(Self::WebApp),
             other => {
                 if let Some(key) = other.strip_prefix("custom:") {
                     let valid_key = !key.is_empty()
@@ -1271,6 +1276,40 @@ pub struct HtmlCaptureMetrics {
 pub struct ArtifactPreviewRegistration {
     pub id: String,
     pub url: String,
+}
+
+/// Imported frames must unload at this native registration's deadline. This is
+/// deliberately separate from the legacy HTML preview contract.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebAppPreviewRegistration {
+    pub id: String,
+    pub url: String,
+    /// Unix milliseconds; clients must never extend the lifetime themselves.
+    pub expires_at: i64,
+}
+
+/// A native-picked, frozen directory awaiting explicit user confirmation.
+/// No absolute host paths or reusable filesystem grants cross IPC.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebAppImportPreview {
+    pub import_id: String,
+    pub entry_point: String,
+    pub files: Vec<crate::webapp::WebAppFile>,
+    pub total_bytes: u64,
+    pub warnings: Vec<String>,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebAppFileContent {
+    pub path: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub text: Option<String>,
+    pub truncated: bool,
 }
 
 /// Optional reference to the artifact currently shown in the workspace so follow-up
@@ -4377,5 +4416,105 @@ mod tests {
         store.delete("p").unwrap();
         store.delete("p").unwrap();
         assert_eq!(store.get("p").unwrap(), None);
+    }
+
+    #[test]
+    fn error_constructors_conversions_and_json_error_mapping() {
+        let stub = AppError::not_implemented();
+        assert_eq!(stub.kind, ErrorKind::Internal);
+        assert_eq!(stub.message, "not implemented");
+
+        let parse_err = serde_json::from_str::<i32>("not-json").unwrap_err();
+        let mapped: AppError = parse_err.into();
+        assert_eq!(mapped.kind, ErrorKind::Internal);
+        assert!(!mapped.message.is_empty());
+    }
+
+    #[test]
+    fn serde_defaults_fill_optional_and_boolean_fields() {
+        // default_true for FetchProviderCreateInput and Conversation.
+        let fetch: FetchProviderCreateInput =
+            serde_json::from_value(json!({"kind": "tavily", "name": "p"})).unwrap();
+        assert!(fetch.add_to_pipeline);
+        assert!(!fetch.auth_optional);
+
+        let conversation: Conversation = serde_json::from_value(json!({
+            "id": "c", "title": "t", "systemPromptMode": "inherit",
+            "systemPromptOverride": null, "contextBudgetTokens": null,
+            "preferredModelId": null, "createdAt": 0, "updatedAt": 0
+        }))
+        .unwrap();
+        assert!(conversation.web_search_enabled);
+
+        let mention: MentionReference = serde_json::from_value(json!({
+            "kind": "file", "id": "f", "scope": "conversation", "excerptHash": "h"
+        }))
+        .unwrap();
+        assert!(mention.valid);
+
+        // default_unknown_capability_detail when vision is omitted.
+        let details: ModelCapabilityDetails = serde_json::from_value(json!({
+            "streaming": {"state": "unknown", "source": "unknown", "reason": ""},
+            "systemInstruction": {"state": "unknown", "source": "unknown", "reason": ""},
+            "toolCalling": {"state": "unknown", "source": "unknown", "reason": ""},
+            "temperature": {"state": "unknown", "source": "unknown", "reason": ""},
+            "thinking": {"state": "unknown", "source": "unknown", "reason": ""}
+        }))
+        .unwrap();
+        assert_eq!(details.vision.state, CapabilityState::Unknown);
+        assert_eq!(details.vision.source, CapabilitySource::Unknown);
+        assert_eq!(details.vision.reason, "尚未验证视觉输入能力");
+
+        // default_project_icon when icon is omitted.
+        let project: Project = serde_json::from_value(json!({
+            "id": "p", "name": "P", "description": "", "archived": false,
+            "currentInstructionRevisionId": null, "currentInstructionRevision": null,
+            "createdAt": 0, "updatedAt": 0
+        }))
+        .unwrap();
+        assert_eq!(project.icon, "folder");
+
+        // default_step_revision when revision is omitted.
+        let step: TaskProgressStep = serde_json::from_value(json!({
+            "id": "s", "seq": 1, "title": "Step", "status": "pending", "updatedAt": 0
+        }))
+        .unwrap();
+        assert_eq!(step.revision, 1);
+
+        // default_true_bool when active is omitted.
+        let custom: CustomArtifactTypeDefinition = serde_json::from_value(json!({
+            "typeKey": "board", "schemaVersion": 1, "renderer": {},
+            "exportModes": []
+        }))
+        .unwrap();
+        assert!(custom.active);
+    }
+
+    #[test]
+    fn custom_type_key_and_artifact_type_helpers() {
+        assert!(CustomTypeKey::new("").is_none());
+        assert!(CustomTypeKey::new(&"k".repeat(64)).is_none());
+        let key = CustomTypeKey::new("custom:board").unwrap();
+        assert_eq!(key.as_str(), "custom:board");
+        assert_eq!(key.to_string(), "custom:board");
+
+        let artifact: ArtifactType = "custom:board".parse().unwrap();
+        assert_eq!(artifact.custom_type_key(), Some("board"));
+        assert_eq!(artifact.as_str(), "custom:board");
+        assert_eq!(ArtifactType::Markdown.custom_type_key(), None);
+        assert!("custom:Unknown".parse::<ArtifactType>().is_err());
+        assert!("bogus".parse::<ArtifactType>().is_err());
+    }
+
+    #[test]
+    fn poisoned_in_memory_credential_store_reports_internal_errors() {
+        let store = InMemoryCredentialStore::new();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = store.map.lock().unwrap();
+            panic!("poison credential map");
+        }));
+        assert_eq!(store.set("p", "s").unwrap_err().kind, ErrorKind::Internal);
+        assert_eq!(store.get("p").unwrap_err().kind, ErrorKind::Internal);
+        assert_eq!(store.delete("p").unwrap_err().kind, ErrorKind::Internal);
     }
 }

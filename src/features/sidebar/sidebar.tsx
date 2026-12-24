@@ -61,7 +61,6 @@ export type SidebarView = 'chat' | 'search' | 'library' | 'projects' | 'archived
 
 interface SidebarProps {
   collapsed: boolean
-  onToggleCollapse: () => void
   activeView?: SidebarView
   onChangeView?: (view: SidebarView) => void
   onNewConversation?: () => void
@@ -329,6 +328,26 @@ export function Sidebar({
       ? ids.filter((id) => id !== conversationId)
       : [...ids, conversationId])
     setBatchStatus(null)
+  }, [])
+
+  const selectRow = useCallback((conversationId: string) => {
+    onChangeView?.('chat')
+    selectConversation(conversationId)
+  }, [onChangeView])
+
+  const beginRowEdit = useCallback((conversationId: string) => {
+    setEditingId(conversationId)
+  }, [])
+
+  const finishRowEdit = useCallback((conversation: Conversation, title: string | null) => {
+    setEditingId(null)
+    if (title !== null && title.trim() && title.trim() !== conversation.title) {
+      void renameConversation(conversation.id, title)
+    }
+  }, [])
+
+  const toggleRowMenu = useCallback((conversation: Conversation, anchor: DOMRect) => {
+    setMenuFor((cur) => (cur?.conversation.id === conversation.id ? null : { conversation, anchor }))
   }, [])
 
   useEffect(() => {
@@ -675,18 +694,10 @@ export function Sidebar({
                 editing={editingId === c.id}
                 menuOpen={menuFor?.conversation.id === c.id}
                 onRowRef={setRowRef}
-                onSelect={() => {
-                  onChangeView?.('chat')
-                  selectConversation(c.id)
-                }}
-                onEdit={() => setEditingId(c.id)}
-                onEditDone={(title) => {
-                  setEditingId(null)
-                  if (title !== null && title.trim() && title.trim() !== c.title) void renameConversation(c.id, title)
-                }}
-                onOpenMenu={(anchor) =>
-                  setMenuFor((cur) => (cur?.conversation.id === c.id ? null : { conversation: c, anchor }))
-                }
+                onSelect={selectRow}
+                onEdit={beginRowEdit}
+                onEditDone={finishRowEdit}
+                onOpenMenu={toggleRowMenu}
               />
             ))}
           </ul>
@@ -710,18 +721,10 @@ export function Sidebar({
                       selection={batchMode ? { checked: selectedBatchIds.includes(c.id), disabled: batchBusy } : undefined}
                       onToggleSelection={toggleBatchSelection}
                       onRowRef={setRowRef}
-                      onSelect={() => {
-                        onChangeView?.('chat')
-                        selectConversation(c.id)
-                      }}
-                      onEdit={() => setEditingId(c.id)}
-                      onEditDone={(title) => {
-                        setEditingId(null)
-                        if (title !== null && title.trim() && title.trim() !== c.title) void renameConversation(c.id, title)
-                      }}
-                      onOpenMenu={(anchor) =>
-                        setMenuFor((cur) => (cur?.conversation.id === c.id ? null : { conversation: c, anchor }))
-                      }
+                      onSelect={selectRow}
+                      onEdit={beginRowEdit}
+                      onEditDone={finishRowEdit}
+                      onOpenMenu={toggleRowMenu}
                     />
                   ))}
                 </ul>
@@ -1136,10 +1139,10 @@ interface RowProps {
   selection?: { checked: boolean; disabled: boolean }
   onToggleSelection?: (conversationId: string) => void
   onRowRef: (id: string, el: HTMLLIElement | null) => void
-  onSelect: () => void
-  onEdit: () => void
-  onEditDone: (title: string | null) => void
-  onOpenMenu: (anchor: DOMRect) => void
+  onSelect: (conversationId: string) => void
+  onEdit: (conversationId: string) => void
+  onEditDone: (conversation: Conversation, title: string | null) => void
+  onOpenMenu: (conversation: Conversation, anchor: DOMRect) => void
 }
 
 function ConversationRow({
@@ -1202,12 +1205,12 @@ function ConversationRow({
           <span className="truncate">{c.title}</span>
         </label>
       ) : editing && !collapsed ? (
-        <RenameInput initial={c.title} onDone={onEditDone} />
+        <RenameInput initial={c.title} onDone={(title) => onEditDone(c, title)} />
       ) : (
         <button
           type="button"
-          onClick={onSelect}
-          onDoubleClick={() => !collapsed && onEdit()}
+          onClick={() => onSelect(c.id)}
+          onDoubleClick={() => !collapsed && onEdit(c.id)}
           title={titleHint}
           aria-current={active ? 'page' : undefined}
           className={cn(
@@ -1250,7 +1253,7 @@ function ConversationRow({
             title="更多操作"
             onClick={(e) => {
               e.stopPropagation()
-              onOpenMenu(e.currentTarget.getBoundingClientRect())
+              onOpenMenu(c, e.currentTarget.getBoundingClientRect())
             }}
             className={rowAction}
           >

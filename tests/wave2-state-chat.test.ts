@@ -517,17 +517,18 @@ describe('store streaming, events, and tool approvals', () => {
     })
     expect(msg()?.toolCalls.find((c) => c.callId === 'done-1')?.status).toBe('completed')
 
-    // Error status stays; done finalizes another preparing call and hits the toolCalls-only branch.
+    // A late done marks the message done while finalizing the remaining preparing call.
     emit(toolStatusEvent({ callId: 'prep-2', status: 'preparing', summary: '准备2' }))
     emit({ type: 'done' })
-    expect(msg()?.status).toBe('error')
+    expect(msg()?.status).toBe('done')
     expect(msg()?.toolCalls.find((c) => c.callId === 'prep-2')).toMatchObject({
       status: 'cancelled',
       summary: '未继续执行该工具',
     })
-    // Another done with error status and no preparing tool calls returns {}.
+    // Another done with no preparing tool calls keeps the terminal status stable.
     emit({ type: 'done' })
-    expect(msg()?.status).toBe('error')
+    expect(msg()?.status).toBe('done')
+    expect(msg()?.toolCalls.find((c) => c.callId === 'prep-2')?.status).toBe('cancelled')
   })
 
   it('handles cancelled done with preparing calls and error without tool calls', async () => {

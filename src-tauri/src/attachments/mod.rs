@@ -67,18 +67,25 @@ mod a13 {
         let dir = std::env::temp_dir().join(format!("mc-a13-cap-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&dir).unwrap();
         let conn = crate::repo::test_conn();
+        // Supply a real PNG frame so the shared staging/annotation pipeline is testable on
+        // platforms without a native desktop capture implementation (e.g. Linux CI).
+        let pixels = [200u8, 100, 50, 255].repeat(4);
+        let frame_png = capture::encode_rgba_png(2, 2, &pixels).unwrap();
+        let frame_b64 =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &frame_png);
+        let region = crate::contract::CaptureRegion { x: 0, y: 0, width: 2, height: 2, display_id: None };
         let staged_cancel = capture::stage_capture_region(
             &dir,
-            &crate::contract::CaptureRegion { x: 0, y: 0, width: 32, height: 32, display_id: None },
-            None,
+            &region,
+            Some(&frame_b64),
         ).unwrap();
         assert!(capture::cancel_temp_capture(&dir, &staged_cancel.temp_id).unwrap());
         assert!(!capture::cancel_temp_capture(&dir, &staged_cancel.temp_id).unwrap());
 
         let staged_ok = capture::stage_capture_region(
             &dir,
-            &crate::contract::CaptureRegion { x: 0, y: 0, width: 32, height: 32, display_id: None },
-            None,
+            &region,
+            Some(&frame_b64),
         ).unwrap();
         let committed = capture::commit_annotated_capture(
             &conn,
@@ -86,7 +93,7 @@ mod a13 {
             &crate::contract::ScreenCaptureAnnotation {
                 temp_id: staged_ok.temp_id.clone(),
                 strokes: Vec::new(),
-                redactions: vec![crate::contract::CaptureRedaction { x: 0, y: 0, width: 16, height: 16 }],
+                redactions: vec![crate::contract::CaptureRedaction { x: 0, y: 0, width: 1, height: 1 }],
             },
             None,
         ).unwrap();

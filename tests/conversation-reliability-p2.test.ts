@@ -100,14 +100,14 @@ describe('Phase 2: batched citation sources IPC & error resilience (US4-US5)', (
     store.__setStoreApiForTest(null)
   })
 
-  it('US4.1: batches 200 cited messages into 2 IPC calls (max 100 per call), 10 into 1, 0 into 0, and 1000 into 10', async () => {
+  it('US4.1: batches only retained cited messages in groups of at most 100, including oversized legacy responses', async () => {
     const store = await import('@/state/store')
     const cases = [
       { count: 0, expectedCalls: 0 },
       { count: 10, expectedCalls: 1 },
       { count: 100, expectedCalls: 1 },
       { count: 200, expectedCalls: 2 },
-      { count: 1000, expectedCalls: 10 },
+      { count: 1000, expectedCalls: 3 },
     ]
 
     for (const tc of cases) {
@@ -141,7 +141,10 @@ describe('Phase 2: batched citation sources IPC & error resilience (US4-US5)', (
         expect(b.length).toBeLessThanOrEqual(store.SOURCES_BATCH_SIZE)
       }
       if (tc.count > 0) {
-        expect(store.getState().messageSources[`${cid}-m-0`]?.[0]?.localLabel).toBe('A1')
+        const retained = store.getState().messages[cid] ?? []
+        expect(retained.length).toBeLessThanOrEqual(240)
+        expect(store.getState().messageSources[retained[0]!.id]?.[0]?.localLabel).toBe('A1')
+        if (tc.count > 240) expect(store.getState().messageSources[cid + '-m-0']).toBeUndefined()
         expect(store.getState().messageSources[`${cid}-m-${tc.count - 1}`]?.[0]?.localLabel).toBe('A1')
       }
     }

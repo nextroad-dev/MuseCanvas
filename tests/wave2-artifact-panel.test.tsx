@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it, mock } from 'bun:test'
+import { afterEach, describe, expect, it, mock, spyOn } from 'bun:test'
+import { Window as TauriWindow } from '@tauri-apps/api/window'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { ArtifactPanel, type ArtifactPanelProps, type PreviewRecoveryBinding } from '@/features/artifact/artifact-panel'
@@ -14,6 +15,7 @@ import type {
   SourceBindingView,
 } from '@/lib/contract'
 import type { PreviewRecoverySnapshot } from '@/features/artifact/preview-recovery'
+import { requestEditorLeave } from '@/lib/editor-leave-guard'
 
 function makeDoc(overrides: Partial<ArtifactDocument> = {}): ArtifactDocument {
   return {
@@ -612,6 +614,178 @@ describe('ArtifactPanel source editing, saving and conflict flows', () => {
     view.unmount()
   })
 
+  it('waits for the active write and every queued edit before save-and-leave closes', async () => {
+    const writes: Array<{ resolve: (doc: ArtifactDocument) => void; content: string; title: string }> = []
+    const onSave = mock((_base: string, content: string, title: string) => new Promise<ArtifactDocument>((resolve) => {
+      writes.push({ resolve, content, title })
+    }))
+    const onClose = mock(() => {})
+    const view = render(<ArtifactPanel {...makeProps({ onSave, onClose })} />)
+    fireEvent.click(screen.getByRole('radio', { name: '代码' }))
+    fireEvent.change(await screen.findByLabelText('作品源码'), { target: { value: 'first edit' } })
+    fireEvent.keyDown(window, { key: 's', ctrlKey: true })
+    await waitFor(() => expect(writes).toHaveLength(1))
+    fireEvent.change(screen.getByLabelText('作品源码'), { target: { value: 'second edit' } })
+    fireEvent.click(screen.getByRole('button', { name: '关闭画布' }))
+    fireEvent.click(screen.getByRole('button', { name: '保存并离开' }))
+    await act(async () => { await Promise.resolve() })
+    expect(onClose).not.toHaveBeenCalled()
+    await act(async () => writes[0].resolve(makeDoc({ versionId: 'v-3', content: writes[0].content })))
+    await waitFor(() => expect(writes).toHaveLength(2))
+    expect(onClose).not.toHaveBeenCalled()
+    expect(onSave.mock.calls[1]?.[0]).toBe('v-3')
+    await act(async () => writes[1].resolve(makeDoc({ versionId: 'v-4', content: writes[1].content })))
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1))
+    view.unmount()
+  })
+
+  it('cancels discard-and-leave while an accepted write is pending without resetting later edits', async () => {
+    let resolve!: (doc: ArtifactDocument) => void
+    const onSave = mock(() => new Promise<ArtifactDocument>((done) => { resolve = done }))
+    const onClose = mock(() => {})
+    const view = render(<ArtifactPanel {...makeProps({ onSave, onClose })} />)
+    fireEvent.click(screen.getByRole('radio', { name: '代码' }))
+    fireEvent.change(await screen.findByLabelText('作品源码'), { target: { value: 'accepted write' } })
+    fireEvent.keyDown(window, { key: 's', ctrlKey: true })
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1))
+    fireEvent.change(screen.getByLabelText('作品源码'), { target: { value: 'keep this newer draft' } })
+    fireEvent.click(screen.getByRole('button', { name: '关闭画布' }))
+    fireEvent.click(screen.getByRole('button', { name: '丢弃更改' }))
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await act(async () => resolve(makeDoc({ versionId: 'v-3', content: 'accepted write' })))
+    expect(onClose).not.toHaveBeenCalled()
+    expect((screen.getByLabelText('作品源码') as HTMLTextAreaElement).value).toBe('keep this newer draft')
+    expect(onSave).toHaveBeenCalledTimes(1)
+    view.unmount()
+  })
+
+  it('guards external navigation and browser unload, keeps drafts on failure, and permits cancel or discard', async () => {
+    const onSave = mock(async () => { throw new Error('disk unavailable') })
+    const leave = mock(() => {})
+    const view = render(<ArtifactPanel {...makeProps({ onSave })} />)
+    fireEvent.click(screen.getByRole('radio', { name: '代码' }))
+    fireEvent.change(await screen.findByLabelText('作品源码'), { target: { value: 'keep this draft' } })
+    const unload = new Event('beforeunload', { cancelable: true })
+    window.dispatchEvent(unload)
+    expect(unload.defaultPrevented).toBe(true)
+    let navigation!: Promise<void | undefined>
+    act(() => { navigation = requestEditorLeave(leave) })
+    expect(leave).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: '保存并离开' }))
+    await waitFor(() => expect(screen.getByText('disk unavailable')).toBeTruthy())
+    expect(leave).not.toHaveBeenCalled()
+    expect((screen.getByLabelText('作品源码') as HTMLTextAreaElement).value).toBe('keep this draft')
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+    await navigation
+    expect(leave).not.toHaveBeenCalled()
+    act(() => { navigation = requestEditorLeave(leave) })
+    fireEvent.click(screen.getByRole('button', { name: '丢弃更改' }))
+    await act(async () => { await navigation })
+    expect(leave).toHaveBeenCalledTimes(1)
+    view.unmount()
+    const cleanUnload = new Event('beforeunload', { cancelable: true })
+    window.dispatchEvent(cleanUnload)
+    expect(cleanUnload.defaultPrevented).toBe(false)
+  })
+
+  it('blocks a native close until the dirty draft is saved and accepts the approved close event', async () => {
+    Object.defineProperty(window, '__TAURI_INTERNALS__', {
+      value: { metadata: { currentWindow: { label: 'main' } } }, configurable: true,
+    })
+    type CloseHandler = Parameters<TauriWindow['onCloseRequested']>[0]
+    let handler!: CloseHandler
+    const stop = mock(() => {})
+    const listen = spyOn(TauriWindow.prototype, 'onCloseRequested').mockImplementation(async (callback) => {
+      handler = callback
+      return stop
+    })
+    const approvedPrevent = mock(() => {})
+    const close = spyOn(TauriWindow.prototype, 'close').mockImplementation(async () => {
+      await handler({ preventDefault: approvedPrevent } as Parameters<CloseHandler>[0])
+    })
+    try {
+      const onSave = mock(async (_base: string, content: string, title: string) => makeDoc({ versionId: 'v-3', content, title }))
+      const view = render(<ArtifactPanel {...makeProps({ onSave })} />)
+      fireEvent.click(screen.getByRole('radio', { name: '代码' }))
+      fireEvent.change(await screen.findByLabelText('作品源码'), { target: { value: 'native draft' } })
+      await waitFor(() => expect(handler).toBeDefined())
+      const prevent = mock(() => {})
+      await act(async () => handler({ preventDefault: prevent } as Parameters<CloseHandler>[0]))
+      expect(prevent).toHaveBeenCalledTimes(1)
+      expect(close).not.toHaveBeenCalled()
+      fireEvent.click(screen.getByRole('button', { name: '保存并离开' }))
+      await waitFor(() => expect(close).toHaveBeenCalledTimes(1))
+      expect(onSave).toHaveBeenCalledWith('v-2', 'native draft', '文档')
+      expect(approvedPrevent).not.toHaveBeenCalled()
+      view.unmount()
+      expect(stop).toHaveBeenCalled()
+    } finally { listen.mockRestore(); close.mockRestore() }
+  })
+
+  it('surfaces native close failures and cleans up a close listener that registers after unmount', async () => {
+    Object.defineProperty(window, '__TAURI_INTERNALS__', {
+      value: { metadata: { currentWindow: { label: 'main' } } }, configurable: true,
+    })
+    type CloseHandler = Parameters<TauriWindow['onCloseRequested']>[0]
+    let handler!: CloseHandler
+    let finishListen!: (stop: () => void) => void
+    let deferListen = false
+    let rejectListen = false
+    const stop = mock(() => {})
+    const listen = spyOn(TauriWindow.prototype, 'onCloseRequested').mockImplementation((callback) => {
+      handler = callback
+      if (rejectListen) return Promise.reject(new Error('window listener unavailable'))
+      return deferListen ? new Promise((resolve) => { finishListen = resolve }) : Promise.resolve(stop)
+    })
+    const close = spyOn(TauriWindow.prototype, 'close').mockRejectedValue(new Error('window close failed'))
+    try {
+      const view = render(<ArtifactPanel {...makeProps()} />)
+      fireEvent.click(screen.getByRole('radio', { name: '代码' }))
+      fireEvent.change(await screen.findByLabelText('作品源码'), { target: { value: 'native draft' } })
+      await waitFor(() => expect(handler).toBeDefined())
+      await act(async () => handler({ preventDefault() {} } as Parameters<CloseHandler>[0]))
+      fireEvent.click(screen.getByRole('button', { name: '保存并离开' }))
+      await waitFor(() => expect(screen.getByText('window close failed')).toBeTruthy())
+      view.unmount()
+      deferListen = true
+      const late = render(<ArtifactPanel {...makeProps()} />)
+      fireEvent.click(screen.getByRole('radio', { name: '代码' }))
+      fireEvent.change(await screen.findByLabelText('作品源码'), { target: { value: 'late draft' } })
+      await waitFor(() => expect(finishListen).toBeDefined())
+      late.unmount()
+      const lateStop = mock(() => {})
+      await act(async () => finishListen(lateStop))
+      expect(lateStop).toHaveBeenCalledTimes(1)
+      rejectListen = true
+      const unavailable = render(<ArtifactPanel {...makeProps()} />)
+      fireEvent.click(screen.getByRole('radio', { name: '代码' }))
+      fireEvent.change(await screen.findByLabelText('作品源码'), { target: { value: 'guarded draft' } })
+      await act(async () => { await Promise.resolve() })
+      const unload = new Event('beforeunload', { cancelable: true })
+      window.dispatchEvent(unload)
+      expect(unload.defaultPrevented).toBe(true)
+      expect((screen.getByLabelText('作品源码') as HTMLTextAreaElement).value).toBe('guarded draft')
+      unavailable.unmount()
+    } finally { listen.mockRestore(); close.mockRestore() }
+  })
+
+  it('does not leave after a save completes while a historical version is being viewed', async () => {
+    let resolve!: (doc: ArtifactDocument) => void
+    const onSave = mock(() => new Promise<ArtifactDocument>((done) => { resolve = done }))
+    const props = makeProps({ onSave })
+    const view = render(<ArtifactPanel {...props} />)
+    fireEvent.click(screen.getByRole('radio', { name: '代码' }))
+    fireEvent.change(await screen.findByLabelText('作品源码'), { target: { value: 'accepted draft' } })
+    fireEvent.keyDown(window, { key: 's', ctrlKey: true })
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1))
+    view.rerender(<ArtifactPanel {...props} displayed={makeDoc({ versionId: 'v-1', content: 'history' })} />)
+    await act(async () => resolve(makeDoc({ versionId: 'v-3', content: 'accepted draft' })))
+    expect(onSave).toHaveBeenCalledTimes(1)
+    expect((screen.getByLabelText('作品源码') as HTMLTextAreaElement).readOnly).toBe(true)
+    expect(props.onClose).not.toHaveBeenCalled()
+    view.unmount()
+  })
+
   it('handles save errors, stale conflict banner, save draft force rebase, load latest and no-op save', async () => {
     const user = userEvent.setup()
     let fail = true
@@ -872,6 +1046,23 @@ function exportResult(mode: ArtifactExportResult['mode'], path = 'C:/out/file'):
   }
 }
 
+function previewResult(args: Record<string, unknown> | undefined) {
+  const mode = String(args?.mode ?? 'raw')
+  const pageBreaks = [...new Set(((args?.pageBreaks as number[] | null) ?? []).filter((n) => n > 0))].sort((a, b) => a - b)
+  return {
+    artifactId: String(args?.artifactId ?? 'art-1'),
+    versionId: String(args?.versionId ?? 'v-2'),
+    mode,
+    pageBreaks,
+    pageCount: pageBreaks.length + 1,
+    manifest: [],
+    digest: `preview-${mode}-digest`,
+    hasInlineScripts: false,
+    missingImages: [],
+    externalLinks: [],
+  }
+}
+
 function interceptTimeouts(targetMs: number[]) {
   const original = window.setTimeout
   const callbacks: Array<{ ms: number; fn: () => void }> = []
@@ -1114,6 +1305,9 @@ describe('ArtifactPanel export menu, quick export, copy and dialog submission', 
       if (cmd === 'component_history') {
         return Promise.resolve([{ question: '组件问题', answer: '组件回答', versionId: 'v-2' }])
       }
+      if (cmd === 'artifact_export_preview') {
+        return Promise.resolve(previewResult(args))
+      }
       return Promise.resolve(undefined)
     })
     const validComposition = JSON.stringify({
@@ -1169,6 +1363,8 @@ describe('ArtifactPanel export menu, quick export, copy and dialog submission', 
     await waitFor(() => expect(onExport).toHaveBeenCalledTimes(1))
     const payload = onExport.mock.calls[0][0]
     expect(payload.mode).toBe('pdf')
+    expect(payload.previewDigest).toBe('preview-pdf-digest')
+    expect(payload.previewPageBreaks).toEqual([])
     expect(payload.pdfHtml).toContain('组件问题')
     expect(payload.pdfHtml).toContain('组件回答')
     expect(payload.pdfHtml).toContain('来源标题')
@@ -1177,8 +1373,9 @@ describe('ArtifactPanel export menu, quick export, copy and dialog submission', 
     view.unmount()
 
     // chat history rejection is swallowed
-    installTauriInvoke((cmd) => {
+    installTauriInvoke((cmd, args) => {
       if (cmd === 'component_history') return Promise.reject(new Error('history fail'))
+      if (cmd === 'artifact_export_preview') return Promise.resolve(previewResult(args))
       return Promise.resolve(undefined)
     })
     const onExport2 = mock(async (input: ArtifactExportInput) => exportResult(input.mode))
@@ -1246,6 +1443,9 @@ describe('ArtifactPanel export menu, quick export, copy and dialog submission', 
 
   it('opens export dialog when quick export is unavailable or draft is dirty, and submits with success/error states', async () => {
     const user = userEvent.setup()
+    installTauriInvoke((cmd, args) =>
+      cmd === 'artifact_export_preview' ? Promise.resolve(previewResult(args)) : Promise.resolve(undefined),
+    )
     const timers = interceptTimeouts([5000])
     try {
       // dirty draft marks raw mode and opens dialog
@@ -1268,7 +1468,11 @@ describe('ArtifactPanel export menu, quick export, copy and dialog submission', 
       const dialog = await screen.findByRole('dialog', { name: '导出作品' })
       expect(dialog.textContent).toContain('当前编辑区有尚未保存的更改')
       await user.click(within(dialog).getByRole('button', { name: /导出已保存版本/ }))
+      await within(dialog).findByText(/导出预检/)
       await user.type(within(dialog).getByLabelText('保存位置'), 'C:/out/submit.md')
+      await waitFor(() =>
+        expect((within(dialog).getByRole('button', { name: /确认导出/ }) as HTMLButtonElement).disabled).toBe(false),
+      )
       await user.click(within(dialog).getByRole('button', { name: /确认导出/ }))
       await waitFor(() => expect(onExport).toHaveBeenCalledTimes(1))
       expect(onExport.mock.calls[0][0]).toMatchObject({
@@ -1276,6 +1480,8 @@ describe('ArtifactPanel export menu, quick export, copy and dialog submission', 
         targetPath: 'C:/out/submit.md',
         acknowledgeRawUntrusted: false,
         sourcesFormat: 'none',
+        previewDigest: 'preview-raw-digest',
+        previewPageBreaks: [],
       })
       await within(dialog).findByText('导出完成')
       // dialog close handler
@@ -1296,7 +1502,11 @@ describe('ArtifactPanel export menu, quick export, copy and dialog submission', 
       await user.click(screen.getByRole('button', { name: '导出作品' }))
       await user.click(screen.getByRole('menuitem', { name: /导出 Markdown/ }))
       const dialog2 = await screen.findByRole('dialog', { name: '导出作品' })
+      await within(dialog2).findByText(/导出预检/)
       await user.type(within(dialog2).getByLabelText('保存位置'), 'C:/a.md')
+      await waitFor(() =>
+        expect((within(dialog2).getByRole('button', { name: /确认导出/ }) as HTMLButtonElement).disabled).toBe(false),
+      )
       await user.click(within(dialog2).getByRole('button', { name: /确认导出/ }))
       await waitFor(() => expect(onExport2).toHaveBeenCalledTimes(1))
       view2.unmount()
@@ -1320,10 +1530,17 @@ describe('ArtifactPanel export menu, quick export, copy and dialog submission', 
       await user.click(screen.getByRole('button', { name: '导出作品' }))
       await user.click(screen.getByRole('menuitem', { name: '更多导出选项…' }))
       const dialog3 = await screen.findByRole('dialog', { name: '导出作品' })
+      await within(dialog3).findByText(/导出预检/)
       await user.type(within(dialog3).getByLabelText('保存位置'), 'C:/err.md')
+      await waitFor(() =>
+        expect((within(dialog3).getByRole('button', { name: /确认导出/ }) as HTMLButtonElement).disabled).toBe(false),
+      )
       await user.click(within(dialog3).getByRole('button', { name: /确认导出/ }))
       await waitFor(() => expect(within(dialog3).getByRole('alert').textContent).toContain('导出写盘失败'))
       fail = false
+      await waitFor(() =>
+        expect((within(dialog3).getByRole('button', { name: /确认导出/ }) as HTMLButtonElement).disabled).toBe(false),
+      )
       await user.click(within(dialog3).getByRole('button', { name: /确认导出/ }))
       await waitFor(() => expect(within(dialog3).getByRole('alert').textContent).toContain('non-error-export'))
       // dialog closes via close handler
@@ -1344,17 +1561,20 @@ describe('ArtifactPanel export menu, quick export, copy and dialog submission', 
       await user.click(screen.getByRole('button', { name: '导出作品' }))
       await user.click(screen.getByRole('menuitem', { name: '更多导出选项…' }))
       const dialog4 = await screen.findByRole('dialog', { name: '导出作品' })
+      await within(dialog4).findByText(/导出预检/)
       await user.type(within(dialog4).getByLabelText('保存位置'), 'C:/gone.md')
       view4.rerender(
         <ArtifactPanel
           {...makeProps({
-            current: null,
-            displayed: null,
-            activeId: 'art-1',
-            onExportArtifact: mock(async (input: ArtifactExportInput) => exportResult(input.mode)),
+            current: mdDoc,
+            displayed: mdDoc,
             onPickSavePath: mock(async () => ({ path: 'C:/x', overwriteConfirmed: false })),
           })}
         />,
+      )
+      await within(dialog4).findByText(/导出预检/)
+      await waitFor(() =>
+        expect((within(dialog4).getByRole('button', { name: /确认导出/ }) as HTMLButtonElement).disabled).toBe(false),
       )
       await user.click(within(dialog4).getByRole('button', { name: /确认导出/ }))
       await waitFor(() => expect(within(dialog4).getByRole('alert').textContent).toContain('当前环境尚未接入导出服务'))
@@ -1817,8 +2037,11 @@ describe('ArtifactPanel defensive export and save branches', () => {
     view.unmount()
   })
 
-  it('reports missing export service, png on non-svg/chart and pdf on non-composition via dialog payloads', async () => {
+  it('reports missing export service and rejects unsupported PNG/PDF artifact types via dialog', async () => {
     const user = userEvent.setup()
+    installTauriInvoke((cmd, args) =>
+      cmd === 'artifact_export_preview' ? Promise.resolve(previewResult(args)) : Promise.resolve(undefined),
+    )
     // missing onExportArtifact after dialog opened
     const mdDoc = makeDoc({ type: 'markdown', content: '# x' })
     const exportProps = {
@@ -1838,6 +2061,7 @@ describe('ArtifactPanel defensive export and save branches', () => {
     await user.click(screen.getByRole('button', { name: '导出作品' }))
     await user.click(screen.getByRole('menuitem', { name: '更多导出选项…' }))
     const dialog = await screen.findByRole('dialog', { name: '导出作品' })
+    await within(dialog).findByText(/导出预检/)
     await user.type(within(dialog).getByLabelText('保存位置'), 'C:/missing.md')
     view.rerender(
       <ArtifactPanel
@@ -1847,6 +2071,10 @@ describe('ArtifactPanel defensive export and save branches', () => {
           onPickSavePath: exportProps.onPickSavePath,
         })}
       />,
+    )
+    await within(dialog).findByText(/导出预检/)
+    await waitFor(() =>
+      expect((within(dialog).getByRole('button', { name: /确认导出/ }) as HTMLButtonElement).disabled).toBe(false),
     )
     await user.click(within(dialog).getByRole('button', { name: /确认导出/ }))
     await waitFor(() => expect(within(dialog).getByRole('alert').textContent).toContain('当前环境尚未接入导出服务'))
@@ -1869,11 +2097,17 @@ describe('ArtifactPanel defensive export and save branches', () => {
     await user.click(screen.getByRole('menuitem', { name: '更多导出选项…' }))
     const dialog2 = await screen.findByRole('dialog', { name: '导出作品' })
     await user.click(within(dialog2).getByRole('radio', { name: /PNG 图片/ }))
+    await waitFor(() =>
+      expect(dialog2.querySelector('[data-export-digest="preview-png-digest"]')).not.toBeNull(),
+    )
     await user.type(within(dialog2).getByLabelText('保存位置'), 'C:/bad.png')
+    await waitFor(() =>
+      expect((within(dialog2).getByRole('button', { name: /确认导出/ }) as HTMLButtonElement).disabled).toBe(false),
+    )
     ;(svgDoc as { type: string }).type = 'markdown'
     await user.click(within(dialog2).getByRole('button', { name: /确认导出/ }))
     await waitFor(() =>
-      expect(within(dialog2).getByRole('alert').textContent).toContain('PNG 导出仅支持独立的 SVG 或图表作品'),
+      expect(within(dialog2).getByRole('alert').textContent).toContain('PNG 导出仅支持 SVG、图表、图片或 HTML 作品'),
     )
     view2.unmount()
 
@@ -1897,12 +2131,20 @@ describe('ArtifactPanel defensive export and save branches', () => {
     await user.click(screen.getByRole('button', { name: '导出作品' }))
     await user.click(screen.getByRole('menuitem', { name: '更多导出选项…' }))
     const dialog3 = await screen.findByRole('dialog', { name: '导出作品' })
-    await user.type(within(dialog3).getByLabelText('保存位置'), 'C:/bad.pdf')
-    ;(compDoc as { type: string }).type = 'markdown'
-    await user.click(within(dialog3).getByRole('button', { name: /确认导出/ }))
     await waitFor(() =>
-      expect(within(dialog3).getByRole('alert').textContent).toContain('PDF 导出仅适用于组合页面作品'),
+      expect(dialog3.querySelector('[data-export-digest="preview-pdf-digest"]')).not.toBeNull(),
     )
+    await user.type(within(dialog3).getByLabelText('保存位置'), 'C:/bad.pdf')
+    // Changing the artifact to an unsupported PDF type invalidates the preview on the next preflight.
+    ;(compDoc as { type: string }).type = 'chart'
+    const breakInput = within(dialog3).getByLabelText(/分页位置/)
+    await user.type(breakInput, '120')
+    await waitFor(() =>
+      expect(within(dialog3).getByRole('alert').textContent).toContain(
+        'PDF 导出仅适用于组合页面、演示文稿、Markdown 或 HTML 作品',
+      ),
+    )
+    expect(exportProps.onExportArtifact).not.toHaveBeenCalled()
     view3.unmount()
   })
 

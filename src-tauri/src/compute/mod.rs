@@ -23,7 +23,7 @@ use protocol::{
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
@@ -40,7 +40,7 @@ const DEV_WASM_REL_DIR: &str = "resources/python-wasm/cpython-3.15.3";
 /// on Windows, macOS (`Contents/Resources`), and Linux (`.deb` / `.AppImage`)
 /// always resolve the bundled CPython WASM runtime reliably.
 static RESOURCE_DIR: OnceLock<PathBuf> = OnceLock::new();
-static CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
+static CACHE_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static PRECOMPILE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
 const PRECOMPILE_TIMEOUT_SECS: u64 = 60;
@@ -50,7 +50,9 @@ pub fn set_resource_dir(dir: PathBuf) {
 }
 
 pub fn set_cache_dir(dir: PathBuf) {
-    let _ = CACHE_DIR.set(dir);
+    if let Ok(mut slot) = CACHE_DIR.lock() {
+        *slot = Some(dir);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -378,7 +380,7 @@ async fn resolve_or_precompile_cwasm(paths: &ComputeRuntimePaths) -> Option<Path
         return Some(side_by_side);
     }
 
-    let cache_dir = CACHE_DIR.get()?;
+    let cache_dir = CACHE_DIR.lock().ok().and_then(|slot| slot.clone())?;
     let worker_len = std::fs::metadata(&paths.worker_bin).ok()?.len();
     let wasm_len = std::fs::metadata(&paths.wasm_path).ok()?.len();
     let cache_name = format!(
@@ -399,7 +401,7 @@ async fn resolve_or_precompile_cwasm(paths: &ComputeRuntimePaths) -> Option<Path
     if cache_path.is_file() {
         return Some(cache_path);
     }
-    if std::fs::create_dir_all(cache_dir).is_err() {
+    if std::fs::create_dir_all(&cache_dir).is_err() {
         return None;
     }
 
@@ -1147,6 +1149,119 @@ mod inline_tests {
         assert!(with_exe.contains(&PathBuf::from("/exe-dir").join(DEV_WASM_REL_DIR)));
         let root_exe = wasm_root_candidates(None, Some(Path::new("/")), manifest);
         assert!(root_exe.contains(&manifest.join(DEV_WASM_REL_DIR)));
+    }
+
+    #[test]
+    fn read_bounded_marks_truncation_on_partial_and_zero_budget_reads() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (data, truncated) = read_bounded(&b"abcdef"[..], 4).await.unwrap();
+            assert_eq!(data, b"abcd");
+            assert!(truncated);
+
+            let (data, truncated) = read_bounded(&b"abcdef"[..], 0).await.unwrap();
+            assert!(data.is_empty());
+            assert!(truncated);
+
+            let (data, truncated) = read_bounded(&b"abc"[..], 3).await.unwrap();
+            assert_eq!(data, b"abc");
+            assert!(!truncated);
+        });
+    }
+
+    #[test]
+    fn invalid_structured_result_appends_to_nonempty_stderr() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let dir = TempDir::new("bad-struct-stderr");
+            let response = serde_json::json!({
+                "status": "ok",
+                "stdout": "done",
+                "stderr": "worker warning",
+                "structuredResultJson": "{\"a\":NaN}",
+                "durationMs": 5,
+                "truncated": false,
+                "runtimeVersion": "fake-1"
+            })
+            .to_string();
+            let worker = response_worker(dir.path(), &response);
+            let paths = paths_for(dir.path(), worker, true);
+            let result = execute_python_with_paths(
+                req("x = 1", None, Some(2_000)),
+                paths,
+                CancellationToken::new(),
+            )
+            .await;
+            assert_eq!(result.status, ComputeRunStatus::RuntimeError);
+            assert!(result.stderr.starts_with("worker warning\n"));
+            assert!(result.stderr.contains("结构化结果校验失败"));
+        });
+    }
+
+    #[test]
+    fn resolve_cwasm_cache_hits_concurrent_path_and_create_dir_failure() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let cache_dir = TempDir::new("resolve-cache");
+            set_cache_dir(cache_dir.path().to_path_buf());
+
+            let dir = TempDir::new("resolve-concurrent");
+            let worker = write_script(
+                dir.path(),
+                "@echo off\r\necho x> \"%~3\"\r\n",
+                "#!/bin/sh\nsleep 0.3\necho x > \"$3\"\n",
+            );
+            fs::write(dir.path().join("python.wasm"), b"wasm-concurrent").unwrap();
+            let lib_path = dir.path().join("lib");
+            fs::create_dir_all(&lib_path).unwrap();
+            let paths = ComputeRuntimePaths {
+                worker_bin: worker,
+                wasm_path: dir.path().join("python.wasm"),
+                lib_path,
+            };
+            let (first, second) = tokio::join!(
+                resolve_or_precompile_cwasm(&paths),
+                resolve_or_precompile_cwasm(&paths)
+            );
+            let first = first.expect("first precompile must succeed");
+            let second = second.expect("second path must reuse cache");
+            assert_eq!(first, second);
+            assert!(first.is_file());
+
+            // A cache directory path that is a file makes create_dir_all fail.
+            let invalid_cache = TempDir::new("resolve-invalid-cache");
+            let cache_file = invalid_cache.path().join("not-a-dir");
+            fs::write(&cache_file, b"file").unwrap();
+            set_cache_dir(cache_file);
+            let dir2 = TempDir::new("resolve-badcache");
+            let worker2 = write_script(
+                dir2.path(),
+                "@echo off\r\n",
+                "#!/bin/sh\nexit 0\n",
+            );
+            fs::write(dir2.path().join("python.wasm"), b"wasm-badcache").unwrap();
+            let lib2 = dir2.path().join("lib");
+            fs::create_dir_all(&lib2).unwrap();
+            let paths2 = ComputeRuntimePaths {
+                worker_bin: worker2,
+                wasm_path: dir2.path().join("python.wasm"),
+                lib_path: lib2,
+            };
+            assert!(resolve_or_precompile_cwasm(&paths2).await.is_none());
+
+            // Spawn failure of the precompile command is treated as a failed precompile.
+            let dir3 = TempDir::new("resolve-spawnfail");
+            fs::write(dir3.path().join("python.wasm"), b"wasm-spawnfail").unwrap();
+            let lib3 = dir3.path().join("lib");
+            fs::create_dir_all(&lib3).unwrap();
+            set_cache_dir(cache_dir.path().to_path_buf());
+            let paths3 = ComputeRuntimePaths {
+                worker_bin: dir3.path().to_path_buf(),
+                wasm_path: dir3.path().join("python.wasm"),
+                lib_path: lib3,
+            };
+            assert!(resolve_or_precompile_cwasm(&paths3).await.is_none());
+        });
     }
 
     #[cfg(windows)]

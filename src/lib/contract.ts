@@ -542,6 +542,7 @@ export type ArtifactType =
   | 'image'
   | 'sheet'
   | 'slides'
+  | 'webapp'
   | `custom:${string}`
 
 export interface ArtifactSummary {
@@ -572,12 +573,54 @@ export interface ArtifactDocument {
 }
 
 /**
- * Result of registering an HTML Artifact preview document.
+ * Result of registering an isolated HTML or imported-webapp preview document.
  * `url` is produced by the backend because a custom protocol origin differs per platform.
+ * The registration must be released through the same API namespace that created it.
  */
 export interface ArtifactPreviewRegistration {
   id: string
   url: string
+}
+
+/** Imported frames must unload when the backend's short-lived capability expires. */
+export interface WebAppPreviewRegistration extends ArtifactPreviewRegistration {
+  /** Unix milliseconds; the frontend must not extend this deadline. */
+  expiresAt: number
+}
+
+/** Frozen imported build-output metadata. No source text or host paths are embedded. */
+export interface WebAppFile {
+  path: string
+  sha256: string
+  sizeBytes: number
+  mimeType: string
+  text: boolean
+}
+
+export interface WebAppManifest {
+  formatVersion: 1
+  payloadKind: 'importedDist'
+  entryPoint: string
+  treeHash: string
+  files: WebAppFile[]
+}
+
+export interface WebAppImportPreview {
+  importId: string
+  entryPoint: string
+  files: WebAppFile[]
+  totalBytes: number
+  warnings: string[]
+  expiresAt: number
+}
+
+/** Text is UTF-8 and limited to 256 KiB; binary content is never returned as Base64. */
+export interface WebAppFileContent {
+  path: string
+  mimeType: string
+  sizeBytes: number
+  text: string | null
+  truncated: boolean
 }
 
 export interface ArtifactVersion {

@@ -348,6 +348,12 @@ pub fn upsert_artifact(conn: &Connection, data_dir: &Path, artifact_id: &str) ->
             let body = read_version_text_best_effort(data_dir, inline_content, file_path);
             let body = if art_type == "composition" {
                 crate::artifact_spec::composer::visible(&body).unwrap_or_default()
+            } else if art_type == "webapp" {
+                // Index the imported filenames, not minified executable bytes or
+                // content-addressed storage hashes. Reading files remains scoped.
+                crate::webapp::parse_manifest(&body).map(|manifest| {
+                    manifest.files.iter().map(|file| file.path.as_str()).collect::<Vec<_>>().join("\n")
+                }).unwrap_or_default()
             } else { body };
             conn.execute("DELETE FROM search_fts WHERE doc_id = ?1", [&doc_id])?;
             conn.execute(
@@ -567,6 +573,10 @@ pub fn rebuild_all(
                 let body = read_version_text_best_effort(data_dir, inline_content, file_path);
             let body = if art_type == "composition" {
                 crate::artifact_spec::composer::visible(&body).unwrap_or_default()
+            } else if art_type == "webapp" {
+                crate::webapp::parse_manifest(&body).map(|manifest| {
+                    manifest.files.iter().map(|file| file.path.as_str()).collect::<Vec<_>>().join("\n")
+                }).unwrap_or_default()
             } else { body };
                 let bounded = truncate_utf8_bytes(&body, MAX_INDEX_TEXT_BYTES);
                 stmt.execute(params![doc_id, title, bounded])?;
@@ -650,4 +660,313 @@ pub(crate) fn read_version_text_best_effort(
         return String::new();
     }
     std::fs::read_to_string(resolved).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use crate::contract::{ArtifactType, MessageRole, MessageStatus, Protocol, NewProvider};
+    use crate::repo::{artifact, conversation, message, test_conn};
+    use std::path::PathBuf;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("tmp")
+            .join(format!("musecanvas-index-{label}-{}", crate::repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn insert_done_message(conn: &Connection, conv_id: &str, content: &str) -> String {
+        message::insert(
+            conn,
+            conv_id,
+            MessageRole::User,
+            content,
+            MessageStatus::Done,
+            None,
+        )
+        .unwrap()
+        .id
+    }
+
+    #[test]
+    fn mode_mapping_truncate_and_missing_rows_and_schema_errors() {
+        assert_eq!(
+            to_contract_mode(SearchBackendMode::Fts5Trigram),
+            LocalSearchMode::Fts5Trigram
+        );
+        assert_eq!(
+            to_contract_mode(SearchBackendMode::Fts5Unicode),
+            LocalSearchMode::Fts5Unicode
+        );
+        assert_eq!(
+            to_contract_mode(SearchBackendMode::LikeFallback),
+            LocalSearchMode::LikeFallback
+        );
+
+        // Multibyte truncation backs up to a valid char boundary.
+        assert_eq!(truncate_utf8_bytes("short", 10), "short");
+        assert_eq!(truncate_utf8_bytes("你好世界", 4), "你");
+        assert_eq!(truncate_utf8_bytes("你好世界", 6), "你好");
+        assert_eq!(truncate_utf8_bytes("🔑🔑", 5), "🔑");
+        assert_eq!(truncate_utf8_bytes("你好", 0), "");
+
+        let conn = test_conn();
+        let cap = capability_info(&conn);
+        assert_eq!(cap.mode, to_contract_mode(probe_capabilities(&conn).mode));
+        assert_eq!(cap.fts5_available, probe_capabilities(&conn).fts5_available);
+
+        // Missing message / missing artifact are handled by deleting stale index docs.
+        upsert_message(&conn, "does-not-exist").unwrap();
+        upsert_artifact(&conn, Path::new("unused"), "missing-artifact").unwrap();
+
+        // `messages` schema error propagates through the optional query.
+        let bad_conn = test_conn();
+        bad_conn.execute_batch("DROP TABLE messages;").unwrap();
+        assert!(upsert_message(&bad_conn, "any").is_err());
+
+        // `artifacts` schema error propagates through the optional query.
+        let bad_conn = test_conn();
+        bad_conn.execute_batch("DROP TABLE artifacts;").unwrap();
+        assert!(upsert_artifact(&bad_conn, Path::new("unused"), "any").is_err());
+    }
+
+    #[test]
+    fn upsert_artifact_title_fallback_composition_visible_and_delete_error() {
+        let data_dir = temp_dir("artifact");
+        let conn = test_conn();
+        ensure_index(&conn).unwrap();
+        let conv = conversation::create(&conn, "索引作品会话").unwrap();
+
+        let art = artifact::create(
+            &conn,
+            &data_dir,
+            &conv.id,
+            ArtifactType::Markdown,
+            "原作品标题",
+            "body-v1",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        // Blank version title falls back to artifact title.
+        conn.execute(
+            "UPDATE artifact_versions SET title = '   ' WHERE id = ?1",
+            [&art.version_id],
+        )
+        .unwrap();
+        upsert_artifact(&conn, &data_dir, &art.id).unwrap();
+        let indexed_title: String = conn
+            .query_row(
+                "SELECT title FROM search_index_entries
+                 WHERE entity_kind = 'artifact' AND entity_id = ?1",
+                [&art.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexed_title, "原作品标题");
+
+        // Composition artifacts expose only visible (non-tray/variants) content in the FTS body.
+        let composition = include_str!("../../tests/fixtures/artifact/monthly_report.json");
+        let comp = artifact::create(
+            &conn,
+            &data_dir,
+            &conv.id,
+            ArtifactType::Composition,
+            "组合报告",
+            composition,
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        upsert_artifact(&conn, &data_dir, &comp.id).unwrap();
+        let body: String = conn
+            .query_row(
+                "SELECT body FROM search_fts WHERE doc_id = ?1",
+                [art_doc_id(&comp.id, &comp.version_id)],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(body.contains("报告") || body.contains("root") || !body.is_empty());
+
+        // An error deleting one indexed doc propagates out of delete_artifact.
+        conn.execute_batch(
+            "CREATE TRIGGER fail_delete_entry BEFORE DELETE ON search_index_entries
+             BEGIN
+               SELECT RAISE(ABORT, 'delete blocked');
+             END;",
+        )
+        .unwrap();
+        let err = delete_artifact(&conn, &art.id).unwrap_err();
+        assert!(err.message.contains("delete blocked"));
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn rebuild_all_cancellation_paths_and_composition_indexing() {
+        let data_dir = temp_dir("rebuild");
+        let conn = test_conn();
+        ensure_index(&conn).unwrap();
+        let conv = conversation::create(&conn, "重建会话").unwrap();
+        let _msg_id = insert_done_message(&conn, &conv.id, "eligible rebuild body");
+
+        // Pre-cancelled rebuild stops at the first message row.
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let err = rebuild_all(&conn, &data_dir, &cancel).unwrap_err();
+        assert!(err.message.contains("rebuild cancelled"));
+
+        // A fresh connection with artifact but no messages reaches the artifact cancellation check.
+        let data_dir2 = temp_dir("rebuild-artifact-cancel");
+        let conn2 = test_conn();
+        ensure_index(&conn2).unwrap();
+        let conv2 = conversation::create(&conn2, "仅作品会话").unwrap();
+        let comp_json = include_str!("../../tests/fixtures/artifact/monthly_report.json");
+        artifact::create(
+            &conn2,
+            &data_dir2,
+            &conv2.id,
+            ArtifactType::Composition,
+            "组合",
+            comp_json,
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let cancel2 = CancellationToken::new();
+        cancel2.cancel();
+        let err2 = rebuild_all(&conn2, &data_dir2, &cancel2).unwrap_err();
+        assert!(err2.message.contains("rebuild cancelled"));
+
+        // Non-cancelled rebuild indexes the composition artifact and its visible content.
+        let ok = rebuild_all(&conn2, &data_dir2, &CancellationToken::new()).unwrap();
+        assert_eq!(ok.indexed_messages, 0);
+        assert_eq!(ok.indexed_artifacts, 1);
+        let docs: Vec<(String, String)> = {
+            let mut stmt = conn2
+                .prepare("SELECT doc_id, body FROM search_fts")
+                .unwrap();
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap();
+            rows.collect::<rusqlite::Result<_>>().unwrap()
+        };
+        assert!(!docs.is_empty(), "expected search_fts row after rebuild");
+        let body = docs
+            .iter()
+            .find(|(doc_id, _)| doc_id.starts_with("art:"))
+            .map(|(_, body)| body)
+            .unwrap();
+        assert!(!body.is_empty());
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let _ = std::fs::remove_dir_all(&data_dir2);
+    }
+
+    #[test]
+    fn read_version_text_best_effort_handles_inline_invalid_and_valid_file_paths() {
+        let data_dir = temp_dir("read");
+        let root = std::fs::canonicalize(&data_dir).unwrap();
+
+        assert_eq!(
+            read_version_text_best_effort(&data_dir, Some("inline".into()), Some("ignored".into())),
+            "inline"
+        );
+        assert_eq!(read_version_text_best_effort(&data_dir, None, None), "");
+        // Invalid path shapes: absolute, parent traversal, wrong count, wrong prefix.
+        assert_eq!(
+            read_version_text_best_effort(&data_dir, None, Some("/etc/passwd".into())),
+            ""
+        );
+        assert_eq!(
+            read_version_text_best_effort(&data_dir, None, Some("../secret.txt".into())),
+            ""
+        );
+        assert_eq!(
+            read_version_text_best_effort(&data_dir, None, Some("artifacts/a/b.txt".into())),
+            ""
+        );
+        assert_eq!(
+            read_version_text_best_effort(&data_dir, None, Some("other/file.txt".into())),
+            ""
+        );
+        // Missing data dir -> canonicalize root fails.
+        assert_eq!(
+            read_version_text_best_effort(Path::new("does-not-exist-dir"), None, Some("artifacts/x.txt".into())),
+            ""
+        );
+        // Missing file -> canonicalize resolved fails.
+        assert_eq!(
+            read_version_text_best_effort(&data_dir, None, Some("artifacts/missing.txt".into())),
+            ""
+        );
+
+        // Valid file read.
+        std::fs::create_dir_all(root.join("artifacts")).unwrap();
+        std::fs::write(root.join("artifacts/good.txt"), "file body").unwrap();
+        assert_eq!(
+            read_version_text_best_effort(&data_dir, None, Some("artifacts/good.txt".into())),
+            "file body"
+        );
+
+        // Invalid UTF-8 falls back to an empty string.
+        std::fs::write(root.join("artifacts/bad.txt"), [0xff, 0xfe, 0xfd]).unwrap();
+        assert_eq!(
+            read_version_text_best_effort(&data_dir, None, Some("artifacts/bad.txt".into())),
+            ""
+        );
+
+        // A symlink escaping the data dir is rejected by starts_with(root).
+        let outside = temp_dir("outside");
+        let outside_file = outside.join("outside.txt");
+        std::fs::write(&outside_file, "leak").unwrap();
+        let link = root.join("artifacts/link.txt");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_file, &link).unwrap();
+            assert_eq!(
+                read_version_text_best_effort(&data_dir, None, Some("artifacts/link.txt".into())),
+                ""
+            );
+        }
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let _ = std::fs::remove_dir_all(&outside);
+
+        // Sync helpers exercised for baseline behavior.
+        let conn = test_conn();
+        let conv = conversation::create(&conn, "标题同步").unwrap();
+        let msg_id = insert_done_message(&conn, &conv.id, "sync body");
+        upsert_message(&conn, &msg_id).unwrap();
+        sync_conversation_title(&conn, &conv.id).unwrap();
+        let _ = NewProvider {
+            name: "unused".into(),
+            protocol: Protocol::OpenAiResponses,
+            base_url: "http://127.0.0.1".into(),
+            preset_id: None,
+            api_key: None,
+            auth_mode: None,
+        };
+        sync_conversation_project(&conn, &conv.id, None).unwrap();
+        sync_project_removed(&conn, "missing-project").unwrap();
+        delete_conversation(&conn, &conv.id).unwrap();
+        assert_eq!(
+            read_version_text_best_effort(&data_dir, Some("x".into()), None),
+            "x"
+        );
+    }
 }

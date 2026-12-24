@@ -175,7 +175,7 @@ describe('WS-1 chat-pane invariants (source guards)', () => {
     expect(chatPane).toContain('submittingRef.current = true')
     expect(chatPane).toContain('submittingRef.current = false')
     expect(chatPane).toContain('sending={submitting}')
-    expect(chatPane).toContain('!sending && draft.trim().length > 0')
+    expect(chatPane).toContain('!sending && (draft.trim().length > 0 || hasAttachment)')
   })
 
   it('never sends the message on the Enter that commits an IME composition', () => {

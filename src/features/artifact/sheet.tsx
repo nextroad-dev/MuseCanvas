@@ -353,10 +353,7 @@ export function SheetArtifactView({
   }
 
   const handleBindChart = async () => {
-    if (!chartTargetId) {
-      setNotice('请先在当前会话创建一个图表作品，再绑定数据源')
-      return
-    }
+    if (!chartTargetId) { setNotice('请先在当前会话创建一个图表作品，再绑定数据源'); return }
     const scriptHash = typeof pyResult?.scriptHash === 'string' ? pyResult.scriptHash : 'sheet-direct'
     try {
       const bound = await api.chartBindDataset(

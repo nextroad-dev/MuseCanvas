@@ -391,6 +391,9 @@ pub fn artifact_export_preview(
         &artifact_id,
         version_id.as_deref(),
     )?;
+    if doc.r#type == ArtifactType::WebApp {
+        return Err(AppError::invalid("网页产物请使用专用的可运行站点 ZIP 导出"));
+    }
     let print_payload = pdf_html.as_deref().filter(|html| !html.trim().is_empty());
     if mode == ArtifactExportMode::Pdf && print_payload.is_none() {
         return Err(AppError::invalid(
@@ -425,6 +428,9 @@ pub fn artifact_export_zip(
             &artifact_id,
             version_id.as_deref(),
         )?;
+        if doc.r#type == ArtifactType::WebApp {
+            return Err(AppError::invalid("网页产物不能作为安全静态副本导出，请使用可运行站点 ZIP"));
+        }
         let mut resolved: Vec<(String, Vec<u8>)> = Vec::new();
         if local_assets.as_ref().map(|v| v.is_empty()).unwrap_or(true) {
             if let Ok(conv) = repo::conversation::get(&conn, &conversation_id) {
@@ -1594,6 +1600,1310 @@ mod q02r4_a06_pdf_digest_tests {
         input.known_local_paths = Vec::new();
         input.preview_page_breaks = vec![100];
         assert!(validate_pdf_export_preview(&doc, &input).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use crate::contract::{
+        ArtifactEditProposalCreateInput, ArtifactProposalStatus, ArtifactTargetKind, ErrorKind,
+        InMemoryCredentialStore,
+    };
+    use std::sync::Arc;
+
+    fn command_state(state: &AppState) -> State<'_, AppState> {
+        assert_eq!(
+            std::mem::size_of::<State<'_, AppState>>(),
+            std::mem::size_of::<&AppState>()
+        );
+        // SAFETY: `tauri::State` is a single-field wrapper around `&T`; tests invoke commands
+        // directly without a Tauri runtime.
+        unsafe { std::mem::transmute::<&AppState, State<'_, AppState>>(state) }
+    }
+
+    fn temp_state() -> (AppState, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("mc-artifact-cmd-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::new_with_data_dir(
+            repo::test_conn(),
+            Arc::new(InMemoryCredentialStore::new()),
+            dir.clone(),
+        )
+        .unwrap();
+        (state, dir)
+    }
+
+    fn base_export_input(
+        conversation_id: &str,
+        artifact_id: &str,
+        version_id: &str,
+        mode: ArtifactExportMode,
+        target_path: &str,
+    ) -> ArtifactExportInput {
+        ArtifactExportInput {
+            conversation_id: conversation_id.into(),
+            artifact_id: artifact_id.into(),
+            version_id: Some(version_id.into()),
+            target_path: target_path.into(),
+            mode,
+            allow_overwrite: false,
+            sources_format: ArtifactExportSourcesFormat::None,
+            acknowledge_raw_untrusted: false,
+            png_base64: None,
+            png_tiles_base64: Vec::new(),
+            pdf_html: None,
+            preview_digest: None,
+            preview_page_breaks: Vec::new(),
+            known_local_paths: Vec::new(),
+        }
+    }
+
+    fn whole_document_target() -> ArtifactEditTarget {
+        ArtifactEditTarget {
+            kind: ArtifactTargetKind::WholeDocument,
+            node_id: None,
+            start_line: None,
+            end_line: None,
+            paragraph_index: None,
+            occurrence: None,
+            heading_path: Vec::new(),
+            preview_text: None,
+        }
+    }
+
+    #[test]
+    fn artifact_commands_cover_crud_versions_diff_meta_branch_compare_and_proposals() {
+        let (state, dir) = temp_state();
+        let conv = {
+            let conn = state.db.lock().unwrap();
+            repo::conversation::create(&conn, "Artifact commands").unwrap()
+        };
+        let created = artifact_create(
+            command_state(&state),
+            conv.id.clone(),
+            ArtifactType::Markdown,
+            "Doc".into(),
+            "line1\nline2".into(),
+            Some("md".into()),
+        )
+        .unwrap();
+        assert_eq!(created.version_number, 1);
+        assert_eq!(created.language.as_deref(), Some("md"));
+        let no_language = artifact_create(
+            command_state(&state),
+            conv.id.clone(),
+            ArtifactType::Code,
+            "Code".into(),
+            "fn main() {}".into(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(no_language.language, None);
+
+        let listed = artifact_list(command_state(&state), conv.id.clone()).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(
+            artifact_read(command_state(&state), created.id.clone(), None)
+                .unwrap()
+                .content,
+            "line1\nline2"
+        );
+        assert_eq!(
+            artifact_read(
+                command_state(&state),
+                created.id.clone(),
+                Some(created.version_id.clone())
+            )
+            .unwrap()
+            .version_id,
+            created.version_id
+        );
+        assert_eq!(
+            artifact_history(command_state(&state), created.id.clone())
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let updated = artifact_update(
+            command_state(&state),
+            created.id.clone(),
+            created.version_id.clone(),
+            "line1\nchanged".into(),
+            Some("Doc v2".into()),
+            Some("edit".into()),
+        )
+        .unwrap();
+        assert_eq!(updated.version_number, 2);
+        assert_eq!(updated.title, "Doc v2");
+        // No-op update keeps the same version id and still succeeds.
+        let noop_update = artifact_update(
+            command_state(&state),
+            created.id.clone(),
+            updated.version_id.clone(),
+            updated.content.clone(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(noop_update.version_id, updated.version_id);
+
+        let diff = artifact_diff(
+            command_state(&state),
+            conv.id.clone(),
+            created.id.clone(),
+            created.version_id.clone(),
+            updated.version_id.clone(),
+        )
+        .unwrap();
+        assert_eq!(diff.artifact_id, created.id);
+        assert!(!diff.identical);
+        assert!(diff.to_content.contains("changed"));
+
+        let resolved = artifact_locate_target(
+            command_state(&state),
+            conv.id.clone(),
+            created.id.clone(),
+            updated.version_id.clone(),
+            whole_document_target(),
+        )
+        .unwrap();
+        assert_eq!(resolved.original_fragment, "line1\nchanged");
+
+        let labelled = artifact_set_version_meta(
+            command_state(&state),
+            conv.id.clone(),
+            created.id.clone(),
+            updated.version_id.clone(),
+            Some("v2 label".into()),
+            None,
+            Some(true),
+        )
+        .unwrap();
+        assert_eq!(labelled.label.as_deref(), Some("v2 label"));
+        assert!(labelled.milestone);
+        let cleared = artifact_set_version_meta(
+            command_state(&state),
+            conv.id.clone(),
+            created.id.clone(),
+            updated.version_id.clone(),
+            Some("ignored".into()),
+            Some(true),
+            None,
+        )
+        .unwrap();
+        assert_eq!(cleared.label, None);
+        assert!(cleared.milestone);
+
+        let branch = artifact_branch(
+            command_state(&state),
+            conv.id.clone(),
+            created.id.clone(),
+            created.version_id.clone(),
+            Some("alternate".into()),
+            "branch content".into(),
+            Some("Branch Title".into()),
+        )
+        .unwrap();
+        assert_eq!(branch.content, "branch content");
+        assert_eq!(branch.title, "Branch Title");
+        let branch_defaults = artifact_branch(
+            command_state(&state),
+            conv.id.clone(),
+            created.id.clone(),
+            created.version_id.clone(),
+            None,
+            "branch default".into(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(branch_defaults.title, "Doc");
+
+        let compared = artifact_compare_multi(
+            command_state(&state),
+            conv.id.clone(),
+            created.id.clone(),
+            created.version_id.clone(),
+            vec![updated.version_id.clone(), branch.version_id.clone()],
+        )
+        .unwrap();
+        assert_eq!(compared.diffs.len(), 2);
+        assert!(artifact_compare_multi(
+            command_state(&state),
+            conv.id.clone(),
+            created.id.clone(),
+            created.version_id.clone(),
+            Vec::new(),
+        )
+        .is_err());
+
+        // Proposal lifecycle on a dedicated document: apply, no-op, reject.
+        let proposal_doc = artifact_create(
+            command_state(&state),
+            conv.id.clone(),
+            ArtifactType::Markdown,
+            "Proposal Doc".into(),
+            "alpha\nbeta".into(),
+            None,
+        )
+        .unwrap();
+        assert!(artifact_proposal_list(
+            command_state(&state),
+            conv.id.clone(),
+            Some(proposal_doc.id.clone()),
+        )
+        .unwrap()
+        .is_empty());
+        let proposal = artifact_proposal_create(
+            command_state(&state),
+            ArtifactEditProposalCreateInput {
+                conversation_id: conv.id.clone(),
+                artifact_id: proposal_doc.id.clone(),
+                base_version_id: proposal_doc.version_id.clone(),
+                target: whole_document_target(),
+                proposed_fragment: "alpha\nGAMMA".into(),
+                proposed_title: Some("Proposed Title".into()),
+                change_summary: Some("improve".into()),
+                request_id: Some("req-proposal".into()),
+                call_id: Some("call-proposal".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(proposal.status, ArtifactProposalStatus::Pending);
+        let applied = artifact_proposal_apply(
+            command_state(&state),
+            conv.id.clone(),
+            proposal.id.clone(),
+        )
+        .unwrap();
+        assert_eq!(applied.content, "alpha\nGAMMA");
+        assert_eq!(applied.title, "Proposed Title");
+        assert_eq!(applied.version_number, 2);
+        assert_eq!(
+            artifact_proposal_apply(
+                command_state(&state),
+                conv.id.clone(),
+                proposal.id.clone(),
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::Invalid
+        );
+        let listed_props = artifact_proposal_list(
+            command_state(&state),
+            conv.id.clone(),
+            None,
+        )
+        .unwrap();
+        assert!(listed_props.iter().any(|p| {
+            p.id == proposal.id && p.status == ArtifactProposalStatus::Applied
+        }));
+
+        let noop_proposal = artifact_proposal_create(
+            command_state(&state),
+            ArtifactEditProposalCreateInput {
+                conversation_id: conv.id.clone(),
+                artifact_id: proposal_doc.id.clone(),
+                base_version_id: applied.version_id.clone(),
+                target: whole_document_target(),
+                proposed_fragment: applied.content.clone(),
+                proposed_title: None,
+                change_summary: None,
+                request_id: None,
+                call_id: None,
+            },
+        )
+        .unwrap();
+        let noop_applied = artifact_proposal_apply(
+            command_state(&state),
+            conv.id.clone(),
+            noop_proposal.id.clone(),
+        )
+        .unwrap();
+        assert_eq!(noop_applied.version_id, applied.version_id);
+        let noop_after = repo::artifact::proposal_get(
+            &state.db.lock().unwrap(),
+            &conv.id,
+            &noop_proposal.id,
+        )
+        .unwrap();
+        assert_eq!(noop_after.status, ArtifactProposalStatus::Cancelled);
+
+        let rejected_proposal = artifact_proposal_create(
+            command_state(&state),
+            ArtifactEditProposalCreateInput {
+                conversation_id: conv.id.clone(),
+                artifact_id: proposal_doc.id.clone(),
+                base_version_id: applied.version_id.clone(),
+                target: whole_document_target(),
+                proposed_fragment: "alpha\nDELTA".into(),
+                proposed_title: None,
+                change_summary: Some("reject me".into()),
+                request_id: None,
+                call_id: None,
+            },
+        )
+        .unwrap();
+        let rejected = artifact_proposal_reject(
+            command_state(&state),
+            conv.id.clone(),
+            rejected_proposal.id.clone(),
+        )
+        .unwrap();
+        assert_eq!(rejected.status, ArtifactProposalStatus::Rejected);
+
+        let reverted = artifact_revert(
+            command_state(&state),
+            proposal_doc.id.clone(),
+            applied.version_id.clone(),
+            proposal_doc.version_id.clone(),
+        )
+        .unwrap();
+        assert_eq!(reverted.content, "alpha\nbeta");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn artifact_update_inner_cleans_created_file_on_late_failure_and_revert_missing_errors() {
+        let (state, dir) = temp_state();
+        let conv = {
+            let conn = state.db.lock().unwrap();
+            repo::conversation::create(&conn, "Cleanup").unwrap()
+        };
+        let doc = {
+            let conn = state.db.lock().unwrap();
+            repo::artifact::create(
+                &conn,
+                &dir,
+                &conv.id,
+                ArtifactType::Markdown,
+                "Doc",
+                "small",
+                None,
+                "user",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        {
+            let conn = state.db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO chart_data_bindings
+                 (id, artifact_id, dataset_artifact_id, dataset_version, range_spec, script_hash, series_map_json, stale, updated_at)
+                 VALUES ('bind-cleanup', ?1, NULL, 'v1', 'A1:B2', 'hash', '{}', 0, 1)",
+                [&doc.id],
+            )
+            .unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_chart_bindings_update BEFORE UPDATE ON chart_data_bindings
+                 BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+            )
+            .unwrap();
+        }
+        let big = "x".repeat(256 * 1024 + 16);
+        let err = {
+            let conn = state.db.lock().unwrap();
+            artifact_update_inner(
+                &conn,
+                &dir,
+                &doc.id,
+                &doc.version_id,
+                &big,
+                None,
+                Some("big update"),
+            )
+            .unwrap_err()
+        };
+        assert!(err.message.contains("boom") || err.kind != ErrorKind::Invalid);
+        let artifacts_dir = dir.join("artifacts");
+        std::fs::create_dir_all(&artifacts_dir).unwrap();
+        std::fs::write(artifacts_dir.join("keep.log"), b"keep").unwrap();
+        let artifact_files: Vec<_> = std::fs::read_dir(dir.join("artifacts"))
+            .map(|it| {
+                it.filter_map(Result::ok)
+                    .filter(|entry| entry.file_name().to_string_lossy().ends_with(".txt"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(artifact_files.is_empty(), "created file should be cleaned up on rollback");
+        let current = repo::artifact::read(&state.db.lock().unwrap(), &dir, &doc.id, None).unwrap();
+        assert_eq!(current.version_id, doc.version_id);
+        assert_eq!(current.content, "small");
+
+        let err = artifact_revert_inner(
+            &state.db.lock().unwrap(),
+            &dir,
+            "missing-artifact",
+            "v1",
+            "v2",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotFound);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn artifact_export_preview_and_zip_commands_cover_auto_assets_and_local_assets() {
+        let (state, dir) = temp_state();
+        let (project_id, conv_id, html) = {
+            let conn = state.db.lock().unwrap();
+            let project = crate::projects::repo::create(&conn, "Asset Project", None, None).unwrap();
+            let conv =
+                repo::conversation::create_or_reuse_empty(&conn, "Project chat", Some(&project.id))
+                    .unwrap();
+            let html = repo::artifact::create(
+                &conn,
+                &dir,
+                &conv.id,
+                ArtifactType::Html,
+                "Asset page",
+                "<html><body><img src=\"assets/logo.png\"><img src=\"orig.png\"><img src=\"missing.png\"><img src=\"absent.png\"></body></html>",
+                None,
+                "user",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            (project.id, conv.id, html)
+        };
+
+        let make_asset = |bytes: &[u8], original: &str, confirmed: bool| {
+            let stored = if confirmed {
+                Some(
+                    crate::attachments::store::store_bytes(
+                        &dir,
+                        bytes,
+                        crate::attachments::sniff::AssetKind::Png,
+                    )
+                    .unwrap(),
+                )
+            } else {
+                None
+            };
+            let conn = state.db.lock().unwrap();
+            let record = repo::asset::upsert_by_sha256(
+                &conn,
+                repo::asset::UpsertAssetInput {
+                    sha256: stored
+                        .as_ref()
+                        .map(|s| s.sha256.as_str())
+                        .unwrap_or("00000000000000000000000000000000000000000000000000000000000000aa"),
+                    original_name: original,
+                    kind: crate::contract::AssetKind::Image,
+                    mime: "image/png",
+                    size_bytes: stored.as_ref().map(|s| s.size_bytes).unwrap_or(bytes.len() as u64),
+                    relative_path: stored
+                        .as_ref()
+                        .map(|s| s.relative_path.as_str())
+                        .unwrap_or("attachments/objects/00/00/missing.png"),
+                    parse_status: crate::contract::AssetParseStatus::Parsed,
+                    parse_error: None,
+                    meta: None,
+                    confirmed,
+                },
+            )
+            .unwrap();
+            record
+        };
+        let logo = make_asset(b"LOGO-BYTES", "logo.png", true);
+        let brand = make_asset(b"BRAND-BYTES", "orig.png", true);
+        // Same name as a referenced asset but unconfirmed: must be skipped by auto-resolution.
+        let unconfirmed = make_asset(b"UNCONFIRMED", "logo.png", false);
+        // Confirmed and referenced, but its object blob is missing: read failure is skipped.
+        let missing = {
+            let conn = state.db.lock().unwrap();
+            repo::asset::upsert_by_sha256(
+                &conn,
+                repo::asset::UpsertAssetInput {
+                    sha256: "00000000000000000000000000000000000000000000000000000000000000bb",
+                    original_name: "missing.png",
+                    kind: crate::contract::AssetKind::Image,
+                    mime: "image/png",
+                    size_bytes: 7,
+                    relative_path: "attachments/objects/00/00/missing.png",
+                    parse_status: crate::contract::AssetParseStatus::Parsed,
+                    parse_error: None,
+                    meta: None,
+                    confirmed: true,
+                },
+            )
+            .unwrap()
+        };
+        let unused = make_asset(b"UNUSED", "unused.png", true);
+        {
+            let conn = state.db.lock().unwrap();
+            repo::asset::attach_to_project(&conn, &project_id, &logo.id, None, None, false).unwrap();
+            repo::asset::attach_to_project(
+                &conn,
+                &project_id,
+                &brand.id,
+                Some("Brand Logo"),
+                None,
+                false,
+            )
+            .unwrap();
+            repo::asset::attach_to_project(&conn, &project_id, &unconfirmed.id, None, None, false)
+                .unwrap();
+            repo::asset::attach_to_project(&conn, &project_id, &missing.id, None, None, false)
+                .unwrap();
+            repo::asset::attach_to_project(&conn, &project_id, &unused.id, None, None, false)
+                .unwrap();
+        }
+
+        // Preview command: PDF requires print HTML, normal modes accept omitted optional args.
+        assert!(artifact_export_preview(
+            command_state(&state),
+            conv_id.clone(),
+            html.id.clone(),
+            None,
+            ArtifactExportMode::Pdf,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err()
+        .message
+        .contains("pdfHtml"));
+        assert!(artifact_export_preview(
+            command_state(&state),
+            conv_id.clone(),
+            html.id.clone(),
+            None,
+            ArtifactExportMode::Pdf,
+            None,
+            None,
+            Some("   ".into()),
+        )
+        .is_err());
+        let pdf_preview = artifact_export_preview(
+            command_state(&state),
+            conv_id.clone(),
+            html.id.clone(),
+            Some(html.version_id.clone()),
+            ArtifactExportMode::Pdf,
+            Some(vec![120]),
+            Some(vec!["assets/logo.png".into()]),
+            Some("<html><body>print</body></html>".into()),
+        )
+        .unwrap();
+        assert_eq!(pdf_preview.mode, ArtifactExportMode::Pdf);
+        assert_eq!(pdf_preview.page_breaks, vec![120]);
+        assert!(!pdf_preview.digest.is_empty());
+        let safe_preview = artifact_export_preview(
+            command_state(&state),
+            conv_id.clone(),
+            html.id.clone(),
+            None,
+            ArtifactExportMode::SafeStatic,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(safe_preview.mode, ArtifactExportMode::SafeStatic);
+        assert!(safe_preview.page_breaks.is_empty());
+        assert!(safe_preview
+            .missing_images
+            .contains(&"assets/logo.png".to_string()));
+        assert!(artifact_export_preview(
+            command_state(&state),
+            conv_id.clone(),
+            "missing".into(),
+            None,
+            ArtifactExportMode::Raw,
+            None,
+            None,
+            None,
+        )
+        .is_err());
+
+        // Auto-resolve confirmed project assets referenced by the document.
+        let zip_path = dir.join("auto.zip").to_string_lossy().into_owned();
+        let manifest = artifact_export_zip(
+            command_state(&state),
+            conv_id.clone(),
+            html.id.clone(),
+            None,
+            zip_path.clone(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(manifest.written_path, zip_path);
+        assert!(manifest
+            .entries
+            .iter()
+            .any(|e| e.source_ref.as_deref() == Some("logo.png")));
+        assert!(manifest
+            .entries
+            .iter()
+            .any(|e| e.source_ref.as_deref() == Some("orig.png")));
+        assert!(manifest
+            .entries
+            .iter()
+            .all(|e| e.source_ref.as_deref() != Some("missing.png")));
+
+        // Explicit local assets skip auto-resolution and are base64-decoded.
+        let explicit_path = dir.join("explicit.zip").to_string_lossy().into_owned();
+        let explicit = artifact_export_zip(
+            command_state(&state),
+            conv_id.clone(),
+            html.id.clone(),
+            Some(html.version_id.clone()),
+            explicit_path.clone(),
+            Some(true),
+            Some(vec![(
+                "inline.png".into(),
+                base64::engine::general_purpose::STANDARD.encode(b"INLINE"),
+            )]),
+        )
+        .unwrap();
+        assert!(explicit
+            .entries
+            .iter()
+            .any(|e| e.source_ref.as_deref() == Some("inline.png")));
+
+        let empty_assets_path = dir.join("empty-assets.zip").to_string_lossy().into_owned();
+        let empty_assets = artifact_export_zip(
+            command_state(&state),
+            conv_id.clone(),
+            html.id.clone(),
+            None,
+            empty_assets_path,
+            None,
+            Some(Vec::new()),
+        )
+        .unwrap();
+        assert!(empty_assets
+            .entries
+            .iter()
+            .any(|e| e.source_ref.as_deref() == Some("logo.png")));
+
+        let bad_assets = artifact_export_zip(
+            command_state(&state),
+            conv_id.clone(),
+            html.id.clone(),
+            None,
+            dir.join("bad-assets.zip").to_string_lossy().into_owned(),
+            None,
+            Some(vec![("bad.png".into(), "!!!not-base64".into())]),
+        )
+        .unwrap_err();
+        assert!(bad_assets.message.contains("base64"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn execute_export_with_bindings_covers_preview_digest_png_modes_raw_ack_and_errors() {
+        let (state, dir) = temp_state();
+        let conv = {
+            let conn = state.db.lock().unwrap();
+            repo::conversation::create(&conn, "Exports").unwrap()
+        };
+        let svg = {
+            let conn = state.db.lock().unwrap();
+            repo::artifact::create(
+                &conn,
+                &dir,
+                &conv.id,
+                ArtifactType::Svg,
+                "Icon",
+                "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"2\" height=\"2\"/></svg>",
+                None,
+                "user",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let html = {
+            let conn = state.db.lock().unwrap();
+            repo::artifact::create(
+                &conn,
+                &dir,
+                &conv.id,
+                ArtifactType::Html,
+                "Page",
+                "<html><body><script>alert(1)</script>ok</body></html>",
+                None,
+                "user",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let png = crate::attachments::capture::encode_rgba_png(2, 2, &[255; 16]).unwrap();
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+
+        // Preview digest success + mismatch rejection.
+        let preview = export::inspect_export_preview_with_print_payload(
+            &svg,
+            ArtifactExportMode::Raw,
+            &[],
+            &[],
+            None,
+        );
+        let mut digest_input = base_export_input(
+            &conv.id,
+            &svg.id,
+            &svg.version_id,
+            ArtifactExportMode::Raw,
+            dir.join("digest.svg").to_string_lossy().as_ref(),
+        );
+        digest_input.acknowledge_raw_untrusted = true;
+        digest_input.preview_digest = Some(preview.digest.clone());
+        let ok = execute_export_with_bindings(&svg, &[], &[], &digest_input).unwrap();
+        assert!(std::path::Path::new(&ok.path).exists());
+        let mut stale_input = digest_input.clone();
+        stale_input.target_path = dir.join("stale.svg").to_string_lossy().into_owned();
+        stale_input.preview_digest = Some("stale-digest".into());
+        assert!(execute_export_with_bindings(&svg, &[], &[], &stale_input)
+            .unwrap_err()
+            .message
+            .contains("预览摘要"));
+
+        // Single PNG with data URI prefix.
+        let mut single = base_export_input(
+            &conv.id,
+            &svg.id,
+            &svg.version_id,
+            ArtifactExportMode::Png,
+            dir.join("single.png").to_string_lossy().as_ref(),
+        );
+        single.png_base64 = Some(format!("data:image/png;base64,{png_b64}"));
+        let single_res = execute_export_with_bindings(&svg, &[], &[], &single).unwrap();
+        assert_eq!(single_res.mode, ArtifactExportMode::Png);
+        assert_eq!(std::fs::read(&single_res.path).unwrap(), png);
+        assert!(single_res.warnings.is_empty());
+
+        // Single PNG without prefix.
+        let mut raw_b64 = base_export_input(
+            &conv.id,
+            &svg.id,
+            &svg.version_id,
+            ArtifactExportMode::Png,
+            dir.join("raw-b64.png").to_string_lossy().as_ref(),
+        );
+        raw_b64.png_base64 = Some(png_b64.clone());
+        assert!(execute_export_with_bindings(&svg, &[], &[], &raw_b64).is_ok());
+
+        // Missing PNG payload and invalid base64.
+        let mut missing_png = base_export_input(
+            &conv.id,
+            &svg.id,
+            &svg.version_id,
+            ArtifactExportMode::Png,
+            dir.join("missing.png").to_string_lossy().as_ref(),
+        );
+        assert!(execute_export_with_bindings(&svg, &[], &[], &missing_png)
+            .unwrap_err()
+            .message
+            .contains("pngBase64"));
+        missing_png.png_base64 = Some("!!!".into());
+        assert!(execute_export_with_bindings(&svg, &[], &[], &missing_png)
+            .unwrap_err()
+            .message
+            .contains("base64"));
+
+        // Multi-tile PNG long screenshot exports all parts and appends a warning.
+        let mut multi = base_export_input(
+            &conv.id,
+            &svg.id,
+            &svg.version_id,
+            ArtifactExportMode::Png,
+            dir.join("multi.png").to_string_lossy().as_ref(),
+        );
+        multi.png_tiles_base64 = vec![
+            format!("data:image/png;base64,{png_b64}"),
+            png_b64.clone(),
+            "   ".into(),
+        ];
+        multi.sources_format = ArtifactExportSourcesFormat::Markdown;
+        let multi_res = execute_export_with_bindings(&svg, &[], &[], &multi).unwrap();
+        assert!(multi_res.warnings.iter().any(|w| w.contains("长截图")));
+        assert!(multi_res.warnings.iter().any(|w| w.contains("2 片")));
+        assert!(dir.join("multi-part2.png").exists());
+        assert!(multi_res.sidecar_path.is_some());
+
+        // Target without extension falls back to `png` for extra tiles.
+        let mut no_ext = base_export_input(
+            &conv.id,
+            &svg.id,
+            &svg.version_id,
+            ArtifactExportMode::Png,
+            dir.join("noext").to_string_lossy().as_ref(),
+        );
+        no_ext.png_tiles_base64 = vec![png_b64.clone(), png_b64.clone()];
+        let no_ext_res = execute_export_with_bindings(&svg, &[], &[], &no_ext).unwrap();
+        assert!(std::path::Path::new(&no_ext_res.path).exists());
+        assert!(dir.join("noext-part2.png").exists());
+
+        // Raw HTML requires acknowledgement, then succeeds with original payload intact.
+        let mut raw_html = base_export_input(
+            &conv.id,
+            &html.id,
+            &html.version_id,
+            ArtifactExportMode::Raw,
+            dir.join("raw.html").to_string_lossy().as_ref(),
+        );
+        assert!(execute_export_with_bindings(&html, &[], &[], &raw_html).is_err());
+        raw_html.acknowledge_raw_untrusted = true;
+        let raw_res = execute_export_with_bindings(&html, &[], &[], &raw_html).unwrap();
+        assert!(std::fs::read_to_string(&raw_res.path)
+            .unwrap()
+            .contains("<script>"));
+
+        // PDF / ZIP / PPTX modes direct callers to their dedicated commands.
+        for (mode, expected) in [
+            (ArtifactExportMode::Pdf, "artifact_export_pdf"),
+            (ArtifactExportMode::Zip, "artifact_export_zip"),
+            (ArtifactExportMode::Pptx, "artifact_export_pptx"),
+        ] {
+            let input = base_export_input(
+                &conv.id,
+                &svg.id,
+                &svg.version_id,
+                mode,
+                dir.join("mode.out").to_string_lossy().as_ref(),
+            );
+            let err = execute_export_with_bindings(&svg, &[], &[], &input).unwrap_err();
+            assert!(err.message.contains(expected), "{mode:?}: {}", err.message);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn artifact_export_command_snapshots_composition_chat_and_png_wrapper() {
+        let (state, dir) = temp_state();
+        let conv = {
+            let conn = state.db.lock().unwrap();
+            repo::conversation::create(&conn, "Composition export").unwrap()
+        };
+        let chat_with = uuid::Uuid::now_v7().to_string();
+        let chat_empty = uuid::Uuid::now_v7().to_string();
+        let markdown = uuid::Uuid::now_v7().to_string();
+        let content = serde_json::json!({
+            "schemaVersion": 2,
+            "components": {
+                chat_with.clone(): {"name": "Assistant", "type": "Chat", "props": {"title": "Ask"}},
+                chat_empty.clone(): {"name": "Empty chat", "type": "Chat", "props": {"title": "Unused"}},
+                markdown.clone(): {"name": "Intro", "type": "Markdown", "props": {"content": "Hello"}}
+            },
+            "layout": {
+                "id": "page",
+                "type": "Page",
+                "children": [
+                    {"ref": chat_with.clone()},
+                    {"ref": chat_empty.clone()},
+                    {"ref": markdown.clone()}
+                ]
+            },
+            "tray": []
+        })
+        .to_string();
+        let comp = {
+            let conn = state.db.lock().unwrap();
+            let doc = repo::artifact::create(
+                &conn,
+                &dir,
+                &conv.id,
+                ArtifactType::Composition,
+                "Chat composition",
+                &content,
+                None,
+                "user",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            repo::component_chat::append(
+                &conn,
+                &doc.id,
+                &chat_with,
+                "Question",
+                "Answer",
+                &doc.version_id,
+            )
+            .unwrap();
+            doc
+        };
+        let input = base_export_input(
+            &conv.id,
+            &comp.id,
+            &comp.version_id,
+            ArtifactExportMode::Raw,
+            dir.join("composition.json").to_string_lossy().as_ref(),
+        );
+        let exported = artifact_export(command_state(&state), input).unwrap();
+        let envelope: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&exported.path).unwrap()).unwrap();
+        let components = &envelope["spec"]["components"];
+        assert_eq!(components[&chat_with]["type"], "ChatSnapshot");
+        assert_eq!(components[&chat_with]["props"]["messages"][0]["role"], "user");
+        assert_eq!(components[&chat_with]["props"]["messages"][0]["text"], "Question");
+        assert_eq!(
+            components[&chat_with]["props"]["messages"][1]["text"],
+            "Answer"
+        );
+        assert_eq!(components[&chat_empty]["type"], "Text");
+        assert_eq!(components[&chat_empty]["props"]["text"], "Unused");
+        assert_eq!(components[&markdown]["type"], "Markdown");
+
+        // artifact_export_png forces PNG mode even when caller passes another mode.
+        let svg = {
+            let conn = state.db.lock().unwrap();
+            repo::artifact::create(
+                &conn,
+                &dir,
+                &conv.id,
+                ArtifactType::Svg,
+                "Png wrapper",
+                "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
+                None,
+                "user",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let png = crate::attachments::capture::encode_rgba_png(1, 1, &[1, 2, 3, 255]).unwrap();
+        let mut png_input = base_export_input(
+            &conv.id,
+            &svg.id,
+            &svg.version_id,
+            ArtifactExportMode::Raw,
+            dir.join("wrapper.png").to_string_lossy().as_ref(),
+        );
+        png_input.png_base64 = Some(base64::engine::general_purpose::STANDARD.encode(&png));
+        let result = artifact_export_png(command_state(&state), png_input).unwrap();
+        assert_eq!(result.mode, ArtifactExportMode::Png);
+        assert!(std::path::Path::new(&result.path).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+#[cfg(test)]
+mod coverage_extra {
+    use super::*;
+    use crate::contract::InMemoryCredentialStore;
+    use std::sync::Arc;
+
+    fn command_state(state: &AppState) -> State<'_, AppState> {
+        assert_eq!(
+            std::mem::size_of::<State<'_, AppState>>(),
+            std::mem::size_of::<&AppState>()
+        );
+        unsafe { std::mem::transmute::<&AppState, State<'_, AppState>>(state) }
+    }
+
+    fn temp_state() -> (AppState, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("mc-artifact-extra-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::new_with_data_dir(
+            repo::test_conn(),
+            Arc::new(InMemoryCredentialStore::new()),
+            dir.clone(),
+        )
+        .unwrap();
+        (state, dir)
+    }
+
+    fn base_input(
+        conversation_id: &str,
+        artifact_id: &str,
+        version_id: &str,
+        mode: ArtifactExportMode,
+        target_path: &str,
+    ) -> ArtifactExportInput {
+        ArtifactExportInput {
+            conversation_id: conversation_id.into(),
+            artifact_id: artifact_id.into(),
+            version_id: Some(version_id.into()),
+            target_path: target_path.into(),
+            mode,
+            allow_overwrite: false,
+            sources_format: ArtifactExportSourcesFormat::None,
+            acknowledge_raw_untrusted: false,
+            png_base64: None,
+            png_tiles_base64: Vec::new(),
+            pdf_html: None,
+            preview_digest: None,
+            preview_page_breaks: Vec::new(),
+            known_local_paths: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn zip_command_covers_blank_display_name_unconfirmed_and_projectless_scope() {
+        let (state, dir) = temp_state();
+        let (_project_id, conv_id, html) = {
+            let conn = state.db.lock().unwrap();
+            let project = crate::projects::repo::create(&conn, "BlankNames", None, None).unwrap();
+            let conv =
+                repo::conversation::create_or_reuse_empty(&conn, "Chat", Some(&project.id)).unwrap();
+            let html = repo::artifact::create(
+                &conn,
+                &dir,
+                &conv.id,
+                ArtifactType::Html,
+                "Page",
+                "<html><body><img src=\"blank.png\"><img src=\"hidden.png\"></body></html>",
+                None,
+                "user",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+
+            let blank = repo::asset::upsert_by_sha256(
+                &conn,
+                repo::asset::UpsertAssetInput {
+                    sha256: &"1".repeat(64),
+                    original_name: "blank.png",
+                    kind: crate::contract::AssetKind::Image,
+                    mime: "image/png",
+                    size_bytes: 4,
+                    relative_path: "attachments/objects/11/11/blank.png",
+                    parse_status: crate::contract::AssetParseStatus::Parsed,
+                    parse_error: None,
+                    meta: None,
+                    confirmed: true,
+                },
+            )
+            .unwrap();
+            let stored = crate::attachments::store::store_bytes(
+                &dir,
+                b"BLNK",
+                crate::attachments::sniff::AssetKind::Png,
+            )
+            .unwrap();
+            let blank_real = repo::asset::upsert_by_sha256(
+                &conn,
+                repo::asset::UpsertAssetInput {
+                    sha256: &stored.sha256,
+                    original_name: "blank.png",
+                    kind: crate::contract::AssetKind::Image,
+                    mime: "image/png",
+                    size_bytes: stored.size_bytes,
+                    relative_path: &stored.relative_path,
+                    parse_status: crate::contract::AssetParseStatus::Parsed,
+                    parse_error: None,
+                    meta: None,
+                    confirmed: true,
+                },
+            )
+            .unwrap();
+            let _ = blank;
+            repo::asset::attach_to_project(
+                &conn,
+                &project.id,
+                &blank_real.id,
+                Some("   "),
+                None,
+                false,
+            )
+            .unwrap();
+
+            let hidden = repo::asset::upsert_by_sha256(
+                &conn,
+                repo::asset::UpsertAssetInput {
+                    sha256: &"2".repeat(64),
+                    original_name: "hidden.png",
+                    kind: crate::contract::AssetKind::Image,
+                    mime: "image/png",
+                    size_bytes: 4,
+                    relative_path: "attachments/objects/22/22/hidden.png",
+                    parse_status: crate::contract::AssetParseStatus::Parsed,
+                    parse_error: None,
+                    meta: None,
+                    confirmed: true,
+                },
+            )
+            .unwrap();
+            conn.execute("UPDATE assets SET confirmed = 0 WHERE id = ?1", [&hidden.id])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO project_assets (project_id, asset_id, display_name, selected_for_context, added_at)
+                 VALUES (?1, ?2, NULL, 0, 1)",
+                rusqlite::params![project.id, hidden.id],
+            )
+            .unwrap();
+            (project.id, conv.id, html)
+        };
+        let manifest = artifact_export_zip(
+            command_state(&state),
+            conv_id,
+            html.id,
+            None,
+            dir.join("blank.zip").to_string_lossy().into_owned(),
+            Some(true),
+            None,
+        )
+        .unwrap();
+        assert!(manifest
+            .entries
+            .iter()
+            .any(|e| e.source_ref.as_deref() == Some("blank.png")));
+        assert!(manifest
+            .entries
+            .iter()
+            .all(|e| e.source_ref.as_deref() != Some("hidden.png")));
+
+        // Conversation without a project is skipped cleanly.
+        let plain = {
+            let conn = state.db.lock().unwrap();
+            let conv = repo::conversation::create(&conn, "No project").unwrap();
+            let art = repo::artifact::create(
+                &conn,
+                &dir,
+                &conv.id,
+                ArtifactType::Html,
+                "Plain",
+                "<html><body>x</body></html>",
+                None,
+                "user",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            (conv.id, art)
+        };
+        let manifest = artifact_export_zip(
+            command_state(&state),
+            plain.0,
+            plain.1.id,
+            None,
+            dir.join("plain.zip").to_string_lossy().into_owned(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(manifest
+            .entries
+            .iter()
+            .all(|e| e.source_ref.is_none()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_composition_legacy_version_and_digest_pdf_html_filter() {
+        let (state, dir) = temp_state();
+        let (conv_id, legacy, svg) = {
+            let conn = state.db.lock().unwrap();
+            let conv = repo::conversation::create(&conn, "Legacy").unwrap();
+            let legacy = repo::artifact::create(
+                &conn,
+                &dir,
+                &conv.id,
+                ArtifactType::Composition,
+                "Legacy comp",
+                r#"{"schemaVersion":1,"root":{"id":"r","type":"Page","children":[]}}"#,
+                None,
+                "user",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let svg = repo::artifact::create(
+                &conn,
+                &dir,
+                &conv.id,
+                ArtifactType::Svg,
+                "Icon",
+                "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"1\" height=\"1\"/></svg>",
+                None,
+                "user",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            (conv.id, legacy, svg)
+        };
+
+        let input = base_input(
+            &conv_id,
+            &legacy.id,
+            &legacy.version_id,
+            ArtifactExportMode::Raw,
+            dir.join("legacy.json").to_string_lossy().as_ref(),
+        );
+        let result = artifact_export(command_state(&state), input).unwrap();
+        assert!(std::path::Path::new(&result.path).exists());
+
+        let mut digest_input = base_input(
+            &conv_id,
+            &svg.id,
+            &svg.version_id,
+            ArtifactExportMode::Raw,
+            dir.join("svg-print.svg").to_string_lossy().as_ref(),
+        );
+        digest_input.acknowledge_raw_untrusted = true;
+        digest_input.pdf_html = Some("<html><body>print</body></html>".into());
+        digest_input.preview_digest = Some("stale".into());
+        assert!(execute_export_with_bindings(&svg, &[], &[], &digest_input)
+            .unwrap_err()
+            .message
+            .contains("预览摘要"));
+
+        let preview = export::inspect_export_preview_with_print_payload(
+            &svg,
+            ArtifactExportMode::Raw,
+            &[],
+            &[],
+            Some("<html><body>print</body></html>"),
+        );
+        digest_input.preview_digest = Some(preview.digest);
+        let ok = execute_export_with_bindings(&svg, &[], &[], &digest_input).unwrap();
+        assert!(std::path::Path::new(&ok.path).exists());
+
+        let mut blank_pdf_html = digest_input.clone();
+        blank_pdf_html.target_path = dir.join("svg-blank.svg").to_string_lossy().into_owned();
+        blank_pdf_html.pdf_html = Some("   ".into());
+        blank_pdf_html.preview_digest = Some("stale".into());
+        assert!(execute_export_with_bindings(&svg, &[], &[], &blank_pdf_html).is_err());
+
+        // PNG export propagation error after base64 decode (target exists, no overwrite).
+        let existing_png = dir.join("exists.png");
+        std::fs::write(&existing_png, b"existing").unwrap();
+        let png = crate::attachments::capture::encode_rgba_png(1, 1, &[1, 2, 3, 255]).unwrap();
+        let mut png_input = base_input(
+            &conv_id,
+            &svg.id,
+            &svg.version_id,
+            ArtifactExportMode::Png,
+            existing_png.to_string_lossy().as_ref(),
+        );
+        png_input.png_base64 = Some(base64::engine::general_purpose::STANDARD.encode(&png));
+        assert!(execute_export_with_bindings(&svg, &[], &[], &png_input).is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

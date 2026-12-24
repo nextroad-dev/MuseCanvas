@@ -2,6 +2,7 @@
 
 pub mod archive;
 pub mod manifest;
+pub mod maintenance;
 pub mod project_transfer;
 pub mod restore;
 pub mod rollback;

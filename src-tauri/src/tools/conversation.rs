@@ -1240,4 +1240,235 @@ mod tests {
         assert_eq!(v_before["hasOlder"].as_bool(), Some(false));
         assert_eq!(v_before["hasNewer"].as_bool(), Some(true));
     }
+
+    #[tokio::test]
+    async fn search_validation_scopes_precheck_and_private_lookup() {
+        let conn = repo::test_conn();
+        let current = repo::conversation::create(&conn, "当前会话").unwrap();
+        let private = repo::conversation::create(&conn, "无痕会话").unwrap();
+        conn.execute("INSERT INTO private_sessions(id) VALUES (?1)", [&private.id])
+            .unwrap();
+        assert!(is_private_session(&conn, &private.id).unwrap());
+        assert!(!is_private_session(&conn, &current.id).unwrap());
+
+        let db = Arc::new(Mutex::new(conn));
+        let tool = ConversationSearchTool::new(db, PathBuf::new());
+
+        let err = tool
+            .precheck(&ctx(&current.id), &json!({"query": "x", "bogus": true}))
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(err.message.contains("conversation.search 参数无效"));
+        let err = tool
+            .execute(
+                ctx(&current.id),
+                json!({"query": "x", "bogus": true}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(err.message.contains("conversation.search 参数无效"));
+
+        let err = tool
+            .precheck(&ctx(&current.id), &json!({"query": "   "}))
+            .unwrap_err();
+        assert!(err.message.contains("query 不能为空"));
+        let err = tool
+            .precheck(&ctx(&current.id), &json!({"query": "a".repeat(SEARCH_MAX_QUERY_CHARS + 1)}))
+            .unwrap_err();
+        assert!(err.message.contains("query 长度不能超过"));
+        let err = tool
+            .precheck(
+                &ctx(&current.id),
+                &json!({"query": "ok", "fromMs": 100, "toMs": 10}),
+            )
+            .unwrap_err();
+        assert!(err.message.contains("fromMs 不能大于 toMs"));
+        let err = tool
+            .precheck(&ctx(&current.id), &json!({"query": "ok", "scope": "global"}))
+            .unwrap_err();
+        assert!(err.message.contains("不支持的 scope 值"));
+        let err = tool
+            .precheck(&ctx(&current.id), &json!({"query": "ok", "scope": "project"}))
+            .unwrap_err();
+        assert!(err.message.contains("当前会话未归属任何项目"));
+        let err = tool
+            .precheck(&ctx("missing-conversation"), &json!({"query": "ok", "scope": "project"}))
+            .unwrap_err();
+        assert!(err.message.contains("当前会话未归属任何项目"));
+
+        let out = tool
+            .execute(
+                ctx(&current.id),
+                json!({"query": "不会命中"}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(out.summary.contains("未检索到匹配的历史会话"));
+    }
+
+    #[tokio::test]
+    async fn read_validation_cursor_precheck_and_after_pagination() {
+        let conn = repo::test_conn();
+        let target = repo::conversation::create(&conn, "翻页会话").unwrap();
+        let mut msg_ids = Vec::new();
+        for i in 1..=5 {
+            let m = repo::message::insert(
+                &conn,
+                &target.id,
+                if i % 2 == 1 {
+                    MessageRole::User
+                } else {
+                    MessageRole::Assistant
+                },
+                &format!("分页消息 #{i}"),
+                MessageStatus::Done,
+                None,
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE messages SET created_at = ?1 WHERE id = ?2",
+                params![i as i64 * 1000, &m.id],
+            )
+            .unwrap();
+            msg_ids.push(m.id);
+        }
+        let db = Arc::new(Mutex::new(conn));
+        let tool = ConversationReadTool::new(db);
+
+        let err = tool
+            .precheck(&ctx("other"), &json!({"conversationId": 123}))
+            .unwrap_err();
+        assert!(err.message.contains("conversation.read 参数无效"));
+        let err = tool
+            .execute(
+                ctx("other"),
+                json!({"conversationId": 123}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("conversation.read 参数无效"));
+
+        let err = tool
+            .precheck(&ctx("other"), &json!({"conversationId": "   "}))
+            .unwrap_err();
+        assert!(err.message.contains("conversationId 不能为空"));
+
+        let err = tool
+            .precheck(
+                &ctx("other"),
+                &json!({
+                    "conversationId": target.id,
+                    "aroundMessageId": msg_ids[2],
+                    "beforeMessageId": msg_ids[2]
+                }),
+            )
+            .unwrap_err();
+        assert!(err.message.contains("最多只能同时指定一个"));
+
+        let err = tool
+            .precheck(
+                &ctx("other"),
+                &json!({"conversationId": target.id, "aroundMessageId": "missing-message"}),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotFound);
+        assert!(err.message.contains("找不到该定位消息"));
+
+        for key in ["aroundMessageId", "beforeMessageId", "afterMessageId"] {
+            tool.precheck(
+                &ctx("other"),
+                &json!({"conversationId": target.id, key: msg_ids[2]}),
+            )
+            .unwrap();
+        }
+
+        let after = tool
+            .execute(
+                ctx("other"),
+                json!({"conversationId": target.id, "afterMessageId": msg_ids[0], "limit": 2}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let v_after: Value = serde_json::from_str(&after.content).unwrap();
+        let after_ids: Vec<&str> = v_after["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["messageId"].as_str().unwrap())
+            .collect();
+        assert_eq!(after_ids, vec![msg_ids[1].as_str(), msg_ids[2].as_str()]);
+        assert_eq!(v_after["hasNewer"].as_bool(), Some(true));
+        assert_eq!(v_after["hasOlder"].as_bool(), Some(true));
+
+        let around_one = tool
+            .execute(
+                ctx("other"),
+                json!({"conversationId": target.id, "aroundMessageId": msg_ids[2], "limit": 1}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let v_around: Value = serde_json::from_str(&around_one.content).unwrap();
+        let msgs = v_around["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["messageId"].as_str(), Some(msg_ids[2].as_str()));
+        assert_eq!(v_around["hasOlder"].as_bool(), Some(true));
+        assert_eq!(v_around["hasNewer"].as_bool(), Some(true));
+    }
+
+    #[tokio::test]
+    async fn poisoned_database_locks_report_internal_errors() {
+        let conn = repo::test_conn();
+        let db = Arc::new(Mutex::new(conn));
+        let poison_db = db.clone();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = poison_db.lock().unwrap();
+            panic!("poison conversation tool db");
+        }));
+        let search = ConversationSearchTool::new(db.clone(), PathBuf::new());
+        let read = ConversationReadTool::new(db);
+
+        let err = search
+            .precheck(&ctx("c"), &json!({"query": "ok"}))
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Internal);
+        assert!(err.message.contains("database lock poisoned"));
+        let err = search
+            .execute(
+                ctx("c"),
+                json!({"query": "ok"}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Internal);
+        let err = search
+            .execute(
+                ctx("c"),
+                json!({"query": "ok", "bogus": 1}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("conversation.search 参数无效"));
+
+        let err = read
+            .precheck(&ctx("c"), &json!({"conversationId": "c"}))
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Internal);
+        let err = read
+            .execute(
+                ctx("c"),
+                json!({"conversationId": "c"}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Internal);
+    }
 }

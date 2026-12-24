@@ -4,6 +4,7 @@
 
 pub mod artifact;
 pub mod artifact_preview;
+pub mod webapp;
 pub mod attachment;
 pub mod backup;
 pub mod chat;

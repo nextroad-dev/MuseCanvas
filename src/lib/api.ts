@@ -27,6 +27,9 @@ import type {
   ArtifactTargetResolved,
   ArtifactType,
   ArtifactVersion,
+  WebAppFileContent,
+  WebAppImportPreview,
+  WebAppPreviewRegistration,
   AssetCitation,
   AssetImportResult,
   AssetPreview,
@@ -383,11 +386,42 @@ export const artifactPickExportPath = (
 
 // ---- HTML artifact preview channel (in-memory, own origin; see src-tauri/src/artifact_preview.rs)
 
-export const artifactPreviewRegister = (html: string) =>
-  invoke<ArtifactPreviewRegistration>('artifact_preview_register', { html })
+export const artifactPreviewRegister = (html: string, allowNetwork = false) =>
+  invoke<ArtifactPreviewRegistration>('artifact_preview_register', { html, ...(allowNetwork ? { allowNetwork } : {}) })
 
 export const artifactPreviewRelease = (id: string) =>
   invoke<void>('artifact_preview_release', { id })
+
+// ---- Imported webapp snapshots (separate registration / release namespace from HTML)
+
+export const artifactWebappPickImport = (conversationId: string) =>
+  invoke<WebAppImportPreview | null>('artifact_webapp_pick_import', { conversationId })
+
+export const artifactWebappCommitImport = (
+  conversationId: string,
+  importId: string,
+  title: string,
+  artifactId: string | null = null,
+  baseVersionId: string | null = null,
+) => invoke<ArtifactDocument>('artifact_webapp_commit_import', {
+  conversationId, importId, title, artifactId, baseVersionId,
+})
+
+export const artifactWebappCancelImport = (importId: string) =>
+  invoke<void>('artifact_webapp_cancel_import', { importId })
+
+export const artifactWebappReadFile = (conversationId: string, artifactId: string, versionId: string, path: string) =>
+  invoke<WebAppFileContent>('artifact_webapp_read_file', { conversationId, artifactId, versionId, path })
+
+export const artifactWebappPreviewRegister = (conversationId: string, artifactId: string, versionId: string) =>
+  invoke<WebAppPreviewRegistration>('artifact_webapp_preview_register', { conversationId, artifactId, versionId })
+
+export const artifactWebappPreviewRelease = (id: string) =>
+  invoke<void>('artifact_webapp_preview_release', { id })
+
+export const artifactWebappExport = (
+  conversationId: string, artifactId: string, versionId: string, path: string, allowOverwrite: boolean,
+) => invoke<ArtifactExportResult>('artifact_webapp_export', { conversationId, artifactId, versionId, path, allowOverwrite })
 
 // ---- attachments & multimodal (S2)
 
@@ -575,15 +609,15 @@ export const libraryCopyArtifact = (
 
 export const providerList = () => invoke<Provider[]>('provider_list')
 
-export const providerCreate = (input: NewProvider) => invoke<Provider>('provider_create', { input })
+export const providerCreate = (input: NewProvider, endpointConfirmed = false) => invoke<Provider>('provider_create', { input, ...(endpointConfirmed ? { endpointConfirmed } : {}) })
 
-export const providerUpdate = (id: string, patch: ProviderPatch) =>
-  invoke<Provider>('provider_update', { id, patch })
+export const providerUpdate = (id: string, patch: ProviderPatch, endpointConfirmed = false) =>
+  invoke<Provider>('provider_update', { id, patch, ...(endpointConfirmed ? { endpointConfirmed } : {}) })
 
 export const providerDelete = (id: string) => invoke<void>('provider_delete', { id })
 
-export const providerSetKey = (id: string, key: string) =>
-  invoke<Provider>('provider_set_key', { id, key })
+export const providerSetKey = (id: string, key: string, endpointConfirmed = false) =>
+  invoke<Provider>('provider_set_key', { id, key, ...(endpointConfirmed ? { endpointConfirmed } : {}) })
 
 export const providerClearKey = (id: string) => invoke<Provider>('provider_clear_key', { id })
 

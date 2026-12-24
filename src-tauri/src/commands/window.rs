@@ -780,6 +780,377 @@ mod a12_tests {
         assert_eq!(initial.chord, DEFAULT_GLOBAL_CHORD);
     }
 
+    #[test]
+    fn a12_parse_shortcut_chord_covers_all_keys_modifiers_and_errors() {
+        let parsed = parse_shortcut_chord("  Ctrl + Alt + M  ").unwrap();
+        assert_eq!(parsed.modifiers, 0x0002 | 0x0001);
+        assert_eq!(parsed.vk, b'M' as u32);
+
+        let all_mods = parse_shortcut_chord("control+option+shift+super+F1").unwrap();
+        assert_eq!(all_mods.modifiers, 0x0001 | 0x0002 | 0x0004 | 0x0008);
+        assert_eq!(all_mods.vk, 0x70);
+        assert_eq!(parse_shortcut_chord("mod+win+meta+cmd+Z").unwrap().vk, b'Z' as u32);
+        assert_eq!(parse_shortcut_chord("Ctrl++Alt+++M").unwrap().vk, b'M' as u32);
+
+        let named = [
+            ("space", 0x20),
+            ("enter", 0x0D),
+            ("return", 0x0D),
+            ("tab", 0x09),
+            ("escape", 0x1B),
+            ("esc", 0x1B),
+            ("backspace", 0x08),
+            ("up", 0x26),
+            ("down", 0x28),
+            ("left", 0x25),
+            ("right", 0x27),
+            ("home", 0x24),
+            ("end", 0x23),
+            ("pageup", 0x21),
+            ("pagedown", 0x22),
+            ("insert", 0x2D),
+            ("delete", 0x2E),
+            ("5", b'5' as u32),
+            ("f1", 0x70),
+            ("f12", 0x7B),
+            ("f24", 0x87),
+        ];
+        for (key, vk) in named {
+            let p = parse_shortcut_chord(&format!("Ctrl+Alt+{key}")).unwrap();
+            assert_eq!(p.vk, vk, "key {key}");
+        }
+        // Single-letter F is treated as the letter key, not a function key prefix.
+        assert_eq!(parse_shortcut_chord("Ctrl+f").unwrap().vk, b'F' as u32);
+
+        // Multiple primary keys rejected.
+        let multi = parse_shortcut_chord("Ctrl+M+N").unwrap_err();
+        assert_eq!(multi.kind, ErrorKind::Invalid);
+        // Invalid primary keys and function key parsing/range errors.
+        for bad in [
+            "Ctrl+?",
+            "Ctrl+f0",
+            "Ctrl+f25",
+            "Ctrl+f100",
+            "Ctrl+foo",
+            "Ctrl+unknownkey",
+            "Ctrl+Alt+",
+        ] {
+            let err = parse_shortcut_chord(bad).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Invalid, "chord {bad}");
+        }
+    }
+
+    #[test]
+    fn a12_hotkey_registration_lifecycle_and_manager_state() {
+        let make_reg = |chord: &str| HotkeyRegistration {
+            chord: chord.to_owned(),
+            #[cfg(windows)]
+            thread_id: 0,
+            #[cfg(windows)]
+            join_handle: None,
+        };
+
+        make_reg("Ctrl+Alt+M").unregister();
+        drop(make_reg("Ctrl+Alt+N"));
+
+        let mut mgr = GlobalHotkeyManager::new();
+        assert!(!mgr.is_registered());
+        assert_eq!(mgr.active_chord(), None);
+        mgr.active = Some(make_reg("Ctrl+Alt+M"));
+        assert!(mgr.is_registered());
+        assert_eq!(mgr.active_chord(), Some("Ctrl+Alt+M"));
+        mgr.unregister();
+        assert!(!mgr.is_registered());
+        assert_eq!(mgr.active_chord(), None);
+        // Unregistering when idle is a no-op.
+        mgr.unregister();
+
+        // Invalid syntax is rejected before any OS registration on every platform.
+        let err = mgr.register("Ctrl+Alt", || {}).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(!mgr.is_registered());
+        // Replacing an existing registration first clears the previous handle.
+        mgr.active = Some(make_reg("Ctrl+Alt+M"));
+        let err = mgr.register("bad-chord", || {}).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(!mgr.is_registered());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a12_register_os_hotkey_reports_unsupported_platform() {
+        let err = register_os_hotkey("Ctrl+Alt+M", Arc::new(|| {})).err().unwrap();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(err.message.contains("不支持"));
+        let err = register_os_hotkey("Ctrl+Alt", Arc::new(|| {})).err().unwrap();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        let mut mgr = GlobalHotkeyManager::new();
+        let err = mgr.register("Ctrl+Alt+M", || {}).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(!mgr.is_registered());
+    }
+
+    #[test]
+    fn a12_window_states_roundtrip_and_corrupt_json_falls_back_empty() {
+        let state = test_state();
+        assert!(load_window_states(&state).unwrap().is_empty());
+
+        let items = vec![WindowWorkspaceState {
+            window_id: "main".into(),
+            view_mode: "normal".into(),
+            bounds: WindowBounds {
+                x: 10,
+                y: 20,
+                width: 1280,
+                height: 800,
+            },
+            conversation_id: Some("conv-1".into()),
+            revision: 3,
+        }];
+        save_window_states(&state, &items).unwrap();
+        assert_eq!(load_window_states(&state).unwrap(), items);
+
+        {
+            let conn = lock_db(&state).unwrap();
+            repo::settings::set(&conn, KEY_WINDOW_STATES, "not json").unwrap();
+        }
+        assert!(load_window_states(&state).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a12_global_shortcut_config_persists_corrupt_fallback_and_live_registration() {
+        let state = test_state();
+        let saved = GlobalShortcutConfig {
+            enabled: true,
+            chord: "Ctrl+Shift+Space".into(),
+            registered: false,
+            last_error: Some("previous failure".into()),
+        };
+        save_global_shortcut_config(&state, &saved).unwrap();
+        let loaded = load_global_shortcut_config(&state).unwrap();
+        assert_eq!(loaded, saved);
+
+        // Live manager registration state overrides the persisted flag.
+        state.global_hotkey.lock().unwrap().active = Some(HotkeyRegistration {
+            chord: "Ctrl+Shift+Space".into(),
+            #[cfg(windows)]
+            thread_id: 0,
+            #[cfg(windows)]
+            join_handle: None,
+        });
+        let live = load_global_shortcut_config(&state).unwrap();
+        assert!(live.registered);
+        assert!(live.enabled);
+
+        // Corrupt persisted JSON falls back to the disabled default config.
+        {
+            let conn = lock_db(&state).unwrap();
+            repo::settings::set(&conn, KEY_GLOBAL_SHORTCUT, "{corrupt").unwrap();
+        }
+        let fallback = load_global_shortcut_config(&state).unwrap();
+        assert!(!fallback.enabled);
+        assert_eq!(fallback.chord, DEFAULT_GLOBAL_CHORD);
+        assert!(fallback.registered);
+        assert_eq!(fallback.last_error, None);
+    }
+
+    #[test]
+    fn a12_global_shortcut_config_tolerates_poisoned_manager_lock() {
+        let state = Arc::new(test_state());
+        save_global_shortcut_config(
+            &state,
+            &GlobalShortcutConfig {
+                enabled: true,
+                chord: "Ctrl+Alt+K".into(),
+                registered: true,
+                last_error: None,
+            },
+        )
+        .unwrap();
+        let state_for_panic = state.clone();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = state_for_panic.global_hotkey.lock().unwrap();
+            panic!("poison global hotkey lock");
+        }));
+        assert!(state.global_hotkey.is_poisoned());
+        let cfg = load_global_shortcut_config(&state).unwrap();
+        assert!(cfg.enabled);
+        assert!(cfg.registered);
+        assert_eq!(cfg.chord, "Ctrl+Alt+K");
+    }
+
+    #[test]
+    fn a12_clamp_bounds_to_safe_area_handles_minimums_and_offscreen() {
+        let tiny = WindowBounds {
+            x: 10,
+            y: 10,
+            width: 100,
+            height: 100,
+        };
+        assert_eq!(
+            clamp_bounds_to_safe_area(&tiny, 1280, 720),
+            WindowBounds {
+                x: 10,
+                y: 10,
+                width: 480,
+                height: 360,
+            }
+        );
+
+        let huge = WindowBounds {
+            x: 500,
+            y: 400,
+            width: 4000,
+            height: 3000,
+        };
+        assert_eq!(
+            clamp_bounds_to_safe_area(&huge, 1280, 720),
+            WindowBounds {
+                x: 500,
+                y: 400,
+                width: 1280,
+                height: 720,
+            }
+        );
+
+        // Screen dimensions below the 800x600 floor still use the floor as the safe area.
+        let too_big = WindowBounds {
+            x: 5000,
+            y: 5000,
+            width: 2000,
+            height: 1500,
+        };
+        let clamped = clamp_bounds_to_safe_area(&too_big, 640, 480);
+        assert_eq!(clamped.width, 800);
+        assert_eq!(clamped.height, 600);
+        assert_eq!(clamped.x, 0);
+        assert_eq!(clamped.y, 0);
+    }
+
+    #[test]
+    fn a12_reclaim_bounds_handles_empty_monitors_size_clamps_and_primary_offset() {
+        let bounds = WindowBounds {
+            x: 3000,
+            y: 2000,
+            width: 1080,
+            height: 760,
+        };
+        let reclaimed = reclaim_bounds_against_monitors(&bounds, &[]);
+        assert_eq!(
+            reclaimed,
+            WindowBounds {
+                x: 840,
+                y: 320,
+                width: 1080,
+                height: 760,
+            }
+        );
+
+        // Too-small dimensions clamp upward while a visible position is preserved.
+        let small = WindowBounds {
+            x: 100,
+            y: 100,
+            width: 100,
+            height: 100,
+        };
+        let preserved = reclaim_bounds_against_monitors(
+            &small,
+            &[MonitorRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            }],
+        );
+        assert_eq!(preserved.x, 100);
+        assert_eq!(preserved.y, 100);
+        assert_eq!(preserved.width, 480);
+        assert_eq!(preserved.height, 360);
+
+        // A monitor with a non-zero origin reclaims into that monitor's safe area.
+        let offset_monitor = MonitorRect {
+            x: 1000,
+            y: 500,
+            width: 1600,
+            height: 900,
+        };
+        let off = WindowBounds {
+            x: -5000,
+            y: -5000,
+            width: 2000,
+            height: 1200,
+        };
+        let reclaimed_offset = reclaim_bounds_against_monitors(&off, &[offset_monitor]);
+        assert_eq!(reclaimed_offset.x, 1000);
+        assert_eq!(reclaimed_offset.y, 500);
+        assert_eq!(reclaimed_offset.width, 1600);
+        assert_eq!(reclaimed_offset.height, 900);
+
+        // Tiny partial overlap under the 120x80 grab threshold is reclaimed.
+        let barely = WindowBounds {
+            x: 1900,
+            y: 1060,
+            width: 1080,
+            height: 760,
+        };
+        let reclaimed_barely = reclaim_bounds_against_monitors(
+            &barely,
+            &[MonitorRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            }],
+        );
+        assert_eq!(reclaimed_barely.x, 840);
+        assert_eq!(reclaimed_barely.y, 320);
+    }
+
+    #[test]
+    fn a12_detached_window_label_sanitizes_unsafe_characters() {
+        assert_eq!(
+            detached_window_label("conv-123_abc"),
+            "detached-conv-123_abc"
+        );
+        assert_eq!(
+            detached_window_label("a b/c?d"),
+            "detached-a_b_c_d"
+        );
+    }
+
+    fn state_arg(state: &AppState) -> State<'_, AppState> {
+        assert_eq!(
+            std::mem::size_of::<State<'_, AppState>>(),
+            std::mem::size_of::<&AppState>()
+        );
+        // SAFETY: `tauri::State` is a single-reference wrapper around a managed value;
+        // tests construct it directly instead of booting a full Tauri runtime.
+        unsafe { std::mem::transmute::<&AppState, State<'_, AppState>>(state) }
+    }
+
+    #[test]
+    fn a12_window_global_shortcut_get_command_reads_state() {
+        let state = test_state();
+        let cfg = window_global_shortcut_get(state_arg(&state)).unwrap();
+        assert!(!cfg.enabled);
+        assert_eq!(cfg.chord, DEFAULT_GLOBAL_CHORD);
+        assert!(!cfg.registered);
+
+        save_global_shortcut_config(
+            &state,
+            &GlobalShortcutConfig {
+                enabled: true,
+                chord: "Ctrl+Alt+P".into(),
+                registered: false,
+                last_error: None,
+            },
+        )
+        .unwrap();
+        let cfg = window_global_shortcut_get(state_arg(&state)).unwrap();
+        assert!(cfg.enabled);
+        assert_eq!(cfg.chord, "Ctrl+Alt+P");
+    }
+
     #[cfg(windows)]
     #[test]
     fn a12_windows_register_hotkey_conflict_and_clean_unregister() {

@@ -86,6 +86,7 @@ impl<S: CredentialStore> ChunkedStore<S> {
 
 impl<S: CredentialStore> CredentialStore for ChunkedStore<S> {
     fn set(&self, key: &str, secret: &str) -> AppResult<()> {
+        crate::privacy::remember_secret(secret);
         let prev_chunks = self.prev_chunk_count(key)?;
         if fits_single_entry(secret) {
             self.inner.set(key, secret)?;
@@ -112,6 +113,7 @@ impl<S: CredentialStore> CredentialStore for ChunkedStore<S> {
             return Ok(None);
         };
         let Some(rest) = val.strip_prefix(CHUNK_PREFIX) else {
+            crate::privacy::remember_secret(&val);
             return Ok(Some(val));
         };
         let count: usize = rest
@@ -125,6 +127,7 @@ impl<S: CredentialStore> CredentialStore for ChunkedStore<S> {
                 .ok_or_else(|| AppError::internal("credential store: missing credential chunk"))?;
             out.push_str(&chunk);
         }
+        crate::privacy::remember_secret(&out);
         Ok(Some(out))
     }
 
@@ -360,4 +363,50 @@ mod tests {
         store.delete(&id).unwrap();
         assert_eq!(store.get(&id).unwrap(), None);
     }
+
+    #[test]
+    fn windows_limit_helper_rejects_secret_over_utf16_limit() {
+        let store = WindowsUtf16LimitedStore::new();
+        let err = store.set("k", &"x".repeat(1281)).unwrap_err();
+        assert!(err.message.contains("2560"));
+        assert!(store.set("k", &"x".repeat(1280)).is_ok());
+        assert_eq!(store.get("k").unwrap().unwrap().len(), 1280);
+        store.delete("k").unwrap();
+        assert_eq!(store.get("k").unwrap(), None);
+    }
+}
+
+
+#[cfg(test)]
+mod coverage_gaps {
+    use super::*;
+    use crate::contract::InMemoryCredentialStore;
+
+    #[test]
+    fn chunked_corrupt_headers_missing_chunks_and_keyring_accessors() {
+        let store = ChunkedStore::new(InMemoryCredentialStore::new());
+        store.inner.set("corrupt", "__mc_chunked__:not-a-number").unwrap();
+        assert!(store
+            .get("corrupt")
+            .unwrap_err()
+            .message
+            .contains("corrupt chunk header"));
+        store.inner.set("missing", "__mc_chunked__:2").unwrap();
+        store.inner.set("missing#0", "part").unwrap();
+        assert!(store
+            .get("missing")
+            .unwrap_err()
+            .message
+            .contains("missing credential chunk"));
+        assert_eq!(store.get("absent").unwrap(), None);
+
+        let keyring = KeyringCredentialStore::new("MuseCanvas-cov");
+        assert_eq!(keyring.service(), "MuseCanvas-cov");
+        let err = map_err(keyring::Error::NoEntry);
+        assert!(err.message.contains("credential store:"));
+
+        assert_eq!(split_chunks("", 10), Vec::<&str>::new());
+        assert_eq!(split_chunks("abc", 10), vec!["abc"]);
+    }
+
 }

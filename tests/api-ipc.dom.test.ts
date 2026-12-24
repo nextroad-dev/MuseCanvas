@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
 import { installDesktopGuards, isTauriDesktop } from '@/lib/desktop'
+import { webappWrapperCases } from './helpers/webapp-api-cases'
 
 // ---------------------------------------------------------------------------
 // Tauri IPC mock for src/lib/api.ts
@@ -109,6 +110,8 @@ function defineWrapperCases(group: string, cases: WrapperCase[]) {
   })
 }
 
+defineWrapperCases('Tauri API: frozen website imports', webappWrapperCases(api))
+
 // ---------------------------------------------------------------------------
 // Conversations, messages, built-in tools
 // ---------------------------------------------------------------------------
@@ -191,6 +194,20 @@ defineWrapperCases('Tauri API: conversations & messages', [
     run: () => api.conversationSetWebSearchEnabled('conv-1', false),
     command: 'conversation_set_web_search_enabled',
     args: { conversationId: 'conv-1', enabled: false },
+  },
+  {
+    exportName: 'conversationSetPreferredModel',
+    label: 'clears preferred model with null',
+    run: () => api.conversationSetPreferredModel('conv-1', null),
+    command: 'conversation_set_preferred_model',
+    args: { conversationId: 'conv-1', modelId: null },
+  },
+  {
+    exportName: 'conversationSetPreferredModel',
+    label: 'sets preferred model',
+    run: () => api.conversationSetPreferredModel('conv-1', 'model-1'),
+    command: 'conversation_set_preferred_model',
+    args: { conversationId: 'conv-1', modelId: 'model-1' },
   },
   {
     exportName: 'messageList',
@@ -998,6 +1015,13 @@ defineWrapperCases('Tauri API: providers, models, chat controls & settings', [
     run: () => api.providerSetKey('prov-1', 'test-key-value'),
     command: 'provider_set_key',
     args: { id: 'prov-1', key: 'test-key-value' },
+  },
+  {
+    exportName: 'providerSetKey',
+    label: 'forwards explicit endpoint confirmation',
+    run: () => api.providerSetKey('prov-1', 'test-key-value', true),
+    command: 'provider_set_key',
+    args: { id: 'prov-1', key: 'test-key-value', endpointConfirmed: true },
   },
   {
     exportName: 'providerClearKey',
@@ -1953,6 +1977,1919 @@ defineWrapperCases('Tauri API: MCP, Codex, memory, tasks & compute', [
 ])
 
 // ---------------------------------------------------------------------------
+// Artifact version metadata, branching, previews & export (A02-A07)
+// ---------------------------------------------------------------------------
+
+defineWrapperCases('Tauri API: version metadata, branching, previews & export', [
+  {
+    exportName: 'artifactSetVersionMeta',
+    label: 'defaults label, clearLabel and milestone',
+    run: () => api.artifactSetVersionMeta('conv-1', 'art-1', 'ver-1'),
+    command: 'artifact_set_version_meta',
+    args: {
+      conversationId: 'conv-1',
+      artifactId: 'art-1',
+      versionId: 'ver-1',
+      label: null,
+      clearLabel: false,
+      milestone: null,
+    },
+  },
+  {
+    exportName: 'artifactSetVersionMeta',
+    label: 'explicit label and milestone',
+    run: () =>
+      api.artifactSetVersionMeta('conv-1', 'art-1', 'ver-1', 'Stable', false, true),
+    command: 'artifact_set_version_meta',
+    args: {
+      conversationId: 'conv-1',
+      artifactId: 'art-1',
+      versionId: 'ver-1',
+      label: 'Stable',
+      clearLabel: false,
+      milestone: true,
+    },
+  },
+  {
+    exportName: 'artifactBranch',
+    label: 'defaults branchLabel and title to null',
+    run: () => api.artifactBranch('conv-1', 'art-1', 'ver-1', '<h1>Branch</h1>'),
+    command: 'artifact_branch',
+    args: {
+      conversationId: 'conv-1',
+      artifactId: 'art-1',
+      fromVersionId: 'ver-1',
+      branchLabel: null,
+      content: '<h1>Branch</h1>',
+      title: null,
+    },
+  },
+  {
+    exportName: 'artifactBranch',
+    label: 'explicit branchLabel and title',
+    run: () =>
+      api.artifactBranch(
+        'conv-1',
+        'art-1',
+        'ver-1',
+        '<h1>Branch</h1>',
+        'Experiment',
+        'Alt title',
+      ),
+    command: 'artifact_branch',
+    args: {
+      conversationId: 'conv-1',
+      artifactId: 'art-1',
+      fromVersionId: 'ver-1',
+      branchLabel: 'Experiment',
+      content: '<h1>Branch</h1>',
+      title: 'Alt title',
+    },
+  },
+  {
+    exportName: 'artifactCompareMulti',
+    label: 'forwards compare ids',
+    run: () => api.artifactCompareMulti('conv-1', 'art-1', 'ver-1', ['ver-2', 'ver-3']),
+    command: 'artifact_compare_multi',
+    args: {
+      conversationId: 'conv-1',
+      artifactId: 'art-1',
+      baseVersionId: 'ver-1',
+      compareIds: ['ver-2', 'ver-3'],
+    },
+  },
+  {
+    exportName: 'artifactPreviewMeasure',
+    label: 'defaults maxSingleHeight to null',
+    run: () => api.artifactPreviewMeasure('<h1>Hi</h1>', 800, 600),
+    command: 'artifact_preview_measure',
+    args: {
+      html: '<h1>Hi</h1>',
+      viewportWidth: 800,
+      viewportHeight: 600,
+      maxSingleHeight: null,
+    },
+  },
+  {
+    exportName: 'artifactPreviewMeasure',
+    label: 'explicit maxSingleHeight',
+    run: () => api.artifactPreviewMeasure('<h1>Hi</h1>', 1024, 768, 2000),
+    command: 'artifact_preview_measure',
+    args: {
+      html: '<h1>Hi</h1>',
+      viewportWidth: 1024,
+      viewportHeight: 768,
+      maxSingleHeight: 2000,
+    },
+  },
+  {
+    exportName: 'artifactExportPreview',
+    label: 'defaults optional fields to null',
+    run: () => api.artifactExportPreview('conv-1', 'art-1', 'pdf'),
+    command: 'artifact_export_preview',
+    args: {
+      conversationId: 'conv-1',
+      artifactId: 'art-1',
+      versionId: null,
+      mode: 'pdf',
+      pageBreaks: null,
+      knownLocalPaths: null,
+      pdfHtml: null,
+    },
+  },
+  {
+    exportName: 'artifactExportPreview',
+    label: 'explicit optional fields',
+    run: () =>
+      api.artifactExportPreview(
+        'conv-1',
+        'art-1',
+        'pdf',
+        'ver-2',
+        [1, 2],
+        ['C:/local/logo.png'],
+        '<html>pdf</html>',
+      ),
+    command: 'artifact_export_preview',
+    args: {
+      conversationId: 'conv-1',
+      artifactId: 'art-1',
+      versionId: 'ver-2',
+      mode: 'pdf',
+      pageBreaks: [1, 2],
+      knownLocalPaths: ['C:/local/logo.png'],
+      pdfHtml: '<html>pdf</html>',
+    },
+  },
+  {
+    exportName: 'artifactExportZip',
+    label: 'defaults versionId, allowOverwrite and localAssets',
+    run: () => api.artifactExportZip('conv-1', 'art-1', 'C:/out/site.zip'),
+    command: 'artifact_export_zip',
+    args: {
+      conversationId: 'conv-1',
+      artifactId: 'art-1',
+      versionId: null,
+      targetPath: 'C:/out/site.zip',
+      allowOverwrite: false,
+      localAssets: null,
+    },
+  },
+  {
+    exportName: 'artifactExportZip',
+    label: 'explicit versionId, allowOverwrite and localAssets',
+    run: () =>
+      api.artifactExportZip(
+        'conv-1',
+        'art-1',
+        'C:/out/site.zip',
+        'ver-2',
+        true,
+        [['img/logo.png', 'C:/assets/logo.png']],
+      ),
+    command: 'artifact_export_zip',
+    args: {
+      conversationId: 'conv-1',
+      artifactId: 'art-1',
+      versionId: 'ver-2',
+      targetPath: 'C:/out/site.zip',
+      allowOverwrite: true,
+      localAssets: [['img/logo.png', 'C:/assets/logo.png']],
+    },
+  },
+])
+
+// ---------------------------------------------------------------------------
+// Shortcuts, favorites, smart filters, batches, trash & detached windows (A08-A13)
+// ---------------------------------------------------------------------------
+
+const shortcutBindingList = [
+  { commandId: 'newConversation', scope: 'global', chord: 'CommandOrControl+N' },
+]
+const smartFilterAst = { all: [{ field: 'title', contains: 'Plan' }] }
+const batchInput = {
+  ids: ['conv-1', 'conv-2'],
+  action: 'archive',
+  target: null,
+  requestId: 'batch-1',
+}
+const purgeInput = { conversationId: 'conv-1', purgeConfirmed: true }
+const detachedBounds = { x: 100, y: 80, width: 1200, height: 800 }
+const captureRequest = {
+  region: { x: 0, y: 0, width: 640, height: 480 },
+  includeCursor: true,
+}
+const captureAnnotation = {
+  tempId: 'temp-1',
+  strokes: [{ points: [[10, 10], [20, 20]], color: '#ff0000', width: 2 }],
+  redactions: [{ x: 5, y: 5, width: 40, height: 20 }],
+}
+
+defineWrapperCases('Tauri API: shortcuts, favorites, filters, batches, trash & windows', [
+  {
+    exportName: 'shortcutBindingsGet',
+    label: 'no args',
+    run: () => api.shortcutBindingsGet(),
+    command: 'shortcut_bindings_get',
+    args: undefined,
+  },
+  {
+    exportName: 'shortcutBindingsSet',
+    label: 'wraps bindings',
+    run: () => api.shortcutBindingsSet(shortcutBindingList),
+    command: 'shortcut_bindings_set',
+    args: { bindings: shortcutBindingList },
+  },
+  {
+    exportName: 'messageSetFavorite',
+    label: 'sets favorite flag',
+    run: () => api.messageSetFavorite('msg-1', true),
+    command: 'message_set_favorite',
+    args: { messageId: 'msg-1', favorite: true },
+  },
+  {
+    exportName: 'messageListFavorites',
+    label: 'defaults projectId to null',
+    run: () => api.messageListFavorites(),
+    command: 'message_list_favorites',
+    args: { projectId: null },
+  },
+  {
+    exportName: 'messageListFavorites',
+    label: 'explicit projectId',
+    run: () => api.messageListFavorites('project-1'),
+    command: 'message_list_favorites',
+    args: { projectId: 'project-1' },
+  },
+  {
+    exportName: 'smartFilterList',
+    label: 'defaults projectId to null',
+    run: () => api.smartFilterList(),
+    command: 'smart_filter_list',
+    args: { projectId: null },
+  },
+  {
+    exportName: 'smartFilterList',
+    label: 'explicit projectId',
+    run: () => api.smartFilterList('project-1'),
+    command: 'smart_filter_list',
+    args: { projectId: 'project-1' },
+  },
+  {
+    exportName: 'smartFilterSave',
+    label: 'defaults projectId and id to null',
+    run: () => api.smartFilterSave('Planned', smartFilterAst),
+    command: 'smart_filter_save',
+    args: { id: null, name: 'Planned', projectId: null, filterAst: smartFilterAst },
+  },
+  {
+    exportName: 'smartFilterSave',
+    label: 'explicit projectId and id',
+    run: () => api.smartFilterSave('Planned', smartFilterAst, 'project-1', 'filter-1'),
+    command: 'smart_filter_save',
+    args: {
+      id: 'filter-1',
+      name: 'Planned',
+      projectId: 'project-1',
+      filterAst: smartFilterAst,
+    },
+  },
+  {
+    exportName: 'smartFilterDelete',
+    label: 'deletes by id',
+    run: () => api.smartFilterDelete('filter-1'),
+    command: 'smart_filter_delete',
+    args: { id: 'filter-1' },
+  },
+  {
+    exportName: 'conversationBatchAction',
+    label: 'wraps input',
+    run: () => api.conversationBatchAction(batchInput),
+    command: 'conversation_batch_action',
+    args: { input: batchInput },
+  },
+  {
+    exportName: 'conversationPickExportDir',
+    label: 'no args',
+    run: () => api.conversationPickExportDir(),
+    command: 'conversation_pick_export_dir',
+    args: undefined,
+  },
+  {
+    exportName: 'conversationListTrash',
+    label: 'no args',
+    run: () => api.conversationListTrash(),
+    command: 'conversation_list_trash',
+    args: undefined,
+  },
+  {
+    exportName: 'conversationTrash',
+    label: 'moves conversation to trash',
+    run: () => api.conversationTrash('conv-1'),
+    command: 'conversation_trash',
+    args: { conversationId: 'conv-1' },
+  },
+  {
+    exportName: 'conversationRestore',
+    label: 'defaults fallbackProjectId to null',
+    run: () => api.conversationRestore('conv-1'),
+    command: 'conversation_restore',
+    args: { conversationId: 'conv-1', fallbackProjectId: null },
+  },
+  {
+    exportName: 'conversationRestore',
+    label: 'explicit fallbackProjectId',
+    run: () => api.conversationRestore('conv-1', 'project-1'),
+    command: 'conversation_restore',
+    args: { conversationId: 'conv-1', fallbackProjectId: 'project-1' },
+  },
+  {
+    exportName: 'conversationPurge',
+    label: 'wraps input',
+    run: () => api.conversationPurge(purgeInput),
+    command: 'conversation_purge',
+    args: { input: purgeInput },
+  },
+  {
+    exportName: 'windowDetachConversation',
+    label: 'defaults viewMode and bounds to null',
+    run: () => api.windowDetachConversation('conv-1'),
+    command: 'window_detach_conversation',
+    args: { conversationId: 'conv-1', viewMode: null, bounds: null },
+  },
+  {
+    exportName: 'windowDetachConversation',
+    label: 'explicit viewMode and bounds',
+    run: () => api.windowDetachConversation('conv-1', 'focus', detachedBounds),
+    command: 'window_detach_conversation',
+    args: { conversationId: 'conv-1', viewMode: 'focus', bounds: detachedBounds },
+  },
+  {
+    exportName: 'windowReclaimBounds',
+    label: 'defaults screen dimensions to null',
+    run: () => api.windowReclaimBounds('win-1', detachedBounds),
+    command: 'window_reclaim_bounds',
+    args: {
+      windowId: 'win-1',
+      bounds: detachedBounds,
+      screenWidth: null,
+      screenHeight: null,
+    },
+  },
+  {
+    exportName: 'windowReclaimBounds',
+    label: 'explicit screen dimensions',
+    run: () => api.windowReclaimBounds('win-1', detachedBounds, 1920, 1080),
+    command: 'window_reclaim_bounds',
+    args: {
+      windowId: 'win-1',
+      bounds: detachedBounds,
+      screenWidth: 1920,
+      screenHeight: 1080,
+    },
+  },
+  {
+    exportName: 'windowSummonMain',
+    label: 'no args',
+    run: () => api.windowSummonMain(),
+    command: 'window_summon_main',
+    args: undefined,
+  },
+  {
+    exportName: 'windowGlobalShortcutGet',
+    label: 'no args',
+    run: () => api.windowGlobalShortcutGet(),
+    command: 'window_global_shortcut_get',
+    args: undefined,
+  },
+  {
+    exportName: 'windowGlobalShortcutSet',
+    label: 'sets enabled and chord',
+    run: () => api.windowGlobalShortcutSet(true, 'CommandOrControl+Shift+Space'),
+    command: 'window_global_shortcut_set',
+    args: { enabled: true, chord: 'CommandOrControl+Shift+Space' },
+  },
+  {
+    exportName: 'captureScreenRegion',
+    label: 'wraps request',
+    run: () => api.captureScreenRegion(captureRequest),
+    command: 'capture_screen_region',
+    args: { request: captureRequest },
+  },
+  {
+    exportName: 'captureCommitAnnotated',
+    label: 'defaults flattenedPngBase64 to null',
+    run: () => api.captureCommitAnnotated(captureAnnotation),
+    command: 'capture_commit_annotated',
+    args: { annotation: captureAnnotation, flattenedPngBase64: null },
+  },
+  {
+    exportName: 'captureCommitAnnotated',
+    label: 'explicit flattened png',
+    run: () => api.captureCommitAnnotated(captureAnnotation, 'iVBORw0KGgo='),
+    command: 'capture_commit_annotated',
+    args: { annotation: captureAnnotation, flattenedPngBase64: 'iVBORw0KGgo=' },
+  },
+  {
+    exportName: 'captureCancelTemp',
+    label: 'cancels temp capture',
+    run: () => api.captureCancelTemp('temp-1'),
+    command: 'capture_cancel_temp',
+    args: { tempId: 'temp-1' },
+  },
+])
+
+// ---------------------------------------------------------------------------
+// Tabs, message branching, mentions, brands, templates, context & ephemeral (B01-B07)
+// ---------------------------------------------------------------------------
+
+const tabLayout = {
+  conversationId: 'conv-1',
+  tabIds: ['art-1', 'art-2'],
+  pinned: ['art-1'],
+  split: true,
+  activeId: 'art-1',
+  expanded: true,
+}
+const mentionRef = {
+  kind: 'artifactVersion',
+  id: 'art-1',
+  versionId: 'ver-1',
+  scope: 'conversation',
+  excerptHash: 'hash-1',
+  label: 'Artifact',
+  valid: true,
+}
+const brandPalette = { primary: '#3366ff', surface: '#ffffff' }
+const brandFontRefs = ['font-1']
+const brandAssetIds = ['asset-1']
+const templateInput = {
+  name: 'Brief',
+  artifactType: 'html',
+  content: '<h1>{{title}}</h1>',
+  params: [{ key: 'title', label: 'Title', kind: 'string', required: true }],
+  defaults: { title: 'Hello' },
+  assetHashes: ['abc123'],
+}
+const previewAttachments = [{ sliceId: 'slice-1', assetId: 'asset-1' }]
+const previewSources = [{ sourceId: 'src-1', title: 'Spec' }]
+const previewEditTarget = { artifactId: 'art-1', versionId: 'ver-1', target: editTarget }
+const previewArtifactContext = { artifactId: 'art-1', versionId: 'ver-1' }
+
+defineWrapperCases('Tauri API: tabs, branching, mentions, brands, templates, context & ephemeral', [
+  {
+    exportName: 'artifactTabsGet',
+    label: 'reads tabs for conversation',
+    run: () => api.artifactTabsGet('conv-1'),
+    command: 'artifact_tabs_get',
+    args: { conversationId: 'conv-1' },
+  },
+  {
+    exportName: 'artifactTabsSave',
+    label: 'wraps layout',
+    run: () => api.artifactTabsSave(tabLayout),
+    command: 'artifact_tabs_save',
+    args: { layout: tabLayout },
+  },
+  {
+    exportName: 'chatBranchRetry',
+    label: 'defaults content and requestId to null',
+    run: () => api.chatBranchRetry('conv-1', 'msg-1', 'model-1'),
+    command: 'chat_branch_retry',
+    args: {
+      conversationId: 'conv-1',
+      parentMessageId: 'msg-1',
+      modelId: 'model-1',
+      content: null,
+      requestId: null,
+    },
+  },
+  {
+    exportName: 'chatBranchRetry',
+    label: 'explicit content and requestId',
+    run: () =>
+      api.chatBranchRetry('conv-1', 'msg-1', 'model-1', 'Retry text', 'req-1'),
+    command: 'chat_branch_retry',
+    args: {
+      conversationId: 'conv-1',
+      parentMessageId: 'msg-1',
+      modelId: 'model-1',
+      content: 'Retry text',
+      requestId: 'req-1',
+    },
+  },
+  {
+    exportName: 'messageSelectVariant',
+    label: 'selects variant',
+    run: () => api.messageSelectVariant('conv-1', 'msg-1', 'variant-2'),
+    command: 'message_select_variant',
+    args: { conversationId: 'conv-1', parentMessageId: 'msg-1', variantId: 'variant-2' },
+  },
+  {
+    exportName: 'mentionSearchCandidates',
+    label: 'defaults kind to null',
+    run: () => api.mentionSearchCandidates('conv-1', 'art'),
+    command: 'mention_search_candidates',
+    args: { conversationId: 'conv-1', query: 'art', kind: null },
+  },
+  {
+    exportName: 'mentionSearchCandidates',
+    label: 'explicit kind',
+    run: () => api.mentionSearchCandidates('conv-1', 'art', 'artifactVersion'),
+    command: 'mention_search_candidates',
+    args: { conversationId: 'conv-1', query: 'art', kind: 'artifactVersion' },
+  },
+  {
+    exportName: 'mentionResolveAndVerify',
+    label: 'wraps mentions',
+    run: () => api.mentionResolveAndVerify('conv-1', [mentionRef]),
+    command: 'mention_resolve_and_verify',
+    args: { conversationId: 'conv-1', mentions: [mentionRef] },
+  },
+  {
+    exportName: 'projectBrandGet',
+    label: 'reads brand profile',
+    run: () => api.projectBrandGet('project-1'),
+    command: 'project_brand_get',
+    args: { projectId: 'project-1' },
+  },
+  {
+    exportName: 'projectBrandSave',
+    label: 'wraps brand fields',
+    run: () =>
+      api.projectBrandSave('project-1', brandPalette, brandFontRefs, brandAssetIds),
+    command: 'project_brand_save',
+    args: {
+      projectId: 'project-1',
+      palette: brandPalette,
+      fontRefs: brandFontRefs,
+      assetIds: brandAssetIds,
+    },
+  },
+  {
+    exportName: 'projectBrandPreviewDiff',
+    label: 'wraps brand fields',
+    run: () =>
+      api.projectBrandPreviewDiff(
+        'project-1',
+        brandPalette,
+        brandFontRefs,
+        brandAssetIds,
+      ),
+    command: 'project_brand_preview_diff',
+    args: {
+      projectId: 'project-1',
+      palette: brandPalette,
+      fontRefs: brandFontRefs,
+      assetIds: brandAssetIds,
+    },
+  },
+  {
+    exportName: 'templateList',
+    label: 'no args',
+    run: () => api.templateList(),
+    command: 'template_list',
+    args: undefined,
+  },
+  {
+    exportName: 'templateSave',
+    label: 'wraps input',
+    run: () => api.templateSave(templateInput),
+    command: 'template_save',
+    args: { input: templateInput },
+  },
+  {
+    exportName: 'templateRender',
+    label: 'forwards id and values',
+    run: () => api.templateRender('template-1', { title: 'Hello' }),
+    command: 'template_render',
+    args: { id: 'template-1', values: { title: 'Hello' } },
+  },
+  {
+    exportName: 'templateExport',
+    label: 'exports by id',
+    run: () => api.templateExport('template-1'),
+    command: 'template_export',
+    args: { id: 'template-1' },
+  },
+  {
+    exportName: 'templateImport',
+    label: 'forwards raw json',
+    run: () => api.templateImport('{"name":"Brief"}'),
+    command: 'template_import',
+    args: { rawJson: '{"name":"Brief"}' },
+  },
+  {
+    exportName: 'contextPlanInspect',
+    label: 'defaults modelId to null',
+    run: () => api.contextPlanInspect('conv-1'),
+    command: 'context_plan_inspect',
+    args: { conversationId: 'conv-1', modelId: null },
+  },
+  {
+    exportName: 'contextPlanInspect',
+    label: 'explicit modelId',
+    run: () => api.contextPlanInspect('conv-1', 'model-1'),
+    command: 'context_plan_inspect',
+    args: { conversationId: 'conv-1', modelId: 'model-1' },
+  },
+  {
+    exportName: 'contextItemSetPolicy',
+    label: 'defaults tokenEstimate and modelId to null',
+    run: () => api.contextItemSetPolicy('conv-1', 'item-1', 'message', true, false),
+    command: 'context_item_set_policy',
+    args: {
+      conversationId: 'conv-1',
+      itemId: 'item-1',
+      itemKind: 'message',
+      pinned: true,
+      excluded: false,
+      tokenEstimate: null,
+      modelId: null,
+    },
+  },
+  {
+    exportName: 'contextItemSetPolicy',
+    label: 'explicit tokenEstimate and modelId',
+    run: () =>
+      api.contextItemSetPolicy(
+        'conv-1',
+        'item-1',
+        'message',
+        false,
+        true,
+        1200,
+        'model-1',
+      ),
+    command: 'context_item_set_policy',
+    args: {
+      conversationId: 'conv-1',
+      itemId: 'item-1',
+      itemKind: 'message',
+      pinned: false,
+      excluded: true,
+      tokenEstimate: 1200,
+      modelId: 'model-1',
+    },
+  },
+  {
+    exportName: 'contextSummaryUpdate',
+    label: 'defaults undo and modelId',
+    run: () => api.contextSummaryUpdate('conv-1', 'Summary'),
+    command: 'context_summary_update',
+    args: {
+      conversationId: 'conv-1',
+      summaryText: 'Summary',
+      undo: false,
+      modelId: null,
+    },
+  },
+  {
+    exportName: 'contextSummaryUpdate',
+    label: 'explicit undo and modelId',
+    run: () => api.contextSummaryUpdate('conv-1', 'Updated summary', true, 'model-1'),
+    command: 'context_summary_update',
+    args: {
+      conversationId: 'conv-1',
+      summaryText: 'Updated summary',
+      undo: true,
+      modelId: 'model-1',
+    },
+  },
+  {
+    exportName: 'ephemeralSessionCreate',
+    label: 'defaults title to null',
+    run: () => api.ephemeralSessionCreate(),
+    command: 'ephemeral_session_create',
+    args: { title: null },
+  },
+  {
+    exportName: 'ephemeralSessionCreate',
+    label: 'explicit title',
+    run: () => api.ephemeralSessionCreate('Scratch'),
+    command: 'ephemeral_session_create',
+    args: { title: 'Scratch' },
+  },
+  {
+    exportName: 'ephemeralSessionClose',
+    label: 'closes session',
+    run: () => api.ephemeralSessionClose('conv-ephemeral'),
+    command: 'ephemeral_session_close',
+    args: { conversationId: 'conv-ephemeral' },
+  },
+  {
+    exportName: 'chatPreviewRedactedRequest',
+    label: 'defaults optional fields',
+    run: () => api.chatPreviewRedactedRequest('conv-1', 'model-1', 'Draft'),
+    command: 'chat_preview_redacted_request',
+    args: {
+      conversationId: 'conv-1',
+      modelId: 'model-1',
+      draftContent: 'Draft',
+      ephemeral: false,
+      attachments: [],
+      sources: [],
+      editTarget: null,
+      activeArtifact: null,
+      searchProviderId: null,
+      webSearchEnabled: null,
+      toolApprovalPolicy: null,
+    },
+  },
+  {
+    exportName: 'chatPreviewRedactedRequest',
+    label: 'explicit optional fields',
+    run: () =>
+      api.chatPreviewRedactedRequest(
+        'conv-1',
+        'model-1',
+        'Draft',
+        true,
+        previewAttachments,
+        previewSources,
+        previewEditTarget,
+        previewArtifactContext,
+        'search-1',
+        true,
+        'ask',
+      ),
+    command: 'chat_preview_redacted_request',
+    args: {
+      conversationId: 'conv-1',
+      modelId: 'model-1',
+      draftContent: 'Draft',
+      ephemeral: true,
+      attachments: previewAttachments,
+      sources: previewSources,
+      editTarget: previewEditTarget,
+      activeArtifact: previewArtifactContext,
+      searchProviderId: 'search-1',
+      webSearchEnabled: true,
+      toolApprovalPolicy: 'ask',
+    },
+  },
+])
+
+// ---------------------------------------------------------------------------
+// Visual editing: composition, node ops, annotations & isolated HTML (C01-C04)
+// ---------------------------------------------------------------------------
+
+const visualPatch = {
+  nodeIds: ['node-1'],
+  stylePatch: { color: '#ff0000' },
+  text: 'Updated',
+}
+const visualOps = [
+  {
+    op: 'move',
+    nodeId: 'node-1',
+    parentId: 'root',
+    index: 1,
+    rect: { x: 1, y: 2, width: 3, height: 4 },
+  },
+]
+const regionDrafts = [
+  { region: { x: 0, y: 0, width: 100, height: 50 }, note: 'Check margin', proposedFragment: '<div/>' },
+]
+const proposalBatchInput = {
+  conversationId: 'conv-1',
+  artifactId: 'art-1',
+  baseVersionId: 'ver-1',
+  proposalIds: ['prop-1'],
+  decisions: [{ proposalId: 'prop-1', decision: 'accept' }],
+}
+const isolatedEditInput = {
+  conversationId: 'conv-1',
+  artifactId: 'art-1',
+  baseVersionId: 'ver-1',
+  sourceRange: { start: 10, end: 20 },
+  nodeFingerprint: 'fp-1',
+  nonce: 'nonce-1',
+  operations: [{ op: 'setText', text: 'Updated' }],
+}
+
+defineWrapperCases('Tauri API: visual editing', [
+  {
+    exportName: 'artifactApplyVisualPatch',
+    label: 'wraps visual patch',
+    run: () => api.artifactApplyVisualPatch('conv-1', 'art-1', 'ver-1', visualPatch),
+    command: 'artifact_apply_visual_patch',
+    args: {
+      conversationId: 'conv-1',
+      artifactId: 'art-1',
+      baseVersionId: 'ver-1',
+      patch: visualPatch,
+    },
+  },
+  {
+    exportName: 'artifactApplyNodeOps',
+    label: 'wraps node operations',
+    run: () => api.artifactApplyNodeOps('conv-1', 'art-1', 'ver-1', visualOps),
+    command: 'artifact_apply_node_ops',
+    args: {
+      conversationId: 'conv-1',
+      artifactId: 'art-1',
+      baseVersionId: 'ver-1',
+      operations: visualOps,
+    },
+  },
+  {
+    exportName: 'artifactRegionAnnotationsBatch',
+    label: 'wraps annotation drafts',
+    run: () =>
+      api.artifactRegionAnnotationsBatch('conv-1', 'art-1', 'ver-1', regionDrafts),
+    command: 'artifact_region_annotations_batch',
+    args: {
+      conversationId: 'conv-1',
+      artifactId: 'art-1',
+      baseVersionId: 'ver-1',
+      items: regionDrafts,
+    },
+  },
+  {
+    exportName: 'artifactProposalResolveBatch',
+    label: 'wraps input',
+    run: () => api.artifactProposalResolveBatch(proposalBatchInput),
+    command: 'artifact_proposal_resolve_batch',
+    args: { input: proposalBatchInput },
+  },
+  {
+    exportName: 'artifactIsolatedInspectTree',
+    label: 'defaults versionId to null',
+    run: () => api.artifactIsolatedInspectTree('conv-1', 'art-1'),
+    command: 'artifact_isolated_inspect_tree',
+    args: { conversationId: 'conv-1', artifactId: 'art-1', versionId: null },
+  },
+  {
+    exportName: 'artifactIsolatedInspectTree',
+    label: 'explicit versionId',
+    run: () => api.artifactIsolatedInspectTree('conv-1', 'art-1', 'ver-2'),
+    command: 'artifact_isolated_inspect_tree',
+    args: { conversationId: 'conv-1', artifactId: 'art-1', versionId: 'ver-2' },
+  },
+  {
+    exportName: 'artifactIsolatedIssueNonce',
+    label: 'no args',
+    run: () => api.artifactIsolatedIssueNonce(),
+    command: 'artifact_isolated_issue_nonce',
+    args: undefined,
+  },
+  {
+    exportName: 'artifactIsolatedApplyEdits',
+    label: 'wraps input',
+    run: () => api.artifactIsolatedApplyEdits(isolatedEditInput),
+    command: 'artifact_isolated_apply_edits',
+    args: { input: isolatedEditInput },
+  },
+])
+
+// ---------------------------------------------------------------------------
+// Agent routing, parallel compare, task control & evidence (D01-D05)
+// ---------------------------------------------------------------------------
+
+const routingRuleList = [
+  {
+    taskKind: 'coding',
+    primaryId: 'model-1',
+    allowedFallbacks: ['model-2'],
+    consent: true,
+  },
+]
+const compareBranches = [
+  {
+    runId: 'run-1',
+    modelId: 'model-1',
+    status: 'done',
+    content: 'Answer',
+    usageTokens: 120,
+  },
+]
+const claimList = [
+  {
+    claimId: 'claim-1',
+    claimText: 'X is true',
+    snapshotIds: ['snap-1'],
+    maxAgeDays: 7,
+  },
+]
+const locateScope = {
+  conversationId: 'conv-1',
+  projectId: 'project-1',
+  bindingId: 'bind-1',
+  messageId: 'msg-1',
+  artifactId: 'art-1',
+  versionId: 'ver-1',
+}
+
+defineWrapperCases('Tauri API: routing, compare, task control & evidence', [
+  {
+    exportName: 'routingRulesGet',
+    label: 'no args',
+    run: () => api.routingRulesGet(),
+    command: 'routing_rules_get',
+    args: undefined,
+  },
+  {
+    exportName: 'routingRulesSave',
+    label: 'wraps rules',
+    run: () => api.routingRulesSave(routingRuleList),
+    command: 'routing_rules_save',
+    args: { rules: routingRuleList },
+  },
+  {
+    exportName: 'routingResolveFallback',
+    label: 'forwards routing inputs',
+    run: () =>
+      api.routingResolveFallback('coding', 'rateLimit', ['model-1', 'model-2']),
+    command: 'routing_resolve_fallback',
+    args: {
+      taskKind: 'coding',
+      errorKind: 'rateLimit',
+      availableModelIds: ['model-1', 'model-2'],
+    },
+  },
+  {
+    exportName: 'compareRunStart',
+    label: 'defaults optional fields',
+    run: () => api.compareRunStart('conv-1', ['model-1', 'model-2'], 10000),
+    command: 'compare_run_start',
+    args: {
+      conversationId: 'conv-1',
+      modelIds: ['model-1', 'model-2'],
+      budgetTokens: 10000,
+      perRunEstimate: null,
+      synthesisReserve: null,
+      projectId: null,
+    },
+  },
+  {
+    exportName: 'compareRunStart',
+    label: 'explicit optional fields',
+    run: () =>
+      api.compareRunStart(
+        'conv-1',
+        ['model-1', 'model-2'],
+        10000,
+        1500,
+        2000,
+        'project-1',
+      ),
+    command: 'compare_run_start',
+    args: {
+      conversationId: 'conv-1',
+      modelIds: ['model-1', 'model-2'],
+      budgetTokens: 10000,
+      perRunEstimate: 1500,
+      synthesisReserve: 2000,
+      projectId: 'project-1',
+    },
+  },
+  {
+    exportName: 'compareRunGet',
+    label: 'defaults conversationId and projectId',
+    run: () => api.compareRunGet('compare-1'),
+    command: 'compare_run_get',
+    args: { compareId: 'compare-1', conversationId: null, projectId: null },
+  },
+  {
+    exportName: 'compareRunGet',
+    label: 'explicit conversationId and projectId',
+    run: () => api.compareRunGet('compare-1', 'conv-1', 'project-1'),
+    command: 'compare_run_get',
+    args: { compareId: 'compare-1', conversationId: 'conv-1', projectId: 'project-1' },
+  },
+  {
+    exportName: 'compareRunList',
+    label: 'defaults projectId to null',
+    run: () => api.compareRunList('conv-1'),
+    command: 'compare_run_list',
+    args: { conversationId: 'conv-1', projectId: null },
+  },
+  {
+    exportName: 'compareRunList',
+    label: 'explicit projectId',
+    run: () => api.compareRunList('conv-1', 'project-1'),
+    command: 'compare_run_list',
+    args: { conversationId: 'conv-1', projectId: 'project-1' },
+  },
+  {
+    exportName: 'compareRunSynthesize',
+    label: 'defaults optional fields',
+    run: () => api.compareRunSynthesize('compare-1', compareBranches),
+    command: 'compare_run_synthesize',
+    args: {
+      compareId: 'compare-1',
+      branchResults: compareBranches,
+      synthesisTokens: null,
+      conversationId: null,
+      projectId: null,
+    },
+  },
+  {
+    exportName: 'compareRunSynthesize',
+    label: 'explicit optional fields',
+    run: () =>
+      api.compareRunSynthesize('compare-1', compareBranches, 2500, 'conv-1', 'project-1'),
+    command: 'compare_run_synthesize',
+    args: {
+      compareId: 'compare-1',
+      branchResults: compareBranches,
+      synthesisTokens: 2500,
+      conversationId: 'conv-1',
+      projectId: 'project-1',
+    },
+  },
+  {
+    exportName: 'compareRunCancel',
+    label: 'defaults conversationId and projectId',
+    run: () => api.compareRunCancel('compare-1'),
+    command: 'compare_run_cancel',
+    args: { compareId: 'compare-1', conversationId: null, projectId: null },
+  },
+  {
+    exportName: 'compareRunCancel',
+    label: 'explicit conversationId and projectId',
+    run: () => api.compareRunCancel('compare-1', 'conv-1', 'project-1'),
+    command: 'compare_run_cancel',
+    args: { compareId: 'compare-1', conversationId: 'conv-1', projectId: 'project-1' },
+  },
+  {
+    exportName: 'taskProgressPause',
+    label: 'defaults checkpoint and outputVersionId',
+    run: () => api.taskProgressPause('conv-1', 'task-1'),
+    command: 'task_progress_pause',
+    args: {
+      conversationId: 'conv-1',
+      taskId: 'task-1',
+      checkpoint: null,
+      outputVersionId: null,
+    },
+  },
+  {
+    exportName: 'taskProgressPause',
+    label: 'explicit checkpoint and outputVersionId',
+    run: () => api.taskProgressPause('conv-1', 'task-1', 'checkpoint-1', 'ver-1'),
+    command: 'task_progress_pause',
+    args: {
+      conversationId: 'conv-1',
+      taskId: 'task-1',
+      checkpoint: 'checkpoint-1',
+      outputVersionId: 'ver-1',
+    },
+  },
+  {
+    exportName: 'taskProgressResume',
+    label: 'resumes task',
+    run: () => api.taskProgressResume('conv-1', 'task-1'),
+    command: 'task_progress_resume',
+    args: { conversationId: 'conv-1', taskId: 'task-1' },
+  },
+  {
+    exportName: 'taskProgressSkipStep',
+    label: 'skips step',
+    run: () => api.taskProgressSkipStep('conv-1', 'task-1', 'step-1'),
+    command: 'task_progress_skip_step',
+    args: { conversationId: 'conv-1', taskId: 'task-1', stepId: 'step-1' },
+  },
+  {
+    exportName: 'taskProgressRetryStep',
+    label: 'retries step',
+    run: () => api.taskProgressRetryStep('conv-1', 'task-1', 'step-1'),
+    command: 'task_progress_retry_step',
+    args: { conversationId: 'conv-1', taskId: 'task-1', stepId: 'step-1' },
+  },
+  {
+    exportName: 'taskProgressEditSteps',
+    label: 'wraps step edits',
+    run: () =>
+      api.taskProgressEditSteps('conv-1', 'task-1', [['step-1', 'Updated step']]),
+    command: 'task_progress_edit_steps',
+    args: {
+      conversationId: 'conv-1',
+      taskId: 'task-1',
+      edits: [['step-1', 'Updated step']],
+    },
+  },
+  {
+    exportName: 'taskProgressSupplement',
+    label: 'adds note',
+    run: () => api.taskProgressSupplement('conv-1', 'task-1', 'Extra context'),
+    command: 'task_progress_supplement',
+    args: { conversationId: 'conv-1', taskId: 'task-1', note: 'Extra context' },
+  },
+  {
+    exportName: 'evidenceVerifyClaims',
+    label: 'wraps claims',
+    run: () => api.evidenceVerifyClaims('conv-1', claimList),
+    command: 'evidence_verify_claims',
+    args: { conversationId: 'conv-1', claims: claimList },
+  },
+  {
+    exportName: 'evidenceLocateQuote',
+    label: 'defaults all scope fields to null',
+    run: () => api.evidenceLocateQuote('snap-1', 'quoted text'),
+    command: 'evidence_locate_quote',
+    args: {
+      snapshotId: 'snap-1',
+      quote: 'quoted text',
+      conversationId: null,
+      projectId: null,
+      bindingId: null,
+      messageId: null,
+      artifactId: null,
+      versionId: null,
+    },
+  },
+  {
+    exportName: 'evidenceLocateQuote',
+    label: 'forwards explicit scope',
+    run: () => api.evidenceLocateQuote('snap-1', 'quoted text', locateScope),
+    command: 'evidence_locate_quote',
+    args: {
+      snapshotId: 'snap-1',
+      quote: 'quoted text',
+      conversationId: 'conv-1',
+      projectId: 'project-1',
+      bindingId: 'bind-1',
+      messageId: 'msg-1',
+      artifactId: 'art-1',
+      versionId: 'ver-1',
+    },
+  },
+  {
+    exportName: 'sourceSnapshotRefresh',
+    label: 'defaults fetchedContent and conversationId',
+    run: () => api.sourceSnapshotRefresh('bind-1', 'snap-old'),
+    command: 'source_snapshot_refresh',
+    args: {
+      bindingId: 'bind-1',
+      oldSnapshotId: 'snap-old',
+      fetchedContent: null,
+      conversationId: null,
+    },
+  },
+  {
+    exportName: 'sourceSnapshotRefresh',
+    label: 'explicit fetchedContent and conversationId',
+    run: () => api.sourceSnapshotRefresh('bind-1', 'snap-old', 'new content', 'conv-1'),
+    command: 'source_snapshot_refresh',
+    args: {
+      bindingId: 'bind-1',
+      oldSnapshotId: 'snap-old',
+      fetchedContent: 'new content',
+      conversationId: 'conv-1',
+    },
+  },
+  {
+    exportName: 'sourceBindingConfirmUpdate',
+    label: 'forwards confirm flag',
+    run: () => api.sourceBindingConfirmUpdate('refresh-1', true),
+    command: 'source_binding_confirm_update',
+    args: { refreshId: 'refresh-1', confirm: true },
+  },
+])
+
+// ---------------------------------------------------------------------------
+// New artifact types: Image, Sheet, Chart Data Binding, Slides & PPTX (E01-E06)
+// ---------------------------------------------------------------------------
+
+const imageGenerateInput = {
+  conversationId: 'conv-1',
+  prompt: 'A red fox in snow',
+  referenceIds: ['asset-1'],
+  count: 2,
+  seed: 42,
+  modelId: 'model-1',
+  consentGranted: true,
+}
+const imageEditInput = {
+  conversationId: 'conv-1',
+  artifactId: 'art-1',
+  versionId: 'ver-1',
+  maskId: 'mask-1',
+  crop: { x: 0, y: 0, width: 100, height: 100 },
+  padding: { top: 1, right: 1, bottom: 1, left: 1 },
+  scale: 1.5,
+  alpha: true,
+  params: { prompt: 'Upscale' },
+}
+const sheetWorkbook = {
+  sheets: [{ name: 'Sheet1', columnTypes: ['string', 'number'], cells: [['Item', '1']] }],
+  columnTypes: ['string', 'number'],
+  cells: [['Item', '1']],
+  warnings: [],
+}
+const sheetQuery = {
+  sheetName: 'Sheet1',
+  filters: [{ column: 0, op: 'contains', value: 'Item' }],
+  pivot: { groupBy: 0, valueColumn: 1, agg: 'sum' },
+}
+const slidePage = {
+  id: 'slide-1',
+  title: 'Intro',
+  shapes: [],
+  notes: 'Speaker notes',
+  script: '',
+  slideRevision: 1,
+}
+const slideExportOptions = {
+  pageSize: '16:9',
+  shapes: [],
+  notesMode: 'speaker',
+  fontMap: { Inter: 'Google Sans' },
+}
+
+defineWrapperCases('Tauri API: Image, Sheet, Chart, Slides & PPTX', [
+  {
+    exportName: 'imageGenerateCandidates',
+    label: 'wraps input',
+    run: () => api.imageGenerateCandidates(imageGenerateInput),
+    command: 'image_generate_candidates',
+    args: { input: imageGenerateInput },
+  },
+  {
+    exportName: 'imageCommitCandidate',
+    label: 'defaults title to null',
+    run: () => api.imageCommitCandidate('conv-1', 'candidate-1'),
+    command: 'image_commit_candidate',
+    args: { conversationId: 'conv-1', candidateId: 'candidate-1', title: null },
+  },
+  {
+    exportName: 'imageCommitCandidate',
+    label: 'explicit title',
+    run: () => api.imageCommitCandidate('conv-1', 'candidate-1', 'Hero image'),
+    command: 'image_commit_candidate',
+    args: { conversationId: 'conv-1', candidateId: 'candidate-1', title: 'Hero image' },
+  },
+  {
+    exportName: 'imageEditApply',
+    label: 'wraps input',
+    run: () => api.imageEditApply(imageEditInput),
+    command: 'image_edit_apply',
+    args: { input: imageEditInput },
+  },
+  {
+    exportName: 'imageCapabilitiesGet',
+    label: 'defaults modelId to null',
+    run: () => api.imageCapabilitiesGet(),
+    command: 'image_capabilities_get',
+    args: { modelId: null },
+  },
+  {
+    exportName: 'imageCapabilitiesGet',
+    label: 'explicit modelId',
+    run: () => api.imageCapabilitiesGet('model-1'),
+    command: 'image_capabilities_get',
+    args: { modelId: 'model-1' },
+  },
+  {
+    exportName: 'sheetImportFile',
+    label: 'forwards sheet source',
+    run: () => api.sheetImportFile('conv-1', 'Budget', 'xlsx', 'raw-bytes'),
+    command: 'sheet_import_file',
+    args: {
+      conversationId: 'conv-1',
+      title: 'Budget',
+      format: 'xlsx',
+      rawContent: 'raw-bytes',
+    },
+  },
+  {
+    exportName: 'sheetUpdateCells',
+    label: 'wraps workbook',
+    run: () =>
+      api.sheetUpdateCells('conv-1', 'art-1', 'ver-1', sheetWorkbook),
+    command: 'sheet_update_cells',
+    args: {
+      conversationId: 'conv-1',
+      artifactId: 'art-1',
+      baseVersionId: 'ver-1',
+      workbook: sheetWorkbook,
+    },
+  },
+  {
+    exportName: 'sheetQueryPivot',
+    label: 'defaults versionId to null',
+    run: () => api.sheetQueryPivot('conv-1', 'art-1', sheetQuery),
+    command: 'sheet_query_pivot',
+    args: {
+      conversationId: 'conv-1',
+      artifactId: 'art-1',
+      versionId: null,
+      query: sheetQuery,
+    },
+  },
+  {
+    exportName: 'sheetQueryPivot',
+    label: 'explicit versionId',
+    run: () => api.sheetQueryPivot('conv-1', 'art-1', sheetQuery, 'ver-1'),
+    command: 'sheet_query_pivot',
+    args: {
+      conversationId: 'conv-1',
+      artifactId: 'art-1',
+      versionId: 'ver-1',
+      query: sheetQuery,
+    },
+  },
+  {
+    exportName: 'sheetExportFile',
+    label: 'defaults allowOverwrite to false',
+    run: () => api.sheetExportFile('conv-1', 'art-1', 'C:/out/report.csv', 'csv'),
+    command: 'sheet_export_file',
+    args: {
+      conversationId: 'conv-1',
+      artifactId: 'art-1',
+      targetPath: 'C:/out/report.csv',
+      format: 'csv',
+      allowOverwrite: false,
+    },
+  },
+  {
+    exportName: 'sheetExportFile',
+    label: 'explicit allowOverwrite and xlsx',
+    run: () =>
+      api.sheetExportFile('conv-1', 'art-1', 'C:/out/report.xlsx', 'xlsx', true),
+    command: 'sheet_export_file',
+    args: {
+      conversationId: 'conv-1',
+      artifactId: 'art-1',
+      targetPath: 'C:/out/report.xlsx',
+      format: 'xlsx',
+      allowOverwrite: true,
+    },
+  },
+  {
+    exportName: 'sheetRunPythonAnalysis',
+    label: 'forwards analysis inputs',
+    run: () =>
+      api.sheetRunPythonAnalysis(
+        'conv-1',
+        'dataset-1',
+        'A1:B2',
+        'print(1)',
+        sheetQuery,
+      ),
+    command: 'sheet_run_python_analysis',
+    args: {
+      conversationId: 'conv-1',
+      datasetArtifactId: 'dataset-1',
+      range: 'A1:B2',
+      script: 'print(1)',
+      query: sheetQuery,
+    },
+  },
+  {
+    exportName: 'chartBindDataset',
+    label: 'forwards binding fields',
+    run: () =>
+      api.chartBindDataset(
+        'art-1',
+        'dataset-1',
+        'ver-1',
+        'A1:B2',
+        'hash-1',
+        { sales: 'total' },
+      ),
+    command: 'chart_bind_dataset',
+    args: {
+      artifactId: 'art-1',
+      datasetArtifactId: 'dataset-1',
+      datasetVersion: 'ver-1',
+      range: 'A1:B2',
+      scriptHash: 'hash-1',
+      seriesMap: { sales: 'total' },
+    },
+  },
+  {
+    exportName: 'chartDataBindingGet',
+    label: 'reads binding',
+    run: () => api.chartDataBindingGet('binding-1'),
+    command: 'chart_data_binding_get',
+    args: { bindingId: 'binding-1' },
+  },
+  {
+    exportName: 'chartRecomputeBinding',
+    label: 'defaults optional fields to null',
+    run: () => api.chartRecomputeBinding('binding-1'),
+    command: 'chart_recompute_binding',
+    args: {
+      bindingId: 'binding-1',
+      newDatasetVersion: null,
+      newSeriesMap: null,
+    },
+  },
+  {
+    exportName: 'chartRecomputeBinding',
+    label: 'explicit optional fields',
+    run: () =>
+      api.chartRecomputeBinding('binding-1', 'ver-2', { sales: 'revenue' }),
+    command: 'chart_recompute_binding',
+    args: {
+      bindingId: 'binding-1',
+      newDatasetVersion: 'ver-2',
+      newSeriesMap: { sales: 'revenue' },
+    },
+  },
+  {
+    exportName: 'slidesReorder',
+    label: 'forwards slide order',
+    run: () =>
+      api.slidesReorder('conv-1', 'art-1', 'ver-1', ['slide-2', 'slide-1']),
+    command: 'slides_reorder',
+    args: {
+      conversationId: 'conv-1',
+      artifactId: 'art-1',
+      baseVersionId: 'ver-1',
+      slideIds: ['slide-2', 'slide-1'],
+    },
+  },
+  {
+    exportName: 'slidesUpdatePage',
+    label: 'defaults theme to null',
+    run: () => api.slidesUpdatePage('conv-1', 'art-1', 'ver-1', slidePage),
+    command: 'slides_update_page',
+    args: {
+      conversationId: 'conv-1',
+      artifactId: 'art-1',
+      baseVersionId: 'ver-1',
+      page: slidePage,
+      theme: null,
+    },
+  },
+  {
+    exportName: 'slidesUpdatePage',
+    label: 'explicit theme',
+    run: () => api.slidesUpdatePage('conv-1', 'art-1', 'ver-1', slidePage, 'editorial'),
+    command: 'slides_update_page',
+    args: {
+      conversationId: 'conv-1',
+      artifactId: 'art-1',
+      baseVersionId: 'ver-1',
+      page: slidePage,
+      theme: 'editorial',
+    },
+  },
+  {
+    exportName: 'slidesRedoSinglePage',
+    label: 'defaults newNotes to null',
+    run: () =>
+      api.slidesRedoSinglePage('conv-1', 'art-1', 'ver-1', 'slide-1', 'New title'),
+    command: 'slides_redo_single_page',
+    args: {
+      conversationId: 'conv-1',
+      artifactId: 'art-1',
+      baseVersionId: 'ver-1',
+      slideId: 'slide-1',
+      newTitle: 'New title',
+      newNotes: null,
+    },
+  },
+  {
+    exportName: 'slidesRedoSinglePage',
+    label: 'explicit newNotes',
+    run: () =>
+      api.slidesRedoSinglePage(
+        'conv-1',
+        'art-1',
+        'ver-1',
+        'slide-1',
+        'New title',
+        'Speaker notes',
+      ),
+    command: 'slides_redo_single_page',
+    args: {
+      conversationId: 'conv-1',
+      artifactId: 'art-1',
+      baseVersionId: 'ver-1',
+      slideId: 'slide-1',
+      newTitle: 'New title',
+      newNotes: 'Speaker notes',
+    },
+  },
+  {
+    exportName: 'artifactExportPptx',
+    label: 'defaults versionId and allowOverwrite',
+    run: () =>
+      api.artifactExportPptx('conv-1', 'art-1', 'C:/out/deck.pptx', slideExportOptions),
+    command: 'artifact_export_pptx',
+    args: {
+      conversationId: 'conv-1',
+      artifactId: 'art-1',
+      versionId: null,
+      targetPath: 'C:/out/deck.pptx',
+      options: slideExportOptions,
+      allowOverwrite: false,
+    },
+  },
+  {
+    exportName: 'artifactExportPptx',
+    label: 'explicit versionId and allowOverwrite',
+    run: () =>
+      api.artifactExportPptx(
+        'conv-1',
+        'art-1',
+        'C:/out/deck.pptx',
+        slideExportOptions,
+        'ver-2',
+        true,
+      ),
+    command: 'artifact_export_pptx',
+    args: {
+      conversationId: 'conv-1',
+      artifactId: 'art-1',
+      versionId: 'ver-2',
+      targetPath: 'C:/out/deck.pptx',
+      options: slideExportOptions,
+      allowOverwrite: true,
+    },
+  },
+])
+
+// ---------------------------------------------------------------------------
+// Project board, dependencies, workflows, storage, transfer, custom types & sync (F01-F08)
+// ---------------------------------------------------------------------------
+
+const boardState = {
+  projectId: 'project-1',
+  nodes: [
+    { id: 'node-1', kind: 'note', label: 'Intro', x: 10, y: 20, width: 160, height: 80 },
+  ],
+  edges: [],
+  transform: { x: 0, y: 0, scale: 1 },
+  updatedAt: 123,
+}
+const dependencyUpdateInput = {
+  artifactId: 'art-1',
+  fromVersion: 'ver-1',
+  toVersion: 'ver-2',
+  updateSet: ['art-2'],
+}
+const workflowSteps = [{ id: 'step-1', title: 'Draft outline', toolName: null }]
+const workflowParams = [
+  { key: 'tone', label: 'Tone', required: true, defaultValue: 'formal' },
+]
+const workflowRunInput = {
+  workflowId: 'workflow-1',
+  inputRefs: ['art-1'],
+  paramValues: { tone: 'formal' },
+  toolAuthorized: true,
+  maxStepsBeforeCheckpoint: 5,
+}
+const retentionPolicy = { retention: 5, keepLatest: true }
+const customTypeDefinition = {
+  typeKey: '  custom-card  ',
+  schemaVersion: 1,
+  renderer: { kind: 'html' },
+  exportModes: ['html'],
+}
+const syncScopeInput = {
+  projectId: 'project-1',
+  selectedVersionIds: ['ver-1', 'ver-2'],
+  includeAssets: true,
+  includeBoard: true,
+}
+
+defineWrapperCases('Tauri API: board, dependencies, workflows, storage, transfer, custom types & sync', [
+  {
+    exportName: 'projectBoardGet',
+    label: 'reads board',
+    run: () => api.projectBoardGet('project-1'),
+    command: 'project_board_get',
+    args: { projectId: 'project-1' },
+  },
+  {
+    exportName: 'projectBoardSave',
+    label: 'wraps board',
+    run: () => api.projectBoardSave(boardState),
+    command: 'project_board_save',
+    args: { board: boardState },
+  },
+  {
+    exportName: 'projectBoardBuildAiPreview',
+    label: 'forwards selection',
+    run: () => api.projectBoardBuildAiPreview('project-1', ['node-1', 'node-2']),
+    command: 'project_board_build_ai_preview',
+    args: { projectId: 'project-1', selection: ['node-1', 'node-2'] },
+  },
+  {
+    exportName: 'artifactDependencyLink',
+    label: 'defaults pinnedVersionId to null',
+    run: () => api.artifactDependencyLink('art-1', 'art-2'),
+    command: 'artifact_dependency_link',
+    args: {
+      sourceArtifactId: 'art-1',
+      targetArtifactId: 'art-2',
+      pinnedVersionId: null,
+    },
+  },
+  {
+    exportName: 'artifactDependencyLink',
+    label: 'explicit pinnedVersionId',
+    run: () => api.artifactDependencyLink('art-1', 'art-2', 'ver-1'),
+    command: 'artifact_dependency_link',
+    args: {
+      sourceArtifactId: 'art-1',
+      targetArtifactId: 'art-2',
+      pinnedVersionId: 'ver-1',
+    },
+  },
+  {
+    exportName: 'artifactDependencyImpact',
+    label: 'forwards versions',
+    run: () => api.artifactDependencyImpact('art-1', 'ver-1', 'ver-2'),
+    command: 'artifact_dependency_impact',
+    args: { sourceArtifactId: 'art-1', fromVersion: 'ver-1', toVersion: 'ver-2' },
+  },
+  {
+    exportName: 'artifactDependencyUpdateSelected',
+    label: 'wraps input',
+    run: () => api.artifactDependencyUpdateSelected(dependencyUpdateInput),
+    command: 'artifact_dependency_update_selected',
+    args: { input: dependencyUpdateInput },
+  },
+  {
+    exportName: 'workflowSaveFromSession',
+    label: 'defaults projectId to null',
+    run: () =>
+      api.workflowSaveFromSession(null, 'Draft flow', workflowSteps, workflowParams),
+    command: 'workflow_save_from_session',
+    args: {
+      projectId: null,
+      name: 'Draft flow',
+      steps: workflowSteps,
+      paramsDef: workflowParams,
+    },
+  },
+  {
+    exportName: 'workflowSaveFromSession',
+    label: 'explicit projectId',
+    run: () =>
+      api.workflowSaveFromSession(
+        'project-1',
+        'Draft flow',
+        workflowSteps,
+        workflowParams,
+      ),
+    command: 'workflow_save_from_session',
+    args: {
+      projectId: 'project-1',
+      name: 'Draft flow',
+      steps: workflowSteps,
+      paramsDef: workflowParams,
+    },
+  },
+  {
+    exportName: 'workflowList',
+    label: 'defaults projectId to null',
+    run: () => api.workflowList(),
+    command: 'workflow_list',
+    args: { projectId: null },
+  },
+  {
+    exportName: 'workflowList',
+    label: 'explicit projectId',
+    run: () => api.workflowList('project-1'),
+    command: 'workflow_list',
+    args: { projectId: 'project-1' },
+  },
+  {
+    exportName: 'workflowRunStart',
+    label: 'wraps input',
+    run: () => api.workflowRunStart(workflowRunInput),
+    command: 'workflow_run_start',
+    args: { input: workflowRunInput },
+  },
+  {
+    exportName: 'workflowRunResume',
+    label: 'forwards authorization',
+    run: () => api.workflowRunResume('run-1', true),
+    command: 'workflow_run_resume',
+    args: { runId: 'run-1', toolAuthorized: true },
+  },
+  {
+    exportName: 'storageUsageReport',
+    label: 'no args',
+    run: () => api.storageUsageReport(),
+    command: 'storage_usage_report',
+    args: undefined,
+  },
+  {
+    exportName: 'storageCleanupPreview',
+    label: 'no args',
+    run: () => api.storageCleanupPreview(),
+    command: 'storage_cleanup_preview',
+    args: undefined,
+  },
+  {
+    exportName: 'storageCleanupCommit',
+    label: 'commits preview',
+    run: () => api.storageCleanupCommit('preview-1'),
+    command: 'storage_cleanup_commit',
+    args: { previewId: 'preview-1' },
+  },
+  {
+    exportName: 'backupRetentionApply',
+    label: 'wraps policy',
+    run: () => api.backupRetentionApply(retentionPolicy),
+    command: 'backup_retention_apply',
+    args: { policy: retentionPolicy },
+  },
+  {
+    exportName: 'projectTransferExport',
+    label: 'defaults allowOverwrite to false',
+    run: () => api.projectTransferExport('project-1', 'C:/out/project.zip'),
+    command: 'project_transfer_export',
+    args: {
+      projectId: 'project-1',
+      targetPath: 'C:/out/project.zip',
+      allowOverwrite: false,
+    },
+  },
+  {
+    exportName: 'projectTransferExport',
+    label: 'explicit allowOverwrite',
+    run: () => api.projectTransferExport('project-1', 'C:/out/project.zip', true),
+    command: 'project_transfer_export',
+    args: {
+      projectId: 'project-1',
+      targetPath: 'C:/out/project.zip',
+      allowOverwrite: true,
+    },
+  },
+  {
+    exportName: 'projectTransferInspect',
+    label: 'inspects archive',
+    run: () => api.projectTransferInspect('C:/out/project.zip'),
+    command: 'project_transfer_inspect',
+    args: { archivePath: 'C:/out/project.zip' },
+  },
+  {
+    exportName: 'projectTransferImport',
+    label: 'imports archive',
+    run: () => api.projectTransferImport('C:/out/project.zip'),
+    command: 'project_transfer_import',
+    args: { archivePath: 'C:/out/project.zip' },
+  },
+  {
+    exportName: 'customArtifactTypeRegister',
+    label: 'trims typeKey',
+    run: () => api.customArtifactTypeRegister(customTypeDefinition),
+    command: 'custom_artifact_type_register',
+    args: {
+      definition: { ...customTypeDefinition, typeKey: 'custom-card' },
+    },
+  },
+  {
+    exportName: 'customArtifactTypeList',
+    label: 'no args',
+    run: () => api.customArtifactTypeList(),
+    command: 'custom_artifact_type_list',
+    args: undefined,
+  },
+  {
+    exportName: 'customArtifactTypeUnregister',
+    label: 'trims typeKey',
+    run: () => api.customArtifactTypeUnregister('  custom-card  '),
+    command: 'custom_artifact_type_unregister',
+    args: { typeKey: 'custom-card' },
+  },
+  {
+    exportName: 'syncConfigGet',
+    label: 'no args',
+    run: () => api.syncConfigGet(),
+    command: 'sync_config_get',
+    args: undefined,
+  },
+  {
+    exportName: 'syncPreviewScope',
+    label: 'defaults include flags to false',
+    run: () => api.syncPreviewScope('project-1', ['ver-1']),
+    command: 'sync_preview_scope',
+    args: {
+      projectId: 'project-1',
+      selectedVersionIds: ['ver-1'],
+      includeBoard: false,
+      includeAssets: false,
+    },
+  },
+  {
+    exportName: 'syncPreviewScope',
+    label: 'forwards distinct include flags',
+    run: () => api.syncPreviewScope('project-1', ['ver-1'], true, false),
+    command: 'sync_preview_scope',
+    args: {
+      projectId: 'project-1',
+      selectedVersionIds: ['ver-1'],
+      includeBoard: true,
+      includeAssets: false,
+    },
+  },
+  {
+    exportName: 'syncEnable',
+    label: 'defaults optional fields',
+    run: () => api.syncEnable('https://sync.example.test', ['project-1'], 'device-2'),
+    command: 'sync_enable',
+    args: {
+      endpoint: 'https://sync.example.test',
+      projectIds: ['project-1'],
+      pairedDeviceId: 'device-2',
+      selectedVersionIds: null,
+      includeAssets: false,
+      includeBoard: false,
+      pairingSecret: null,
+      projectScopes: null,
+    },
+  },
+  {
+    exportName: 'syncEnable',
+    label: 'explicit optional fields',
+    run: () =>
+      api.syncEnable(
+        'https://sync.example.test',
+        ['project-1'],
+        'device-2',
+        ['ver-1'],
+        true,
+        false,
+        'pair-secret',
+        [syncScopeInput],
+      ),
+    command: 'sync_enable',
+    args: {
+      endpoint: 'https://sync.example.test',
+      projectIds: ['project-1'],
+      pairedDeviceId: 'device-2',
+      selectedVersionIds: ['ver-1'],
+      includeAssets: true,
+      includeBoard: false,
+      pairingSecret: 'pair-secret',
+      projectScopes: [syncScopeInput],
+    },
+  },
+  {
+    exportName: 'syncRunOnce',
+    label: 'sends empty args object',
+    run: () => api.syncRunOnce(),
+    command: 'sync_run_once',
+    args: {},
+  },
+  {
+    exportName: 'syncDisableAndRevoke',
+    label: 'no args',
+    run: () => api.syncDisableAndRevoke(),
+    command: 'sync_disable_and_revoke',
+    args: undefined,
+  },
+  {
+    exportName: 'syncConfirmRemoteDelete',
+    label: 'forwards confirmation without remote receipt',
+    run: () => api.syncConfirmRemoteDelete('project-1', 'object-1', true),
+    command: 'sync_confirm_remote_delete',
+    args: {
+      projectId: 'project-1',
+      objectId: 'object-1',
+      confirmed: true,
+      remoteReceiptId: null,
+    },
+  },
+])
+
+// ---------------------------------------------------------------------------
+// Privacy, strict offline & outbound audit (F06)
+// ---------------------------------------------------------------------------
+
+defineWrapperCases('Tauri API: privacy, strict offline & outbound audit', [
+  {
+    exportName: 'strictOfflineSet',
+    label: 'sets offline flag',
+    run: () => api.strictOfflineSet(true),
+    command: 'strict_offline_set',
+    args: { offline: true },
+  },
+  {
+    exportName: 'outboundAuditList',
+    label: 'defaults limit to null',
+    run: () => api.outboundAuditList(),
+    command: 'outbound_audit_list',
+    args: { limit: null },
+  },
+  {
+    exportName: 'outboundAuditList',
+    label: 'explicit limit',
+    run: () => api.outboundAuditList(50),
+    command: 'outbound_audit_list',
+    args: { limit: 50 },
+  },
+  {
+    exportName: 'outboundAuditClear',
+    label: 'no args',
+    run: () => api.outboundAuditClear(),
+    command: 'outbound_audit_clear',
+    args: undefined,
+  },
+])
+
+// ---------------------------------------------------------------------------
 // Streaming Channel wrappers
 // ---------------------------------------------------------------------------
 
@@ -1989,6 +3926,7 @@ const channelCases: ChannelCase[] = [
       toolApprovalPolicy: null,
       webSearchEnabled: null,
       editTarget: null,
+      taskKind: null,
     },
     events: [{ type: 'delta', text: 'Hi' }],
   },
@@ -2009,6 +3947,7 @@ const channelCases: ChannelCase[] = [
         'ask',
         true,
         editTargetRef,
+        'artifact',
       ),
     command: 'chat_send',
     args: {
@@ -2023,6 +3962,7 @@ const channelCases: ChannelCase[] = [
       toolApprovalPolicy: 'ask',
       webSearchEnabled: true,
       editTarget: editTargetRef,
+      taskKind: 'artifact',
     },
     events: [{ type: 'done', requestId: 'req-1' }],
   },
@@ -2040,6 +3980,7 @@ const channelCases: ChannelCase[] = [
       searchProviderId: null,
       toolApprovalPolicy: null,
       webSearchEnabled: null,
+      taskKind: null,
     },
     events: [{ type: 'delta', text: 'Retry' }],
   },
@@ -2056,6 +3997,7 @@ const channelCases: ChannelCase[] = [
         'search-1',
         'allow',
         false,
+        'analysis',
       ),
     command: 'chat_retry',
     args: {
@@ -2066,6 +4008,7 @@ const channelCases: ChannelCase[] = [
       searchProviderId: 'search-1',
       toolApprovalPolicy: 'allow',
       webSearchEnabled: false,
+      taskKind: 'analysis',
     },
     events: [{ type: 'done', requestId: 'req-2' }],
   },
@@ -2085,6 +4028,7 @@ const channelCases: ChannelCase[] = [
       searchProviderId: null,
       toolApprovalPolicy: null,
       webSearchEnabled: null,
+      taskKind: null,
     },
     events: [{ type: 'delta', text: 'Edited reply' }],
   },
@@ -2103,6 +4047,7 @@ const channelCases: ChannelCase[] = [
         'search-1',
         'deny',
         true,
+        'coding',
       ),
     command: 'chat_edit_resend',
     args: {
@@ -2115,6 +4060,7 @@ const channelCases: ChannelCase[] = [
       searchProviderId: 'search-1',
       toolApprovalPolicy: 'deny',
       webSearchEnabled: true,
+      taskKind: 'coding',
     },
     events: [{ type: 'done', requestId: 'req-3' }],
   },

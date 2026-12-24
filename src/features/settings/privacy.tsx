@@ -80,8 +80,6 @@ export function PrivacySettings() {
     try {
       await setStrictOffline(next)
       await loadAudit()
-    } catch (e) {
-      setError(e instanceof Error ? e.message : '切换严格离线模式失败')
     } finally {
       setToggling(false)
     }

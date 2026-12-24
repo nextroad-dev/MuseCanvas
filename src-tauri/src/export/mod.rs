@@ -187,6 +187,9 @@ pub fn export_artifact_with_override(
             format_structured_json_export(doc, sources_manifest.clone(), sources)?,
             "演示文稿 JSON".to_owned(),
         ),
+        (ExportMode::Raw, ArtifactType::WebApp) => {
+            return Err(AppError::invalid("网页产物请使用可运行站点 ZIP 导出，清单 JSON 不是完整站点"));
+        }
         (ExportMode::Raw, ArtifactType::Custom(_)) => (
             format_structured_json_export(doc, sources_manifest.clone(), sources)?,
             "自定义作品 JSON（含来源清单）".to_owned(),
@@ -904,7 +907,14 @@ mod tests {
         assert!(fs::read_to_string(&code_out.written_path).unwrap().contains("pub fn sum"));
 
         // 3. HTML raw warning vs safe static copy
-        let html_doc = sample_doc(ArtifactType::Html, "演示页", "<!doctype html><html><body><h1>Hi</h1><script>alert(1)</script></body></html>", Some("html"));
+        let html_doc = sample_doc(ArtifactType::Html, "演示页", r#"<!doctype html><html><body>
+            <h1>Hi</h1>
+            <script>window.__unsafeExportRan = true; fetch('http://127.0.0.1:1425/blocked/script')</script>
+            <img src="http://127.0.0.1:1425/blocked/image" onerror="window.__unsafeExportRan = true">
+            <iframe src="http://127.0.0.1:1425/blocked/frame"></iframe>
+            <style>@import 'http://127.0.0.1:1425/blocked/style'; body { background: url('http://127.0.0.1:1425/blocked/css') }</style>
+            <a href="javascript:window.__unsafeExportRan=true">Static link</a>
+            </body></html>"#, Some("html"));
         let html_raw = export_artifact(
             &html_doc,
             &ExportRequest {
@@ -940,6 +950,9 @@ mod tests {
         let safe_text = fs::read_to_string(&html_safe.written_path).unwrap();
         assert!(!safe_text.to_ascii_lowercase().contains("<script"));
         assert!(safe_text.contains("Content-Security-Policy"));
+        assert!(!safe_text.contains("127.0.0.1:1425"));
+        assert!(!safe_text.contains("__unsafeExportRan"));
+        assert!(!safe_text.contains("<iframe"));
 
         // 4. SVG raw vs safe static
         let svg_doc = sample_doc(ArtifactType::Svg, "架构图", svg_sample, Some("svg"));

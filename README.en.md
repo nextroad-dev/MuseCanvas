@@ -40,6 +40,13 @@ All conversations, artifacts, local indexes, and settings remain on your machine
   - Past versions stay read-only; restoring any version appends a new version preserving full lineage (`agent`/`user` provenance and SHA-256 hashes).
 - **Safe Multi-Format Export**: Export raw files for all 6 types, **Safe Static Copies** for HTML/SVG (stripping scripts and external references), offline PDF export (native WebView2 on Windows / WKWebView on macOS), PNG export, and optional source attribution sidecars (`.sources.md` / `.sources.json`).
 
+#### Imported Website Output (Artifact 2.0 · Partial Implementation)
+
+- Choose **Import website output** in the artifact canvas, select a prebuilt `dist` with the native directory picker, review it, and confirm. Files and binary assets become an app-managed, read-only version independent of the original directory; updates require reimporting.
+- Includes read-only file browsing, history references, backup, and project transfer. The runnable-site ZIP preserves scripts and requires an explicit risk acknowledgement; it is not a sanitized Safe Static Copy. Imports are limited to 2,000 files, 20 MiB per file, and 100 MiB total.
+- **Runtime preview remains disabled in release builds pending native validation on all three platforms.** Strict offline mode also disables execution while keeping file browsing and export available. Browser development mode uses bundled example files only and never reads a local directory or executes the sample site. The current path baseline is relative base / hash routing, not root-relative assets or history fallback.
+- Source-project compilation, dependency installation, project configuration/scripts, and HMR are not implemented. Imported output is not the original React source project.
+
 ### 2. Built-In Creative Agent Runtime & Controlled Tooling
 
 - **Rust-Side Streaming Runtime**: Handles context assembly, multi-turn tool execution, streaming deltas, cooperative cancellation (`request_id -> CancellationToken`), and token usage tracking.
@@ -57,7 +64,7 @@ All conversations, artifacts, local indexes, and settings remain on your machine
   - Anthropic Messages (`/v1/messages`)
   - Google Gemini (`generateContent` / `streamGenerateContent`)
 - **13 Built-In Presets + Custom Endpoints**: OpenAI, Anthropic, Google Gemini, DeepSeek, Moonshot (Kimi), Zhipu AI (GLM), Qwen (DashScope), Volcengine Ark (Doubao), OpenRouter, SiliconFlow, Ollama, LM Studio, plus optional pluggable **ChatGPT / Codex OAuth (PKCE)** and arbitrary compatible custom endpoints with batch model discovery.
-- **Zero-Plaintext Credential Boundary**: API keys and OAuth tokens are stored exclusively via Rust `keyring` in **Windows Credential Manager**, **macOS Keychain**, or **Linux Secret Service** (GNOME Keyring / KWallet) — never in SQLite, frontend state, logs, or source files.
+- **System Credential Storage**: API keys and OAuth tokens are stored exclusively via Rust `keyring` in **Windows Credential Manager**, **macOS Keychain**, or **Linux Secret Service** (GNOME Keyring / KWallet). Credentials are not intentionally copied to application tables or logs; diagnostics are redacted, while imported and user-authored content may still contain sensitive data.
 
 ### 4. Local-First Persistence & Verified Backups
 
@@ -150,6 +157,8 @@ cargo test --no-fail-fast
 
 # Local desktop installer bundle
 bun run app:build
+# Builds/stages the Python sidecar for the same target/profile; Linux defaults to deb/AppImage.
+# Sidecar only: bun run app:stage-worker --target x86_64-unknown-linux-gnu
 ```
 
 ### Multi-Platform Installers & Platform Notes
@@ -157,12 +166,12 @@ bun run app:build
 GitHub Actions CI and release workflows build installers for **Windows x64** (NSIS `.exe`), **macOS Apple Silicon & Intel** (`.dmg`), and **Linux x64** (`.deb` / `.AppImage`), bundling the isolated Python WASM sandbox and publishing `SHA256SUMS.txt`.
 
 - Unsigned preview builds may require allowing the app in **System Settings → Privacy & Security** on macOS, or clicking **More info → Run anyway** in Windows SmartScreen.
-- Offline Composition PDF export currently uses native WebView2 (Windows) and WKWebView (macOS); Linux displays an unsupported notice.
+- Offline Composition PDF export currently uses native WebView2 (Windows) and WKWebView (macOS); Linux offers a portable composition JSON export.
 
 ## Security & Privacy Boundaries
 
 - **Local-First**: All conversations, artifacts, and settings stay local with no centralized account server.
-- **Credential Isolation**: API keys and OAuth tokens are persisted only in OS secure storage, never in SQLite, frontend state, or logs.
+- **Credential Isolation**: API keys and OAuth tokens are managed through OS secure storage. Diagnostics are redacted when created and persisted; review user-authored content before sharing logs, backups, or exports.
 - **Untrusted Content Isolation**: HTML/SVG artifacts and model responses are treated as untrusted input. Previews enforce strict origin/sandbox isolation, and Safe Static exports strip scripts and external references.
 - **Explicit Tool Authorization**: Tool execution is gated by explicit per-conversation policies and approvals; MCP servers never auto-connect at startup.
 - **ChatGPT / Codex Login Notice**: Uses the Codex CLI OAuth PKCE flow rather than a public third-party API; it is implemented as an optional pluggable provider alongside standard API keys and local runtimes (Ollama / LM Studio).

@@ -617,3 +617,352 @@ mod c03 {
         );
     }
 }
+
+#[cfg(test)]
+mod coverage_gaps {
+    use super::*;
+    use crate::contract::{VisualNodeOperation, VisualNodeRect};
+
+    fn op(action: &str, node_id: &str) -> VisualNodeOperation {
+        VisualNodeOperation {
+            op: action.into(),
+            node_id: node_id.into(),
+            parent_id: None,
+            index: None,
+            rect: None,
+            locked: None,
+        }
+    }
+
+    fn v1_src() -> &'static str {
+        r#"{"schemaVersion":1,"root":{"id":"root","type":"Page","children":[{"id":"g1","type":"Stack","children":[{"id":"n1","type":"Text","text":"A"},{"id":"n2","type":"Text","text":"B"}]},{"id":"n3","type":"Text","text":"C"}]}}"#
+    }
+
+    #[test]
+    fn helper_functions_cover_nested_and_edge_cases() {
+        let tree = json!({"id":"root","children":[{"id":"g","children":[{"id":"leaf"}]}]});
+        assert!(contains_descendant(&tree, "root"));
+        assert!(contains_descendant(&tree, "leaf"));
+        assert!(!contains_descendant(&tree, "missing"));
+        assert!(contains_descendant(&json!({"id":"x"}), "x"));
+
+        assert_eq!(find_node(&tree, "leaf").unwrap()["id"], "leaf");
+        assert!(find_node(&tree, "missing").is_none());
+        let mut tree_mut = tree.clone();
+        assert_eq!(find_node_mut(&mut tree_mut, "g").unwrap()["id"], "g");
+        assert!(find_node_mut(&mut tree_mut, "missing").is_none());
+        assert!(remove_node(&mut tree_mut, "leaf").is_some());
+        assert!(remove_node(&mut tree_mut, "leaf").is_none());
+
+        let cloned = clone_with_fresh_ids(&json!({"id":"a","children":[{"id":"b"}, 5]}));
+        assert_ne!(cloned["id"], "a");
+        assert_ne!(cloned["children"][0]["id"], "b");
+        assert_eq!(cloned["children"][1], 5);
+
+        let mut locked = std::collections::HashSet::new();
+        collect_inline_locked_ids(
+            &json!({"id":"a","locked":true,"children":[{"locked":true},{"id":"b","locked":true,"children":[{"id":"c","locked":true}]}]}),
+            &mut locked,
+        );
+        assert!(locked.contains("a"));
+        assert!(locked.contains("b"));
+        assert!(locked.contains("c"));
+        assert_eq!(locked.len(), 3);
+
+        let mut doc = json!({"id":"a","locked":true,"children":[{"id":"b","locked":true}]});
+        clear_inline_locked(&mut doc, "a");
+        clear_inline_locked(&mut doc, "missing");
+        assert!(doc.get("locked").is_none());
+        assert!(doc["children"][0].get("locked").is_some());
+
+        let mut locks = std::collections::HashSet::new();
+        locks.insert("a".to_owned());
+        assert_eq!(subtree_locked_id(&json!({"id":"a"}), &locks).as_deref(), Some("a"));
+        assert_eq!(subtree_locked_id(&json!({"id":"b"}), &locks), None);
+        assert_eq!(
+            subtree_locked_id(&json!({"children":[{"id":"a"}]}), &locks).as_deref(),
+            Some("a")
+        );
+    }
+
+    #[test]
+    fn visual_ops_cover_move_duplicate_delete_resize_lock_and_error_paths() {
+        let src = v1_src();
+        assert!(apply_visual_node_ops(src, &[]).unwrap_err().message.contains("不能为空"));
+        assert!(apply_visual_node_ops("not json", &[op("move", "n1")])
+            .unwrap_err()
+            .message
+            .contains("Composition JSON 无效"));
+
+        // Move parent into its own child -> cycle guard without locked descendants.
+        let cycle = apply_visual_node_ops(
+            src,
+            &[VisualNodeOperation {
+                parent_id: Some("n2".into()),
+                ..op("move", "g1")
+            }],
+        )
+        .unwrap_err();
+        assert!(cycle.message.contains("环形嵌套"));
+        assert!(apply_visual_node_ops(src, &[op("move", "n1")])
+            .unwrap_err()
+            .message
+            .contains("parentId"));
+        assert!(apply_visual_node_ops(src, &[VisualNodeOperation { parent_id: Some("n1".into()), ..op("move", "n1") }])
+            .unwrap_err()
+            .message
+            .contains("移入自身"));
+        // Moving a missing node hits remove_node not found.
+        let missing = apply_visual_node_ops(src, &[VisualNodeOperation { parent_id: Some("root".into()), ..op("move", "missing") }])
+            .unwrap_err();
+        assert!(missing.message.contains("未找到节点 missing"));
+        // Moving into missing parent hits target container not found.
+        let missing_parent = apply_visual_node_ops(src, &[VisualNodeOperation { parent_id: Some("ghost".into()), ..op("move", "n1") }])
+            .unwrap_err();
+        assert!(missing_parent.message.contains("未找到目标容器 ghost"));
+        // Moving into non-container.
+        let non_container = apply_visual_node_ops(src, &[VisualNodeOperation { parent_id: Some("n3".into()), ..op("move", "n1") }])
+            .unwrap_err();
+        assert!(non_container.message.contains("目标节点不是容器"));
+
+        // Moving into locked target container.
+        let locked_root = apply_visual_node_ops(
+            src,
+            &[
+                VisualNodeOperation { locked: Some(true), ..op("lock", "root") },
+                VisualNodeOperation { parent_id: Some("root".into()), ..op("move", "n1") },
+            ],
+        )
+        .unwrap_err();
+        assert!(locked_root.message.contains("已锁定"));
+
+        // Move reorders within container at index.
+        let reordered = apply_visual_node_ops(
+            src,
+            &[VisualNodeOperation {
+                parent_id: Some("root".into()),
+                index: Some(0),
+                ..op("move", "n3")
+            }],
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&reordered).unwrap();
+        assert_eq!(parsed["root"]["children"][0]["id"], "n3");
+
+        // Duplicate with nested children gets fresh IDs; default parent uses root id.
+        let dup_container = apply_visual_node_ops(src, &[op("duplicate", "g1")]).unwrap();
+        let parsed: Value = serde_json::from_str(&dup_container).unwrap();
+        let kids = parsed["root"]["children"].as_array().unwrap();
+        assert_eq!(kids.len(), 3);
+        assert_ne!(kids[0]["id"], kids[1]["id"]);
+        assert_ne!(kids[0]["children"][0]["id"], kids[1]["children"][0]["id"]);
+
+        let dup_err = apply_visual_node_ops(src, &[op("duplicate", "missing")]).unwrap_err();
+        assert!(dup_err.message.contains("未找到节点 missing"));
+        let dup_missing_parent = apply_visual_node_ops(
+            src,
+            &[VisualNodeOperation { parent_id: Some("ghost".into()), ..op("duplicate", "n1") }],
+        )
+        .unwrap_err();
+        assert!(dup_missing_parent.message.contains("未找到复制目标容器"));
+        let dup_non_container = apply_visual_node_ops(
+            src,
+            &[VisualNodeOperation { parent_id: Some("n3".into()), ..op("duplicate", "n1") }],
+        )
+        .unwrap_err();
+        assert!(dup_non_container.message.contains("复制目标不是容器"));
+        let dup_locked_parent = apply_visual_node_ops(
+            src,
+            &[
+                VisualNodeOperation { locked: Some(true), ..op("lock", "root") },
+                VisualNodeOperation { parent_id: Some("root".into()), ..op("duplicate", "n1") },
+            ],
+        )
+        .unwrap_err();
+        assert!(dup_locked_parent.message.contains("禁止复制节点进入"));
+
+        // Delete missing node.
+        let del_missing = apply_visual_node_ops(src, &[op("delete", "missing")]).unwrap_err();
+        assert!(del_missing.message.contains("未找到节点 missing"));
+
+        // Resize errors and success.
+        assert!(apply_visual_node_ops(src, &[op("resize", "n1")])
+            .unwrap_err()
+            .message
+            .contains("需要 rect"));
+        assert!(apply_visual_node_ops(
+            src,
+            &[VisualNodeOperation {
+                rect: Some(VisualNodeRect { x: 0.0, y: 0.0, width: 0.0, height: 10.0 }),
+                ..op("resize", "n1")
+            }]
+        )
+        .unwrap_err()
+        .message
+        .contains("宽高必须大于 0"));
+        assert!(apply_visual_node_ops(
+            src,
+            &[VisualNodeOperation {
+                rect: Some(VisualNodeRect { x: 0.0, y: 0.0, width: 10.0, height: 10.0 }),
+                ..op("resize", "missing")
+            }]
+        )
+        .unwrap_err()
+        .message
+        .contains("未找到节点 missing"));
+        let resized = apply_visual_node_ops(
+            src,
+            &[VisualNodeOperation {
+                rect: Some(VisualNodeRect { x: 1.0, y: 2.0, width: 10.0, height: 20.0 }),
+                ..op("resize", "n1")
+            }],
+        )
+        .unwrap();
+        assert!(resized.contains("\"width\": 10.0"));
+
+        // Unsupported op and lock/unlock default state.
+        assert!(apply_visual_node_ops(src, &[op("explode", "n1")])
+            .unwrap_err()
+            .message
+            .contains("不支持的节点操作"));
+        let locked = apply_visual_node_ops(src, &[op("lock", "n3")]).unwrap();
+        assert!(locked.contains("_lockedNodeIds"));
+        let unlocked = apply_visual_node_ops(&locked, &[op("unlock", "n3")]).unwrap();
+        assert!(!unlocked.contains("_lockedNodeIds"));
+        assert!(apply_visual_node_ops(src, &[op("delete", "n3")]).is_ok());
+
+        // Missing root container.
+        let no_root = apply_visual_node_ops(
+            r#"{"schemaVersion":1}"#,
+            &[op("move", "x")],
+        )
+        .unwrap_err();
+        assert!(no_root.message.contains("缺少画布根节点"));
+
+        // layout key instead of root in v1, plus non-string _lockedNodeIds entry.
+        let layout_src = r#"{"schemaVersion":1,"_lockedNodeIds":[1],"layout":{"id":"page","type":"Page","children":[{"id":"a","type":"Text"}]}}"#;
+        let out = apply_visual_node_ops(layout_src, &[op("lock", "a")]).unwrap();
+        assert!(out.contains("_lockedNodeIds"));
+    }
+
+    #[test]
+    fn v2_ops_cover_locked_variants_pruning_and_tray_cases() {
+        let src = r#"{
+          "schemaVersion": 2,
+          "components": {
+            "01950000-0000-7000-8000-000000000001": {"name": "Intro", "type": "Markdown", "props": {"content": "First"}},
+            "01950000-0000-7000-8000-000000000002": {"name": "Body", "type": "Text", "props": {"text": "Second"}},
+            "01950000-0000-7000-8000-000000000003": {"name": "Shelved", "type": "Text", "props": {"text": "Tray"}}
+          },
+          "layout": {
+            "id": "page", "type": "Page", "children": [
+              {"id": "stack-1", "type": "Stack", "children": [
+                {"ref": "01950000-0000-7000-8000-000000000001"},
+                {"ref": "01950000-0000-7000-8000-000000000002"}
+              ]}
+            ]
+          },
+          "tray": ["01950000-0000-7000-8000-000000000003"],
+          "variants": {
+            "Alt": {
+              "layout": {"id": "page", "type": "Page", "children": [
+                {"id": "stack-1", "type": "Stack", "children": [
+                  {"ref": "01950000-0000-7000-8000-000000000001"},
+                  {"ref": "01950000-0000-7000-8000-000000000002"}
+                ]}
+              ]},
+              "tray": ["01950000-0000-7000-8000-000000000003"],
+              "theme": {}
+            }
+          }
+        }"#;
+        crate::artifact_spec::validate_composition_json(src).unwrap();
+
+        // Lock a leaf via v2 wrapper and verify _lockedNodeIds survives.
+        let locked = apply_visual_node_ops(
+            src,
+            &[op("lock", "01950000-0000-7000-8000-000000000001")],
+        )
+        .unwrap();
+        assert!(locked.contains("_lockedNodeIds"));
+        // Locked component delete is rejected.
+        assert!(apply_visual_node_ops(
+            &locked,
+            &[op("delete", "01950000-0000-7000-8000-000000000001")]
+        )
+        .is_err());
+
+        // Deleting a leaf prunes variants layout and tray; duplicating adds new ids to variant trays.
+        let deleted = apply_visual_node_ops(
+            src,
+            &[op("delete", "01950000-0000-7000-8000-000000000002")],
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&deleted).unwrap();
+        assert!(parsed["components"].get("01950000-0000-7000-8000-000000000002").is_none());
+        assert_eq!(
+            parsed["variants"]["Alt"]["layout"]["children"][0]["children"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let duplicated = apply_visual_node_ops(
+            src,
+            &[VisualNodeOperation {
+                parent_id: Some("stack-1".into()),
+                ..op("duplicate", "01950000-0000-7000-8000-000000000001")
+            }],
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&duplicated).unwrap();
+        let alt_tray = parsed["variants"]["Alt"]["tray"].as_array().unwrap();
+        assert!(alt_tray.len() >= 2);
+
+        // Deleting a container removes container and all descendant components from variants.
+        let deleted_container = apply_visual_node_ops(src, &[op("delete", "stack-1")]).unwrap();
+        let parsed: Value = serde_json::from_str(&deleted_container).unwrap();
+        assert!(parsed["layout"]["children"].as_array().unwrap().is_empty());
+        assert!(parsed["variants"]["Alt"]["layout"]["children"][0]["children"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        // Move within v2 rebuilds layout.
+        let moved = apply_visual_node_ops(
+            src,
+            &[VisualNodeOperation {
+                parent_id: Some("stack-1".into()),
+                index: Some(0),
+                ..op("move", "01950000-0000-7000-8000-000000000002")
+            }],
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&moved).unwrap();
+        assert_eq!(
+            parsed["layout"]["children"][0]["children"][0]["ref"],
+            "01950000-0000-7000-8000-000000000002"
+        );
+
+        // Tray with non-string entry and unknown component id still rebuilds without panic.
+        let odd_tray = r#"{
+          "schemaVersion": 2,
+          "components": {
+            "01950000-0000-7000-8000-000000000001": {"name": "Intro", "type": "Markdown", "props": {"content": "First"}}
+          },
+          "layout": {"id":"page","type":"Page","children":[{"ref":"01950000-0000-7000-8000-000000000001"}]},
+          "tray": []
+        }"#;
+        let out = apply_visual_node_ops(
+            odd_tray,
+            &[VisualNodeOperation {
+                parent_id: Some("page".into()),
+                ..op("duplicate", "01950000-0000-7000-8000-000000000001")
+            }],
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["components"].as_object().unwrap().len(), 2);
+    }
+}

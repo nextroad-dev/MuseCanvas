@@ -1145,4 +1145,146 @@ mod tests {
         assert!(atomic_replace_file(&missing_tmp, &dest3).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn write_zip_error_branches_cover_parents_tmp_files_and_entry_count_overflow() {
+        let dir = temp_dir("write-more-errors");
+        let mut entries = BTreeMap::new();
+        entries.insert("a.txt".to_owned(), ArchiveSource::Bytes(b"ab".to_vec()));
+
+        // Destination parent path is a regular file -> create_dir_all fails.
+        let blocking = dir.join("blocking");
+        fs::write(&blocking, b"x").unwrap();
+        let err = write_zip_archive(&blocking.join("out.zip"), &entries, ArchiveLimits::default())
+            .unwrap_err();
+        assert!(err.message.contains("failed to create backup directory"));
+
+        // Pre-created directory at the temp archive path makes OpenOptions fail.
+        let dest = dir.join("out.zip");
+        fs::create_dir_all(dir.join(".out.zip.tmp")).unwrap();
+        let err = write_zip_archive(&dest, &entries, ArchiveLimits::default()).unwrap_err();
+        assert!(err.message.contains("failed to create temp archive"));
+
+        // 65536 entries exceed the 16-bit ZIP entry count field.
+        let mut many = BTreeMap::new();
+        for i in 0..65_536u32 {
+            many.insert(format!("e{i:05}"), ArchiveSource::Bytes(Vec::new()));
+        }
+        let limits = ArchiveLimits {
+            max_entries: 70_000,
+            ..ArchiveLimits::default()
+        };
+        let err = write_zip_archive(&dir.join("many.zip"), &many, limits).unwrap_err();
+        assert!(err.message.contains("65535"), "{}", err.message);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_handles_extra_fields_windows_attrs_and_payload_or_staging_failures() {
+        let dir = temp_dir("extract-extra");
+        let (_base, bytes) = single_entry_zip(&dir);
+        let eocd = eocd_offset(&bytes);
+        let cd = cd_offset_of(&bytes);
+
+        // Non-Unix origin with no reparse attrs is accepted (covers Windows-origin success branch).
+        let mut win = bytes.clone();
+        win[cd + 4..cd + 6].copy_from_slice(&0u16.to_le_bytes());
+        win[cd + 38..cd + 42].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(try_extract(&dir, "win-normal", &win).unwrap().len(), 1);
+
+        // Valid extra fields in both local and central headers are skipped correctly.
+        let old_cd_size = u32::from_le_bytes(bytes[eocd + 12..eocd + 16].try_into().unwrap()) as usize;
+        let local_end = 30 + "manifest.json".len();
+        let mut local = bytes[..local_end].to_vec();
+        local[28..30].copy_from_slice(&4u16.to_le_bytes());
+        let payload_and_cd = &bytes[local_end..cd];
+        let mut central = bytes[cd..eocd].to_vec();
+        central[30..32].copy_from_slice(&4u16.to_le_bytes());
+        let mut eocd_bytes = bytes[eocd..].to_vec();
+        eocd_bytes[12..16].copy_from_slice(&((old_cd_size + 4) as u32).to_le_bytes());
+        eocd_bytes[16..20].copy_from_slice(&((cd + 4) as u32).to_le_bytes());
+        let mut with_extra = Vec::new();
+        with_extra.extend_from_slice(&local);
+        with_extra.extend_from_slice(b"EXT1");
+        with_extra.extend_from_slice(payload_and_cd);
+        with_extra.extend_from_slice(&central);
+        with_extra.extend_from_slice(b"EXTC");
+        with_extra.extend_from_slice(&eocd_bytes);
+        assert_eq!(try_extract(&dir, "extra", &with_extra).unwrap().len(), 1);
+
+        // Declared payload larger than remaining bytes -> truncated payload error.
+        let mut trunc_payload = bytes.clone();
+        for range in [
+            (18..22, 1000u32),
+            (22..26, 1000u32),
+            (cd + 20..cd + 24, 1000u32),
+            (cd + 24..cd + 28, 1000u32),
+        ] {
+            trunc_payload[range.0].copy_from_slice(&range.1.to_le_bytes());
+        }
+        let err = try_extract(&dir, "payload-trunc", &trunc_payload).unwrap_err();
+        assert!(err.message.contains("payload is truncated"), "{}", err.message);
+
+        // Extra byte between central directory and EOCD -> trailing/unindexed bytes error.
+        let mut trailing_cd = bytes.clone();
+        trailing_cd.insert(eocd, b'X');
+        let new_eocd = eocd + 1;
+        let old_cd_size = u32::from_le_bytes(bytes[eocd + 12..eocd + 16].try_into().unwrap());
+        trailing_cd[new_eocd + 12..new_eocd + 16]
+            .copy_from_slice(&(old_cd_size + 1).to_le_bytes());
+        let err = try_extract(&dir, "cd-trailing", &trailing_cd).unwrap_err();
+        assert!(err.message.contains("trailing or unindexed bytes"), "{}", err.message);
+
+        // Pre-existing symlink in staging dir escaping staging root is rejected.
+        let escape_zip = dir.join("escape.zip");
+        let mut escape_entries = BTreeMap::new();
+        escape_entries.insert(
+            "link/evil.txt".to_owned(),
+            ArchiveSource::Bytes(b"bad".to_vec()),
+        );
+        write_zip_archive(&escape_zip, &escape_entries, ArchiveLimits::default()).unwrap();
+        let stage_sym = dir.join("stage-sym");
+        let outside = dir.join("outside");
+        fs::create_dir_all(&stage_sym).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, stage_sym.join("link")).unwrap();
+        #[cfg(unix)]
+        {
+            let err = extract_zip_archive(&escape_zip, &stage_sym, ArchiveLimits::default()).unwrap_err();
+            assert!(err.message.contains("escapes staging directory"), "{}", err.message);
+        }
+
+        // Pre-existing destination file -> create_new fails.
+        let base_zip = dir.join("base-file.zip");
+        fs::write(&base_zip, &bytes).unwrap();
+        let stage_file = dir.join("stage-file");
+        fs::create_dir_all(&stage_file).unwrap();
+        fs::write(stage_file.join("manifest.json"), b"old").unwrap();
+        let err = extract_zip_archive(&base_zip, &stage_file, ArchiveLimits::default()).unwrap_err();
+        assert!(err.message.contains("failed to extract backup entry"), "{}", err.message);
+
+        // Parent path blocked by a regular file triggers io_err.
+        let nested_zip = dir.join("nested.zip");
+        let mut nested = BTreeMap::new();
+        nested.insert(
+            "a/b.txt".to_owned(),
+            ArchiveSource::Bytes(b"nested".to_vec()),
+        );
+        write_zip_archive(&nested_zip, &nested, ArchiveLimits::default()).unwrap();
+        let stage_block = dir.join("stage-block");
+        fs::create_dir_all(&stage_block).unwrap();
+        fs::write(stage_block.join("a"), b"block").unwrap();
+        let err = extract_zip_archive(&nested_zip, &stage_block, ArchiveLimits::default()).unwrap_err();
+        assert!(err.message.contains("backup I/O failed"), "{}", err.message);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn file_crc_and_size_surfaces_read_errors() {
+        // /proc/self/mem is a regular file whose read fails with EIO.
+        let err = file_crc_and_size(Path::new("/proc/self/mem")).unwrap_err();
+        assert!(err.message.contains("failed to read backup source file"));
+    }
 }

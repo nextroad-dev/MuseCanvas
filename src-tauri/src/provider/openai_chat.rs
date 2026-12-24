@@ -390,6 +390,10 @@ impl SseHandler for OpenAiStream {
         Ok(flow)
     }
 
+    fn completed_at_eof(&self) -> bool {
+        self.finish_reason.is_some()
+    }
+
     fn on_end(&mut self) -> Vec<StreamChunk> {
         let mut chunks = Vec::new();
         if self.track_tools {

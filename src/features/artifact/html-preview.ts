@@ -10,8 +10,10 @@
  * The iframe must use `sandbox="allow-scripts"` **without** `allow-same-origin`, so preview
  * scripts can never read the app DOM, storage or IPC.
  */
+import { sanitizeArtifact } from './sanitize'
 import { useEffect, useState } from 'react'
 import { api } from '@/lib/backend'
+import { useStore } from '@/state/store'
 import { isTauriDesktop } from '@/lib/desktop'
 
 /** Sandbox attribute for HTML previews: scripts run, same-origin access never. */
@@ -34,48 +36,63 @@ function previewErrorMessage(error: unknown): string {
   return 'HTML 预览不可用。'
 }
 
+export const HTML_OFFLINE_CSP = "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+
+/** The first policy is active before any untrusted HTML token is parsed. */
+export function restrictPreviewNetwork(html: string): string {
+  return '<meta http-equiv="Content-Security-Policy" content="' + HTML_OFFLINE_CSP + '">' + sanitizeArtifact(html, 'html').srcDoc
+}
+
 /**
  * Registers `html` with the in-memory preview registry and returns the URL to embed.
  * The document is released when the html changes or the component unmounts.
  */
-export function useHtmlPreview(html: string): HtmlPreviewState {
+export function useHtmlPreview(html: string, allowNetwork = false): HtmlPreviewState {
+  const blocked = useStore((state) => state.strictOffline || state.webappPreviewOfflineBlocked)
+  const document = allowNetwork ? html : restrictPreviewNetwork(html)
   const desktop = isTauriDesktop()
-  const [state, setState] = useState<HtmlPreviewState>({
+  const requestKey = String(allowNetwork) + html
+  const [state, setState] = useState<HtmlPreviewState & { requestKey: string }>({
+    requestKey,
     src: null,
-    srcDoc: desktop ? null : html,
+    srcDoc: desktop || blocked ? null : document,
     error: null,
     ready: !desktop,
   })
 
   useEffect(() => {
+    if (blocked) {
+      setState({ requestKey, src: null, srcDoc: null, error: null, ready: true })
+      return
+    }
     if (!desktop) {
-      setState({ src: null, srcDoc: html, error: null, ready: true })
+      setState({ requestKey, src: null, srcDoc: document, error: null, ready: true })
       return
     }
     let cancelled = false
     let registeredId: string | null = null
-    setState({ src: null, srcDoc: null, error: null, ready: false })
+    setState({ requestKey, src: null, srcDoc: null, error: null, ready: false })
     void api
-      .artifactPreviewRegister(html)
+      .artifactPreviewRegister(html, allowNetwork)
       .then((registration) => {
         registeredId = registration.id
         if (cancelled) {
           void api.artifactPreviewRelease(registration.id).catch(() => {})
           return
         }
-        setState({ src: registration.url, srcDoc: null, error: null, ready: true })
+        setState({ requestKey, src: registration.url, srcDoc: null, error: null, ready: true })
       })
       .catch((error: unknown) => {
         if (cancelled) return
-        setState({ src: null, srcDoc: null, error: previewErrorMessage(error), ready: true })
+        setState({ requestKey, src: null, srcDoc: null, error: previewErrorMessage(error), ready: true })
       })
     return () => {
       cancelled = true
       if (registeredId) void api.artifactPreviewRelease(registeredId).catch(() => {})
     }
-  }, [desktop, html])
+  }, [desktop, html, document, allowNetwork, blocked])
 
-  return state
+  return blocked || state.requestKey !== requestKey ? { src: null, srcDoc: null, error: null, ready: blocked } : state
 }
 
 /** Inserts preview-only CSS (theme variables) without rewriting anything else. */

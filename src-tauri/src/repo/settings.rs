@@ -886,3 +886,141 @@ mod tests {
         assert!(mode_on.allowed_tools.iter().any(|t| t == "web.search"));
     }
 }
+
+#[cfg(test)]
+mod coverage_settings_tests {
+    use super::*;
+    use crate::contract::RuntimePreferencesPatch;
+    use crate::repo::test_conn;
+
+    #[test]
+    fn manual_model_preferences_and_sanitize_edges_are_covered() {
+        let conn = test_conn();
+        set(&conn, KEY_MANUAL_MODEL_ID, "  manual-1  ").unwrap();
+        let prefs = get_runtime_preferences(&conn).unwrap();
+        assert_eq!(prefs.manual_model_id.as_deref(), Some("manual-1"));
+
+        let set_model = update_runtime_preferences(
+            &conn,
+            &RuntimePreferencesPatch {
+                manual_model_id: Some("  m2  ".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(set_model.manual_model_id.as_deref(), Some("m2"));
+
+        let blank_model = update_runtime_preferences(
+            &conn,
+            &RuntimePreferencesPatch {
+                manual_model_id: Some("   ".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(blank_model.manual_model_id, None);
+
+        set(&conn, KEY_MANUAL_MODEL_ID, "m3").unwrap();
+        let cleared = update_runtime_preferences(
+            &conn,
+            &RuntimePreferencesPatch {
+                clear_manual_model: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cleared.manual_model_id, None);
+
+        // strict_offline success path.
+        let offline = update_runtime_preferences(
+            &conn,
+            &RuntimePreferencesPatch {
+                strict_offline: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(offline.strict_offline, true);
+
+        // Whitespace manual model value parses to None.
+        set(&conn, KEY_MANUAL_MODEL_ID, "   ").unwrap();
+        assert_eq!(get_runtime_preferences(&conn).unwrap().manual_model_id, None);
+
+        assert_eq!(sanitize_destination_host("   "), "unknown");
+        assert_eq!(
+            sanitize_destination_host("mailto:user@example.com"),
+            "example.com"
+        );
+        assert_eq!(sanitize_destination_host("https://@/"), "unknown");
+        assert_eq!(
+            sanitize_destination_host("https://user:pass@example.com:8443/path?q=1"),
+            "example.com:8443"
+        );
+    }
+
+    #[test]
+    fn update_error_paths_and_settings_query_errors_are_covered() {
+        // strict_offline write failure.
+        let conn = test_conn();
+        get_runtime_preferences(&conn).unwrap();
+        set(&conn, KEY_STRICT_OFFLINE, "false").unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER abort_strict BEFORE UPDATE ON settings
+             WHEN NEW.key = 'privacy.strict_offline'
+             BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+        )
+        .unwrap();
+        assert!(update_runtime_preferences(
+            &conn,
+            &RuntimePreferencesPatch {
+                strict_offline: Some(true),
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+        // artifact.enabled write failure.
+        let conn2 = test_conn();
+        get_runtime_preferences(&conn2).unwrap();
+        conn2
+            .execute_batch(
+                "CREATE TRIGGER abort_artifact BEFORE UPDATE ON settings
+                 WHEN NEW.key = 'artifact.enabled'
+                 BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+            )
+            .unwrap();
+        assert!(update_runtime_preferences(
+            &conn2,
+            &RuntimePreferencesPatch {
+                artifact_enabled: Some(false),
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+        // web.search.enabled write failure.
+        let conn3 = test_conn();
+        get_runtime_preferences(&conn3).unwrap();
+        set(&conn3, KEY_WEB_SEARCH_ENABLED, "true").unwrap();
+        conn3
+            .execute_batch(
+                "CREATE TRIGGER abort_web_enabled BEFORE UPDATE ON settings
+                 WHEN NEW.key = 'web.search.enabled'
+                 BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+            )
+            .unwrap();
+        assert!(update_runtime_preferences(
+            &conn3,
+            &RuntimePreferencesPatch {
+                web_search_mode: Some(WebSearchMode::Off),
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+        // Query failure on settings lookup.
+        let conn4 = test_conn();
+        conn4.execute_batch("DROP TABLE settings").unwrap();
+        assert!(get(&conn4, "any-key").is_err());
+    }
+}

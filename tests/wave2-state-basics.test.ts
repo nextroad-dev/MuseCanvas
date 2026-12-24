@@ -288,7 +288,8 @@ describe('store pure selectors and helpers', () => {
     localStorage.removeItem('muse-model:c1')
     expect(store.effectiveModelId(base, 'c1')).toBe('m2')
     expect(store.effectiveModelId(base, 'c2')).toBe('m2')
-    expect(store.effectiveModelId(base, 'c3')).toBe('m1')
+    // Empty legacy conversations without their own saved choice never inherit the global manual model.
+    expect(store.effectiveModelId(base, 'c3')).toBeNull()
     expect(store.effectiveModelId(base, null)).toBe('m1')
     expect(store.effectiveModelId({ ...base, models: { p1: [m2] }, selectedModelId: 'gone' }, null)).toBeNull()
   })
@@ -967,6 +968,56 @@ describe('store navigation, settings, drafts, providers', () => {
     await store.loadConversations()
     pendingErr.reject(new Error('late'))
     expect(await staleErrPromise).toBeNull()
+  })
+
+  it('rolls back only the failed rename while preserving concurrent conversations and later renames', async () => {
+    const cid = uid('rename-source')
+    const createdId = uid('rename-created')
+    const pending = deferred<Conversation>()
+    baseApi({ conversationCreate: async () => makeConversation(cid, { title: 'original' }), conversationRename: () => pending.promise })
+    await store.createConversation('original')
+    const rename = store.renameConversation(cid, 'optimistic')
+    baseApi({ conversationCreate: async () => makeConversation(createdId) })
+    await store.createConversation('concurrent')
+    pending.reject(new Error('rename failed'))
+    await rename
+    expect(store.getState().conversations.find((c) => c.id === createdId)).toBeTruthy()
+    expect(store.getState().activeId).toBe(createdId)
+    expect(store.getState().conversations.find((c) => c.id === cid)?.title).toBe('original')
+
+    const old = deferred<Conversation>()
+    baseApi({ conversationRename: () => old.promise })
+    const older = store.renameConversation(cid, 'older')
+    baseApi({ conversationRename: async () => makeConversation(cid, { title: 'newest' }) })
+    await store.renameConversation(cid, 'newest')
+    old.reject(new Error('late failure'))
+    await older
+    expect(store.getState().conversations.find((c) => c.id === cid)?.title).toBe('newest')
+  })
+
+  it('bounds loaded history while keeping pagination cursors for evicted messages', async () => {
+    const cid = uid('bounded-history')
+    const initial = Array.from({ length: 200 }, (_, i) => makeMessage('bounded-' + i, cid, { createdAt: i }))
+    const older = Array.from({ length: 100 }, (_, i) => makeMessage('older-' + i, cid, { createdAt: i - 100 }))
+    const newer = Array.from({ length: 100 }, (_, i) => makeMessage('newer-' + i, cid, { createdAt: i + 200 }))
+    baseApi({
+      conversationCreate: async () => makeConversation(cid),
+      messageListPage: async (_id, before, after) => {
+        const messages = before ? older : after ? newer : initial
+        return { messages, hasOlder: !before, hasNewer: false, oldestCursor: { id: messages[0]!.id, createdAt: messages[0]!.createdAt }, newestCursor: { id: messages.at(-1)!.id, createdAt: messages.at(-1)!.createdAt } }
+      },
+    })
+    await store.createConversation('history')
+    await store.loadMessages(cid)
+    await store.loadOlderMessages(cid)
+    expect(store.getState().messages[cid]).toHaveLength(240)
+    expect(store.getState().messages[cid]?.[0]?.id).toBe('older-0')
+    expect(store.getState().messagePagination[cid]?.hasNewer).toBe(true)
+    expect(store.getState().messagePagination[cid]?.newestCursor?.id).toBe(store.getState().messages[cid]?.at(-1)?.id)
+    await store.loadNewerMessages(cid)
+    expect(store.getState().messages[cid]).toHaveLength(240)
+    expect(store.getState().messages[cid]?.at(-1)?.id).toBe('newer-99')
+    expect(store.getState().messagePagination[cid]?.hasOlder).toBe(true)
   })
 
   it('loads and updates providers, models, upsert, and removal', async () => {

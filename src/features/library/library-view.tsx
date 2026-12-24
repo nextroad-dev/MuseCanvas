@@ -261,6 +261,7 @@ export function LibraryView({
                     { value: 'image', label: '图片' },
                     { value: 'sheet', label: '表格' },
                     { value: 'slides', label: '演示文稿' },
+                    { value: 'webapp', label: '网页产物' },
                   ]}
                 />
               </div>

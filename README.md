@@ -40,6 +40,13 @@
   - 历史版本只读可追溯，恢复历史版本时生成新版本并保留完整演进链路（含 `agent`/`user` 来源与 SHA-256 校验）。
 - **多形态安全导出**：支持 6 类作品原文件导出、HTML/SVG **安全静态副本**导出（自动剔除脚本与外部引用）、离屏 PDF 导出（Windows WebView2 / macOS WKWebView 原生渲染）、PNG 导出，以及可选来源引用清单（`.sources.md` / `.sources.json`）。
 
+#### 网页产物导入（Artifact 2.0 · 阶段性实现）
+
+- 在作品画布中选择「导入网页产物」，通过原生目录选择器预检并确认已构建的 `dist`。文件及二进制资源冻结到应用管理的只读版本，后续更新需重新导入，不依赖原目录继续存在。
+- 支持产物文件浏览、历史引用、备份与项目迁移；「可运行站点 ZIP」保留脚本，与净化后的安全静态副本不同，导出前须确认风险。导入上限为 2,000 个文件、单文件 20 MiB、总量 100 MiB。
+- **运行预览尚未通过三平台原生验收，发行版保持禁用**；严格离线也禁用运行预览，文件浏览与导出仍可用。浏览器开发模式仅演示内置文件，不读取本机目录、不执行示例站点。当前路径基线为相对 base / hash 路由，不承诺根相对资源或 history 回退。
+- 尚不支持源码项目编译、依赖安装、工程配置/脚本执行或 HMR；导入产物不等于恢复 React 源码。
+
 ### 2. 内置创作型 Agent 与可控工具生态
 
 - **Rust 侧流式 Agent 运行时**：统一处理上下文构建、多轮工具调用、流式响应、实时取消（`request_id -> CancellationToken`）与 Token 用量统计。
@@ -57,7 +64,7 @@
   - Anthropic Messages (`/v1/messages`)
   - Google Gemini (`generateContent` / `streamGenerateContent`)
 - **13 个预置厂商 + 自定义端点**：内置 OpenAI、Anthropic、Google Gemini、DeepSeek、Moonshot (Kimi)、智谱 AI (GLM)、通义千问 (DashScope)、火山方舟 (Doubao)、OpenRouter、SiliconFlow、Ollama、LM Studio，以及作为可选插件化入口的 **ChatGPT / Codex OAuth (PKCE)**，并支持任意兼容自定义端点与批量模型拉取。
-- **零明文落盘凭据安全**：所有 API Key 与 OAuth 令牌均通过 Rust `keyring` 保存在操作系统安全存储中——**Windows Credential Manager**、**macOS Keychain** 或 **Linux Secret Service**（GNOME Keyring / KWallet），绝不写入 SQLite、前端状态、日志或源码。
+- **系统凭据存储**：所有 API Key 与 OAuth 令牌均通过 Rust `keyring` 保存在操作系统安全存储中——**Windows Credential Manager**、**macOS Keychain** 或 **Linux Secret Service**（GNOME Keyring / KWallet）。应用不主动将这些凭据写入业务数据库或日志；外部服务错误、导入内容和用户粘贴的信息仍可能含敏感数据，诊断信息会执行脱敏。
 
 ### 4. 本地优先存储与备份恢复
 
@@ -150,6 +157,8 @@ cargo test --no-fail-fast
 
 # 本地桌面安装包构建
 bun run app:build
+# 自动构建并暂存同target/profile的Python侧车；Linux默认deb/AppImage
+# 如只需准备侧车：bun run app:stage-worker --target x86_64-unknown-linux-gnu
 ```
 
 ### 多端安装包与平台说明
@@ -157,12 +166,12 @@ bun run app:build
 仓库配置了覆盖 **Windows x64**（NSIS `.exe`）、**macOS Apple Silicon / Intel**（`.dmg`）与 **Linux x64**（`.deb` / `.AppImage`）的 GitHub Actions CI 与自动发版流水线，发布安装包默认内嵌隔离 Python WASM 沙箱与 `SHA256SUMS.txt` 校验和。
 
 - 未签名预览构建在 macOS 上可能需要在「系统设置 → 隐私与安全性」中手动放行；在 Windows SmartScreen 提示时可点击「更多信息 → 仍要运行」。
-- 离屏 Composition PDF 导出当前依赖原生 WebView2（Windows）与 WKWebView（macOS），Linux 端会给出不支持提示。
+- 离屏 Composition PDF 导出当前依赖原生 WebView2（Windows）与 WKWebView（macOS），Linux 端可导出可移植的画布 JSON 文件。
 
 ## 安全与隐私边界
 
 - **本地优先**：会话、作品与配置全部保存在本机；不依赖中心化账号系统。
-- **凭据隔离**：API Key 与 OAuth 凭据仅存于系统安全存储，永不写入数据库、前端状态或日志。
+- **凭据隔离**：API Key 与 OAuth 凭据通过系统安全存储管理；错误创建和持久化边界执行脱敏，分享日志、备份或导出内容前仍应检查其中的用户内容。
 - **不可信内容隔离**：HTML/SVG Artifact 与外部模型响应均按不可信输入处理，预览 iframe 严格隔离来源与能力，导出的「安全静态副本」过滤脚本和外部引用。
 - **显式授权**：工具调用受显式权限策略与用户审批控制，MCP 服务默认不自动连接。
 - **关于 ChatGPT / Codex 登录**：该通道使用 Codex CLI 的 OAuth PKCE 授权流程，并非面向第三方应用的公开接口，在架构中作为可插拔的可选 Provider 提供，用户可随时切换为标准 API Key 或本地模型（Ollama / LM Studio）。

@@ -127,25 +127,19 @@ function parentRoute(route: SettingsRoute): SettingsRoute | null {
         return { top: 'models', page: 'overview' }
       }
       return { top: 'models', page: 'providers' }
-    case 'tools':
-      if (route.page === 'overview') return null
+    case 'tools': {
+      let parent: SettingsRoute | null = null
       if (route.page === 'providers' || route.page === 'web-search' || route.page === 'web-fetch' || route.page === 'mcp') {
-        return { top: 'tools', page: 'overview' }
+        parent = { top: 'tools', page: 'overview' }
+      } else if (route.page === 'provider-new' || route.page === 'web-search-detail' || route.page === 'web-fetch-detail') {
+        parent = { top: 'tools', page: 'providers' }
+      } else if (route.page === 'mcp-new' || route.page === 'mcp-detail') {
+        parent = { top: 'tools', page: 'mcp' }
+      } else if ('serverId' in route) {
+        parent = { top: 'tools', page: 'mcp-detail', serverId: route.serverId }
       }
-      if (
-        route.page === 'provider-new' ||
-        route.page === 'web-search-detail' ||
-        route.page === 'web-fetch-detail'
-      ) {
-        return { top: 'tools', page: 'providers' }
-      }
-      if (route.page === 'mcp-new' || route.page === 'mcp-detail') {
-        return { top: 'tools', page: 'mcp' }
-      }
-      if ('serverId' in route) {
-        return { top: 'tools', page: 'mcp-detail', serverId: route.serverId }
-      }
-      return { top: 'tools', page: 'overview' }
+      return parent
+    }
   }
 }
 
@@ -331,12 +325,8 @@ export function SettingsModal() {
         return { top: 'tools', page: 'providers' }
       }
     }
-    if (route.top === 'tools' && 'serverId' in route) {
-      if (!mcpServers.some((s) => s.config.id === route.serverId)) {
-        return { top: 'tools', page: 'mcp' }
-      }
-    }
-    return route
+    const serverMissing = route.top === 'tools' && 'serverId' in route && !mcpServers.some((s) => s.config.id === route.serverId)
+    return serverMissing ? { top: 'tools', page: 'mcp' } : route
   })()
 
   const saveParentSnapshot = (currentKey: string) => {

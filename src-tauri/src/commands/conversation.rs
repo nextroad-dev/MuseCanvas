@@ -485,4 +485,297 @@ mod tests {
         assert!(!around.has_older);
         assert!(!around.has_newer);
     }
+
+    fn state_arg<'a>(state: &'a AppState) -> State<'a, AppState> {
+        // SAFETY: `tauri::State` is a single-reference wrapper around a managed value;
+        // tests construct it directly instead of booting a full Tauri runtime.
+        unsafe { std::mem::transmute::<&'a AppState, State<'a, AppState>>(state) }
+    }
+
+    #[test]
+    fn conversation_command_wrappers_cover_crud_settings_and_messages() {
+        let state = AppState::new(repo::test_conn(), Arc::new(InMemoryCredentialStore::new()));
+        assert!(conversation_list(state_arg(&state)).unwrap().is_empty());
+
+        let conv = conversation_create(state_arg(&state), None, None).unwrap();
+        assert_eq!(conv.title, DEFAULT_TITLE);
+        assert_eq!(conversation_list(state_arg(&state)).unwrap().len(), 1);
+
+        let project = crate::projects::repo::create(
+            &*state.db.lock().unwrap(),
+            "Project",
+            None,
+            None,
+        )
+        .unwrap();
+        let scoped = conversation_create(
+            state_arg(&state),
+            Some("Scoped".into()),
+            Some(project.id.clone()),
+        )
+        .unwrap();
+        assert_eq!(scoped.project_id.as_deref(), Some(project.id.as_str()));
+
+        let configured = conversation_configure(
+            state_arg(&state),
+            conv.id.clone(),
+            SystemPromptMode::Append,
+            Some("extra".into()),
+        )
+        .unwrap();
+        assert_eq!(configured.system_prompt_mode, SystemPromptMode::Append);
+        assert_eq!(configured.system_prompt_override.as_deref(), Some("extra"));
+        let inherited = conversation_configure(
+            state_arg(&state),
+            conv.id.clone(),
+            SystemPromptMode::Inherit,
+            None,
+        )
+        .unwrap();
+        assert_eq!(inherited.system_prompt_override, None);
+        assert_eq!(
+            conversation_configure(
+                state_arg(&state),
+                "missing".into(),
+                SystemPromptMode::Inherit,
+                None,
+            )
+            .unwrap_err()
+            .kind,
+            crate::contract::ErrorKind::NotFound
+        );
+
+        let archived =
+            conversation_set_archived(state_arg(&state), conv.id.clone(), true).unwrap();
+        assert!(archived.archived);
+        assert!(!conversation_set_archived(state_arg(&state), conv.id.clone(), false)
+            .unwrap()
+            .archived);
+
+        let allow = conversation_set_tool_approval_policy(
+            state_arg(&state),
+            conv.id.clone(),
+            ToolApprovalPolicy::Allow,
+        )
+        .unwrap();
+        assert_eq!(allow.tool_approval_policy, ToolApprovalPolicy::Allow);
+
+        let searched =
+            conversation_set_web_search_enabled(state_arg(&state), conv.id.clone(), true).unwrap();
+        assert!(searched.web_search_enabled);
+
+        let preferred = conversation_set_preferred_model(
+            state_arg(&state),
+            conv.id.clone(),
+            Some("model-1".into()),
+        )
+        .unwrap();
+        assert_eq!(preferred.preferred_model_id.as_deref(), Some("model-1"));
+        let cleared =
+            conversation_set_preferred_model(state_arg(&state), conv.id.clone(), None).unwrap();
+        assert_eq!(cleared.preferred_model_id, None);
+
+        let renamed =
+            conversation_rename(state_arg(&state), conv.id.clone(), "Renamed".into()).unwrap();
+        assert_eq!(renamed.title, "Renamed");
+        assert_eq!(
+            conversation_rename(state_arg(&state), conv.id.clone(), "   ".into())
+                .unwrap_err()
+                .kind,
+            crate::contract::ErrorKind::Invalid
+        );
+
+        let msg1 = repo::message::insert(
+            &*state.db.lock().unwrap(),
+            &conv.id,
+            crate::contract::MessageRole::User,
+            "one",
+            crate::contract::MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        let msg2 = repo::message::insert(
+            &*state.db.lock().unwrap(),
+            &conv.id,
+            crate::contract::MessageRole::Assistant,
+            "two",
+            crate::contract::MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        let msg3 = repo::message::insert(
+            &*state.db.lock().unwrap(),
+            &conv.id,
+            crate::contract::MessageRole::User,
+            "three",
+            crate::contract::MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+
+        let fav = message_set_favorite(state_arg(&state), msg1.id.clone(), true).unwrap();
+        assert!(fav.favorite);
+        let favorites = message_list_favorites(state_arg(&state), None).unwrap();
+        assert_eq!(favorites.len(), 1);
+        assert_eq!(favorites[0].id, msg1.id);
+        assert!(message_list_favorites(state_arg(&state), Some(project.id.clone()))
+            .unwrap()
+            .is_empty());
+
+        assert_eq!(message_list(state_arg(&state), conv.id.clone()).unwrap().len(), 3);
+        assert_eq!(
+            message_list(state_arg(&state), "missing".into())
+                .unwrap_err()
+                .kind,
+            crate::contract::ErrorKind::NotFound
+        );
+
+        let page_before = message_list_page(
+            state_arg(&state),
+            conv.id.clone(),
+            Some(MessageCursor {
+                created_at: msg3.created_at,
+                id: msg3.id.clone(),
+            }),
+            None,
+            Some(1),
+        )
+        .unwrap();
+        assert_eq!(page_before.messages.len(), 1);
+        assert!(page_before.has_older);
+        let page_after = message_list_page(
+            state_arg(&state),
+            conv.id.clone(),
+            None,
+            Some(MessageCursor {
+                created_at: msg1.created_at,
+                id: msg1.id.clone(),
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(page_after.messages.len(), 2);
+
+        let around = message_list_around(
+            state_arg(&state),
+            conv.id.clone(),
+            msg2.id.clone(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(around.messages.len(), 3);
+
+        let saved = smart_filter_save(
+            state_arg(&state),
+            None,
+            "Filter".into(),
+            Some(project.id.clone()),
+            serde_json::json!({"q": "one"}),
+        )
+        .unwrap();
+        assert_eq!(smart_filter_list(state_arg(&state), Some(project.id.clone()))
+            .unwrap()
+            .len(), 1);
+        let updated = smart_filter_save(
+            state_arg(&state),
+            Some(saved.id.clone()),
+            "Filter 2".into(),
+            None,
+            serde_json::json!({"q": "two"}),
+        )
+        .unwrap();
+        assert_eq!(updated.name, "Filter 2");
+        smart_filter_delete(state_arg(&state), saved.id.clone()).unwrap();
+        assert!(smart_filter_list(state_arg(&state), None).unwrap().is_empty());
+
+        let batch = conversation_batch_action(
+            state_arg(&state),
+            ConversationBatchInput {
+                ids: vec![conv.id.clone()],
+                action: "archive".into(),
+                target: None,
+                request_id: "batch-1".into(),
+            },
+        )
+        .unwrap();
+        assert!(batch.item_results[0].ok);
+        assert!(!batch.idempotent_replay);
+
+        let trashed = conversation_trash(state_arg(&state), conv.id.clone()).unwrap();
+        assert!(trashed.deleted_at.is_some());
+        assert_eq!(conversation_list_trash(state_arg(&state)).unwrap().len(), 1);
+        let restored =
+            conversation_restore(state_arg(&state), conv.id.clone(), None).unwrap();
+        assert!(restored.deleted_at.is_none());
+
+        assert_eq!(
+            conversation_purge(
+                state_arg(&state),
+                ConversationPurgeInput {
+                    conversation_id: conv.id.clone(),
+                    purge_confirmed: false,
+                },
+            )
+            .unwrap_err()
+            .kind,
+            crate::contract::ErrorKind::Invalid
+        );
+        conversation_purge(
+            state_arg(&state),
+            ConversationPurgeInput {
+                conversation_id: conv.id.clone(),
+                purge_confirmed: true,
+            },
+        )
+        .unwrap();
+        assert!(conversation_list(state_arg(&state))
+            .unwrap()
+            .iter()
+            .all(|c| c.id != conv.id));
+
+        conversation_delete(state_arg(&state), scoped.id.clone()).unwrap();
+        assert_eq!(
+            conversation_delete(state_arg(&state), scoped.id.clone())
+                .unwrap_err()
+                .kind,
+            crate::contract::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn conversation_restore_reindexes_with_data_dir() {
+        let root = std::env::temp_dir().join(format!("mc-conversation-restore-{}", repo::new_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut state =
+            AppState::new(repo::test_conn(), Arc::new(InMemoryCredentialStore::new()));
+        state.data_dir = root.clone();
+        let conv = create(&state, Some("Restore me".into()), None).unwrap();
+        repo::message::insert(
+            &*state.db.lock().unwrap(),
+            &conv.id,
+            crate::contract::MessageRole::User,
+            "searchable body",
+            crate::contract::MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        conversation_trash(state_arg(&state), conv.id.clone()).unwrap();
+        let restored = conversation_restore(state_arg(&state), conv.id.clone(), None).unwrap();
+        assert_eq!(restored.id, conv.id);
+        assert!(restored.deleted_at.is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn lock_db_reports_poisoned_mutex() {
+        let state = AppState::new(repo::test_conn(), Arc::new(InMemoryCredentialStore::new()));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = state.db.lock().unwrap();
+            panic!("poison database lock");
+        }));
+        let err = lock_db(&state).unwrap_err();
+        assert_eq!(err.kind, crate::contract::ErrorKind::Internal);
+        assert!(err.message.contains("database lock poisoned"));
+    }
 }

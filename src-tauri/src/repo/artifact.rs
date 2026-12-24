@@ -343,9 +343,13 @@ pub fn create_branch(
     source: &str,
 ) -> AppResult<ArtifactDocument> {
     let base_doc = read_scoped(conn, data_dir, conversation_id, artifact_id, Some(from_version_id))?;
+    if base_doc.r#type == ArtifactType::WebApp && content != base_doc.content {
+        return Err(AppError::invalid("网页产物分支只能引用已有快照，修改文件请重新导入"));
+    }
     validate_content(content)?;
     validate_source(source)?;
     validate_typed_content(base_doc.r#type, content)?;
+    verify_webapp_blobs(data_dir, base_doc.r#type, content)?;
     let new_ver_id = new_id();
     let stored = store_content(data_dir, &new_ver_id, content)?;
     let branch_id = new_id();
@@ -482,10 +486,65 @@ pub fn create_with_summary(
     tool_call_id: Option<&str>,
     call_hash: Option<&str>,
 ) -> AppResult<ArtifactDocument> {
+    if artifact_type == ArtifactType::WebApp {
+        return Err(AppError::invalid("网页产物只能通过已确认的目录导入创建，不能提交任意文件清单"));
+    }
+    create_with_summary_inner(conn, data_dir, conversation_id, artifact_type, title, content,
+        language, source, change_summary, message_id, request_id, tool_call_id, call_hash)
+}
+
+/// Only the native import command may introduce a new webapp manifest. Generic
+/// model/template writes cannot turn a guessed blob hash into a file capability.
+pub(crate) fn create_imported_webapp(
+    conn: &Connection,
+    data_dir: &Path,
+    conversation_id: &str,
+    title: &str,
+    manifest: &str,
+) -> AppResult<ArtifactDocument> {
+    create_with_summary_inner(conn, data_dir, conversation_id, ArtifactType::WebApp,
+        title, manifest, None, "user", Some("导入网页产物"), None, None, None, None)
+}
+
+/// An explicit library copy reads the real source version rather than accepting
+/// arbitrary manifest JSON from a client. The immutable blobs remain shared.
+pub(crate) fn copy_imported_webapp(
+    conn: &Connection,
+    data_dir: &Path,
+    source_artifact_id: &str,
+    source_version_id: &str,
+    target_conversation_id: &str,
+) -> AppResult<ArtifactDocument> {
+    let source = read(conn, data_dir, source_artifact_id, Some(source_version_id))?;
+    if source.r#type != ArtifactType::WebApp {
+        return Err(AppError::invalid("仅网页产物可使用快照复制"));
+    }
+    create_with_summary_inner(conn, data_dir, target_conversation_id, ArtifactType::WebApp,
+        &source.title, &source.content, None, "user", Some("复制网页产物快照"),
+        None, None, None, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_with_summary_inner(
+    conn: &Connection,
+    data_dir: &Path,
+    conversation_id: &str,
+    artifact_type: ArtifactType,
+    title: &str,
+    content: &str,
+    language: Option<&str>,
+    source: &str,
+    change_summary: Option<&str>,
+    message_id: Option<&str>,
+    request_id: Option<&str>,
+    tool_call_id: Option<&str>,
+    call_hash: Option<&str>,
+) -> AppResult<ArtifactDocument> {
     let title = validate_title(title)?;
     let language = validate_language(language)?;
     validate_content(content)?;
     validate_typed_content(artifact_type, content)?;
+    verify_webapp_blobs(data_dir, artifact_type, content)?;
     validate_source(source)?;
     let change_summary = validate_change_summary(change_summary)?;
     validate_idempotency(request_id, tool_call_id, call_hash)?;
@@ -636,6 +695,58 @@ pub(crate) fn update_with_options_in_tx(
     call_hash: Option<&str>,
     created_files: &mut Vec<PathBuf>,
 ) -> AppResult<ArtifactDocument> {
+    update_in_tx_inner(tx, data_dir, artifact_id, base_version_id, content, new_title,
+        source, change_summary, reverted_from_version_id, message_id, request_id,
+        tool_call_id, call_hash, created_files, false)
+}
+
+pub(crate) fn reimport_webapp(
+    conn: &Connection,
+    data_dir: &Path,
+    artifact_id: &str,
+    base_version_id: &str,
+    title: &str,
+    manifest: &str,
+) -> AppResult<ArtifactDocument> {
+    let tx = conn.unchecked_transaction()?;
+    let mut created_files = Vec::new();
+    let result = update_in_tx_inner(&tx, data_dir, artifact_id, base_version_id, manifest,
+        Some(title), "user", Some("重新导入网页产物"), None, None, None, None, None,
+        &mut created_files, true);
+    match result {
+        Ok(doc) => match tx.commit() {
+            Ok(()) => Ok(doc),
+            Err(error) => {
+                for path in created_files { let _ = fs::remove_file(path); }
+                Err(error.into())
+            }
+        },
+        Err(error) => {
+            drop(tx);
+            for path in created_files { let _ = fs::remove_file(path); }
+            Err(error)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_in_tx_inner(
+    tx: &Connection,
+    data_dir: &Path,
+    artifact_id: &str,
+    base_version_id: &str,
+    content: &str,
+    new_title: Option<&str>,
+    source: &str,
+    change_summary: Option<&str>,
+    reverted_from_version_id: Option<&str>,
+    message_id: Option<&str>,
+    request_id: Option<&str>,
+    tool_call_id: Option<&str>,
+    call_hash: Option<&str>,
+    created_files: &mut Vec<PathBuf>,
+    confirmed_webapp_import: bool,
+) -> AppResult<ArtifactDocument> {
     validate_content(content)?;
     validate_source(source)?;
     let change_summary = validate_change_summary(change_summary)?;
@@ -651,12 +762,27 @@ pub(crate) fn update_with_options_in_tx(
     }
 
     let current_doc = read(tx, data_dir, artifact_id, None)?;
+    if current_doc.r#type == ArtifactType::WebApp && content != current_doc.content
+        && !confirmed_webapp_import
+    {
+        // A historical restore is allowed only for the actual, scoped immutable
+        // version content; passing a version id is not an import capability.
+        let restoring_known_version = match reverted_from_version_id {
+            Some(version_id) => read(tx, data_dir, artifact_id, Some(version_id))?
+                .content == content,
+            None => false,
+        };
+        if !restoring_known_version {
+            return Err(AppError::invalid("网页产物文件只读，请通过重新导入创建新版本"));
+        }
+    }
     if current_doc.version_id != base_version_id {
         return Err(AppError::invalid(
             "artifact changed since it was read; reload before updating",
         ));
     }
     validate_typed_content(current_doc.r#type, content)?;
+    verify_webapp_blobs(data_dir, current_doc.r#type, content)?;
     let next_title = match new_title {
         Some(raw) => validate_title(raw)?,
         None => current_doc.title.clone(),
@@ -914,8 +1040,19 @@ fn validate_content(content: &str) -> AppResult<()> {
     Ok(())
 }
 
+fn verify_webapp_blobs(data_dir: &Path, artifact_type: ArtifactType, content: &str) -> AppResult<()> {
+    if artifact_type == ArtifactType::WebApp {
+        let manifest = crate::webapp::parse_manifest(content)?;
+        // Verify one bounded file at a time; do not allocate a second whole site
+        // while the confirmed import's frozen bytes are still in memory.
+        for file in &manifest.files { crate::webapp::read_blob(data_dir, file)?; }
+    }
+    Ok(())
+}
+
 fn validate_typed_content(artifact_type: ArtifactType, content: &str) -> AppResult<()> {
     match artifact_type {
+        ArtifactType::WebApp => crate::webapp::parse_manifest(content).map(|_| ()),
         ArtifactType::Chart => crate::artifact_spec::validate_chart_json(content),
         ArtifactType::Composition => crate::artifact_spec::validate_composition_json(content),
         ArtifactType::Custom(_) => {
@@ -1002,12 +1139,7 @@ where
     }
     Ok(StoredContent {
         content: None,
-        file_path: Some(
-            PathBuf::from("artifacts")
-                .join(file_name)
-                .to_string_lossy()
-                .into_owned(),
-        ),
+        file_path: Some(format!("artifacts/{file_name}")),
         sha256,
         absolute_file: Some(final_path),
     })
@@ -1020,7 +1152,10 @@ fn cleanup_stored_file(stored: &StoredContent) {
 }
 
 fn resolve_cleanup_path(data_dir: &Path, relative: &str) -> AppResult<PathBuf> {
-    let relative_path = Path::new(relative);
+    let normalized = relative.replace('\\', "/");
+    crate::backup::archive::validate_archive_rel_path(&normalized)
+        .map_err(|_| AppError::internal("artifact content path is invalid"))?;
+    let relative_path = Path::new(&normalized);
     let mut components = relative_path.components();
     let valid_prefix = components.next() == Some(Component::Normal("artifacts".as_ref()));
     let file_name = match components.next() {
@@ -1056,7 +1191,10 @@ fn resolve_cleanup_path(data_dir: &Path, relative: &str) -> AppResult<PathBuf> {
 }
 
 fn resolve_content_path(data_dir: &Path, relative: &str) -> AppResult<PathBuf> {
-    let relative_path = Path::new(relative);
+    let normalized = relative.replace('\\', "/");
+    crate::backup::archive::validate_archive_rel_path(&normalized)
+        .map_err(|_| AppError::internal("artifact content path is invalid"))?;
+    let relative_path = Path::new(&normalized);
     if relative_path.is_absolute()
         || relative_path
             .components()
@@ -1401,6 +1539,15 @@ pub fn locate_target(
     }
 }
 
+fn ensure_targeted_edit_allowed(artifact_type: ArtifactType) -> AppResult<()> {
+    if artifact_type == ArtifactType::WebApp {
+        return Err(AppError::invalid(
+            "网页产物文件只读，不支持定向修改或修改提案；请通过重新导入创建新版本",
+        ));
+    }
+    Ok(())
+}
+
 /// Computes the exact replacement document for a targeted edit proposal without writing to DB.
 pub fn compute_targeted_patch(
     artifact_type: ArtifactType,
@@ -1409,6 +1556,9 @@ pub fn compute_targeted_patch(
     expected_hash: &str,
     proposed_fragment: &str,
 ) -> AppResult<PatchComputeResult> {
+    // Generic patches cannot introduce or rewrite imported-dist manifests, even
+    // as no-ops. Only confirmed imports or existing immutable history may do so.
+    ensure_targeted_edit_allowed(artifact_type)?;
     let located = locate_target(artifact_type, content, target, Some(expected_hash))?;
     let new_full_content = match target {
         PatchTargetSpec::CompositionNode { node_id } => {
@@ -1522,6 +1672,7 @@ where
     validate_idempotency(request_id, tool_call_id, call_hash)?;
 
     let current_doc = read_scoped(conn, data_dir, conversation_id, artifact_id, None)?;
+    ensure_targeted_edit_allowed(current_doc.r#type)?;
     if current_doc.version_id != base_version_id {
         return Err(AppError::invalid(
             "artifact changed since proposal was created; stale base version rejected",
@@ -2321,6 +2472,7 @@ pub fn proposal_create(
     input: &ArtifactEditProposalCreateInput,
 ) -> AppResult<ArtifactEditProposal> {
     let current = read_scoped(conn, data_dir, &input.conversation_id, &input.artifact_id, None)?;
+    ensure_targeted_edit_allowed(current.r#type)?;
     if current.version_id != input.base_version_id {
         return Err(AppError::invalid(
             "artifact changed before proposal could be created; reload latest version",
@@ -2472,6 +2624,9 @@ where
         return Err(AppError::invalid("proposal is no longer pending"));
     }
     let current = read_scoped(conn, data_dir, conversation_id, &proposal.artifact_id, None)?;
+    // Pending proposals can predate this guard or arrive through an import.
+    // Reject before even updating stale/cancelled status or invoking a hook.
+    ensure_targeted_edit_allowed(current.r#type)?;
     if current.version_id != proposal.base_version_id {
         let now = now_ms();
         let _ = conn.execute(
@@ -4325,5 +4480,965 @@ mod q02r2_05_branch_tests {
         assert_eq!(branched.title, "Deck A");
         assert_eq!(history(&conn, &doc.id).unwrap().len(), 2);
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod coverage_artifact_tests {
+    use super::*;
+    use crate::contract::{
+        ArtifactEditTarget, ArtifactEditProposalCreateInput, ArtifactTargetKind, ErrorKind,
+    };
+    use crate::repo::{conversation, test_conn};
+    use std::cell::Cell;
+
+    thread_local! {
+        static ART_PROGRESS_COUNT: Cell<u32> = const { Cell::new(0) };
+        static ART_PROGRESS_LIMIT: Cell<u32> = const { Cell::new(u32::MAX) };
+    }
+
+    unsafe extern "C" fn art_progress_cb(_: *mut std::ffi::c_void) -> std::os::raw::c_int {
+        let count = ART_PROGRESS_COUNT.with(|c| {
+            let next = c.get().saturating_add(1);
+            c.set(next);
+            next
+        });
+        if count >= ART_PROGRESS_LIMIT.with(|l| l.get()) { 1 } else { 0 }
+    }
+
+    fn with_progress_limit<T>(
+        conn: &Connection,
+        limit: u32,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        ART_PROGRESS_COUNT.with(|c| c.set(0));
+        ART_PROGRESS_LIMIT.with(|l| l.set(limit));
+        unsafe {
+            rusqlite::ffi::sqlite3_progress_handler(
+                conn.handle(),
+                1,
+                Some(art_progress_cb),
+                std::ptr::null_mut(),
+            );
+        }
+        let out = f();
+        unsafe {
+            rusqlite::ffi::sqlite3_progress_handler(
+                conn.handle(),
+                0,
+                None,
+                std::ptr::null_mut(),
+            );
+        }
+        out
+    }
+
+    fn cov_dir(name: &str) -> PathBuf {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("mc-artifact-cov-{name}-{}", new_id()));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn summary_history_scoped_and_storage_errors_are_covered() {
+        let conn = test_conn();
+        let conv = conversation::create(&conn, "cov-storage").unwrap();
+        let root = cov_dir("storage");
+        let doc = create(
+            &conn,
+            &root,
+            &conv.id,
+            ArtifactType::Markdown,
+            "doc",
+            "one",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        // summary_from_row type parse error.
+        conn.execute_batch("PRAGMA ignore_check_constraints=ON;").unwrap();
+        conn.execute(
+            "UPDATE artifacts SET type = 'bogus' WHERE id = ?1",
+            [&doc.id],
+        )
+        .unwrap();
+        assert!(list(&conn, &conv.id).is_err());
+        conn.execute(
+            "UPDATE artifacts SET type = 'markdown' WHERE id = ?1",
+            [&doc.id],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA ignore_check_constraints=OFF;").unwrap();
+
+        // history_scoped success and missing artifact error path.
+        assert_eq!(history_scoped(&conn, &conv.id, &doc.id).unwrap().len(), 1);
+        assert_eq!(
+            history_scoped(&conn, &conv.id, "missing-artifact")
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+
+        // resolve succeeds but fs::read fails on a directory target.
+        let doc2 = create(
+            &conn,
+            &root,
+            &conv.id,
+            ArtifactType::Markdown,
+            "dir",
+            "abc",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("artifacts")).unwrap();
+        fs::create_dir_all(root.join("artifacts/readdir.txt")).unwrap();
+        conn.execute(
+            "UPDATE artifact_versions SET content = NULL, file_path = 'artifacts/readdir.txt', sha256 = ?1 WHERE id = ?2",
+            params![hash_bytes(b"abc"), doc2.version_id],
+        )
+        .unwrap();
+        let err = read(&conn, &root, &doc2.id, None).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Internal);
+        assert!(err.message.contains("could not be read"));
+
+        // Invalid storage metadata (both inline content and file path).
+        conn.execute(
+            "UPDATE artifact_versions SET content = 'abc', file_path = 'artifacts/readdir.txt' WHERE id = ?1",
+            [&doc2.version_id],
+        )
+        .unwrap();
+        assert!(read(&conn, &root, &doc2.id, None).is_err());
+
+        // Invalid UTF-8 file content.
+        fs::write(root.join("artifacts/badutf.txt"), [0xffu8, 0xfe]).unwrap();
+        conn.execute(
+            "UPDATE artifact_versions SET content = NULL, file_path = 'artifacts/badutf.txt', sha256 = ?1 WHERE id = ?2",
+            params![hash_bytes(&[0xffu8, 0xfe]), doc2.version_id],
+        )
+        .unwrap();
+        let err = read(&conn, &root, &doc2.id, None).unwrap_err();
+        assert!(err.message.contains("not valid UTF-8"));
+
+        // history row decode error during collect.
+        let conn2 = test_conn();
+        let conv2 = conversation::create(&conn2, "cov-history").unwrap();
+        let root2 = cov_dir("history");
+        let doc3 = create(
+            &conn2,
+            &root2,
+            &conv2.id,
+            ArtifactType::Markdown,
+            "hist",
+            "x",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        conn2
+            .execute(
+                "UPDATE artifact_versions SET sha256 = X'ff' WHERE id = ?1",
+                [&doc3.version_id],
+            )
+            .unwrap();
+        assert!(history(&conn2, &doc3.id).is_err());
+
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root2).unwrap();
+    }
+
+    #[test]
+    fn version_meta_branch_and_compare_error_paths_are_covered() {
+        // Artifacts table missing -> owner lookup failure.
+        let conn = test_conn();
+        conn.execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE artifacts;")
+            .unwrap();
+        assert!(set_version_meta(&conn, "c", "a", "v", None, Some(true)).is_err());
+
+        // artifact_versions table missing -> version lookup failure.
+        let conn2 = test_conn();
+        let conv2 = conversation::create(&conn2, "cov-meta2").unwrap();
+        let root2 = cov_dir("meta2");
+        let doc2 = create(
+            &conn2,
+            &root2,
+            &conv2.id,
+            ArtifactType::Markdown,
+            "meta",
+            "x",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        conn2
+            .execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE artifact_versions;")
+            .unwrap();
+        assert!(set_version_meta(
+            &conn2,
+            &conv2.id,
+            &doc2.id,
+            &doc2.version_id,
+            None,
+            Some(true)
+        )
+        .is_err());
+
+        // Label length limit.
+        let conn3 = test_conn();
+        let conv3 = conversation::create(&conn3, "cov-meta3").unwrap();
+        let root3 = cov_dir("meta3");
+        let doc3 = create(
+            &conn3,
+            &root3,
+            &conv3.id,
+            ArtifactType::Markdown,
+            "meta",
+            "x",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let long_label = "标".repeat(121);
+        let err = set_version_meta(
+            &conn3,
+            &conv3.id,
+            &doc3.id,
+            &doc3.version_id,
+            Some(Some(&long_label)),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+
+        // Update trigger deletes the row -> history().find() returns None.
+        let conn4 = test_conn();
+        let conv4 = conversation::create(&conn4, "cov-meta4").unwrap();
+        let root4 = cov_dir("meta4");
+        let doc4 = create(
+            &conn4,
+            &root4,
+            &conv4.id,
+            ArtifactType::Markdown,
+            "meta",
+            "x",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        conn4
+            .execute_batch(&format!(
+                "CREATE TRIGGER hide_version AFTER UPDATE ON artifact_versions
+                 WHEN NEW.id = '{}'
+                 BEGIN DELETE FROM artifact_versions WHERE id = NEW.id; END;",
+                doc4.version_id
+            ))
+            .unwrap();
+        assert_eq!(
+            set_version_meta(
+                &conn4,
+                &conv4.id,
+                &doc4.id,
+                &doc4.version_id,
+                None,
+                Some(true)
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::NotFound
+        );
+
+        // create_branch: overlong title validation failure.
+        let conn5 = test_conn();
+        let conv5 = conversation::create(&conn5, "cov-branch5").unwrap();
+        let root5 = cov_dir("branch5");
+        let doc5 = create(
+            &conn5,
+            &root5,
+            &conv5.id,
+            ArtifactType::Markdown,
+            "branch",
+            "v1",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let long_title = "a".repeat(257);
+        assert!(create_branch(
+            &conn5,
+            &root5,
+            &conv5.id,
+            &doc5.id,
+            &doc5.version_id,
+            Some("branch"),
+            "v2",
+            Some(&long_title),
+            "user",
+        )
+        .is_err());
+
+        // create_branch: write transaction error triggers stored-content cleanup.
+        let conn6 = test_conn();
+        let conv6 = conversation::create(&conn6, "cov-branch6").unwrap();
+        let root6 = cov_dir("branch6");
+        let doc6 = create(
+            &conn6,
+            &root6,
+            &conv6.id,
+            ArtifactType::Markdown,
+            "branch6",
+            "v1",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        conn6
+            .execute_batch(
+                "CREATE TRIGGER abort_branch_insert BEFORE INSERT ON artifact_versions
+                 BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+            )
+            .unwrap();
+        assert!(create_branch(
+            &conn6,
+            &root6,
+            &conv6.id,
+            &doc6.id,
+            &doc6.version_id,
+            None,
+            "v2 branch",
+            None,
+            "user",
+        )
+        .is_err());
+
+        // compare_multi rejects more than 8 comparison targets.
+        let nine = vec![doc6.version_id.clone(); 9];
+        assert!(compare_multi(
+            &conn6,
+            &root6,
+            &conv6.id,
+            &doc6.id,
+            &doc6.version_id,
+            &nine
+        )
+        .is_err());
+
+        for root in [root2, root3, root4, root5, root6] {
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn remove_files_custom_validation_and_path_helpers_are_covered() {
+        // remove_files error path for non-file directory target.
+        let dir = cov_dir("remove-dir");
+        let sub = dir.join("subdir");
+        fs::create_dir_all(&sub).unwrap();
+        let err = remove_files(&[sub]).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Internal);
+        assert!(remove_files(&[dir.join("missing.txt")]).is_ok());
+        fs::remove_dir_all(&dir).unwrap();
+
+        // Custom artifact typed content size and JSON validation errors.
+        let custom: ArtifactType = "custom:board".parse().unwrap();
+        let oversized = "x".repeat(crate::artifact_spec::MAX_ARTIFACT_SPEC_BYTES + 1);
+        assert!(validate_typed_content(custom, &oversized).is_err());
+        assert!(validate_typed_content(custom, "not-json").is_err());
+        assert!(validate_typed_content(custom, "[]").is_err());
+        assert!(validate_typed_content(custom, r#"{"ok":true}"#).is_ok());
+
+        // line_spans empty and trailing-CR edge cases.
+        let empty = line_spans("");
+        assert_eq!(empty.len(), 1);
+        assert_eq!((empty[0].start, empty[0].content_end), (0, 0));
+        let cr = line_spans("abc\r");
+        assert_eq!(cr[0].content_end, 3);
+
+        let root = cov_dir("paths");
+        let root_canon = fs::canonicalize(&root).unwrap();
+
+        // resolve_cleanup_path invalid component forms.
+        assert!(resolve_cleanup_path(&root, "artifacts/..").is_err());
+        assert!(resolve_cleanup_path(&root, "other/file.txt").is_err());
+        assert!(resolve_cleanup_path(&root, "artifacts/a/b.txt").is_err());
+        assert!(resolve_cleanup_path(&root.join("missing-root"), "artifacts/a.txt").is_err());
+
+        // Missing artifacts directory is accepted and joined directly.
+        let ok_path = resolve_cleanup_path(&root, "artifacts/a.txt").unwrap();
+        assert_eq!(ok_path, root_canon.join("artifacts/a.txt"));
+
+        // Broken artifacts symlink -> canonicalize failure.
+        let root_broken = cov_dir("paths-broken");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            root_broken.join("missing-target"),
+            root_broken.join("artifacts"),
+        )
+        .unwrap();
+        assert!(resolve_cleanup_path(&root_broken, "artifacts/a.txt").is_err());
+
+        // Artifacts symlink escapes the data root.
+        let root_escape = cov_dir("paths-escape-root");
+        let outside_escape = cov_dir("paths-escape-outside");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_escape, root_escape.join("artifacts")).unwrap();
+        let err = resolve_cleanup_path(&root_escape, "artifacts/a.txt").unwrap_err();
+        assert!(err.message.contains("escapes private storage"));
+
+        // Non-directory data_dir parent yields a non-NotFound metadata error.
+        let file_root = cov_dir("paths-file-parent").join("rootfile");
+        fs::write(&file_root, b"x").unwrap();
+        assert!(resolve_cleanup_path(&file_root, "artifacts/a.txt").is_err());
+
+        // resolve_content_path invalid relative forms and missing root.
+        assert!(resolve_content_path(&root, "/abs/path.txt").is_err());
+        assert!(resolve_content_path(&root, "../escape.txt").is_err());
+        assert!(resolve_content_path(&root, "artifacts/a/b.txt").is_err());
+        assert!(resolve_content_path(&root, "other/a.txt").is_err());
+        assert!(resolve_content_path(&root.join("missing-root"), "artifacts/a.txt").is_err());
+
+        // resolve_content_path symlink escape.
+        let root_write = cov_dir("content-escape-root");
+        let outside_write = cov_dir("content-escape-outside");
+        fs::write(outside_write.join("secret.txt"), b"secret").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_write, root_write.join("artifacts")).unwrap();
+        let err = resolve_content_path(&root_write, "artifacts/secret.txt").unwrap_err();
+        assert!(err.message.contains("escapes private storage"));
+
+        for p in [
+            root,
+            root_broken,
+            root_escape,
+            outside_escape,
+            root_write,
+            outside_write,
+        ] {
+            let _ = fs::remove_dir_all(p);
+        }
+    }
+
+    #[test]
+    fn locate_patch_composition_and_structural_edges_are_covered() {
+        // Fence/heading/paragraph block counting.
+        let md = "# Title\npara a\npara b\n## Section\n```rust\ncode 1\ncode 2\n```\n~~~\ntilde\n~~~\npara target";
+        assert_eq!(count_identical_preceding_blocks(md, 12, "para target"), 0);
+        assert_eq!(
+            count_identical_preceding_blocks(
+                "# Title\npara a\npara b\n## Section\n```rust\ncode 1\ncode 2\n```\n~~~\ntilde\n~~~\npara target\npara target",
+                12,
+                "para target"
+            ),
+            0
+        );
+
+        // WholeArtifact hash mismatch.
+        assert!(locate_target(
+            ArtifactType::Markdown,
+            "abc",
+            &PatchTargetSpec::WholeArtifact,
+            Some("wrong-hash")
+        )
+        .is_err());
+
+        // Markdown CRLF slice preserves CRLF line ending.
+        let crlf_target = PatchTargetSpec::MarkdownParagraph {
+            start_line: 1,
+            end_line: 2,
+            occurrence_index: None,
+            heading_path: None,
+        };
+        let located = locate_target(
+            ArtifactType::Markdown,
+            "line1\r\nline2\r\n",
+            &crlf_target,
+            None,
+        )
+        .unwrap();
+        assert_eq!(located.line_ending, "\r\n");
+
+        // CompositionNode rejected on non-composition artifact.
+        assert!(locate_target(
+            ArtifactType::Markdown,
+            "text",
+            &PatchTargetSpec::CompositionNode {
+                node_id: "n".to_owned()
+            },
+            None
+        )
+        .is_err());
+
+        // Invalid composition JSON.
+        assert!(locate_target(
+            ArtifactType::Composition,
+            "{bad",
+            &PatchTargetSpec::CompositionNode {
+                node_id: "n".to_owned()
+            },
+            None
+        )
+        .is_err());
+
+        // Node not found, hash mismatch, and duplicate ids.
+        let no_root = r#"{"schemaVersion":1,"root":{"id":"r","type":"Page","children":[]}}"#;
+        assert_eq!(
+            locate_target(
+                ArtifactType::Composition,
+                no_root,
+                &PatchTargetSpec::CompositionNode {
+                    node_id: "missing".to_owned()
+                },
+                None
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::NotFound
+        );
+        let node_json = r#"{"root":{"id":"r","type":"Page","children":[{"id":"n","type":"Text","text":"a"},42]}}"#;
+        assert!(locate_target(
+            ArtifactType::Composition,
+            node_json,
+            &PatchTargetSpec::CompositionNode {
+                node_id: "n".to_owned()
+            },
+            Some("wrong-hash")
+        )
+        .is_err());
+        let located_node = locate_target(
+            ArtifactType::Composition,
+            node_json,
+            &PatchTargetSpec::CompositionNode {
+                node_id: "n".to_owned()
+            },
+            None,
+        )
+        .unwrap();
+        let duplicate = r#"{"root":{"id":"dup","type":"Text","children":[{"id":"dup","type":"Text"}]}}"#;
+        assert_eq!(
+            locate_target(
+                ArtifactType::Composition,
+                duplicate,
+                &PatchTargetSpec::CompositionNode {
+                    node_id: "dup".to_owned()
+                },
+                None
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::Invalid
+        );
+
+        // Incompatible target kind for composition artifact.
+        assert!(locate_target(
+            ArtifactType::Composition,
+            "{}",
+            &PatchTargetSpec::MarkdownParagraph {
+                start_line: 1,
+                end_line: 1,
+                occurrence_index: None,
+                heading_path: None,
+            },
+            None
+        )
+        .is_err());
+
+        // Empty root JSON covers find_json_node without root.
+        assert!(find_json_node(&serde_json::json!({}), "n").is_empty());
+        let mut scalar = serde_json::json!("scalar");
+        assert!(!replace_json_node(
+            &mut scalar,
+            "n",
+            serde_json::json!({"id": "n"})
+        ));
+
+        // Invalid proposed node JSON.
+        let target = PatchTargetSpec::CompositionNode {
+            node_id: "n".to_owned(),
+        };
+        assert!(compute_targeted_patch(
+            ArtifactType::Composition,
+            node_json,
+            &target,
+            &located_node.original_hash,
+            "not-json"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn update_cleanup_and_progress_query_errors_are_covered() {
+        // update_with_options_in_tx current-version SELECT error path.
+        let conn = test_conn();
+        let conv = conversation::create(&conn, "cov-update").unwrap();
+        let root = cov_dir("update");
+        let doc = create(
+            &conn,
+            &root,
+            &conv.id,
+            ArtifactType::Markdown,
+            "doc",
+            "one",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER stop_update_insert BEFORE INSERT ON artifact_versions
+             BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+        )
+        .unwrap();
+        for limit in 1..=4000u32 {
+            let _ = with_progress_limit(&conn, limit, || {
+                update_with_options(
+                    &conn,
+                    &root,
+                    &doc.id,
+                    &doc.version_id,
+                    "two",
+                    None,
+                    "user",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            });
+            if !conn.is_autocommit() {
+                let _ = conn.execute_batch("ROLLBACK");
+            }
+        }
+        assert_eq!(read(&conn, &root, &doc.id, None).unwrap().version_id, doc.version_id);
+
+        // apply_targeted_patch_with_hook query error path.
+        let target = PatchTargetSpec::WholeArtifact;
+        for limit in 1..=4000u32 {
+            let _ = with_progress_limit(&conn, limit, || {
+                apply_targeted_patch_with_hook(
+                    &conn,
+                    &root,
+                    &conv.id,
+                    &doc.id,
+                    &doc.version_id,
+                    &target,
+                    &doc.sha256,
+                    "two",
+                    None,
+                    "user",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    |_, _, _, _, _| Ok(()),
+                )
+            });
+            if !conn.is_autocommit() {
+                let _ = conn.execute_batch("ROLLBACK");
+            }
+        }
+        assert_eq!(read(&conn, &root, &doc.id, None).unwrap().version_id, doc.version_id);
+
+        // revert_with_hook query error path.
+        let conn2 = test_conn();
+        let conv2 = conversation::create(&conn2, "cov-revert").unwrap();
+        let root2 = cov_dir("revert");
+        let v1 = create(
+            &conn2,
+            &root2,
+            &conv2.id,
+            ArtifactType::Markdown,
+            "doc",
+            "one",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let v2 = update(
+            &conn2,
+            &root2,
+            &v1.id,
+            &v1.version_id,
+            "two",
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        conn2
+            .execute_batch(
+                "CREATE TRIGGER stop_revert_insert BEFORE INSERT ON artifact_versions
+                 BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+            )
+            .unwrap();
+        for limit in 1..=4000u32 {
+            let _ = with_progress_limit(&conn2, limit, || {
+                revert_with_hook(
+                    &conn2,
+                    &root2,
+                    &conv2.id,
+                    &v1.id,
+                    &v2.version_id,
+                    &v1.version_id,
+                    |_, _, _, _, _| Ok(()),
+                )
+            });
+            if !conn2.is_autocommit() {
+                let _ = conn2.execute_batch("ROLLBACK");
+            }
+        }
+        assert_eq!(
+            read(&conn2, &root2, &v1.id, None).unwrap().version_id,
+            v2.version_id
+        );
+
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root2).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn store_content_sync_failure_cleans_temporary_file() {
+        use std::os::unix::io::AsRawFd;
+        unsafe extern "C" {
+            fn dup2(oldfd: std::os::raw::c_int, newfd: std::os::raw::c_int) -> std::os::raw::c_int;
+        }
+        let root = cov_dir("sync-fail");
+        let vid = new_id();
+        let temp_path = root.join("artifacts").join(format!(".{vid}.tmp"));
+        let final_path = root.join("artifacts").join(format!("{vid}.txt"));
+        let big = "x".repeat(INLINE_LIMIT + 1);
+        let err = store_content_with_hook(&root, &vid, &big, || {
+            let dev_null = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/null")
+                .unwrap();
+            for entry in fs::read_dir("/proc/self/fd").unwrap() {
+                let entry = entry.unwrap();
+                if let Ok(target) = fs::read_link(entry.path()) {
+                    if target == temp_path {
+                        if let Ok(fd) = entry.file_name().to_string_lossy().parse::<i32>() {
+                            // Replace the open temp FD with /dev/null so fsync fails with EINVAL.
+                            unsafe {
+                                dup2(dev_null.as_raw_fd(), fd);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
+        .err()
+        .unwrap();
+        assert!(err.message.contains("could not be synced"));
+        assert!(!temp_path.exists());
+        assert!(!final_path.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn proposal_input(
+        conv: &crate::contract::Conversation,
+        doc: &ArtifactDocument,
+        proposed: &str,
+    ) -> ArtifactEditProposalCreateInput {
+        ArtifactEditProposalCreateInput {
+            conversation_id: conv.id.clone(),
+            artifact_id: doc.id.clone(),
+            base_version_id: doc.version_id.clone(),
+            target: ArtifactEditTarget {
+                kind: ArtifactTargetKind::WholeDocument,
+                node_id: None,
+                start_line: None,
+                end_line: None,
+                paragraph_index: None,
+                occurrence: None,
+                heading_path: Vec::new(),
+                preview_text: None,
+            },
+            proposed_fragment: proposed.to_owned(),
+            proposed_title: None,
+            change_summary: Some("更新内容".to_owned()),
+            request_id: None,
+            call_id: None,
+        }
+    }
+
+    #[test]
+    fn proposal_error_and_concurrent_resolution_paths_are_covered() {
+        let conn = test_conn();
+        let conv = conversation::create(&conn, "cov-proposals").unwrap();
+        let root = cov_dir("proposals");
+        let doc = create(
+            &conn,
+            &root,
+            &conv.id,
+            ArtifactType::Markdown,
+            "doc",
+            "one",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        // Stale base version on create.
+        let mut stale = proposal_input(&conv, &doc, "two");
+        stale.base_version_id = "stale-version".to_owned();
+        let err = proposal_create(&conn, &root, &stale).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+
+        // Rejecting a non-pending proposal fails.
+        let p_reject = proposal_create(&conn, &root, &proposal_input(&conv, &doc, "two")).unwrap();
+        proposal_reject(&conn, &conv.id, &p_reject.id).unwrap();
+        let err = proposal_reject(&conn, &conv.id, &p_reject.id).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+
+        // Corrupt target_json produces conversion error in proposal_from_row.
+        let p_bad_target =
+            proposal_create(&conn, &root, &proposal_input(&conv, &doc, "three")).unwrap();
+        conn.execute(
+            "UPDATE artifact_edit_proposals SET target_json = '{bad' WHERE id = ?1",
+            [&p_bad_target.id],
+        )
+        .unwrap();
+        assert!(proposal_get(&conn, &conv.id, &p_bad_target.id).is_err());
+
+        // proposal_list collect errors for both filtered and unfiltered branches.
+        assert!(proposal_list(&conn, &conv.id, Some(&doc.id)).is_err());
+        assert!(proposal_list(&conn, &conv.id, None).is_err());
+
+        // Corrupt status string produces conversion error in proposal_from_row.
+        let conn2 = test_conn();
+        let conv2 = conversation::create(&conn2, "cov-proposals2").unwrap();
+        let root2 = cov_dir("proposals2");
+        let doc2 = create(
+            &conn2,
+            &root2,
+            &conv2.id,
+            ArtifactType::Markdown,
+            "doc2",
+            "one",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let p_bad_status =
+            proposal_create(&conn2, &root2, &proposal_input(&conv2, &doc2, "two")).unwrap();
+        conn2
+            .execute_batch("PRAGMA ignore_check_constraints=ON;")
+            .unwrap();
+        conn2
+            .execute(
+                "UPDATE artifact_edit_proposals SET status = 'bogus' WHERE id = ?1",
+                [&p_bad_status.id],
+            )
+            .unwrap();
+        assert!(proposal_get(&conn2, &conv2.id, &p_bad_status.id).is_err());
+        conn2
+            .execute_batch("PRAGMA ignore_check_constraints=OFF;")
+            .unwrap();
+
+        // Proposal resolved concurrently inside the apply hook hits the update guard error.
+        let pending = proposal_create(&conn2, &root2, &proposal_input(&conv2, &doc2, "new body")).unwrap();
+        let proposal_id = pending.id.clone();
+        let err = proposal_apply_with_hook(
+            &conn2,
+            &root2,
+            &conv2.id,
+            &pending.id,
+            move |tx: &Connection, _: &str, _: &str, _: &str, _: &str| {
+                tx.execute(
+                    "UPDATE artifact_edit_proposals SET status = 'rejected' WHERE id = ?1",
+                    [&proposal_id],
+                )?;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.message.contains("proposal was resolved concurrently"));
+
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root2).unwrap();
+    }
+
+    #[test]
+    fn line_diff_and_dead_branch_edges_are_covered() {
+        // Trailing removals after DP loop.
+        let diff = compute_line_diff("a\nb\nc", "a");
+        assert_eq!(diff.removed_count, 2);
+        assert_eq!(diff.added_count, 0);
+
+        // Truncated diff when DP cell budget is exceeded.
+        let old = (0..1300)
+            .map(|i| format!("old-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let new = (0..1300)
+            .map(|i| format!("new-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let truncated = compute_line_diff(&old, &new);
+        assert!(truncated.truncated);
+        assert_eq!(truncated.removed_count, 1300);
+        assert_eq!(truncated.added_count, 1300);
+
+        // Composition diff with non-object child and equal children order.
+        let from = r#"{"root":{"id":"r","type":"Page","children":[{"id":"a","type":"Text","text":"x"},7]}}"#;
+        let to = r#"{"root":{"id":"r","type":"Page","children":[{"id":"a","type":"Text","text":"y"},7]}}"#;
+        let entries = compute_composition_diff(from, to).unwrap();
+        assert!(entries.iter().any(|e| e.node_id == "a" && e.status == StructuralDiffKind::Modified));
     }
 }

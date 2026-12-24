@@ -241,6 +241,7 @@ pub async fn search_provider_test(
     state: State<'_, AppState>,
     id: String,
 ) -> AppResult<SearchProviderTestResult> {
+    let _admission = crate::backup::maintenance::begin_operation(&state.db)?;
     let (pinned, default_id) = {
         let conn = lock_db(&state)?;
         let rec = repo::search::get(&conn, &id)?;
@@ -341,6 +342,7 @@ pub async fn web_search_execute(
     strict_language_filter: Option<bool>,
     search_id: Option<String>,
 ) -> AppResult<WebSearchResult> {
+    let _admission = crate::backup::maintenance::begin_operation(&state.db)?;
     let pinned = {
         let conn = lock_db(&state)?;
         let prefs = repo::settings::get_runtime_preferences(&conn)?;
@@ -418,9 +420,102 @@ pub async fn web_search_execute(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::contract::{InMemoryCredentialStore, SearchProviderKind};
+    use crate::contract::{CredentialStore, InMemoryCredentialStore, SearchProviderKind};
     use crate::AppState;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
+
+    static CANCEL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn state_arg(state: &AppState) -> State<'_, AppState> {
+        assert_eq!(
+            std::mem::size_of::<State<'_, AppState>>(),
+            std::mem::size_of::<&AppState>()
+        );
+        // SAFETY: `tauri::State` is a single-reference wrapper around a managed value;
+        // tests construct it directly instead of booting a full Tauri runtime.
+        unsafe { std::mem::transmute::<&AppState, State<'_, AppState>>(state) }
+    }
+
+    struct FlakyStore {
+        inner: InMemoryCredentialStore,
+        fail_set: bool,
+        fail_get: bool,
+        fail_delete: bool,
+    }
+
+    impl FlakyStore {
+        fn new(fail_set: bool, fail_get: bool, fail_delete: bool) -> Self {
+            Self {
+                inner: InMemoryCredentialStore::new(),
+                fail_set,
+                fail_get,
+                fail_delete,
+            }
+        }
+    }
+
+    impl CredentialStore for FlakyStore {
+        fn set(&self, provider_id: &str, secret: &str) -> AppResult<()> {
+            if self.fail_set {
+                return Err(AppError::internal("simulated set failure"));
+            }
+            self.inner.set(provider_id, secret)
+        }
+        fn get(&self, provider_id: &str) -> AppResult<Option<String>> {
+            if self.fail_get {
+                return Err(AppError::internal("simulated get failure"));
+            }
+            self.inner.get(provider_id)
+        }
+        fn delete(&self, provider_id: &str) -> AppResult<()> {
+            if self.fail_delete {
+                return Err(AppError::internal("simulated delete failure"));
+            }
+            self.inner.delete(provider_id)
+        }
+    }
+
+    struct GetErrorStore {
+        kind: ErrorKind,
+        failures_left: Mutex<usize>,
+        inner: InMemoryCredentialStore,
+    }
+
+    impl GetErrorStore {
+        fn new(kind: ErrorKind) -> Self {
+            Self {
+                kind,
+                failures_left: Mutex::new(1),
+                inner: InMemoryCredentialStore::new(),
+            }
+        }
+    }
+
+    impl CredentialStore for GetErrorStore {
+        fn set(&self, provider_id: &str, secret: &str) -> AppResult<()> {
+            self.inner.set(provider_id, secret)
+        }
+        fn get(&self, provider_id: &str) -> AppResult<Option<String>> {
+            {
+                let mut left = self.failures_left.lock().unwrap();
+                if *left > 0 {
+                    *left -= 1;
+                    return Err(AppError::new(self.kind, "simulated get failure"));
+                }
+            }
+            self.inner.get(provider_id)
+        }
+        fn delete(&self, provider_id: &str) -> AppResult<()> {
+            self.inner.delete(provider_id)
+        }
+    }
+
+    struct ResetOffline;
+    impl Drop for ResetOffline {
+        fn drop(&mut self) {
+            crate::runtime::set_strict_offline_active(false);
+        }
+    }
 
     #[test]
     fn crud_isolates_credentials_and_clearing_default_never_falls_back() {
@@ -504,6 +599,7 @@ mod tests {
 
     #[test]
     fn cancel_command_triggers_registered_token() {
+        let _guard = CANCEL_TEST_LOCK.lock().unwrap();
         let token = CancellationToken::new();
         {
             let mut map = inflight_searches().lock().unwrap();
@@ -512,6 +608,626 @@ mod tests {
         assert!(!token.is_cancelled());
         web_search_cancel("test-search-1".into()).unwrap();
         assert!(token.is_cancelled());
+        // Cancelling an unknown id is a no-op.
+        web_search_cancel("missing-search".into()).unwrap();
+        assert!(token.is_cancelled());
         inflight_searches().lock().unwrap().remove("test-search-1");
+    }
+
+    #[test]
+    fn cancel_all_inflight_searches_drains_and_cancels_every_token() {
+        let _guard = CANCEL_TEST_LOCK.lock().unwrap();
+        let t1 = CancellationToken::new();
+        let t2 = CancellationToken::new();
+        {
+            let mut map = inflight_searches().lock().unwrap();
+            map.insert("cancel-all-1".into(), t1.clone());
+            map.insert("cancel-all-2".into(), t2.clone());
+        }
+        cancel_all_inflight_searches();
+        assert!(t1.is_cancelled());
+        assert!(t2.is_cancelled());
+        assert!(inflight_searches().lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn validate_key_and_provider_crud_branches() {
+        assert_eq!(validate_key("  key  ").unwrap(), "key");
+        assert!(validate_key("   ").is_err());
+        assert!(validate_key(&"x".repeat(4097)).is_err());
+
+        let state = AppState::new(
+            repo::test_conn(),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        assert!(search_provider_list(state_arg(&state)).unwrap().is_empty());
+
+        // Invalid key rejected before creating a row.
+        assert!(create_provider(
+            &state,
+            SearchProviderCreateInput {
+                kind: SearchProviderKind::Tavily,
+                name: "Bad".into(),
+                api_key: "   ".into(),
+                set_default: false,
+            }
+        )
+        .is_err());
+
+        // Wrapper create with default true.
+        let first = search_provider_create(
+            state_arg(&state),
+            SearchProviderCreateInput {
+                kind: SearchProviderKind::Tavily,
+                name: "Tavily".into(),
+                api_key: "tv-key".into(),
+                set_default: true,
+            },
+        )
+        .unwrap();
+        assert!(first.has_key);
+        assert!(first.is_default);
+
+        // Non-default create keeps the existing default and marks is_default false.
+        let second = create_provider(
+            &state,
+            SearchProviderCreateInput {
+                kind: SearchProviderKind::Exa,
+                name: "Exa".into(),
+                api_key: "exa-key".into(),
+                set_default: false,
+            },
+        )
+        .unwrap();
+        assert!(!second.is_default);
+        assert!(list_providers(&state)
+            .unwrap()
+            .iter()
+            .find(|p| p.id == first.id)
+            .unwrap()
+            .is_default);
+
+        // Update without name and without default change.
+        let unchanged = update_provider(
+            &state,
+            SearchProviderUpdateInput {
+                id: second.id.clone(),
+                name: None,
+                set_default: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(unchanged.name, "Exa");
+        assert!(!unchanged.is_default);
+
+        // Update rename + set_default true.
+        let promoted = search_provider_update(
+            state_arg(&state),
+            SearchProviderUpdateInput {
+                id: second.id.clone(),
+                name: Some("Exa Renamed".into()),
+                set_default: Some(true),
+            },
+        )
+        .unwrap();
+        assert_eq!(promoted.name, "Exa Renamed");
+        assert!(promoted.is_default);
+        assert_eq!(promoted.revision, 2);
+
+        // set_default false on non-default provider leaves the current default intact.
+        let not_default = update_provider(
+            &state,
+            SearchProviderUpdateInput {
+                id: first.id.clone(),
+                name: None,
+                set_default: Some(false),
+            },
+        )
+        .unwrap();
+        assert!(!not_default.is_default);
+        let prefs = repo::settings::get_runtime_preferences(&*lock_db(&state).unwrap()).unwrap();
+        assert_eq!(prefs.default_search_provider_id.as_deref(), Some(second.id.as_str()));
+
+        // set_default false on the current default clears it.
+        let cleared_default = update_provider(
+            &state,
+            SearchProviderUpdateInput {
+                id: second.id.clone(),
+                name: None,
+                set_default: Some(false),
+            },
+        )
+        .unwrap();
+        assert!(!cleared_default.is_default);
+        let prefs = repo::settings::get_runtime_preferences(&*lock_db(&state).unwrap()).unwrap();
+        assert_eq!(prefs.default_search_provider_id, None);
+
+        // Update missing id errors on both rename and plain paths.
+        assert!(update_provider(
+            &state,
+            SearchProviderUpdateInput {
+                id: "missing".into(),
+                name: Some("X".into()),
+                set_default: None,
+            }
+        )
+        .is_err());
+        assert!(update_provider(
+            &state,
+            SearchProviderUpdateInput {
+                id: "missing".into(),
+                name: None,
+                set_default: None,
+            }
+        )
+        .is_err());
+
+        // Key set/clear wrappers and validation errors.
+        assert!(set_provider_key(&state, &first.id, "   ").is_err());
+        assert!(set_provider_key(&state, "missing", "key").is_err());
+        let keyed = search_provider_set_key(
+            state_arg(&state),
+            first.id.clone(),
+            "  new-key  ".into(),
+        )
+        .unwrap();
+        assert!(keyed.has_key);
+        assert_eq!(keyed.revision, 2);
+        let cleared = search_provider_clear_key(state_arg(&state), first.id.clone()).unwrap();
+        assert!(!cleared.has_key);
+        assert_eq!(cleared.revision, 3);
+        assert!(clear_provider_key(&state, "missing").is_err());
+
+        // Whitespace-only stored credential is treated as absent.
+        {
+            let conn = lock_db(&state).unwrap();
+            let rec = repo::search::get(&conn, &first.id).unwrap();
+            drop(conn);
+            state.creds.set(&rec.credential_ref, "   ").unwrap();
+        }
+        let listed = list_providers(&state).unwrap();
+        assert!(!listed.iter().find(|p| p.id == first.id).unwrap().has_key);
+
+        // Deleting non-default provider preserves default; deleting default clears it.
+        let third = create_provider(
+            &state,
+            SearchProviderCreateInput {
+                kind: SearchProviderKind::Brave,
+                name: "Brave".into(),
+                api_key: "br-key".into(),
+                set_default: true,
+            },
+        )
+        .unwrap();
+        search_provider_delete(state_arg(&state), first.id.clone()).unwrap();
+        let prefs = repo::settings::get_runtime_preferences(&*lock_db(&state).unwrap()).unwrap();
+        assert_eq!(prefs.default_search_provider_id.as_deref(), Some(third.id.as_str()));
+        delete_provider(&state, &third.id).unwrap();
+        let prefs = repo::settings::get_runtime_preferences(&*lock_db(&state).unwrap()).unwrap();
+        assert_eq!(prefs.default_search_provider_id, None);
+        assert!(delete_provider(&state, "missing").is_err());
+    }
+
+    #[test]
+    fn credential_failures_rollback_and_surface_errors() {
+        let mut state = AppState::new(
+            repo::test_conn(),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        state.creds = Arc::new(FlakyStore::new(true, false, false));
+        let err = create_provider(
+            &state,
+            SearchProviderCreateInput {
+                kind: SearchProviderKind::Tavily,
+                name: "Rollback".into(),
+                api_key: "k".into(),
+                set_default: false,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Internal);
+        assert!(list_providers(&state).unwrap().is_empty());
+
+        let mut state = AppState::new(
+            repo::test_conn(),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        let rec = create_provider(
+            &state,
+            SearchProviderCreateInput {
+                kind: SearchProviderKind::Exa,
+                name: "Exa".into(),
+                api_key: "k".into(),
+                set_default: false,
+            },
+        )
+        .unwrap();
+        state.creds = Arc::new(FlakyStore::new(true, false, false));
+        assert!(set_provider_key(&state, &rec.id, "new").is_err());
+        assert_eq!(
+            repo::search::get(&*lock_db(&state).unwrap(), &rec.id)
+                .unwrap()
+                .revision,
+            1
+        );
+
+        let mut state = AppState::new(
+            repo::test_conn(),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        let rec = create_provider(
+            &state,
+            SearchProviderCreateInput {
+                kind: SearchProviderKind::Brave,
+                name: "Brave".into(),
+                api_key: "k".into(),
+                set_default: false,
+            },
+        )
+        .unwrap();
+        state.creds = Arc::new(FlakyStore::new(false, false, true));
+        assert!(clear_provider_key(&state, &rec.id).is_err());
+        assert!(delete_provider(&state, &rec.id).is_err());
+        assert!(repo::search::find(&*lock_db(&state).unwrap(), &rec.id)
+            .unwrap()
+            .is_some());
+
+        state.creds = Arc::new(FlakyStore::new(false, true, false));
+        assert!(list_providers(&state).is_err());
+        assert!(build_info(
+            &state,
+            repo::search::get(&*lock_db(&state).unwrap(), &rec.id).unwrap(),
+            None
+        )
+        .is_err());
+
+        let ok_store = FlakyStore::new(false, false, false);
+        ok_store.set("k", "v").unwrap();
+        assert_eq!(ok_store.get("k").unwrap().as_deref(), Some("v"));
+        ok_store.delete("k").unwrap();
+        assert_eq!(ok_store.get("k").unwrap(), None);
+    }
+
+    #[test]
+    fn resolve_pinned_search_provider_validates_override_default_and_deleted() {
+        let state = AppState::new(
+            repo::test_conn(),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        let conn = lock_db(&state).unwrap();
+        let err = resolve_pinned_search_provider(&conn, None).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(err.message.contains("尚未选择"));
+        assert!(resolve_pinned_search_provider(&conn, Some("   ")).is_err());
+        assert_eq!(
+            resolve_pinned_search_provider(&conn, Some("missing"))
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+        drop(conn);
+
+        let provider = create_provider(
+            &state,
+            SearchProviderCreateInput {
+                kind: SearchProviderKind::Tavily,
+                name: "Default".into(),
+                api_key: "k".into(),
+                set_default: true,
+            },
+        )
+        .unwrap();
+        let conn = lock_db(&state).unwrap();
+        assert_eq!(
+            resolve_pinned_search_provider(&conn, None).unwrap().id,
+            provider.id
+        );
+        assert_eq!(
+            resolve_pinned_search_provider(&conn, Some("   "))
+                .unwrap()
+                .id,
+            provider.id
+        );
+        assert_eq!(
+            resolve_pinned_search_provider(&conn, Some(&format!("  {}  ", provider.id)))
+                .unwrap()
+                .name,
+            "Default"
+        );
+        // Deleting the row directly leaves the default pointer dangling -> NotFound.
+        repo::search::delete(&conn, &provider.id).unwrap();
+        assert_eq!(
+            resolve_pinned_search_provider(&conn, None)
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn provider_test_preview_and_test_errors_and_offline() {
+        let _serial = crate::commands::settings::outbound_test_lock().lock().unwrap();
+        let _guard = ResetOffline;
+        crate::runtime::set_strict_offline_active(false);
+        let mut state = AppState::new(
+            repo::test_conn(),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        crate::commands::settings::register_outbound_db(&state.db);
+        let provider = {
+            let conn = lock_db(&state).unwrap();
+            let rec = repo::search::create(&conn, SearchProviderKind::Tavily, "Tavily Test").unwrap();
+            repo::settings::update_runtime_preferences(
+                &conn,
+                &crate::contract::RuntimePreferencesPatch {
+                    web_search_mode: Some(WebSearchMode::Manual),
+                    default_search_provider_id: Some(rec.id.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            rec
+        };
+
+        let preview =
+            search_provider_test_preview(state_arg(&state), provider.id.clone()).unwrap();
+        assert_eq!(preview.provider_id, provider.id);
+        assert_eq!(preview.provider_name, "Tavily Test");
+        assert_eq!(preview.kind, SearchProviderKind::Tavily);
+        assert_eq!(preview.endpoint, endpoint_for(SearchProviderKind::Tavily));
+        assert_eq!(preview.test_query, PROVIDER_TEST_QUERY);
+        assert!(preview.potential_cost_note.contains("测试"));
+        assert_eq!(
+            search_provider_test_preview(state_arg(&state), "missing".into())
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+
+        // Missing key yields an AuthFailed test result without network.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let res = rt
+            .block_on(search_provider_test(state_arg(&state), provider.id.clone()))
+            .unwrap();
+        assert_eq!(res.status, SearchTestStatus::AuthFailed);
+        assert!(res.message.contains("API key is not configured"));
+        assert_eq!(res.provider.last_test_status, Some(SearchTestStatus::AuthFailed));
+        assert!(res.provider.last_test_error.unwrap_or_default().contains("API key"));
+        assert!(res.provider.last_test_at.is_some());
+
+        // Credential-store errors of other kinds map to RateLimited / generic Error.
+        for (kind, expected) in [
+            (ErrorKind::RateLimit, SearchTestStatus::RateLimited),
+            (ErrorKind::Internal, SearchTestStatus::Error),
+        ] {
+            state.creds = Arc::new(GetErrorStore::new(kind));
+            let res = rt
+                .block_on(search_provider_test(state_arg(&state), provider.id.clone()))
+                .unwrap();
+            assert_eq!(res.status, expected);
+            assert!(res.message.contains("simulated get failure"));
+        }
+
+        // Missing provider id errors.
+        assert_eq!(
+            rt.block_on(search_provider_test(state_arg(&state), "missing".into()))
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+
+        // Strict offline blocks before adapter execution and audits blocked_offline.
+        {
+            let conn = lock_db(&state).unwrap();
+            repo::settings::set_strict_offline(&conn, true).unwrap();
+        }
+        let err = rt
+            .block_on(search_provider_test(state_arg(&state), provider.id.clone()))
+            .unwrap_err();
+        assert!(err.message.contains("离线"));
+        let conn = lock_db(&state).unwrap();
+        let logs = repo::settings::list_outbound_audit(&conn, Some(10)).unwrap();
+        assert!(logs
+            .iter()
+            .any(|l| l.category == "search" && l.outcome == "blocked_offline"));
+    }
+
+    #[tokio::test]
+    async fn web_search_execute_covers_gates_and_error_audit() {
+        let _serial = crate::commands::settings::outbound_test_lock().lock().unwrap();
+        let _guard = ResetOffline;
+        crate::runtime::set_strict_offline_active(false);
+        let state = AppState::new(
+            repo::test_conn(),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        crate::commands::settings::register_outbound_db(&state.db);
+
+        // Mode Off rejects before provider resolution.
+        {
+            let conn = lock_db(&state).unwrap();
+            repo::settings::update_runtime_preferences(
+                &conn,
+                &crate::contract::RuntimePreferencesPatch {
+                    web_search_mode: Some(WebSearchMode::Off),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let err = web_search_execute(
+            state_arg(&state),
+            None,
+            None,
+            "hello".into(),
+            None,
+            None,
+            None,
+            None,
+            Some("off-id".into()),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("关闭"));
+
+        // Manual mode with no default provider fails resolution.
+        {
+            let conn = lock_db(&state).unwrap();
+            repo::settings::update_runtime_preferences(
+                &conn,
+                &crate::contract::RuntimePreferencesPatch {
+                    web_search_mode: Some(WebSearchMode::Manual),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let err = web_search_execute(
+            state_arg(&state),
+            None,
+            None,
+            "hello".into(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("尚未选择"));
+
+        // Create provider (without key) as default for subsequent checks.
+        let provider = {
+            let conn = lock_db(&state).unwrap();
+            let rec = repo::search::create(&conn, SearchProviderKind::Tavily, "Tavily").unwrap();
+            repo::settings::update_runtime_preferences(
+                &conn,
+                &crate::contract::RuntimePreferencesPatch {
+                    default_search_provider_id: Some(rec.id.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            rec
+        };
+
+        // Expected revision mismatch is rejected before dispatch.
+        let err = web_search_execute(
+            state_arg(&state),
+            Some(provider.id.clone()),
+            Some(999),
+            "hello".into(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("配置已变更"));
+
+        // Strict offline blocks with audit including request id.
+        {
+            let conn = lock_db(&state).unwrap();
+            repo::settings::set_strict_offline(&conn, true).unwrap();
+        }
+        let err = web_search_execute(
+            state_arg(&state),
+            Some(provider.id.clone()),
+            Some(provider.revision),
+            "hello".into(),
+            None,
+            None,
+            None,
+            None,
+            Some("exec-offline".into()),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("离线"));
+        {
+            let conn = lock_db(&state).unwrap();
+            let logs = repo::settings::list_outbound_audit(&conn, Some(10)).unwrap();
+            assert!(logs.iter().any(|l| {
+                l.category == "search"
+                    && l.outcome == "blocked_offline"
+                    && l.request_id.as_deref() == Some("exec-offline")
+            }));
+            repo::settings::set_strict_offline(&conn, false).unwrap();
+        }
+
+        // Invalid query fails validation.
+        let err = web_search_execute(
+            state_arg(&state),
+            Some(provider.id.clone()),
+            None,
+            "   ".into(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+
+        // Missing credential runs the full execution path and audits an error outcome.
+        let err = web_search_execute(
+            state_arg(&state),
+            Some(provider.id.clone()),
+            Some(provider.revision),
+            "hello".into(),
+            None,
+            None,
+            None,
+            None,
+            Some("exec-missing-key".into()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Auth);
+        assert!(state.inflight.lock().unwrap().is_empty());
+        {
+            let conn = lock_db(&state).unwrap();
+            let logs = repo::settings::list_outbound_audit(&conn, Some(20)).unwrap();
+            assert!(logs.iter().any(|l| {
+                l.category == "search"
+                    && l.outcome == "error"
+                    && l.request_id.as_deref() == Some("exec-missing-key")
+            }));
+        }
+
+        // Blank search_id generates a fresh non-empty tracking id and cleans it up.
+        let err = web_search_execute(
+            state_arg(&state),
+            Some(provider.id.clone()),
+            None,
+            "hello".into(),
+            None,
+            None,
+            None,
+            None,
+            Some("   ".into()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Auth);
+        assert!(state.inflight.lock().unwrap().is_empty());
+        {
+            let conn = lock_db(&state).unwrap();
+            let logs = repo::settings::list_outbound_audit(&conn, Some(30)).unwrap();
+            let latest = logs
+                .iter()
+                .find(|l| l.category == "search" && l.outcome == "error")
+                .expect("error audit");
+            let rid = latest.request_id.as_deref().unwrap_or("");
+            assert!(!rid.trim().is_empty());
+        }
     }
 }

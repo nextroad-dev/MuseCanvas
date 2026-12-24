@@ -21,7 +21,7 @@ pub fn endpoint(base_url: &str, path: &str) -> String {
 /// Transport-level failures (connect, timeout, broken body) map to `Network`.
 pub fn network_error(e: &reqwest::Error) -> AppError {
     if e.is_builder() {
-        return AppError::invalid(format!("invalid request: {e}"));
+        return AppError::invalid("invalid request: could not build provider request");
     }
     let what = if e.is_timeout() {
         "request timed out"
@@ -30,7 +30,12 @@ pub fn network_error(e: &reqwest::Error) -> AppError {
     } else {
         "network error"
     };
-    AppError::new(ErrorKind::Network, format!("{what}: {}", error_chain(e)))
+    let detail = error_chain(e);
+    let detail = match e.url() {
+        Some(url) => detail.replace(url.as_str(), "[endpoint]"),
+        None => detail,
+    };
+    AppError::new(ErrorKind::Network, format!("{what}: {detail}"))
 }
 
 fn error_chain(e: &dyn std::error::Error) -> String {
@@ -49,16 +54,23 @@ pub async fn send(
     req: reqwest::RequestBuilder,
     cancel: Option<&CancellationToken>,
 ) -> AppResult<Option<reqwest::Response>> {
+    let request = tokio::time::timeout(super::STREAM_IDLE_TIMEOUT, async {
+        let response = req.send().await.map_err(|e| network_error(&e))?;
+        check_status(response).await
+    });
     let resp = match cancel {
         Some(token) => tokio::select! {
             biased;
             _ = token.cancelled() => return Ok(None),
-            r = req.send() => r,
+            r = request => r,
         },
-        None => req.send().await,
+        None => request.await,
     }
-    .map_err(|e| network_error(&e))?;
-    check_status(resp).await.map(Some)
+    .map_err(|_| AppError::new(ErrorKind::Network, "provider request timed out waiting for a response"))??;
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Ok(None);
+    }
+    Ok(Some(resp))
 }
 
 /// Sends a GET-style request and decodes the JSON body.
@@ -135,6 +147,8 @@ pub fn error_message(err: &Value) -> String {
 }
 
 pub fn truncate(s: &str) -> String {
+    let redacted = crate::privacy::redact_diagnostic(s);
+    let s = redacted.as_str();
     if s.chars().count() <= MAX_DETAIL_CHARS {
         return s.to_owned();
     }

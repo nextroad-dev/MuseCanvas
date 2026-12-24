@@ -63,9 +63,9 @@ describe('HTML artifact preview channel', () => {
   })
 
   it('exposes the register / release commands in both api layers', () => {
-    expect(api).toContain(
-      "invoke<ArtifactPreviewRegistration>('artifact_preview_register', { html })",
-    )
+    expect(api).toContain('artifactPreviewRegister = (html: string, allowNetwork = false)')
+    expect(api).toContain("invoke<ArtifactPreviewRegistration>('artifact_preview_register'")
+    expect(api).toContain('allowNetwork ? { allowNetwork } : {}')
     expect(api).toContain("invoke<void>('artifact_preview_release', { id })")
     expect(mockApi).toContain('artifactPreviewRegister')
     expect(mockApi).toContain('artifactPreviewRelease')
@@ -89,7 +89,10 @@ describe('HTML preview notices and source entries', () => {
   })
 
   it('renders HTML artifacts through the preview channel in both renderers', () => {
-    expect(renderer).toContain('useHtmlPreview(html)')
+    expect(renderer).toContain('useHtmlPreview(html, allowNetwork)')
+    expect(htmlPreview).toContain('allowNetwork = false')
+    expect(htmlPreview).toContain("connect-src 'none'")
+    expect(renderer).toContain('撤回联网授权')
     expect(renderer).toContain('sandbox={HTML_PREVIEW_SANDBOX}')
     expect(composition).toContain('useHtmlPreview(html)')
     expect(composition).toContain('injectPreviewStyle(node.content, css)')

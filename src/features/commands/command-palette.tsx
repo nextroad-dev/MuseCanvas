@@ -5,6 +5,7 @@ import { AnimatedModalShell } from '@/components/ui/motion-primitives'
 import { controlSquare, iconSize } from '@/components/ui/size'
 import { api } from '@/lib/backend'
 import { cn } from '@/lib/cn'
+import { normalizeShortcutChord } from '@/lib/desktop'
 import type { ArtifactSummary, ShortcutBinding } from '@/lib/contract'
 
 export interface CommandPaletteAction {
@@ -101,7 +102,7 @@ export function CommandPalette({
             commandId: act.id,
             chord: prev.find((b) => b.commandId === act.id)?.chord ?? act.defaultChord,
           }))
-          .find((item) => item.chord.toLowerCase() === nextChord.toLowerCase())
+          .find((item) => normalizeShortcutChord(item.chord) === normalizeShortcutChord(nextChord))
         const existingConflict = savedConflict
           ? { commandId: savedConflict.commandId, chord: savedConflict.chord }
           : defaultConflict

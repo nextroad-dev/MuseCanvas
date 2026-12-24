@@ -101,3 +101,27 @@ mod tests {
         assert_eq!(tools[0].target, "local");
     }
 }
+
+#[cfg(test)]
+mod coverage_gaps {
+    use super::*;
+    use crate::contract::InMemoryCredentialStore;
+    use crate::repo;
+    use std::sync::Arc;
+    use tauri::State;
+
+    #[test]
+    fn agent_tool_list_wrapper_delegates_to_registry() {
+        let state = AppState::new(
+            repo::test_conn(),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        assert_eq!(
+            std::mem::size_of::<State<'_, AppState>>(),
+            std::mem::size_of::<&AppState>()
+        );
+        let state_ref: State<'_, AppState> =
+            unsafe { std::mem::transmute::<&AppState, State<'_, AppState>>(&state) };
+        assert!(agent_tool_list(state_ref).unwrap().is_empty());
+    }
+}

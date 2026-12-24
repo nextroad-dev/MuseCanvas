@@ -80,6 +80,7 @@ pub fn research_run_create(
 
 #[tauri::command]
 pub fn research_run_get(state: State<'_, AppState>, run_id: String) -> AppResult<ResearchRunDetail> {
+    let _admission = crate::backup::maintenance::begin_operation(&state.db)?;
     let conn = lock_db(&state)?;
     get_run_detail(&conn, &run_id)
 }
@@ -182,6 +183,7 @@ pub async fn research_run_execute(
     thinking: Option<ThinkingSetting>,
     on_event: Channel<ChatEvent>,
 ) -> AppResult<ResearchRunDetail> {
+    let _admission = crate::backup::maintenance::begin_operation(&state.db)?;
     // Resolve the fixed search service recorded at run creation; never fall back to a
     // default provider. A missing service, a revision drift, or a missing credential is a
     // terminal failure: the run cannot resume against a stale service.
@@ -259,17 +261,18 @@ pub async fn research_run_execute(
         }
     };
     // Validate strict offline before launching research search/generation
-    {
+    let outbound_check = {
         let conn = lock_db(&state)?;
-        if let Err(err) = crate::runtime::ensure_outbound_allowed(
+        crate::runtime::ensure_outbound_allowed(
             &conn,
             crate::tools::web_search::endpoint_for(pinned.kind),
             "research",
             Some(&run.conversation_id),
             Some(&run_id),
-        ) {
-            return fail_with(err.message, err.kind);
-        }
+        )
+    };
+    if let Err(err) = outbound_check {
+        return fail_with(err.message, err.kind);
     }
 
     let search_provider = match provider_from_record(&pinned, state.creds.clone()) {
@@ -452,6 +455,7 @@ pub(crate) async fn manual_search_with_snapshot_inner(
     strict_language_filter: Option<bool>,
     provider_override: Option<std::sync::Arc<dyn SearchProvider>>,
 ) -> AppResult<Vec<SourceBindingView>> {
+    let _admission = crate::backup::maintenance::begin_operation(&state.db)?;
     crate::commands::settings::register_outbound_db(&state.db);
     let parsed_query = SearchQuery::with_options(
         &query,
@@ -701,8 +705,22 @@ mod tests {
     use crate::citations::{
         CitationLabelGroup, SnippetBasis, SourceBindingDraft, SourceKind, SourceSnapshotInput,
     };
-    use crate::contract::{CredentialStore, InMemoryCredentialStore, MessageRole, MessageStatus};
+    use crate::contract::{
+        CredentialStore, InMemoryCredentialStore, MessageRole, MessageStatus, NewProvider,
+        Protocol, WebSearchSource,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    fn state_arg(state: &AppState) -> State<'_, AppState> {
+        assert_eq!(
+            std::mem::size_of::<State<'_, AppState>>(),
+            std::mem::size_of::<&AppState>()
+        );
+        // SAFETY: `tauri::State` is a single-reference wrapper around a managed value;
+        // tests construct it directly instead of booting a full Tauri runtime.
+        unsafe { std::mem::transmute::<&AppState, State<'_, AppState>>(state) }
+    }
 
     #[test]
     fn sources_for_messages_command_enforces_conversation_and_camel_case_json() {
@@ -855,6 +873,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn maintenance_rejects_search_and_fetch_before_network_or_persistence() {
+        let (state, conv_id, _creds) = manual_state();
+        let maintenance = crate::backup::maintenance::begin_maintenance(&state.db).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let errors = [
+            manual_search_with_snapshot_inner(
+                &state, conv_id, None, None, None, None, "query".into(),
+                None, None, None, None,
+                Some(Arc::new(ManualFakeSearch {
+                    endpoint: "https://api.tavily.com/search",
+                    calls: calls.clone(),
+                    wait_for_cancel: false,
+                })),
+            ).await.unwrap_err(),
+            crate::commands::web_search::search_provider_test(state_arg(&state), "missing".into())
+                .await.unwrap_err(),
+            crate::commands::web_search::web_search_execute(
+                state_arg(&state), None, None, "query".into(), None, None, None, None, None,
+            ).await.unwrap_err(),
+            crate::commands::web_fetch::fetch_provider_test(state_arg(&state), "missing".into())
+                .await.unwrap_err(),
+            crate::commands::web_fetch::fetch_reused_test_inner(
+                &state, crate::contract::FetchStepTarget::LocalHttp,
+            ).await.unwrap_err(),
+        ];
+        for error in errors {
+            assert_eq!(error.kind, ErrorKind::Invalid);
+            assert!(error.message.contains("维护"));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(state.inflight.lock().unwrap().is_empty());
+        let conn = lock_db(&state).unwrap();
+        let batches: i64 = conn.query_row("SELECT COUNT(*) FROM search_batches", [], |r| r.get(0)).unwrap();
+        assert_eq!(batches, 0);
+        assert!(repo::settings::list_outbound_audit(&conn, Some(10)).unwrap().is_empty());
+        drop(maintenance);
+        assert!(crate::backup::maintenance::begin_operation(&state.db).is_ok());
+    }
+
+    #[tokio::test]
     async fn manual_search_blocks_on_db_strict_offline_and_audits_real_endpoint_host() {
         let _serial = crate::commands::settings::outbound_test_lock().lock().unwrap();
         let _guard = ResetOffline;
@@ -870,6 +928,9 @@ mod tests {
             calls: calls.clone(),
             wait_for_cancel: false,
         });
+        assert_eq!(provider.id(), "tavily");
+        assert_eq!(provider.display_name(), "Tavily");
+        assert_eq!(provider.endpoint_url(), "https://api.tavily.com/search");
         let err = manual_search_with_snapshot_inner(
             &state,
             conv_id.clone(),
@@ -949,6 +1010,8 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         };
+        assert!(crate::backup::maintenance::begin_maintenance(&state.db).is_err(),
+            "an awaited search must prevent a concurrent restore");
         token.cancel();
         let result = tokio::time::timeout(std::time::Duration::from_secs(3), handle)
             .await
@@ -958,6 +1021,8 @@ mod tests {
         assert!(err.message.to_ascii_lowercase().contains("cancel"));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(!state.inflight.lock().unwrap().contains_key(&key));
+        assert!(crate::backup::maintenance::begin_maintenance(&state.db).is_ok(),
+            "search cancellation must release maintenance admission");
         let conn = lock_db(&state).unwrap();
         let logs = repo::settings::list_outbound_audit(&conn, Some(10)).unwrap();
         let cancelled = logs
@@ -976,6 +1041,1161 @@ mod tests {
             )
             .unwrap();
         assert_eq!(batch_status, "cancelled");
+    }
+
+    fn web_source(id: &str, title: &str, url: &str, snippet: &str) -> WebSearchSource {
+        WebSearchSource {
+            id: id.into(),
+            title: title.into(),
+            url: url.into(),
+            snippet: snippet.into(),
+            published_at: None,
+            retrieved_at: 1_700_000_000_000,
+            provider_id: None,
+            provider_name: None,
+            snippet_basis: None,
+            supports_facts: None,
+            domain: None,
+            canonical_url: None,
+            warnings: Vec::new(),
+            source_id: None,
+            local_label: None,
+            duplicate_of: None,
+            republication_of: None,
+        }
+    }
+
+    enum ScriptedOutcome {
+        Success(Vec<WebSearchSource>),
+        Error(AppError),
+    }
+
+    struct ScriptedSearch {
+        endpoint: &'static str,
+        outcome: ScriptedOutcome,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl SearchProvider for ScriptedSearch {
+        fn id(&self) -> &'static str {
+            "tavily"
+        }
+        fn display_name(&self) -> &str {
+            "Tavily"
+        }
+        fn endpoint_url(&self) -> &str {
+            self.endpoint
+        }
+        async fn search(
+            &self,
+            _query: &SearchQuery,
+            _cancel: CancellationToken,
+        ) -> AppResult<crate::contract::WebSearchResult> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match &self.outcome {
+                ScriptedOutcome::Success(sources) => Ok(crate::contract::WebSearchResult {
+                    provider: "tavily".into(),
+                    search_depth: "basic".into(),
+                    retrieved_at: 1_700_000_000_000,
+                    sources: sources.clone(),
+                    provider_id: None,
+                    provider_name: Some("Tavily".into()),
+                    provider_revision: None,
+                    query: Some("q".into()),
+                    unsupported_filters: Vec::new(),
+                }),
+                ScriptedOutcome::Error(err) => Err(err.clone()),
+            }
+        }
+    }
+
+    #[test]
+    fn research_run_command_wrappers_cover_crud_stage_guards_and_cancel() {
+        let state = AppState::new(
+            repo::test_conn(),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        let conv = repo::conversation::create(&*state.db.lock().unwrap(), "Research").unwrap();
+
+        // Create with no configured provider captures None allowed provider fields.
+        let run = research_run_create(
+            state_arg(&state),
+            conv.id.clone(),
+            "Initial goal".into(),
+            Some(vec!["sub one".into()]),
+            Some("outline".into()),
+            None,
+            Some(3),
+            Some("req-1".into()),
+        )
+        .unwrap();
+        assert_eq!(run.goal, "Initial goal");
+        assert_eq!(run.subquestions, vec!["sub one".to_owned()]);
+        assert_eq!(run.expected_output.as_deref(), Some("outline"));
+        assert_eq!(run.mode, "research");
+        assert_eq!(run.stage, ResearchStage::Draft);
+        assert_eq!(run.budget_limit, 3);
+        assert_eq!(run.request_id.as_deref(), Some("req-1"));
+        assert!(run.allowed_provider_id.is_none());
+        assert_eq!(
+            research_run_create(
+                state_arg(&state),
+                "missing-conv".into(),
+                "goal".into(),
+                None,
+                None,
+                None,
+                None,
+                None
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::NotFound
+        );
+
+        // With a provider override, allowed provider fields are captured.
+        let sp = {
+            let conn = lock_db(&state).unwrap();
+            repo::search::create(&conn, crate::contract::SearchProviderKind::Tavily, "Tavily")
+                .unwrap()
+        };
+        let pinned_run = research_run_create(
+            state_arg(&state),
+            conv.id.clone(),
+            "Pinned goal".into(),
+            None,
+            None,
+            Some(sp.id.clone()),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(pinned_run.allowed_provider_id.as_deref(), Some(sp.id.as_str()));
+        assert_eq!(pinned_run.allowed_provider_name.as_deref(), Some("Tavily"));
+        assert_eq!(
+            pinned_run.allowed_provider_kind,
+            Some(crate::contract::SearchProviderKind::Tavily)
+        );
+        assert_eq!(pinned_run.allowed_provider_revision, Some(1));
+
+        let detail = research_run_get(state_arg(&state), run.id.clone()).unwrap();
+        assert_eq!(detail.run.id, run.id);
+        assert!(detail.batches.is_empty());
+        assert!(detail.sources.is_empty());
+        assert_eq!(
+            research_run_get(state_arg(&state), "missing".into())
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+
+        let listed = research_run_list(state_arg(&state), conv.id.clone()).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(
+            research_run_list(state_arg(&state), "missing-conv".into())
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+
+        // Confirm draft -> awaitingConfirm (with budget update), then awaitingConfirm -> searching.
+        let confirmed = research_run_confirm(
+            state_arg(&state),
+            run.id.clone(),
+            Some(5),
+        )
+        .unwrap();
+        assert_eq!(confirmed.stage, ResearchStage::AwaitingConfirm);
+        assert_eq!(confirmed.budget_limit, 5);
+        let searching = research_run_confirm(state_arg(&state), run.id.clone(), None).unwrap();
+        assert_eq!(searching.stage, ResearchStage::Searching);
+        assert!(research_run_confirm(state_arg(&state), "missing".into(), None).is_err());
+
+        // Advance command: valid transition, invalid transition, and reconfirm guard.
+        let run2 = research_run_create(
+            state_arg(&state),
+            conv.id.clone(),
+            "Advance goal".into(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let advanced = research_run_advance(
+            state_arg(&state),
+            run2.id.clone(),
+            ResearchStage::AwaitingConfirm,
+        )
+        .unwrap();
+        assert_eq!(advanced.stage, ResearchStage::AwaitingConfirm);
+        assert!(research_run_advance(
+            state_arg(&state),
+            run2.id.clone(),
+            ResearchStage::Completed
+        )
+        .is_err());
+        let run3 = research_run_create(
+            state_arg(&state),
+            conv.id.clone(),
+            "Reconfirm goal".into(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        {
+            let conn = lock_db(&state).unwrap();
+            conn.execute(
+                "UPDATE research_runs SET reconfirm_required = 1 WHERE id = ?1",
+                [&run3.id],
+            )
+            .unwrap();
+        }
+        let err = research_run_advance(
+            state_arg(&state),
+            run3.id.clone(),
+            ResearchStage::Searching,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("恢复确认"));
+
+        // Budget update wrapper.
+        let budgeted = research_run_update_budget(state_arg(&state), run2.id.clone(), 4).unwrap();
+        assert_eq!(budgeted.budget_limit, 4);
+        assert!(research_run_update_budget(state_arg(&state), run2.id.clone(), 0).is_err());
+        assert!(research_run_update_budget(state_arg(&state), "missing".into(), 2).is_err());
+
+        // Resume confirm wrapper updates non-empty goal and budget, keeps goal on blank.
+        let resumed = research_run_resume_confirm(
+            state_arg(&state),
+            run2.id.clone(),
+            Some("  New goal  ".into()),
+            Some(5),
+        )
+        .unwrap();
+        assert_eq!(resumed.goal, "New goal");
+        assert_eq!(resumed.budget_limit, 5);
+        let resumed_blank = research_run_resume_confirm(
+            state_arg(&state),
+            run2.id.clone(),
+            Some("   ".into()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(resumed_blank.goal, "New goal");
+        assert_eq!(resumed_blank.budget_limit, 5);
+        assert!(research_run_resume_confirm(
+            state_arg(&state),
+            "missing".into(),
+            None,
+            None
+        )
+        .is_err());
+
+        // Cancel wrapper cancels registered inflight token and moves to Cancelled.
+        let run4 = research_run_create(
+            state_arg(&state),
+            conv.id.clone(),
+            "Cancel goal".into(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let token = CancellationToken::new();
+        state
+            .inflight
+            .lock()
+            .unwrap()
+            .insert(format!("research:{}", run4.id), token.clone());
+        let cancelled = research_run_cancel(state_arg(&state), run4.id.clone()).unwrap();
+        assert_eq!(cancelled.stage, ResearchStage::Cancelled);
+        assert!(token.is_cancelled());
+        assert!(research_run_cancel(state_arg(&state), "missing".into()).is_err());
+
+        // Reject wrapper.
+        let run5 = research_run_create(
+            state_arg(&state),
+            conv.id.clone(),
+            "Reject goal".into(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let rejected = research_run_reject(state_arg(&state), run5.id.clone()).unwrap();
+        assert_eq!(rejected.stage, ResearchStage::Rejected);
+        assert!(research_run_reject(state_arg(&state), "missing".into()).is_err());
+
+        // Cancel without an inflight token still transitions cleanly.
+        let run6 = research_run_create(
+            state_arg(&state),
+            conv.id.clone(),
+            "Cancel without token".into(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let cancelled = research_run_cancel(state_arg(&state), run6.id).unwrap();
+        assert_eq!(cancelled.stage, ResearchStage::Cancelled);
+    }
+
+    #[test]
+    fn inflight_cleanup_tolerates_poisoned_lock() {
+        let state = AppState::new(
+            repo::test_conn(),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = state.inflight.lock().unwrap();
+            panic!("poison inflight lock");
+        }));
+        assert!(state.inflight.is_poisoned());
+        drop(ResearchInflightCleanup {
+            state: &state,
+            key: "research:poisoned".into(),
+        });
+    }
+
+    fn searching_run(
+        state: &AppState,
+        conv_id: &str,
+        provider_id: Option<&str>,
+        goal: &str,
+    ) -> ResearchRun {
+        let run = research_run_create(
+            state_arg(state),
+            conv_id.to_owned(),
+            goal.to_owned(),
+            None,
+            None,
+            provider_id.map(str::to_owned),
+            Some(2),
+            None,
+        )
+        .unwrap();
+        research_run_confirm(state_arg(state), run.id.clone(), None).unwrap();
+        research_run_confirm(state_arg(state), run.id.clone(), None).unwrap();
+        get_run(&*lock_db(state).unwrap(), &run.id).unwrap()
+    }
+
+    fn channel_counter() -> (Channel<ChatEvent>, Arc<AtomicUsize>) {
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_clone = count.clone();
+        let channel = Channel::new(move |_body: tauri::ipc::InvokeResponseBody| {
+            count_clone.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        (channel, count)
+    }
+
+    #[tokio::test]
+    async fn research_run_execute_covers_provider_failures_and_partial_failure() {
+        let _serial = crate::commands::settings::outbound_test_lock().lock().unwrap();
+        let _guard = ResetOffline;
+        crate::runtime::set_strict_offline_active(false);
+
+        // No pinned provider recorded at creation -> terminal failure with event.
+        let state = AppState::new(
+            repo::test_conn(),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        let conv = repo::conversation::create(&*state.db.lock().unwrap(), "Exec").unwrap();
+        let run = searching_run(&state, &conv.id, None, "No provider goal");
+        let (channel, events) = channel_counter();
+        let detail = research_run_execute(
+            state_arg(&state),
+            run.id.clone(),
+            "missing-model".into(),
+            None,
+            channel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(detail.run.stage, ResearchStage::Failed);
+        assert_eq!(detail.run.error_kind, Some(ErrorKind::Provider));
+        assert!(detail
+            .run
+            .error_message
+            .unwrap_or_default()
+            .contains("搜索服务配置已变更"));
+        assert!(events.load(Ordering::SeqCst) >= 1);
+
+        // Pinned provider deleted after run creation -> terminal failure.
+        let sp = {
+            let conn = lock_db(&state).unwrap();
+            repo::search::create(&conn, crate::contract::SearchProviderKind::Tavily, "Tavily")
+                .unwrap()
+        };
+        let deleted_run = searching_run(&state, &conv.id, Some(&sp.id), "Deleted provider");
+        repo::search::delete(&*lock_db(&state).unwrap(), &sp.id).unwrap();
+        let (channel, _events) = channel_counter();
+        let detail = research_run_execute(
+            state_arg(&state),
+            deleted_run.id,
+            "missing-model".into(),
+            None,
+            channel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(detail.run.stage, ResearchStage::Failed);
+        assert!(detail
+            .run
+            .error_message
+            .unwrap_or_default()
+            .contains("搜索服务配置已变更"));
+
+        // Provider revision drift after run creation -> terminal failure.
+        let sp2 = {
+            let conn = lock_db(&state).unwrap();
+            repo::search::create(&conn, crate::contract::SearchProviderKind::Tavily, "Tavily 2")
+                .unwrap()
+        };
+        let drift_run = searching_run(&state, &conv.id, Some(&sp2.id), "Revision drift");
+        repo::search::bump_revision(&*lock_db(&state).unwrap(), &sp2.id).unwrap();
+        let (channel, _events) = channel_counter();
+        let detail = research_run_execute(
+            state_arg(&state),
+            drift_run.id,
+            "missing-model".into(),
+            None,
+            channel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(detail.run.stage, ResearchStage::Failed);
+        assert!(detail
+            .run
+            .error_message
+            .unwrap_or_default()
+            .contains("搜索服务配置已变更"));
+
+        // Missing model target propagates as an error before executing the runner.
+        let sp4 = {
+            let conn = lock_db(&state).unwrap();
+            repo::search::create(&conn, crate::contract::SearchProviderKind::Tavily, "Tavily 4")
+                .unwrap()
+        };
+        let model_missing_run = searching_run(&state, &conv.id, Some(&sp4.id), "Missing model");
+        let (channel, _events) = channel_counter();
+        let err = research_run_execute(
+            state_arg(&state),
+            model_missing_run.id,
+            "missing-model".into(),
+            None,
+            channel,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotFound);
+
+        // Valid model target + search provider with missing key -> partial run with failed batch.
+        let (model_provider_id, model_id) = {
+            let conn = lock_db(&state).unwrap();
+            let provider = repo::provider::create(
+                &conn,
+                &NewProvider {
+                    name: "Local Model".into(),
+                    protocol: Protocol::OpenAiChat,
+                    base_url: "http://127.0.0.1:9/v1".into(),
+                    preset_id: None,
+                    api_key: None,
+                    auth_mode: None,
+                },
+            )
+            .unwrap();
+            let model = repo::model::add(&conn, &provider.id, "local-model", "Local Model").unwrap();
+            (provider.id, model.id)
+        };
+        state.creds.set(&model_provider_id, "test-key").unwrap();
+        let sp5 = {
+            let conn = lock_db(&state).unwrap();
+            repo::search::create(&conn, crate::contract::SearchProviderKind::Tavily, "No Key Tavily")
+                .unwrap()
+        };
+        let partial_run = searching_run(&state, &conv.id, Some(&sp5.id), "Partial run");
+        let (channel, events) = channel_counter();
+        let detail = research_run_execute(
+            state_arg(&state),
+            partial_run.id.clone(),
+            model_id,
+            None,
+            channel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(detail.run.stage, ResearchStage::Partial);
+        assert_eq!(detail.run.error_kind, Some(ErrorKind::Provider));
+        assert!(detail
+            .run
+            .error_message
+            .unwrap_or_default()
+            .contains("未检索到可用来源"));
+        assert_eq!(detail.batches.len(), 1);
+        assert_eq!(detail.batches[0].status, "failed");
+        assert!(detail.batches[0].error_message.is_some());
+        assert!(events.load(Ordering::SeqCst) >= 1);
+        assert!(state
+            .inflight
+            .lock()
+            .unwrap()
+            .keys()
+            .all(|k| k != &format!("research:{}", partial_run.id)));
+    }
+
+    #[test]
+    fn sources_command_wrappers_and_manifest_branches() {
+        let state = AppState::new(
+            repo::test_conn(),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        let (conv, msg, snap_id) = {
+            let conn = lock_db(&state).unwrap();
+            let conv = repo::conversation::create(&conn, "Sources").unwrap();
+            let msg = repo::message::insert(
+                &conn,
+                &conv.id,
+                MessageRole::Assistant,
+                "answer [A1]",
+                MessageStatus::Done,
+                None,
+            )
+            .unwrap();
+            let snap = insert_source_snapshot(
+                &conn,
+                &SourceSnapshotInput {
+                    kind: SourceKind::Web,
+                    origin_key: Some("wrapper-test:1".into()),
+                    title: "Wrapper Ref".into(),
+                    safe_url: Some("https://example.invalid/wrapper".into()),
+                    canonical_url: Some("https://example.invalid/wrapper".into()),
+                    domain: Some("example.invalid".into()),
+                    retrieved_at: 1000,
+                    published_at: None,
+                    provider_id: None,
+                    provider_display_name: None,
+                    provider_kind: None,
+                    batch_id: None,
+                    run_id: None,
+                    query_text: None,
+                    snippet: "wrapper snippet".into(),
+                    snippet_basis: SnippetBasis::SearchSnippet,
+                    supports_facts: true,
+                    asset_id: None,
+                    asset_sha256: None,
+                    asset_name: None,
+                    locator: None,
+                    warnings: vec![],
+                    duplicate_of_source_id: None,
+                    republication_of_source_id: None,
+                },
+            )
+            .unwrap();
+            let draft = [SourceBindingDraft {
+                source_id: snap.id.clone(),
+                local_label: "A1".into(),
+                label_group: CitationLabelGroup::Manual,
+                position: Some(0),
+                anchor: None,
+            }];
+            bind_sources_to_message(&conn, &msg.id, &draft).unwrap();
+            (conv, msg, snap.id)
+        };
+
+        let views = sources_for_message(state_arg(&state), msg.id.clone()).unwrap();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].snapshot.id, snap_id);
+        assert!(sources_for_message(state_arg(&state), "missing".into())
+            .unwrap()
+            .is_empty());
+
+        let map = sources_for_messages(
+            state_arg(&state),
+            conv.id.clone(),
+            vec![msg.id.clone()],
+        )
+        .unwrap();
+        assert_eq!(map.get(&msg.id).unwrap().len(), 1);
+
+        // More than SOURCES_BATCH_LIMIT ids exercises multiple DB lock chunks.
+        let mut many: Vec<String> = (0..SOURCES_BATCH_LIMIT)
+            .map(|i| format!("fake-{i}"))
+            .collect();
+        many.push(msg.id.clone());
+        let map = sources_for_messages_inner(&state, &conv.id, &many).unwrap();
+        assert_eq!(map.len(), 1);
+        assert!(map.contains_key(&msg.id));
+
+        assert!(sources_for_artifact_version(
+            state_arg(&state),
+            "missing-artifact".into(),
+            "missing-version".into()
+        )
+        .unwrap()
+        .is_empty());
+
+        let manifest = sources_export_manifest(
+            state_arg(&state),
+            "message".into(),
+            msg.id.clone(),
+            None,
+            "text [A1] [A9]".into(),
+        )
+        .unwrap();
+        assert_eq!(manifest.entity_kind, "message");
+        assert_eq!(manifest.entity_id, msg.id);
+        assert_eq!(manifest.sources.len(), 1);
+        assert_eq!(manifest.sources[0].local_label, "A1");
+        assert!(manifest.unverified_labels.contains(&"A9".to_owned()));
+
+        let err = sources_export_manifest(
+            state_arg(&state),
+            "artifact".into(),
+            "artifact-1".into(),
+            None,
+            "content".into(),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("versionId"));
+        let manifest = sources_export_manifest(
+            state_arg(&state),
+            "artifact".into(),
+            "artifact-1".into(),
+            Some("version-1".into()),
+            "content".into(),
+        )
+        .unwrap();
+        assert_eq!(manifest.entity_kind, "artifact");
+        assert_eq!(manifest.version_id.as_deref(), Some("version-1"));
+        assert!(manifest.sources.is_empty());
+        assert!(sources_export_manifest(
+            state_arg(&state),
+            "bogus".into(),
+            "id".into(),
+            None,
+            "content".into()
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn manual_search_success_reuse_and_idempotent_paths() {
+        let _serial = crate::commands::settings::outbound_test_lock().lock().unwrap();
+        let _guard = ResetOffline;
+        crate::runtime::set_strict_offline_active(false);
+        let (state, conv_id, _creds) = manual_state();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider: Arc<dyn SearchProvider> = Arc::new(ScriptedSearch {
+            endpoint: "https://api.tavily.com/search",
+            outcome: ScriptedOutcome::Success(vec![
+                web_source("s1", "Source A", "https://example.com/a", "snippet a"),
+                web_source("s2", "Source B", "https://example.com/b", ""),
+            ]),
+            calls: calls.clone(),
+        });
+        assert_eq!(provider.id(), "tavily");
+        assert_eq!(provider.display_name(), "Tavily");
+        assert_eq!(provider.endpoint_url(), "https://api.tavily.com/search");
+
+        let first = manual_search_with_snapshot_inner(
+            &state,
+            conv_id.clone(),
+            None,
+            Some("call-success".into()),
+            None,
+            None,
+            "Query One".into(),
+            None,
+            None,
+            Some(3),
+            None,
+            Some(provider.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].local_label, "A1");
+        assert_eq!(first[1].local_label, "A2");
+        assert_eq!(first[0].verification_status, crate::contract::SourceVerificationStatus::Verified);
+        assert_eq!(first[1].verification_status, crate::contract::SourceVerificationStatus::LinkLeadOnly);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let (run_id, audit_ok) = {
+            let conn = lock_db(&state).unwrap();
+            let run_id: String = conn
+                .query_row(
+                    "SELECT id FROM research_runs ORDER BY rowid DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let logs = repo::settings::list_outbound_audit(&conn, Some(10)).unwrap();
+            let audit_ok = logs.iter().any(|l| {
+                l.category == "search"
+                    && l.outcome == "allowed"
+                    && l.bytes > 0
+                    && l
+                        .request_id
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with("research-manual:"))
+                    && l.conversation_id.as_deref() == Some(conv_id.as_str())
+            });
+            (run_id, audit_ok)
+        };
+        assert!(audit_ok);
+
+        // Same query hash on the same run reuses completed snapshots at zero extra request cost.
+        let reused = manual_search_with_snapshot_inner(
+            &state,
+            conv_id.clone(),
+            Some(run_id.clone()),
+            Some("call-reuse".into()),
+            None,
+            None,
+            "  query   one ".into(),
+            None,
+            None,
+            Some(3),
+            None,
+            Some(provider.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reused.len(), 2);
+        assert_eq!(reused[0].local_label, "A1");
+        assert_eq!(reused[0].verification_status, crate::contract::SourceVerificationStatus::Verified);
+        assert_eq!(reused[1].verification_status, crate::contract::SourceVerificationStatus::LinkLeadOnly);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Same (run_id, call_id) is idempotent and replays the original batch snapshots.
+        let idem = manual_search_with_snapshot_inner(
+            &state,
+            conv_id.clone(),
+            Some(run_id.clone()),
+            Some("call-success".into()),
+            None,
+            None,
+            "different query".into(),
+            None,
+            None,
+            None,
+            None,
+            Some(provider),
+        )
+        .await
+        .unwrap();
+        assert_eq!(idem.len(), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let conn = lock_db(&state).unwrap();
+        let statuses: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT status FROM search_batches ORDER BY rowid ASC")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(statuses, vec!["completed", "reused"]);
+        assert!(!run_id.is_empty());
+    }
+
+    #[tokio::test]
+    async fn manual_search_validates_inputs_and_records_error_outcomes() {
+        let _serial = crate::commands::settings::outbound_test_lock().lock().unwrap();
+        let _guard = ResetOffline;
+        crate::runtime::set_strict_offline_active(false);
+        let (state, conv_id, _creds) = manual_state();
+        let (sp_id, sp_revision, cred_ref) = {
+            let conn = lock_db(&state).unwrap();
+            let prefs = repo::settings::get_runtime_preferences(&conn).unwrap();
+            let id = prefs.default_search_provider_id.unwrap();
+            let rec = repo::search::get(&conn, &id).unwrap();
+            (rec.id, rec.revision, rec.credential_ref)
+        };
+
+        // Invalid query validation happens before DB/provider checks.
+        let err = manual_search_with_snapshot_inner(
+            &state,
+            conv_id.clone(),
+            None,
+            None,
+            None,
+            None,
+            "   ".into(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+
+        // Missing conversation returns NotFound.
+        let err = manual_search_with_snapshot_inner(
+            &state,
+            "missing-conv".into(),
+            None,
+            None,
+            None,
+            None,
+            "query".into(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotFound);
+
+        // Web search mode Off rejects.
+        {
+            let conn = lock_db(&state).unwrap();
+            repo::settings::update_runtime_preferences(
+                &conn,
+                &crate::contract::RuntimePreferencesPatch {
+                    web_search_mode: Some(WebSearchMode::Off),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let err = manual_search_with_snapshot_inner(
+            &state,
+            conv_id.clone(),
+            None,
+            None,
+            None,
+            None,
+            "query".into(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("关闭"));
+
+        // Manual mode without a default provider fails resolution.
+        {
+            let conn = lock_db(&state).unwrap();
+            repo::settings::update_runtime_preferences(
+                &conn,
+                &crate::contract::RuntimePreferencesPatch {
+                    web_search_mode: Some(WebSearchMode::Manual),
+                    clear_default_search_provider: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let err = manual_search_with_snapshot_inner(
+            &state,
+            conv_id.clone(),
+            None,
+            None,
+            None,
+            None,
+            "query".into(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("尚未选择"));
+        {
+            let conn = lock_db(&state).unwrap();
+            repo::settings::update_runtime_preferences(
+                &conn,
+                &crate::contract::RuntimePreferencesPatch {
+                    default_search_provider_id: Some(sp_id.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+
+        // Expected revision mismatch rejects before dispatch.
+        let err = manual_search_with_snapshot_inner(
+            &state,
+            conv_id.clone(),
+            None,
+            Some("call-rev".into()),
+            Some(sp_id.clone()),
+            Some(999),
+            "query".into(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("配置已变更"));
+
+        // Provider override None + missing key runs real adapter, audits error and fails batch.
+        state.creds.delete(&cred_ref).unwrap();
+        let err = manual_search_with_snapshot(
+            state_arg(&state),
+            conv_id.clone(),
+            None,
+            Some("call-no-key".into()),
+            Some(sp_id.clone()),
+            Some(sp_revision),
+            "query".into(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Auth);
+        assert!(state.inflight.lock().unwrap().is_empty());
+        {
+            let conn = lock_db(&state).unwrap();
+            let status: String = conn
+                .query_row(
+                    "SELECT status FROM search_batches ORDER BY rowid DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(status, "failed");
+            let logs = repo::settings::list_outbound_audit(&conn, Some(10)).unwrap();
+            assert!(logs
+                .iter()
+                .any(|l| l.category == "search" && l.outcome == "error"));
+        }
+
+        // Timeout -> batch status timeout + error audit.
+        let timeout_provider: Arc<dyn SearchProvider> = Arc::new(ScriptedSearch {
+            endpoint: "https://api.tavily.com/search",
+            outcome: ScriptedOutcome::Error(AppError::new(
+                ErrorKind::Network,
+                "request timed out",
+            )),
+            calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let err = manual_search_with_snapshot_inner(
+            &state,
+            conv_id.clone(),
+            None,
+            Some("call-timeout".into()),
+            None,
+            None,
+            "timeout query".into(),
+            None,
+            None,
+            None,
+            None,
+            Some(timeout_provider),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Network);
+        {
+            let conn = lock_db(&state).unwrap();
+            let status: String = conn
+                .query_row(
+                    "SELECT status FROM search_batches ORDER BY rowid DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(status, "timeout");
+        }
+
+        // Generic provider error -> failed batch.
+        let failed_provider: Arc<dyn SearchProvider> = Arc::new(ScriptedSearch {
+            endpoint: "https://api.tavily.com/search",
+            outcome: ScriptedOutcome::Error(AppError::new(
+                ErrorKind::Provider,
+                "provider exploded",
+            )),
+            calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let err = manual_search_with_snapshot_inner(
+            &state,
+            conv_id.clone(),
+            None,
+            Some("call-failed".into()),
+            None,
+            None,
+            "failed query".into(),
+            None,
+            None,
+            None,
+            None,
+            Some(failed_provider),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Provider);
+        {
+            let conn = lock_db(&state).unwrap();
+            let status: String = conn
+                .query_row(
+                    "SELECT status FROM search_batches ORDER BY rowid DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(status, "failed");
+        }
+
+        // Error message containing "cancel" marks the batch cancelled and audits cancelled.
+        let cancel_provider: Arc<dyn SearchProvider> = Arc::new(ScriptedSearch {
+            endpoint: "https://api.tavily.com/search",
+            outcome: ScriptedOutcome::Error(AppError::new(
+                ErrorKind::Network,
+                "upstream CANCELLED request",
+            )),
+            calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let err = manual_search_with_snapshot_inner(
+            &state,
+            conv_id.clone(),
+            None,
+            Some("call-cancel-msg".into()),
+            None,
+            None,
+            "cancel query".into(),
+            None,
+            None,
+            None,
+            None,
+            Some(cancel_provider),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("CANCELLED"));
+        {
+            let conn = lock_db(&state).unwrap();
+            let status: String = conn
+                .query_row(
+                    "SELECT status FROM search_batches ORDER BY rowid DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(status, "cancelled");
+            let logs = repo::settings::list_outbound_audit(&conn, Some(20)).unwrap();
+            assert!(logs
+                .iter()
+                .any(|l| l.category == "search" && l.outcome == "cancelled"));
+        }
+
+        // Offline-style error from provider skips an extra audit entry.
+        let offline_provider: Arc<dyn SearchProvider> = Arc::new(ScriptedSearch {
+            endpoint: "https://api.tavily.com/search",
+            outcome: ScriptedOutcome::Error(AppError::new(
+                ErrorKind::Network,
+                "严格离线模式已开启，已阻止外部网络连接",
+            )),
+            calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let before: i64 = {
+            let conn = lock_db(&state).unwrap();
+            conn.query_row("SELECT COUNT(*) FROM outbound_audit_logs", [], |r| r.get(0))
+                .unwrap()
+        };
+        let err = manual_search_with_snapshot_inner(
+            &state,
+            conv_id.clone(),
+            None,
+            Some("call-offline-msg".into()),
+            None,
+            None,
+            "offline query".into(),
+            None,
+            None,
+            None,
+            None,
+            Some(offline_provider),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("严格离线"));
+        {
+            let conn = lock_db(&state).unwrap();
+            let after: i64 = conn
+                .query_row("SELECT COUNT(*) FROM outbound_audit_logs", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(after, before);
+            let status: String = conn
+                .query_row(
+                    "SELECT status FROM search_batches ORDER BY rowid DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(status, "failed");
+        }
+    }
+
+    #[tokio::test]
+    async fn research_run_execute_strict_offline_returns_terminal_failure_without_deadlock() {
+        let _serial = crate::commands::settings::outbound_test_lock().lock().unwrap();
+        let _guard = ResetOffline;
+        crate::runtime::set_strict_offline_active(false);
+        let state = AppState::new(
+            repo::test_conn(),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        let conv = repo::conversation::create(&*lock_db(&state).unwrap(), "OfflineExec").unwrap();
+        let sp = {
+            let conn = lock_db(&state).unwrap();
+            repo::search::create(&conn, crate::contract::SearchProviderKind::Tavily, "Offline Tavily")
+                .unwrap()
+        };
+        let run = searching_run(&state, &conv.id, Some(&sp.id), "Offline run");
+        {
+            let conn = lock_db(&state).unwrap();
+            repo::settings::set_strict_offline(&conn, true).unwrap();
+        }
+        let (channel, events) = channel_counter();
+        let detail = research_run_execute(
+            state_arg(&state),
+            run.id,
+            "missing-model".into(),
+            None,
+            channel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(detail.run.stage, ResearchStage::Failed);
+        assert_eq!(detail.run.error_kind, Some(ErrorKind::Network));
+        assert!(detail
+            .run
+            .error_message
+            .unwrap_or_default()
+            .contains("严格离线"));
+        assert!(events.load(Ordering::SeqCst) >= 1);
     }
 }
 

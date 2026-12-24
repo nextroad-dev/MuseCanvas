@@ -296,7 +296,7 @@ pub fn sheet_import_file(
     let conn = lock_db(&state)?;
     let workbook = parse_sheet_input(&format, &raw_content)?;
     let summary = format!("导入 {} 表格（{} 个工作表）", format.to_ascii_uppercase(), workbook.sheets.len());
-    repo::artifact::create(
+    repo::artifact::create_with_summary(
         &conn,
         &state.data_dir,
         &conversation_id,
@@ -306,6 +306,7 @@ pub fn sheet_import_file(
         None,
         "user",
         Some(&summary),
+        None,
         None,
         None,
         None,
@@ -1923,5 +1924,1208 @@ mod q02r4_07 {
             }
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+}
+
+#[cfg(test)]
+mod coverage_gaps {
+    use super::*;
+    use crate::contract::{
+        ArtifactType, ErrorKind, InMemoryCredentialStore, SheetFilterRule, SheetPivotSpec,
+    };
+    use crate::repo;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    fn test_state() -> (AppState, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("musecanvas-sheet-cov-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = AppState::new(
+            repo::test_conn(),
+            Arc::new(InMemoryCredentialStore::new()),
+        );
+        state.data_dir = dir.clone();
+        (state, dir)
+    }
+
+    /// Construct a Tauri `State` wrapper around a test `AppState`. `State<'r, T>` is a
+    /// single-reference newtype; this lets unit tests exercise the command entry points
+    /// without a full Tauri runtime.
+    fn state_ref(state: &AppState) -> State<'_, AppState> {
+        assert_eq!(
+            std::mem::size_of::<State<'_, AppState>>(),
+            std::mem::size_of::<&AppState>()
+        );
+        unsafe { std::mem::transmute::<&AppState, State<'_, AppState>>(state) }
+    }
+
+    fn workbook(cells: Vec<Vec<String>>) -> SheetWorkbookSpec {
+        SheetWorkbookSpec {
+            sheets: vec![SheetTabSpec {
+                name: "销售".into(),
+                column_types: vec!["text".into(), "number".into()],
+                cells: cells.clone(),
+            }],
+            column_types: vec!["text".into(), "number".into()],
+            cells,
+            warnings: Vec::new(),
+        }
+    }
+
+    fn base_cells() -> Vec<Vec<String>> {
+        vec![
+            vec!["区域".into(), "产品".into(), "销售额".into(), "备注".into()],
+            vec!["华东".into(), "A".into(), "120".into(), "正常".into()],
+            vec!["华东".into(), "B".into(), "80".into(), "".into()],
+            vec!["华南".into(), "A".into(), "200".into(), "=CMD".into()],
+            vec!["华南".into(), "B".into(), "50".into(), "正常".into()],
+        ]
+    }
+
+    #[test]
+    fn query_sheet_workbook_filters_pivots_and_errors() {
+        let wb = workbook(base_cells());
+        let base = |filters: Vec<SheetFilterRule>, pivot: Option<SheetPivotSpec>| {
+            query_sheet_workbook(
+                &wb,
+                &SheetQueryInput {
+                    sheet_name: None,
+                    filters,
+                    pivot,
+                },
+            )
+        };
+
+        let eq = base(
+            vec![SheetFilterRule {
+                column: 0,
+                op: "eq".into(),
+                value: "华东".into(),
+            }],
+            None,
+        )
+        .unwrap();
+        assert_eq!(eq.filtered_rows.len(), 2);
+
+        let neq = base(
+            vec![SheetFilterRule {
+                column: 1,
+                op: "neq".into(),
+                value: "A".into(),
+            }],
+            None,
+        )
+        .unwrap();
+        assert_eq!(neq.filtered_rows.len(), 2);
+
+        let contains = base(
+            vec![SheetFilterRule {
+                column: 3,
+                op: "contains".into(),
+                value: "正常".into(),
+            }],
+            None,
+        )
+        .unwrap();
+        assert_eq!(contains.filtered_rows.len(), 2);
+
+        let gt = base(
+            vec![SheetFilterRule {
+                column: 2,
+                op: "gt".into(),
+                value: "100".into(),
+            }],
+            None,
+        )
+        .unwrap();
+        assert_eq!(gt.filtered_rows.len(), 2);
+
+        let gte = base(
+            vec![SheetFilterRule {
+                column: 2,
+                op: "gte".into(),
+                value: "120".into(),
+            }],
+            None,
+        )
+        .unwrap();
+        assert_eq!(gte.filtered_rows.len(), 2);
+
+        // Non-numeric comparison fails the filter; unknown operator passes; missing column is "".
+        let gt_non_numeric = base(
+            vec![SheetFilterRule {
+                column: 0,
+                op: "gt".into(),
+                value: "1".into(),
+            }],
+            None,
+        )
+        .unwrap();
+        assert!(gt_non_numeric.filtered_rows.is_empty());
+        let gte_bad_value = base(
+            vec![SheetFilterRule {
+                column: 2,
+                op: "gte".into(),
+                value: "abc".into(),
+            }],
+            None,
+        )
+        .unwrap();
+        assert!(gte_bad_value.filtered_rows.is_empty());
+        let unknown = base(
+            vec![SheetFilterRule {
+                column: 99,
+                op: "weird".into(),
+                value: "x".into(),
+            }],
+            None,
+        )
+        .unwrap();
+        assert_eq!(unknown.filtered_rows.len(), 4);
+
+        let avg = base(
+            vec![],
+            Some(SheetPivotSpec {
+                group_by: 0,
+                value_column: 2,
+                agg: "avg".into(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(avg.pivot_rows.len(), 2);
+        let east = avg.pivot_rows.iter().find(|r| r.group_key == "华东").unwrap();
+        assert_eq!(east.value, 100.0);
+        assert_eq!(east.count, 2);
+
+        let count = base(
+            vec![],
+            Some(SheetPivotSpec {
+                group_by: 0,
+                value_column: 2,
+                agg: "count".into(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(count.pivot_rows.iter().map(|r| r.value).sum::<f64>(), 4.0);
+
+        let sum = base(
+            vec![],
+            Some(SheetPivotSpec {
+                group_by: 0,
+                value_column: 2,
+                agg: "sum".into(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(sum.total, 450.0);
+
+        // Missing group/value column falls back to "(空)" and 0.0; blank value cell parses as 0.
+        let sparse = SheetWorkbookSpec {
+            sheets: vec![SheetTabSpec {
+                name: "Sparse".into(),
+                column_types: vec![],
+                cells: vec![vec!["a".into()], vec!["x".into()], vec!["x".into(), "notnum".into()]],
+            }],
+            column_types: vec![],
+            cells: vec![],
+            warnings: vec![],
+        };
+        let sparse_res = query_sheet_workbook(
+            &sparse,
+            &SheetQueryInput {
+                sheet_name: Some("Sparse".into()),
+                filters: vec![],
+                pivot: Some(SheetPivotSpec {
+                    group_by: 5,
+                    value_column: 5,
+                    agg: "sum".into(),
+                }),
+            },
+        )
+        .unwrap();
+        assert_eq!(sparse_res.pivot_rows.len(), 1);
+        assert_eq!(sparse_res.pivot_rows[0].group_key, "(空)");
+        assert_eq!(sparse_res.pivot_rows[0].value, 0.0);
+        assert_eq!(sparse_res.total, 0.0);
+
+        let missing_sheet = query_sheet_workbook(
+            &wb,
+            &SheetQueryInput {
+                sheet_name: Some("不存在".into()),
+                filters: vec![],
+                pivot: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(missing_sheet.kind, ErrorKind::NotFound);
+
+        let empty_wb = SheetWorkbookSpec {
+            sheets: vec![],
+            column_types: vec![],
+            cells: vec![],
+            warnings: vec![],
+        };
+        let empty_err = query_sheet_workbook(
+            &empty_wb,
+            &SheetQueryInput {
+                sheet_name: None,
+                filters: vec![],
+                pivot: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(empty_err.kind, ErrorKind::Invalid);
+    }
+
+    #[test]
+    fn encode_csv_rows_quotes_escapes_and_neutralizes_formulas() {
+        let rows = vec![
+            vec!["plain".into(), "a,b".into(), "say \"hi\"".into()],
+            vec!["line\nbreak".into(), "=SUM(A1)".into(), "-12.5".into()],
+            vec!["@cmd".into(), "+1".into(), "-1+2".into()],
+        ];
+        let csv = encode_csv_rows(&rows);
+        assert_eq!(
+            csv,
+            "plain,\"a,b\",\"say \"\"hi\"\"\"\n\"line\nbreak\",'=SUM(A1),-12.5\n'@cmd,'+1,'-1+2\n"
+        );
+        assert_eq!(encode_csv_rows(&[]), "");
+    }
+
+    #[test]
+    fn parse_sheet_input_supports_csv_json_and_rejects_bad_inputs() {
+        let csv = "名称,数量\nA,10\nB,x\n";
+        let wb = parse_sheet_input("CSV", csv).unwrap();
+        assert_eq!(wb.sheets.len(), 1);
+        assert_eq!(wb.sheets[0].name, "Sheet1");
+        assert_eq!(wb.column_types, vec!["text", "text"]);
+
+        let numeric = parse_sheet_input("csv", "名称,数量\nA,10\nB,20.5\n").unwrap();
+        assert_eq!(numeric.column_types, vec!["text", "number"]);
+
+        let json_input = serde_json::to_string(&workbook(base_cells())).unwrap();
+        let parsed_json = parse_sheet_input("json", &json_input).unwrap();
+        assert_eq!(parsed_json.sheets[0].name, "销售");
+        assert!(parse_sheet_input("json", "{bad").unwrap_err().message.contains("JSON"));
+
+        let bad_format = parse_sheet_input("ods", "").unwrap_err();
+        assert_eq!(bad_format.kind, ErrorKind::Invalid);
+        assert!(bad_format.message.contains("ods"));
+
+        for bad_xlsx in ["", "C:\\tmp\\a.xlsx", "/tmp/a.xlsx", "../a.xlsx", "a:b"] {
+            let err = parse_sheet_input("xlsx", bad_xlsx).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Invalid, "input: {bad_xlsx}");
+        }
+        let bad_b64 = parse_sheet_input("xlsx", "!!!not-base64!!!").unwrap_err();
+        assert!(bad_b64.message.contains("Base64"));
+
+        // Valid empty-sheet XLSX through a data URI prefix.
+        let empty_spec = SheetWorkbookSpec {
+            sheets: vec![SheetTabSpec {
+                name: "空表".into(),
+                column_types: vec![],
+                cells: vec![],
+            }],
+            column_types: vec![],
+            cells: vec![],
+            warnings: vec![],
+        };
+        let entries = build_sheet_xlsx_entries(&empty_spec);
+        let xlsx_path = std::env::temp_dir().join(format!("sheet-empty-{}.xlsx", repo::new_id()));
+        crate::backup::archive::write_zip_archive_with_overwrite(
+            &xlsx_path,
+            &entries,
+            crate::backup::archive::ArchiveLimits::default(),
+            true,
+        )
+        .unwrap();
+        let b64 = BASE64_STANDARD.encode(std::fs::read(&xlsx_path).unwrap());
+        let data_uri = format!(
+            "data:application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;base64,{b64}"
+        );
+        let parsed_empty = parse_sheet_input("xlsx", &data_uri).unwrap();
+        assert_eq!(parsed_empty.sheets.len(), 1);
+        assert_eq!(parsed_empty.sheets[0].name, "空表");
+        assert!(parsed_empty.sheets[0].cells.is_empty());
+        let _ = std::fs::remove_file(&xlsx_path);
+
+        // >20MB decoded payload is rejected before parsing.
+        let huge = BASE64_STANDARD.encode(vec![0u8; 20 * 1024 * 1024 + 1]);
+        let huge_err = parse_sheet_input("xlsx", &huge).unwrap_err();
+        assert!(huge_err.message.contains("20MB"));
+    }
+
+    #[test]
+    fn parse_sheet_range_and_column_helpers_cover_invalid_and_normalized_ranges() {
+        assert_eq!(column_letters_to_index(""), None);
+        assert_eq!(column_letters_to_index("A1"), None);
+        assert_eq!(column_letters_to_index("a"), Some(0));
+        assert_eq!(column_letters_to_index("AA"), Some(26));
+
+        assert_eq!(parse_sheet_range("   "), None);
+        assert_eq!(parse_sheet_range("A0:B2"), None);
+        assert_eq!(parse_sheet_range("1A:B2"), None);
+        assert_eq!(parse_sheet_range("A:B"), None);
+        assert_eq!(
+            parse_sheet_range("'My Sheet'!C3:A1"),
+            Some((Some("My Sheet".into()), 0, 0, 2, 2))
+        );
+        assert_eq!(parse_sheet_range("B2"), Some((None, 1, 1, 1, 1)));
+        assert_eq!(parse_sheet_range("A1:B2"), Some((None, 0, 0, 1, 1)));
+    }
+
+    #[test]
+    fn slice_workbook_by_range_preserves_header_pads_cells_and_handles_empty() {
+        let wb = workbook(base_cells());
+        // Invalid range clones the workbook unchanged.
+        let cloned = slice_workbook_by_range(&wb, "bad", None).unwrap();
+        assert_eq!(cloned, wb);
+
+        // Row range starting at row 2 preserves the header row, and pads short rows/columns.
+        let sliced = slice_workbook_by_range(&wb, "A2:C3", None).unwrap();
+        let cells = &sliced.sheets[0].cells;
+        assert_eq!(cells.len(), 3);
+        assert_eq!(cells[0], vec!["区域", "产品", "销售额"]);
+        assert_eq!(cells[1], vec!["华东", "A", "120"]);
+        assert_eq!(cells[2], vec!["华东", "B", "80"]);
+
+        let narrow = SheetWorkbookSpec {
+            sheets: vec![SheetTabSpec {
+                name: "T".into(),
+                column_types: vec![],
+                cells: vec![
+                    vec!["h".into(), "i".into(), "j".into()],
+                    vec!["a".into()],
+                    vec![],
+                ],
+            }],
+            column_types: vec![],
+            cells: vec![],
+            warnings: vec![],
+        };
+        let padded = slice_workbook_by_range(&narrow, "A2:C3", Some("T")).unwrap();
+        let cells = &padded.sheets[0].cells;
+        assert_eq!(cells[0], vec!["h", "i", "j"]);
+        assert_eq!(cells[1], vec!["a", "", ""]);
+        assert_eq!(cells[2], vec!["", "", ""]);
+
+        let empty = SheetWorkbookSpec {
+            sheets: vec![],
+            column_types: vec![],
+            cells: vec![],
+            warnings: vec![],
+        };
+        let err = slice_workbook_by_range(&empty, "A1:B2", None).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(err.message.contains("没有任何工作表"));
+    }
+
+    #[tokio::test]
+    async fn python_sheet_analysis_validates_script_and_document_and_reports_runtime_errors() {
+        let dir = std::env::temp_dir().join(format!("musecanvas-sheet-py-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache_dir = std::env::temp_dir().join("musecanvas-test-cwasm-cache");
+        let _ = std::fs::create_dir_all(&cache_dir);
+        crate::compute::set_cache_dir(cache_dir);
+
+        let mut doc = ArtifactDocument {
+            id: "sheet-cov".into(),
+            conversation_id: "conv-cov".into(),
+            r#type: ArtifactType::Sheet,
+            title: "数据".into(),
+            version_id: "v1".into(),
+            version_number: 1,
+            parent_version_id: None,
+            source: "user".into(),
+            message_id: None,
+            language: None,
+            content: serde_json::to_string(&workbook(base_cells())).unwrap(),
+            sha256: "0".repeat(64),
+            change_summary: None,
+            reverted_from_version_id: None,
+            created_at: 1,
+        };
+        let query = SheetQueryInput {
+            sheet_name: None,
+            filters: vec![],
+            pivot: Some(SheetPivotSpec {
+                group_by: 0,
+                value_column: 2,
+                agg: "sum".into(),
+            }),
+        };
+        let empty_script = run_python_sheet_analysis_inner(&doc, "A1:D3", "   ", &query, None)
+            .await
+            .unwrap_err();
+        assert!(empty_script.message.contains("不能为空"));
+
+        let bad_doc = ArtifactDocument {
+            content: "not json".into(),
+            ..doc.clone()
+        };
+        let bad_content = run_python_sheet_analysis_inner(&bad_doc, "A1:B2", "print(1)", &query, None)
+            .await
+            .unwrap_err();
+        assert!(bad_content.message.contains("源表格式无效"));
+
+        if crate::compute::locate_runtime_paths().is_none() {
+            return;
+        }
+
+        // RuntimeError with non-empty stderr from a Python exception.
+        let runtime_err = run_python_sheet_analysis_inner(
+            &doc,
+            "A1:D3",
+            "raise ValueError('boom')",
+            &query,
+            Some(5_000),
+        )
+        .await
+        .unwrap_err();
+        assert!(runtime_err.message.contains("Python 沙箱执行失败"));
+        assert!(runtime_err.message.contains("boom"));
+
+        // OutputLimit falls into the generic sandbox-unavailable branch.
+        let huge_stdout = "print('x' * 70000)";
+        let limit_err = run_python_sheet_analysis_inner(
+            &doc,
+            "A1:D3",
+            huge_stdout,
+            &query,
+            Some(5_000),
+        )
+        .await
+        .unwrap_err();
+        assert!(limit_err.message.contains("隔离 Python 沙箱"));
+
+        // Successful run covers structured result / range slicing.
+        let ok = run_python_sheet_analysis_inner(
+            &doc,
+            "销售!A1:C3",
+            "emit_result({'ok': True})",
+            &query,
+            Some(5_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok["isolated"], true);
+        assert_eq!(ok["structuredResult"]["ok"], true);
+        assert_eq!(ok["total"], 200.0);
+
+        doc.content = "{}".into();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chart_bind_dataset_inner_validates_artifacts_range_and_series_map() {
+        let conn = repo::test_conn();
+        let dir = std::env::temp_dir().join(format!("musecanvas-sheet-bind-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conv = repo::conversation::create(&conn, "bind").unwrap();
+        let sheet = repo::artifact::create(
+            &conn,
+            &dir,
+            &conv.id,
+            ArtifactType::Sheet,
+            "源表",
+            &serde_json::to_string(&workbook(base_cells())).unwrap(),
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let chart = repo::artifact::create(
+            &conn,
+            &dir,
+            &conv.id,
+            ArtifactType::Chart,
+            "图表",
+            r#"{"schemaVersion":1,"kind":"bar","categories":["x"],"series":[{"name":"S","values":[1]}]}"#,
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let md = repo::artifact::create(
+            &conn,
+            &dir,
+            &conv.id,
+            ArtifactType::Markdown,
+            "文档",
+            "# hi",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let call = |artifact_id: &str,
+                    dataset: Option<String>,
+                    version: &str,
+                    range: &str,
+                    series: Value| {
+            chart_bind_dataset_inner(
+                &conn,
+                &dir,
+                artifact_id.into(),
+                dataset,
+                version.into(),
+                range.into(),
+                "hash".into(),
+                series,
+            )
+        };
+
+        assert!(call(&md.id, Some(sheet.id.clone()), &sheet.version_id, "A1:B2", json!({}))
+            .unwrap_err()
+            .message
+            .contains("仅图表作品"));
+        assert!(call(&chart.id, None, &sheet.version_id, "A1:B2", json!({}))
+            .unwrap_err()
+            .message
+            .contains("缺少数据源"));
+        assert!(call(&chart.id, Some("  ".into()), &sheet.version_id, "A1:B2", json!({}))
+            .unwrap_err()
+            .message
+            .contains("缺少数据源"));
+        assert!(call(&chart.id, Some(md.id.clone()), &md.version_id, "A1:B2", json!({}))
+            .unwrap_err()
+            .message
+            .contains("必须是表格作品"));
+        assert!(call(&chart.id, Some(sheet.id.clone()), &sheet.version_id, "bad", json!({}))
+            .unwrap_err()
+            .message
+            .contains("无效的数据范围"));
+        assert!(call(&chart.id, Some(sheet.id.clone()), &sheet.version_id, "A1:B2", json!([]))
+            .unwrap_err()
+            .message
+            .contains("seriesMap"));
+
+        // Chart content that is valid JSON but not an object skips content update and still binds.
+        let array_chart = repo::artifact::create(
+            &conn,
+            &dir,
+            &conv.id,
+            ArtifactType::Markdown,
+            "数组图表",
+            "[]",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        conn.execute("UPDATE artifacts SET type = 'chart' WHERE id = ?1", [&array_chart.id])
+            .unwrap();
+        let bound = call(&array_chart.id, Some(sheet.id.clone()), &sheet.version_id, "A1:B2", json!({"x": "col0", "y": "col1"}))
+            .unwrap();
+        assert_eq!(bound.artifact_id, array_chart.id);
+
+        // Invalid chart JSON is rejected.
+        let bad_chart = repo::artifact::create(
+            &conn,
+            &dir,
+            &conv.id,
+            ArtifactType::Markdown,
+            "坏图表",
+            "not json",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        conn.execute("UPDATE artifacts SET type = 'chart' WHERE id = ?1", [&bad_chart.id])
+            .unwrap();
+        assert!(call(&bad_chart.id, Some(sheet.id.clone()), &sheet.version_id, "A1:B2", json!({}))
+            .unwrap_err()
+            .message
+            .contains("图表配置无效"));
+
+        // Second binding supersedes the first one for the same chart.
+        let second = call(&chart.id, Some(sheet.id.clone()), &sheet.version_id, "A1:B2", json!({"x": "col0", "y": "col1"}))
+            .unwrap();
+        let third = call(&chart.id, Some(sheet.id.clone()), &sheet.version_id, "A1:B2", json!({"x": "col0", "y": "col1"}))
+            .unwrap();
+        assert!(read_chart_binding(&conn, &second.id).unwrap().stale);
+        assert!(!read_chart_binding(&conn, &third.id).unwrap().stale);
+
+        assert_eq!(
+            read_chart_binding(&conn, "missing-binding").unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_recomputed_chart_payload_handles_resolution_errors_and_all_kinds() {
+        let tab = SheetTabSpec {
+            name: "S".into(),
+            column_types: vec![],
+            cells: vec![
+                vec!["名称".into(), "数值".into(), "".into()],
+                vec!["".into(), "1,234.5".into(), "".into()],
+                vec!["".into(), "NaN".into(), "".into()],
+                vec!["x".into(), "5".into(), "".into()],
+            ],
+        };
+
+        // Explicit col prefix / numeric string / header name resolution and label fallback.
+        let mut chart = json!({"schemaVersion": 1, "kind": "line"});
+        let map = build_recomputed_chart_payload(
+            &mut chart,
+            &tab,
+            &json!({"x": "名称", "y": "col1"}),
+            "v1",
+        )
+        .unwrap();
+        assert_eq!(map["x"], "名称");
+        assert_eq!(map["y"], "col1");
+        assert_eq!(chart["categories"], json!(["1", "2", "x"]));
+        assert_eq!(chart["series"][0]["values"], json!([1234.5, 0.0, 5.0]));
+
+        // Numeric y string and fallback y when x column is non-zero.
+        let mut chart = json!({"schemaVersion": 1, "kind": "bar"});
+        let map = build_recomputed_chart_payload(
+            &mut chart,
+            &tab,
+            &json!({"x": "1", "y": "0"}),
+            "v2",
+        )
+        .unwrap();
+        assert_eq!(map["x"], "1");
+        assert_eq!(chart["series"][0]["values"], json!([0.0, 0.0, 0.0]));
+
+        // Missing series_map keys use default col0/col1 and header series name.
+        let mut chart = json!({"schemaVersion": 1, "kind": "line"});
+        let map = build_recomputed_chart_payload(&mut chart, &tab, &json!({}), "v3").unwrap();
+        assert_eq!(map["x"], "col0");
+        assert_eq!(map["y"], "col1");
+        assert_eq!(chart["series"][0]["name"], "数值");
+
+        // Unknown column name falls back to default; blank rows are skipped.
+        let tab_blank = SheetTabSpec {
+            name: "B".into(),
+            column_types: vec![],
+            cells: vec![
+                vec!["".into(), "".into()],
+                vec!["".into(), "".into()],
+                vec!["row".into(), "7".into()],
+            ],
+        };
+        let mut chart = json!({"schemaVersion": 1, "kind": "line"});
+        let map = build_recomputed_chart_payload(
+            &mut chart,
+            &tab_blank,
+            &json!({"x": "missing", "y": "missing2"}),
+            "v4",
+        )
+        .unwrap();
+        assert_eq!(map["y"], "missing2");
+        assert_eq!(chart["categories"], json!(["row"]));
+        assert_eq!(chart["series"][0]["values"], json!([7.0]));
+
+        // Header has no y name and series map lacks y -> default "数值".
+        let tab_empty_header = SheetTabSpec {
+            name: "E".into(),
+            column_types: vec![],
+            cells: vec![vec![], vec!["a".into(), "1".into()]],
+        };
+        let mut chart = json!({"schemaVersion": 1, "kind": "line"});
+        let map = build_recomputed_chart_payload(
+            &mut chart,
+            &tab_empty_header,
+            &json!({}),
+            "v5",
+        )
+        .unwrap();
+        assert_eq!(map["y"], "col1");
+        assert_eq!(chart["series"][0]["name"], "数值");
+
+        // No data rows -> error.
+        let only_header = SheetTabSpec {
+            name: "H".into(),
+            column_types: vec![],
+            cells: vec![vec!["h".into()]],
+        };
+        let mut chart = json!({"schemaVersion": 1, "kind": "line"});
+        assert!(build_recomputed_chart_payload(&mut chart, &only_header, &json!({}), "v")
+            .unwrap_err()
+            .message
+            .contains("没有可重算的数据行"));
+
+        // Missing kind -> error.
+        let mut chart = json!({"schemaVersion": 1});
+        assert!(build_recomputed_chart_payload(&mut chart, &tab, &json!({}), "v")
+            .unwrap_err()
+            .message
+            .contains("缺少 kind"));
+
+        // Unsupported kind -> error.
+        let mut chart = json!({"schemaVersion": 1, "kind": "bogus"});
+        assert!(build_recomputed_chart_payload(&mut chart, &tab, &json!({}), "v")
+            .unwrap_err()
+            .message
+            .contains("不支持的图表类型"));
+
+        // Radar requires >= 3 rows, non-negative values, and falls back max to 1 when all zero.
+        let two_rows = SheetTabSpec {
+            name: "R".into(),
+            column_types: vec![],
+            cells: vec![
+                vec!["k".into(), "v".into()],
+                vec!["a".into(), "1".into()],
+                vec!["b".into(), "2".into()],
+            ],
+        };
+        let mut chart = json!({"schemaVersion": 1, "kind": "radar"});
+        assert!(build_recomputed_chart_payload(&mut chart, &two_rows, &json!({}), "v")
+            .unwrap_err()
+            .message
+            .contains("至少需要 3 个"));
+
+        let three_rows = SheetTabSpec {
+            name: "R".into(),
+            column_types: vec![],
+            cells: vec![
+                vec!["k".into(), "v".into()],
+                vec!["a".into(), "1".into()],
+                vec!["b".into(), "-2".into()],
+                vec!["c".into(), "3".into()],
+            ],
+        };
+        let mut chart = json!({"schemaVersion": 1, "kind": "radar"});
+        assert!(build_recomputed_chart_payload(&mut chart, &three_rows, &json!({}), "v")
+            .unwrap_err()
+            .message
+            .contains("不能为负数"));
+
+        let zero_rows = SheetTabSpec {
+            name: "R".into(),
+            column_types: vec![],
+            cells: vec![
+                vec!["k".into(), "v".into()],
+                vec!["a".into(), "0".into()],
+                vec!["b".into(), "0".into()],
+                vec!["c".into(), "0".into()],
+            ],
+        };
+        let mut chart = json!({"schemaVersion": 1, "kind": "radar"});
+        build_recomputed_chart_payload(&mut chart, &zero_rows, &json!({}), "v").unwrap();
+        assert_eq!(chart["indicators"][0]["max"], 1.0);
+
+        // Scatter with non-numeric x labels falls back to 1-based indexes.
+        let scatter_tab = SheetTabSpec {
+            name: "S".into(),
+            column_types: vec![],
+            cells: vec![
+                vec!["x".into(), "y".into()],
+                vec!["label".into(), "2".into()],
+                vec!["3.5".into(), "4".into()],
+            ],
+        };
+        let mut chart = json!({"schemaVersion": 1, "kind": "scatter"});
+        build_recomputed_chart_payload(&mut chart, &scatter_tab, &json!({}), "v").unwrap();
+        assert_eq!(chart["series"][0]["points"], json!([[1.0, 2.0], [3.5, 4.0]]));
+    }
+
+    #[test]
+    fn chart_recompute_binding_inner_covers_all_validation_errors() {
+        let conn = repo::test_conn();
+        let dir = std::env::temp_dir().join(format!("musecanvas-sheet-recompute-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conv = repo::conversation::create(&conn, "recompute").unwrap();
+        let make = |kind: ArtifactType, title: &str, content: &str| {
+            repo::artifact::create(
+                &conn,
+                &dir,
+                &conv.id,
+                kind,
+                title,
+                content,
+                None,
+                "user",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let sheet = make(
+            ArtifactType::Sheet,
+            "sheet",
+            &serde_json::to_string(&workbook(base_cells())).unwrap(),
+        );
+        let chart = make(
+            ArtifactType::Chart,
+            "chart",
+            r#"{"schemaVersion":1,"kind":"bar","categories":["x"],"series":[{"name":"S","values":[1]}]}"#,
+        );
+        let md = make(ArtifactType::Markdown, "md", "# doc");
+
+        let insert_binding = |id: &str,
+                              artifact_id: &str,
+                              dataset_id: Option<&str>,
+                              range: &str| {
+            conn.execute(
+                "INSERT INTO chart_data_bindings
+                 (id, artifact_id, dataset_artifact_id, dataset_version, range_spec, script_hash, series_map_json, stale, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'h', '{\"x\":\"col0\",\"y\":\"col1\"}', 1, 1)",
+                params![id, artifact_id, dataset_id, "v1", range],
+            )
+            .unwrap();
+        };
+
+        assert_eq!(
+            chart_recompute_binding_inner(&conn, &dir, "missing").unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+
+        insert_binding("b-null-dataset", &chart.id, None, "A1:B2");
+        assert!(chart_recompute_binding_inner(&conn, &dir, "b-null-dataset")
+            .unwrap_err()
+            .message
+            .contains("缺少数据源"));
+
+        insert_binding("b-md-dataset", &chart.id, Some(&md.id), "A1:B2");
+        assert!(chart_recompute_binding_inner(&conn, &dir, "b-md-dataset")
+            .unwrap_err()
+            .message
+            .contains("必须是表格作品"));
+
+        let bad_sheet = make(ArtifactType::Sheet, "bad sheet", "not json");
+        insert_binding("b-bad-sheet", &chart.id, Some(&bad_sheet.id), "A1:B2");
+        assert!(chart_recompute_binding_inner(&conn, &dir, "b-bad-sheet")
+            .unwrap_err()
+            .message
+            .contains("源表格式无效"));
+
+        let no_sheets = make(
+            ArtifactType::Sheet,
+            "empty sheets",
+            r#"{"sheets":[],"columnTypes":[],"cells":[],"warnings":[]}"#,
+        );
+        insert_binding("b-no-sheets", &chart.id, Some(&no_sheets.id), "bad-range");
+        assert!(chart_recompute_binding_inner(&conn, &dir, "b-no-sheets")
+            .unwrap_err()
+            .message
+            .contains("源表没有工作表"));
+
+        insert_binding("b-md-target", &md.id, Some(&sheet.id), "A1:B2");
+        assert!(chart_recompute_binding_inner(&conn, &dir, "b-md-target")
+            .unwrap_err()
+            .message
+            .contains("绑定目标不是图表作品"));
+
+        let bad_chart = make(ArtifactType::Markdown, "bad chart", "not json");
+        conn.execute("UPDATE artifacts SET type = 'chart' WHERE id = ?1", [&bad_chart.id])
+            .unwrap();
+        insert_binding("b-bad-chart", &bad_chart.id, Some(&sheet.id), "A1:B2");
+        assert!(chart_recompute_binding_inner(&conn, &dir, "b-bad-chart")
+            .unwrap_err()
+            .message
+            .contains("图表配置无效"));
+
+        // Chart no longer references the binding id.
+        insert_binding("b-unreferenced", &chart.id, Some(&sheet.id), "A1:B2");
+        assert!(chart_recompute_binding_inner(&conn, &dir, "b-unreferenced")
+            .unwrap_err()
+            .message
+            .contains("不再引用"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sheet_update_cells_inner_rejects_non_sheet_artifact() {
+        let conn = repo::test_conn();
+        let dir = std::env::temp_dir().join(format!("musecanvas-sheet-upd-{}", repo::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conv = repo::conversation::create(&conn, "upd").unwrap();
+        let md = repo::artifact::create(
+            &conn,
+            &dir,
+            &conv.id,
+            ArtifactType::Markdown,
+            "doc",
+            "# x",
+            None,
+            "user",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let err = sheet_update_cells_inner(
+            &conn,
+            &dir,
+            &conv.id,
+            &md.id,
+            &md.version_id,
+            &workbook(base_cells()),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("仅支持编辑表格类型作品"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn command_wrappers_import_update_query_export_and_chart_bindings() {
+        let (state, dir) = test_state();
+        let conv = {
+            let conn = state.db.lock().unwrap();
+            repo::conversation::create(&conn, "cmd").unwrap()
+        };
+        let csv = "区域,销售额\n华东,120\n华南,280\n";
+        let imported = sheet_import_file(
+            state_ref(&state),
+            conv.id.clone(),
+            "导入表".into(),
+            "csv".into(),
+            csv.into(),
+        )
+        .unwrap();
+        assert_eq!(imported.title, "导入表");
+        assert!(imported.r#type == ArtifactType::Sheet);
+
+        let wb = parse_sheet_input("csv", csv).unwrap();
+        let mut updated_wb = wb.clone();
+        updated_wb.sheets[0].cells[1][1] = "999".into();
+        let updated = sheet_update_cells(
+            state_ref(&state),
+            conv.id.clone(),
+            imported.id.clone(),
+            imported.version_id.clone(),
+            updated_wb,
+        )
+        .unwrap();
+        assert_ne!(updated.version_id, imported.version_id);
+
+        let query = SheetQueryInput {
+            sheet_name: Some("Sheet1".into()),
+            filters: vec![SheetFilterRule {
+                column: 0,
+                op: "eq".into(),
+                value: "华南".into(),
+            }],
+            pivot: Some(SheetPivotSpec {
+                group_by: 0,
+                value_column: 1,
+                agg: "sum".into(),
+            }),
+        };
+        let result = sheet_query_pivot(
+            state_ref(&state),
+            conv.id.clone(),
+            imported.id.clone(),
+            Some(updated.version_id.clone()),
+            query.clone(),
+        )
+        .unwrap();
+        assert_eq!(result.total, 280.0);
+
+        // CSV export with multi-sheet warning.
+        let multi_sheet = SheetWorkbookSpec {
+            sheets: vec![
+                SheetTabSpec {
+                    name: "S1".into(),
+                    column_types: vec![],
+                    cells: vec![vec!["a,b".into(), "=1+1".into()]],
+                },
+                SheetTabSpec {
+                    name: "S2".into(),
+                    column_types: vec![],
+                    cells: vec![vec!["c".into()]],
+                },
+            ],
+            column_types: vec![],
+            cells: vec![vec!["fallback".into()]],
+            warnings: vec![],
+        };
+        let multi = {
+            let conn = state.db.lock().unwrap();
+            repo::artifact::create(
+                &conn,
+                &dir,
+                &conv.id,
+                ArtifactType::Sheet,
+                "多表",
+                &serde_json::to_string(&multi_sheet).unwrap(),
+                None,
+                "user",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let csv_path = dir.join("out.csv");
+        let csv_res = sheet_export_file(
+            state_ref(&state),
+            conv.id.clone(),
+            multi.id.clone(),
+            csv_path.to_string_lossy().into_owned(),
+            "CSV".into(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(csv_res["format"], "csv");
+        assert_eq!(csv_res["warnings"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(&csv_path).unwrap(),
+            "\"a,b\",'=1+1\n"
+        );
+        // Existing file requires explicit overwrite.
+        assert!(sheet_export_file(
+            state_ref(&state),
+            conv.id.clone(),
+            multi.id.clone(),
+            csv_path.to_string_lossy().into_owned(),
+            "csv".into(),
+            Some(false),
+        )
+        .is_err());
+        assert!(sheet_export_file(
+            state_ref(&state),
+            conv.id.clone(),
+            multi.id.clone(),
+            csv_path.to_string_lossy().into_owned(),
+            "csv".into(),
+            Some(true),
+        )
+        .is_ok());
+
+        // XLSX export.
+        let xlsx_path = dir.join("out.xlsx");
+        let xlsx_res = sheet_export_file(
+            state_ref(&state),
+            conv.id.clone(),
+            imported.id.clone(),
+            xlsx_path.to_string_lossy().into_owned(),
+            "xlsx".into(),
+            Some(false),
+        )
+        .unwrap();
+        assert_eq!(xlsx_res["format"], "xlsx");
+        assert!(xlsx_path.is_file());
+
+        // Invalid stored sheet content surfaces as an error.
+        let bad = {
+            let conn = state.db.lock().unwrap();
+            repo::artifact::create(
+                &conn,
+                &dir,
+                &conv.id,
+                ArtifactType::Sheet,
+                "bad",
+                "not json",
+                None,
+                "user",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        assert!(sheet_query_pivot(
+            state_ref(&state),
+            conv.id.clone(),
+            bad.id.clone(),
+            None,
+            query.clone(),
+        )
+        .unwrap_err()
+        .message
+        .contains("表格数据结构无效"));
+        assert!(sheet_export_file(
+            state_ref(&state),
+            conv.id.clone(),
+            bad.id,
+            dir.join("bad.csv").to_string_lossy().into_owned(),
+            "csv".into(),
+            None,
+        )
+        .unwrap_err()
+        .message
+        .contains("表格数据结构无效"));
+
+        // Sheet Python analysis wrapper short-circuits empty script.
+        let py_err = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(sheet_run_python_analysis(
+                state_ref(&state),
+                conv.id.clone(),
+                imported.id.clone(),
+                "A1:B2".into(),
+                "  ".into(),
+                query,
+            ))
+            .unwrap_err();
+        assert!(py_err.message.contains("不能为空"));
+
+        // Chart binding command wrappers.
+        let chart = {
+            let conn = state.db.lock().unwrap();
+            repo::artifact::create(
+                &conn,
+                &dir,
+                &conv.id,
+                ArtifactType::Chart,
+                "chart",
+                r#"{"schemaVersion":1,"kind":"bar","categories":["x"],"series":[{"name":"S","values":[1]}]}"#,
+                None,
+                "user",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let binding = chart_bind_dataset(
+            state_ref(&state),
+            chart.id.clone(),
+            Some(imported.id.clone()),
+            updated.version_id.clone(),
+            "A1:B2".into(),
+            "hash".into(),
+            json!({"x": "col0", "y": "col1"}),
+        )
+        .unwrap();
+        assert_eq!(
+            chart_data_binding_get(state_ref(&state), binding.id.clone())
+                .unwrap()
+                .id,
+            binding.id
+        );
+        assert!(chart_data_binding_get(state_ref(&state), "missing".into()).is_err());
+        let recomputed = chart_recompute_binding(
+            state_ref(&state),
+            binding.id.clone(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!recomputed.stale);
+        assert_eq!(recomputed.series_map["series"][0]["values"], json!([999.0]));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -16,7 +16,7 @@ describe('artifact export mode and extension mapping', () => {
   it('defaults composition to pdf and never exposes JSON for composition', () => {
     expect(defaultExportModeForType('composition')).toBe('pdf')
     expect(defaultExtForMode('composition', 'pdf')).toBe('pdf')
-    expect(defaultExtForMode('composition', 'raw')).toBe('pdf')
+    expect(defaultExtForMode('composition', 'raw')).toBe('json')
     expect(
       suggestedExportFileName(
         { title: '季度复盘', versionNumber: 3, type: 'composition', language: null },

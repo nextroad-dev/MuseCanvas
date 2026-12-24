@@ -189,6 +189,7 @@ function ProviderForm({
   const [error, setError] = useState<AppError | null>(null)
   const [saved, setSaved] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
+  const [confirmEndpoint, setConfirmEndpoint] = useState(false)
 
   const info = protocolInfo(protocol)
   const dirty =
@@ -197,11 +198,17 @@ function ProviderForm({
     protocol !== provider.protocol ||
     baseUrl.trim() !== provider.baseUrl ||
     (!isCodex && apiKey.trim().length > 0)
-  const valid = name.trim().length > 0 && /^https?:\/\/\S+$/.test(baseUrl.trim())
+  const endpoint = (() => {
+    try {
+      const value = new URL(baseUrl.trim())
+      return ['http:', 'https:'].includes(value.protocol) && !value.username && !value.password && !value.search && !value.hash ? value : null
+    } catch { return null }
+  })()
+  const valid = name.trim().length > 0 && Boolean(endpoint)
 
   useEffect(() => {
     if (!saved) return
-    const t = window.setTimeout(() => setSaved(false), 2000)
+    const t = window.setTimeout(setSaved, 2000, false)
     return () => window.clearTimeout(t)
   }, [saved])
 
@@ -217,8 +224,18 @@ function ProviderForm({
     setProtocol(p)
   }
 
-  const save = async () => {
+  const save = async (endpointConfirmed = false) => {
     if (!valid || busy) return
+    const nextUrl = endpoint
+    if (!nextUrl) return
+    const local = ['localhost', '127.0.0.1', '[::1]'].includes(nextUrl.hostname)
+    let changesOrigin = false
+    try { changesOrigin = Boolean(provider && new URL(provider.baseUrl).origin !== nextUrl.origin) } catch { changesOrigin = Boolean(provider) }
+    if (!endpointConfirmed && ((nextUrl.protocol === 'http:' && !local) || (provider?.hasKey && changesOrigin))) {
+      setConfirmEndpoint(true)
+      return
+    }
+    setConfirmEndpoint(false)
     setBusy(true)
     setError(null)
     try {
@@ -232,7 +249,7 @@ function ProviderForm({
           presetId: preset?.id ?? null,
           authMode: preset?.authMode ?? 'api-key',
           apiKey: isCodex ? null : key || null,
-        })
+        }, endpointConfirmed)
       } else {
         p = provider
         const patch = {
@@ -240,8 +257,8 @@ function ProviderForm({
           ...(protocol !== provider.protocol && { protocol }),
           ...(baseUrl.trim() !== provider.baseUrl && { baseUrl: baseUrl.trim() }),
         }
-        if (Object.keys(patch).length > 0) p = await api.providerUpdate(provider.id, patch)
-        if (!isCodex && key) p = await api.providerSetKey(provider.id, key)
+        if (Object.keys(patch).length > 0) p = await api.providerUpdate(provider.id, patch, endpointConfirmed)
+        if (!isCodex && key) p = await api.providerSetKey(provider.id, key, endpointConfirmed)
       }
       setName(p.name)
       setProtocol(p.protocol)
@@ -383,6 +400,15 @@ function ProviderForm({
         )}
       </div>
 
+      <ConfirmDialog
+        open={confirmEndpoint}
+        title="确认模型连接地址？"
+        confirmLabel="确认连接"
+        confirmVariant="primary"
+        description={'保存后，请求内容与凭据将发送到 ' + baseUrl.trim() + '。远程 HTTP 连接以明文传输，请仅连接你信任的地址。'}
+        onCancel={() => setConfirmEndpoint(false)}
+        onConfirm={() => void save(true)}
+      />
       <ConfirmDialog
         open={confirmDelete}
         title="删除模型厂商？"

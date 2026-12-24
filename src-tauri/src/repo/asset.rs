@@ -1768,3 +1768,462 @@ mod b04 {
         assert!(remove_row_if_unreferenced(&conn, &asset.id).unwrap().is_some());
     }
 }
+
+#[cfg(test)]
+mod coverage_asset_tests {
+    use super::*;
+    use crate::attachments::budget::AttachmentLocator;
+    use crate::contract::{ErrorKind, AssetKind, AssetParseStatus, AssetRecord};
+    use crate::repo::{conversation, message, test_conn};
+    use std::cell::Cell;
+
+    thread_local! {
+        static PROGRESS_COUNT: Cell<u32> = const { Cell::new(0) };
+        static PROGRESS_LIMIT: Cell<u32> = const { Cell::new(u32::MAX) };
+    }
+
+    unsafe extern "C" fn progress_cb(_: *mut std::ffi::c_void) -> std::os::raw::c_int {
+        let count = PROGRESS_COUNT.with(|c| {
+            let next = c.get().saturating_add(1);
+            c.set(next);
+            next
+        });
+        if count >= PROGRESS_LIMIT.with(|l| l.get()) { 1 } else { 0 }
+    }
+
+    fn with_progress_limit<T>(
+        conn: &Connection,
+        limit: u32,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        PROGRESS_COUNT.with(|c| c.set(0));
+        PROGRESS_LIMIT.with(|l| l.set(limit));
+        unsafe {
+            rusqlite::ffi::sqlite3_progress_handler(
+                conn.handle(),
+                1,
+                Some(progress_cb),
+                std::ptr::null_mut(),
+            );
+        }
+        let out = f();
+        unsafe {
+            rusqlite::ffi::sqlite3_progress_handler(
+                conn.handle(),
+                0,
+                None,
+                std::ptr::null_mut(),
+            );
+        }
+        out
+    }
+
+    fn exercise_interrupts<T>(
+        conn: &Connection,
+        max_limit: u32,
+        mut f: impl FnMut() -> AppResult<T>,
+    ) {
+        for limit in 1..=max_limit {
+            let _ = with_progress_limit(conn, limit, || f());
+        }
+    }
+
+    fn insert_project(conn: &Connection, id: &str, name: &str) {
+        conn.execute(
+            "INSERT INTO projects (id, name, description, archived, created_at, updated_at)
+             VALUES (?1, ?2, '', 0, 1, 1)",
+            params![id, name],
+        )
+        .unwrap();
+    }
+
+    fn make_asset(conn: &Connection, ch: u8, name: &str, confirmed: bool) -> AssetRecord {
+        let sha = format!("{:064x}", ch as u32);
+        let relative = format!("attachments/objects/{ch:02x}/{ch:02x}/{ch:02x}.txt");
+        upsert_by_sha256(
+            conn,
+            UpsertAssetInput {
+                sha256: &sha,
+                original_name: name,
+                kind: AssetKind::Text,
+                mime: "text/plain",
+                size_bytes: 10,
+                relative_path: &relative,
+                parse_status: AssetParseStatus::Parsed,
+                parse_error: None,
+                meta: None,
+                confirmed,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn upsert_write_errors_and_recompute_query_errors_are_covered() {
+        // Update path failure on an existing SHA.
+        let conn = test_conn();
+        let existing = make_asset(&conn, 1, "existing.txt", false);
+        conn.execute_batch(
+            "CREATE TRIGGER abort_asset_update BEFORE UPDATE ON assets
+             BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+        )
+        .unwrap();
+        let sha = format!("{:064x}", 1u32);
+        let err = upsert_by_sha256(
+            &conn,
+            UpsertAssetInput {
+                sha256: &sha,
+                original_name: "existing.txt",
+                kind: AssetKind::Text,
+                mime: "text/plain",
+                size_bytes: 10,
+                relative_path: "attachments/objects/01/01/01.txt",
+                parse_status: AssetParseStatus::Failed,
+                parse_error: Some("bad"),
+                meta: None,
+                confirmed: true,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Internal);
+        assert_eq!(get(&conn, &existing.id).unwrap().parse_status, AssetParseStatus::Parsed);
+
+        // Insert path failure for a brand-new SHA.
+        let conn2 = test_conn();
+        conn2
+            .execute_batch(
+                "CREATE TRIGGER abort_asset_insert BEFORE INSERT ON assets
+                 BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+            )
+            .unwrap();
+        let sha2 = format!("{:064x}", 2u32);
+        assert!(upsert_by_sha256(
+            &conn2,
+            UpsertAssetInput {
+                sha256: &sha2,
+                original_name: "new.txt",
+                kind: AssetKind::Text,
+                mime: "text/plain",
+                size_bytes: 10,
+                relative_path: "attachments/objects/02/02/02.txt",
+                parse_status: AssetParseStatus::Parsed,
+                parse_error: None,
+                meta: None,
+                confirmed: false,
+            },
+        )
+        .is_err());
+
+        // Each reference-count count query failure propagates.
+        for dropped in ["message_assets", "project_assets", "source_snapshots"] {
+            let conn = test_conn();
+            let asset = make_asset(&conn, 10, "refs.txt", true);
+            conn.execute_batch(&format!(
+                "PRAGMA foreign_keys=OFF; DROP TABLE {dropped};"
+            ))
+            .unwrap();
+            assert!(recompute_ref_count(&conn, &asset.id).is_err(), "drop {dropped}");
+        }
+
+        // Brand rows: malformed JSON and corrupt non-text payloads are ignored.
+        let conn = test_conn();
+        insert_project(&conn, "pb1", "品牌一");
+        insert_project(&conn, "pb2", "品牌二");
+        insert_project(&conn, "pb3", "品牌三");
+        let asset = make_asset(&conn, 11, "brand.txt", true);
+        conn.execute(
+            "INSERT INTO project_brands (project_id, asset_ids_json, updated_at)
+             VALUES ('pb1', '{bad', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO project_brands (project_id, asset_ids_json, updated_at)
+             VALUES ('pb2', X'ff', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO project_brands (project_id, asset_ids_json, updated_at)
+             VALUES ('pb3', ?1, 1)",
+            [serde_json::to_string(&vec![asset.id.clone()]).unwrap()],
+        )
+        .unwrap();
+        let impact = recompute_ref_count(&conn, &asset.id).unwrap();
+        assert_eq!(impact.project_ref_count, 1);
+        assert_eq!(impact.total_refs, 1);
+    }
+
+    fn corrupt_asset_meta(conn: &Connection, asset_id: &str) {
+        conn.execute(
+            "UPDATE assets SET meta_json = X'ff' WHERE id = ?1",
+            [asset_id],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn authorized_and_project_listing_decode_errors_are_covered() {
+        // Conversation branch collect failure.
+        let conn = test_conn();
+        let conv = conversation::create(&conn, "conv-list").unwrap();
+        let msg = message::insert(
+            &conn,
+            &conv.id,
+            crate::contract::MessageRole::User,
+            "hi",
+            crate::contract::MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        let asset = make_asset(&conn, 20, "conv.txt", true);
+        attach_to_message(&conn, &msg.id, &asset.id, Some("F1"), None, true).unwrap();
+        corrupt_asset_meta(&conn, &asset.id);
+        assert!(list_authorized_for_conversation(&conn, &conv.id).is_err());
+
+        // conversations lookup failure propagates through optional().
+        let conn2 = test_conn();
+        conn2
+            .execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE conversations;")
+            .unwrap();
+        assert!(list_authorized_for_conversation(&conn2, "missing").is_err());
+
+        // Project branch collect failure.
+        let conn3 = test_conn();
+        insert_project(&conn3, "p-list", "项目列表");
+        let conv3 = conversation::create(&conn3, "conv3").unwrap();
+        conn3
+            .execute(
+                "UPDATE conversations SET project_id = 'p-list' WHERE id = ?1",
+                [&conv3.id],
+            )
+            .unwrap();
+        let asset3 = make_asset(&conn3, 21, "proj.txt", true);
+        attach_to_project(&conn3, "p-list", &asset3.id, None, None, true).unwrap();
+        corrupt_asset_meta(&conn3, &asset3.id);
+        assert!(list_authorized_for_conversation(&conn3, &conv3.id).is_err());
+
+        // list_for_project collect failure.
+        let conn4 = test_conn();
+        insert_project(&conn4, "p4", "项目四");
+        let asset4 = make_asset(&conn4, 22, "proj4.txt", true);
+        attach_to_project(&conn4, "p4", &asset4.id, None, None, true).unwrap();
+        corrupt_asset_meta(&conn4, &asset4.id);
+        assert!(list_for_project(&conn4, "p4").is_err());
+
+        // list_selected_project_asset_ids decode failure.
+        let conn5 = test_conn();
+        conn5.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+        conn5
+            .execute(
+                "INSERT INTO project_assets (project_id, asset_id, selected_for_context, added_at)
+                 VALUES ('p5', X'ff', 1, 1)",
+                [],
+            )
+            .unwrap();
+        assert!(list_selected_project_asset_ids(&conn5, "p5").is_err());
+
+        // attach_to_project missing row path (trigger removes inserted binding).
+        let conn6 = test_conn();
+        insert_project(&conn6, "p6", "项目六");
+        let asset6 = make_asset(&conn6, 23, "proj6.txt", true);
+        conn6
+            .execute_batch(
+                "CREATE TRIGGER vanish_insert AFTER INSERT ON project_assets
+                 BEGIN
+                   DELETE FROM project_assets
+                   WHERE project_id = NEW.project_id AND asset_id = NEW.asset_id;
+                 END;",
+            )
+            .unwrap();
+        assert_eq!(
+            attach_to_project(&conn6, "p6", &asset6.id, None, None, true)
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+
+        // set_project_asset_selection update failure.
+        let conn7 = test_conn();
+        insert_project(&conn7, "p7", "项目七");
+        let asset7 = make_asset(&conn7, 24, "proj7.txt", true);
+        attach_to_project(&conn7, "p7", &asset7.id, None, None, false).unwrap();
+        conn7
+            .execute_batch(
+                "CREATE TRIGGER abort_project_asset BEFORE UPDATE ON project_assets
+                 BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+            )
+            .unwrap();
+        assert!(set_project_asset_selection(&conn7, "p7", &asset7.id, None, true).is_err());
+
+        // set_project_asset_selection missing row path (trigger deletes updated binding).
+        let conn8 = test_conn();
+        insert_project(&conn8, "p8", "项目八");
+        let asset8 = make_asset(&conn8, 25, "proj8.txt", true);
+        attach_to_project(&conn8, "p8", &asset8.id, None, None, false).unwrap();
+        conn8
+            .execute_batch(
+                "CREATE TRIGGER vanish_update AFTER UPDATE ON project_assets
+                 BEGIN
+                   DELETE FROM project_assets
+                   WHERE project_id = NEW.project_id AND asset_id = NEW.asset_id;
+                 END;",
+            )
+            .unwrap();
+        assert_eq!(
+            set_project_asset_selection(&conn8, "p8", &asset8.id, None, true)
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn validation_query_errors_are_covered_with_progress_interrupts() {
+        // Fresh confirmed asset with zero references exercises all COUNT queries.
+        let conn = test_conn();
+        let conv = conversation::create(&conn, "validate-zero").unwrap();
+        let fresh = make_asset(&conn, 30, "fresh.txt", true);
+        exercise_interrupts(&conn, 2000, || {
+            validate_conversation_asset_access(&conn, &conv.id, &fresh.id)
+        });
+        assert!(validate_conversation_asset_access(&conn, &conv.id, &fresh.id).is_ok());
+
+        // Revoked binding exercises the revoked COUNT query.
+        let conn2 = test_conn();
+        let conv2 = conversation::create(&conn2, "validate-revoked").unwrap();
+        let msg = message::insert(
+            &conn2,
+            &conv2.id,
+            crate::contract::MessageRole::User,
+            "hi",
+            crate::contract::MessageStatus::Done,
+            None,
+        )
+        .unwrap();
+        let revoked = make_asset(&conn2, 31, "revoked.txt", true);
+        attach_to_message(&conn2, &msg.id, &revoked.id, Some("F1"), None, false).unwrap();
+        exercise_interrupts(&conn2, 2000, || {
+            validate_conversation_asset_access(&conn2, &conv2.id, &revoked.id)
+        });
+        assert!(validate_conversation_asset_access(&conn2, &conv2.id, &revoked.id).is_err());
+
+        // Missing message_assets table triggers the active COUNT error directly.
+        let conn3 = test_conn();
+        let conv3 = conversation::create(&conn3, "validate-missing").unwrap();
+        let asset3 = make_asset(&conn3, 32, "missing.txt", true);
+        conn3
+            .execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE message_assets;")
+            .unwrap();
+        assert!(validate_conversation_asset_access(&conn3, &conv3.id, &asset3.id).is_err());
+    }
+
+    #[test]
+    fn purge_paths_reference_update_and_rel_none_are_covered() {
+        // remove_row_if_unreferenced: relative_path query error branch while DELETE is blocked.
+        let conn = test_conn();
+        let asset = make_asset(&conn, 40, "remove.txt", true);
+        conn.execute_batch(
+            "CREATE TRIGGER abort_asset_delete BEFORE DELETE ON assets
+             BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+        )
+        .unwrap();
+        exercise_interrupts(&conn, 2000, || remove_row_if_unreferenced(&conn, &asset.id));
+
+        // purge_unconfirmed_orphans collect error via corrupt id column.
+        let conn2 = test_conn();
+        let orphan = make_asset(&conn2, 41, "orphan.txt", false);
+        conn2
+            .execute("UPDATE assets SET id = X'ff' WHERE id = ?1", [&orphan.id])
+            .unwrap();
+        assert!(purge_unconfirmed_orphans(&conn2, now_ms() + 10_000).is_err());
+
+        // Brand reference keeps an unconfirmed orphan out of deletion (None branch).
+        let conn3 = test_conn();
+        insert_project(&conn3, "brand-p", "品牌保护");
+        let branded = make_asset(&conn3, 42, "branded.txt", false);
+        conn3
+            .execute(
+                "INSERT INTO project_brands (project_id, asset_ids_json, updated_at)
+                 VALUES ('brand-p', ?1, 1)",
+                [serde_json::to_string(&vec![branded.id.clone()]).unwrap()],
+            )
+            .unwrap();
+        assert!(purge_unconfirmed_orphans(&conn3, now_ms() + 10_000)
+            .unwrap()
+            .is_empty());
+        assert!(get(&conn3, &branded.id).is_ok());
+
+        // asset_ids_for_messages decode error via corrupt asset_id.
+        let conn4 = test_conn();
+        conn4.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+        conn4
+            .execute(
+                "INSERT INTO message_assets (id, message_id, asset_id, selected_for_send, created_at)
+                 VALUES ('bad-ma', 'm-bad', X'ff', 1, 1)",
+                [],
+            )
+            .unwrap();
+        assert!(asset_ids_for_messages(&conn4, &["m-bad".to_owned()]).is_err());
+
+        let data_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("musecanvas-asset-remove-{}", new_id()));
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        // purge_assets_by_ids: relative_path query error branch with DELETE blocked.
+        let conn5 = test_conn();
+        let asset5 = make_asset(&conn5, 43, "purge-err.txt", true);
+        conn5
+            .execute_batch(
+                "CREATE TRIGGER abort_purge_delete BEFORE DELETE ON assets
+                 BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+            )
+            .unwrap();
+        exercise_interrupts(&conn5, 2500, || {
+            purge_assets_by_ids(&conn5, &data_dir, &[asset5.id.clone()])
+        });
+
+        // purge_assets_by_ids: relative_path query returns None after trigger removes row.
+        let conn6 = test_conn();
+        let asset6 = make_asset(&conn6, 44, "purge-none.txt", true);
+        conn6
+            .execute_batch(
+                "CREATE TRIGGER remove_after_refresh AFTER UPDATE ON assets
+                 BEGIN DELETE FROM assets WHERE id = NEW.id; END;",
+            )
+            .unwrap();
+        let purged = purge_assets_by_ids(&conn6, &data_dir, &[asset6.id.clone()]).unwrap();
+        assert_eq!(purged, 1);
+        assert!(get(&conn6, &asset6.id).is_err());
+
+        // Build citation validation still works.
+        let citation = build_attachment_citation(
+            &conn,
+            &asset.id,
+            &AttachmentLocator {
+                kind: "text".into(),
+                page_start: None,
+                page_end: None,
+                sheet_index: None,
+                sheet_name: None,
+                row_start: None,
+                row_end: None,
+                col_start: None,
+                col_end: None,
+                line_start: Some(1),
+                line_end: Some(2),
+                para_start: None,
+                para_end: None,
+                width: None,
+                height: None,
+            },
+            "snippet",
+            "F1",
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(citation.asset_id, asset.id);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+}

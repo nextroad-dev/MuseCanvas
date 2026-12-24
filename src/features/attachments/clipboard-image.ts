@@ -59,11 +59,8 @@ function extensionForImage(file: File): string {
   if (mime === 'image/webp') return 'webp'
   if (mime === 'image/png') return 'png'
   const match = /\.(png|jpe?g|webp)$/i.exec(file.name.trim())
-  if (match) {
-    const ext = match[1].toLowerCase()
-    return ext === 'jpeg' ? 'jpg' : ext
-  }
-  return 'png'
+  const ext = match ? match[1].toLowerCase() : 'png'
+  return ext === 'jpeg' ? 'jpg' : ext
 }
 
 function normalizeImageFilename(file: File, index: number): File {

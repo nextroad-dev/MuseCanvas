@@ -545,16 +545,27 @@ mod tests {
 
         #[cfg(unix)]
         {
-            use std::os::unix::ffi::OsStringExt;
             use std::os::unix::fs::symlink;
 
-            // Non-UTF8 filename is skipped by the name filter branch.
-            let non_utf8 = root.join("non-utf8-src");
-            fs::create_dir_all(&non_utf8).unwrap();
-            let weird = std::ffi::OsString::from_vec(vec![b'x', 0xff]);
-            fs::write(non_utf8.join(&weird), b"z").unwrap();
-            let non_utf8_dst = root.join("non-utf8-dst");
-            assert_eq!(copy_dir_regular(&non_utf8, &non_utf8_dst).unwrap(), 1);
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::ffi::OsStringExt;
+
+                // Non-UTF8 filename is skipped by the name filter branch (Linux/EXT4 allows raw bytes; macOS APFS rejects them).
+                let non_utf8 = root.join("non-utf8-src");
+                fs::create_dir_all(&non_utf8).unwrap();
+                let weird = std::ffi::OsString::from_vec(vec![b'x', 0xff]);
+                fs::write(non_utf8.join(&weird), b"z").unwrap();
+                let non_utf8_dst = root.join("non-utf8-dst");
+                assert_eq!(copy_dir_regular(&non_utf8, &non_utf8_dst).unwrap(), 1);
+
+                // Invalid UTF-8 data dir prevents forming a UTF-8 rollback DB path.
+                let bad_data = root.join(std::ffi::OsString::from_vec(vec![b'd', 0xff]));
+                fs::create_dir_all(&bad_data).unwrap();
+                let conn = repo::test_conn();
+                let err = capture_rollback_snapshot(&conn, &bad_data, "musecanvas.db", 1).unwrap_err();
+                assert!(err.message.contains("UTF-8"));
+            }
 
             // Symlink rejection.
             let sym_src = root.join("sym-src");
@@ -563,19 +574,15 @@ mod tests {
             let err = copy_dir_regular(&sym_src, &root.join("sym-dst")).unwrap_err();
             assert!(err.message.contains("symlinks"));
 
-            // Non-file/non-directory entries (Unix socket) are ignored.
-            let sock_src = root.join("sock-src");
+            // Non-file/non-directory entries (Unix socket) are ignored; keep path short for macOS SUN_LEN.
+            let sock_root = PathBuf::from(format!("/tmp/mc-rb-{}", &repo::new_id()[..8]));
+            let sock_src = sock_root.join("s");
+            let sock_dst = sock_root.join("d");
             fs::create_dir_all(&sock_src).unwrap();
-            let listener = std::os::unix::net::UnixListener::bind(sock_src.join("s.sock")).unwrap();
-            assert_eq!(copy_dir_regular(&sock_src, &root.join("sock-dst")).unwrap(), 0);
+            let listener = std::os::unix::net::UnixListener::bind(sock_src.join("k")).unwrap();
+            assert_eq!(copy_dir_regular(&sock_src, &sock_dst).unwrap(), 0);
             drop(listener);
-
-            // Invalid UTF-8 data dir prevents forming a UTF-8 rollback DB path.
-            let bad_data = root.join(std::ffi::OsString::from_vec(vec![b'd', 0xff]));
-            fs::create_dir_all(&bad_data).unwrap();
-            let conn = repo::test_conn();
-            let err = capture_rollback_snapshot(&conn, &bad_data, "musecanvas.db", 1).unwrap_err();
-            assert!(err.message.contains("UTF-8"));
+            let _ = fs::remove_dir_all(&sock_root);
 
             // Symlink entries in .rollback are ignored by prune_snapshots.
             let prune_data = root.join("prune-sym");

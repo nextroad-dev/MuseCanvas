@@ -427,13 +427,21 @@ fn webapp_concurrent_blob_publication_is_immutable_and_leaves_no_owned_temps() {
 #[cfg(unix)]
 #[test]
 fn webapp_socket_and_blob_parent_symlink_are_rejected() {
+    let short_site = PathBuf::from(format!(
+        "/tmp/mc-ws-{}",
+        &uuid::Uuid::now_v7().simple().to_string()[..8]
+    ));
+    fs::create_dir_all(&short_site).unwrap();
+    fs::write(short_site.join("index.html"), b"<!doctype html>").unwrap();
+    let socket = short_site.join("s");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let err = scan_directory(&short_site).unwrap_err();
+    assert!(err.message.contains("sockets"), "unexpected error: {}", err.message);
+    drop(listener);
+    let _ = fs::remove_dir_all(&short_site);
+
     let fixture = Fixture::new("special-files");
     let site = fixture.site();
-    let socket = site.join("socket");
-    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    assert!(scan_directory(&site).is_err());
-    drop(listener);
-    fs::remove_file(socket).unwrap();
     let prepared = scan_directory(&site).unwrap();
     let data = fixture.path().join("managed");
     store::persist_prepared(&data, &prepared).unwrap();

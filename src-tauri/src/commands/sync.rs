@@ -5069,10 +5069,12 @@ mod coverage_extra {
     fn pulled_asset_write_failure_errors_cleanly() {
         use base64::Engine as _;
         use sha2::Digest as _;
+        use std::os::unix::fs::PermissionsExt;
         let conn = test_conn();
         let dir = std::env::temp_dir().join(format!("mc-sync-writefail-{}", repo::new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::os::unix::fs::symlink("/proc", dir.join("assets")).unwrap();
+        let assets_dir = dir.join("assets");
+        std::fs::create_dir_all(&assets_dir).unwrap();
+        std::fs::set_permissions(&assets_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
         let proj = crate::projects::repo::create(&conn, "WriteFail", None, None).unwrap();
         set_scope(&conn, &proj.id, 1, &["v1"], 1, 0);
         let key = [6u8; 32];
@@ -5097,6 +5099,7 @@ mod coverage_extra {
             .query_row("SELECT COUNT(*) FROM assets WHERE sha256 = ?1", [&sha], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 0);
+        let _ = std::fs::set_permissions(&assets_dir, std::fs::Permissions::from_mode(0o755));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

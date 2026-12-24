@@ -131,6 +131,21 @@ fn absolute_components(path: &Path) -> AppResult<PathBuf> {
             "webapp filesystem paths must not contain ..",
         ));
     }
+    #[cfg(target_os = "macos")]
+    let absolute = {
+        let mut normalized = absolute;
+        for (alias, real) in [
+            ("/var", "/private/var"),
+            ("/tmp", "/private/tmp"),
+            ("/etc", "/private/etc"),
+        ] {
+            if let Ok(rest) = normalized.strip_prefix(alias) {
+                normalized = Path::new(real).join(rest);
+                break;
+            }
+        }
+        normalized
+    };
     Ok(absolute)
 }
 

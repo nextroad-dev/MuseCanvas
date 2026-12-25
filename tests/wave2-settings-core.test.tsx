@@ -152,7 +152,6 @@ const DEFAULT_PREFS: RuntimePreferences = {
 
 const EMPTY_OVERVIEW: FetchOverview = {
   config: {
-    paidFallbackPolicy: 'askBeforePaid',
     steps: [
       { id: 'local-http', target: { kind: 'localHttp' }, enabled: true },
       { id: 'local-browser', target: { kind: 'localBrowser' }, enabled: true },
@@ -199,7 +198,6 @@ function makeFetchProvider(overrides: Partial<FetchProviderInfo> = {}): FetchPro
     authOptional: false,
     revision: 1,
     hasKey: true,
-    costTier: 'paidApi',
     lastTestAt: null,
     lastTestStatus: null,
     lastTestError: null,
@@ -1044,7 +1042,6 @@ describe('Models and tools overview pages', () => {
     const fetchOverview: FetchOverview = {
       ...structuredClone(EMPTY_OVERVIEW),
       config: {
-        paidFallbackPolicy: 'autoFallback',
         steps: [
           { id: 'local', target: { kind: 'localHttp' }, enabled: true },
           { id: 'fp', target: { kind: 'fetchProvider', fetchProviderId: 'fp1' }, enabled: true },

@@ -71,21 +71,8 @@ describe('Q02R4 core frontend helpers (real behavior)', () => {
     ).resolves.toMatchObject({ typeKey: 'safe_card', active: true })
   })
 
-  test('F08 endpoint validator matches Rust loopback/userinfo contract and ephemeral preview rejects extras', async () => {
+  test('ephemeral preview rejects extras', async () => {
     const api = createMockApi()
-    const proj = await api.projectCreate('Endpoint Project')
-    await expect(
-      api.syncEnable('http://localhost.evil.com/v1', [proj.id], 'dev-1'),
-    ).rejects.toThrow()
-    await expect(
-      api.syncEnable('http://127.0.0.1@evil.com/v1', [proj.id], 'dev-1'),
-    ).rejects.toThrow()
-    await expect(
-      api.syncEnable('https://user:pass@sync.example.com/v1', [proj.id], 'dev-1'),
-    ).rejects.toThrow()
-    const loopback = await api.syncEnable('http://[::1]:8787', [proj.id], 'dev-1')
-    expect(loopback.enabled).toBe(true)
-
     const eph = await api.ephemeralSessionCreate(null)
     await expect(
       api.chatPreviewRedactedRequest(eph.id, 'model-1', 'hello', true, [

@@ -132,7 +132,6 @@ const DEFAULT_PREFS: RuntimePreferences = {
 
 const EMPTY_OVERVIEW: FetchOverview = {
   config: {
-    paidFallbackPolicy: 'askBeforePaid',
     steps: [
       { id: 'local-http', target: { kind: 'localHttp' }, enabled: true },
       { id: 'local-browser', target: { kind: 'localBrowser' }, enabled: true },
@@ -153,7 +152,6 @@ function makeFetchProvider(overrides: Partial<FetchProviderInfo> = {}): FetchPro
     authOptional: false,
     revision: 1,
     hasKey: true,
-    costTier: 'paidApi',
     lastTestAt: null,
     lastTestStatus: null,
     lastTestError: null,
@@ -172,7 +170,6 @@ function makeCandidate(overrides: Partial<FetchReusableCandidate> = {}): FetchRe
     hasKey: true,
     available: true,
     unavailableReason: null,
-    costTier: 'reusedQuota',
     stepId: null,
     enabledInPipeline: false,
     ...overrides,
@@ -300,9 +297,9 @@ describe('web fetch step helpers', () => {
   })
 
   it('resolves metadata for every step target variant and warning state', () => {
-    const fpPresent = makeFetchProvider({ id: 'fp1', name: 'Firecrawl', costTier: 'paidApi', hasKey: true })
+    const fpPresent = makeFetchProvider({ id: 'fp1', name: 'Firecrawl', hasKey: true })
     const fpMissingKey = makeFetchProvider({ id: 'fp2', name: 'Firecrawl 2', hasKey: false, authOptional: false })
-    const fpOptional = makeFetchProvider({ id: 'fp3', kind: 'jina', name: 'Jina', hasKey: false, authOptional: true, costTier: 'freeRemote' })
+    const fpOptional = makeFetchProvider({ id: 'fp3', kind: 'jina', name: 'Jina', hasKey: false, authOptional: true })
     const overview: FetchOverview = {
       ...structuredClone(EMPTY_OVERVIEW),
       modelCandidates: [
@@ -324,14 +321,12 @@ describe('web fetch step helpers', () => {
     expect(resolveFetchStepMeta(step({ kind: 'localHttp' }), overview)).toEqual({
       title: '本地静态抓取',
       sourceLabel: '本地',
-      costTier: 'freeLocal',
       warning: null,
       removable: false,
     })
     expect(resolveFetchStepMeta(step({ kind: 'localBrowser' }), overview)).toEqual({
       title: '本地内部浏览器',
       sourceLabel: '本地',
-      costTier: 'freeLocal',
       warning: null,
       removable: false,
     })
@@ -342,7 +337,6 @@ describe('web fetch step helpers', () => {
     expect(modelMeta.title).toContain('智谱 AI')
     expect(modelMeta.title).toContain('智谱 Web Reader')
     expect(modelMeta.warning).toBe('额度不足')
-    expect(modelMeta.costTier).toBe('reusedQuota')
     const modelOrphan = resolveFetchStepMeta(
       step({ kind: 'reusedModelProvider', providerId: 'missing', adapterKind: 'firecrawl' }),
       overview,
@@ -368,7 +362,6 @@ describe('web fetch step helpers', () => {
     const deleted = resolveFetchStepMeta(step({ kind: 'fetchProvider', fetchProviderId: 'gone' }), overview)
     expect(deleted.title).toBe('已删除的提供商')
     expect(deleted.warning).toBe('该服务已删除')
-    expect(deleted.costTier).toBe('paidApi')
     expect(FETCH_KIND_META.crawl4ai.requiresBaseUrl).toBe(true)
   })
 })
@@ -387,7 +380,7 @@ describe('WebFetchOverviewPage', () => {
 
   it('renders all step kinds, reorders, toggles, removes, sorts, changes policy, and reports errors', async () => {
     const user = userEvent.setup()
-    const fpPresent = makeFetchProvider({ id: 'fp1', kind: 'firecrawl', name: 'Firecrawl', costTier: 'paidApi' })
+    const fpPresent = makeFetchProvider({ id: 'fp1', kind: 'firecrawl', name: 'Firecrawl' })
     const steps: FetchPipelineStep[] = [
       { id: 'local-http', target: { kind: 'localHttp' }, enabled: true },
       { id: 'local-browser', target: { kind: 'localBrowser' }, enabled: false },
@@ -406,7 +399,7 @@ describe('WebFetchOverviewPage', () => {
       { id: 'fetch-gone', target: { kind: 'fetchProvider', fetchProviderId: 'gone' }, enabled: false },
     ]
     const overview: FetchOverview = {
-      config: { paidFallbackPolicy: 'askBeforePaid', steps },
+      config: { steps },
       modelCandidates: [
         makeCandidate({ sourceId: 'p1', sourceName: '智谱 AI', adapterKind: 'zhipu', unavailableReason: null }),
       ],
@@ -415,14 +408,14 @@ describe('WebFetchOverviewPage', () => {
       ],
       fetchProviders: [fpPresent],
     }
-    const updates: Array<{ paidFallbackPolicy: string; steps: FetchPipelineStep[] }> = []
+    const updates: Array<{ steps: FetchPipelineStep[] }> = []
     let failUpdate = false
     patchApi({
       fetchPipelineUpdate: async (input: unknown) => {
-        const cfg = input as { paidFallbackPolicy: FetchOverview['config']['paidFallbackPolicy']; steps: FetchPipelineStep[] }
+        const cfg = input as { steps: FetchPipelineStep[] }
         updates.push(cfg)
         if (failUpdate) throw makeAppError('invalid', 'pipeline failed')
-        return { ...structuredClone(overview), config: { paidFallbackPolicy: cfg.paidFallbackPolicy, steps: cfg.steps } }
+        return { ...structuredClone(overview), config: { steps: cfg.steps } }
       },
     })
     const onOverviewChange = mock((_next: FetchOverview) => {})
@@ -468,52 +461,12 @@ describe('WebFetchOverviewPage', () => {
     await waitUntil(() => updates.length === 4)
     expect(updates[3]!.steps.some((s) => s.id === 'fetch-fp')).toBe(false)
 
-    // Sort by cost
-    await user.click(screen.getByRole('button', { name: /按费用排序/ }))
-    await waitUntil(() => updates.length === 5)
-    const sorted = updates[4]!.steps
-    expect(sorted[0]!.target.kind).toBe('localHttp')
-    expect(sorted[sorted.length - 1]!.target.kind).toBe('fetchProvider')
-
-    // Policy select
-    await user.click(document.getElementById('fetch-paid-policy')!)
-    const list = await screen.findByRole('listbox')
-    await user.click(within(list).getByRole('option', { name: '仅使用免费本地' }))
-    await waitUntil(() => updates.length === 6)
-    expect(updates[5]!.paidFallbackPolicy).toBe('localOnly')
-    await waitUntil(() => document.querySelector('[role="listbox"]') === null)
-
     // Error path
     failUpdate = true
     await user.click(screen.getByRole('switch', { name: '启用 本地静态抓取' }))
     await waitUntil(() => screen.queryByRole('alert')?.textContent === 'pipeline failed')
 
-    // Local-only policy marks non-freeLocal steps paused
-    rerender(
-      <WebFetchOverviewPage
-        overview={{
-          ...overview,
-          config: { paidFallbackPolicy: 'localOnly', steps },
-        }}
-        onOverviewChange={onOverviewChange}
-        onOpenProviders={onOpenProviders}
-      />,
-    )
-    expect(screen.getByRole('alert').textContent).toBe('pipeline failed')
-    expect(screen.getAllByText('已暂停').length).toBeGreaterThan(0)
 
-    // Single-step disables sort button
-    rerender(
-      <WebFetchOverviewPage
-        overview={{
-          ...overview,
-          config: { paidFallbackPolicy: 'autoFallback', steps: [steps[0]!] },
-        }}
-        onOverviewChange={onOverviewChange}
-        onOpenProviders={onOpenProviders}
-      />,
-    )
-    expect(screen.getByRole('button', { name: /按费用排序/ }).hasAttribute('disabled')).toBe(true)
   })
 })
 
@@ -521,10 +474,8 @@ describe('WebFetchNewPage', () => {
   const preview: FetchProviderTestPreview = {
     providerName: 'Firecrawl',
     kind: 'firecrawl',
-    costTier: 'paidApi',
     endpoint: 'api.firecrawl.dev/v2/scrape',
     testUrl: 'https://example.com',
-    potentialCostNote: '消耗 1 credit。',
   }
   void preview
 
@@ -672,10 +623,8 @@ describe('WebFetchDetailPage', () => {
   const preview: FetchProviderTestPreview = {
     providerName: 'Firecrawl',
     kind: 'firecrawl',
-    costTier: 'paidApi',
     endpoint: 'api.firecrawl.dev/v2/scrape',
     testUrl: 'https://example.com',
-    potentialCostNote: '消耗 1 credit。',
   }
 
   function renderDetail(provider: FetchProviderInfo, callbacks: Partial<{
@@ -749,7 +698,6 @@ describe('WebFetchDetailPage', () => {
     })
     const { onUpdated, onDeleted, onDirtyChange, unmount } = renderDetail(provider)
     expect(screen.getByText('Firecrawl')).toBeTruthy()
-    expect(screen.getByText('独立付费')).toBeTruthy()
     expect(screen.getByText('已配置')).toBeTruthy()
     expect(screen.getByText(FETCH_KIND_META.firecrawl.costHint)).toBeTruthy()
     const nameInput = screen.getByLabelText('名称') as HTMLInputElement
@@ -979,7 +927,6 @@ describe('WebFetchDetailPage', () => {
     let dialog = await screen.findByRole('alertdialog', { name: '测试网页抓取连接？' })
     expect(dialog.textContent).toContain('Firecrawl')
     expect(dialog.textContent).toContain(preview.endpoint)
-    expect(dialog.textContent).toContain(preview.potentialCostNote)
     await user.click(within(dialog).getByRole('button', { name: '取消' }))
     await waitUntil(() => screen.queryByRole('alertdialog') === null)
 

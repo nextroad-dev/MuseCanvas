@@ -5,7 +5,7 @@
  */
 import { describe, expect, test } from 'bun:test'
 import { execSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 const ROOT = join(import.meta.dir, '..')
@@ -36,7 +36,7 @@ describe('082 · 全量 api.ts 新增方法生产 UI 可达性门禁', () => {
           (f.endsWith('.tsx') || f === 'src/state/store.ts' || f === 'src/features/artifact/export-client.ts'),
       )
 
-    const prodCorpus = prodFiles.map((f) => readFileSync(join(ROOT, f), 'utf8')).join('\n')
+    const prodCorpus = prodFiles.filter((f) => existsSync(join(ROOT, f))).map((f) => readFileSync(join(ROOT, f), 'utf8')).join('\n')
     const unreachable = added.filter((fn) => !new RegExp(`\\b${fn}\\b`).test(prodCorpus))
     expect(unreachable).toEqual([])
   })

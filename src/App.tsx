@@ -170,6 +170,8 @@ export function App() {
   const isDetachedWindow = detachedConversationId !== null
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false)
   const [focusMode, setFocusMode] = useState(false)
+  const [ephemeralActive, setEphemeralActive] = useState(false)
+  const [ephemeralToggleSeq, setEphemeralToggleSeq] = useState(0)
   const [viewMode, setViewMode] = useState<'normal' | 'focus' | 'fullscreen'>('normal')
   const [windowConflict, setWindowConflict] = useState<{
     conversationId: string
@@ -1038,6 +1040,8 @@ export function App() {
         conversationStreaming={activeStreaming}
         detachedMode={isDetachedWindow}
         focusMode={focusMode}
+        ephemeralMode={sidebarView === 'chat' && ephemeralActive}
+        onToggleEphemeral={() => setEphemeralToggleSeq((n) => n + 1)}
         onToggleFocus={() => {
           setFocusMode((prev) => {
             const next = !prev
@@ -1249,6 +1253,8 @@ export function App() {
                       onClearHighlightMessage={handleClearHighlightMessage}
                       onOpenSources={handleOpenSources}
                       focusRequestSeq={composerFocusRequestSeq}
+                      ephemeralToggleSeq={ephemeralToggleSeq}
+                      onEphemeralModeChange={setEphemeralActive}
                     />
                   </ErrorBoundary>
                 </div>

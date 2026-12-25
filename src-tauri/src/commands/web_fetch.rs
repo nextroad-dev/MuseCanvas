@@ -11,11 +11,10 @@ use crate::contract::{
 use crate::repo;
 use crate::tools::web_fetch_pipeline::{
     build_fetch_overview, has_non_empty_cred, resolve_reused_target_for_test,
-    target_cost_tier_from_db,
 };
 use crate::tools::web_fetch_providers::{
-    cost_note_for, resolve_endpoint_url, HttpRemoteFetchAdapter, RemoteFetchAdapter,
-    RemoteFetchConfig, RemoteFetchOptions, PROVIDER_TEST_URL,
+    resolve_endpoint_url, HttpRemoteFetchAdapter, RemoteFetchAdapter, RemoteFetchConfig,
+    RemoteFetchOptions, PROVIDER_TEST_URL,
 };
 use crate::AppState;
 use std::time::Instant;
@@ -104,15 +103,12 @@ fn create_provider(
 
     if input.add_to_pipeline {
         let conn = lock_db(state)?;
-        let new_tier = rec.cost_tier(trimmed_key.is_some());
-        let _ = repo::fetch::append_step_by_cost_tier(
+        let _ = repo::fetch::append_step_to_pipeline(
             &conn,
             FetchStepTarget::FetchProvider {
                 fetch_provider_id: rec.id.clone(),
             },
-            new_tier,
             true,
-            |target| target_cost_tier_from_db(&conn, state.creds.as_ref(), target),
         )?;
     }
 
@@ -199,16 +195,12 @@ pub fn fetch_provider_test_preview(
 ) -> AppResult<FetchProviderTestPreview> {
     let conn = lock_db(&state)?;
     let rec = repo::fetch::get(&conn, &id)?;
-    let has_key = has_non_empty_cred(state.creds.as_ref(), &rec.credential_ref)?;
     let endpoint = resolve_endpoint_url(rec.kind, rec.base_url.as_deref(), rec.account_id.as_deref())?;
-    let cost_tier = rec.cost_tier(has_key);
     Ok(FetchProviderTestPreview {
         provider_name: rec.name,
         kind: rec.kind,
-        cost_tier,
         endpoint,
         test_url: PROVIDER_TEST_URL.to_owned(),
-        potential_cost_note: cost_note_for(rec.kind, cost_tier, has_key),
     })
 }
 
@@ -320,15 +312,13 @@ pub fn fetch_reused_test_preview(
     target: FetchStepTarget,
 ) -> AppResult<FetchProviderTestPreview> {
     let conn = lock_db(&state)?;
-    let (name, kind, cost_tier, endpoint, _) =
+    let (name, kind, endpoint, _) =
         resolve_reused_target_for_test(&conn, state.creds.clone(), &target)?;
     Ok(FetchProviderTestPreview {
         provider_name: name,
         kind,
-        cost_tier,
         endpoint,
         test_url: PROVIDER_TEST_URL.to_owned(),
-        potential_cost_note: cost_note_for(kind, cost_tier, true),
     })
 }
 
@@ -347,7 +337,7 @@ pub(crate) async fn fetch_reused_test_inner(
     let _admission = crate::backup::maintenance::begin_operation(&state.db)?;
     let (endpoint, adapter) = {
         let conn = lock_db(state)?;
-        let (_, _, _, endpoint, adapter) =
+        let (_, _, endpoint, adapter) =
             resolve_reused_target_for_test(&conn, state.creds.clone(), &target)?;
         crate::runtime::ensure_outbound_allowed(&conn, &endpoint, "fetch", None, None)?;
         (endpoint, adapter)
@@ -424,8 +414,8 @@ pub(crate) async fn fetch_reused_test_inner(
 mod tests {
     use super::*;
     use crate::contract::{
-        CredentialStore, FetchCostTier, FetchProviderKind, InMemoryCredentialStore, NewProvider,
-        Protocol, SearchProviderKind,
+        CredentialStore, FetchProviderKind, InMemoryCredentialStore, NewProvider, Protocol,
+        SearchProviderKind,
     };
     use crate::AppState;
     use axum::extract::State as AxumState;
@@ -655,23 +645,17 @@ mod tests {
         )
         .unwrap();
         assert!(!jina.has_key);
-        assert_eq!(jina.cost_tier, FetchCostTier::FreeRemote);
         let overview = get_overview(&state).unwrap();
         assert_eq!(overview.config.steps.len(), 2);
         assert_eq!(overview.fetch_providers.len(), 1);
 
-        // Preview reflects key state and cost note; corrupt endpoint surfaces error.
+        // Preview reflects endpoint and missing-provider error.
         let preview = fetch_provider_test_preview(state_arg(&state), jina.id.clone()).unwrap();
         assert_eq!(preview.provider_name, "Jina Free");
-        assert_eq!(preview.cost_tier, FetchCostTier::FreeRemote);
         assert_eq!(preview.endpoint, "https://r.jina.ai/");
-        assert!(preview.potential_cost_note.contains("免费"));
         let keyed = set_provider_key(&state, &jina.id, "jina-key").unwrap();
         assert!(keyed.has_key);
-        assert_eq!(keyed.cost_tier, FetchCostTier::PaidApi);
-        let preview = fetch_provider_test_preview(state_arg(&state), jina.id.clone()).unwrap();
-        assert_eq!(preview.cost_tier, FetchCostTier::PaidApi);
-        assert!(preview.potential_cost_note.contains("Token"));
+        let _preview = fetch_provider_test_preview(state_arg(&state), jina.id.clone()).unwrap();
         assert_eq!(
             fetch_provider_test_preview(state_arg(&state), "missing-id".into())
                 .unwrap_err()
@@ -1083,9 +1067,7 @@ Body text".chars().count());
         };
         let preview = fetch_reused_test_preview(state_arg(&state), model_target.clone()).unwrap();
         assert_eq!(preview.endpoint, "https://open.bigmodel.cn/api/paas/v4/reader");
-        assert_eq!(preview.cost_tier, FetchCostTier::ReusedQuota);
         assert!(preview.provider_name.contains("Zhipu Reuse"));
-        assert!(preview.potential_cost_note.contains("智谱"));
 
         let search_target = FetchStepTarget::ReusedSearchProvider {
             search_provider_id: tavily_id.clone(),
@@ -1093,9 +1075,7 @@ Body text".chars().count());
         };
         let preview = fetch_reused_test_preview(state_arg(&state), search_target.clone()).unwrap();
         assert_eq!(preview.endpoint, "https://api.tavily.com/extract");
-        assert_eq!(preview.cost_tier, FetchCostTier::ReusedQuota);
         assert!(preview.provider_name.contains("Tavily Reuse"));
-        assert!(preview.potential_cost_note.contains("Tavily"));
 
         // Mismatched kinds, unsupported targets and missing providers surface errors.
         assert!(fetch_reused_test_preview(
@@ -1197,7 +1177,6 @@ Body text".chars().count());
         )
         .unwrap();
         assert!(fc.has_key);
-        assert_eq!(fc.cost_tier, FetchCostTier::PaidApi);
 
         // No secret ever reaches SQLite.
         let dump: String = lock_db(&state)

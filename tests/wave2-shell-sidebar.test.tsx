@@ -186,82 +186,49 @@ describe('Sidebar', () => {
     ]
     Object.assign(getState(), { conversations, conversationsLoaded: true })
     spies.push(
-      spyOn(api, 'smartFilterList').mockResolvedValue([
-        { id: 'sf-p1', name: '研发筛选', filterAst: { projectId: 'p1' }, createdAt: 1, updatedAt: 1 },
-        { id: 'sf-p2', name: '市场筛选', filterAst: { projectId: 'p2' }, createdAt: 1, updatedAt: 1 },
-      ]),
-      spyOn(api, 'messageListFavorites').mockResolvedValue([]),
       spyOn(api, 'conversationListTrash').mockResolvedValue([]),
     )
     render(<Sidebar collapsed={false} projects={[makeProject('p1', '研发'), makeProject('p2', '市场')]} />)
 
-    const filterButton = screen.getByRole('button', { name: '智能筛选' })
-    expect(filterButton.getAttribute('aria-expanded')).toBe('false')
+    expect(screen.queryByRole('button', { name: '智能筛选' })).toBeNull()
     expect(screen.queryByLabelText('智能筛选名称')).toBeNull()
     expect(screen.queryByRole('region', { name: '智能筛选设置' })).toBeNull()
-    await user.click(filterButton)
-    expect(filterButton.getAttribute('aria-expanded')).toBe('true')
-    expect(screen.getByLabelText('智能筛选名称')).toBeTruthy()
-    await user.click(filterButton)
-    expect(filterButton.getAttribute('aria-expanded')).toBe('false')
-    expect(screen.queryByLabelText('智能筛选名称')).toBeNull()
 
-    // Tools replace one another, keeping the conversation list uncluttered.
     const trashButton = screen.getByRole('button', { name: '回收站 (0)' })
     await user.click(trashButton)
     expect(screen.getByLabelText('回收站列表')).toBeTruthy()
-    await user.click(filterButton)
-    expect(screen.queryByLabelText('回收站列表')).toBeNull()
-    expect(screen.getByLabelText('智能筛选名称')).toBeTruthy()
 
-    await user.click(await screen.findByRole('button', { name: '研发筛选' }))
     await user.click(screen.getByRole('button', { name: '批量管理' }))
-    expect(screen.queryByLabelText('智能筛选名称')).toBeNull()
+    expect(screen.queryByLabelText('回收站列表')).toBeNull()
     expect(screen.getByRole('button', { name: '完成批量管理' }).getAttribute('aria-pressed')).toBe('true')
     expect(screen.getByText('已选 0 项')).toBeTruthy()
     expect(screen.queryByRole('toolbar', { name: '批量操作' })).toBeNull()
     expect(screen.queryByRole('button', { name: '批量归档' })).toBeNull()
-    expect(screen.queryByLabelText('选择会话 市场一')).toBeNull()
     expect(screen.queryByLabelText('选择会话 已归档研发')).toBeNull()
     expect(screen.queryByLabelText('选择会话 已删除研发')).toBeNull()
 
     await user.click(screen.getByRole('button', { name: '全选' }))
-    expect(screen.getByText('已选 2 项')).toBeTruthy()
+    expect(screen.getByText('已选 3 项')).toBeTruthy()
     expect((screen.getByLabelText('选择会话 研发一') as HTMLInputElement).checked).toBe(true)
     expect((screen.getByLabelText('选择会话 研发二') as HTMLInputElement).checked).toBe(true)
+    expect((screen.getByLabelText('选择会话 市场一') as HTMLInputElement).checked).toBe(true)
     expect(screen.getByRole('button', { name: '批量归档' }).hasAttribute('disabled')).toBe(false)
     expect(within(screen.getByRole('navigation', { name: '会话列表' })).queryByRole('toolbar')).toBeNull()
     await user.click(screen.getByRole('button', { name: '取消全选' }))
     expect(screen.getByText('已选 0 项')).toBeTruthy()
     expect((screen.getByLabelText('选择会话 研发一') as HTMLInputElement).checked).toBe(false)
     expect((screen.getByLabelText('选择会话 研发二') as HTMLInputElement).checked).toBe(false)
-
-    // Switching filters clears selections so actions cannot include hidden conversations.
-    await user.click(screen.getByRole('button', { name: '全选' }))
-    await user.click(screen.getByRole('button', { name: '市场筛选' }))
-    expect(screen.getByText('已选 0 项')).toBeTruthy()
-    expect(screen.queryByRole('toolbar', { name: '批量操作' })).toBeNull()
-    expect(screen.queryByLabelText('选择会话 研发一')).toBeNull()
-    expect(screen.queryByLabelText('选择会话 研发二')).toBeNull()
     expect((screen.getByLabelText('选择会话 市场一') as HTMLInputElement).checked).toBe(false)
-    await user.click(screen.getByRole('button', { name: '全选' }))
-    expect(screen.getByText('已选 1 项')).toBeTruthy()
-    expect((screen.getByLabelText('选择会话 市场一') as HTMLInputElement).checked).toBe(true)
-    await user.click(screen.getByRole('button', { name: '研发筛选' }))
-    expect(screen.getByText('已选 0 项')).toBeTruthy()
-    expect((screen.getByLabelText('选择会话 研发一') as HTMLInputElement).checked).toBe(false)
-    expect((screen.getByLabelText('选择会话 研发二') as HTMLInputElement).checked).toBe(false)
-    expect(screen.queryByLabelText('选择会话 市场一')).toBeNull()
 
     await user.click(screen.getByRole('button', { name: '全选' }))
     await user.click(screen.getByRole('button', { name: '完成批量管理' }))
     expect(screen.queryByLabelText('选择会话 研发一')).toBeNull()
     expect(screen.queryByRole('button', { name: '批量归档' })).toBeNull()
-    expect(screen.getByRole('button', { name: '智能筛选' }).getAttribute('aria-expanded')).toBe('false')
     await user.click(screen.getByRole('button', { name: '批量管理' }))
     expect(screen.getByText('已选 0 项')).toBeTruthy()
     expect((screen.getByLabelText('选择会话 研发一') as HTMLInputElement).checked).toBe(false)
     expect((screen.getByLabelText('选择会话 研发二') as HTMLInputElement).checked).toBe(false)
+    expect((screen.getByLabelText('选择会话 市场一') as HTMLInputElement).checked).toBe(false)
   })
 
   it('selects by row title and keeps selection when cancelling a batch dialog before Escape exits', async () => {
@@ -272,8 +239,6 @@ describe('Sidebar', () => {
       activeId: 'another-conversation',
     })
     spies.push(
-      spyOn(api, 'smartFilterList').mockResolvedValue([]),
-      spyOn(api, 'messageListFavorites').mockResolvedValue([]),
       spyOn(api, 'conversationListTrash').mockResolvedValue([]),
     )
     render(<Sidebar collapsed={false} />)
@@ -320,8 +285,6 @@ describe('Sidebar', () => {
     spies.push(
       pickDirectory,
       batchAction,
-      spyOn(api, 'smartFilterList').mockResolvedValue([]),
-      spyOn(api, 'messageListFavorites').mockResolvedValue([]),
       spyOn(api, 'conversationListTrash').mockResolvedValue([]),
     )
     Object.assign(getState(), {

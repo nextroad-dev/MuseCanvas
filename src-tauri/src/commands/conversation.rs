@@ -2,7 +2,7 @@
 
 use crate::contract::{
     AppError, AppResult, Conversation, ConversationBatchInput, ConversationBatchResult,
-    ConversationPurgeInput, Message, MessageCursor, MessagePage, SmartFilter, SystemPromptMode,
+    ConversationPurgeInput, Message, MessageCursor, MessagePage, SystemPromptMode,
     ToolApprovalPolicy,
 };
 use crate::repo;
@@ -125,14 +125,6 @@ pub fn message_set_favorite(
     repo::message::set_favorite(&*lock_db(&state)?, &message_id, favorite)
 }
 
-#[tauri::command]
-pub fn message_list_favorites(
-    state: State<'_, AppState>,
-    project_id: Option<String>,
-) -> AppResult<Vec<Message>> {
-    repo::message::list_favorites(&*lock_db(&state)?, project_id.as_deref())
-}
-
 /// Opens the OS native folder picker for authorized batch conversation export directories (A10).
 #[tauri::command]
 pub async fn conversation_pick_export_dir(
@@ -161,36 +153,6 @@ pub async fn conversation_pick_export_dir(
         .ok_or_else(|| AppError::invalid("所选目录包含无法识别的字符"))?
         .to_owned();
     Ok(Some(path_str))
-}
-
-#[tauri::command]
-pub fn smart_filter_list(
-    state: State<'_, AppState>,
-    project_id: Option<String>,
-) -> AppResult<Vec<SmartFilter>> {
-    repo::message::smart_filter_list(&*lock_db(&state)?, project_id.as_deref())
-}
-
-#[tauri::command]
-pub fn smart_filter_save(
-    state: State<'_, AppState>,
-    id: Option<String>,
-    name: String,
-    project_id: Option<String>,
-    filter_ast: serde_json::Value,
-) -> AppResult<SmartFilter> {
-    repo::message::smart_filter_save(
-        &*lock_db(&state)?,
-        id.as_deref(),
-        &name,
-        project_id.as_deref(),
-        &filter_ast,
-    )
-}
-
-#[tauri::command]
-pub fn smart_filter_delete(state: State<'_, AppState>, id: String) -> AppResult<()> {
-    repo::message::smart_filter_delete(&*lock_db(&state)?, &id)
 }
 
 #[tauri::command]
@@ -615,12 +577,6 @@ mod tests {
 
         let fav = message_set_favorite(state_arg(&state), msg1.id.clone(), true).unwrap();
         assert!(fav.favorite);
-        let favorites = message_list_favorites(state_arg(&state), None).unwrap();
-        assert_eq!(favorites.len(), 1);
-        assert_eq!(favorites[0].id, msg1.id);
-        assert!(message_list_favorites(state_arg(&state), Some(project.id.clone()))
-            .unwrap()
-            .is_empty());
 
         assert_eq!(message_list(state_arg(&state), conv.id.clone()).unwrap().len(), 3);
         assert_eq!(
@@ -665,29 +621,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(around.messages.len(), 3);
-
-        let saved = smart_filter_save(
-            state_arg(&state),
-            None,
-            "Filter".into(),
-            Some(project.id.clone()),
-            serde_json::json!({"q": "one"}),
-        )
-        .unwrap();
-        assert_eq!(smart_filter_list(state_arg(&state), Some(project.id.clone()))
-            .unwrap()
-            .len(), 1);
-        let updated = smart_filter_save(
-            state_arg(&state),
-            Some(saved.id.clone()),
-            "Filter 2".into(),
-            None,
-            serde_json::json!({"q": "two"}),
-        )
-        .unwrap();
-        assert_eq!(updated.name, "Filter 2");
-        smart_filter_delete(state_arg(&state), saved.id.clone()).unwrap();
-        assert!(smart_filter_list(state_arg(&state), None).unwrap().is_empty());
 
         let batch = conversation_batch_action(
             state_arg(&state),

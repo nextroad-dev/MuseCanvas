@@ -119,7 +119,6 @@ const DEFAULT_PREFS: RuntimePreferences = {
 
 const EMPTY_OVERVIEW: FetchOverview = {
   config: {
-    paidFallbackPolicy: 'askBeforePaid',
     steps: [
       { id: 'local-http', target: { kind: 'localHttp' }, enabled: true },
       { id: 'local-browser', target: { kind: 'localBrowser' }, enabled: true },

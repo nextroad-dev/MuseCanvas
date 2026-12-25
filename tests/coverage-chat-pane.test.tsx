@@ -5214,7 +5214,8 @@ describe('ChatPane workspace drawers: mentions, branch, favorites, variants, com
       expect(args.query).toBe('会话')
       return [candidate, { ...candidate, id: 'bad-12345678', valid: false, error: '无权限' }]
     }
-    await user.click(screen.getByRole('button', { name: '@引用' }))
+    await user.click(screen.getByRole('button', { name: '插入文件、截图或引用' }))
+    await user.click(screen.getByRole('menuitem', { name: '@ 引用上下文' }))
     fireEvent.change(screen.getByPlaceholderText(/输入关键词检索/), { target: { value: '会话' } })
     await user.click(screen.getByRole('button', { name: '检索 @ 引用' }))
     await waitFor(() => expect(screen.getAllByText(/\[conversation\] 重名会话/).length).toBe(2))
@@ -5309,14 +5310,17 @@ describe('ChatPane workspace drawers: mentions, branch, favorites, variants, com
     await waitFor(() => expect(screen.queryByRole('button', { name: '取消分支重答' })).toBeNull())
     ipc.handlers.chat_cancel = () => null
 
-    // Favorites toggle both directions.
+    // Favorites toggle both directions (user and assistant messages).
     ipc.handlers.message_set_favorite = () => null
     const favButtons = () => screen.getAllByRole('button', { name: '收藏' })
     const unfavButtons = () => screen.queryAllByRole('button', { name: '取消收藏' })
-    expect(favButtons().length).toBeGreaterThan(0)
+    expect(favButtons().length).toBeGreaterThan(1)
+    await user.click(favButtons()[1]!)
+    await waitFor(() => expect(screen.getByText('已收藏该消息')).toBeTruthy())
+    await user.click(unfavButtons()[0]!)
+    await waitFor(() => expect(screen.getByText('已取消消息收藏')).toBeTruthy())
     await user.click(favButtons()[0]!)
     await waitFor(() => expect(screen.getByText('已收藏该消息')).toBeTruthy())
-    expect(unfavButtons().length).toBeGreaterThan(0)
     await user.click(unfavButtons()[0]!)
     await waitFor(() => expect(screen.getByText('已取消消息收藏')).toBeTruthy())
 
@@ -5368,12 +5372,14 @@ describe('ChatPane workspace drawers: mentions, branch, favorites, variants, com
     await waitFor(() => expect(ipc.calls.some((c) => c.cmd === 'compare_run_list')).toBe(true))
 
     // Context drawer renders ContextControlPanel.
-    await user.click(screen.getByRole('button', { name: '上下文' }))
+    await user.click(screen.getByRole('button', { name: '上下文与脱敏预览' }))
     expect(await screen.findByText('上下文用量与控制')).toBeTruthy()
     await waitFor(() => expect(ipc.calls.some((c) => c.cmd === 'context_plan_inspect')).toBe(true))
+    await user.click(screen.getByRole('button', { name: '关闭上下文与脱敏预览' }))
 
-    // Compare drawer: budget input, model toggles, restored run panel, start compare success.
-    await user.click(screen.getByRole('button', { name: '并行比较' }))
+    // Compare sheet: budget input, model toggles, restored run panel, start compare success.
+    await user.click(screen.getByRole('button', { name: '创作工具与专题研究' }))
+    await user.click(screen.getByRole('button', { name: '多模型并行比较' }))
     expect(await screen.findByText('多模型并行比较')).toBeTruthy()
     expect(await screen.findByRole('region', { name: '多模型并行比较' })).toBeTruthy()
     const budgetInput = screen.getByRole('spinbutton')
@@ -5414,8 +5420,9 @@ describe('ChatPane workspace drawers: mentions, branch, favorites, variants, com
     ipc.modelsByProvider[fx.providerId] = [makeModel()]
     await seedStore()
     const singleView = render(<ChatPane />)
-    await waitFor(() => expect(screen.getByRole('button', { name: '并行比较' })).toBeTruthy())
-    await user.click(screen.getByRole('button', { name: '并行比较' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: '创作工具与专题研究' })).toBeTruthy())
+    await user.click(screen.getByRole('button', { name: '创作工具与专题研究' }))
+    await user.click(screen.getByRole('button', { name: '多模型并行比较' }))
     await user.click(screen.getByRole('button', { name: '发起并行比较' }))
     await waitFor(() => expect(screen.getByText('并行比较至少需要 2 个可用模型')).toBeTruthy())
     singleView.unmount()
@@ -5459,8 +5466,7 @@ describe('ChatPane workspace drawers: mentions, branch, favorites, variants, com
     expect(await screen.findByRole('region', { name: '任务步骤控制' })).toBeTruthy()
     expect(screen.getByRole('button', { name: '收起步骤控制' })).toBeTruthy()
 
-    // Open intermediate artifact version callback (notice only shows with a workspace drawer open).
-    await user.click(screen.getByRole('button', { name: '分支重答' }))
+    // Open intermediate artifact version callback (notice shows directly above composer).
     await user.click(screen.getByRole('button', { name: /打开中间产物 version-/ }))
     expect(onOpenWorkspace).toHaveBeenCalledTimes(1)
     expect(screen.getByText('已定位保存的中间产物版本 version-')).toBeTruthy()
@@ -5594,7 +5600,8 @@ describe('ChatPane redacted preview, evidence, capture and ephemeral behaviors',
       return new Promise((resolve) => deferredResolvers.push(resolve))
     }
 
-    await user.click(screen.getByRole('button', { name: '脱敏预览' }))
+    await user.click(screen.getByRole('button', { name: '上下文与脱敏预览' }))
+    await user.click(screen.getByRole('radio', { name: '脱敏请求预览' }))
     await user.click(screen.getByRole('button', { name: '查看脱敏请求载荷' }))
     await waitFor(() => expect(screen.getByText('上下文预算已阻断发送：预算不足')).toBeTruthy())
     expect(screen.getByRole('alert').textContent).toContain('上下文预算阻断：预算不足')
@@ -5651,6 +5658,7 @@ describe('ChatPane redacted preview, evidence, capture and ephemeral behaviors',
     expect(screen.queryByText(/"older": true/)).toBeNull()
 
     // Removing the pending edit target invokes the composer callback.
+    await user.click(screen.getByRole('button', { name: '关闭上下文与脱敏预览' }))
     await user.click(screen.getByRole('button', { name: '移除修改目标' }))
     await waitFor(() => expect(getState().pendingArtifactTarget).toBeNull())
     view.unmount()
@@ -5716,7 +5724,10 @@ describe('ChatPane redacted preview, evidence, capture and ephemeral behaviors',
     await seedStore()
     const view = render(<ChatPane onOpenSources={onOpenSources} />)
     expect(await screen.findByText('这是一个需要核查的主张')).toBeTruthy()
-    await user.click(screen.getByRole('button', { name: '证据核查' }))
+    await user.click(screen.getByRole('button', { name: '创作工具与专题研究' }))
+    await user.click(
+      within(screen.getByRole('dialog', { name: '更多创作工具' })).getByRole('button', { name: '证据核查' }),
+    )
     await user.click(screen.getByRole('button', { name: '核查当前回答依据' }))
     await waitFor(() => expect(verifyArgs).toBeTruthy())
     expect(verifyArgs).toMatchObject({
@@ -5780,7 +5791,10 @@ describe('ChatPane redacted preview, evidence, capture and ephemeral behaviors',
     })
     const fallbackView = render(<ChatPane />)
     expect(await screen.findByText('Fallback claim')).toBeTruthy()
-    await user.click(screen.getByRole('button', { name: '证据核查' }))
+    await user.click(screen.getByRole('button', { name: '创作工具与专题研究' }))
+    await user.click(
+      within(screen.getByRole('dialog', { name: '更多创作工具' })).getByRole('button', { name: '证据核查' }),
+    )
     await user.click(screen.getByRole('button', { name: '核查当前回答依据' }))
     await waitFor(() => {
       const call = ipc.calls.filter((c) => c.cmd === 'evidence_verify_claims').at(-1)
@@ -5796,7 +5810,10 @@ describe('ChatPane redacted preview, evidence, capture and ephemeral behaviors',
     ipc.handlers.evidence_verify_claims = () => []
     const noAssistantView = render(<ChatPane />)
     expect(await screen.findByText('Question')).toBeTruthy()
-    await user.click(screen.getByRole('button', { name: '证据核查' }))
+    await user.click(screen.getByRole('button', { name: '创作工具与专题研究' }))
+    await user.click(
+      within(screen.getByRole('dialog', { name: '更多创作工具' })).getByRole('button', { name: '证据核查' }),
+    )
     await user.click(screen.getByRole('button', { name: '核查当前回答依据' }))
     await waitFor(() =>
       expect(screen.getByText('当前回答没有可核查的来源快照，已标记为未核实')).toBeTruthy(),
@@ -5851,7 +5868,8 @@ describe('ChatPane redacted preview, evidence, capture and ephemeral behaviors',
     globalThis.Image = FakeImage as unknown as typeof Image
     try {
       const view = render(<ChatPane />)
-      await user.click(screen.getByRole('button', { name: '截图标注' }))
+      await user.click(screen.getByRole('button', { name: '插入文件、截图或引用' }))
+      await user.click(screen.getByRole('menuitem', { name: '屏幕截图标注' }))
       expect(screen.getByText('主动双屏区域截图标注与打码')).toBeTruthy()
 
       const monitorSelect = screen.getByRole('combobox', { name: '截屏显示器' }) as HTMLSelectElement
@@ -5941,6 +5959,8 @@ describe('ChatPane redacted preview, evidence, capture and ephemeral behaviors',
       expect(screen.getByText('capture-100x80.png')).toBeTruthy()
 
       // Commit error and cancel cleanup.
+      await user.click(screen.getByRole('button', { name: '插入文件、截图或引用' }))
+      await user.click(screen.getByRole('menuitem', { name: '屏幕截图标注' }))
       ipc.handlers.capture_screen_region = () => ({
         tempId: 'tmp-3',
         previewBase64: '',
@@ -5969,14 +5989,19 @@ describe('ChatPane redacted preview, evidence, capture and ephemeral behaviors',
       // Ephemeral mode blocks committing a previously staged capture.
       ipc.handlers.ephemeral_session_create = () => makeConversation({ id: 'eph-capture-123456', title: '临时' })
       ipc.handlers.ephemeral_session_close = () => true
-      await user.click(screen.getByRole('button', { name: '脱敏预览' }))
+      await user.click(screen.getByRole('button', { name: '关闭截图标注' }))
+      await user.click(screen.getByRole('button', { name: '上下文与脱敏预览' }))
+      await user.click(screen.getByRole('radio', { name: '脱敏请求预览' }))
       await user.click(screen.getByRole('checkbox', { name: /临时会话模式/ }))
       await waitFor(() => expect(screen.getByTestId('ephemeral-session-banner')).toBeTruthy())
-      await user.click(screen.getByRole('button', { name: '截图标注' }))
+      await user.click(screen.getByRole('button', { name: '关闭上下文与脱敏预览' }))
+      await user.click(screen.getByRole('button', { name: '插入文件、截图或引用' }))
+      await user.click(screen.getByRole('menuitem', { name: '屏幕截图标注' }))
       await user.click(screen.getByRole('button', { name: '确认打码并附加' }))
       await waitFor(() =>
         expect(screen.getByText('临时会话不支持提交截图附件（不会写入本地磁盘）')).toBeTruthy(),
       )
+      await user.click(screen.getByRole('button', { name: '关闭截图标注' }))
       await user.click(screen.getByRole('button', { name: '关闭并清空临时会话' }))
       await waitFor(() => expect(screen.queryByTestId('ephemeral-session-banner')).toBeNull())
       view.unmount()
@@ -6008,14 +6033,16 @@ describe('ChatPane redacted preview, evidence, capture and ephemeral behaviors',
     const view = render(<ChatPane />)
     expect(await screen.findByText('常规问题')).toBeTruthy()
 
-    // Enable ephemeral mode via redacted drawer checkbox.
-    await user.click(screen.getByRole('button', { name: '脱敏预览' }))
+    // Enable ephemeral mode via redacted modal tab.
+    await user.click(screen.getByRole('button', { name: '上下文与脱敏预览' }))
+    await user.click(screen.getByRole('radio', { name: '脱敏请求预览' }))
     const ephemeralCheckbox = screen.getByRole('checkbox', { name: /临时会话模式/ })
     await user.click(ephemeralCheckbox)
     await waitFor(() => expect(screen.getByTestId('ephemeral-session-banner')).toBeTruthy())
     expect(screen.getByText(/已开启临时会话/)).toBeTruthy()
     const ephDraftKey = `__ephemeral__:${ephId}`
     expect((ephemeralCheckbox as HTMLInputElement).checked).toBe(true)
+    await user.click(screen.getByRole('button', { name: '关闭上下文与脱敏预览' }))
 
     // Ephemeral draft & web search toggle route to in-memory draft key.
     const textarea = screen.getByRole('textbox', { name: '消息输入框' })
@@ -6118,7 +6145,8 @@ describe('ChatPane redacted preview, evidence, capture and ephemeral behaviors',
     await waitFor(() => expect(screen.getByText('临时会话不支持切换分支（不会写入本地数据库）')).toBeTruthy())
 
     // Ephemeral mention reject.
-    await user.click(screen.getByRole('button', { name: '@引用' }))
+    await user.click(screen.getByRole('button', { name: '插入文件、截图或引用' }))
+    await user.click(screen.getByRole('menuitem', { name: '@ 引用上下文' }))
     ipc.handlers.mention_search_candidates = () => [
       {
         kind: 'conversation' as const,
@@ -6137,7 +6165,8 @@ describe('ChatPane redacted preview, evidence, capture and ephemeral behaviors',
     )
 
     // Ephemeral compare reject.
-    await user.click(screen.getByRole('button', { name: '并行比较' }))
+    await user.click(screen.getByRole('button', { name: '创作工具与专题研究' }))
+    await user.click(screen.getByRole('button', { name: '多模型并行比较' }))
     await user.click(screen.getByRole('button', { name: '发起并行比较' }))
     await waitFor(() => expect(screen.getByText('临时会话不支持并行比较（不会写入本地数据库）')).toBeTruthy())
 
@@ -6165,14 +6194,16 @@ describe('ChatPane redacted preview, evidence, capture and ephemeral behaviors',
     await user.click(screen.getByRole('button', { name: '知道了' }))
 
     // Ephemeral capture reject.
-    await user.click(screen.getByRole('button', { name: '截图标注' }))
+    await user.click(screen.getByRole('button', { name: '插入文件、截图或引用' }))
+    await user.click(screen.getByRole('menuitem', { name: '屏幕截图标注' }))
     await user.click(screen.getByRole('button', { name: '捕获选定区域' }))
     await waitFor(() =>
       expect(screen.getByText('临时会话不支持截屏暂存或提交附件（不会写入本地磁盘）')).toBeTruthy(),
     )
+    await user.click(screen.getByRole('button', { name: '关闭截图标注' }))
 
     // Ephemeral redacted preview passes ephemeral flag and null DB-backed fields.
-    await user.click(screen.getByRole('button', { name: /临时·脱敏/ }))
+    await user.click(screen.getByRole('button', { name: '上下文与临时脱敏预览' }))
     let redactedArgs: Record<string, unknown> | null = null
     ipc.handlers.chat_preview_redacted_request = (args) => {
       redactedArgs = args
@@ -6203,6 +6234,7 @@ describe('ChatPane redacted preview, evidence, capture and ephemeral behaviors',
     })
 
     // Close and teardown ephemeral session.
+    await user.click(screen.getByRole('button', { name: '关闭上下文与脱敏预览' }))
     await user.click(screen.getByRole('button', { name: '关闭并清空临时会话' }))
     await waitFor(() => expect(screen.queryByTestId('ephemeral-session-banner')).toBeNull())
     expect(ipc.calls.some((c) => c.cmd === 'ephemeral_session_close' && c.args.conversationId === ephId)).toBe(true)
@@ -6226,9 +6258,11 @@ describe('ChatPane redacted preview, evidence, capture and ephemeral behaviors',
     ipc.handlers.chat_cancel = () => null
     await seedStore()
     const view = render(<ChatPane />)
-    await user.click(screen.getByRole('button', { name: '脱敏预览' }))
+    await user.click(screen.getByRole('button', { name: '上下文与脱敏预览' }))
+    await user.click(screen.getByRole('radio', { name: '脱敏请求预览' }))
     await user.click(screen.getByRole('checkbox', { name: /临时会话模式/ }))
     await waitFor(() => expect(screen.getByTestId('ephemeral-session-banner')).toBeTruthy())
+    await user.click(screen.getByRole('button', { name: '关闭上下文与脱敏预览' }))
     await act(async () => {
       selectConversation(conv2.id)
       await Promise.resolve()
@@ -6253,7 +6287,8 @@ describe('ChatPane redacted preview, evidence, capture and ephemeral behaviors',
       })
     }
     const staleView = render(<ChatPane />)
-    await user.click(screen.getByRole('button', { name: '脱敏预览' }))
+    await user.click(screen.getByRole('button', { name: '上下文与脱敏预览' }))
+    await user.click(screen.getByRole('radio', { name: '脱敏请求预览' }))
     const checkbox = screen.getByRole('checkbox', { name: /临时会话模式/ })
     await user.click(checkbox)
     await user.click(checkbox)
@@ -6278,13 +6313,15 @@ describe('ChatPane redacted preview, evidence, capture and ephemeral behaviors',
     // Create failure with Error and non-Error shapes.
     ipc.handlers.ephemeral_session_create = () => Promise.reject(new Error('create failed'))
     const failView = render(<ChatPane />)
-    await user.click(screen.getByRole('button', { name: '脱敏预览' }))
+    await user.click(screen.getByRole('button', { name: '上下文与脱敏预览' }))
+    await user.click(screen.getByRole('radio', { name: '脱敏请求预览' }))
     await user.click(screen.getByRole('checkbox', { name: /临时会话模式/ }))
     await waitFor(() => expect(screen.getByText('create failed')).toBeTruthy())
     failView.unmount()
     ipc.handlers.ephemeral_session_create = () => Promise.reject('bad create')
     const failView2 = render(<ChatPane />)
-    await user.click(screen.getByRole('button', { name: '脱敏预览' }))
+    await user.click(screen.getByRole('button', { name: '上下文与脱敏预览' }))
+    await user.click(screen.getByRole('radio', { name: '脱敏请求预览' }))
     await user.click(screen.getByRole('checkbox', { name: /临时会话模式/ }))
     await waitFor(() => expect(screen.getByText('开启临时会话失败')).toBeTruthy())
     failView2.unmount()
@@ -6302,9 +6339,11 @@ describe('ChatPane redacted preview, evidence, capture and ephemeral behaviors',
     ipc.handlers.chat_send = () => ({ requestId: 'eph-unmount-req', userMessageId: 'u', assistantMessageId: 'a' })
     await seedStore()
     const view = render(<ChatPane />)
-    await user.click(screen.getByRole('button', { name: '脱敏预览' }))
+    await user.click(screen.getByRole('button', { name: '上下文与脱敏预览' }))
+    await user.click(screen.getByRole('radio', { name: '脱敏请求预览' }))
     await user.click(screen.getByRole('checkbox', { name: /临时会话模式/ }))
     await waitFor(() => expect(screen.getByTestId('ephemeral-session-banner')).toBeTruthy())
+    await user.click(screen.getByRole('button', { name: '关闭上下文与脱敏预览' }))
     const ephKey = `__ephemeral__:${ephId}`
     await user.type(screen.getByRole('textbox', { name: '消息输入框' }), '未完成')
     await user.click(screen.getByRole('button', { name: '发送' }))
@@ -6327,7 +6366,10 @@ describe('ChatPane redacted preview, evidence, capture and ephemeral behaviors',
     ipc.conversations = [makeConversation({ id: 'conv-branch-unmount' })]
     fx.convId = 'conv-branch-unmount'
     ipc.messagesByConv = {
-      [fx.convId]: [makeMessage({ id: 'bu-1', role: 'user', content: '分支', createdAt: 1 })],
+      [fx.convId]: [
+        makeMessage({ id: 'bu-1', role: 'user', content: '分支', createdAt: 1 }),
+        makeMessage({ id: 'ba-1', role: 'assistant', content: '分支原答', createdAt: 2 }),
+      ],
     }
     ipc.handlers.chat_branch_retry = () => new Promise(() => {})
     await seedStore()
@@ -6408,9 +6450,11 @@ describe('ChatPane ephemeral staged-asset validation and cleanup edge cases', ()
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
 
     // Enable ephemeral mode: session id 'eph-same' yields the same draft key, so staged assets remain.
-    await user.click(screen.getByRole('button', { name: '脱敏预览' }))
+    await user.click(screen.getByRole('button', { name: '上下文与脱敏预览' }))
+    await user.click(screen.getByRole('radio', { name: '脱敏请求预览' }))
     await user.click(screen.getByRole('checkbox', { name: /临时会话模式/ }))
     await waitFor(() => expect(screen.getByTestId('ephemeral-session-banner')).toBeTruthy())
+    await user.click(screen.getByRole('button', { name: '关闭上下文与脱敏预览' }))
     await user.type(screen.getByRole('textbox', { name: '消息输入框' }), '带附件的临时消息')
     const composerSend = screen
       .getAllByRole('button', { name: '发送' })
@@ -6439,9 +6483,11 @@ describe('ChatPane teardown and unmount failure cleanup', () => {
     ipc.handlers.ephemeral_session_close = () => Promise.reject({ kind: 'internal', message: 'close down' })
     await seedStore()
     const view = render(<ChatPane />)
-    await user.click(screen.getByRole('button', { name: '脱敏预览' }))
+    await user.click(screen.getByRole('button', { name: '上下文与脱敏预览' }))
+    await user.click(screen.getByRole('radio', { name: '脱敏请求预览' }))
     await user.click(screen.getByRole('checkbox', { name: /临时会话模式/ }))
     await waitFor(() => expect(screen.getByTestId('ephemeral-session-banner')).toBeTruthy())
+    await user.click(screen.getByRole('button', { name: '关闭上下文与脱敏预览' }))
     await user.type(screen.getByRole('textbox', { name: '消息输入框' }), '失败清理')
     await user.click(screen.getByRole('button', { name: '发送' }))
     await waitFor(() => expect(screen.getByRole('button', { name: '停止生成' })).toBeTruthy())
@@ -6462,9 +6508,11 @@ describe('ChatPane teardown and unmount failure cleanup', () => {
     ipc.handlers.ephemeral_session_close = () => Promise.reject({ kind: 'internal', message: 'close down' })
     await seedStore()
     const view = render(<ChatPane />)
-    await user.click(screen.getByRole('button', { name: '脱敏预览' }))
+    await user.click(screen.getByRole('button', { name: '上下文与脱敏预览' }))
+    await user.click(screen.getByRole('radio', { name: '脱敏请求预览' }))
     await user.click(screen.getByRole('checkbox', { name: /临时会话模式/ }))
     await waitFor(() => expect(screen.getByTestId('ephemeral-session-banner')).toBeTruthy())
+    await user.click(screen.getByRole('button', { name: '关闭上下文与脱敏预览' }))
     const ephKey = `__ephemeral__:${ephId}`
     await user.type(screen.getByRole('textbox', { name: '消息输入框' }), '卸载清理')
     await user.click(screen.getByRole('button', { name: '发送' }))
@@ -6485,7 +6533,10 @@ describe('ChatPane teardown and unmount failure cleanup', () => {
     ipc.conversations = [makeConversation({ id: 'conv-branch-fail-unmount' })]
     fx.convId = 'conv-branch-fail-unmount'
     ipc.messagesByConv = {
-      [fx.convId]: [makeMessage({ id: 'bfu-1', role: 'user', content: '分支失败清理', createdAt: 1 })],
+      [fx.convId]: [
+        makeMessage({ id: 'bfu-1', role: 'user', content: '分支失败清理', createdAt: 1 }),
+        makeMessage({ id: 'bfa-1', role: 'assistant', content: '分支失败原答', createdAt: 2 }),
+      ],
     }
     ipc.handlers.chat_branch_retry = () => new Promise(() => {})
     ipc.handlers.chat_cancel = () => Promise.reject({ kind: 'internal', message: 'branch cancel down' })
@@ -6500,5 +6551,157 @@ describe('ChatPane teardown and unmount failure cleanup', () => {
     await waitFor(() =>
       expect(ipc.calls.some((c) => c.cmd === 'chat_cancel' && c.args.requestId === branchReq)).toBe(true),
     )
+  })
+})
+
+describe('ChatPane composer integration edges: insert menu, @ trigger, Esc modals, empty context, ephemeralToggleSeq', () => {
+  it('covers ComposerInsertMenu file selection/rejection, outside click and Escape', async () => {
+    const user = userEvent.setup()
+    const { ComposerInsertMenu } = await import('@/features/chat/chat-pane')
+    const onOpenChange = mock((_: boolean) => {})
+    const onFilesSelected = mock((_: File[]) => {})
+    const onFilesRejected = mock((_: Array<{ name: string; reason: string }>, __: string | null) => {})
+    const view = render(
+      <div>
+        <button type="button">外部区域</button>
+        <ComposerInsertMenu
+          open
+          onOpenChange={onOpenChange}
+          fileDisabled={false}
+          onFilesSelected={onFilesSelected}
+          onFilesRejected={onFilesRejected}
+          onOpenCapture={() => {}}
+          onOpenMentions={() => {}}
+        />
+      </div>,
+    )
+
+    // Clicking outside closes the menu.
+    fireEvent.mouseDown(screen.getByRole('button', { name: '外部区域' }))
+    expect(onOpenChange).toHaveBeenCalledWith(false)
+
+    // Escape closes the menu.
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(onOpenChange).toHaveBeenCalledWith(false)
+
+    // Clicking 添加附件 triggers hidden input click and closes menu.
+    const input = view.container.querySelector('input[type="file"]') as HTMLInputElement
+    const clickMock = mock(() => {})
+    input.click = clickMock
+    await user.click(screen.getByRole('menuitem', { name: '添加附件' }))
+    expect(clickMock).toHaveBeenCalled()
+
+    // File input change: empty list no-op, batchError, rejected item, and accepted file.
+    Object.defineProperty(input, 'files', { value: [], configurable: true })
+    fireEvent.change(input)
+    const tooMany = Array.from({ length: 11 }, (_, i) => fakeUpload(`f${i}.txt`, 5, 'text/plain'))
+    Object.defineProperty(input, 'files', { value: tooMany, configurable: true })
+    fireEvent.change(input)
+    expect(onFilesRejected).toHaveBeenCalled()
+    const badExt = fakeUpload('bad.exe', 10, 'application/octet-stream')
+    const goodTxt = fakeUpload('ok.txt', 10, 'text/plain')
+    Object.defineProperty(input, 'files', { value: [badExt, goodTxt], configurable: true })
+    fireEvent.change(input)
+    expect(onFilesSelected).toHaveBeenCalled()
+    view.unmount()
+  })
+
+  it('covers @ auto-open, Escape closing sheet/modals, empty activeId context and ephemeralToggleSeq', async () => {
+    ipc.conversations = []
+    await seedStore()
+    selectModel(fx.modelId)
+    const onEphemeralModeChange = mock((_: boolean) => {})
+    ipc.handlers.ephemeral_session_create = () => makeConversation({ id: 'eph-seq-123456', title: '临时' })
+    ipc.handlers.ephemeral_session_close = () => true
+
+    const emptyView = render(
+      <ChatPane ephemeralToggleSeq={0} onEphemeralModeChange={onEphemeralModeChange} />,
+    )
+    // Open context modal when activeId is null -> shows empty conversation hint, then Escape & backdrop close.
+    fireEvent.click(screen.getByRole('button', { name: '上下文与脱敏预览' }))
+    expect(await screen.findByText('发送首条消息后即可管理会话上下文与压缩摘要。')).toBeTruthy()
+    fireEvent.keyDown(screen.getByRole('dialog', { name: '上下文与脱敏预览' }), { key: 'Escape' })
+    expect(screen.getByRole('button', { name: '上下文与脱敏预览' })).toBeTruthy()
+
+    // Backdrop click on context modal.
+    fireEvent.click(screen.getByRole('button', { name: '上下文与脱敏预览' }))
+    const ctxDialog = await screen.findByRole('dialog', { name: '上下文与脱敏预览' })
+    fireEvent.click(ctxDialog.parentElement!.firstElementChild!)
+
+    // Open capture modal then Escape & backdrop close it.
+    fireEvent.click(screen.getByRole('button', { name: '插入文件、截图或引用' }))
+    fireEvent.click(await screen.findByRole('menuitem', { name: '屏幕截图标注' }))
+    fireEvent.keyDown(await screen.findByRole('dialog', { name: '屏幕截图标注与打码' }), { key: 'Escape' })
+    fireEvent.click(screen.getByRole('button', { name: '插入文件、截图或引用' }))
+    fireEvent.click(await screen.findByRole('menuitem', { name: '屏幕截图标注' }))
+    const capDialog = await screen.findByRole('dialog', { name: '屏幕截图标注与打码' })
+    fireEvent.click(capDialog.parentElement!.firstElementChild!)
+
+    // Hidden file input rejections (batchError and per-file rejection).
+    const hiddenInput = emptyView.container.querySelector('input[type="file"]') as HTMLInputElement
+    const tooMany = Array.from({ length: 11 }, (_, i) => fakeUpload(`m${i}.txt`, 5, 'text/plain'))
+    Object.defineProperty(hiddenInput, 'files', { value: tooMany, configurable: true })
+    fireEvent.change(hiddenInput)
+    expect(await screen.findByRole('alert')).toBeTruthy()
+    Object.defineProperty(hiddenInput, 'files', { value: [fakeUpload('bad.exe', 10, 'application/octet-stream')], configurable: true })
+    fireEvent.change(hiddenInput)
+    expect(await screen.findByRole('alert')).toBeTruthy()
+
+    // Typing '@' opens mentions sheet; Escape closes it.
+    const textarea = screen.getByRole('textbox', { name: '消息输入框' })
+    fireEvent.change(textarea, { target: { value: '@' } })
+    expect(await screen.findByRole('button', { name: '检索 @ 引用' })).toBeTruthy()
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await waitFor(() => expect(screen.queryByRole('button', { name: '检索 @ 引用' })).toBeNull())
+
+    // Incrementing ephemeralToggleSeq toggles ephemeral mode on and notifies parent.
+    emptyView.rerender(
+      <ChatPane ephemeralToggleSeq={1} onEphemeralModeChange={onEphemeralModeChange} />,
+    )
+    await waitFor(() => expect(screen.getByTestId('ephemeral-session-banner')).toBeTruthy())
+    await waitFor(() => expect(onEphemeralModeChange).toHaveBeenCalledWith(true))
+    emptyView.unmount()
+  })
+
+  it('covers message evidence button and closing workspaceToolNotice', async () => {
+    const user = userEvent.setup()
+    const conv = makeConversation({ id: 'conv-ev-btn' })
+    ipc.conversations = [conv]
+    fx.convId = conv.id
+    ipc.messagesByConv = {
+      [conv.id]: [
+        makeMessage({ id: 'eu-1', role: 'user', content: 'q', createdAt: 1 }),
+        makeMessage({ id: 'ea-1', role: 'assistant', content: 'a', createdAt: 2 }),
+      ],
+    }
+    ipc.handlers.ephemeral_session_create = () => makeConversation({ id: 'eph-notice-1234', title: '临时' })
+    ipc.handlers.ephemeral_session_close = () => true
+    await seedStore()
+    const msgView = render(<ChatPane />)
+    expect(await screen.findByText('a')).toBeTruthy()
+    await user.click(screen.getByRole('button', { name: '证据核查' }))
+    expect(await screen.findByRole('button', { name: '核查当前回答依据' })).toBeTruthy()
+    await user.click(screen.getByRole('button', { name: '关闭浮层' }))
+    await waitFor(() => expect(screen.queryByRole('button', { name: '核查当前回答依据' })).toBeNull())
+
+    // Close compare and mentions sheets via 关闭浮层 button.
+    await user.click(screen.getByRole('button', { name: '创作工具与专题研究' }))
+    await user.click(screen.getByRole('button', { name: '多模型并行比较' }))
+    expect(await screen.findByRole('button', { name: '发起并行比较' })).toBeTruthy()
+    await user.click(screen.getByRole('button', { name: '关闭浮层' }))
+    await waitFor(() => expect(screen.queryByRole('button', { name: '发起并行比较' })).toBeNull())
+    await user.click(screen.getByRole('button', { name: '插入文件、截图或引用' }))
+    await user.click(await screen.findByRole('menuitem', { name: '@ 引用上下文' }))
+    expect(await screen.findByRole('button', { name: '检索 @ 引用' })).toBeTruthy()
+    await user.click(screen.getByRole('button', { name: '关闭浮层' }))
+    await waitFor(() => expect(screen.queryByRole('button', { name: '检索 @ 引用' })).toBeNull())
+
+    // Trigger workspaceToolNotice (via favorite toggle) then dismiss via 关闭 button.
+    ipc.handlers.message_set_favorite = () => null
+    await user.click(screen.getAllByRole('button', { name: '收藏' })[0]!)
+    expect(await screen.findByText('已收藏该消息')).toBeTruthy()
+    await user.click(screen.getByRole('button', { name: '关闭' }))
+    await waitFor(() => expect(screen.queryByText('已收藏该消息')).toBeNull())
+    msgView.unmount()
   })
 })

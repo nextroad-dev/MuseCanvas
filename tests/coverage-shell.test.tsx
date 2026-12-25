@@ -13,16 +13,6 @@ import * as actualResizeHandle from '@/components/ui/resize-handle'
 import * as actualEvent from '@tauri-apps/api/event'
 import { Sidebar } from '@/features/sidebar/sidebar'
 import { ArchivedView } from '@/features/archive/archived-view'
-import {
-  collectFavoriteConversationIds,
-  createFavoritesRefreshGate,
-  FAVORITES_CHANGED_EVENT,
-  FAVORITES_STORAGE_KEY,
-  notifyFavoritesChanged,
-  runFavoritesRefresh,
-  subscribeFavoritesChanged,
-  type FavoritesChangedDetail,
-} from '@/features/sidebar/favorites-sync'
 import { api } from '@/lib/backend'
 import type {
   ArtifactDocument,
@@ -33,7 +23,6 @@ import type {
   MessagePage,
   ProjectSummary,
   RuntimePreferences,
-  SmartFilter,
   SmartSettings,
   SourceBindingView,
 } from '@/lib/contract'
@@ -201,19 +190,6 @@ function makeSource(label = 'label1'): SourceBindingView {
       publishedAt: null,
       fetchedAt: 1,
     } as never,
-  }
-}
-
-function makeSmartFilter(overrides: Partial<SmartFilter> = {}): SmartFilter {
-  const now = Date.now()
-  return {
-    id: 'sf1',
-    name: '筛选一',
-    projectId: null,
-    filterAst: {},
-    createdAt: now,
-    updatedAt: now,
-    ...overrides,
   }
 }
 
@@ -628,7 +604,6 @@ beforeEach(() => {
   }))
   apiMock.messageListPage = stubApi('messageListPage', async () => emptyPage)
   apiMock.messageListAround = stubApi('messageListAround', async () => emptyPage)
-  apiMock.messageListFavorites = stubApi('messageListFavorites', async () => [])
   apiMock.memoryProposalList = stubApi('memoryProposalList', async () => [])
   apiMock.taskProgressList = stubApi('taskProgressList', async () => [])
   apiMock.providerList = stubApi('providerList', async () => [])
@@ -698,11 +673,6 @@ beforeEach(() => {
   })
   apiMock.shortcutBindingsGet = stubApi('shortcutBindingsGet', async () => [])
   apiMock.shortcutBindingsSet = stubApi('shortcutBindingsSet', async (bindings) => bindings)
-  apiMock.smartFilterList = stubApi('smartFilterList', async () => [])
-  apiMock.smartFilterSave = stubApi('smartFilterSave', async (name, ast, projectId) =>
-    makeSmartFilter({ id: `sf-${String(name)}`, name: String(name), projectId: projectId as string | null, filterAst: ast as Record<string, unknown> }),
-  )
-  apiMock.smartFilterDelete = stubApi('smartFilterDelete', async () => undefined)
   apiMock.conversationBatchAction = stubApi('conversationBatchAction', async (input) => {
     const ids = (input as { ids: string[] }).ids
     return {
@@ -742,105 +712,6 @@ afterEach(async () => {
 
 afterAll(() => {
   stubsEnabled = false
-})
-
-describe('favorites-sync behavior', () => {
-  it('collects deduplicated conversation ids and gates stale/failed refresh results', async () => {
-    const ids = collectFavoriteConversationIds([
-      { conversationId: 'c-a' },
-      { conversationId: 'c-b' },
-      { conversationId: 'c-a' },
-      { conversationId: '' },
-      { conversationId: 123 as unknown as string },
-      {} as never,
-    ])
-    expect([...ids]).toEqual(['c-a', 'c-b'])
-    expect([...collectFavoriteConversationIds([])]).toEqual([])
-
-    const gate = createFavoritesRefreshGate()
-    const applied: string[][] = []
-    const first = makeDeferred<Array<{ conversationId: string }>>()
-    const second = makeDeferred<Array<{ conversationId: string }>>()
-    let call = 0
-    const run = () =>
-      runFavoritesRefresh({
-        gate,
-        listFavorites: () => (++call === 1 ? first.promise : second.promise),
-        apply: (set) => applied.push([...set].sort()),
-      })
-    const p1 = run()
-    const p2 = run()
-    second.resolve([{ conversationId: 'c-latest' }, { conversationId: 'c-latest' }])
-    expect(await p2).toBe(true)
-    expect(applied).toEqual([['c-latest']])
-    first.resolve([{ conversationId: 'c-stale' }])
-    expect(await p1).toBe(false)
-    expect(applied).toEqual([['c-latest']])
-    expect(
-      await runFavoritesRefresh({
-        gate,
-        listFavorites: () => Promise.reject(new Error('offline')),
-        apply: () => {
-          throw new Error('must not apply')
-        },
-      }),
-    ).toBe(false)
-    expect(applied).toEqual([['c-latest']])
-  })
-
-  it('notifies and subscribes across custom and storage events, with unavailable window/localStorage branches', () => {
-    const received: Array<FavoritesChangedDetail | undefined> = []
-    const unsubscribe = subscribeFavoritesChanged((detail) => received.push(detail))
-    notifyFavoritesChanged({ conversationId: 'c1', messageId: 'm1', favorite: true })
-    expect(received).toEqual([{ conversationId: 'c1', messageId: 'm1', favorite: true }])
-    expect(window.localStorage.getItem(FAVORITES_STORAGE_KEY)).toMatch(/^\d+$/)
-    window.dispatchEvent(new StorageEvent('storage', { key: 'unrelated' }))
-    expect(received).toHaveLength(1)
-    window.dispatchEvent(new StorageEvent('storage', { key: FAVORITES_STORAGE_KEY }))
-    expect(received).toHaveLength(2)
-    expect(received[1]).toBeUndefined()
-    window.dispatchEvent(new CustomEvent(FAVORITES_CHANGED_EVENT, { detail: { conversationId: 'c2', favorite: false } }))
-    expect(received[2]).toEqual({ conversationId: 'c2', favorite: false })
-    unsubscribe()
-    notifyFavoritesChanged({ conversationId: 'c3', favorite: true })
-    expect(received).toHaveLength(3)
-
-    const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'window')
-    const target = new EventTarget() as EventTarget & { localStorage?: Storage }
-    target.localStorage = {
-      setItem() {
-        throw new Error('quota')
-      },
-    } as unknown as Storage
-    try {
-      Object.defineProperty(globalThis, 'window', { value: target, configurable: true, writable: true })
-      const seen: Array<FavoritesChangedDetail | undefined> = []
-      const stop = subscribeFavoritesChanged((detail) => seen.push(detail))
-      notifyFavoritesChanged({ conversationId: 'c4', favorite: true })
-      target.dispatchEvent(new CustomEvent(FAVORITES_CHANGED_EVENT, { detail: { conversationId: 'c4' } }))
-      target.dispatchEvent(Object.assign(new Event('storage'), { key: FAVORITES_STORAGE_KEY }))
-      expect(seen).toEqual([{ conversationId: 'c4', favorite: true }, { conversationId: 'c4' }, undefined])
-      stop()
-      target.dispatchEvent(new CustomEvent(FAVORITES_CHANGED_EVENT, { detail: { conversationId: 'c5' } }))
-      expect(seen).toHaveLength(3)
-
-      Object.defineProperty(globalThis, 'window', { value: undefined, configurable: true, writable: true })
-      notifyFavoritesChanged({ conversationId: 'c6' })
-      const noop = subscribeFavoritesChanged(() => {
-        throw new Error('must not run')
-      })
-      noop()
-    } finally {
-      if (descriptor) Object.defineProperty(globalThis, 'window', descriptor)
-      else {
-        try {
-          delete (globalThis as unknown as Record<string, unknown>).window
-        } catch {
-          // ignore
-        }
-      }
-    }
-  })
 })
 
 describe('ArchivedView behavior', () => {
@@ -1465,138 +1336,12 @@ describe('Sidebar behavior', () => {
     await waitUntil(() => screen.queryByRole('dialog', { name: '移入项目' }) === null)
   })
 
-  it('saves/deletes smart filters, filters rows and refreshes favorites from events/focus', async () => {
-    const user = userEvent.setup()
-    const now = Date.now()
-    const c1 = makeConversation({ id: 'c1', title: 'Alpha 设计', projectId: 'p1', tags: ['work'], updatedAt: now })
-    const c2 = makeConversation({ id: 'c2', title: 'Beta 开发', projectId: 'p2', tags: ['home'], updatedAt: now })
-    const c3 = makeConversation({ id: 'c3', title: 'Gamma 文档', projectId: 'p1', tags: [], updatedAt: now })
-    Object.assign(getState(), { conversations: [c1, c2, c3], conversationsLoaded: true })
-    const filters = [
-      makeSmartFilter({ id: 'sf-project', name: '项目筛选', filterAst: { projectId: 'p1' } }),
-      makeSmartFilter({ id: 'sf-tag', name: '标签筛选', filterAst: { tag: 'work' } }),
-      makeSmartFilter({ id: 'sf-query', name: '搜索筛选', filterAst: { query: 'beta' } }),
-      makeSmartFilter({ id: 'sf-fav', name: '收藏筛选', filterAst: { favoriteOnly: true } }),
-    ]
-    apiMock.smartFilterList!.mockResolvedValue(filters)
-    apiMock.messageListFavorites!.mockResolvedValue([{ conversationId: 'c1' }])
-    const deleteSpy = apiMock.smartFilterDelete!
-    const { rerender, unmount } = render(
-      <Sidebar
-        collapsed={false}
-        onToggleCollapse={() => {}}
-        activeView="chat"
-        onChangeView={() => {}}
-        projects={[makeProjectSummary('p1', '研发'), makeProjectSummary('p2', '市场')]}
-      />,
-    )
-    await waitUntil(() => screen.queryByRole('button', { name: '项目筛选' }) !== null)
-    const visibleTitles = () =>
-      [...document.querySelectorAll('li[data-conversation-id]')].map((el) => el.getAttribute('data-conversation-id'))
-    expect(visibleTitles()).toEqual(['c1', 'c2', 'c3'])
-    await user.click(screen.getByRole('button', { name: '项目筛选' }))
-    expect(visibleTitles()).toEqual(['c1', 'c3'])
-    await user.click(screen.getByRole('button', { name: '标签筛选' }))
-    expect(visibleTitles()).toEqual(['c1'])
-    // Toggle active filter off.
-    await user.click(screen.getByRole('button', { name: '标签筛选' }))
-    expect(visibleTitles()).toEqual(['c1', 'c2', 'c3'])
-    await user.click(screen.getByRole('button', { name: '搜索筛选' }))
-    expect(visibleTitles()).toEqual(['c2'])
-    await user.click(screen.getByRole('button', { name: '收藏筛选' }))
-    expect(visibleTitles()).toEqual(['c1'])
-    await user.click(screen.getByRole('button', { name: '全部' }))
-    expect(visibleTitles()).toEqual(['c1', 'c2', 'c3'])
-
-    // Favorites refresh via event, storage, focus and cleanup after unmount.
-    const favCalls = () => apiMock.messageListFavorites!.mock.calls.length
-    const beforeFav = favCalls()
-    apiMock.messageListFavorites!.mockResolvedValue([{ conversationId: 'c2' }])
-    await act(async () => {
-      window.dispatchEvent(new CustomEvent(FAVORITES_CHANGED_EVENT, { detail: { conversationId: 'c1', favorite: false } }))
-    })
-    await waitUntil(() => favCalls() > beforeFav)
-    await act(async () => {
-      window.dispatchEvent(new StorageEvent('storage', { key: FAVORITES_STORAGE_KEY }))
-      window.dispatchEvent(new Event('focus'))
-    })
-    await waitUntil(() => favCalls() >= beforeFav + 3)
-    await user.click(screen.getByRole('button', { name: '收藏筛选' }))
-    await waitUntil(() => visibleTitles().join(',') === 'c2')
-
-    // Empty-name save is ignored.
-    const saveSpy = apiMock.smartFilterSave!
-    const saveCallsBefore = saveSpy.mock.calls.length
-    await user.click(screen.getByRole('button', { name: '智能筛选' }))
-    await user.click(screen.getByRole('button', { name: '存筛选' }))
-    expect(saveSpy.mock.calls.length).toBe(saveCallsBefore)
-
-    const nameInput = screen.getByLabelText('智能筛选名称') as HTMLInputElement
-    const tagInput = screen.getByLabelText('智能筛选标签') as HTMLInputElement
-    const projectSelect = screen.getByLabelText('筛选所属项目') as HTMLSelectElement
-    const favoriteCheck = screen.getByRole('checkbox') as HTMLInputElement
-    fireEvent.change(nameInput, { target: { value: ' 新筛选 ' } })
-    fireEvent.change(projectSelect, { target: { value: 'p2' } })
-    fireEvent.change(tagInput, { target: { value: ' urgent ' } })
-    fireEvent.click(favoriteCheck)
-    await user.click(screen.getByRole('button', { name: '存筛选' }))
-    await waitUntil(() => saveSpy.mock.calls.length === saveCallsBefore + 1)
-    expect(saveSpy.mock.calls.at(-1)?.slice(0, 3)).toEqual([
-      '新筛选',
-      { favoriteOnly: true, projectId: 'p2', tag: 'urgent' },
-      'p2',
-    ])
-    await waitUntil(() => screen.queryByRole('button', { name: '新筛选' }) !== null)
-    expect((screen.getByLabelText('智能筛选名称') as HTMLInputElement).value).toBe('')
-    expect((screen.getByLabelText('智能筛选标签') as HTMLInputElement).value).toBe('')
-    expect((screen.getByLabelText('筛选所属项目') as HTMLSelectElement).value).toBe('')
-    expect((screen.getByRole('checkbox') as HTMLInputElement).checked).toBe(false)
-    // Saved filter becomes active and filters rows (favoriteOnly + project p2 + tag urgent => none).
-    expect(screen.getByText('暂无会话')).toBeTruthy()
-
-    await user.click(screen.getByRole('button', { name: '删除筛选 新筛选' }))
-    await waitUntil(() => deleteSpy.mock.calls.length === 1)
-    expect(deleteSpy.mock.calls[0]?.[0]).toBe('sf-新筛选')
-    await waitUntil(() => screen.queryByRole('button', { name: '新筛选' }) === null)
-
-    // Selected project takes precedence over the per-filter project select.
-    apiMock.smartFilterList!.mockResolvedValue(filters)
-    rerender(
-      <Sidebar
-        collapsed={false}
-        onToggleCollapse={() => {}}
-        activeView="chat"
-        onChangeView={() => {}}
-        selectedProjectId="p1"
-        projects={[makeProjectSummary('p1', '研发'), makeProjectSummary('p2', '市场')]}
-      />,
-    )
-    await waitUntil(() => apiMock.smartFilterList!.mock.calls.some((c) => c[0] === 'p1'))
-    await user.click(screen.getByRole('button', { name: '全部' }))
-    fireEvent.change(screen.getByLabelText('智能筛选名称'), { target: { value: '项目内筛选' } })
-    fireEvent.change(screen.getByLabelText('筛选所属项目'), { target: { value: 'p2' } })
-    const saveBefore = saveSpy.mock.calls.length
-    await user.click(screen.getByRole('button', { name: '存筛选' }))
-    await waitUntil(() => saveSpy.mock.calls.length === saveBefore + 1)
-    expect(saveSpy.mock.calls.at(-1)?.slice(0, 3)).toEqual(['项目内筛选', { projectId: 'p1' }, 'p1'])
-
-    const afterUnmount = favCalls()
-    unmount()
-    await act(async () => {
-      window.dispatchEvent(new CustomEvent(FAVORITES_CHANGED_EVENT, { detail: { conversationId: 'c2' } }))
-      window.dispatchEvent(new Event('focus'))
-      await new Promise((resolve) => setTimeout(resolve, 20))
-    })
-    expect(favCalls()).toBe(afterUnmount)
-  })
-
   it('lists trash, restores to original/chosen target, purges and hides when closed', async () => {
     const user = userEvent.setup()
     const active = makeConversation({ id: 'c1', title: '活跃' })
     Object.assign(getState(), { conversations: [active], conversationsLoaded: true })
     const t1 = makeConversation({ id: 't1', title: '回收一', originalProjectId: 'gone' })
     const t2 = makeConversation({ id: 't2', title: '回收二', originalProjectId: null })
-    apiMock.smartFilterList!.mockRejectedValueOnce(new Error('filter fail'))
     apiMock.conversationListTrash!.mockRejectedValueOnce(new Error('trash fail')).mockResolvedValue([])
     render(
       <Sidebar
@@ -3001,4 +2746,38 @@ describe('App artifact lifecycle and events', () => {
       deferredProposals.resolve([makeProposal({ id: 'stale-prop' })])
     })
   }, 30000)
+
+  it('toggles ephemeral mode from App titlebar conversation menu', async () => {
+    const user = userEvent.setup()
+    const view = render(<App />)
+    await waitUntil(() => Boolean(screen.queryByRole('button', { name: '会话菜单' })))
+    await user.click(screen.getByRole('button', { name: '会话菜单' }))
+    const item = await screen.findByRole('menuitemcheckbox', { name: '临时会话' })
+    await user.click(item)
+    expect(screen.getByRole('button', { name: '会话菜单' })).toBeTruthy()
+    view.unmount()
+  })
+
+  it('renders Titlebar ephemeral badge and toggles ephemeral mode from conversation menu', async () => {
+    const user = userEvent.setup()
+    const { Titlebar } = await import('@/components/layout/titlebar')
+    const onToggleEphemeral = mock(() => {})
+    const view = render(
+      <Titlebar
+        collapsed={false}
+        onToggleCollapse={() => {}}
+        title="临时标题"
+        showConversationMenu
+        onOpenWorkspace={() => {}}
+        ephemeralMode
+        onToggleEphemeral={onToggleEphemeral}
+      />,
+    )
+    expect(screen.getByText('临时会话')).toBeTruthy()
+    await user.click(screen.getByRole('button', { name: '会话菜单' }))
+    const item = await screen.findByRole('menuitemcheckbox', { name: '临时会话' })
+    await user.click(item)
+    expect(onToggleEphemeral).toHaveBeenCalledTimes(1)
+    view.unmount()
+  })
 })

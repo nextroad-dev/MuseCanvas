@@ -62,7 +62,6 @@ import type {
   CustomStylePackInput,
   ExportedSourceManifest,
   FeatureStatus,
-  FetchCostTier,
   FetchOverview,
   FetchPipelineConfig,
   FetchProviderCreateInput,
@@ -260,22 +259,10 @@ export function createMockApi(): Api {
   const fetchProviders: FetchProviderInfo[] = []
   const fetchKeys = new Map<string, string>()
   let fetchPipeline: FetchPipelineConfig = {
-    paidFallbackPolicy: 'askBeforePaid',
     steps: [
       { id: 'local-http', target: { kind: 'localHttp' }, enabled: true },
       { id: 'local-browser', target: { kind: 'localBrowser' }, enabled: true },
     ],
-  }
-  const mockFetchCostTier = (
-    kind: FetchProviderKind,
-    baseUrl: string | null,
-    authOptional: boolean,
-    hasKey: boolean,
-  ): FetchCostTier => {
-    const isLocal = Boolean(baseUrl && /^https?:\/\/(localhost|127\.0\.0\.1|10\.|192\.168\.)/i.test(baseUrl))
-    if (kind === 'crawl4ai' || kind === 'firecrawl') return isLocal ? 'freeLocal' : 'paidApi'
-    if (kind === 'jina') return authOptional && !hasKey ? 'freeRemote' : 'paidApi'
-    return 'paidApi'
   }
   const mockBuildFetchOverview = (): FetchOverview => {
     const modelCandidates: FetchReusableCandidate[] = providers
@@ -292,7 +279,6 @@ export function createMockApi(): Api {
           hasKey: p.hasKey,
           available: p.enabled && p.hasKey,
           unavailableReason: !p.enabled ? '该模型厂商已停用' : !p.hasKey ? '尚未设置 API Key' : null,
-          costTier: 'reusedQuota',
           stepId: step?.id ?? null,
           enabledInPipeline: Boolean(step?.enabled),
         }
@@ -312,7 +298,6 @@ export function createMockApi(): Api {
           hasKey: sp.hasKey,
           available: sp.hasKey,
           unavailableReason: sp.hasKey ? null : '尚未设置 API Key',
-          costTier: 'reusedQuota',
           stepId: step?.id ?? null,
           enabledInPipeline: Boolean(step?.enabled),
         }
@@ -459,7 +444,7 @@ export function createMockApi(): Api {
 
   let learning = false
   const privateSessions = new Set<string>()
-  const chatRequestDebug = new Map<string, { taskKind: string | null; editTargetArtifactId: string | null }>()
+  const chatRequestDebug = new Map<string, { editTargetArtifactId: string | null }>()
   const workspace082MockWithBridge = createWorkspace082Mock({
     conversations,
     messages,
@@ -1067,7 +1052,7 @@ export function createMockApi(): Api {
       })
     },
 
-    chatSend: (cid, modelId, content, _thinking, onEvent, activeArtifact = null, sources: AttachedSearchSource[] = [], _searchProviderId = null, attachments: SendPreviewSliceInput[] = [], toolApprovalPolicy = null, _webSearchEnabled = null, editTarget = null, taskKind = null) => {
+    chatSend: (cid, modelId, content, _thinking, onEvent, activeArtifact = null, sources: AttachedSearchSource[] = [], _searchProviderId = null, attachments: SendPreviewSliceInput[] = [], toolApprovalPolicy = null, _webSearchEnabled = null, editTarget = null) => {
       if (ephemeralBridge.isSession(cid)) {
         if (attachments.length > 0 || sources.length > 0 || editTarget !== null || activeArtifact !== null) {
           return fail(err('invalid', '临时会话不支持附件、来源、作品或编辑目标引用，请移除后再发送'))
@@ -1086,7 +1071,6 @@ export function createMockApi(): Api {
         ephemeralBridge.pushMessage(cid, user)
         const requestId = id()
         chatRequestDebug.set(requestId, {
-          taskKind,
           editTargetArtifactId: null,
         })
         const result: ChatSendResult = { requestId, userMessageId: user.id, assistantMessageId: assistant.id }
@@ -1126,7 +1110,6 @@ export function createMockApi(): Api {
       c.archivedAt = null
       const requestId = id()
       chatRequestDebug.set(requestId, {
-        taskKind,
         editTargetArtifactId: editTarget?.artifactId ?? null,
       })
       const result: ChatSendResult = { requestId, userMessageId: user.id, assistantMessageId: assistant.id }
@@ -1141,7 +1124,7 @@ export function createMockApi(): Api {
       }
       return later(result, 30)
     },
-    chatRetry: (assistantMessageId, modelId, _thinking, onEvent, _activeArtifact = null, _searchProviderId = null, _toolApprovalPolicy = null, _webSearchEnabled = null, taskKind = null) => {
+    chatRetry: (assistantMessageId, modelId, _thinking, onEvent, _activeArtifact = null, _searchProviderId = null, _toolApprovalPolicy = null, _webSearchEnabled = null) => {
       if (ephemeralBridge.hasMessage(assistantMessageId)) {
         return fail(err('invalid', '临时会话消息不支持重试'))
       }
@@ -1159,7 +1142,7 @@ export function createMockApi(): Api {
       }
       Object.assign(msg, { content: '', status: 'pending', error: null, usage: null, modelId })
       const requestId = id()
-      chatRequestDebug.set(requestId, { taskKind, editTargetArtifactId: null })
+      chatRequestDebug.set(requestId, { editTargetArtifactId: null })
       stream(msg, prevUser?.content ?? '', onEvent, requestId, false)
       return later({ requestId, userMessageId: prevUser?.id ?? '', assistantMessageId: msg.id }, 30)
     },
@@ -1188,7 +1171,7 @@ export function createMockApi(): Api {
       }
       return later(res, 20)
     },
-    chatEditResend: (conversationId, userMessageId, content, modelId, _thinking, onEvent, activeArtifact = null, _searchProviderId = null, toolApprovalPolicy = null, _webSearchEnabled = null, taskKind = null) => {
+    chatEditResend: (conversationId, userMessageId, content, modelId, _thinking, onEvent, activeArtifact = null, _searchProviderId = null, toolApprovalPolicy = null, _webSearchEnabled = null) => {
       if (
         ephemeralBridge.isSession(conversationId) ||
         ephemeralBridge.hasMessage(userMessageId) ||
@@ -1222,7 +1205,7 @@ export function createMockApi(): Api {
       c.archived = false
       c.archivedAt = null
       const requestId = id()
-      chatRequestDebug.set(requestId, { taskKind, editTargetArtifactId: null })
+      chatRequestDebug.set(requestId, { editTargetArtifactId: null })
       const result: ChatSendResult = { requestId, userMessageId: target.id, assistantMessageId: assistant.id }
       const provider = findProvider(model.providerId)
       const effectivePolicy = toolApprovalPolicy ?? c.toolApprovalPolicy
@@ -2755,7 +2738,6 @@ export function createMockApi(): Api {
         authOptional: Boolean(input.authOptional),
         revision: 1,
         hasKey,
-        costTier: mockFetchCostTier(input.kind, input.baseUrl?.trim() || null, Boolean(input.authOptional), hasKey),
         lastTestAt: null,
         lastTestStatus: null,
         lastTestError: null,
@@ -2786,7 +2768,6 @@ export function createMockApi(): Api {
         baseUrl,
         accountId,
         authOptional,
-        costTier: mockFetchCostTier(cur.kind, baseUrl, authOptional, cur.hasKey),
         revision: cur.revision + 1,
         updatedAt: Date.now(),
       }
@@ -2801,7 +2782,6 @@ export function createMockApi(): Api {
       const next: FetchProviderInfo = {
         ...cur,
         hasKey: true,
-        costTier: mockFetchCostTier(cur.kind, cur.baseUrl, cur.authOptional, true),
         revision: cur.revision + 1,
         updatedAt: Date.now(),
       }
@@ -2816,7 +2796,6 @@ export function createMockApi(): Api {
       const next: FetchProviderInfo = {
         ...cur,
         hasKey: false,
-        costTier: mockFetchCostTier(cur.kind, cur.baseUrl, cur.authOptional, false),
         revision: cur.revision + 1,
         updatedAt: Date.now(),
       }
@@ -2838,10 +2817,8 @@ export function createMockApi(): Api {
       return later({
         providerName: fp.name,
         kind: fp.kind,
-        costTier: fp.costTier,
         endpoint: fp.baseUrl ?? `https://api.${fp.kind}.example`,
         testUrl: 'https://example.com',
-        potentialCostNote: '将发送 1 次模拟测试请求（开发预览模式）。',
       })
     },
     async fetchProviderTest(providerId: string): Promise<FetchProviderTestResult> {
@@ -2874,10 +2851,8 @@ export function createMockApi(): Api {
       return later({
         providerName: kind,
         kind,
-        costTier: 'reusedQuota',
         endpoint: `https://api.${kind}.example`,
         testUrl: 'https://example.com',
-        potentialCostNote: '将复用已有服务商凭据发送 1 次抓取测试请求。',
       })
     },
     async fetchReusedTest(_target: FetchStepTarget): Promise<FetchProviderTestResult> {

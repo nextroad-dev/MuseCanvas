@@ -175,104 +175,6 @@ fn write_message_mentions(
     Ok(())
 }
 
-/// Derives the routing task kind for a chat turn. Callers may pass an explicit task kind;
-/// otherwise inspect the request content deterministically before falling back to the
-/// active-artifact/edit default (`writing`), so an open artifact never forces writing when
-/// the user clearly asks for coding or analysis work.
-pub(crate) fn resolve_chat_task_kind(
-    explicit: Option<&str>,
-    content: &str,
-    has_artifact_or_edit: bool,
-) -> String {
-    if let Some(kind) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return kind.to_owned();
-    }
-    let lower = content.to_ascii_lowercase();
-    const CODING_CUES: &[&str] = &[
-        "```",
-        "fn",
-        "function",
-        "def ",
-        "sql",
-        "regex",
-        "正则",
-        "代码",
-        "函数",
-        "编程",
-        "调试",
-        "bug",
-        "debug",
-        "compile",
-        "编译",
-        "报错",
-        "脚本",
-        "语法",
-        "重构",
-        "refactor",
-        "单元测试",
-        "unit test",
-        "stack trace",
-        "stacktrace",
-        "exception",
-        "syntax error",
-        "typescript",
-        "javascript",
-        "python",
-        "golang",
-        "c++",
-        "c#",
-        "算法",
-        "数据结构",
-    ];
-    const ANALYSIS_CUES: &[&str] = &[
-        "分析",
-        "研究",
-        "对比",
-        "比较",
-        "总结",
-        "数据",
-        "趋势",
-        "论证",
-        "调研",
-        "评估",
-        "洞察",
-        "综述",
-        "归纳",
-        "推理",
-        "research",
-        "analyze",
-        "analyse",
-        "analysis",
-        "compare",
-        "comparison",
-        "summarize",
-        "summarise",
-        "summary",
-        "trend",
-        "data",
-        "evidence",
-        "evaluate",
-        "evaluation",
-        "investigate",
-        "survey",
-        "insight",
-        "statistics",
-        "statistical",
-        "correlation",
-        "forecast",
-    ];
-    if CODING_CUES.iter().any(|cue| lower.contains(cue)) {
-        return "coding".to_owned();
-    }
-    if ANALYSIS_CUES.iter().any(|cue| lower.contains(cue)) {
-        return "analysis".to_owned();
-    }
-    if has_artifact_or_edit {
-        return "writing".to_owned();
-    }
-    "writing".to_owned()
-}
-
 #[tauri::command]
 pub fn chat_tool_availability(
     state: State<'_, AppState>,
@@ -932,7 +834,6 @@ pub async fn chat_send(
     tool_approval_policy: Option<ToolApprovalPolicy>,
     web_search_enabled: Option<bool>,
     edit_target: Option<ArtifactEditTargetRef>,
-    task_kind: Option<String>,
     on_event: Channel<ChatEvent>,
 ) -> AppResult<ChatSendResult> {
     let maintenance_operation = crate::backup::maintenance::begin_operation(&state.db)?;
@@ -962,11 +863,6 @@ pub async fn chat_send(
     if conversation_id.starts_with("ephemeral-") {
         return Err(AppError::not_found("临时会话不存在或已关闭"));
     }
-    let resolved_task_kind = resolve_chat_task_kind(
-        task_kind.as_deref(),
-        &content,
-        edit_target.is_some() || active_artifact.is_some(),
-    );
     let oauth_provider_id = ensure_oauth_if_needed(&state, &model_id).await?;
     let selected_attachments = attachments.unwrap_or_default();
     let (prepared, adapter, config, pinned_search, attachment_excerpts, message_images, effective_policy) = {
@@ -1113,7 +1009,6 @@ pub async fn chat_send(
         attachment_excerpts,
         message_images,
         edit_target,
-        resolved_task_kind,
         maintenance_operation,
         on_event,
     ))
@@ -1134,7 +1029,6 @@ pub async fn chat_retry(
     search_provider_id: Option<String>,
     tool_approval_policy: Option<ToolApprovalPolicy>,
     web_search_enabled: Option<bool>,
-    task_kind: Option<String>,
     on_event: Channel<ChatEvent>,
 ) -> AppResult<ChatSendResult> {
     let maintenance_operation = crate::backup::maintenance::begin_operation(&state.db)?;
@@ -1155,22 +1049,10 @@ pub async fn chat_retry(
         pinned_search,
         effective_policy,
         retry_edit_target,
-        resolved_task_kind,
     ) = {
         let conn = lock_db(&state)?;
         let existing_msg = repo::message::get(&conn, &assistant_message_id)?;
         let conv = repo::conversation::get(&conn, &existing_msg.conversation_id)?;
-        let retry_user_content = existing_msg
-            .parent_message_id
-            .as_deref()
-            .and_then(|pid| repo::message::get(&conn, pid).ok())
-            .map(|m| m.content)
-            .unwrap_or_else(|| existing_msg.content.clone());
-        let resolved_task_kind = resolve_chat_task_kind(
-            task_kind.as_deref(),
-            &retry_user_content,
-            active_artifact.is_some(),
-        );
         let effective_policy = tool_approval_policy.unwrap_or(conv.tool_approval_policy);
         let effective_web_search = web_search_enabled.unwrap_or(conv.web_search_enabled);
         let target = runtime::resolve_target(&conn, &*state.creds, &model_id)?;
@@ -1275,7 +1157,6 @@ pub async fn chat_retry(
             pinned_search,
             effective_policy,
             retry_edit_target,
-            resolved_task_kind,
         )
     };
     Ok(start(
@@ -1289,7 +1170,6 @@ pub async fn chat_retry(
         Vec::new(),
         Vec::new(),
         retry_edit_target,
-        resolved_task_kind,
         maintenance_operation,
         on_event,
     ))
@@ -1325,7 +1205,6 @@ pub async fn chat_edit_resend(
     search_provider_id: Option<String>,
     tool_approval_policy: Option<ToolApprovalPolicy>,
     web_search_enabled: Option<bool>,
-    task_kind: Option<String>,
     on_event: Channel<ChatEvent>,
 ) -> AppResult<ChatSendResult> {
     let maintenance_operation = crate::backup::maintenance::begin_operation(&state.db)?;
@@ -1337,11 +1216,6 @@ pub async fn chat_edit_resend(
     {
         return Err(AppError::invalid("临时会话不支持编辑重发"));
     }
-    let resolved_task_kind = resolve_chat_task_kind(
-        task_kind.as_deref(),
-        &content,
-        active_artifact.is_some(),
-    );
     let oauth_provider_id = ensure_oauth_if_needed(&state, &model_id).await?;
     let (
         prepared,
@@ -1499,7 +1373,6 @@ pub async fn chat_edit_resend(
         attachment_excerpts,
         message_images,
         edit_target,
-        resolved_task_kind,
         maintenance_operation,
         on_event,
     ))
@@ -1544,7 +1417,6 @@ fn start(
     attachment_excerpts: Vec<String>,
     message_images: Vec<crate::provider::MessageImages>,
     edit_target: Option<ArtifactEditTargetRef>,
-    task_kind: String,
     maintenance_operation: crate::backup::maintenance::OperationGuard,
     on_event: Channel<ChatEvent>,
 ) -> ChatSendResult {
@@ -1599,7 +1471,6 @@ fn start(
         oauth_ctx,
         cancel,
         edit_target,
-        task_kind,
         maintenance_operation,
         on_event,
     ));
@@ -1634,7 +1505,6 @@ async fn stream_task(
     oauth_ctx: Option<(String, ProviderConfig)>,
     cancel: CancellationToken,
     edit_target: Option<ArtifactEditTargetRef>,
-    task_kind: String,
     _maintenance_operation: crate::backup::maintenance::OperationGuard,
     on_event: Channel<ChatEvent>,
 ) {
@@ -1651,18 +1521,8 @@ async fn stream_task(
         .map(|m| m.content.len() as u64)
         .sum::<u64>()
         .saturating_add(request.system.as_deref().map_or(0, |s| s.len() as u64));
-    let request_for_fallback = request.clone();
-    // Buffer a rate-limit terminal Error until we know whether a consented fallback will run,
-    // so the frontend never receives a premature terminal Error before fallback streaming (D01).
-    let mut buffered_rate_limit_error: Option<ChatEvent> = None;
-    let initial_outcome = {
+    let outcome = {
         let emit_initial = |event: ChatEvent| {
-            if let ChatEvent::Error { error } = &event {
-                if error.kind == crate::contract::ErrorKind::RateLimit {
-                    buffered_rate_limit_error = Some(event);
-                    return;
-                }
-            }
             done = matches!(event, ChatEvent::Done);
             let _ = on_event.send(event);
         };
@@ -1709,7 +1569,6 @@ async fn stream_task(
             .await
         }
     };
-    let outcome = initial_outcome;
     // Record real online outbound audit (sanitized host + category + real bytes + outcome; never body/secrets)
     if let Ok(conn) = state.db.lock() {
         let meta: Option<(String, String)> = conn
@@ -1742,198 +1601,6 @@ async fn stream_task(
                 Some(&request_id),
             );
         }
-    }
-    // D01: On HTTP 429 RateLimit with zero committed content, try a consented, enabled,
-    // credential-backed, capability-compatible fallback for the exact task kind without ever
-    // mutating the global manual model selection.
-    let outcome = if outcome
-        .error
-        .as_ref()
-        .is_some_and(|e| e.kind == crate::contract::ErrorKind::RateLimit)
-        && outcome.content.is_empty()
-        && !cancel.is_cancelled()
-        && buffered_rate_limit_error.is_some()
-    {
-        let requires_tools = tool_runtime.is_some();
-        let fallback_opt = state.db.lock().ok().and_then(|conn| {
-            let primary_local_id = repo::message::get(&conn, &assistant_message_id)
-                .ok()
-                .and_then(|m| m.model_id)
-                .unwrap_or_default();
-            runtime::resolve_rate_limit_fallback_target(
-                &conn,
-                &*state.creds,
-                &primary_local_id,
-                &task_kind,
-                Some(&state.model_meta_cache),
-                requires_tools,
-            )
-            .ok()
-            .flatten()
-        });
-        if let Some(fb_target) = fallback_opt {
-            let fb_local_id = fb_target.model.id.clone();
-            let fb_provider_id = fb_target.model.provider_id.clone();
-            let fb_remote_id = fb_target.model.remote_id.clone();
-            let fb_destination = fb_target.config.base_url.clone();
-            let fb_is_oauth = state
-                .db
-                .lock()
-                .ok()
-                .and_then(|conn| repo::provider::get(&conn, &fb_provider_id).ok())
-                .is_some_and(|p| p.auth_mode == AuthMode::CodexOAuth);
-            let mut fb_config = fb_target.config.clone();
-            let mut fb_ready = true;
-            if fb_is_oauth {
-                match codex::ensure_valid_codex_token(
-                    state.inner(),
-                    &CodexOAuthConfig::default(),
-                    &fb_provider_id,
-                    false,
-                )
-                .await
-                {
-                    Ok((token, account_id)) => {
-                        fb_config.api_key = token;
-                        fb_config.account_id = account_id;
-                    }
-                    Err(_) => {
-                        fb_ready = false;
-                    }
-                }
-            }
-            if fb_ready && !cancel.is_cancelled() {
-                if let Ok(fb_adapter) = adapter_for(fb_config.clone(), state.http.clone()) {
-                    // Fallback accepted: discard the buffered 429 error and stream the fallback reply.
-                    buffered_rate_limit_error = None;
-                    let mut fb_req = request_for_fallback;
-                    fb_req.model = fb_remote_id;
-                    let emit_fb = |event: ChatEvent| {
-                        done = matches!(event, ChatEvent::Done);
-                        let _ = on_event.send(event);
-                    };
-                    let fb_outcome = if fb_is_oauth {
-                        let app_for_refresh = app.clone();
-                        let provider_id_for_refresh = fb_provider_id.clone();
-                        let cfg_for_refresh = fb_config.clone();
-                        runtime::run_stream_with_tools_images_and_target(
-                            state.db.as_ref(),
-                            fb_adapter.as_ref(),
-                            &assistant_message_id,
-                            fb_req,
-                            message_images,
-                            cancel.clone(),
-                            Some(move || {
-                                let app_for_refresh = app_for_refresh.clone();
-                                let provider_id = provider_id_for_refresh.clone();
-                                let mut cfg = cfg_for_refresh.clone();
-                                async move {
-                                    let state = app_for_refresh.state::<AppState>();
-                                    let (token, account_id) = codex::ensure_valid_codex_token(
-                                        state.inner(),
-                                        &CodexOAuthConfig::default(),
-                                        &provider_id,
-                                        true,
-                                    )
-                                    .await?;
-                                    cfg.api_key = token;
-                                    cfg.account_id = account_id;
-                                    adapter_for(cfg, state.http.clone())
-                                }
-                            }),
-                            tool_runtime,
-                            edit_target,
-                            emit_fb,
-                        )
-                        .await
-                    } else {
-                        runtime::run_stream_with_tools_images_and_target(
-                            state.db.as_ref(),
-                            fb_adapter.as_ref(),
-                            &assistant_message_id,
-                            fb_req,
-                            message_images,
-                            cancel.clone(),
-                            None::<fn() -> std::future::Ready<AppResult<Box<dyn ProviderAdapter>>>>,
-                            tool_runtime,
-                            edit_target,
-                            emit_fb,
-                        )
-                        .await
-                    };
-                    // Separate outbound audit row for the fallback provider/host/outcome.
-                    let fb_audit_outcome =
-                        if fb_outcome.status == crate::contract::MessageStatus::Done
-                            && fb_outcome.error.is_none()
-                        {
-                            "allowed"
-                        } else if fb_outcome.status
-                            == crate::contract::MessageStatus::Cancelled
-                            || cancel.is_cancelled()
-                        {
-                            "cancelled"
-                        } else {
-                            "error"
-                        };
-                    let fb_conv_id = state
-                        .db
-                        .lock()
-                        .ok()
-                        .and_then(|conn| repo::message::get(&conn, &assistant_message_id).ok())
-                        .map(|m| m.conversation_id);
-                    runtime::record_outbound_audit_db(
-                        state.db.as_ref(),
-                        &fb_destination,
-                        "model",
-                        req_bytes.saturating_add(fb_outcome.content.len() as u64),
-                        fb_audit_outcome,
-                        fb_conv_id.as_deref(),
-                        Some(&format!("{request_id}:fallback")),
-                    );
-                    if fb_outcome.status == crate::contract::MessageStatus::Done
-                        && fb_outcome.error.is_none()
-                    {
-                        if let Ok(conn) = state.db.lock() {
-                            let _ = conn.execute(
-                                "UPDATE messages SET model_id = ?1 WHERE id = ?2",
-                                rusqlite::params![fb_local_id, assistant_message_id],
-                            );
-                        }
-                    }
-                    fb_outcome
-                } else {
-                    outcome
-                }
-            } else {
-                if !fb_ready {
-                    let fb_conv_id = state
-                        .db
-                        .lock()
-                        .ok()
-                        .and_then(|conn| repo::message::get(&conn, &assistant_message_id).ok())
-                        .map(|m| m.conversation_id);
-                    runtime::record_outbound_audit_db(
-                        state.db.as_ref(),
-                        &fb_destination,
-                        "model",
-                        0,
-                        "error",
-                        fb_conv_id.as_deref(),
-                        Some(&format!("{request_id}:fallback")),
-                    );
-                }
-                outcome
-            }
-        } else {
-            outcome
-        }
-    } else {
-        outcome
-    };
-    // No fallback ran: deliver the buffered 429 terminal error to the frontend now.
-    if let Some(err_event) = buffered_rate_limit_error.take() {
-        done = matches!(err_event, ChatEvent::Done);
-        let _ = on_event.send(err_event);
     }
     drop(_active_stream);
     drop(_inflight_cleanup);
@@ -2215,58 +1882,7 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM message_mentions WHERE message_id = ?1", [&msg.id], |r| r.get(0))
             .unwrap();
         assert_eq!(count2, 1, "edit-resend must replace old mentions instead of duplicating rows");
-        assert_eq!(resolve_chat_task_kind(Some("writing"), "代码", false), "writing");
-        assert_eq!(resolve_chat_task_kind(None, "写一段代码 ```fn main(){}```", false), "coding");
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn q02r6_d01_resolve_chat_task_kind_uses_content_and_explicit_override() {
-        // Explicit taskKind always wins (trimmed), even when content says otherwise.
-        assert_eq!(
-            resolve_chat_task_kind(Some("writing"), "写代码修复 bug", true),
-            "writing"
-        );
-        assert_eq!(
-            resolve_chat_task_kind(Some("analysis"), "```fn main(){}```", false),
-            "analysis"
-        );
-        assert_eq!(
-            resolve_chat_task_kind(Some(" coding "), "帮我分析数据趋势", false),
-            "coding"
-        );
-
-        // Coding cues beat the active-artifact writing default.
-        assert_eq!(
-            resolve_chat_task_kind(None, "帮我写一段代码，修复这个 bug", true),
-            "coding"
-        );
-        assert_eq!(
-            resolve_chat_task_kind(None, "Write a SQL query to select users", true),
-            "coding"
-        );
-        assert_eq!(
-            resolve_chat_task_kind(None, "用 regex 匹配手机号", false),
-            "coding"
-        );
-
-        // Analysis cues also beat the active-artifact writing default.
-        assert_eq!(
-            resolve_chat_task_kind(None, "帮分析这段数据的趋势并做对比总结", true),
-            "analysis"
-        );
-        assert_eq!(
-            resolve_chat_task_kind(None, "Please research and analyze the market data", false),
-            "analysis"
-        );
-
-        // Artifact/edit default is writing when content has no coding/analysis cues.
-        assert_eq!(
-            resolve_chat_task_kind(None, "帮我润色这段文案", true),
-            "writing"
-        );
-        // Plain fallback is writing as well.
-        assert_eq!(resolve_chat_task_kind(None, "你好", false), "writing");
     }
 
     fn state_arg<'a>(state: &'a AppState) -> State<'a, AppState> {

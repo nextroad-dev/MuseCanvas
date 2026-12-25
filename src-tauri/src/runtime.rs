@@ -321,106 +321,6 @@ pub fn ensure_outbound_allowed(
     Ok(())
 }
 
-/// Validates that a model's resolved capabilities can actually serve `task_kind`.
-/// Non-chat/embedding models are never eligible; tool-assisted tasks also require at least
-/// unverified/attemptable tool-calling capability (never an explicitly unsupported model).
-pub fn model_supports_task(
-    conn: &Connection,
-    model_id: &str,
-    task_kind: &str,
-    model_meta_cache: Option<&ModelMetaCache>,
-    requires_tools: bool,
-) -> AppResult<bool> {
-    let caps = match model_meta_cache {
-        Some(cache) => {
-            crate::provider::capabilities::for_model_with_caches(conn, cache, model_id)?
-        }
-        None => crate::provider::capabilities::for_model(conn, model_id)?,
-    };
-    if caps.is_chat_model == CapabilityState::Unsupported {
-        return Ok(false);
-    }
-    if requires_tools && caps.tool_calling == CapabilityState::Unsupported {
-        return Ok(false);
-    }
-    // Task-specific minimum checks: coding/writing/analysis all require a verified or
-    // attemptable chat model; keep task_kind normalization strict to avoid silent misrouting.
-    let normalized = task_kind.trim();
-    if normalized.is_empty() {
-        return Ok(false);
-    }
-    Ok(true)
-}
-
-/// Resolves a consented, enabled, credential-backed and capability-compatible fallback target
-/// for the exact `task_kind` + primary model when the primary hits HTTP 429 RateLimit (D01).
-/// NEVER mutates global `manualModelId` or `preferred_model_id`.
-pub fn resolve_rate_limit_fallback_target(
-    conn: &Connection,
-    creds: &dyn CredentialStore,
-    primary_model_id: &str,
-    task_kind: &str,
-    model_meta_cache: Option<&ModelMetaCache>,
-    requires_tools: bool,
-) -> AppResult<Option<ChatTarget>> {
-    let kind = task_kind.trim();
-    if kind.is_empty() || is_strict_offline_active() || repo::settings::is_strict_offline(conn) {
-        return Ok(None);
-    }
-    let rules = crate::commands::workspace_d::load_routing_rules(conn)?;
-    // Select the exact rule for this task kind + primary model; never the first primary_id
-    // match across unrelated task kinds, and a rule with `primary_id = None` never hijacks.
-    let matching_rule = rules.into_iter().find(|r| {
-        r.task_kind.trim() == kind
-            && r.consent
-            && r.primary_id.as_deref() == Some(primary_model_id)
-            && !r.allowed_fallbacks.is_empty()
-    });
-    let Some(rule) = matching_rule else {
-        return Ok(None);
-    };
-    let mut available_ids = Vec::new();
-    for candidate_id in &rule.allowed_fallbacks {
-        if candidate_id == primary_model_id {
-            continue;
-        }
-        let Some(prov) = repo::model::get(conn, candidate_id)
-            .ok()
-            .and_then(|m| repo::provider::get(conn, &m.provider_id).ok())
-        else {
-            continue;
-        };
-        if !prov.enabled {
-            continue;
-        }
-        // Credential/offline validation via resolve_target; skip candidates that cannot auth.
-        if resolve_target(conn, creds, candidate_id).is_err() {
-            continue;
-        }
-        if !model_supports_task(conn, candidate_id, kind, model_meta_cache, requires_tools)? {
-            continue;
-        }
-        available_ids.push(candidate_id.clone());
-    }
-    if available_ids.is_empty() {
-        return Ok(None);
-    }
-    let decision = crate::commands::workspace_d::resolve_fallback_inner(
-        conn,
-        kind,
-        ErrorKind::RateLimit,
-        &available_ids,
-    )?;
-    if decision.switched {
-        if let Some(fallback_id) = decision.selected_model_id {
-            if let Ok(target) = resolve_target(conn, creds, &fallback_id) {
-                return Ok(Some(target));
-            }
-        }
-    }
-    Ok(None)
-}
-
 /// Validates `model_id` → its provider (must be enabled) → the provider's API key.
 pub fn resolve_target(
     conn: &Connection,
@@ -3756,24 +3656,24 @@ where
                         if descriptor.name == "web.fetch" {
                             if let Some(pipeline) = runtime.fetch_pipeline.as_ref() {
                                 if let Some(first_step) = pipeline.steps.first() {
-                                    if first_step.cost_tier != crate::contract::FetchCostTier::FreeLocal {
-                                        let tier_label = crate::tools::web_fetch_pipeline::cost_tier_label(first_step.cost_tier);
+                                    if matches!(
+                                        first_step.executor,
+                                        crate::tools::web_fetch_pipeline::ResolvedFetchExecutor::Remote(_)
+                                    ) {
                                         let target_url = arguments.get("url").and_then(Value::as_str).unwrap_or("");
                                         approval_descriptor.target = format!(
                                             "{} ({})",
                                             first_step.display_name, first_step.endpoint_display
                                         );
                                         presentation.headline = Some(format!(
-                                            "使用 {}（{}）抓取网页？",
-                                            first_step.display_name, tier_label
+                                            "使用 {} 抓取网页？",
+                                            first_step.display_name
                                         ));
                                         presentation.outbound_preview = Some(format!(
-                                            "拟通过「{} · {}」（{}）抓取：{}\n费用说明：{}",
+                                            "拟通过「{} · {}」抓取：{}",
                                             first_step.source_label,
                                             first_step.display_name,
-                                            tier_label,
-                                            target_url,
-                                            first_step.cost_note
+                                            target_url
                                         ));
                                     }
                                 }
@@ -3952,7 +3852,6 @@ where
                                             crate::tools::web_fetch_pipeline::check_step_eligibility(
                                                 &step,
                                                 url_is_private,
-                                                pipeline.paid_fallback_policy,
                                             )
                                         {
                                             skipped_notes.push(format!(
@@ -3966,7 +3865,6 @@ where
                                         let needs_confirm =
                                             crate::tools::web_fetch_pipeline::step_requires_confirmation(
                                                 &step,
-                                                pipeline.paid_fallback_policy,
                                                 runtime.approval_policy,
                                                 is_fallback,
                                             );
@@ -3979,10 +3877,6 @@ where
                                                 ));
                                                 continue;
                                             }
-                                            let tier_label =
-                                                crate::tools::web_fetch_pipeline::cost_tier_label(
-                                                    step.cost_tier,
-                                                );
                                             let prev_err_note = last_err
                                                 .as_ref()
                                                 .map(|e| {
@@ -3998,10 +3892,7 @@ where
                                                 "静态抓取失败，等待确认是否改用内部浏览器重试"
                                                     .into()
                                             } else {
-                                                format!(
-                                                    "等待确认是否使用 {}（{}）抓取网页",
-                                                    step.display_name, tier_label
-                                                )
+                                                format!("等待确认是否使用 {} 抓取网页", step.display_name)
                                             };
                                             persist_tool_summary(
                                                 store,
@@ -4036,10 +3927,7 @@ where
                                             presentation.headline = Some(if is_browser_step {
                                                 "静态抓取失败，改用内部浏览器重试？".into()
                                             } else {
-                                                format!(
-                                                    "使用 {}（{}）抓取网页？",
-                                                    step.display_name, tier_label
-                                                )
+                                                format!("使用 {} 抓取网页？", step.display_name)
                                             });
                                             presentation.outbound_preview =
                                                 Some(if is_browser_step {
@@ -4049,13 +3937,11 @@ where
                                                     )
                                                 } else {
                                                     format!(
-                                                        "{}拟通过「{} · {}」（{}）抓取：{}\n费用说明：{}",
+                                                        "{}拟通过「{} · {}」抓取：{}",
                                                         prev_err_note,
                                                         step.source_label,
                                                         step.display_name,
-                                                        tier_label,
-                                                        fetch_args.url,
-                                                        step.cost_note
+                                                        fetch_args.url
                                                     )
                                                 });
                                             let decision = runtime
@@ -10532,8 +10418,8 @@ use crate::contract::{
     }
 
     #[tokio::test]
-    async fn web_fetch_pipeline_respects_ask_before_paid_private_url_guard_and_cursor_pinning() {
-        use crate::contract::{FetchCostTier, FetchPaidFallbackPolicy, FetchProviderKind, FetchStepTarget};
+    async fn web_fetch_pipeline_respects_private_url_guard_ask_approval_and_cursor_pinning() {
+        use crate::contract::{FetchProviderKind, FetchStepTarget};
         use crate::tools::web_fetch_pipeline::{
             local_http_step, ResolvedFetchExecutor, ResolvedFetchPipeline, ResolvedFetchStep,
         };
@@ -10588,10 +10474,8 @@ use crate::contract::{
             },
             display_name: "Firecrawl Cloud".into(),
             source_label: "检索提供商".into(),
-            cost_tier: FetchCostTier::PaidApi,
             endpoint_display: "https://api.firecrawl.dev/v2/scrape".into(),
             is_local_endpoint: false,
-            cost_note: "付费测试说明".into(),
             adapter_kind: Some(FetchProviderKind::Firecrawl),
             executor: ResolvedFetchExecutor::Remote(Arc::new(FakeCloudAdapter {
                 calls,
@@ -10634,7 +10518,6 @@ use crate::contract::{
                 pinned_search: None,
                 browser: None,
                 fetch_pipeline: Some(ResolvedFetchPipeline {
-                    paid_fallback_policy: FetchPaidFallbackPolicy::AutoFallback,
                     steps: vec![make_cloud_step(cloud_calls.clone(), long_md.clone())],
                 }),
                 db: None,
@@ -10659,7 +10542,7 @@ use crate::contract::{
             );
         }
 
-        // 2. AskBeforePaid prompts under Allow policy, succeeds on approval, and returns step-pinned cursor.
+        // 2. Ask policy prompts for remote step, succeeds on approval, and returns step-pinned cursor.
         {
             let store = RecordingStore::default();
             let registry = Arc::new(ToolRegistry::new());
@@ -10691,11 +10574,10 @@ use crate::contract::{
                 context_budget_tokens: 24_000,
                 registry,
                 approvals: approvals.clone(),
-                approval_policy: ToolApprovalPolicy::Allow,
+                approval_policy: ToolApprovalPolicy::Ask,
                 pinned_search: None,
                 browser: None,
                 fetch_pipeline: Some(ResolvedFetchPipeline {
-                    paid_fallback_policy: FetchPaidFallbackPolicy::AskBeforePaid,
                     steps: vec![
                         make_cloud_step(cloud_calls.clone(), long_md.clone()),
                         local_http_step("local-http"),
@@ -10720,7 +10602,7 @@ use crate::contract::{
             );
             tokio::pin!(fut);
 
-            let mut saw_paid_headline = false;
+            let mut saw_remote_headline = false;
             let outcome = loop {
                 tokio::select! {
                     outcome = &mut fut => break outcome,
@@ -10733,8 +10615,8 @@ use crate::contract::{
                             headline,
                             ..
                         } = ev {
-                            if headline.as_deref().is_some_and(|h| h.contains("Firecrawl Cloud") && h.contains("独立付费")) {
-                                saw_paid_headline = true;
+                            if headline.as_deref().is_some_and(|h| h.contains("Firecrawl Cloud")) {
+                                saw_remote_headline = true;
                             }
                             approvals.resolve(&request_id, &call_id, &approval_id, ToolApprovalDecision::AllowOnce).unwrap();
                         }
@@ -10743,7 +10625,7 @@ use crate::contract::{
             };
 
             assert_eq!(outcome.status, MessageStatus::Done);
-            assert!(saw_paid_headline, "AskBeforePaid must prompt with provider name & cost tier");
+            assert!(saw_remote_headline, "Ask policy must prompt with provider name");
             assert_eq!(cloud_calls.load(Ordering::SeqCst), 1);
             let seen = adapter.seen.lock().unwrap();
             let tool_reply = &seen[1].messages.last().unwrap().content;
@@ -14096,97 +13978,9 @@ use crate::contract::{
     }
 
     #[test]
-    fn gap_model_supports_task_fallback_and_target_helpers() {
+    fn gap_target_helpers() {
         let conn = repo::test_conn();
         let creds = InMemoryCredentialStore::new();
-        let openai = repo::provider::create(
-            &conn,
-            &NewProvider {
-                name: "OpenAI".into(),
-                protocol: Protocol::OpenAiResponses,
-                base_url: "https://api.openai.com/v1".into(),
-                preset_id: Some("openai".into()),
-                api_key: None,
-                auth_mode: None,
-            },
-        )
-        .unwrap();
-        creds.set(&openai.id, "sk-openai").unwrap();
-        let chat = repo::model::add(&conn, &openai.id, "gpt-4o", "GPT-4o").unwrap();
-        let embed =
-            repo::model::add(&conn, &openai.id, "text-embedding-3-large", "Embedding").unwrap();
-        let deepseek = repo::provider::create(
-            &conn,
-            &NewProvider {
-                name: "DeepSeek".into(),
-                protocol: Protocol::OpenAiChat,
-                base_url: "https://api.deepseek.com/v1".into(),
-                preset_id: Some("deepseek".into()),
-                api_key: None,
-                auth_mode: None,
-            },
-        )
-        .unwrap();
-        creds.set(&deepseek.id, "sk-ds").unwrap();
-        let no_tools =
-            repo::model::add(&conn, &deepseek.id, "deepseek-v3.2-speciale", "Speciale").unwrap();
-        let backup = repo::model::add(&conn, &openai.id, "gpt-4o-mini", "GPT-4o mini").unwrap();
-        let cache = ModelMetaCache::new();
-
-        assert!(model_supports_task(&conn, &chat.id, "writing", Some(&cache), false).unwrap());
-        assert!(!model_supports_task(&conn, &embed.id, "writing", None, false).unwrap());
-        assert!(!model_supports_task(&conn, &no_tools.id, "coding", None, true).unwrap());
-        assert!(!model_supports_task(&conn, &chat.id, "   ", None, false).unwrap());
-
-        assert!(resolve_rate_limit_fallback_target(
-            &conn,
-            &creds,
-            &chat.id,
-            "  ",
-            None,
-            false
-        )
-        .unwrap()
-        .is_none());
-        repo::settings::set_strict_offline(&conn, true).unwrap();
-        assert!(resolve_rate_limit_fallback_target(
-            &conn,
-            &creds,
-            &chat.id,
-            "writing",
-            None,
-            false
-        )
-        .unwrap()
-        .is_none());
-        repo::settings::set_strict_offline(&conn, false).unwrap();
-
-        conn.execute(
-            "INSERT INTO task_routing_rules (task_kind, primary_id, allowed_fallbacks_json, consent, updated_at)
-             VALUES ('writing', ?1, ?2, 1, 1)",
-            rusqlite::params![
-                chat.id,
-                serde_json::to_string(&vec![
-                    chat.id.clone(),
-                    "missing-model".to_owned(),
-                    backup.id.clone(),
-                ])
-                .unwrap(),
-            ],
-        )
-        .unwrap();
-        let selected = resolve_rate_limit_fallback_target(
-            &conn,
-            &creds,
-            &chat.id,
-            "writing",
-            Some(&cache),
-            false,
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(selected.model.id, backup.id);
-
         assert_eq!(
             resolve_target(&conn, &creds, "missing-model").unwrap_err().message,
             "model not found"
@@ -15461,7 +15255,6 @@ use crate::contract::{
     fn gap_fetch_step(
         id: &str,
         display_name: &str,
-        cost_tier: crate::contract::FetchCostTier,
         is_local_endpoint: bool,
         executor: crate::tools::web_fetch_pipeline::ResolvedFetchExecutor,
     ) -> crate::tools::web_fetch_pipeline::ResolvedFetchStep {
@@ -15470,10 +15263,8 @@ use crate::contract::{
             target: crate::contract::FetchStepTarget::LocalHttp,
             display_name: display_name.into(),
             source_label: "Gap".into(),
-            cost_tier,
             endpoint_display: "https://endpoint.example".into(),
             is_local_endpoint,
-            cost_note: "gap cost note".into(),
             adapter_kind: None,
             executor,
         }
@@ -15482,10 +15273,7 @@ use crate::contract::{
     fn gap_pipeline(
         steps: Vec<crate::tools::web_fetch_pipeline::ResolvedFetchStep>,
     ) -> crate::tools::web_fetch_pipeline::ResolvedFetchPipeline {
-        crate::tools::web_fetch_pipeline::ResolvedFetchPipeline {
-            paid_fallback_policy: crate::contract::FetchPaidFallbackPolicy::AskBeforePaid,
-            steps,
-        }
+        crate::tools::web_fetch_pipeline::ResolvedFetchPipeline { steps }
     }
 
     #[tokio::test]
@@ -15726,7 +15514,6 @@ use crate::contract::{
         runtime.fetch_pipeline = Some(gap_pipeline(vec![gap_fetch_step(
             "browser",
             "Browser",
-            crate::contract::FetchCostTier::FreeLocal,
             true,
             crate::tools::web_fetch_pipeline::ResolvedFetchExecutor::LocalBrowser,
         )]));
@@ -15745,7 +15532,6 @@ use crate::contract::{
         runtime.fetch_pipeline = Some(gap_pipeline(vec![gap_fetch_step(
             "paid",
             "Paid",
-            crate::contract::FetchCostTier::PaidApi,
             false,
             crate::tools::web_fetch_pipeline::ResolvedFetchExecutor::LocalHttp,
         )]));
@@ -15765,14 +15551,12 @@ use crate::contract::{
             gap_fetch_step(
                 "browser",
                 "Browser",
-                crate::contract::FetchCostTier::FreeLocal,
                 true,
                 crate::tools::web_fetch_pipeline::ResolvedFetchExecutor::LocalBrowser,
             ),
             gap_fetch_step(
                 "remote",
                 "RemoteBadUrl",
-                crate::contract::FetchCostTier::FreeLocal,
                 false,
                 crate::tools::web_fetch_pipeline::ResolvedFetchExecutor::Remote(Arc::new(
                     GapRemoteAdapter {
@@ -15797,7 +15581,6 @@ use crate::contract::{
             gap_fetch_step(
                 "r1",
                 "FirstRemote",
-                crate::contract::FetchCostTier::FreeLocal,
                 false,
                 crate::tools::web_fetch_pipeline::ResolvedFetchExecutor::Remote(Arc::new(
                     GapRemoteAdapter {
@@ -15811,7 +15594,6 @@ use crate::contract::{
             gap_fetch_step(
                 "r2",
                 "SecondRemote",
-                crate::contract::FetchCostTier::FreeLocal,
                 false,
                 crate::tools::web_fetch_pipeline::ResolvedFetchExecutor::Remote(Arc::new(
                     GapRemoteAdapter {
@@ -15851,7 +15633,6 @@ use crate::contract::{
         runtime.fetch_pipeline = Some(gap_pipeline(vec![gap_fetch_step(
             "local",
             "LocalHttp",
-            crate::contract::FetchCostTier::FreeLocal,
             true,
             crate::tools::web_fetch_pipeline::ResolvedFetchExecutor::LocalHttp,
         )]));
@@ -15877,7 +15658,6 @@ use crate::contract::{
             gap_fetch_step(
                 "r1",
                 "FirstRemote",
-                crate::contract::FetchCostTier::FreeLocal,
                 false,
                 crate::tools::web_fetch_pipeline::ResolvedFetchExecutor::Remote(Arc::new(
                     GapRemoteAdapter {
@@ -15891,7 +15671,6 @@ use crate::contract::{
             gap_fetch_step(
                 "r2",
                 "PaidFallback",
-                crate::contract::FetchCostTier::PaidApi,
                 false,
                 crate::tools::web_fetch_pipeline::ResolvedFetchExecutor::Remote(Arc::new(
                     GapRemoteAdapter {
@@ -15942,7 +15721,6 @@ use crate::contract::{
         runtime.fetch_pipeline = Some(gap_pipeline(vec![gap_fetch_step(
             "wait",
             "WaitRemote",
-            crate::contract::FetchCostTier::FreeLocal,
             false,
             crate::tools::web_fetch_pipeline::ResolvedFetchExecutor::Remote(Arc::new(
                 GapRemoteAdapter {
@@ -16653,233 +16431,10 @@ mod b07 {
     }
 }
 
-#[cfg(test)]
-mod d01 {
-    use super::*;
-    use crate::contract::{NewProvider, Protocol, TaskRoutingRule};
-    use crate::repo::test_conn;
-
-    #[test]
-    fn d01_rate_limit_fallback_resolves_only_consented_enabled_model_and_preserves_manual() {
-        let conn = test_conn();
-        let creds = crate::runtime::f06::MemCreds::default();
-        let prov = repo::provider::create(
-            &conn,
-            &NewProvider {
-                name: "RouteProv".into(),
-                protocol: Protocol::OpenAiChat,
-                base_url: "https://api.example.invalid/v1".into(),
-                preset_id: None,
-                api_key: None,
-                auth_mode: None,
-            },
-        )
-        .unwrap();
-        creds.set(&prov.id, "sk-route-test").unwrap();
-        let m_primary = repo::model::add(&conn, &prov.id, "gpt-primary", "Primary").unwrap();
-        let m_backup = repo::model::add(&conn, &prov.id, "gpt-backup", "Backup").unwrap();
-        repo::settings::set(&conn, "model.manual_id", &m_primary.id).unwrap();
-
-        // Without consent, fallback MUST NOT switch
-        let rule_no_consent = TaskRoutingRule {
-            task_kind: "writing".into(),
-            primary_id: Some(m_primary.id.clone()),
-            allowed_fallbacks: vec![m_backup.id.clone()],
-            consent: false,
-            updated_at: 1,
-        };
-        conn.execute(
-            "INSERT INTO task_routing_rules (task_kind, primary_id, allowed_fallbacks_json, consent, updated_at)
-             VALUES (?1, ?2, ?3, 0, 1)",
-            rusqlite::params![
-                rule_no_consent.task_kind,
-                rule_no_consent.primary_id,
-                serde_json::to_string(&rule_no_consent.allowed_fallbacks).unwrap(),
-            ],
-        )
-        .unwrap();
-        assert!(
-            resolve_rate_limit_fallback_target(&conn, &creds, &m_primary.id, "writing", None, false)
-                .unwrap()
-                .is_none()
-        );
-
-        // With consent, 429 switches to m_backup without modifying model.manual_id
-        conn.execute(
-            "UPDATE task_routing_rules SET consent = 1 WHERE task_kind = 'writing'",
-            [],
-        )
-        .unwrap();
-        let fallback = resolve_rate_limit_fallback_target(
-            &conn,
-            &creds,
-            &m_primary.id,
-            "writing",
-            None,
-            false,
-        )
-        .unwrap()
-        .expect("consented fallback target");
-        assert_eq!(fallback.model.id, m_backup.id);
-        assert_eq!(
-            repo::settings::get(&conn, "model.manual_id").unwrap().as_deref(),
-            Some(m_primary.id.as_str())
-        );
-    }
-
-    #[test]
-    fn q02r5_d01_fallback_requires_exact_task_kind_capability_enabled_provider_and_credentials() {
-        let conn = test_conn();
-        let creds = crate::runtime::f06::MemCreds::default();
-        let prov = repo::provider::create(
-            &conn,
-            &NewProvider {
-                name: "Main".into(),
-                protocol: Protocol::OpenAiChat,
-                base_url: "https://api.example.invalid/v1".into(),
-                preset_id: None,
-                api_key: None,
-                auth_mode: None,
-            },
-        )
-        .unwrap();
-        creds.set(&prov.id, "sk-main").unwrap();
-        let m_primary = repo::model::add(&conn, &prov.id, "gpt-primary", "Primary").unwrap();
-        let m_writing = repo::model::add(&conn, &prov.id, "gpt-writing", "Writing").unwrap();
-        let m_coding = repo::model::add(&conn, &prov.id, "gpt-coding", "Coding").unwrap();
-        // OpenAI preset embedding model: resolves to is_chat_model=Unsupported.
-        let openai = repo::provider::create(
-            &conn,
-            &NewProvider {
-                name: "OpenAI".into(),
-                protocol: Protocol::OpenAiResponses,
-                base_url: "https://api.openai.com/v1".into(),
-                preset_id: Some("openai".into()),
-                api_key: None,
-                auth_mode: None,
-            },
-        )
-        .unwrap();
-        creds.set(&openai.id, "sk-openai").unwrap();
-        let m_embed = repo::model::add(&conn, &openai.id, "text-embedding-3-large", "Embedding").unwrap();
-        // Disabled provider candidate
-        let disabled_prov = repo::provider::create(
-            &conn,
-            &NewProvider {
-                name: "Disabled".into(),
-                protocol: Protocol::OpenAiChat,
-                base_url: "https://disabled.example.invalid/v1".into(),
-                preset_id: None,
-                api_key: None,
-                auth_mode: None,
-            },
-        )
-        .unwrap();
-        creds.set(&disabled_prov.id, "sk-disabled").unwrap();
-        conn.execute("UPDATE providers SET enabled = 0 WHERE id = ?1", [&disabled_prov.id]).unwrap();
-        let m_disabled = repo::model::add(&conn, &disabled_prov.id, "gpt-disabled", "Disabled").unwrap();
-        // Enabled provider with missing credentials
-        let nocred_prov = repo::provider::create(
-            &conn,
-            &NewProvider {
-                name: "NoCred".into(),
-                protocol: Protocol::OpenAiChat,
-                base_url: "https://nocred.example.invalid/v1".into(),
-                preset_id: None,
-                api_key: None,
-                auth_mode: None,
-            },
-        )
-        .unwrap();
-        let m_nocred = repo::model::add(&conn, &nocred_prov.id, "gpt-nocred", "NoCred").unwrap();
-        repo::settings::set(&conn, "model.manual_id", &m_primary.id).unwrap();
-
-        // Two task kinds with same primary but different allowed fallbacks; exact kind must win.
-        conn.execute(
-            "INSERT INTO task_routing_rules (task_kind, primary_id, allowed_fallbacks_json, consent, updated_at)
-             VALUES ('writing', ?1, ?2, 1, 1), ('coding', ?1, ?3, 1, 1)",
-            rusqlite::params![
-                m_primary.id,
-                serde_json::to_string(&vec![m_writing.id.clone(), m_embed.id.clone(), m_disabled.id.clone(), m_nocred.id.clone()]).unwrap(),
-                serde_json::to_string(&vec![m_coding.id.clone()]).unwrap(),
-            ],
-        )
-        .unwrap();
-        let writing = resolve_rate_limit_fallback_target(
-            &conn,
-            &creds,
-            &m_primary.id,
-            "writing",
-            None,
-            false,
-        )
-        .unwrap()
-        .expect("writing fallback");
-        assert_eq!(writing.model.id, m_writing.id, "must pick first compatible enabled+credentialed fallback");
-
-        let coding = resolve_rate_limit_fallback_target(
-            &conn,
-            &creds,
-            &m_primary.id,
-            "coding",
-            None,
-            false,
-        )
-        .unwrap()
-        .expect("coding fallback");
-        assert_eq!(coding.model.id, m_coding.id, "must select exact task_kind rule, not first primary_id match");
-
-        // Unknown task kind must not reuse any primary matching rule.
-        assert!(resolve_rate_limit_fallback_target(&conn, &creds, &m_primary.id, "analysis", None, false)
-            .unwrap()
-            .is_none());
-
-        // Only incompatible/disabled/missing-credential candidates -> no fallback.
-        conn.execute(
-            "UPDATE task_routing_rules SET allowed_fallbacks_json = ?1 WHERE task_kind = 'writing'",
-            [serde_json::to_string(&vec![m_embed.id.clone()]).unwrap()],
-        )
-        .unwrap();
-        assert!(resolve_rate_limit_fallback_target(&conn, &creds, &m_primary.id, "writing", None, false)
-            .unwrap()
-            .is_none(), "embedding model must be rejected as incompatible");
-        conn.execute(
-            "UPDATE task_routing_rules SET allowed_fallbacks_json = ?1 WHERE task_kind = 'writing'",
-            [serde_json::to_string(&vec![m_disabled.id.clone()]).unwrap()],
-        )
-        .unwrap();
-        assert!(resolve_rate_limit_fallback_target(&conn, &creds, &m_primary.id, "writing", None, false)
-            .unwrap()
-            .is_none(), "disabled provider must be rejected");
-        conn.execute(
-            "UPDATE task_routing_rules SET allowed_fallbacks_json = ?1 WHERE task_kind = 'writing'",
-            [serde_json::to_string(&vec![m_nocred.id.clone()]).unwrap()],
-        )
-        .unwrap();
-        assert!(resolve_rate_limit_fallback_target(&conn, &creds, &m_primary.id, "writing", None, false)
-            .unwrap()
-            .is_none(), "missing credentials must be rejected");
-
-        // Rule with primary_id NULL consent must never hijack.
-        conn.execute(
-            "INSERT INTO task_routing_rules (task_kind, primary_id, allowed_fallbacks_json, consent, updated_at)
-             VALUES ('analysis', NULL, ?1, 1, 1)",
-            [serde_json::to_string(&vec![m_writing.id.clone()]).unwrap()],
-        )
-        .unwrap();
-        assert!(resolve_rate_limit_fallback_target(&conn, &creds, &m_primary.id, "analysis", None, false)
-            .unwrap()
-            .is_none());
-
-        // Global manual model selection is untouched.
-        assert_eq!(
-            repo::settings::get(&conn, "model.manual_id").unwrap().as_deref(),
-            Some(m_primary.id.as_str())
-        );
-    }
-
     #[test]
     fn b02_and_b06_runtime_begin_send_filters_branches_excludes_items_injects_summary_and_blocks_overbudget_pins() {
+        use crate::contract::{NewProvider, Protocol};
+        use crate::repo::test_conn;
         let conn = test_conn();
         let creds = crate::runtime::f06::MemCreds::default();
         let prov = repo::provider::create(
@@ -16973,7 +16528,6 @@ mod d01 {
         );
         assert!(blocked.is_err(), "B06: 固定项单独超预算时必须阻止发送");
     }
-}
 
 #[cfg(test)]
 mod d02 {

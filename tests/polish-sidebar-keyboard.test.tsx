@@ -35,8 +35,6 @@ beforeEach(() => {
     projects: [],
   })
   spies.push(
-    spyOn(api, 'smartFilterList').mockResolvedValue([]),
-    spyOn(api, 'messageListFavorites').mockResolvedValue([]),
     spyOn(api, 'conversationListTrash').mockResolvedValue([]),
   )
 })

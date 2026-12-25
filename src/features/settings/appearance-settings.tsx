@@ -1,12 +1,9 @@
-import { useEffect, useState } from 'react'
 import { ArrowCounterClockwiseIcon, MonitorIcon, MoonIcon, SunIcon } from '@/components/icons/muse'
-import { buttonClass, inputClass } from '@/components/ui/button'
+import { buttonClass } from '@/components/ui/button'
 import { PreferenceRow } from '@/components/ui/preference-row'
 import { SegmentedControl, type SegmentedOption } from '@/components/ui/segmented-control'
 import { Select, type SelectOption } from '@/components/ui/select'
 import { iconSize } from '@/components/ui/size'
-import { api } from '@/lib/backend'
-import type { GlobalShortcutConfig } from '@/lib/contract'
 import {
   DEFAULT_APPEARANCE,
   resetAppearance,
@@ -77,48 +74,6 @@ const READING_WIDTH_OPTIONS: readonly SelectOption<ReadingWidthPreset>[] = [
 
 export function AppearanceSettings() {
   const appearance = useAppearance()
-  const [globalShortcut, setGlobalShortcut] = useState<GlobalShortcutConfig>({
-    enabled: false,
-    chord: 'Ctrl+Alt+M',
-    registered: false,
-    lastError: null,
-  })
-  const [chordDraft, setChordDraft] = useState('Ctrl+Alt+M')
-  const [shortcutBusy, setShortcutBusy] = useState(false)
-  const [shortcutNotice, setShortcutNotice] = useState<string | null>(null)
-  const [shortcutError, setShortcutError] = useState<string | null>(null)
-
-  useEffect(() => {
-    void api.windowGlobalShortcutGet().then((cfg) => {
-      setGlobalShortcut(cfg)
-      setChordDraft(cfg.chord)
-      setShortcutError(cfg.lastError ?? null)
-    }).catch(() => {})
-  }, [])
-
-  const applyGlobalShortcut = async (nextEnabled: boolean, nextChord: string) => {
-    setShortcutBusy(true)
-    setShortcutError(null)
-    setShortcutNotice(null)
-    try {
-      const updated = await api.windowGlobalShortcutSet(nextEnabled, nextChord)
-      setGlobalShortcut(updated)
-      setChordDraft(updated.chord)
-      setShortcutNotice(
-        updated.enabled
-          ? `已注册系统全局唤起快捷键 ${updated.chord}`
-          : '已停用并注销系统全局唤起快捷键',
-      )
-    } catch (err) {
-      const msg = err && typeof err === 'object' && 'message' in err
-        ? String((err as { message: unknown }).message)
-        : '全局快捷键设置失败'
-      setShortcutError(msg)
-      setGlobalShortcut((prev) => ({ ...prev, enabled: false, registered: false, lastError: msg }))
-    } finally {
-      setShortcutBusy(false)
-    }
-  }
 
   const isDefault =
     appearance.theme === DEFAULT_APPEARANCE.theme &&
@@ -225,86 +180,6 @@ export function AppearanceSettings() {
             className="w-48"
           />
         </PreferenceRow>
-      </section>
-
-      {/* Window management & opt-in OS global summon hotkey (A12) */}
-      <section aria-label="窗口与快捷唤起" className="settings-card">
-        <PreferenceRow title="系统级快捷唤起">
-          <label
-            title="主动启用后在任意应用按下组合键唤起同一 MuseCanvas 实例；冲突安全报错，关闭即注销。"
-            className="inline-flex cursor-pointer items-center gap-2 text-xs text-foreground"
-          >
-            <input
-              type="checkbox"
-              aria-label="启用系统级快捷唤起"
-              disabled={shortcutBusy}
-              checked={globalShortcut.enabled}
-              onChange={(e) => void applyGlobalShortcut(e.target.checked, chordDraft)}
-            />
-            <span>{globalShortcut.registered ? '已注册' : '未启用'}</span>
-          </label>
-        </PreferenceRow>
-
-        <PreferenceRow title="唤起组合键">
-          <div className="flex items-center gap-2">
-            <input
-              type="text"
-              aria-label="全局唤起组合键"
-              value={chordDraft}
-              onChange={(e) => setChordDraft(e.target.value)}
-              placeholder="Ctrl+Alt+M"
-              className={`${inputClass} h-8 w-36 font-mono text-xs`}
-            />
-            <button
-              type="button"
-              disabled={shortcutBusy}
-              onClick={() => void applyGlobalShortcut(globalShortcut.enabled, chordDraft)}
-              className={buttonClass('tonal', 'sm')}
-            >
-              应用
-            </button>
-          </div>
-        </PreferenceRow>
-
-        <PreferenceRow title="多屏与主窗口控制">
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => void api.windowSummonMain().then(() => setShortcutNotice('已唤起并聚焦主窗口')).catch(() => {})}
-              className={buttonClass('tonal', 'sm')}
-            >
-              唤起主窗口
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                void api
-                  .windowReclaimBounds('main', {
-                    x: Math.round(window.screenX || 0),
-                    y: Math.round(window.screenY || 0),
-                    width: Math.round(window.outerWidth || 1280),
-                    height: Math.round(window.outerHeight || 820),
-                  })
-                  .then(() => setShortcutNotice('已校验并找回窗口可见边界'))
-                  .catch(() => {})
-              }
-              className={buttonClass('tonal', 'sm')}
-            >
-              找回窗口位置
-            </button>
-          </div>
-        </PreferenceRow>
-
-        {shortcutError && (
-          <div role="alert" className="mx-4 mb-3 rounded-control bg-danger-soft px-3 py-2 text-xs text-danger">
-            {shortcutError}
-          </div>
-        )}
-        {shortcutNotice && !shortcutError && (
-          <div role="status" className="mx-4 mb-3 rounded-control bg-tonal px-3 py-2 text-xs text-muted-foreground">
-            {shortcutNotice}
-          </div>
-        )}
       </section>
 
       <div className="flex justify-end border-t border-border pt-4">

@@ -7,7 +7,6 @@ import type {
   CapabilitySource,
   CapabilityState,
   FeatureState,
-  FetchCostTier,
   FetchOverview,
   FetchProviderInfo,
   McpServerInfo,
@@ -95,39 +94,10 @@ export function deriveSearchProviderStatus(sp: SearchProviderInfo): DerivedStatu
   }
 }
 
-export function fetchCostTierLabel(tier: FetchCostTier): string {
-  switch (tier) {
-    case 'freeLocal':
-      return '免费 · 本地'
-    case 'freeRemote':
-      return '免费 · 云端限额'
-    case 'reusedQuota':
-      return '复用额度'
-    case 'paidApi':
-      return '独立付费'
-  }
-}
-
-export function fetchCostTierVariant(tier: FetchCostTier): 'success' | 'info' | 'warning' | 'neutral' {
-  switch (tier) {
-    case 'freeLocal':
-      return 'success'
-    case 'freeRemote':
-      return 'info'
-    case 'reusedQuota':
-      return 'warning'
-    case 'paidApi':
-      return 'neutral'
-  }
-}
-
 export function deriveWebFetchOverviewStatus(overview: FetchOverview | null): DerivedStatus {
   if (!overview) return { text: '本地优先', tone: 'neutral' }
   const enabledSteps = overview.config.steps.filter((s) => s.enabled)
   if (enabledSteps.length === 0) return { text: '已全部停用', tone: 'warning' }
-  if (overview.config.paidFallbackPolicy === 'localOnly') {
-    return { text: '仅免费本地', tone: 'neutral' }
-  }
   const hasRemote = enabledSteps.some(
     (s) => s.target.kind !== 'localHttp' && s.target.kind !== 'localBrowser',
   )

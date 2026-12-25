@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowDownIcon,
-  ArrowsDownUpIcon,
   ArrowUpIcon,
   CircleNotchIcon,
   TrashIcon,
@@ -18,9 +17,7 @@ import { Switch } from '@/components/ui/switch'
 import { api } from '@/lib/backend'
 import { cn } from '@/lib/cn'
 import type {
-  FetchCostTier,
   FetchOverview,
-  FetchPaidFallbackPolicy,
   FetchPipelineStep,
   FetchProviderInfo,
   FetchProviderKind,
@@ -29,11 +26,7 @@ import type {
 } from '@/lib/contract'
 import { toAppError } from '@/state/store'
 import { SettingsDrillRow } from './settings-drill-row'
-import {
-  deriveFetchProviderStatus,
-  fetchCostTierLabel,
-  fetchCostTierVariant,
-} from './settings-status'
+import { deriveFetchProviderStatus } from './settings-status'
 
 export interface FetchKindMeta {
   label: string
@@ -162,13 +155,6 @@ const FETCH_KIND_OPTIONS: { value: FetchProviderKind; label: string }[] = [
   { value: 'crawl4ai', label: '自托管 · Crawl4AI' },
 ]
 
-const COST_TIER_ORDER: Record<FetchCostTier, number> = {
-  freeLocal: 0,
-  freeRemote: 1,
-  reusedQuota: 2,
-  paidApi: 3,
-}
-
 function isLocalUrl(raw: string): boolean {
   return /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\]|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|[^./]+(?::\d+)?(?:\/|$))/i.test(
     raw.trim(),
@@ -193,7 +179,6 @@ export function sameFetchStepTarget(a: FetchStepTarget, b: FetchStepTarget): boo
 export interface ResolvedStepMeta {
   title: string
   sourceLabel: string
-  costTier: FetchCostTier
   warning: string | null
   removable: boolean
 }
@@ -204,7 +189,6 @@ export function resolveFetchStepMeta(step: FetchPipelineStep, overview: FetchOve
       return {
         title: '本地静态抓取',
         sourceLabel: '本地',
-        costTier: 'freeLocal',
         warning: null,
         removable: false,
       }
@@ -212,7 +196,6 @@ export function resolveFetchStepMeta(step: FetchPipelineStep, overview: FetchOve
       return {
         title: '本地内部浏览器',
         sourceLabel: '本地',
-        costTier: 'freeLocal',
         warning: null,
         removable: false,
       }
@@ -222,7 +205,6 @@ export function resolveFetchStepMeta(step: FetchPipelineStep, overview: FetchOve
       return {
         title: cand ? `${cand.sourceName} · ${FETCH_KIND_META[target.adapterKind].label}` : FETCH_KIND_META[target.adapterKind].label,
         sourceLabel: '模型复用',
-        costTier: 'reusedQuota',
         warning: cand ? cand.unavailableReason : '原模型厂商已删除',
         removable: true,
       }
@@ -233,7 +215,6 @@ export function resolveFetchStepMeta(step: FetchPipelineStep, overview: FetchOve
       return {
         title: cand ? `${cand.sourceName} · ${FETCH_KIND_META[target.adapterKind].label}` : FETCH_KIND_META[target.adapterKind].label,
         sourceLabel: '搜索 · 抓取共享',
-        costTier: 'reusedQuota',
         warning: cand ? cand.unavailableReason : '原提供商已删除',
         removable: true,
       }
@@ -245,7 +226,6 @@ export function resolveFetchStepMeta(step: FetchPipelineStep, overview: FetchOve
         return {
           title: '已删除的提供商',
           sourceLabel: '独立抓取',
-          costTier: 'paidApi',
           warning: '该服务已删除',
           removable: true,
         }
@@ -253,7 +233,6 @@ export function resolveFetchStepMeta(step: FetchPipelineStep, overview: FetchOve
       return {
         title: fp.name,
         sourceLabel: '独立抓取',
-        costTier: fp.costTier,
         warning: !fp.hasKey && !fp.authOptional ? '缺少密钥' : null,
         removable: true,
       }
@@ -273,13 +252,12 @@ export function WebFetchOverviewPage({
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  const commitPipeline = async (nextSteps: FetchPipelineStep[], nextPolicy?: FetchPaidFallbackPolicy) => {
+  const commitPipeline = async (nextSteps: FetchPipelineStep[]) => {
     if (!overview || saving) return
     setSaving(true)
     setError(null)
     try {
       const updated = await api.fetchPipelineUpdate({
-        paidFallbackPolicy: nextPolicy ?? overview.config.paidFallbackPolicy,
         steps: nextSteps,
       })
       onOverviewChange(updated)
@@ -312,17 +290,6 @@ export function WebFetchOverviewPage({
     void commitPipeline(next)
   }
 
-  const sortStepsByCost = () => {
-    if (!overview) return
-    const indexed = overview.config.steps.map((step, idx) => ({
-      step,
-      idx,
-      rank: COST_TIER_ORDER[resolveFetchStepMeta(step, overview).costTier],
-    }))
-    indexed.sort((a, b) => a.rank - b.rank || a.idx - b.idx)
-    void commitPipeline(indexed.map((x) => x.step))
-  }
-
   if (!overview) {
     return (
       <div className="flex flex-1 items-center justify-center py-8 text-sm text-muted-foreground">
@@ -333,26 +300,7 @@ export function WebFetchOverviewPage({
 
   return (
     <div className="flex flex-1 flex-col gap-5">
-      <section aria-label="抓取策略" className="settings-card flex flex-col">
-        <PreferenceRow title="付费与云端回退策略">
-          <Select
-            id="fetch-paid-policy"
-            aria-label="付费与云端回退策略"
-            value={overview.config.paidFallbackPolicy}
-            options={[
-              { value: 'askBeforePaid', label: '付费/云端前询问确认' },
-              { value: 'autoFallback', label: '按顺序自动回退' },
-              { value: 'localOnly', label: '仅使用免费本地' },
-            ]}
-            onChange={(next) =>
-              void commitPipeline(overview.config.steps, next as FetchPaidFallbackPolicy)
-            }
-            variant="field"
-            menuWidth="auto"
-            align="end"
-            className="w-56"
-          />
-        </PreferenceRow>
+      <section aria-label="抓取服务" className="settings-card flex flex-col">
         <SettingsDrillRow
           data-focus-key="web-fetch:providers"
           title="管理提供商配置"
@@ -370,28 +318,17 @@ export function WebFetchOverviewPage({
       <section aria-label="自定义抓取顺序" className="flex flex-col gap-3 border-t border-border pt-4">
         <div className="flex items-center justify-between gap-2">
           <h2 className="text-sm font-medium text-foreground">自定义抓取顺序</h2>
-          <button
-            type="button"
-            disabled={saving || overview.config.steps.length < 2}
-            onClick={sortStepsByCost}
-            className={buttonClass('tonal', 'sm')}
-          >
-            <ArrowsDownUpIcon className={iconSize.xs} aria-hidden="true" />
-            按费用排序
-          </button>
         </div>
 
         <div className="flex flex-col divide-y divide-border rounded-control border border-border bg-surface/50">
           {overview.config.steps.map((step, index) => {
             const meta = resolveFetchStepMeta(step, overview)
-            const blockedByLocalOnly =
-              overview.config.paidFallbackPolicy === 'localOnly' && meta.costTier !== 'freeLocal'
             return (
               <div
                 key={step.id}
                 className={cn(
                   'flex items-center justify-between gap-3 px-3.5 py-2.5',
-                  (!step.enabled || blockedByLocalOnly) && 'opacity-65',
+                  !step.enabled && 'opacity-65',
                 )}
               >
                 <div className="flex min-w-0 flex-1 items-center gap-2.5">
@@ -403,11 +340,7 @@ export function WebFetchOverviewPage({
                       {meta.title}
                     </span>
                     <Badge variant="neutral">{meta.sourceLabel}</Badge>
-                    <Badge variant={fetchCostTierVariant(meta.costTier)}>
-                      {fetchCostTierLabel(meta.costTier)}
-                    </Badge>
                     {meta.warning && <Badge variant="warning">{meta.warning}</Badge>}
-                    {!meta.warning && blockedByLocalOnly && <Badge variant="neutral">已暂停</Badge>}
                   </div>
                 </div>
 
@@ -814,9 +747,6 @@ export function WebFetchDetailPage({
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-4">
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-sm font-medium text-foreground">{meta.label}</span>
-          <Badge variant={fetchCostTierVariant(provider.costTier)}>
-            {fetchCostTierLabel(provider.costTier)}
-          </Badge>
           <Badge
             variant={
               st.tone === 'success'
@@ -964,7 +894,7 @@ export function WebFetchDetailPage({
         title="测试网页抓取连接？"
         description={
           testPreview
-            ? `将向「${testPreview.providerName}」（${testPreview.endpoint}）发送 1 次 ${testPreview.testUrl} 抓取测试。\n${testPreview.potentialCostNote}`
+            ? `将向「${testPreview.providerName}」（${testPreview.endpoint}）发送 1 次 ${testPreview.testUrl} 抓取测试。`
             : ''
         }
         confirmLabel="发送测试"

@@ -13,9 +13,13 @@ import {
   ChatTextIcon,
   CheckIcon,
   CircleNotchIcon,
+  ColumnsIcon,
   CopyIcon,
+  DetectiveIcon,
   FileTextIcon,
+  GaugeIcon,
   GearSixIcon,
+  GitBranchIcon,
   GlobeIcon,
   LinkSimpleIcon,
   ListBulletsIcon,
@@ -24,9 +28,11 @@ import {
   PaperclipIcon,
   PencilSimpleIcon,
   PlugIcon,
+  PlusIcon,
   ShieldCheckIcon,
   ShieldSlashIcon,
   SquaresFourIcon,
+  StarIcon,
   StopIcon,
   TelescopeIcon,
   TerminalWindowIcon,
@@ -39,15 +45,16 @@ import { ArtifactTypeGlyph } from '@/features/artifact/icon-map'
 import { buttonClass, inputClass } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { ErrorBoundary } from '@/components/ui/error-boundary'
-import { AnimatedDisclosure, AnimatedPopoverMenu } from '@/components/ui/motion-primitives'
+import { AnimatedDisclosure, AnimatedModalShell, AnimatedPopoverMenu } from '@/components/ui/motion-primitives'
 import { prefersReducedMotion } from '@/components/ui/overlay-portal'
+import { SegmentedControl } from '@/components/ui/segmented-control'
 import { Select } from '@/components/ui/select'
 import { FLOATING_MENU_PANEL, MENU_OPTION_BASE } from '@/components/ui/selection-classes'
 import { controlSquare, iconSize } from '@/components/ui/size'
 import { api } from '@/lib/backend'
-import { notifyFavoritesChanged } from '@/features/sidebar/favorites-sync'
 import { cn } from '@/lib/cn'
 import {
+  dialogPanelVariants,
   messageEnterVariants,
   pillChipVariants,
   TRANSITION_BASE,
@@ -78,10 +85,11 @@ import type {
   WebSearchResult,
 } from '@/lib/contract'
 import {
+  ACCEPTED_INPUT_EXTENSIONS,
   AttachmentDropzone,
-  AttachmentPickerButton,
   AttachmentPreviewModal,
   StagedAttachmentStrip,
+  validateAttachmentBatch,
   type StagedAttachment,
   type TargetModelSummary,
 } from '@/features/attachments'
@@ -90,7 +98,6 @@ import { EvidencePanel } from '@/features/sources/evidence'
 import { ContextControlPanel } from './context'
 import { ParallelComparePanel } from './compare'
 import { TaskEditor } from './task-editor'
-import { classifyChatTaskKind } from './task-kind'
 import {
   buildScreenCaptureRegion,
   createEmptyCaptureOverlayState,
@@ -252,6 +259,8 @@ export interface ChatPaneProps {
   onClearHighlightMessage?: () => void
   onOpenSources?: (sources: SourceBindingView[], selectedLabel?: string | null) => void
   focusRequestSeq?: number
+  ephemeralToggleSeq?: number
+  onEphemeralModeChange?: (enabled: boolean) => void
 }
 
 export function ChatPane({
@@ -261,6 +270,8 @@ export function ChatPane({
   onClearHighlightMessage,
   onOpenSources,
   focusRequestSeq = 0,
+  ephemeralToggleSeq = 0,
+  onEphemeralModeChange,
 }: ChatPaneProps = {}) {
   const activeId = useStore((s) => s.activeId)
   const [ephemeralMode, setEphemeralMode] = useState(false)
@@ -342,6 +353,10 @@ export function ChatPane({
   const [thinkingOptionId, setThinkingOptionId] = useState<string | null>(null)
   const [thinkingFallbackNotice, setThinkingFallbackNotice] = useState(false)
   const [toolMenuOpen, setToolMenuOpen] = useState(false)
+  const [insertMenuOpen, setInsertMenuOpen] = useState(false)
+  const [workspaceSheet, setWorkspaceSheet] = useState<null | 'mentions' | 'compare' | 'evidence'>(null)
+  const [contextModalTab, setContextModalTab] = useState<null | 'context' | 'redacted'>(null)
+  const [captureModalOpen, setCaptureModalOpen] = useState(false)
   const [sendError, setSendError] = useState<string | null>(null)
   const [searchSetupNotice, setSearchSetupNotice] = useState<string | null>(null)
   // Guards the brief window before the store's inflight entry exists (e.g. while a brand
@@ -419,9 +434,6 @@ export function ChatPane({
   const activeProject = activeConversation?.projectId
     ? projects.find((item) => item.project.id === activeConversation.projectId) ?? null
     : null
-  const [workspaceToolDrawer, setWorkspaceToolDrawer] = useState<
-    null | 'context' | 'compare' | 'evidence' | 'capture' | 'mentions' | 'redacted' | 'branch'
-  >(null)
   const [taskEditorOpen, setTaskEditorOpen] = useState(false)
   const [compareRun, setCompareRun] = useState<ParallelCompareRun | null>(null)
   const [compareSelectedModels, setCompareSelectedModels] = useState<string[]>([])
@@ -619,6 +631,30 @@ export function ChatPane({
     [activeId, teardownEphemeralSession],
   )
 
+  const lastEphemeralSeqRef = useRef(ephemeralToggleSeq)
+  useEffect(() => {
+    onEphemeralModeChange?.(ephemeralMode)
+  }, [ephemeralMode, onEphemeralModeChange])
+
+  useEffect(() => {
+    if (ephemeralToggleSeq === lastEphemeralSeqRef.current) return
+    lastEphemeralSeqRef.current = ephemeralToggleSeq
+    void handleToggleEphemeralMode(!ephemeralModeRef.current)
+  }, [ephemeralToggleSeq, handleToggleEphemeralMode])
+
+  useEffect(() => {
+    if (!workspaceSheet || contextModalTab !== null || captureModalOpen) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        setWorkspaceSheet(null)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [workspaceSheet, contextModalTab, captureModalOpen])
+
   useEffect(() => {
     if (!ephemeralMode) return
     const home = ephemeralHomeRef.current
@@ -660,9 +696,8 @@ export function ChatPane({
     }
     await api.messageSetFavorite(messageId, nextFav)
     setFavoriteMessageIds((prev) => ({ ...prev, [messageId]: nextFav }))
-    notifyFavoritesChanged({ conversationId: activeId, messageId, favorite: nextFav })
     setWorkspaceToolNotice(nextFav ? '已收藏该消息' : '已取消消息收藏')
-  }, [activeId, ephemeralMode])
+  }, [ephemeralMode])
 
   const handleSelectMessageVariant = useCallback(
     async (parentMessageId: string, variantId: string) => {
@@ -947,6 +982,10 @@ export function ChatPane({
   // Dismiss transient popovers, preview, and inline-edit state when switching conversations.
   useEffect(() => {
     setToolMenuOpen(false)
+    setInsertMenuOpen(false)
+    setWorkspaceSheet(null)
+    setContextModalTab(null)
+    setCaptureModalOpen(false)
     setSendError(null)
     setSearchSetupNotice(null)
     setPreviewLocalId(null)
@@ -958,7 +997,7 @@ export function ChatPane({
     setEditingSubmitting(false)
     setRollingBackId(null)
     setPendingConfirm(null)
-  }, [draftKey])
+  }, [activeId])
 
   // Exit idle inline editing or confirmation modals if streaming starts in this conversation.
   useEffect(() => {
@@ -1783,7 +1822,6 @@ export function ChatPane({
           toolApprovalPolicy,
           webSearchEnabled,
           null,
-          classifyChatTaskKind(text),
         )
         if (!isCurrentEphemeralSend()) return
         setEphemeralRequestId(res.requestId)
@@ -2232,6 +2270,14 @@ export function ChatPane({
                 {messages.map((m, i) => {
                   const isRowEditing = m.role === 'user' && editingMessageId === m.id
                   const rowModelName = m.modelId ? (modelNameById.get(m.modelId) ?? m.modelId) : null
+                  const rowFav = favoriteMessageIds[m.id] ?? Boolean(m.favorite)
+                  const variantParentId = m.parentMessageId ?? m.id
+                  const rowVariants =
+                    m.role === 'assistant' && m.parentMessageId
+                      ? messages.filter(
+                          (item) => item.variantId && item.parentMessageId === m.parentMessageId,
+                        )
+                      : []
                   return (
                     <MessageItem
                       key={getStableMessageKey(m.id)}
@@ -2272,6 +2318,40 @@ export function ChatPane({
                       onOpenWorkspace={onOpenWorkspace}
                       onOpenSources={onOpenSources}
                       onRetry={handleRetryMessage}
+                      isFavorite={rowFav}
+                      onToggleFavorite={(msg, nextFav) => void handleToggleMessageFavorite(msg.id, nextFav)}
+                      onOpenEvidence={
+                        m.role === 'assistant'
+                          ? () => setWorkspaceSheet((cur) => (cur === 'evidence' ? null : 'evidence'))
+                          : undefined
+                      }
+                      branchModels={availableModelList}
+                      branchModelId={branchModelId || modelId || ''}
+                      onBranchModelChange={setBranchModelId}
+                      branchBusy={branchRequestId !== null}
+                      onBranchRetry={
+                        m.role === 'assistant'
+                          ? (targetId, nextModel) => {
+                              const fallbackTarget =
+                                messages[i - 1]?.role === 'user' ? messages[i - 1].id : targetId
+                              void handleBranchRetryWithModel(
+                                m.parentMessageId ? variantParentId : fallbackTarget,
+                                nextModel,
+                              )
+                            }
+                          : undefined
+                      }
+                      onCancelBranch={
+                        branchRequestId
+                          ? () => {
+                              void api.chatCancel(branchRequestId).catch(() => {})
+                            }
+                          : undefined
+                      }
+                      variantSiblings={rowVariants}
+                      onSelectVariant={(parentId, variantId) =>
+                        void handleSelectMessageVariant(parentId, variantId)
+                      }
                     />
                   )
                 })}
@@ -2566,9 +2646,203 @@ export function ChatPane({
         </div>
       )}
 
+      {workspaceToolNotice && contextModalTab === null && (
+        <div
+          role="status"
+          className="mx-auto mb-1 flex w-full max-w-reading items-center justify-between gap-2 px-6 text-xs text-muted-foreground"
+        >
+          <span className="min-w-0 flex-1 truncate rounded-control bg-tonal px-3 py-1.5 text-foreground">
+            {workspaceToolNotice}
+          </span>
+          <button
+            type="button"
+            onClick={() => setWorkspaceToolNotice(null)}
+            className="shrink-0 underline hover:text-foreground"
+          >
+            关闭
+          </button>
+        </div>
+      )}
+
+      {workspaceSheet && (
+        <div
+          aria-label="创作工作区浮层"
+          className="mx-auto mb-1.5 flex w-full max-w-reading shrink-0 flex-col gap-2 px-6"
+        >
+          {workspaceSheet === 'compare' && (
+            <div className="flex flex-col gap-2 rounded-card border border-border bg-surface p-3 text-xs shadow-floating">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium text-foreground">多模型并行比较</span>
+                <div className="flex items-center gap-2">
+                  <label className="text-muted-foreground">
+                    预算 Tokens
+                    <input
+                      type="number"
+                      min={1000}
+                      step={500}
+                      value={compareBudget}
+                      onChange={(e) => setCompareBudget(Number(e.target.value) || 4000)}
+                      className="ml-1.5 w-24 rounded-control border border-border bg-tonal/50 px-2 py-0.5 text-foreground"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => void handleStartParallelCompare()}
+                    className={buttonClass('primary', 'sm')}
+                  >
+                    发起并行比较
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="关闭浮层"
+                    onClick={() => setWorkspaceSheet(null)}
+                    className={buttonClass('ghost', 'sm')}
+                  >
+                    <XIcon className={iconSize.xs} aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+              {availableModelList.length > 0 && (
+                <div className="flex flex-wrap gap-1">
+                  {availableModelList.slice(0, 6).map((m) => {
+                    const picked = compareSelectedModels.includes(m.id)
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() =>
+                          setCompareSelectedModels((prev) =>
+                            picked ? prev.filter((id) => id !== m.id) : [...prev, m.id],
+                          )
+                        }
+                        className={buttonClass(picked ? 'primary' : 'ghost', 'sm')}
+                      >
+                        {m.name}
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
+              {compareRun && (
+                <ParallelComparePanel
+                  run={compareRun}
+                  projectId={activeConversation?.projectId ?? null}
+                  onUpdate={setCompareRun}
+                />
+              )}
+            </div>
+          )}
+          {workspaceSheet === 'evidence' && (
+            <div className="flex flex-col gap-2 rounded-card border border-border bg-surface p-3 text-xs shadow-floating">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-foreground">来源证据与核查</span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleRunEvidenceVerify()}
+                    className={buttonClass('tonal', 'sm')}
+                  >
+                    核查当前回答依据
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="关闭浮层"
+                    onClick={() => setWorkspaceSheet(null)}
+                    className={buttonClass('ghost', 'sm')}
+                  >
+                    <XIcon className={iconSize.xs} aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+              <EvidencePanel
+                checks={evidenceChecks}
+                scope={{
+                  conversationId: activeId,
+                  projectId: activeConversation?.projectId ?? null,
+                }}
+                refreshPreview={refreshPreview}
+                onRefreshUpdated={setRefreshPreview}
+                onJumpToSnapshot={(snapshotId, start, end) => {
+                  const latestAssistant = [...messages].reverse().find((m) => m.role === 'assistant')
+                  if (latestAssistant) {
+                    void api
+                      .sourcesForMessage(latestAssistant.id)
+                      .then((views) => {
+                        const hit = views.filter((v) => v.snapshot.id === snapshotId)
+                        if (hit.length > 0) onOpenSources?.(hit, hit[0].localLabel)
+                      })
+                      .catch(() => {})
+                    setWorkspaceToolNotice(
+                      `已定位来源快照 ${snapshotId.slice(0, 8)}${
+                        start != null ? `（字符 ${start}-${end ?? start}）` : ''
+                      }`,
+                    )
+                  }
+                }}
+              />
+            </div>
+          )}
+          {workspaceSheet === 'mentions' && (
+            <div className="flex flex-col gap-2 rounded-card border border-border bg-surface p-3 text-xs shadow-floating">
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={mentionQuery}
+                  onChange={(e) => setMentionQuery(e.target.value)}
+                  placeholder="输入关键词检索作品/文件/会话/项目/消息/来源/记忆…"
+                  className="min-w-0 flex-1 rounded-control border border-border bg-tonal/50 px-2.5 py-1 text-foreground"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleSearchMentions(mentionQuery)}
+                  className={buttonClass('primary', 'sm')}
+                >
+                  检索 @ 引用
+                </button>
+                <button
+                  type="button"
+                  aria-label="关闭浮层"
+                  onClick={() => setWorkspaceSheet(null)}
+                  className={buttonClass('ghost', 'sm')}
+                >
+                  <XIcon className={iconSize.xs} aria-hidden="true" />
+                </button>
+              </div>
+              {mentionResults.length > 0 && (
+                <ul className="m-0 flex list-none flex-col gap-1 p-0">
+                  {mentionResults.map((cand) => {
+                    const label = cand.label ?? cand.id
+                    const blocked = cand.valid === false
+                    return (
+                      <li key={`${cand.kind}-${cand.id}`} className="flex items-center justify-between gap-2 rounded-sm bg-tonal/50 px-2 py-1">
+                        <span className="truncate text-foreground">
+                          [{cand.kind}] {label} ({cand.id.slice(0, 8)})
+                        </span>
+                        <button
+                          type="button"
+                          disabled={blocked}
+                          onClick={() => void handleVerifyAndInsertMention(cand)}
+                          className={buttonClass('tonal', 'sm')}
+                        >
+                          {blocked ? (cand.error ?? '不可用') : '校验并插入'}
+                        </button>
+                      </li>
+                    )
+                  })}
+                </ul>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
       <Composer
         draft={draft.text}
-        onDraftChange={(text) => updateDraftText(draftKey, text)}
+        onDraftChange={(text) => {
+          const addedAt = !ephemeralMode && text.length === draft.text.length + 1 && text.endsWith('@')
+          updateDraftText(draftKey, text)
+          if (addedAt) setWorkspaceSheet('mentions')
+        }}
         disabled={!modelId}
         streaming={streaming}
         sending={submitting}
@@ -2600,17 +2874,25 @@ export function ChatPane({
         tpsMetric={streaming ? composerTps : null}
         picker={groups.length > 0 ? (
           <div className="flex min-w-0 flex-1 items-center gap-1">
-            <AttachmentPickerButton
-              size="composer"
-              className="-ml-1.5"
-              disabled={!modelId || streaming || ephemeralMode}
+            <ComposerInsertMenu
+              open={insertMenuOpen}
+              onOpenChange={setInsertMenuOpen}
+              fileDisabled={!modelId || streaming || ephemeralMode}
               onFilesSelected={(files) => void handleFilesSelected(files)}
+              onFilesRejected={(rejected, batchError) => {
+                if (batchError) setAttachmentNotice(batchError)
+                else if (rejected.length > 0) setAttachmentNotice(rejected.map((r) => `${r.name}：${r.reason}`).join('；'))
+              }}
+              onOpenCapture={() => setCaptureModalOpen(true)}
+              onOpenMentions={() => setWorkspaceSheet((cur) => (cur === 'mentions' ? null : 'mentions'))}
             />
             <ComposerToolMenu
               open={toolMenuOpen}
               onOpenChange={setToolMenuOpen}
               toolAvailability={toolAvailability}
               onStartResearch={() => void handleStartResearch()}
+              onOpenCompare={() => setWorkspaceSheet((cur) => (cur === 'compare' ? null : 'compare'))}
+              onOpenEvidence={() => setWorkspaceSheet((cur) => (cur === 'evidence' ? null : 'evidence'))}
             />
             <div className="composer-model-slot">
               <ModelPicker groups={groups} value={modelId} onChange={selectModel} />
@@ -2642,143 +2924,150 @@ export function ChatPane({
             添加模型
           </button>
         ) : <span />}
+        rightExtra={
+          <button
+            type="button"
+            onClick={() => setContextModalTab(ephemeralMode ? 'redacted' : 'context')}
+            aria-label={ephemeralMode ? '上下文与临时脱敏预览' : '上下文与脱敏预览'}
+            title={ephemeralMode ? '临时会话进行中 · 查看上下文与脱敏预览' : '上下文管理与脱敏预览'}
+            className={cn(
+              'composer-compact-pill inline-flex h-(--control-composer) shrink-0 items-center gap-1 rounded-popover px-2 text-xs whitespace-nowrap transition-colors motion-press',
+              ephemeralMode
+                ? 'bg-warning-soft/80 text-warning hover:bg-warning-soft'
+                : 'composer-ghost-control text-muted-foreground hover:text-foreground',
+            )}
+          >
+            {ephemeralMode ? (
+              <DetectiveIcon className={cn(iconSize.xs, 'shrink-0')} aria-hidden="true" />
+            ) : (
+              <GaugeIcon className={cn(iconSize.xs, 'shrink-0')} aria-hidden="true" />
+            )}
+            <span className="select-trigger-label">{ephemeralMode ? '临时·脱敏' : '上下文'}</span>
+          </button>
+        }
         focusKey={`${activeId ?? ''}:${composerFocusSeq}:${focusRequestSeq}`}
       />
-      {workspaceToolDrawer && (
-        <div
-          aria-label="创作工作区抽屉"
-          className="mx-auto mb-2 flex w-full max-w-reading shrink-0 flex-col gap-2 px-6"
+
+      <AnimatedModalShell
+        open={contextModalTab !== null}
+        onBackdropClick={() => setContextModalTab(null)}
+      >
+        <motion.div
+          role="dialog"
+          aria-modal="true"
+          aria-label="上下文与脱敏预览"
+          variants={dialogPanelVariants}
+          className="relative flex max-h-[82vh] w-full max-w-2xl flex-col overflow-hidden rounded-panel border border-border bg-surface shadow-modal"
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              e.preventDefault()
+              e.stopPropagation()
+              setContextModalTab(null)
+            }
+          }}
         >
-          {workspaceToolNotice && (
-            <div role="status" className="rounded-control bg-tonal px-3 py-1.5 text-xs text-foreground">
-              {workspaceToolNotice}
-            </div>
-          )}
-          {workspaceToolDrawer === 'context' && activeId && (
-            <ContextControlPanel conversationId={activeId} messages={messages} />
-          )}
-          {workspaceToolDrawer === 'compare' && (
-            <div className="flex flex-col gap-2 rounded-card border border-border bg-surface p-3 text-xs">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-medium text-foreground">多模型并行比较</span>
-                <div className="flex items-center gap-2">
-                  <label className="text-muted-foreground">
-                    预算 Tokens
+          <div className="flex items-center justify-between gap-3 border-b border-border px-5 py-3.5">
+            <SegmentedControl<'context' | 'redacted'>
+              aria-label="上下文与脱敏预览页签"
+              value={contextModalTab ?? 'context'}
+              onChange={(next) => setContextModalTab(next)}
+              options={[
+                { value: 'context', label: '上下文管理' },
+                { value: 'redacted', label: '脱敏请求预览' },
+              ]}
+            />
+            <button
+              type="button"
+              aria-label="关闭上下文与脱敏预览"
+              onClick={() => setContextModalTab(null)}
+              className={cn(buttonClass('ghost', 'sm'), controlSquare.xs, 'px-0')}
+            >
+              <XIcon className={iconSize.sm} aria-hidden="true" />
+            </button>
+          </div>
+          <div className="min-h-0 flex-1 overflow-y-auto p-5 text-xs">
+            {contextModalTab === 'context' ? (
+              activeId ? (
+                <ContextControlPanel conversationId={activeId} messages={messages} embedded />
+              ) : (
+                <p className="m-0 text-muted-foreground">发送首条消息后即可管理会话上下文与压缩摘要。</p>
+              )
+            ) : (
+              <div className="flex flex-col gap-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="inline-flex items-center gap-1.5 text-foreground">
                     <input
-                      type="number"
-                      min={1000}
-                      step={500}
-                      value={compareBudget}
-                      onChange={(e) => setCompareBudget(Number(e.target.value) || 4000)}
-                      className="ml-1.5 w-24 rounded-control border border-border bg-tonal/50 px-2 py-0.5 text-foreground"
+                      type="checkbox"
+                      checked={ephemeralMode}
+                      onChange={(e) => void handleToggleEphemeralMode(e.target.checked)}
                     />
+                    临时会话模式（关闭后零落盘）
                   </label>
                   <button
                     type="button"
-                    onClick={() => void handleStartParallelCompare()}
+                    onClick={() => void handleInspectRedactedPreview(draft.text || '预览当前请求', ephemeralMode)}
                     className={buttonClass('primary', 'sm')}
                   >
-                    发起并行比较
+                    查看脱敏请求载荷
                   </button>
                 </div>
+                {workspaceToolNotice && (
+                  <div role="status" className="rounded-control bg-tonal px-2.5 py-1.5 text-foreground">
+                    {workspaceToolNotice}
+                  </div>
+                )}
+                {redactedPreviewMeta?.blockedReason && (
+                  <div role="alert" className="rounded-control bg-danger-soft px-2.5 py-1.5 text-danger">
+                    上下文预算阻断：{redactedPreviewMeta.blockedReason}
+                  </div>
+                )}
+                {redactedPreviewMeta?.trimmed && !redactedPreviewMeta.blockedReason && (
+                  <div role="status" className="rounded-control bg-tonal/60 px-2.5 py-1.5 text-muted-foreground">
+                    上下文已按预算裁剪{typeof redactedPreviewMeta.budgetTokens === 'number' ? `（预算 ${redactedPreviewMeta.budgetTokens} tokens）` : ''}。
+                  </div>
+                )}
+                {redactedPreview && (
+                  <pre className="m-0 max-h-72 overflow-auto rounded-sm border border-border bg-tonal/40 p-2.5 font-mono text-xs text-foreground">
+                    {JSON.stringify(redactedPreview, null, 2)}
+                  </pre>
+                )}
               </div>
-              {availableModelList.length > 0 && (
-                <div className="flex flex-wrap gap-1">
-                  {availableModelList.slice(0, 6).map((m) => {
-                    const picked = compareSelectedModels.includes(m.id)
-                    return (
-                      <button
-                        key={m.id}
-                        type="button"
-                        onClick={() =>
-                          setCompareSelectedModels((prev) =>
-                            picked ? prev.filter((id) => id !== m.id) : [...prev, m.id],
-                          )
-                        }
-                        className={buttonClass(picked ? 'primary' : 'ghost', 'sm')}
-                      >
-                        {m.name}
-                      </button>
-                    )
-                  })}
-                </div>
-              )}
-              {compareRun && (
-                <ParallelComparePanel
-              run={compareRun}
-              projectId={activeConversation?.projectId ?? null}
-              onUpdate={setCompareRun}
-            />
-              )}
-            </div>
-          )}
-          {workspaceToolDrawer === 'evidence' && (
-            <div className="flex flex-col gap-2">
-              <div className="flex items-center justify-between gap-2 text-xs">
-                <span className="font-medium text-foreground">来源证据与核查</span>
-                <button
-                  type="button"
-                  onClick={() => void handleRunEvidenceVerify()}
-                  className={buttonClass('tonal', 'sm')}
-                >
-                  核查当前回答依据
-                </button>
-              </div>
-              <EvidencePanel
-                checks={evidenceChecks}
-                scope={{
-                  conversationId: activeId,
-                  projectId: activeConversation?.projectId ?? null,
-                }}
-                refreshPreview={refreshPreview}
-                onRefreshUpdated={setRefreshPreview}
-                onJumpToSnapshot={(snapshotId, start, end) => {
-                  const latestAssistant = [...messages].reverse().find((m) => m.role === 'assistant')
-                  if (latestAssistant) {
-                    void api
-                      .sourcesForMessage(latestAssistant.id)
-                      .then((views) => {
-                        const hit = views.filter((v) => v.snapshot.id === snapshotId)
-                        if (hit.length > 0) onOpenSources?.(hit, hit[0].localLabel)
-                      })
-                      .catch(() => {})
-                    setWorkspaceToolNotice(
-                      `已定位来源快照 ${snapshotId.slice(0, 8)}${
-                        start != null ? `（字符 ${start}-${end ?? start}）` : ''
-                      }`,
-                    )
-                  }
-                }}
-              />
-            </div>
-          )}
-          {workspaceToolDrawer === 'capture' && (
-            <div className="flex flex-col gap-2 rounded-card border border-border bg-surface p-3 text-xs">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-medium text-foreground">主动双屏区域截图标注与打码</span>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <select
-                    aria-label="截屏显示器"
-                    value={captureMonitorId}
-                    onChange={(e) => {
-                      const next = e.target.value === 'secondary' ? 'secondary' : 'primary'
-                      setCaptureMonitorId(next)
-                      setCaptureRegionInput((prev) => ({ ...prev, x: next === 'secondary' ? 1920 : 0 }))
-                    }}
-                    className="rounded-control border border-border bg-tonal px-2 py-1 text-foreground"
-                  >
-                    <option value="primary">主显示器</option>
-                    <option value="secondary">副显示器（扩展屏）</option>
-                  </select>
-                  <button
-                    type="button"
-                    onClick={() => void handleStartScreenCapture()}
-                    className={buttonClass('primary', 'sm')}
-                  >
-                    捕获选定区域
-                  </button>
-                </div>
-              </div>
+            )}
+          </div>
+        </motion.div>
+      </AnimatedModalShell>
+
+      <AnimatedModalShell
+        open={captureModalOpen}
+        onBackdropClick={() => setCaptureModalOpen(false)}
+      >
+        <motion.div
+          role="dialog"
+          aria-modal="true"
+          aria-label="屏幕截图标注与打码"
+          variants={dialogPanelVariants}
+          className="relative flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-panel border border-border bg-surface shadow-modal"
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              e.preventDefault()
+              e.stopPropagation()
+              setCaptureModalOpen(false)
+            }
+          }}
+        >
+          <div className="flex items-center justify-between gap-2 border-b border-border px-5 py-3.5">
+            <span className="text-sm font-medium text-foreground">主动双屏区域截图标注与打码</span>
+            <button
+              type="button"
+              aria-label="关闭截图标注"
+              onClick={() => setCaptureModalOpen(false)}
+              className={cn(buttonClass('ghost', 'sm'), controlSquare.xs, 'px-0')}
+            >
+              <XIcon className={iconSize.sm} aria-hidden="true" />
+            </button>
+          </div>
+          <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-1.5 text-muted-foreground">
                 <label className="flex items-center gap-1">
                   X
@@ -2823,355 +3112,187 @@ export function ChatPane({
                   />
                 </label>
               </div>
-              {captureNotice && <p className="m-0 text-muted-foreground">{captureNotice}</p>}
-              {stagedCapture && (
-                <div className="flex flex-col gap-2 rounded-control border border-border bg-tonal/40 p-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-muted-foreground">
-                    <span>
-                      暂存截图：{stagedCapture.width}×{stagedCapture.height} · 标注 {captureOverlay.strokes.length} 笔 · 打码 {captureOverlay.redactions.length} 处
-                    </span>
-                    <div className="flex flex-wrap gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => setCaptureToolMode('redact')}
-                        className={buttonClass(captureToolMode === 'redact' ? 'primary' : 'tonal', 'sm')}
-                      >
-                        矩形打码
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setCaptureToolMode('draw')}
-                        className={buttonClass(captureToolMode === 'draw' ? 'primary' : 'tonal', 'sm')}
-                      >
-                        画笔标注
-                      </button>
-                      <button
-                        type="button"
-                        disabled={captureOverlay.history.length === 0}
-                        onClick={() => setCaptureOverlay((prev) => undoLastCaptureOverlay(prev))}
-                        className={buttonClass('ghost', 'sm')}
-                      >
-                        撤销
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (ephemeralMode) {
-                            setCaptureNotice('临时会话不支持提交截图附件（不会写入本地磁盘）')
-                            return
-                          }
-                          const flattenedPngBase64 =
-                            captureCanvasRef.current?.toDataURL('image/png').split(',')[1] ?? null
-                          void api
-                            .captureCommitAnnotated(
-                              {
-                                tempId: stagedCapture.tempId,
-                                strokes: captureOverlay.strokes,
-                                redactions: captureOverlay.redactions,
-                              },
-                              flattenedPngBase64,
-                            )
-                            .then((res) => {
-                              const attachedItem: StagedAttachment = {
-                                localId: res.attachmentId,
-                                asset: {
-                                  id: res.attachmentId,
-                                  sha256: res.sha256,
-                                  originalName: `capture-${res.width}x${res.height}.png`,
-                                  kind: 'image',
-                                  mime: 'image/png',
-                                  sizeBytes: Math.max(1, res.width * res.height),
-                                  parseStatus: 'parsed',
-                                  parseError: null,
-                                  meta: { width: res.width, height: res.height },
-                                  refCount: 1,
-                                  confirmed: true,
-                                  createdAt: Date.now(),
-                                  updatedAt: Date.now(),
-                                },
-                                fileName: `capture-${res.width}x${res.height}.png`,
-                                sizeBytes: Math.max(1, res.width * res.height),
-                                kindHint: 'image',
-                                status: 'ready',
-                                error: null,
-                                preview: null,
-                                warnings: [],
-                                selectedSlice: null,
-                                selectedForSend: true,
-                              }
-                              setStagedAssets((prev) => {
-                                const remaining: StagedAttachment[] = []
-                                for (const item of prev) if (item.localId !== res.attachmentId) remaining.push(item)
-                                return [...remaining, attachedItem]
-                              })
-                              setStagedCapture(null)
-                              setCaptureOverlay(createEmptyCaptureOverlayState())
-                              setCaptureNotice(`已打码扁平化并附加到发送队列（仅发送合成图，附件 ${res.attachmentId.slice(0, 8)}）`)
-                            })
-                            .catch((e) => setCaptureNotice(e instanceof Error ? e.message : '提交截图标注失败'))
-                        }}
-                        className={buttonClass('primary', 'sm')}
-                      >
-                        确认打码并附加
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void api.captureCancelTemp(stagedCapture.tempId).then(() => {
-                            setStagedCapture(null)
-                            setCaptureOverlay(createEmptyCaptureOverlayState())
-                            setCaptureNotice('已取消并彻底清理临时截图')
-                          })
-                        }
-                        className={buttonClass('tonal', 'sm')}
-                      >
-                        取消并清理
-                      </button>
-                    </div>
-                  </div>
-                  <canvas
-                    ref={captureCanvasRef}
-                    width={Math.min(560, Math.max(240, stagedCapture.width))}
-                    height={Math.min(320, Math.max(140, stagedCapture.height))}
-                    aria-label="截图标注与打码画布"
-                    onMouseDown={(e) => {
-                      const rect = e.currentTarget.getBoundingClientRect()
-                      const x = Math.round(((e.clientX - rect.left) / Math.max(1, rect.width)) * e.currentTarget.width)
-                      const y = Math.round(((e.clientY - rect.top) / Math.max(1, rect.height)) * e.currentTarget.height)
-                      captureDragRef.current = { active: true, startX: x, startY: y, points: [[x, y]] }
-                    }}
-                    onMouseMove={(e) => {
-                      if (!captureDragRef.current.active || captureToolMode !== 'draw') return
-                      const rect = e.currentTarget.getBoundingClientRect()
-                      const x = Math.round(((e.clientX - rect.left) / Math.max(1, rect.width)) * e.currentTarget.width)
-                      const y = Math.round(((e.clientY - rect.top) / Math.max(1, rect.height)) * e.currentTarget.height)
-                      captureDragRef.current.points.push([x, y])
-                    }}
-                    onMouseUp={(e) => {
-                      if (!captureDragRef.current.active) return
-                      const rect = e.currentTarget.getBoundingClientRect()
-                      const endX = Math.round(((e.clientX - rect.left) / Math.max(1, rect.width)) * e.currentTarget.width)
-                      const endY = Math.round(((e.clientY - rect.top) / Math.max(1, rect.height)) * e.currentTarget.height)
-                      const { startX, startY, points } = captureDragRef.current
-                      captureDragRef.current = { active: false, startX: 0, startY: 0, points: [] }
-                      if (captureToolMode === 'redact') {
-                        setCaptureOverlay((prev) =>
-                          pushCaptureRedaction(prev, {
-                            x: startX,
-                            y: startY,
-                            width: endX - startX,
-                            height: endY - startY,
-                          }),
-                        )
-                      } else {
-                        setCaptureOverlay((prev) =>
-                          pushCaptureStroke(prev, {
-                            points: [...points, [endX, endY]],
-                            color: resolveCaptureStrokeColor(),
-                            width: 3,
-                          }),
-                        )
-                      }
-                    }}
-                    className="w-full max-w-[560px] cursor-crosshair rounded-control border border-border bg-surface"
-                  />
-                </div>
-              )}
-            </div>
-          )}
-          {workspaceToolDrawer === 'mentions' && (
-            <div className="flex flex-col gap-2 rounded-card border border-border bg-surface p-3 text-xs">
-              <div className="flex items-center gap-2">
-                <input
-                  type="text"
-                  value={mentionQuery}
-                  onChange={(e) => setMentionQuery(e.target.value)}
-                  placeholder="输入关键词检索作品/文件/会话/项目/消息/来源/记忆…"
-                  className="min-w-0 flex-1 rounded-control border border-border bg-tonal/50 px-2.5 py-1 text-foreground"
-                />
+              <div className="flex flex-wrap items-center gap-1.5">
+                <select
+                  aria-label="截屏显示器"
+                  value={captureMonitorId}
+                  onChange={(e) => {
+                    const next = e.target.value === 'secondary' ? 'secondary' : 'primary'
+                    setCaptureMonitorId(next)
+                    setCaptureRegionInput((prev) => ({ ...prev, x: next === 'secondary' ? 1920 : 0 }))
+                  }}
+                  className="rounded-control border border-border bg-tonal px-2 py-1 text-foreground"
+                >
+                  <option value="primary">主显示器</option>
+                  <option value="secondary">副显示器（扩展屏）</option>
+                </select>
                 <button
                   type="button"
-                  onClick={() => void handleSearchMentions(mentionQuery)}
+                  onClick={() => void handleStartScreenCapture()}
                   className={buttonClass('primary', 'sm')}
                 >
-                  检索 @ 引用
+                  捕获选定区域
                 </button>
               </div>
-              {mentionResults.length > 0 && (
-                <ul className="m-0 flex list-none flex-col gap-1 p-0">
-                  {mentionResults.map((cand) => {
-                    const label = cand.label ?? cand.id
-                    const blocked = cand.valid === false
-                    return (
-                      <li key={`${cand.kind}-${cand.id}`} className="flex items-center justify-between gap-2 rounded-sm bg-tonal/50 px-2 py-1">
-                        <span className="truncate text-foreground">
-                          [{cand.kind}] {label} ({cand.id.slice(0, 8)})
-                        </span>
-                        <button
-                          type="button"
-                          disabled={blocked}
-                          onClick={() => void handleVerifyAndInsertMention(cand)}
-                          className={buttonClass('tonal', 'sm')}
-                        >
-                          {blocked ? (cand.error ?? '不可用') : '校验并插入'}
-                        </button>
-                      </li>
-                    )
-                  })}
-                </ul>
-              )}
             </div>
-          )}
-          {workspaceToolDrawer === 'redacted' && (
-            <div className="flex flex-col gap-2 rounded-card border border-border bg-surface p-3 text-xs">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <label className="inline-flex items-center gap-1.5 text-foreground">
-                  <input
-                    type="checkbox"
-                    checked={ephemeralMode}
-                    onChange={(e) => void handleToggleEphemeralMode(e.target.checked)}
-                  />
-                  临时会话模式（关闭后零落盘）
-                </label>
-                <button
-                  type="button"
-                  onClick={() => void handleInspectRedactedPreview(draft.text || '预览当前请求', ephemeralMode)}
-                  className={buttonClass('primary', 'sm')}
-                >
-                  查看脱敏请求载荷
-                </button>
-              </div>
-              {redactedPreviewMeta?.blockedReason && (
-                <div role="alert" className="rounded-control bg-danger-soft px-2.5 py-1.5 text-danger">
-                  上下文预算阻断：{redactedPreviewMeta.blockedReason}
-                </div>
-              )}
-              {redactedPreviewMeta?.trimmed && !redactedPreviewMeta.blockedReason && (
-                <div role="status" className="rounded-control bg-tonal/60 px-2.5 py-1.5 text-muted-foreground">
-                  上下文已按预算裁剪{typeof redactedPreviewMeta.budgetTokens === 'number' ? `（预算 ${redactedPreviewMeta.budgetTokens} tokens）` : ''}。
-                </div>
-              )}
-              {redactedPreview && (
-                <pre className="m-0 max-h-36 overflow-auto rounded-sm border border-border bg-tonal/40 p-2 font-mono text-xs text-foreground">
-                  {JSON.stringify(redactedPreview, null, 2)}
-                </pre>
-              )}
-            </div>
-          )}
-          {workspaceToolDrawer === 'branch' && (
-            <div className="flex flex-col gap-2 rounded-card border border-border bg-surface p-3 text-xs">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-medium text-foreground">分支对话与消息收藏（不改全局手选）</span>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <select
-                    aria-label="选择分支重答模型"
-                    value={branchModelId || modelId || ''}
-                    onChange={(e) => setBranchModelId(e.target.value)}
-                    className="rounded-control border border-border bg-tonal/50 px-2 py-1 text-foreground"
-                  >
-                    {availableModelList.map((m) => (
-                      <option key={m.id} value={m.id}>{m.name}</option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    disabled={messages.length === 0 || !(branchModelId || modelId) || branchRequestId !== null}
-                    onClick={() => {
-                      const lastUser = [...messages].reverse().find((m) => m.role === 'user') ?? messages[messages.length - 1]
-                      if (lastUser) void handleBranchRetryWithModel(lastUser.id, branchModelId || modelId || '')
-                    }}
-                    className={buttonClass('primary', 'sm')}
-                  >
-                    以此模型分支重答
-                  </button>
-                  {branchRequestId && (
+            {captureNotice && <p className="m-0 text-muted-foreground">{captureNotice}</p>}
+            {stagedCapture && (
+              <div className="flex flex-col gap-2 rounded-control border border-border bg-tonal/40 p-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-muted-foreground">
+                  <span>
+                    暂存截图：{stagedCapture.width}×{stagedCapture.height} · 标注 {captureOverlay.strokes.length} 笔 · 打码 {captureOverlay.redactions.length} 处
+                  </span>
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setCaptureToolMode('redact')}
+                      className={buttonClass(captureToolMode === 'redact' ? 'primary' : 'tonal', 'sm')}
+                    >
+                      矩形打码
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCaptureToolMode('draw')}
+                      className={buttonClass(captureToolMode === 'draw' ? 'primary' : 'tonal', 'sm')}
+                    >
+                      画笔标注
+                    </button>
+                    <button
+                      type="button"
+                      disabled={captureOverlay.history.length === 0}
+                      onClick={() => setCaptureOverlay((prev) => undoLastCaptureOverlay(prev))}
+                      className={buttonClass('ghost', 'sm')}
+                    >
+                      撤销
+                    </button>
                     <button
                       type="button"
                       onClick={() => {
-                        if (branchRequestId) void api.chatCancel(branchRequestId).catch(() => {})
+                        if (ephemeralMode) {
+                          setCaptureNotice('临时会话不支持提交截图附件（不会写入本地磁盘）')
+                          return
+                        }
+                        const flattenedPngBase64 =
+                          captureCanvasRef.current?.toDataURL('image/png').split(',')[1] ?? null
+                        void api
+                          .captureCommitAnnotated(
+                            {
+                              tempId: stagedCapture.tempId,
+                              strokes: captureOverlay.strokes,
+                              redactions: captureOverlay.redactions,
+                            },
+                            flattenedPngBase64,
+                          )
+                          .then((res) => {
+                            const attachedItem: StagedAttachment = {
+                              localId: res.attachmentId,
+                              asset: {
+                                id: res.attachmentId,
+                                sha256: res.sha256,
+                                originalName: `capture-${res.width}x${res.height}.png`,
+                                kind: 'image',
+                                mime: 'image/png',
+                                sizeBytes: Math.max(1, res.width * res.height),
+                                parseStatus: 'parsed',
+                                parseError: null,
+                                meta: { width: res.width, height: res.height },
+                                refCount: 1,
+                                confirmed: true,
+                                createdAt: Date.now(),
+                                updatedAt: Date.now(),
+                              },
+                              fileName: `capture-${res.width}x${res.height}.png`,
+                              sizeBytes: Math.max(1, res.width * res.height),
+                              kindHint: 'image',
+                              status: 'ready',
+                              error: null,
+                              preview: null,
+                              warnings: [],
+                              selectedSlice: null,
+                              selectedForSend: true,
+                            }
+                            setStagedAssets((prev) => {
+                              const remaining: StagedAttachment[] = []
+                              for (const item of prev) if (item.localId !== res.attachmentId) remaining.push(item)
+                              return [...remaining, attachedItem]
+                            })
+                            setStagedCapture(null)
+                            setCaptureOverlay(createEmptyCaptureOverlayState())
+                            setCaptureModalOpen(false)
+                            setWorkspaceToolNotice(`已打码扁平化并附加到发送队列（仅发送合成图，附件 ${res.attachmentId.slice(0, 8)}）`)
+                          })
+                          .catch((e) => setCaptureNotice(e instanceof Error ? e.message : '提交截图标注失败'))
                       }}
-                      className={buttonClass('ghost', 'sm')}
+                      className={buttonClass('primary', 'sm')}
                     >
-                      取消分支重答
+                      确认打码并附加
                     </button>
-                  )}
-                  {messages.length > 0 && (
-                    <div className="flex w-full flex-col gap-1 rounded-control border border-border bg-tonal/30 p-2">
-                      <span className="text-muted-foreground">逐条消息收藏（跨项目智能筛选取并集）</span>
-                      {messages.slice(-12).reverse().map((msg) => {
-                        const curFav = favoriteMessageIds[msg.id] ?? Boolean(msg.favorite)
-                        return (
-                          <div key={msg.id} className="flex items-center justify-between gap-2">
-                            <span className="truncate text-foreground">
-                              {msg.role === 'user' ? '你' : '助手'}：{msg.content.slice(0, 40) || '（空）'}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => void handleToggleMessageFavorite(msg.id, !curFav)}
-                              className={buttonClass(curFav ? 'tonal' : 'ghost', 'sm')}
-                            >
-                              {curFav ? '取消收藏' : '收藏'}
-                            </button>
-                          </div>
-                        )
-                      })}
-                    </div>
-                  )}
-                  {Array.from(
-                    new Set(
-                      messages
-                        .filter((m) => m.variantId && m.parentMessageId)
-                        .map((m) => m.parentMessageId!),
-                    ),
-                  ).map((parentId) => (
                     <button
-                      key={`orig:${parentId}`}
                       type="button"
-                      onClick={() => void handleSelectMessageVariant(parentId, '__original__')}
-                      className={buttonClass('ghost', 'sm')}
+                      onClick={() =>
+                        void api.captureCancelTemp(stagedCapture.tempId).then(() => {
+                          setStagedCapture(null)
+                          setCaptureOverlay(createEmptyCaptureOverlayState())
+                          setCaptureNotice('已取消并彻底清理临时截图')
+                        })
+                      }
+                      className={buttonClass('tonal', 'sm')}
                     >
-                      切回原回复 {parentId.slice(0, 6)}
+                      取消并清理
                     </button>
-                  ))}
-                  {messages.filter((m) => m.variantId && m.parentMessageId).map((m) => (
-                    <button
-                      key={m.id}
-                      type="button"
-                      onClick={() => void handleSelectMessageVariant(m.parentMessageId!, m.variantId!)}
-                      className={buttonClass('ghost', 'sm')}
-                    >
-                      切分支 {m.variantId!.slice(0, 6)}
-                    </button>
-                  ))}
+                  </div>
                 </div>
+                <canvas
+                  ref={captureCanvasRef}
+                  width={Math.min(560, Math.max(240, stagedCapture.width))}
+                  height={Math.min(320, Math.max(140, stagedCapture.height))}
+                  aria-label="截图标注与打码画布"
+                  onMouseDown={(e) => {
+                    const rect = e.currentTarget.getBoundingClientRect()
+                    const x = Math.round(((e.clientX - rect.left) / Math.max(1, rect.width)) * e.currentTarget.width)
+                    const y = Math.round(((e.clientY - rect.top) / Math.max(1, rect.height)) * e.currentTarget.height)
+                    captureDragRef.current = { active: true, startX: x, startY: y, points: [[x, y]] }
+                  }}
+                  onMouseMove={(e) => {
+                    if (!captureDragRef.current.active || captureToolMode !== 'draw') return
+                    const rect = e.currentTarget.getBoundingClientRect()
+                    const x = Math.round(((e.clientX - rect.left) / Math.max(1, rect.width)) * e.currentTarget.width)
+                    const y = Math.round(((e.clientY - rect.top) / Math.max(1, rect.height)) * e.currentTarget.height)
+                    captureDragRef.current.points.push([x, y])
+                  }}
+                  onMouseUp={(e) => {
+                    if (!captureDragRef.current.active) return
+                    const rect = e.currentTarget.getBoundingClientRect()
+                    const endX = Math.round(((e.clientX - rect.left) / Math.max(1, rect.width)) * e.currentTarget.width)
+                    const endY = Math.round(((e.clientY - rect.top) / Math.max(1, rect.height)) * e.currentTarget.height)
+                    const { startX, startY, points } = captureDragRef.current
+                    captureDragRef.current = { active: false, startX: 0, startY: 0, points: [] }
+                    if (captureToolMode === 'redact') {
+                      setCaptureOverlay((prev) =>
+                        pushCaptureRedaction(prev, {
+                          x: startX,
+                          y: startY,
+                          width: endX - startX,
+                          height: endY - startY,
+                        }),
+                      )
+                    } else {
+                      setCaptureOverlay((prev) =>
+                        pushCaptureStroke(prev, {
+                          points: [...points, [endX, endY]],
+                          color: resolveCaptureStrokeColor(),
+                          width: 3,
+                        }),
+                      )
+                    }
+                  }}
+                  className="w-full max-w-[560px] cursor-crosshair rounded-control border border-border bg-surface"
+                />
               </div>
-            </div>
-          )}
-        </div>
-      )}
-
-      <div className="mx-auto flex w-full max-w-reading shrink-0 flex-wrap items-center gap-1 px-6 pb-1 text-xs">
-        {(
-          [
-            { id: 'context' as const, label: '上下文' },
-            { id: 'compare' as const, label: '并行比较' },
-            { id: 'evidence' as const, label: '证据核查' },
-            { id: 'capture' as const, label: '截图标注' },
-            { id: 'mentions' as const, label: '@引用' },
-            { id: 'branch' as const, label: '分支重答' },
-            { id: 'redacted' as const, label: ephemeralMode ? '临时·脱敏' : '脱敏预览' },
-          ] as const
-        ).map((tool) => (
-          <button
-            key={tool.id}
-            type="button"
-            onClick={() => setWorkspaceToolDrawer((cur) => (cur === tool.id ? null : tool.id))}
-            className={buttonClass(workspaceToolDrawer === tool.id ? 'tonal' : 'ghost', 'sm')}
-          >
-            {tool.label}
-          </button>
-        ))}
-      </div>
+            )}
+          </div>
+        </motion.div>
+      </AnimatedModalShell>
 
       <AttachmentPreviewModal
         open={previewLocalId !== null}
@@ -3234,16 +3355,169 @@ export function ChatPane({
   )
 }
 
+export function ComposerInsertMenu({
+  open,
+  onOpenChange,
+  fileDisabled,
+  onFilesSelected,
+  onFilesRejected,
+  onOpenCapture,
+  onOpenMentions,
+}: {
+  open: boolean
+  onOpenChange: (next: boolean) => void
+  fileDisabled: boolean
+  onFilesSelected: (files: File[]) => void
+  onFilesRejected?: (rejected: Array<{ name: string; reason: string }>, batchError: string | null) => void
+  onOpenCapture: () => void
+  onOpenMentions: () => void
+}) {
+  const wrapRef = useRef<HTMLDivElement>(null)
+  const triggerRef = useRef<HTMLButtonElement>(null)
+  const inputRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    if (!open) return
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node
+      if (wrapRef.current && !wrapRef.current.contains(target)) {
+        onOpenChange(false)
+      }
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        onOpenChange(false)
+        triggerRef.current?.focus()
+      }
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown, true)
+    }
+  }, [open, onOpenChange])
+
+  return (
+    <div ref={wrapRef} className="relative -ml-1.5 shrink-0">
+      <input
+        ref={inputRef}
+        type="file"
+        multiple
+        accept={ACCEPTED_INPUT_EXTENSIONS}
+        className="hidden"
+        aria-hidden="true"
+        tabIndex={-1}
+        onChange={(e) => {
+          const list = e.currentTarget.files ? Array.from(e.currentTarget.files) : []
+          e.currentTarget.value = ''
+          if (list.length === 0) return
+          const validation = validateAttachmentBatch(
+            list.map((f) => ({ name: f.name, size: f.size, type: f.type })),
+          )
+          if (validation.batchError) {
+            onFilesRejected?.(validation.rejected, validation.batchError)
+            return
+          }
+          if (validation.rejected.length > 0) {
+            onFilesRejected?.(validation.rejected, null)
+          }
+          const acceptedKeys = new Set(validation.accepted.map((a) => `${a.name}:${a.size}`))
+          const acceptedFiles = list.filter((f) => acceptedKeys.has(`${f.name}:${f.size}`))
+          if (acceptedFiles.length > 0) {
+            onFilesSelected(acceptedFiles)
+          }
+        }}
+      />
+      <button
+        ref={triggerRef}
+        type="button"
+        aria-label="插入文件、截图或引用"
+        title="插入文件、截图或引用"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => onOpenChange(!open)}
+        className={cn(
+          'composer-ghost-control inline-flex shrink-0 items-center justify-center rounded-popover text-muted-foreground motion-press',
+          'hover:text-foreground active:bg-tonal-active',
+          open && 'bg-tonal-selected text-foreground',
+          controlSquare.composer,
+        )}
+      >
+        <PlusIcon className={iconSize.sm} aria-hidden="true" />
+      </button>
+
+      <AnimatedPopoverMenu
+        open={open}
+        placement="top"
+        role="menu"
+        aria-label="插入内容"
+        className={cn(
+          FLOATING_MENU_PANEL,
+          'absolute bottom-full left-0 z-dropdown mb-(--menu-offset) flex w-56 flex-col gap-1 p-1.5',
+        )}
+      >
+        <button
+          type="button"
+          role="menuitem"
+          disabled={fileDisabled}
+          onClick={() => {
+            onOpenChange(false)
+            inputRef.current?.click()
+          }}
+          className={cn(
+            MENU_OPTION_BASE,
+            'justify-start gap-2 rounded-control px-2.5 py-1.5 text-sm hover:bg-tonal-hover disabled:cursor-not-allowed disabled:opacity-40',
+          )}
+        >
+          <PaperclipIcon className={iconSize.sm} aria-hidden="true" />
+          添加附件
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          onClick={() => {
+            onOpenChange(false)
+            onOpenCapture()
+          }}
+          className={cn(MENU_OPTION_BASE, 'justify-start gap-2 rounded-control px-2.5 py-1.5 text-sm hover:bg-tonal-hover')}
+        >
+          <MonitorIcon className={iconSize.sm} aria-hidden="true" />
+          屏幕截图标注
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          onClick={() => {
+            onOpenChange(false)
+            onOpenMentions()
+          }}
+          className={cn(MENU_OPTION_BASE, 'justify-start gap-2 rounded-control px-2.5 py-1.5 text-sm hover:bg-tonal-hover')}
+        >
+          <LinkSimpleIcon className={iconSize.sm} aria-hidden="true" />
+          @ 引用上下文
+        </button>
+      </AnimatedPopoverMenu>
+    </div>
+  )
+}
+
 export function ComposerToolMenu({
   open,
   onOpenChange,
   toolAvailability,
   onStartResearch,
+  onOpenCompare,
+  onOpenEvidence,
 }: {
   open: boolean
   onOpenChange: (next: boolean) => void
   toolAvailability: ToolAvailability | null
   onStartResearch: () => void
+  onOpenCompare?: () => void
+  onOpenEvidence?: () => void
 }) {
   const wrapRef = useRef<HTMLDivElement>(null)
   const triggerRef = useRef<HTMLButtonElement>(null)
@@ -3313,6 +3587,32 @@ export function ComposerToolMenu({
           <TelescopeIcon className={iconSize.sm} aria-hidden="true" />
           专题研究
         </button>
+        {onOpenCompare && (
+          <button
+            type="button"
+            onClick={() => {
+              onOpenChange(false)
+              onOpenCompare()
+            }}
+            className={cn(MENU_OPTION_BASE, 'justify-start gap-2 rounded-control px-2 py-1.5 text-sm hover:bg-tonal-hover')}
+          >
+            <ColumnsIcon className={iconSize.sm} aria-hidden="true" />
+            多模型并行比较
+          </button>
+        )}
+        {onOpenEvidence && (
+          <button
+            type="button"
+            onClick={() => {
+              onOpenChange(false)
+              onOpenEvidence()
+            }}
+            className={cn(MENU_OPTION_BASE, 'justify-start gap-2 rounded-control px-2 py-1.5 text-sm hover:bg-tonal-hover')}
+          >
+            <ShieldCheckIcon className={iconSize.sm} aria-hidden="true" />
+            证据核查
+          </button>
+        )}
 
         {firstBlocker && (
           <div className="flex flex-col gap-1 border-t border-border px-1 pt-2 text-xs text-muted-foreground">
@@ -3518,6 +3818,17 @@ export interface MessageItemProps {
   onOpenWorkspace?: () => void
   onOpenSources?: (sources: SourceBindingView[], selectedLabel?: string | null) => void
   onRetry: (conversationId: string, messageId: string) => void
+  isFavorite?: boolean
+  onToggleFavorite?: (message: Message, nextFav: boolean) => void
+  onOpenEvidence?: () => void
+  branchModels?: Array<{ id: string; name: string }>
+  branchModelId?: string
+  onBranchModelChange?: (id: string) => void
+  branchBusy?: boolean
+  onBranchRetry?: (targetMessageId: string, modelId: string) => void
+  onCancelBranch?: () => void
+  variantSiblings?: Message[]
+  onSelectVariant?: (parentMessageId: string, variantId: string) => void
 }
 
 export const MessageItem = memo(function MessageItem(props: MessageItemProps) {
@@ -3547,6 +3858,8 @@ export const MessageItem = memo(function MessageItem(props: MessageItemProps) {
           onCancelEdit={props.onCancelEdit}
           onSubmitEdit={props.onSubmitEdit}
           onRollback={props.onRollback}
+          isFavorite={props.isFavorite}
+          onToggleFavorite={props.onToggleFavorite}
         />
       ) : (
         <AssistantMessageItem {...props} />
@@ -3572,6 +3885,8 @@ export function UserMessageItem({
   onCancelEdit,
   onSubmitEdit,
   onRollback,
+  isFavorite = false,
+  onToggleFavorite,
 }: {
   message: Message
   highlighted: boolean
@@ -3589,6 +3904,8 @@ export function UserMessageItem({
   onCancelEdit: () => void
   onSubmitEdit: (message: Message) => void
   onRollback: (message: Message) => void
+  isFavorite?: boolean
+  onToggleFavorite?: (message: Message, nextFav: boolean) => void
 }) {
   const [sourcesOpen, setSourcesOpen] = useState(false)
   const editTextareaRef = useRef<HTMLTextAreaElement>(null)
@@ -3766,6 +4083,25 @@ export function UserMessageItem({
             <ArrowUUpLeftIcon className={iconSize.xs} aria-hidden="true" />
             {isRollingBack ? '回退中…' : '回退'}
           </button>
+          {onToggleFavorite && (
+            <button
+              type="button"
+              onClick={() => onToggleFavorite(m, !isFavorite)}
+              aria-label={isFavorite ? '取消收藏' : '收藏'}
+              title={isFavorite ? '取消收藏' : '收藏'}
+              className={cn(
+                'inline-flex items-center gap-1 rounded-control px-1 py-0.5 transition-colors hover:text-foreground',
+                isFavorite && 'text-warning',
+              )}
+            >
+              <StarIcon
+                weight={isFavorite ? 'fill' : undefined}
+                className={iconSize.xs}
+                aria-hidden="true"
+              />
+              {isFavorite ? '已收藏' : '收藏'}
+            </button>
+          )}
         </div>
       )}
     </motion.li>
@@ -3785,8 +4121,20 @@ export function AssistantMessageItem({
   onOpenWorkspace,
   onOpenSources,
   onRetry,
+  isFavorite = false,
+  onToggleFavorite,
+  onOpenEvidence,
+  branchModels = [],
+  branchModelId = '',
+  onBranchModelChange,
+  branchBusy = false,
+  onBranchRetry,
+  onCancelBranch,
+  variantSiblings = [],
+  onSelectVariant,
 }: MessageItemProps) {
   const [detailsOpen, setDetailsOpen] = useState(false)
+  const [branchMenuOpen, setBranchMenuOpen] = useState(false)
 
   const toolCalls = useMemo(() => safeToolCalls(m.toolCalls), [m.toolCalls])
   const blocks = useMemo(() => resolveMessageBlocks(m), [m])
@@ -4185,7 +4533,109 @@ export function AssistantMessageItem({
               </span>
             )}
             {m.role === 'assistant' && m.status === 'done' && <MemoryPill messageId={m.id} />}
+            {onToggleFavorite && (
+              <button
+                type="button"
+                onClick={() => onToggleFavorite(m, !isFavorite)}
+                aria-label={isFavorite ? '取消收藏' : '收藏'}
+                title={isFavorite ? '取消收藏' : '收藏'}
+                className={cn(
+                  'inline-flex items-center gap-1 rounded-control px-1 transition-colors hover:text-foreground',
+                  isFavorite && 'text-warning',
+                )}
+              >
+                <StarIcon
+                  weight={isFavorite ? 'fill' : undefined}
+                  className={iconSize.xs}
+                  aria-hidden="true"
+                />
+                {isFavorite ? '已收藏' : '收藏'}
+              </button>
+            )}
+            {onOpenEvidence && (
+              <button
+                type="button"
+                onClick={onOpenEvidence}
+                className="inline-flex items-center gap-1 rounded-control px-1 text-xs text-muted-foreground transition-colors hover:text-foreground"
+              >
+                <ShieldCheckIcon className={iconSize.xs} aria-hidden="true" />
+                证据核查
+              </button>
+            )}
+            {onBranchRetry && branchModels.length > 0 && (
+              <button
+                type="button"
+                aria-expanded={branchMenuOpen}
+                onClick={() => setBranchMenuOpen((v) => !v)}
+                className={cn(
+                  'inline-flex items-center gap-1 rounded-control px-1 text-xs transition-colors hover:text-foreground',
+                  branchMenuOpen ? 'text-foreground' : 'text-muted-foreground',
+                )}
+              >
+                <GitBranchIcon className={iconSize.xs} aria-hidden="true" />
+                分支重答
+              </button>
+            )}
+            {onSelectVariant && m.parentMessageId && variantSiblings.length > 0 && (
+              <span className="inline-flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => onSelectVariant(m.parentMessageId!, '__original__')}
+                  className={buttonClass('ghost', 'sm')}
+                >
+                  切回原回复 {m.parentMessageId.slice(0, 6)}
+                </button>
+                {variantSiblings.map((sib) => (
+                  <button
+                    key={sib.id}
+                    type="button"
+                    onClick={() => onSelectVariant(m.parentMessageId!, sib.variantId!)}
+                    className={buttonClass(sib.id === m.id ? 'tonal' : 'ghost', 'sm')}
+                  >
+                    切分支 {sib.variantId!.slice(0, 6)}
+                  </button>
+                ))}
+              </span>
+            )}
           </div>
+          {branchMenuOpen && onBranchRetry && branchModels.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 rounded-control border border-border bg-surface px-2.5 py-2 text-xs">
+              <select
+                aria-label="选择分支重答模型"
+                value={branchModelId || branchModels[0]?.id || ''}
+                onChange={(e) => onBranchModelChange?.(e.target.value)}
+                className="rounded-control border border-border bg-tonal/50 px-2 py-1 text-foreground"
+              >
+                {branchModels.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.name}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                disabled={branchBusy}
+                onClick={() =>
+                  onBranchRetry(
+                    m.parentMessageId ?? m.id,
+                    branchModelId || branchModels[0]?.id || '',
+                  )
+                }
+                className={buttonClass('primary', 'sm')}
+              >
+                以此模型分支重答
+              </button>
+              {branchBusy && onCancelBranch && (
+                <button
+                  type="button"
+                  onClick={onCancelBranch}
+                  className={buttonClass('ghost', 'sm')}
+                >
+                  取消分支重答
+                </button>
+              )}
+            </div>
+          )}
           <AnimatedDisclosure open={detailsOpen && hasDetails}>
             <div className="flex flex-col gap-1 rounded-control border border-border bg-surface px-3 py-2 text-xs text-muted-foreground">
               {modelName && (
@@ -4926,6 +5376,7 @@ export interface ComposerProps {
   onStop: () => void
   tpsMetric: { value: number; estimated: boolean } | null
   picker: React.ReactNode
+  rightExtra?: React.ReactNode
   focusKey: string | null
 }
 
@@ -4950,6 +5401,7 @@ export function Composer({
   onStop,
   tpsMetric,
   picker,
+  rightExtra,
   focusKey,
 }: ComposerProps) {
   const ref = useRef<HTMLTextAreaElement>(null)
@@ -5125,7 +5577,8 @@ export function Composer({
         />
         <div className="composer-toolbar flex items-center justify-between gap-2 pl-2.5">
           {picker}
-          <div className="flex shrink-0 items-center gap-2">
+          <div className="flex shrink-0 items-center gap-1.5">
+            {rightExtra}
             <AnimatePresence initial={false}>
               {streaming && tpsMetric && (
                 <motion.span

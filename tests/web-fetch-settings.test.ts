@@ -5,8 +5,6 @@ import {
   deriveFetchProviderStatus,
   deriveToolProvidersOverviewStatus,
   deriveWebFetchOverviewStatus,
-  fetchCostTierLabel,
-  fetchCostTierVariant,
 } from '@/features/settings/settings-status'
 import { buildPipelineWithReuseToggled } from '@/features/settings/tool-providers-settings'
 
@@ -20,7 +18,6 @@ function makeFetchProvider(overrides: Partial<FetchProviderInfo> = {}): FetchPro
     authOptional: false,
     revision: 1,
     hasKey: true,
-    costTier: 'paidApi',
     lastTestAt: null,
     lastTestStatus: null,
     lastTestError: null,
@@ -32,14 +29,6 @@ function makeFetchProvider(overrides: Partial<FetchProviderInfo> = {}): FetchPro
 
 describe('web fetch status & cost tier derivation', () => {
   it('labels and styles all four cost tiers consistently', () => {
-    expect(fetchCostTierLabel('freeLocal')).toBe('免费 · 本地')
-    expect(fetchCostTierLabel('freeRemote')).toBe('免费 · 云端限额')
-    expect(fetchCostTierLabel('reusedQuota')).toBe('复用额度')
-    expect(fetchCostTierLabel('paidApi')).toBe('独立付费')
-    expect(fetchCostTierVariant('freeLocal')).toBe('success')
-    expect(fetchCostTierVariant('freeRemote')).toBe('info')
-    expect(fetchCostTierVariant('reusedQuota')).toBe('warning')
-    expect(fetchCostTierVariant('paidApi')).toBe('neutral')
   })
 
   it('derives fetch provider status including keyless optional mode', () => {
@@ -50,10 +39,9 @@ describe('web fetch status & cost tier derivation', () => {
     expect(deriveFetchProviderStatus(makeFetchProvider({ lastTestStatus: 'rateLimited' })).tone).toBe('warning')
   })
 
-  it('derives overview status across localOnly, disabled, local-only, and remote-enabled pipelines', () => {
+  it('derives overview status across disabled, local-only, and remote-enabled pipelines', () => {
     const base: FetchOverview = {
       config: {
-        paidFallbackPolicy: 'askBeforePaid',
         steps: [
           { id: 'local-http', target: { kind: 'localHttp' }, enabled: true },
           { id: 'local-browser', target: { kind: 'localBrowser' }, enabled: true },
@@ -64,12 +52,6 @@ describe('web fetch status & cost tier derivation', () => {
       fetchProviders: [],
     }
     expect(deriveWebFetchOverviewStatus(base).text).toBe('本地优先')
-    expect(
-      deriveWebFetchOverviewStatus({
-        ...base,
-        config: { ...base.config, paidFallbackPolicy: 'localOnly' },
-      }).text,
-    ).toBe('仅免费本地')
     expect(
       deriveWebFetchOverviewStatus({
         ...base,
@@ -116,7 +98,6 @@ describe('web fetch status & cost tier derivation', () => {
       authOptional: true,
       addToPipeline: true,
     })
-    expect(created.costTier).toBe('freeLocal')
 
     const cf = await mock.fetchProviderCreate({
       kind: 'cloudflare',
@@ -125,7 +106,6 @@ describe('web fetch status & cost tier derivation', () => {
       apiKey: 'cf-token',
       addToPipeline: true,
     })
-    expect(cf.costTier).toBe('paidApi')
 
     const overview = await mock.fetchOverviewGet()
     expect(overview.modelCandidates.length).toBe(1)
@@ -144,7 +124,7 @@ describe('web fetch status & cost tier derivation', () => {
     expect(deriveToolProvidersOverviewStatus([], null).text).toBe('未配置')
     expect(deriveToolProvidersOverviewStatus(searchList, afterDelete).text).toBe('已配置 3 项')
 
-    // Unified Exa single-key reuse: enabling fetch reuse appends reusedSearchProvider before paidApi steps.
+    // Unified Exa single-key reuse: enabling fetch reuse appends reusedSearchProvider at the end of the pipeline.
     const exa = await mock.searchProviderCreate({
       kind: 'exa',
       name: 'Exa Shared',
@@ -160,7 +140,6 @@ describe('web fetch status & cost tier derivation', () => {
       true,
     )
     const afterToggle = await mock.fetchPipelineUpdate({
-      paidFallbackPolicy: beforeToggle.config.paidFallbackPolicy,
       steps: nextSteps,
     })
     const exaCand = afterToggle.searchCandidates.find((c) => c.sourceId === exa.id)

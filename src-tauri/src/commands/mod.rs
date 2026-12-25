@@ -31,4 +31,3 @@ pub mod workspace_f;
 pub mod image;
 pub mod sheet;
 pub mod slides;
-pub mod sync;

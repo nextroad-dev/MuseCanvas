@@ -121,7 +121,6 @@ const DEFAULT_PREFS: RuntimePreferences = {
 
 const EMPTY_OVERVIEW: FetchOverview = {
   config: {
-    paidFallbackPolicy: 'askBeforePaid',
     steps: [
       { id: 'local-http', target: { kind: 'localHttp' }, enabled: true },
       { id: 'local-browser', target: { kind: 'localBrowser' }, enabled: true },
@@ -159,7 +158,6 @@ function makeFetchProvider(overrides: Partial<FetchProviderInfo> = {}): FetchPro
     authOptional: false,
     revision: 1,
     hasKey: true,
-    costTier: 'paidApi',
     lastTestAt: null,
     lastTestStatus: null,
     lastTestError: null,
@@ -178,7 +176,6 @@ function makeCandidate(overrides: Partial<FetchReusableCandidate> = {}): FetchRe
     hasKey: true,
     available: true,
     unavailableReason: null,
-    costTier: 'reusedQuota',
     stepId: null,
     enabledInPipeline: false,
     ...overrides,
@@ -188,10 +185,8 @@ function makeCandidate(overrides: Partial<FetchReusableCandidate> = {}): FetchRe
 const PREVIEW: FetchProviderTestPreview = {
   providerName: '智谱 AI',
   kind: 'zhipu',
-  costTier: 'reusedQuota',
   endpoint: 'open.bigmodel.cn/api/paas/v4/reader',
   testUrl: 'https://example.com',
-  potentialCostNote: '可能消耗少量额度。',
 }
 
 async function resetAll() {
@@ -246,11 +241,10 @@ afterAll(() => {
 })
 
 describe('buildPipelineWithReuseToggled helpers', () => {
-  it('toggles existing step, appends disabled no-op, and inserts new step after reused-quota steps', () => {
+  it('toggles existing step, appends disabled no-op, and appends new step at the end', () => {
     const overview: FetchOverview = {
       ...structuredClone(EMPTY_OVERVIEW),
       config: {
-        paidFallbackPolicy: 'askBeforePaid',
         steps: [
           { id: 'local-http', target: { kind: 'localHttp' }, enabled: true },
           {
@@ -288,11 +282,11 @@ describe('buildPipelineWithReuseToggled helpers', () => {
       'sp1',
       true,
     )
-    expect(inserted.map((s) => s.id)).toEqual(['local-http', 'model-p1', 'search-sp1', 'fetch-fp1'])
+    expect(inserted.map((s) => s.id)).toEqual(['local-http', 'model-p1', 'fetch-fp1', 'search-sp1'])
 
     const empty: FetchOverview = {
       ...structuredClone(EMPTY_OVERVIEW),
-      config: { paidFallbackPolicy: 'autoFallback', steps: [] },
+      config: { steps: [] },
     }
     const first = buildPipelineWithReuseToggled(
       empty,
@@ -334,12 +328,11 @@ describe('ToolProvidersOverviewPage', () => {
       makeSearchProvider({ id: 's4', kind: 'exa', name: 'Exa4', hasKey: true, lastTestStatus: 'error' }),
     ]
     const fetchProviders = [
-      makeFetchProvider({ id: 'f1', name: 'Firecrawl', costTier: 'paidApi', lastTestStatus: 'ok' }),
+      makeFetchProvider({ id: 'f1', name: 'Firecrawl', lastTestStatus: 'ok' }),
       makeFetchProvider({
         id: 'f2',
         kind: 'jina',
         name: 'Jina',
-        costTier: 'freeRemote',
         hasKey: false,
         authOptional: true,
         lastTestStatus: null,
@@ -348,10 +341,9 @@ describe('ToolProvidersOverviewPage', () => {
         id: 'f3',
         kind: 'cloudflare',
         name: 'CF',
-        costTier: 'freeLocal',
         lastTestStatus: 'rateLimited',
       }),
-      makeFetchProvider({ id: 'f4', name: 'Spider', costTier: 'reusedQuota', lastTestStatus: 'authFailed' }),
+      makeFetchProvider({ id: 'f4', name: 'Spider', lastTestStatus: 'authFailed' }),
     ]
     const searchCandidates = [
       makeCandidate({
@@ -399,8 +391,8 @@ describe('ToolProvidersOverviewPage', () => {
       fetchPipelineUpdate: async (input: unknown) => {
         pipelineUpdates.push(input)
         if (rejectPipeline) throw makeAppError('invalid', 'pipeline failed')
-        const cfg = input as { paidFallbackPolicy: FetchOverview['config']['paidFallbackPolicy']; steps: FetchOverview['config']['steps'] }
-        return { ...structuredClone(overview), config: { paidFallbackPolicy: cfg.paidFallbackPolicy, steps: cfg.steps } }
+        const cfg = input as { steps: FetchOverview['config']['steps'] }
+        return { ...structuredClone(overview), config: { steps: cfg.steps } }
       },
       fetchReusedTestPreview: async () => PREVIEW,
       fetchReusedTest: async () => ({
@@ -431,10 +423,6 @@ describe('ToolProvidersOverviewPage', () => {
     expect(screen.getByText('抓取已启用')).toBeTruthy()
     expect(screen.getAllByText('支持抓取').length).toBeGreaterThan(0)
     expect(screen.getByText('余额不足')).toBeTruthy()
-    expect(screen.getByText('独立付费')).toBeTruthy()
-    expect(screen.getByText('免费 · 云端限额')).toBeTruthy()
-    expect(screen.getByText('免费 · 本地')).toBeTruthy()
-    expect(screen.getAllByText('复用额度').length).toBeGreaterThan(0)
 
     await user.click(screen.getByRole('button', { name: /管理模型厂商/ }))
     await user.click(screen.getByRole('button', { name: /添加提供商/ }))
@@ -449,8 +437,7 @@ describe('ToolProvidersOverviewPage', () => {
     const reuseSwitch = screen.getByRole('switch', { name: '复用 智谱 AI 抓取网页' })
     await user.click(reuseSwitch)
     await waitUntil(() => pipelineUpdates.length === 1)
-    const update = pipelineUpdates[0] as { paidFallbackPolicy: string; steps: Array<{ target: FetchStepTarget; enabled: boolean }> }
-    expect(update.paidFallbackPolicy).toBe('askBeforePaid')
+    const update = pipelineUpdates[0] as { steps: Array<{ target: FetchStepTarget; enabled: boolean }> }
     expect(update.steps.some((s) => s.target.kind === 'reusedModelProvider' && s.target.providerId === 'p1' && s.enabled)).toBe(true)
     expect(onOverviewChange).toHaveBeenCalled()
 
@@ -613,7 +600,6 @@ describe('ToolProviderNewPage', () => {
     expect(overviewGetCalls).toEqual(['get'])
     expect(pipelineCalls.length).toBe(1)
     const firstPipeline = pipelineCalls[0] as {
-      paidFallbackPolicy: string
       steps: Array<{ target: FetchStepTarget; enabled: boolean }>
     }
     expect(firstPipeline.steps.some((s) => s.target.kind === 'reusedSearchProvider' && s.target.searchProviderId === 'sp-created' && s.target.adapterKind === 'exa')).toBe(true)
@@ -629,7 +615,7 @@ describe('ToolProviderNewPage', () => {
     })
     const provided: FetchOverview = {
       ...structuredClone(EMPTY_OVERVIEW),
-      config: { paidFallbackPolicy: 'autoFallback', steps: [{ id: 'local', target: { kind: 'localHttp' }, enabled: true }] },
+      config: { steps: [{ id: 'local', target: { kind: 'localHttp' }, enabled: true }] },
     }
     view.rerender(
       <ToolProviderNewPage
@@ -686,8 +672,7 @@ describe('ToolProviderNewPage', () => {
     })
     await user.click(screen.getByRole('button', { name: /^添加$/ }))
     await waitUntil(() => pipelineCalls.length > pipelineBefore)
-    const lastPipeline = pipelineCalls[pipelineCalls.length - 1] as { steps: Array<{ target: FetchStepTarget }>; paidFallbackPolicy: string }
-    expect(lastPipeline.paidFallbackPolicy).toBe('autoFallback')
+    const lastPipeline = pipelineCalls[pipelineCalls.length - 1] as { steps: Array<{ target: FetchStepTarget }> }
     expect(lastPipeline.steps.some((s) => s.target.kind === 'reusedSearchProvider' && s.target.adapterKind === 'tavily')).toBe(true)
     view.unmount()
     expect(dirtyCalls[dirtyCalls.length - 1]).toBe(false)
@@ -986,10 +971,8 @@ describe('WebSearchDetailPage', () => {
   const preview: FetchProviderTestPreview = {
     providerName: 'Exa',
     kind: 'exa',
-    costTier: 'reusedQuota',
     endpoint: 'api.exa.ai/contents',
     testUrl: 'https://example.com',
-    potentialCostNote: '约 $1/千页。',
   }
 
   function renderDetail(overrides: Partial<Parameters<typeof WebSearchDetailPage>[0]> = {}) {
@@ -1156,7 +1139,7 @@ describe('WebSearchDetailPage', () => {
       fetchOverviewGet: overviewGet,
       fetchPipelineUpdate: async (input: unknown) => {
         pipelineCalls.push(input)
-        const cfg = input as { paidFallbackPolicy: FetchOverview['config']['paidFallbackPolicy']; steps: FetchOverview['config']['steps'] }
+        const cfg = input as { steps: FetchOverview['config']['steps'] }
         return { ...structuredClone(EMPTY_OVERVIEW), config: cfg }
       },
       fetchReusedTestPreview: async (target: unknown) => {
@@ -1177,7 +1160,6 @@ describe('WebSearchDetailPage', () => {
     await waitUntil(() => pipelineCalls.length === 1)
     expect(overviewGet).toHaveBeenCalledTimes(1)
     const first = pipelineCalls[0] as {
-      paidFallbackPolicy: string
       steps: Array<{ target: FetchStepTarget }>
     }
     expect(first.steps.some((s) => s.target.kind === 'reusedSearchProvider' && s.target.searchProviderId === 'sp1' && s.target.adapterKind === 'exa')).toBe(true)
@@ -1197,7 +1179,6 @@ describe('WebSearchDetailPage', () => {
         }),
       ],
       config: {
-        paidFallbackPolicy: 'autoFallback',
         steps: [
           { id: 'local', target: { kind: 'localHttp' }, enabled: true },
           {
@@ -1212,8 +1193,7 @@ describe('WebSearchDetailPage', () => {
     expect(screen.getByRole('switch', { name: '同时用于网页抓取' }).getAttribute('aria-checked')).toBe('true')
     await user.click(screen.getByRole('switch', { name: '同时用于网页抓取' }))
     await waitUntil(() => pipelineCalls.length === 2)
-    const second = pipelineCalls[1] as { steps: Array<{ target: FetchStepTarget; enabled: boolean }>; paidFallbackPolicy: string }
-    expect(second.paidFallbackPolicy).toBe('autoFallback')
+    const second = pipelineCalls[1] as { steps: Array<{ target: FetchStepTarget; enabled: boolean }> }
     expect(second.steps.find((s) => s.target.kind === 'reusedSearchProvider')?.enabled).toBe(false)
 
     // Pipeline update failure while toggling fetch reuse

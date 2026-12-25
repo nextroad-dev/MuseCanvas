@@ -27,10 +27,8 @@ import type {
   DependencyImpactPreview,
   DependencyUpdateInput,
   DependencyUpdateResult,
-  ErrorKind,
   EvidenceClaimCheck,
   EvidenceRange,
-  GlobalShortcutConfig,
   ImageCapabilities,
   ImageEditInput,
   ImageGenerateInput,
@@ -52,7 +50,6 @@ import type {
   ProjectWorkflow,
   RedactedRequestPreview,
   RegionAnnotationDraft,
-  RoutingFallbackDecision,
   ScreenCaptureAnnotation,
   ScreenCaptureCommitResult,
   ScreenCaptureRequest,
@@ -63,16 +60,9 @@ import type {
   ShortcutBinding,
   SlidePageSpec,
   SlidesExportOptions,
-  SmartFilter,
   SourceRefreshPreview,
   StorageBlobEntry,
   StorageCleanupPreview,
-  SyncConfig,
-  SyncProjectScopeInput,
-  SyncScopePreview,
-  SyncState,
-  SyncTombstone,
-  TaskRoutingRule,
   TemplateRenderResult,
   TemplateSaveInput,
   VisualNodeOperation,
@@ -230,15 +220,8 @@ const DEFAULT_CONTEXT_BUDGET_TOKENS = 24000
 
 export function createWorkspace082Mock(ctx: Mock082Context) {
   let shortcuts: ShortcutBinding[] = []
-  const smartFilters: SmartFilter[] = []
   const batchCache = new Map<string, ConversationBatchResult>()
   const windowStates: WindowWorkspaceState[] = []
-  let globalShortcutConfig: GlobalShortcutConfig = {
-    enabled: false,
-    chord: 'Ctrl+Alt+M',
-    registered: false,
-    lastError: null,
-  }
   const stagedCaptures = new Map<string, ScreenCaptureStageResult>()
   const tabLayouts = new Map<string, ArtifactTabLayout>()
   const projectBrands = new Map<string, ProjectBrandProfile>()
@@ -270,7 +253,6 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
   const sheetVersions = new Map<string, string>()
   const chartBindings = new Map<string, ChartDataBinding>()
   const exportedTransfers = new Map<string, ProjectTransferManifest>()
-  let routingRules: TaskRoutingRule[] = []
   const compareRuns = new Map<string, ParallelCompareRun>()
   const d03Tasks = new Map<string, ConversationTask>()
   const ensureTask = (conversationId: string, taskId: string): ConversationTask => {
@@ -308,36 +290,6 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
   const workflows: ProjectWorkflow[] = []
   const workflowRuns = new Map<string, { state: WorkflowRunState; projectId: string | null }>()
   const customTypes = new Map<string, CustomArtifactTypeDefinition>()
-  let syncConfig: SyncConfig = {
-    enabled: false,
-    endpoint: null,
-    projectIds: [],
-    pairedDeviceId: null,
-    projectScopes: [],
-  }
-  const syncScopeConfigs = new Map<
-    string,
-    { selectedVersionIds: string[]; includeAssets: boolean; includeBoard: boolean }
-  >()
-  const syncTombstones: SyncTombstone[] = []
-  const buildSyncConfig = (): SyncConfig => {
-    const projectIds = [...syncConfig.projectIds].sort((a, b) => a.localeCompare(b))
-    return {
-      enabled: syncConfig.enabled,
-      endpoint: syncConfig.endpoint ?? null,
-      projectIds,
-      pairedDeviceId: syncConfig.pairedDeviceId ?? null,
-      projectScopes: projectIds.map((projectId) => {
-        const scope = syncScopeConfigs.get(projectId)
-        return {
-          projectId,
-          selectedVersionIds: [...(scope?.selectedVersionIds ?? [])],
-          includeAssets: Boolean(scope?.includeAssets),
-          includeBoard: Boolean(scope?.includeBoard),
-        }
-      }),
-    }
-  }
 
   return {
     // ---- A08 shortcuts
@@ -360,51 +312,7 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       return ctx.later({ ...m }, 10)
     },
 
-    messageListFavorites: (projectId: string | null = null) =>
-      ctx.later(
-        ctx.messages.filter((m) => {
-          if (!m.favorite) return false
-          if (!projectId) return true
-          const conv = ctx.conversations.find((c) => c.id === m.conversationId)
-          return conv?.projectId === projectId && !conv?.deletedAt
-        }),
-        10,
-      ),
-
     conversationPickExportDir: (): Promise<string | null> => ctx.later('C:\\Users\\Public\\Documents', 10),
-    smartFilterList: (projectId: string | null = null) =>
-      ctx.later(
-        projectId ? smartFilters.filter((f) => f.projectId === projectId) : [...smartFilters],
-        10,
-      ),
-    smartFilterSave: (
-      name: string,
-      filterAst: Record<string, unknown>,
-      projectId: string | null = null,
-      id: string | null = null,
-    ) => {
-      const trimmed = name.trim()
-      if (!trimmed) return ctx.fail(err('invalid', '筛选名称不能为空'))
-      const now = Date.now()
-      const existingIdx = id ? smartFilters.findIndex((f) => f.id === id) : -1
-      const entry: SmartFilter = {
-        id: existingIdx >= 0 ? smartFilters[existingIdx].id : (id ?? ctx.newId()),
-        name: trimmed,
-        projectId,
-        filterAst: structuredClone(filterAst),
-        createdAt: existingIdx >= 0 ? smartFilters[existingIdx].createdAt : now,
-        updatedAt: now,
-      }
-      if (existingIdx >= 0) smartFilters[existingIdx] = entry
-      else smartFilters.unshift(entry)
-      return ctx.later({ ...entry }, 10)
-    },
-    smartFilterDelete: (id: string) => {
-      const idx = smartFilters.findIndex((f) => f.id === id)
-      if (idx === -1) return ctx.fail(err('notFound', '筛选条件不存在'))
-      smartFilters.splice(idx, 1)
-      return ctx.later(undefined, 10)
-    },
 
     // ---- A10 batch actions
     conversationBatchAction: (input: ConversationBatchInput): Promise<ConversationBatchResult> => {
@@ -527,21 +435,6 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
         conversationId: null,
         revision: 1,
       }, 10),
-    windowGlobalShortcutGet: (): Promise<GlobalShortcutConfig> =>
-      ctx.later({ ...globalShortcutConfig }, 10),
-    windowGlobalShortcutSet: (enabled: boolean, chord: string): Promise<GlobalShortcutConfig> => {
-      const clean = chord.trim() || 'Ctrl+Alt+M'
-      if (!/(ctrl|alt|shift|win|super|meta|mod)\+.+/i.test(clean)) {
-        return Promise.reject({ kind: 'invalid', message: '全局快捷唤起必须至少包含一个修饰键与主键' })
-      }
-      globalShortcutConfig = {
-        enabled,
-        chord: clean,
-        registered: enabled,
-        lastError: null,
-      }
-      return ctx.later({ ...globalShortcutConfig }, 10)
-    },
 
     // ---- A13 screen capture & annotation
     captureScreenRegion: (request: ScreenCaptureRequest): Promise<ScreenCaptureStageResult> => {
@@ -1345,41 +1238,6 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
     },
 
     // ---- D01-D05 agent routing, parallel compare, task control & evidence
-    routingRulesGet: () => ctx.later(structuredClone(routingRules), 10),
-    routingRulesSave: (rules: TaskRoutingRule[]) => {
-      routingRules = rules.map((r) => ({ ...r, updatedAt: Date.now() }))
-      return ctx.later(structuredClone(routingRules), 10)
-    },
-    routingResolveFallback: (
-      taskKind: string,
-      errorKind: ErrorKind,
-      availableModelIds: string[],
-    ): Promise<RoutingFallbackDecision> => {
-      if (errorKind === 'auth') {
-        return ctx.later({
-          selectedModelId: null,
-          switched: false,
-          reason: '认证失败，请重新授权凭据',
-          requiresReauth: true,
-        }, 10)
-      }
-      const rule = routingRules.find((r) => r.taskKind === taskKind)
-      if (!rule || !rule.consent || errorKind !== 'rateLimit') {
-        return ctx.later({
-          selectedModelId: null,
-          switched: false,
-          reason: '未授权备用切换或非限流错误',
-          requiresReauth: false,
-        }, 10)
-      }
-      const next = rule.allowedFallbacks.find((id) => availableModelIds.includes(id)) ?? null
-      return ctx.later({
-        selectedModelId: next,
-        switched: Boolean(next),
-        reason: next ? '限流后切至获准备用模型' : '无可用备用模型',
-        requiresReauth: false,
-      }, 10)
-    },
     compareRunStart: (
       conversationId: string,
       modelIds: string[],
@@ -2899,168 +2757,6 @@ export function createWorkspace082Mock(ctx: Mock082Context) {
       const existing = customTypes.get(normalizedKey)
       if (existing) customTypes.set(normalizedKey, { ...existing, active: false })
       return ctx.later(Boolean(existing), 10)
-    },
-    syncConfigGet: () => ctx.later(structuredClone(buildSyncConfig()), 10),
-    syncPreviewScope: (
-      projectId: string,
-      selectedVersionIds: string[],
-      includeBoard = false,
-      includeAssets = false,
-    ): Promise<SyncScopePreview> => {
-      return ctx.later({
-        projectId,
-        includedVersions: [...selectedVersionIds],
-        includedAssets: includeAssets ? ['asset-preview'] : [],
-        includedBoard: includeBoard,
-        excludedCategories: ['chatHistory', 'rawSources', 'privateBrandAssets', 'credentials', 'userMemories', 'auditLogs', 'toolApprovals', 'localSettings'],
-        missingDependencies: [],
-      }, 10)
-    },
-    syncEnable: (
-      endpoint: string,
-      projectIds: string[],
-      pairedDeviceId: string,
-      selectedVersionIds: string[] | null = null,
-      includeAssets = false,
-      includeBoard = false,
-      _pairingSecret: string | null = null,
-      projectScopes: SyncProjectScopeInput[] | null = null,
-    ): Promise<SyncConfig> => {
-      const cleanEndpoint = endpoint.trim()
-      let parsed: URL
-      try {
-        parsed = new URL(cleanEndpoint)
-      } catch {
-        return ctx.fail(err('invalid', '同步端点 URL 格式无效'))
-      }
-      if (parsed.username || parsed.password) {
-        return ctx.fail(err('invalid', '同步端点禁止包含用户名或密码'))
-      }
-      if (parsed.hash) {
-        return ctx.fail(err('invalid', '同步端点禁止包含片段标识'))
-      }
-      const host = parsed.hostname.toLowerCase()
-      const loopback = host === 'localhost' || host === '127.0.0.1' || host === '[::1]'
-      if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && loopback)) {
-        return ctx.fail(err('invalid', '跨设备同步端点必须使用 HTTPS（仅本机回环允许 HTTP）'))
-      }
-      if (!pairedDeviceId.trim()) {
-        return ctx.fail(err('invalid', '启用跨设备同步前必须完成新设备配对'))
-      }
-      const rawScopes = projectScopes ?? projectIds.map((pid) => ({
-        projectId: pid,
-        selectedVersionIds: [...(selectedVersionIds ?? [])],
-        includeAssets,
-        includeBoard,
-      }))
-      const allowedProjectIds = new Set(projectIds)
-      const normalizedScopes = new Map<string, SyncProjectScopeInput>()
-      for (const scope of rawScopes) {
-        const projectId = scope.projectId.trim()
-        if (!projectId) return ctx.fail(err('invalid', '待同步项目不存在'))
-        if (allowedProjectIds.size > 0 && !allowedProjectIds.has(projectId)) {
-          return ctx.fail(err('invalid', `同步配置包含未在项目清单中的项目：${projectId}`))
-        }
-        const nextVersions = Array.from(
-          new Set(scope.selectedVersionIds.map((id) => id.trim()).filter(Boolean)),
-        )
-        normalizedScopes.set(projectId, {
-          projectId,
-          selectedVersionIds: nextVersions,
-          includeAssets: Boolean(scope.includeAssets),
-          includeBoard: Boolean(scope.includeBoard),
-        })
-      }
-      // Transactional: all validation above completes before any config/map mutation below.
-      syncScopeConfigs.clear()
-      for (const [projectId, scope] of normalizedScopes.entries()) {
-        syncScopeConfigs.set(projectId, {
-          selectedVersionIds: [...scope.selectedVersionIds],
-          includeAssets: scope.includeAssets,
-          includeBoard: scope.includeBoard,
-        })
-      }
-      syncConfig = {
-        enabled: true,
-        endpoint: cleanEndpoint.replace(/\/+$/, ''),
-        projectIds: [...normalizedScopes.keys()].sort((a, b) => a.localeCompare(b)),
-        pairedDeviceId: pairedDeviceId.trim().replace(/\/+$/, ''),
-      }
-      return ctx.later(structuredClone(buildSyncConfig()), 10)
-    },
-    syncRunOnce: (): Promise<SyncState> => {
-      if (ctx.isStrictOffline?.()) {
-        return ctx.later({
-          cursor: 'paused',
-          tombstones: structuredClone(syncTombstones),
-          conflicts: [],
-          pausedOffline: true,
-          syncedObjects: 0,
-        }, 10)
-      }
-      return ctx.later({
-        cursor: syncConfig.enabled ? `cur-${Date.now()}` : 'disabled',
-        tombstones: structuredClone(syncTombstones),
-        conflicts: [],
-        pausedOffline: false,
-        syncedObjects: syncConfig.enabled ? syncConfig.projectIds.length : 0,
-      }, 10)
-    },
-    syncDisableAndRevoke: (): Promise<SyncConfig> => {
-      syncConfig = {
-        enabled: false,
-        endpoint: null,
-        projectIds: [],
-        pairedDeviceId: null,
-        projectScopes: [],
-      }
-      syncScopeConfigs.clear()
-      return ctx.later(structuredClone(buildSyncConfig()), 10)
-    },
-    syncConfirmRemoteDelete: (
-      projectId: string,
-      objectId: string,
-      confirmed: boolean,
-      _remoteReceiptId: string | null = null,
-    ): Promise<SyncTombstone> => {
-      if (!confirmed) return ctx.fail(err('invalid', '远端删除需二次确认'))
-      if (!syncConfig.enabled) {
-        return ctx.fail(err('invalid', '跨设备同步未启用，无法确认远端删除'))
-      }
-      // syncEnable validates and persists a non-empty endpoint; disabling clears enabled in
-      // the same assignment, so an enabled config always has an endpoint here.
-      if (ctx.isStrictOffline?.()) {
-        ctx.recordOutboundAudit?.({
-          destination: syncConfig.endpoint!,
-          category: 'sync',
-          bytes: 0,
-          outcome: 'blocked_offline',
-          requestId: `sync-delete:${objectId}`,
-        })
-        return ctx.fail(err('network', '严格离线模式已开启，已阻止远端删除确认'))
-      }
-      const cleanObjectId = objectId.trim()
-      if (!cleanObjectId) return ctx.fail(err('invalid', '缺少远端对象 ID'))
-      // Client-provided receipts are ignored; only a successful server DELETE yields a server
-      // receipt and `remoteConfirmed: true` (matches sync_confirm_remote_delete_inner).
-      const serverReceipt = `server-delete-${ctx.newId()}`
-      ctx.recordOutboundAudit?.({
-        destination: syncConfig.endpoint!,
-        category: 'sync',
-        bytes: cleanObjectId.length,
-        outcome: 'allowed',
-        requestId: `sync-delete:${cleanObjectId}`,
-      })
-      const t: SyncTombstone = {
-        id: ctx.newId(),
-        projectId,
-        objectId: cleanObjectId,
-        deletedAt: Date.now(),
-        remoteConfirmed: true,
-        receiptId: serverReceipt,
-      }
-      syncTombstones.unshift(t)
-      return ctx.later(structuredClone(t), 10)
     },
     __ephemeralBridge: ephemeralBridge,
   }

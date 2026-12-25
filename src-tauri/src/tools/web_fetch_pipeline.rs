@@ -17,13 +17,13 @@ use super::web_fetch::{
 use super::web_fetch_html::extract_markdown;
 use super::web_fetch_net::is_local_or_private_url;
 use super::web_fetch_providers::{
-    cost_note_for, kind_display_name, resolve_endpoint_url, HttpRemoteFetchAdapter,
-    RemoteFetchAdapter, RemoteFetchConfig, RemoteFetchOptions,
+    kind_display_name, resolve_endpoint_url, HttpRemoteFetchAdapter, RemoteFetchAdapter,
+    RemoteFetchConfig, RemoteFetchOptions,
 };
 use crate::contract::{
-    AppError, AppResult, CredentialStore, ErrorKind, FetchCostTier, FetchOverview,
-    FetchPaidFallbackPolicy, FetchProviderInfo, FetchProviderKind,
-    FetchReusableCandidate, FetchReuseSourceCategory, FetchStepTarget, ToolApprovalPolicy,
+    AppError, AppResult, CredentialStore, ErrorKind, FetchOverview, FetchProviderInfo,
+    FetchProviderKind, FetchReusableCandidate, FetchReuseSourceCategory, FetchStepTarget,
+    ToolApprovalPolicy,
 };
 use crate::repo;
 use rusqlite::Connection;
@@ -44,17 +44,14 @@ pub struct ResolvedFetchStep {
     pub target: FetchStepTarget,
     pub display_name: String,
     pub source_label: String,
-    pub cost_tier: FetchCostTier,
     pub endpoint_display: String,
     pub is_local_endpoint: bool,
-    pub cost_note: String,
     pub adapter_kind: Option<FetchProviderKind>,
     pub executor: ResolvedFetchExecutor,
 }
 
 #[derive(Clone)]
 pub struct ResolvedFetchPipeline {
-    pub paid_fallback_policy: FetchPaidFallbackPolicy,
     pub steps: Vec<ResolvedFetchStep>,
 }
 
@@ -62,7 +59,6 @@ impl ResolvedFetchPipeline {
     /// Default local-only pipeline (`local_http -> local_browser`), preserving exact legacy behavior.
     pub fn default_local() -> Self {
         Self {
-            paid_fallback_policy: FetchPaidFallbackPolicy::AskBeforePaid,
             steps: vec![local_http_step(repo::fetch::LOCAL_HTTP_STEP_ID), local_browser_step(repo::fetch::LOCAL_BROWSER_STEP_ID)],
         }
     }
@@ -134,10 +130,8 @@ impl ResolvedFetchPipeline {
                         target: step.target.clone(),
                         display_name,
                         source_label: "接入提供商".to_owned(),
-                        cost_tier: FetchCostTier::ReusedQuota,
                         endpoint_display: endpoint,
                         is_local_endpoint: false,
-                        cost_note: cost_note_for(*adapter_kind, FetchCostTier::ReusedQuota, true),
                         adapter_kind: Some(*adapter_kind),
                         executor: ResolvedFetchExecutor::Remote(Arc::new(adapter)),
                     });
@@ -175,10 +169,8 @@ impl ResolvedFetchPipeline {
                         target: step.target.clone(),
                         display_name,
                         source_label: "搜索提供商".to_owned(),
-                        cost_tier: FetchCostTier::ReusedQuota,
                         endpoint_display: endpoint,
                         is_local_endpoint: false,
-                        cost_note: cost_note_for(*adapter_kind, FetchCostTier::ReusedQuota, true),
                         adapter_kind: Some(*adapter_kind),
                         executor: ResolvedFetchExecutor::Remote(Arc::new(adapter)),
                     });
@@ -198,7 +190,6 @@ impl ResolvedFetchPipeline {
                     ) else {
                         continue;
                     };
-                    let cost_tier = rec.cost_tier(has_key);
                     let is_local_endpoint = is_local_or_private_url(&endpoint);
                     let adapter = HttpRemoteFetchAdapter::new(
                         RemoteFetchConfig {
@@ -215,10 +206,8 @@ impl ResolvedFetchPipeline {
                         target: step.target.clone(),
                         display_name: rec.name.clone(),
                         source_label: "检索提供商".to_owned(),
-                        cost_tier,
                         endpoint_display: endpoint,
                         is_local_endpoint,
-                        cost_note: cost_note_for(rec.kind, cost_tier, has_key),
                         adapter_kind: Some(rec.kind),
                         executor: ResolvedFetchExecutor::Remote(Arc::new(adapter)),
                     });
@@ -226,10 +215,7 @@ impl ResolvedFetchPipeline {
             }
         }
 
-        Ok(Self {
-            paid_fallback_policy: config.paid_fallback_policy,
-            steps,
-        })
+        Ok(Self { steps })
     }
 }
 
@@ -239,10 +225,8 @@ pub fn local_http_step(id: &str) -> ResolvedFetchStep {
         target: FetchStepTarget::LocalHttp,
         display_name: "本地静态抓取".to_owned(),
         source_label: "本地".to_owned(),
-        cost_tier: FetchCostTier::FreeLocal,
         endpoint_display: "直接 HTTP/HTTPS".to_owned(),
         is_local_endpoint: true,
-        cost_note: "本机直连读取静态 HTML/Markdown/纯文本，零第三方费用。".to_owned(),
         adapter_kind: None,
         executor: ResolvedFetchExecutor::LocalHttp,
     }
@@ -254,10 +238,8 @@ pub fn local_browser_step(id: &str) -> ResolvedFetchStep {
         target: FetchStepTarget::LocalBrowser,
         display_name: "本地内部浏览器".to_owned(),
         source_label: "本地".to_owned(),
-        cost_tier: FetchCostTier::FreeLocal,
         endpoint_display: "隐藏无痕 WebView".to_owned(),
         is_local_endpoint: true,
-        cost_note: "本机隐藏无痕浏览器渲染 SPA 页面，零第三方费用。".to_owned(),
         adapter_kind: None,
         executor: ResolvedFetchExecutor::LocalBrowser,
     }
@@ -311,7 +293,6 @@ pub fn build_fetch_overview(
             has_key,
             available,
             unavailable_reason,
-            cost_tier: FetchCostTier::ReusedQuota,
             step_id,
             enabled_in_pipeline,
         });
@@ -345,7 +326,6 @@ pub fn build_fetch_overview(
             has_key,
             available,
             unavailable_reason,
-            cost_tier: FetchCostTier::ReusedQuota,
             step_id,
             enabled_in_pipeline,
         });
@@ -365,57 +345,30 @@ pub fn build_fetch_overview(
     })
 }
 
-pub fn cost_tier_label(tier: FetchCostTier) -> &'static str {
-    match tier {
-        FetchCostTier::FreeLocal => "免费 · 本地",
-        FetchCostTier::FreeRemote => "免费 · 云端限额",
-        FetchCostTier::ReusedQuota => "复用已有额度",
-        FetchCostTier::PaidApi => "独立付费 API",
-    }
-}
-
-/// Checks whether a step is permitted for the target URL and cost policy.
+/// Checks whether a step is permitted for the target URL.
 pub fn check_step_eligibility(
     step: &ResolvedFetchStep,
     target_url_is_private: bool,
-    policy: FetchPaidFallbackPolicy,
 ) -> Result<(), &'static str> {
     if target_url_is_private && !step.is_local_endpoint {
         return Err("内网/本机地址已跳过公网抓取服务");
     }
-    if policy == FetchPaidFallbackPolicy::LocalOnly && step.cost_tier != FetchCostTier::FreeLocal {
-        return Err("当前策略为仅免费本地，已跳过云端抓取服务");
-    }
     Ok(())
 }
 
-/// Returns `true` when executing this step requires an interactive approval prompt inside
-/// the `web.fetch` pipeline loop (after any outer `Ask`-mode approval for step 0).
+/// Returns `true` when executing this fallback step requires an interactive approval prompt
+/// under `ToolApprovalPolicy::Ask` (step 0 already passed outer `web.fetch` approval).
 pub fn step_requires_confirmation(
     step: &ResolvedFetchStep,
-    policy: FetchPaidFallbackPolicy,
     approval_policy: ToolApprovalPolicy,
     is_fallback_step: bool,
 ) -> bool {
-    match step.cost_tier {
-        FetchCostTier::FreeLocal => {
-            is_fallback_step
-                && matches!(step.executor, ResolvedFetchExecutor::LocalBrowser)
-                && approval_policy == ToolApprovalPolicy::Ask
-        }
-        FetchCostTier::FreeRemote | FetchCostTier::ReusedQuota | FetchCostTier::PaidApi => {
-            match policy {
-                FetchPaidFallbackPolicy::LocalOnly => false,
-                FetchPaidFallbackPolicy::AskBeforePaid => {
-                    // Under Ask, step 0 already presented the enriched provider+cost approval card.
-                    is_fallback_step || approval_policy != ToolApprovalPolicy::Ask
-                }
-                FetchPaidFallbackPolicy::AutoFallback => {
-                    is_fallback_step && approval_policy == ToolApprovalPolicy::Ask
-                }
-            }
-        }
-    }
+    is_fallback_step
+        && approval_policy == ToolApprovalPolicy::Ask
+        && matches!(
+            step.executor,
+            ResolvedFetchExecutor::LocalBrowser | ResolvedFetchExecutor::Remote(_)
+        )
 }
 
 /// Returns `true` when a failed step error should allow trying the next enabled step.
@@ -636,7 +589,7 @@ pub fn resolve_reused_target_for_test(
     conn: &Connection,
     creds: Arc<dyn CredentialStore>,
     target: &FetchStepTarget,
-) -> AppResult<(String, FetchProviderKind, FetchCostTier, String, Arc<dyn RemoteFetchAdapter>)> {
+) -> AppResult<(String, FetchProviderKind, String, Arc<dyn RemoteFetchAdapter>)> {
     match target {
         FetchStepTarget::ReusedModelProvider {
             provider_id,
@@ -661,7 +614,6 @@ pub fn resolve_reused_target_for_test(
             Ok((
                 display_name,
                 *adapter_kind,
-                FetchCostTier::ReusedQuota,
                 endpoint,
                 Arc::new(adapter),
             ))
@@ -689,31 +641,11 @@ pub fn resolve_reused_target_for_test(
             Ok((
                 display_name,
                 *adapter_kind,
-                FetchCostTier::ReusedQuota,
                 endpoint,
                 Arc::new(adapter),
             ))
         }
         _ => Err(AppError::invalid("仅支持对模型接入提供商或搜索提供商复用项发起此测试")),
-    }
-}
-
-pub fn target_cost_tier_from_db(
-    conn: &Connection,
-    creds: &dyn CredentialStore,
-    target: &FetchStepTarget,
-) -> FetchCostTier {
-    match target {
-        FetchStepTarget::LocalHttp | FetchStepTarget::LocalBrowser => FetchCostTier::FreeLocal,
-        FetchStepTarget::ReusedModelProvider { .. }
-        | FetchStepTarget::ReusedSearchProvider { .. } => FetchCostTier::ReusedQuota,
-        FetchStepTarget::FetchProvider { fetch_provider_id } => {
-            let Ok(Some(rec)) = repo::fetch::find(conn, fetch_provider_id) else {
-                return FetchCostTier::PaidApi;
-            };
-            let has_key = has_non_empty_cred(creds, &rec.credential_ref).unwrap_or(false);
-            rec.cost_tier(has_key)
-        }
     }
 }
 
@@ -723,9 +655,9 @@ pub fn describe_step_summary(step: &ResolvedFetchStep) -> String {
             "{} [{} · {}]",
             step.display_name,
             kind_display_name(kind),
-            cost_tier_label(step.cost_tier)
+            step.source_label
         ),
-        None => format!("{} [{}]", step.display_name, cost_tier_label(step.cost_tier)),
+        None => format!("{} [{}]", step.display_name, step.source_label),
     }
 }
 
@@ -778,7 +710,6 @@ mod tests {
         creds.set(&fc.credential_ref, "fc-secret").unwrap();
 
         let cfg = FetchPipelineConfig {
-            paid_fallback_policy: FetchPaidFallbackPolicy::AskBeforePaid,
             steps: vec![
                 FetchPipelineStep {
                     id: "local-http".into(),
@@ -819,9 +750,6 @@ mod tests {
 
         let resolved = ResolvedFetchPipeline::resolve_from_db(&conn, creds.clone()).unwrap();
         assert_eq!(resolved.steps.len(), 5);
-        assert_eq!(resolved.steps[2].cost_tier, FetchCostTier::ReusedQuota);
-        assert_eq!(resolved.steps[3].cost_tier, FetchCostTier::ReusedQuota);
-        assert_eq!(resolved.steps[4].cost_tier, FetchCostTier::PaidApi);
 
         // Clearing Tavily key immediately excludes the reused search step without silent fallback.
         creds.delete(&tv.credential_ref).unwrap();
@@ -842,7 +770,7 @@ mod tests {
     }
 
     #[test]
-    fn enforces_private_url_filter_cost_policy_and_step_cursor_roundtrip() {
+    fn enforces_private_url_filter_and_step_cursor_roundtrip() {
         let local = local_http_step("local-http");
         let creds = Arc::new(InMemoryCredentialStore::new());
         creds.set("k", "v").unwrap();
@@ -864,31 +792,19 @@ mod tests {
             },
             display_name: "Firecrawl".into(),
             source_label: "检索提供商".into(),
-            cost_tier: FetchCostTier::PaidApi,
             endpoint_display: "https://api.firecrawl.dev/v2/scrape".into(),
             is_local_endpoint: false,
-            cost_note: String::new(),
             adapter_kind: Some(FetchProviderKind::Firecrawl),
             executor: ResolvedFetchExecutor::Remote(Arc::new(cloud_adapter)),
         };
 
-        assert!(check_step_eligibility(&local, true, FetchPaidFallbackPolicy::AskBeforePaid).is_ok());
-        assert!(check_step_eligibility(&cloud, true, FetchPaidFallbackPolicy::AutoFallback).is_err());
-        assert!(check_step_eligibility(&cloud, false, FetchPaidFallbackPolicy::LocalOnly).is_err());
-        assert!(check_step_eligibility(&cloud, false, FetchPaidFallbackPolicy::AskBeforePaid).is_ok());
+        assert!(check_step_eligibility(&local, true).is_ok());
+        assert!(check_step_eligibility(&cloud, true).is_err());
+        assert!(check_step_eligibility(&cloud, false).is_ok());
 
-        assert!(step_requires_confirmation(
-            &cloud,
-            FetchPaidFallbackPolicy::AskBeforePaid,
-            ToolApprovalPolicy::Allow,
-            true
-        ));
-        assert!(!step_requires_confirmation(
-            &cloud,
-            FetchPaidFallbackPolicy::AutoFallback,
-            ToolApprovalPolicy::Allow,
-            true
-        ));
+        assert!(step_requires_confirmation(&cloud, ToolApprovalPolicy::Ask, true));
+        assert!(!step_requires_confirmation(&cloud, ToolApprovalPolicy::Allow, true));
+        assert!(!step_requires_confirmation(&cloud, ToolApprovalPolicy::Ask, false));
 
         let encoded = encode_step_cursor("fetch-1", "deadbeef01234567:12");
         assert_eq!(
@@ -1018,10 +934,8 @@ mod tests {
             },
             display_name: "Remote Test".into(),
             source_label: "remote".into(),
-            cost_tier: FetchCostTier::PaidApi,
             endpoint_display: "https://api.remote.example.test:9443/scrape".into(),
             is_local_endpoint: false,
-            cost_note: String::new(),
             adapter_kind: Some(FetchProviderKind::Firecrawl),
             executor: ResolvedFetchExecutor::Remote(Arc::new(CountingRemoteAdapter {
                 endpoint: "https://api.remote.example.test:9443/scrape",
@@ -1228,7 +1142,6 @@ mod tests {
         .unwrap();
 
         let cfg = FetchPipelineConfig {
-            paid_fallback_policy: FetchPaidFallbackPolicy::AutoFallback,
             steps: vec![
                 FetchPipelineStep {
                     id: "disabled-local-http".into(),
@@ -1349,11 +1262,6 @@ mod tests {
             ids,
             vec!["enabled-local-browser", "model-ok", "search-ok", "fetch-optional"]
         );
-        assert_eq!(resolved.paid_fallback_policy, FetchPaidFallbackPolicy::AutoFallback);
-        assert_eq!(resolved.steps[0].cost_tier, FetchCostTier::FreeLocal);
-        assert_eq!(resolved.steps[1].cost_tier, FetchCostTier::ReusedQuota);
-        assert_eq!(resolved.steps[2].cost_tier, FetchCostTier::ReusedQuota);
-        assert_eq!(resolved.steps[3].cost_tier, FetchCostTier::FreeRemote);
 
         let overview = build_fetch_overview(&conn, creds.as_ref()).unwrap();
         assert_eq!(overview.model_candidates.len(), 3);
@@ -1405,12 +1313,7 @@ mod tests {
     }
 
     #[test]
-    fn cost_labels_confirmations_fallbacks_cursor_edges_and_step_summary() {
-        assert_eq!(cost_tier_label(FetchCostTier::FreeLocal), "免费 · 本地");
-        assert_eq!(cost_tier_label(FetchCostTier::FreeRemote), "免费 · 云端限额");
-        assert_eq!(cost_tier_label(FetchCostTier::ReusedQuota), "复用已有额度");
-        assert_eq!(cost_tier_label(FetchCostTier::PaidApi), "独立付费 API");
-
+    fn confirmations_fallbacks_cursor_edges_and_step_summary() {
         let local = local_http_step("local-http");
         let browser = local_browser_step("local-browser");
         let adapter = CountingRemoteAdapter {
@@ -1422,51 +1325,25 @@ mod tests {
         assert_eq!(adapter.kind(), FetchProviderKind::Firecrawl);
         assert_eq!(adapter.display_name(), "Remote Test");
         assert_eq!(adapter.endpoint_url(), "https://remote.example.test/fetch");
-        let paid = ResolvedFetchStep {
-            id: "paid".into(),
+        let remote = ResolvedFetchStep {
+            id: "remote".into(),
             target: FetchStepTarget::FetchProvider {
                 fetch_provider_id: "p".into(),
             },
             display_name: "Remote Test".into(),
             source_label: "检索提供商".into(),
-            cost_tier: FetchCostTier::PaidApi,
             endpoint_display: "https://remote.example.test/fetch".into(),
             is_local_endpoint: false,
-            cost_note: String::new(),
             adapter_kind: Some(FetchProviderKind::Firecrawl),
             executor: ResolvedFetchExecutor::Remote(Arc::new(adapter)),
         };
 
-        assert!(step_requires_confirmation(
-            &browser,
-            FetchPaidFallbackPolicy::AskBeforePaid,
-            ToolApprovalPolicy::Ask,
-            true
-        ));
-        assert!(!step_requires_confirmation(
-            &browser,
-            FetchPaidFallbackPolicy::AskBeforePaid,
-            ToolApprovalPolicy::Ask,
-            false
-        ));
-        assert!(!step_requires_confirmation(
-            &paid,
-            FetchPaidFallbackPolicy::LocalOnly,
-            ToolApprovalPolicy::Ask,
-            true
-        ));
-        assert!(!step_requires_confirmation(
-            &paid,
-            FetchPaidFallbackPolicy::AskBeforePaid,
-            ToolApprovalPolicy::Ask,
-            false
-        ));
-        assert!(step_requires_confirmation(
-            &paid,
-            FetchPaidFallbackPolicy::AutoFallback,
-            ToolApprovalPolicy::Ask,
-            true
-        ));
+        assert!(step_requires_confirmation(&browser, ToolApprovalPolicy::Ask, true));
+        assert!(!step_requires_confirmation(&browser, ToolApprovalPolicy::Ask, false));
+        assert!(!step_requires_confirmation(&browser, ToolApprovalPolicy::Allow, true));
+        assert!(step_requires_confirmation(&remote, ToolApprovalPolicy::Ask, true));
+        assert!(!step_requires_confirmation(&remote, ToolApprovalPolicy::Ask, false));
+        assert!(!step_requires_confirmation(&remote, ToolApprovalPolicy::Allow, true));
 
         let cancel = CancellationToken::new();
         assert!(!should_continue_pipeline_fallback(
@@ -1515,80 +1392,12 @@ mod tests {
         let raw = "version:1";
         assert_eq!(encode_step_cursor(&long_step, raw), raw);
 
-        assert!(describe_step_summary(&paid).contains("独立付费 API"));
-        assert!(describe_step_summary(&paid).contains("Firecrawl"));
+        assert!(describe_step_summary(&remote).contains("检索提供商"));
+        assert!(describe_step_summary(&remote).contains("Firecrawl"));
         let local_summary = describe_step_summary(&local);
         assert!(local_summary.contains("本地静态抓取"));
-        assert!(local_summary.contains("免费 · 本地"));
-
-        let conn = repo::test_conn();
-        let creds = Arc::new(InMemoryCredentialStore::new());
-        assert_eq!(
-            target_cost_tier_from_db(&conn, creds.as_ref(), &FetchStepTarget::LocalHttp),
-            FetchCostTier::FreeLocal
-        );
-        assert_eq!(
-            target_cost_tier_from_db(&conn, creds.as_ref(), &FetchStepTarget::LocalBrowser),
-            FetchCostTier::FreeLocal
-        );
-        assert_eq!(
-            target_cost_tier_from_db(
-                &conn,
-                creds.as_ref(),
-                &FetchStepTarget::ReusedModelProvider {
-                    provider_id: "p".into(),
-                    adapter_kind: FetchProviderKind::Zhipu,
-                }
-            ),
-            FetchCostTier::ReusedQuota
-        );
-        assert_eq!(
-            target_cost_tier_from_db(
-                &conn,
-                creds.as_ref(),
-                &FetchStepTarget::ReusedSearchProvider {
-                    search_provider_id: "s".into(),
-                    adapter_kind: FetchProviderKind::Tavily,
-                }
-            ),
-            FetchCostTier::ReusedQuota
-        );
-        assert_eq!(
-            target_cost_tier_from_db(
-                &conn,
-                creds.as_ref(),
-                &FetchStepTarget::FetchProvider {
-                    fetch_provider_id: "missing".into()
-                }
-            ),
-            FetchCostTier::PaidApi
-        );
-        let jina = repo::fetch::create(
-            &conn,
-            &FetchProviderCreateInput {
-                kind: FetchProviderKind::Jina,
-                name: "Jina".into(),
-                api_key: None,
-                base_url: None,
-                account_id: None,
-                auth_optional: true,
-                add_to_pipeline: false,
-            },
-        )
-        .unwrap();
-        let target = FetchStepTarget::FetchProvider {
-            fetch_provider_id: jina.id.clone(),
-        };
-        assert_eq!(
-            target_cost_tier_from_db(&conn, creds.as_ref(), &target),
-            FetchCostTier::FreeRemote
-        );
-        creds.set(&jina.credential_ref, "jina-key").unwrap();
-        assert_eq!(
-            target_cost_tier_from_db(&conn, creds.as_ref(), &target),
-            FetchCostTier::PaidApi
-        );
-        let _ = paid;
+        assert!(local_summary.contains("本地"));
+        let _ = remote;
         let _ = browser;
     }
 
@@ -1663,10 +1472,8 @@ mod tests {
             },
             display_name: "Edge Remote".into(),
             source_label: "检索提供商".into(),
-            cost_tier: FetchCostTier::PaidApi,
             endpoint_display: endpoint_display.into(),
             is_local_endpoint: false,
-            cost_note: String::new(),
             adapter_kind: Some(FetchProviderKind::Firecrawl),
             executor: ResolvedFetchExecutor::Remote(Arc::new(adapter)),
         }

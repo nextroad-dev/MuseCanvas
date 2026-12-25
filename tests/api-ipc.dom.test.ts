@@ -2166,7 +2166,6 @@ defineWrapperCases('Tauri API: version metadata, branching, previews & export', 
 const shortcutBindingList = [
   { commandId: 'newConversation', scope: 'global', chord: 'CommandOrControl+N' },
 ]
-const smartFilterAst = { all: [{ field: 'title', contains: 'Plan' }] }
 const batchInput = {
   ids: ['conv-1', 'conv-2'],
   action: 'archive',
@@ -2206,60 +2205,6 @@ defineWrapperCases('Tauri API: shortcuts, favorites, filters, batches, trash & w
     run: () => api.messageSetFavorite('msg-1', true),
     command: 'message_set_favorite',
     args: { messageId: 'msg-1', favorite: true },
-  },
-  {
-    exportName: 'messageListFavorites',
-    label: 'defaults projectId to null',
-    run: () => api.messageListFavorites(),
-    command: 'message_list_favorites',
-    args: { projectId: null },
-  },
-  {
-    exportName: 'messageListFavorites',
-    label: 'explicit projectId',
-    run: () => api.messageListFavorites('project-1'),
-    command: 'message_list_favorites',
-    args: { projectId: 'project-1' },
-  },
-  {
-    exportName: 'smartFilterList',
-    label: 'defaults projectId to null',
-    run: () => api.smartFilterList(),
-    command: 'smart_filter_list',
-    args: { projectId: null },
-  },
-  {
-    exportName: 'smartFilterList',
-    label: 'explicit projectId',
-    run: () => api.smartFilterList('project-1'),
-    command: 'smart_filter_list',
-    args: { projectId: 'project-1' },
-  },
-  {
-    exportName: 'smartFilterSave',
-    label: 'defaults projectId and id to null',
-    run: () => api.smartFilterSave('Planned', smartFilterAst),
-    command: 'smart_filter_save',
-    args: { id: null, name: 'Planned', projectId: null, filterAst: smartFilterAst },
-  },
-  {
-    exportName: 'smartFilterSave',
-    label: 'explicit projectId and id',
-    run: () => api.smartFilterSave('Planned', smartFilterAst, 'project-1', 'filter-1'),
-    command: 'smart_filter_save',
-    args: {
-      id: 'filter-1',
-      name: 'Planned',
-      projectId: 'project-1',
-      filterAst: smartFilterAst,
-    },
-  },
-  {
-    exportName: 'smartFilterDelete',
-    label: 'deletes by id',
-    run: () => api.smartFilterDelete('filter-1'),
-    command: 'smart_filter_delete',
-    args: { id: 'filter-1' },
   },
   {
     exportName: 'conversationBatchAction',
@@ -2354,20 +2299,6 @@ defineWrapperCases('Tauri API: shortcuts, favorites, filters, batches, trash & w
     run: () => api.windowSummonMain(),
     command: 'window_summon_main',
     args: undefined,
-  },
-  {
-    exportName: 'windowGlobalShortcutGet',
-    label: 'no args',
-    run: () => api.windowGlobalShortcutGet(),
-    command: 'window_global_shortcut_get',
-    args: undefined,
-  },
-  {
-    exportName: 'windowGlobalShortcutSet',
-    label: 'sets enabled and chord',
-    run: () => api.windowGlobalShortcutSet(true, 'CommandOrControl+Shift+Space'),
-    command: 'window_global_shortcut_set',
-    args: { enabled: true, chord: 'CommandOrControl+Shift+Space' },
   },
   {
     exportName: 'captureScreenRegion',
@@ -2844,17 +2775,9 @@ defineWrapperCases('Tauri API: visual editing', [
 ])
 
 // ---------------------------------------------------------------------------
-// Agent routing, parallel compare, task control & evidence (D01-D05)
+// Parallel compare, task control & evidence (D02-D05)
 // ---------------------------------------------------------------------------
 
-const routingRuleList = [
-  {
-    taskKind: 'coding',
-    primaryId: 'model-1',
-    allowedFallbacks: ['model-2'],
-    consent: true,
-  },
-]
 const compareBranches = [
   {
     runId: 'run-1',
@@ -2881,33 +2804,7 @@ const locateScope = {
   versionId: 'ver-1',
 }
 
-defineWrapperCases('Tauri API: routing, compare, task control & evidence', [
-  {
-    exportName: 'routingRulesGet',
-    label: 'no args',
-    run: () => api.routingRulesGet(),
-    command: 'routing_rules_get',
-    args: undefined,
-  },
-  {
-    exportName: 'routingRulesSave',
-    label: 'wraps rules',
-    run: () => api.routingRulesSave(routingRuleList),
-    command: 'routing_rules_save',
-    args: { rules: routingRuleList },
-  },
-  {
-    exportName: 'routingResolveFallback',
-    label: 'forwards routing inputs',
-    run: () =>
-      api.routingResolveFallback('coding', 'rateLimit', ['model-1', 'model-2']),
-    command: 'routing_resolve_fallback',
-    args: {
-      taskKind: 'coding',
-      errorKind: 'rateLimit',
-      availableModelIds: ['model-1', 'model-2'],
-    },
-  },
+defineWrapperCases('Tauri API: compare, task control & evidence', [
   {
     exportName: 'compareRunStart',
     label: 'defaults optional fields',
@@ -3542,12 +3439,6 @@ const customTypeDefinition = {
   renderer: { kind: 'html' },
   exportModes: ['html'],
 }
-const syncScopeInput = {
-  projectId: 'project-1',
-  selectedVersionIds: ['ver-1', 'ver-2'],
-  includeAssets: true,
-  includeBoard: true,
-}
 
 defineWrapperCases('Tauri API: board, dependencies, workflows, storage, transfer, custom types & sync', [
   {
@@ -3753,105 +3644,6 @@ defineWrapperCases('Tauri API: board, dependencies, workflows, storage, transfer
     command: 'custom_artifact_type_unregister',
     args: { typeKey: 'custom-card' },
   },
-  {
-    exportName: 'syncConfigGet',
-    label: 'no args',
-    run: () => api.syncConfigGet(),
-    command: 'sync_config_get',
-    args: undefined,
-  },
-  {
-    exportName: 'syncPreviewScope',
-    label: 'defaults include flags to false',
-    run: () => api.syncPreviewScope('project-1', ['ver-1']),
-    command: 'sync_preview_scope',
-    args: {
-      projectId: 'project-1',
-      selectedVersionIds: ['ver-1'],
-      includeBoard: false,
-      includeAssets: false,
-    },
-  },
-  {
-    exportName: 'syncPreviewScope',
-    label: 'forwards distinct include flags',
-    run: () => api.syncPreviewScope('project-1', ['ver-1'], true, false),
-    command: 'sync_preview_scope',
-    args: {
-      projectId: 'project-1',
-      selectedVersionIds: ['ver-1'],
-      includeBoard: true,
-      includeAssets: false,
-    },
-  },
-  {
-    exportName: 'syncEnable',
-    label: 'defaults optional fields',
-    run: () => api.syncEnable('https://sync.example.test', ['project-1'], 'device-2'),
-    command: 'sync_enable',
-    args: {
-      endpoint: 'https://sync.example.test',
-      projectIds: ['project-1'],
-      pairedDeviceId: 'device-2',
-      selectedVersionIds: null,
-      includeAssets: false,
-      includeBoard: false,
-      pairingSecret: null,
-      projectScopes: null,
-    },
-  },
-  {
-    exportName: 'syncEnable',
-    label: 'explicit optional fields',
-    run: () =>
-      api.syncEnable(
-        'https://sync.example.test',
-        ['project-1'],
-        'device-2',
-        ['ver-1'],
-        true,
-        false,
-        'pair-secret',
-        [syncScopeInput],
-      ),
-    command: 'sync_enable',
-    args: {
-      endpoint: 'https://sync.example.test',
-      projectIds: ['project-1'],
-      pairedDeviceId: 'device-2',
-      selectedVersionIds: ['ver-1'],
-      includeAssets: true,
-      includeBoard: false,
-      pairingSecret: 'pair-secret',
-      projectScopes: [syncScopeInput],
-    },
-  },
-  {
-    exportName: 'syncRunOnce',
-    label: 'sends empty args object',
-    run: () => api.syncRunOnce(),
-    command: 'sync_run_once',
-    args: {},
-  },
-  {
-    exportName: 'syncDisableAndRevoke',
-    label: 'no args',
-    run: () => api.syncDisableAndRevoke(),
-    command: 'sync_disable_and_revoke',
-    args: undefined,
-  },
-  {
-    exportName: 'syncConfirmRemoteDelete',
-    label: 'forwards confirmation without remote receipt',
-    run: () => api.syncConfirmRemoteDelete('project-1', 'object-1', true),
-    command: 'sync_confirm_remote_delete',
-    args: {
-      projectId: 'project-1',
-      objectId: 'object-1',
-      confirmed: true,
-      remoteReceiptId: null,
-    },
-  },
 ])
 
 // ---------------------------------------------------------------------------
@@ -3926,7 +3718,6 @@ const channelCases: ChannelCase[] = [
       toolApprovalPolicy: null,
       webSearchEnabled: null,
       editTarget: null,
-      taskKind: null,
     },
     events: [{ type: 'delta', text: 'Hi' }],
   },
@@ -3947,7 +3738,6 @@ const channelCases: ChannelCase[] = [
         'ask',
         true,
         editTargetRef,
-        'artifact',
       ),
     command: 'chat_send',
     args: {
@@ -3962,7 +3752,6 @@ const channelCases: ChannelCase[] = [
       toolApprovalPolicy: 'ask',
       webSearchEnabled: true,
       editTarget: editTargetRef,
-      taskKind: 'artifact',
     },
     events: [{ type: 'done', requestId: 'req-1' }],
   },
@@ -3980,7 +3769,6 @@ const channelCases: ChannelCase[] = [
       searchProviderId: null,
       toolApprovalPolicy: null,
       webSearchEnabled: null,
-      taskKind: null,
     },
     events: [{ type: 'delta', text: 'Retry' }],
   },
@@ -3997,7 +3785,6 @@ const channelCases: ChannelCase[] = [
         'search-1',
         'allow',
         false,
-        'analysis',
       ),
     command: 'chat_retry',
     args: {
@@ -4008,7 +3795,6 @@ const channelCases: ChannelCase[] = [
       searchProviderId: 'search-1',
       toolApprovalPolicy: 'allow',
       webSearchEnabled: false,
-      taskKind: 'analysis',
     },
     events: [{ type: 'done', requestId: 'req-2' }],
   },
@@ -4028,7 +3814,6 @@ const channelCases: ChannelCase[] = [
       searchProviderId: null,
       toolApprovalPolicy: null,
       webSearchEnabled: null,
-      taskKind: null,
     },
     events: [{ type: 'delta', text: 'Edited reply' }],
   },
@@ -4047,7 +3832,6 @@ const channelCases: ChannelCase[] = [
         'search-1',
         'deny',
         true,
-        'coding',
       ),
     command: 'chat_edit_resend',
     args: {
@@ -4060,7 +3844,6 @@ const channelCases: ChannelCase[] = [
       searchProviderId: 'search-1',
       toolApprovalPolicy: 'deny',
       webSearchEnabled: true,
-      taskKind: 'coding',
     },
     events: [{ type: 'done', requestId: 'req-3' }],
   },

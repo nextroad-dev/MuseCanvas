@@ -11,7 +11,6 @@ import { Switch } from '@/components/ui/switch'
 import { api } from '@/lib/backend'
 import { cn } from '@/lib/cn'
 import type {
-  FetchCostTier,
   FetchOverview,
   FetchPipelineStep,
   FetchProviderInfo,
@@ -27,17 +26,8 @@ import { SettingsDrillRow } from './settings-drill-row'
 import {
   deriveFetchProviderStatus,
   deriveSearchProviderStatus,
-  fetchCostTierLabel,
-  fetchCostTierVariant,
 } from './settings-status'
-import { FETCH_KIND_META, resolveFetchStepMeta, sameFetchStepTarget } from './web-fetch-settings'
-
-const COST_TIER_ORDER: Record<FetchCostTier, number> = {
-  freeLocal: 0,
-  freeRemote: 1,
-  reusedQuota: 2,
-  paidApi: 3,
-}
+import { FETCH_KIND_META, sameFetchStepTarget } from './web-fetch-settings'
 
 export type UnifiedToolProviderKind =
   | 'tavily'
@@ -118,13 +108,7 @@ export function buildPipelineWithReuseToggled(
     target,
     enabled: true,
   }
-  const next = [...overview.config.steps]
-  const insertAfter = next.reduce((last, step, idx) => {
-    const tier = resolveFetchStepMeta(step, overview).costTier
-    return COST_TIER_ORDER[tier] <= COST_TIER_ORDER.reusedQuota ? idx : last
-  }, -1)
-  next.splice(insertAfter + 1, 0, newStep)
-  return next
+  return [...overview.config.steps, newStep]
 }
 
 export function ToolProvidersOverviewPage({
@@ -170,7 +154,6 @@ export function ToolProvidersOverviewPage({
     setError(null)
     try {
       const updated = await api.fetchPipelineUpdate({
-        paidFallbackPolicy: fetchOverview.config.paidFallbackPolicy,
         steps: nextSteps,
       })
       onOverviewChange(updated)
@@ -300,9 +283,6 @@ export function ToolProvidersOverviewPage({
               status={
                 <span className="inline-flex flex-wrap items-center justify-end gap-1.5">
                   <Badge variant="neutral">抓取</Badge>
-                  <Badge variant={fetchCostTierVariant(fp.costTier)}>
-                    {fetchCostTierLabel(fp.costTier)}
-                  </Badge>
                   <span
                     className={cn(
                       st.tone === 'success' && 'text-success',
@@ -364,7 +344,7 @@ export function ToolProvidersOverviewPage({
         title="测试复用抓取连接？"
         description={
           reusedPreview
-            ? `将向「${reusedPreview.preview.providerName}」（${reusedPreview.preview.endpoint}）发送 1 次 ${reusedPreview.preview.testUrl} 抓取测试。\n${reusedPreview.preview.potentialCostNote}`
+            ? `将向「${reusedPreview.preview.providerName}」（${reusedPreview.preview.endpoint}）发送 1 次 ${reusedPreview.preview.testUrl} 抓取测试。`
             : ''
         }
         confirmLabel="发送测试"
@@ -475,7 +455,6 @@ export function ToolProviderNewPage({
             true,
           )
           await api.fetchPipelineUpdate({
-            paidFallbackPolicy: latestOverview.config.paidFallbackPolicy,
             steps: nextSteps,
           })
         }

@@ -31,7 +31,6 @@ const CATEGORY_LABEL: Record<string, string> = {
   mcp: 'MCP 连接',
   oauth: '账号登录',
   preview: '作品预览',
-  sync: '跨设备同步',
   catalog: '能力目录',
 }
 
@@ -46,6 +45,20 @@ function formatTime(ts: number): string {
     return new Date(ts).toLocaleString('zh-CN', { hour12: false })
   } catch {
     return String(ts)
+  }
+}
+
+function outcomeToneClass(outcome: string): string {
+  switch (outcome) {
+    case 'allowed':
+      return 'text-accent'
+    case 'blocked_offline':
+    case 'blocked_denied':
+      return 'text-warning'
+    case 'error':
+      return 'text-danger'
+    default:
+      return 'text-muted-foreground'
   }
 }
 
@@ -97,12 +110,9 @@ export function PrivacySettings() {
   }
 
   return (
-    <div className="flex flex-col gap-6">
-      <section className="divide-y divide-border rounded-card border border-border bg-surface px-4">
-        <PreferenceRow
-          title="严格离线模式"
-          description="开启后立即取消全部在途请求、清除联网预览并切换至零外联 CSP，阻断模型、检索、抓取、MCP、登录与同步等所有外部连接；重启后保持。"
-        >
+    <div className="flex flex-col gap-4">
+      <section aria-label="严格离线模式" className="settings-card flex flex-col">
+        <PreferenceRow title="严格离线模式">
           <Switch
             checked={strictOffline}
             disabled={toggling}
@@ -110,7 +120,7 @@ export function PrivacySettings() {
             onCheckedChange={(checked) => void handleToggleOffline(checked)}
           />
         </PreferenceRow>
-        <div className="flex items-center gap-2 py-3 text-xs text-muted-foreground">
+        <div className="flex items-center gap-2 border-t border-border py-3 text-xs text-muted-foreground">
           {strictOffline ? (
             <>
               <ShieldCheckIcon className={cn(iconSize.sm, 'shrink-0 text-accent')} aria-hidden="true" />
@@ -125,22 +135,16 @@ export function PrivacySettings() {
         </div>
       </section>
 
-      <section className="flex flex-col gap-3">
-        <div className="flex items-center justify-between gap-2">
-          <div>
-            <h2 className="text-module text-foreground">本机外发记录</h2>
-            <p className="text-xs text-muted-foreground">
-              仅在本机记录时间、目的地主机、类别、字节数与结果；严禁保存消息正文、请求头、系统路径或凭据。
-            </p>
-          </div>
-          <div className="flex items-center gap-2">
+      <section aria-label="本机外发记录" className="settings-card flex flex-col">
+        <PreferenceRow title="本机外发记录">
+          <div className="flex shrink-0 items-center gap-2">
             <button
               type="button"
               onClick={() => void loadAudit()}
               disabled={loading}
-              className={buttonClass('ghost', 'sm')}
+              className={buttonClass('tonal', 'sm')}
             >
-              <ArrowClockwiseIcon className={iconSize.xs} aria-hidden="true" />
+              <ArrowClockwiseIcon className={cn(iconSize.xs, loading && 'motion-spin')} aria-hidden="true" />
               <span>刷新</span>
             </button>
             <button
@@ -153,58 +157,48 @@ export function PrivacySettings() {
               <span>清除记录</span>
             </button>
           </div>
-        </div>
+        </PreferenceRow>
 
         {error && (
           <div
             role="alert"
-            className="flex items-center gap-2 rounded-control border border-danger-border bg-danger-soft px-3 py-2 text-xs text-danger"
+            className="flex items-center gap-2 border-b border-border py-2.5 text-xs text-danger last:border-b-0"
           >
             <WarningCircleIcon className={iconSize.sm} aria-hidden="true" />
             <span>{error}</span>
           </div>
         )}
 
-        <div className="overflow-hidden rounded-card border border-border bg-surface">
-          {entries.length === 0 ? (
-            <div className="px-4 py-8 text-center text-xs text-muted-foreground">
-              {loading ? '正在读取本机外发记录…' : '暂无外发记录'}
-            </div>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full border-collapse text-left text-xs">
-                <thead className="border-b border-border bg-tonal text-muted-foreground">
-                  <tr>
-                    <th className="px-3 py-2 font-medium">时间</th>
-                    <th className="px-3 py-2 font-medium">目的地主机</th>
-                    <th className="px-3 py-2 font-medium">类别</th>
-                    <th className="px-3 py-2 font-medium">用量</th>
-                    <th className="px-3 py-2 font-medium">结果</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border text-foreground">
-                  {entries.map((item) => (
-                    <tr key={item.id}>
-                      <td className="whitespace-nowrap px-3 py-2 font-mono text-muted-foreground">
-                        {formatTime(item.timestamp)}
-                      </td>
-                      <td className="px-3 py-2 font-mono">{item.destination}</td>
-                      <td className="whitespace-nowrap px-3 py-2">
-                        {CATEGORY_LABEL[item.category] ?? item.category}
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2 font-mono text-muted-foreground">
-                        {formatBytes(item.bytes)}
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2">
-                        {OUTCOME_LABEL[item.outcome] ?? item.outcome}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </div>
+        {entries.length === 0 ? (
+          <div className="py-8 text-center text-xs text-muted-foreground">
+            {loading ? '正在读取本机外发记录…' : '暂无外发记录'}
+          </div>
+        ) : (
+          <ul className="divide-y divide-border">
+            {entries.map((item) => (
+              <li key={item.id} className="flex items-start justify-between gap-3 py-3">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="truncate font-mono text-sm text-foreground">
+                      {item.destination}
+                    </span>
+                    <span className="rounded-pill bg-tonal px-2 py-0.5 text-2xs text-muted-foreground">
+                      {CATEGORY_LABEL[item.category] ?? item.category}
+                    </span>
+                  </div>
+                  <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs text-muted-foreground tabular-nums">
+                    <span>{formatTime(item.timestamp)}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{formatBytes(item.bytes)}</span>
+                  </div>
+                </div>
+                <span className={cn('shrink-0 text-xs font-medium', outcomeToneClass(item.outcome))}>
+                  {OUTCOME_LABEL[item.outcome] ?? item.outcome}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
       </section>
 
       <ConfirmDialog

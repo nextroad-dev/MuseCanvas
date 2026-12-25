@@ -8,7 +8,7 @@
 //! - HTTP 401/403 -> `ErrorKind::Auth`, 429 -> `ErrorKind::RateLimit`, other non-2xx -> `Provider`,
 //!   transport/timeout -> `Network`.
 
-use crate::contract::{AppError, AppResult, CredentialStore, ErrorKind, FetchCostTier, FetchProviderKind};
+use crate::contract::{AppError, AppResult, CredentialStore, ErrorKind, FetchProviderKind};
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
@@ -78,39 +78,6 @@ pub fn kind_display_name(kind: FetchProviderKind) -> &'static str {
         FetchProviderKind::Parallel => "Parallel Extract",
         FetchProviderKind::Cloudflare => "Cloudflare Browser Rendering",
         FetchProviderKind::Crawl4ai => "Crawl4AI",
-    }
-}
-
-pub fn cost_note_for(kind: FetchProviderKind, tier: FetchCostTier, has_key: bool) -> String {
-    match (kind, tier) {
-        (FetchProviderKind::Jina, FetchCostTier::FreeRemote) => {
-            "Jina 无密钥模式免费（约 20 RPM/IP 限频）；不消耗付费额度。".to_owned()
-        }
-        (FetchProviderKind::Jina, _) if has_key => {
-            "将向 Jina Reader 发送 1 次抓取请求并按返回 Token 扣减额度（免费 Key 仅限非商用 CC-BY-NC）。".to_owned()
-        }
-        (FetchProviderKind::Cloudflare, _) => {
-            "Cloudflare Browser Rendering 含每日 10 分钟免费浏览器时长，超额按 $0.09/小时计费（保守归入独立付费档位）。".to_owned()
-        }
-        (FetchProviderKind::Tavily, FetchCostTier::ReusedQuota) => {
-            "将复用 Tavily 搜索凭据发送提取请求：默认 basic（每 5 页 1 credit），Agent 可按需传 extractDepth=\"advanced\"（每 5 页 2 credits）。".to_owned()
-        }
-        (FetchProviderKind::Exa, FetchCostTier::ReusedQuota) => {
-            "将复用 Exa 搜索凭据发送 1 次正文提取（仅请求 text，约 $1/千页，与搜索共享额度）。".to_owned()
-        }
-        (FetchProviderKind::Zhipu, FetchCostTier::ReusedQuota) => {
-            "将复用智谱 AI 模型凭据发送 1 次 Web Reader 请求，按智谱开放平台账号额度计费。".to_owned()
-        }
-        (_, FetchCostTier::FreeLocal) => {
-            "本地或局域网自托管抓取服务，不产生第三方云端费用。".to_owned()
-        }
-        (_, FetchCostTier::ReusedQuota) => {
-            "将复用已有服务商凭据发送 1 次抓取请求，可能按原服务商套餐扣减共享额度。".to_owned()
-        }
-        _ => format!(
-            "将向 {} 官方端点发送 1 次抓取请求，可能按服务商套餐扣减额度（非实际账单报价）。",
-            kind_display_name(kind)
-        ),
     }
 }
 
@@ -1464,16 +1431,6 @@ mod coverage_gaps {
             resolve_endpoint_url(FetchProviderKind::Crawl4ai, Some("http://c4.local/md"), None).unwrap(),
             "http://c4.local/md"
         );
-
-        assert!(cost_note_for(FetchProviderKind::Jina, FetchCostTier::FreeRemote, false).contains("免费"));
-        assert!(cost_note_for(FetchProviderKind::Jina, FetchCostTier::PaidApi, true).contains("Token"));
-        assert!(cost_note_for(FetchProviderKind::Cloudflare, FetchCostTier::PaidApi, false).contains("Cloudflare"));
-        assert!(cost_note_for(FetchProviderKind::Tavily, FetchCostTier::ReusedQuota, true).contains("Tavily"));
-        assert!(cost_note_for(FetchProviderKind::Exa, FetchCostTier::ReusedQuota, true).contains("Exa"));
-        assert!(cost_note_for(FetchProviderKind::Zhipu, FetchCostTier::ReusedQuota, true).contains("智谱"));
-        assert!(cost_note_for(FetchProviderKind::Unifuncs, FetchCostTier::FreeLocal, false).contains("本地"));
-        assert!(cost_note_for(FetchProviderKind::Unifuncs, FetchCostTier::ReusedQuota, true).contains("复用"));
-        assert!(cost_note_for(FetchProviderKind::Spider, FetchCostTier::PaidApi, true).contains("Spider.cloud"));
 
         for kind in [
             FetchProviderKind::Firecrawl,

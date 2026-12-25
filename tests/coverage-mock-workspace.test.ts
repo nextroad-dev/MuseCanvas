@@ -200,30 +200,9 @@ describe('coverage mock-workspace-082', () => {
     await expectFailure(m.messageSetFavorite('missing', true), 'notFound')
     const fav = await m.messageSetFavorite('msg-a1', true)
     expect(fav.favorite).toBe(true)
-    expect(await m.messageListFavorites()).toHaveLength(3)
-    expect(await m.messageListFavorites('p1')).toHaveLength(1)
-    expect(await m.messageListFavorites('p2')).toHaveLength(1)
-    expect(await m.messageListFavorites('p3')).toHaveLength(0)
     expect(conv3.deletedAt).toBe(500)
 
     expect(await m.conversationPickExportDir()).toContain('Documents')
-
-    expect(await m.smartFilterList()).toEqual([])
-    await expectFailure(m.smartFilterSave('   ', { a: 1 }), 'invalid')
-    const filter1 = await m.smartFilterSave(' My Filter ', { field: 'x' }, 'p1', null)
-    expect(filter1.name).toBe('My Filter')
-    const filter2 = await m.smartFilterSave('Other', { field: 'y' }, 'p2', null)
-    expect(filter2.name).toBe('Other')
-    expect(await m.smartFilterList('p1')).toHaveLength(1)
-    expect(await m.smartFilterList()).toHaveLength(2)
-    const updatedFilter = await m.smartFilterSave('Updated', { field: 'z' }, 'p1', filter1.id)
-    expect(updatedFilter.id).toBe(filter1.id)
-    expect(updatedFilter.createdAt).toBe(filter1.createdAt)
-    const filterWithGivenId = await m.smartFilterSave('Imported', {}, null, 'custom-id')
-    expect(filterWithGivenId.id).toBe('custom-id')
-    await expectFailure(m.smartFilterDelete('missing'), 'notFound')
-    await m.smartFilterDelete(filter2.id)
-    expect(await m.smartFilterList()).toHaveLength(2)
 
     const batch1 = await m.conversationBatchAction({
       requestId: 'req-1',
@@ -318,17 +297,6 @@ describe('coverage mock-workspace-082', () => {
     expect(created.revision).toBe(1)
     expect(created.conversationId).toBeNull()
     expect((await m.windowSummonMain()).windowId).toBe('main')
-
-    const initialShortcut = await m.windowGlobalShortcutGet()
-    expect(initialShortcut.enabled).toBe(false)
-    await expectFailure(m.windowGlobalShortcutSet(true, 'Ctrl'), 'invalid')
-    const defaulted = await m.windowGlobalShortcutSet(true, '   ')
-    expect(defaulted.chord).toBe('Ctrl+Alt+M')
-    expect(defaulted.registered).toBe(true)
-    const customShortcut = await m.windowGlobalShortcutSet(false, 'Alt+Shift+P')
-    expect(customShortcut.chord).toBe('Alt+Shift+P')
-    expect(customShortcut.enabled).toBe(false)
-    expect((await m.windowGlobalShortcutGet()).chord).toBe('Alt+Shift+P')
 
     const staged = await m.captureScreenRegion({
       region: { x: 0, y: 0, width: 2, height: 2 },
@@ -968,27 +936,11 @@ describe('coverage mock-workspace-082', () => {
     expect(isolatedAttr.content).toContain('Updated')
   })
 
-  test('D01-D05 routing compare tasks evidence refresh', async () => {
+  test('D02-D05 compare tasks evidence refresh', async () => {
     const conv = makeConversation({ id: 'conv-1', projectId: 'p1' })
     const convOther = makeConversation({ id: 'conv-2', projectId: 'p2' })
     const h = makeHarness({ conversations: [conv, convOther] })
     const m = h.mock
-    expect(await m.routingRulesGet()).toEqual([])
-    const rules = await m.routingRulesSave([
-      { taskKind: 'chat', consent: true, allowedFallbacks: ['model-b', 'model-c'] },
-      { taskKind: 'vision', consent: false, allowedFallbacks: ['model-b'] },
-    ] as never)
-    expect(rules[0].updatedAt).toBeNumber()
-    const auth = await m.routingResolveFallback('chat', 'auth', ['model-b'])
-    expect(auth.requiresReauth).toBe(true)
-    const noConsent = await m.routingResolveFallback('vision', 'rateLimit', ['model-b'])
-    expect(noConsent.switched).toBe(false)
-    const notRate = await m.routingResolveFallback('chat', 'timeout', ['model-b'])
-    expect(notRate.selectedModelId).toBeNull()
-    const selectedFallback = await m.routingResolveFallback('chat', 'rateLimit', ['model-c'])
-    expect(selectedFallback.selectedModelId).toBe('model-c')
-    const noFallback = await m.routingResolveFallback('chat', 'rateLimit', ['other'])
-    expect(noFallback.reason).toContain('无可用备用模型')
 
     await expectFailure(m.compareRunStart('conv-1', ['m1'], 1000), 'invalid')
     await expectFailure(m.compareRunStart('missing', ['m1', 'm2'], 1000), 'notFound')
@@ -1940,7 +1892,7 @@ describe('coverage mock-workspace-082', () => {
     expect(resumed3.status).toBe('completed')
   })
 
-  test('F04-F08 storage transfer custom types and sync', async () => {
+  test('F04-F07 storage transfer custom types', async () => {
     const h = makeHarness()
     const m = h.mock
 
@@ -2016,113 +1968,5 @@ describe('coverage mock-workspace-082', () => {
     expect(await m.customArtifactTypeUnregister(' my_card ')).toBe(true)
     expect((await m.customArtifactTypeList()).find((t) => t.typeKey === 'my_card')?.active).toBe(false)
     expect(await m.customArtifactTypeUnregister('missing_type')).toBe(false)
-
-    const initialSync = await m.syncConfigGet()
-    expect(initialSync.enabled).toBe(false)
-    const runDisabled = await m.syncRunOnce()
-    expect(runDisabled.cursor).toBe('disabled')
-    expect(runDisabled.syncedObjects).toBe(0)
-    const previewDefault = await m.syncPreviewScope('p1', ['v1'])
-    expect(previewDefault.includedAssets).toEqual([])
-    expect(previewDefault.includedBoard).toBe(false)
-    const previewFull = await m.syncPreviewScope('p1', ['v1', 'v2'], true, true)
-    expect(previewFull.includedAssets).toEqual(['asset-preview'])
-    expect(previewFull.includedBoard).toBe(true)
-
-    await expectFailure(m.syncEnable('not a url', ['p1'], 'dev'), 'invalid')
-    await expectFailure(m.syncEnable('https://user:pass@example.com', ['p1'], 'dev'), 'invalid')
-    await expectFailure(m.syncEnable('https://example.com/#frag', ['p1'], 'dev'), 'invalid')
-    await expectFailure(m.syncEnable('http://example.com', ['p1'], 'dev'), 'invalid')
-    await expectFailure(m.syncEnable('https://example.com', ['p1'], '   '), 'invalid')
-    await expectFailure(
-      m.syncEnable('https://example.com', ['p1'], 'dev', null, false, false, null, [
-        { projectId: '   ', selectedVersionIds: [], includeAssets: false, includeBoard: false },
-      ] as never),
-      'invalid',
-    )
-    await expectFailure(
-      m.syncEnable('https://example.com', ['p1'], 'dev', null, false, false, null, [
-        { projectId: 'p2', selectedVersionIds: [], includeAssets: false, includeBoard: false },
-      ] as never),
-      'invalid',
-    )
-    const enabled = await m.syncEnable(
-      'https://sync.example.com///',
-      ['p2', 'p1'],
-      ' dev-one/// ',
-      [' v2 ', 'v1', 'v2', ''],
-      true,
-      false,
-    )
-    expect(enabled.enabled).toBe(true)
-    expect(enabled.endpoint).toBe('https://sync.example.com')
-    expect(enabled.projectIds).toEqual(['p1', 'p2'])
-    expect(enabled.pairedDeviceId).toBe('dev-one')
-    expect(enabled.projectScopes).toHaveLength(2)
-    expect(enabled.projectScopes[0]).toEqual({
-      projectId: 'p1',
-      selectedVersionIds: ['v2', 'v1'],
-      includeAssets: true,
-      includeBoard: false,
-    })
-    const runEnabled = await m.syncRunOnce()
-    expect(runEnabled.cursor).toMatch(/^cur-/)
-    expect(runEnabled.syncedObjects).toBe(2)
-    expect(runEnabled.tombstones).toEqual([])
-
-    h.setStrictOffline(true)
-    const offlineRun = await m.syncRunOnce()
-    expect(offlineRun).toMatchObject({ cursor: 'paused', pausedOffline: true, syncedObjects: 0 })
-    await expectFailure(m.syncConfirmRemoteDelete('p1', 'obj-1', true), 'network')
-    expect(h.outboundAudit[h.outboundAudit.length - 1]).toMatchObject({
-      destination: 'https://sync.example.com',
-      category: 'sync',
-      outcome: 'blocked_offline',
-      requestId: 'sync-delete:obj-1',
-    })
-    h.setStrictOffline(false)
-
-    await expectFailure(m.syncConfirmRemoteDelete('p1', 'obj-1', false), 'invalid')
-    await expectFailure(m.syncConfirmRemoteDelete('p1', '   ', true), 'invalid')
-    const tombstone = await m.syncConfirmRemoteDelete('p1', ' obj-2 ', true, 'client-receipt')
-    expect(tombstone.objectId).toBe('obj-2')
-    expect(tombstone.remoteConfirmed).toBe(true)
-    expect(tombstone.receiptId).toMatch(/^server-delete-/)
-    const lastAudit = h.outboundAudit[h.outboundAudit.length - 1]!
-    expect(lastAudit).toMatchObject({
-      bytes: 5,
-      outcome: 'allowed',
-      requestId: 'sync-delete:obj-2',
-    })
-    const runWithTombstone = await m.syncRunOnce()
-    expect(runWithTombstone.tombstones).toHaveLength(1)
-
-    const disabled = await m.syncDisableAndRevoke()
-    expect(disabled.enabled).toBe(false)
-    expect(disabled.projectIds).toEqual([])
-    expect(disabled.projectScopes).toEqual([])
-    await expectFailure(m.syncConfirmRemoteDelete('p1', 'obj-3', true), 'invalid')
-
-    // Disabled sync + confirmed cannot delete; endpoint branch is defensive. Enable via loopback to reset.
-    const loopback = await m.syncEnable(
-      'http://localhost:8080///',
-      [],
-      'dev-loop',
-      null,
-      false,
-      false,
-      null,
-      [{ projectId: 'p3', selectedVersionIds: ['v3'], includeAssets: true, includeBoard: true }] as never,
-    )
-    expect(loopback.endpoint).toBe('http://localhost:8080')
-    expect(loopback.projectIds).toEqual(['p3'])
-    expect(loopback.projectScopes[0]).toMatchObject({
-      projectId: 'p3',
-      selectedVersionIds: ['v3'],
-      includeAssets: true,
-      includeBoard: true,
-    })
-    const httpLoopbackRun = await m.syncRunOnce()
-    expect(httpLoopbackRun.syncedObjects).toBe(1)
   })
 })

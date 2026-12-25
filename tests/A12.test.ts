@@ -52,7 +52,7 @@ describe('RA12 · 专注模式、全屏与快捷唤起（真实前端行为）',
     ).toMatchObject({ layer: 'fullscreen', nextViewMode: 'normal', nextFocusMode: false })
   })
 
-  test('窗口与快捷唤起设置默认关闭，提供显式启用组合键、唤起主窗口与找回窗口位置入口', async () => {
+  test('系统级快捷唤起与多屏窗口控制入口已从外观设置移除', async () => {
     const reactDom = require('react-dom') as { createPortal: unknown }
     const originalCreatePortal = reactDom.createPortal
     const previousDocument = (globalThis as { document?: unknown }).document
@@ -66,17 +66,14 @@ describe('RA12 · 专注模式、全屏与快捷唤起（真实前端行为）',
       const { AppearanceSettings } = await import('@/features/settings/appearance-settings')
       const html = renderToStaticMarkup(createElement(AppearanceSettings))
 
-      expect(html).toContain('系统级快捷唤起')
-      expect(html).toContain('唤起组合键')
-      expect(html).toContain('全局唤起组合键')
-      expect(html).toContain('placeholder="Ctrl+Alt+M"')
-      // 默认未启用、未注册，必须由用户显式勾选并应用组合键。
-      expect(html).toContain(
-        '<input type="checkbox" aria-label="启用系统级快捷唤起"/><span>未启用</span>',
-      )
+      // 系统级快捷唤起已移除（017-remove-global-shortcut），外观设置不再提供相关入口。
+      expect(html).not.toContain('系统级快捷唤起')
+      expect(html).not.toContain('唤起组合键')
+      expect(html).not.toContain('placeholder="Ctrl+Alt+M"')
       expect(html).not.toContain('已注册')
-      expect(html).toContain('唤起主窗口')
-      expect(html).toContain('找回窗口位置')
+      expect(html).not.toContain('多屏与主窗口控制')
+      expect(html).not.toContain('唤起主窗口')
+      expect(html).not.toContain('找回窗口位置')
     } finally {
       reactDom.createPortal = originalCreatePortal
       ;(globalThis as { document?: unknown }).document = previousDocument

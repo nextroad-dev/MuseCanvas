@@ -157,7 +157,7 @@ function makeSearchProvider(id: string): SearchProviderInfo {
 
 function makeFetchOverview(): FetchOverview {
   return {
-    config: { paidFallbackPolicy: 'askBeforePaid', steps: [] },
+    config: { steps: [] },
     modelCandidates: [],
     searchCandidates: [],
     fetchProviders: [],

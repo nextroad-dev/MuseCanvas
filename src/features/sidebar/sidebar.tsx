@@ -18,7 +18,6 @@ import {
   PaletteIcon,
   PencilSimpleIcon,
   NewChatIcon,
-  SlidersHorizontalIcon,
   TagIcon,
   TrashIcon,
 } from '@/components/icons/muse'
@@ -37,7 +36,7 @@ import { ThemeToggle } from '@/components/ui/theme-toggle'
 import { api } from '@/lib/backend'
 import { cn } from '@/lib/cn'
 import { dialogPanelVariants, menuPanelVariants } from '@/lib/motion'
-import type { Conversation, ProjectSummary, SmartFilter, SystemPromptMode } from '@/lib/contract'
+import type { Conversation, ProjectSummary, SystemPromptMode } from '@/lib/contract'
 import {
   archiveConversation,
   configureConversation,
@@ -51,11 +50,6 @@ import {
   useStore,
 } from '@/state/store'
 import { resolveSidebarScrollTarget } from './sidebar-helpers'
-import {
-  createFavoritesRefreshGate,
-  runFavoritesRefresh,
-  subscribeFavoritesChanged,
-} from './favorites-sync'
 
 export type SidebarView = 'chat' | 'search' | 'library' | 'projects' | 'archived'
 
@@ -98,12 +92,6 @@ export function Sidebar({
   const activeConversations = conversations.filter((c) => !c.archived).filter((c) => !c.deletedAt)
   const [trashedConversations, setTrashedConversations] = useState<Conversation[]>([])
   const [restoreProjectMap, setRestoreProjectMap] = useState<Record<string, string>>({})
-  const [smartFilters, setSmartFilters] = useState<SmartFilter[]>([])
-  const [activeSmartFilterId, setActiveSmartFilterId] = useState<string | null>(null)
-  const [newFilterName, setNewFilterName] = useState('')
-  const [newFilterFavoriteOnly, setNewFilterFavoriteOnly] = useState(false)
-  const [favoriteConversationIds, setFavoriteConversationIds] = useState<Set<string>>(new Set())
-  const [filterOpen, setFilterOpen] = useState(false)
   const [batchMode, setBatchMode] = useState(false)
   const [selectedBatchIds, setSelectedBatchIds] = useState<string[]>([])
   const [batchStatus, setBatchStatus] = useState<string | null>(null)
@@ -113,13 +101,12 @@ export function Sidebar({
   const batchToggleRef = useRef<HTMLButtonElement>(null)
   const [trashOpen, setTrashOpen] = useState(false)
   const [purgeTarget, setPurgeTarget] = useState<Conversation | null>(null)
-  const activeSmartFilter = smartFilters.find((f) => f.id === activeSmartFilterId) ?? null
 
   useEffect(() => {
     setSelectedBatchIds((ids) => ids.length > 0 ? [] : ids)
     setBatchDialog(null)
     setBatchStatus(null)
-  }, [activeSmartFilterId, selectedProjectId])
+  }, [selectedProjectId])
 
   const finishBatchMode = useCallback(() => {
     if (batchRequestIdRef.current) return
@@ -158,78 +145,13 @@ export function Sidebar({
       .catch(() => {})
   }, [])
 
-  const [favoriteRefreshGate] = useState(createFavoritesRefreshGate)
-  const refreshFavorites = useCallback(() => {
-    void runFavoritesRefresh({
-      gate: favoriteRefreshGate,
-      listFavorites: () => api.messageListFavorites(selectedProjectId),
-      apply: setFavoriteConversationIds,
-    })
-  }, [favoriteRefreshGate, selectedProjectId])
-
   useEffect(() => {
-    void api
-      .smartFilterList(selectedProjectId)
-      .then((filters) => {
-        setSmartFilters(filters)
-        setActiveSmartFilterId((cur) => (filters.some((f) => f.id === cur) ? cur : null))
-      })
-      .catch(() => {})
-    refreshFavorites()
     refreshTrashList()
-  }, [refreshFavorites, refreshTrashList, selectedProjectId])
-
-  // A09: favorite toggles happen in other panes/windows; refresh the favorite-only filter immediately.
-  useEffect(() => {
-    const unsubscribe = subscribeFavoritesChanged(() => refreshFavorites())
-    const onWindowFocus = () => refreshFavorites()
-    window.addEventListener('focus', onWindowFocus)
-    return () => {
-      unsubscribe()
-      window.removeEventListener('focus', onWindowFocus)
-    }
-  }, [refreshFavorites])
+  }, [refreshTrashList, selectedProjectId])
 
   useEffect(() => {
     if (trashOpen) refreshTrashList()
   }, [trashOpen, refreshTrashList])
-
-  const [newFilterProjectId, setNewFilterProjectId] = useState('')
-  const [newFilterTag, setNewFilterTag] = useState('')
-
-  const filteredConversations = activeSmartFilter
-    ? activeConversations.filter((c) => {
-        const ast = activeSmartFilter.filterAst as {
-          projectId?: string
-          tag?: string
-          query?: string
-          favoriteOnly?: boolean
-        }
-        if (ast.projectId && c.projectId !== ast.projectId) return false
-        if (ast.tag && !(c.tags ?? []).includes(ast.tag)) return false
-        if (ast.query && !c.title.toLowerCase().includes(ast.query.toLowerCase())) return false
-        if (ast.favoriteOnly && !favoriteConversationIds.has(c.id)) return false
-        return true
-      })
-    : activeConversations
-
-  const handleSaveSmartFilter = useCallback(async () => {
-    const name = newFilterName.trim()
-    if (!name) return
-    const filterProjectId = selectedProjectId ?? (newFilterProjectId || null)
-    const ast: Record<string, unknown> = {
-      ...(newFilterFavoriteOnly ? { favoriteOnly: true } : {}),
-      ...(filterProjectId ? { projectId: filterProjectId } : {}),
-      ...(newFilterTag.trim() ? { tag: newFilterTag.trim() } : {}),
-    }
-    const saved = await api.smartFilterSave(name, ast, filterProjectId)
-    setSmartFilters((prev) => [saved, ...prev.filter((f) => f.id !== saved.id)])
-    setActiveSmartFilterId(saved.id)
-    setNewFilterName('')
-    setNewFilterTag('')
-    setNewFilterFavoriteOnly(false)
-    setNewFilterProjectId('')
-  }, [newFilterName, newFilterProjectId, newFilterTag, newFilterFavoriteOnly, selectedProjectId])
 
   const runBatchAction = useCallback(
     async (action: 'archive' | 'unarchive' | 'move' | 'tag' | 'untag' | 'export', target: string | null = null) => {
@@ -368,9 +290,9 @@ export function Sidebar({
   }, [scrollToActiveSeq, activeId, activeConversations, collapsed])
 
   const projectNames = new Map(projects.map((p) => [p.project.id, p.project.name]))
-  const groupedConversations = groupConversationsByTime(filteredConversations)
-  const allBatchSelected = filteredConversations.length > 0 &&
-    filteredConversations.every((c) => selectedBatchIds.includes(c.id))
+  const groupedConversations = groupConversationsByTime(activeConversations)
+  const allBatchSelected = activeConversations.length > 0 &&
+    activeConversations.every((c) => selectedBatchIds.includes(c.id))
 
   return (
     <aside
@@ -454,28 +376,14 @@ export function Sidebar({
                 {batchMode ? `已选 ${selectedBatchIds.length} 项` : '会话'}
               </span>
               <div className="flex shrink-0 items-center gap-0.5">
-                {batchMode ? (
+                {batchMode && (
                   <button
                     type="button"
-                    disabled={filteredConversations.length === 0 || batchBusy}
-                    onClick={() => setSelectedBatchIds(allBatchSelected ? [] : filteredConversations.map((c) => c.id))}
+                    disabled={activeConversations.length === 0 || batchBusy}
+                    onClick={() => setSelectedBatchIds(allBatchSelected ? [] : activeConversations.map((c) => c.id))}
                     className="rounded-control px-1.5 py-1 text-xs text-muted-foreground hover:bg-workspace-hover hover:text-foreground disabled:opacity-40"
                   >
                     {allBatchSelected ? '取消全选' : '全选'}
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    aria-label="智能筛选"
-                    title="智能筛选"
-                    aria-expanded={filterOpen}
-                    onClick={() => {
-                      setFilterOpen((v) => !v)
-                      setTrashOpen(false)
-                    }}
-                    className={cn(rowAction, (filterOpen || activeSmartFilter) && 'bg-workspace-session-active text-foreground')}
-                  >
-                    <SlidersHorizontalIcon className={iconSize.xs} aria-hidden="true" />
                   </button>
                 )}
                 <button
@@ -493,7 +401,6 @@ export function Sidebar({
                     setBatchMode(true)
                     setSelectedBatchIds([])
                     setBatchStatus(null)
-                    setFilterOpen(false)
                     setTrashOpen(false)
                     setMenuFor(null)
                     setEditingId(null)
@@ -512,7 +419,6 @@ export function Sidebar({
                     aria-expanded={trashOpen}
                     onClick={() => {
                       setTrashOpen((v) => !v)
-                      setFilterOpen(false)
                     }}
                     className={cn(rowAction, trashOpen && 'bg-workspace-session-active text-foreground')}
                   >
@@ -521,96 +427,6 @@ export function Sidebar({
                 )}
               </div>
             </div>
-            {filterOpen && (
-              <div role="region" aria-label="智能筛选设置" className="flex flex-col gap-2 rounded-workspace-session bg-workspace-hover/60 p-2.5">
-                <div className="flex items-center gap-1">
-                  <input
-                    type="text"
-                    value={newFilterName}
-                    onChange={(e) => setNewFilterName(e.target.value)}
-                    placeholder="保存智能筛选…"
-                    aria-label="智能筛选名称"
-                    className="min-w-0 flex-1 rounded-control border border-border bg-surface px-2 py-1 text-xs text-foreground"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => void handleSaveSmartFilter()}
-                    className={buttonClass('tonal', 'sm')}
-                  >
-                    存筛选
-                  </button>
-                </div>
-                <div className="flex flex-col gap-2">
-                  <select
-                    aria-label="筛选所属项目"
-                    value={newFilterProjectId}
-                    onChange={(e) => setNewFilterProjectId(e.target.value)}
-                    className="min-w-0 flex-1 rounded-control border border-border bg-surface px-1.5 py-0.5 text-2xs text-foreground"
-                  >
-                    <option value="">全部项目</option>
-                    {projects.map((p) => (
-                      <option key={p.project.id} value={p.project.id}>
-                        {p.project.name}
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    type="text"
-                    value={newFilterTag}
-                    onChange={(e) => setNewFilterTag(e.target.value)}
-                    placeholder="标签交集"
-                    aria-label="智能筛选标签"
-                    className="min-w-0 rounded-control border border-border bg-surface px-1.5 py-0.5 text-2xs text-foreground"
-                  />
-                  <label className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
-                    <input
-                      type="checkbox"
-                      checked={newFilterFavoriteOnly}
-                      onChange={(e) => setNewFilterFavoriteOnly(e.target.checked)}
-                    />
-                    仅含收藏消息的会话
-                  </label>
-                </div>
-              </div>
-            )}
-            {smartFilters.length > 0 && (
-              <div className="flex flex-wrap gap-1">
-                <button
-                  type="button"
-                  onClick={() => setActiveSmartFilterId(null)}
-                  disabled={batchBusy}
-                  className={buttonClass(activeSmartFilterId === null ? 'tonal' : 'ghost', 'sm')}
-                >
-                  全部
-                </button>
-                {smartFilters.map((sf) => (
-                  <span key={sf.id} className="inline-flex items-center gap-0.5">
-                    <button
-                      type="button"
-                      disabled={batchBusy}
-                      onClick={() => setActiveSmartFilterId(sf.id === activeSmartFilterId ? null : sf.id)}
-                      className={buttonClass(activeSmartFilterId === sf.id ? 'primary' : 'ghost', 'sm')}
-                    >
-                      {sf.name}
-                    </button>
-                    <button
-                      type="button"
-                      aria-label={`删除筛选 ${sf.name}`}
-                      disabled={batchBusy}
-                      onClick={() => {
-                        void api.smartFilterDelete(sf.id).then(() => {
-                          setSmartFilters((prev) => prev.filter((item) => item.id !== sf.id))
-                          if (activeSmartFilterId === sf.id) setActiveSmartFilterId(null)
-                        })
-                      }}
-                      className="rounded-sm px-1 text-xs text-muted-foreground hover:bg-tonal-hover hover:text-danger"
-                    >
-                      ×
-                    </button>
-                  </span>
-                ))}
-              </div>
-            )}
             {trashOpen && (
               <div aria-label="回收站列表" className="flex flex-col gap-1 border-t border-workspace-divider pt-1.5">
                 {trashedConversations.length === 0 ? (
@@ -674,7 +490,7 @@ export function Sidebar({
             )}
           </div>
         )}
-        {!collapsed && loaded && filteredConversations.length === 0 && (
+        {!collapsed && loaded && activeConversations.length === 0 && (
           <p className="px-2.5 py-2 text-xs text-muted-foreground">暂无会话</p>
         )}
         {!collapsed && loadError && (

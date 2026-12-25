@@ -2,7 +2,7 @@
  * Q02R5 flow UI/API/mock contract tests:
  * D02 compare run get/list/polling & terminal states, D04/D05 scoped evidence & guarded refresh,
  * E02 image capability parity, E04 chart binding mock parity, F03 workflow serialization/validation,
- * F08 persisted project scopes + server-verified delete, F02 real version pair, F07 trimmed keys,
+ * F02 real version pair, F07 trimmed keys,
  * B04/B07/A10 frontend wiring/helpers.
  */
 import { describe, expect, test } from 'bun:test'
@@ -411,88 +411,6 @@ describe('Q02R5 F03 workflow helpers and mock validation', () => {
     const resumed = await api.workflowRunResume(paused.runId, true)
     expect(resumed.status).toBe('completed')
     expect(resumed.completedStepIds).toEqual(['s1', 's2'])
-  })
-})
-
-describe('Q02R5 F08 sync scopes and verified delete', () => {
-  test('mock stores scopes, validates before mutating, and never trusts a client receipt', async () => {
-    const api = createMockApi()
-    const p1 = await api.projectCreate('项目一')
-    const p2 = await api.projectCreate('项目二')
-    expect((await api.syncConfigGet()).projectScopes).toEqual([])
-
-    await expect(api.syncEnable('http://insecure.example/v1', [p1.id], 'dev-1')).rejects.toThrow()
-    expect((await api.syncConfigGet()).enabled).toBe(false)
-
-    await expect(
-      api.syncEnable(
-        'https://sync.example.com/v1',
-        [p1.id, p2.id],
-        'dev-1',
-        null,
-        false,
-        false,
-        null,
-        [
-          { projectId: p1.id, selectedVersionIds: ['v2', 'v1', 'v1'], includeAssets: true, includeBoard: false },
-          { projectId: p2.id, selectedVersionIds: [], includeAssets: false, includeBoard: true },
-          { projectId: 'not-allowed', selectedVersionIds: ['x'], includeAssets: true, includeBoard: true },
-        ],
-      ),
-    ).rejects.toThrow()
-    const afterInvalid = await api.syncConfigGet()
-    expect(afterInvalid.enabled).toBe(false)
-
-    const enabled = await api.syncEnable(
-      'https://sync.example.com/v1',
-      [p1.id, p2.id],
-      'dev-1',
-      null,
-      false,
-      false,
-      null,
-      [
-        { projectId: p1.id, selectedVersionIds: ['v2', 'v1', 'v1'], includeAssets: true, includeBoard: false },
-        { projectId: p2.id, selectedVersionIds: [], includeAssets: false, includeBoard: true },
-      ],
-    )
-    expect(enabled.enabled).toBe(true)
-    expect(enabled.projectIds).toEqual([p1.id, p2.id].sort((a, b) => a.localeCompare(b)))
-    expect(enabled.projectScopes).toContainEqual({
-      projectId: p1.id,
-      selectedVersionIds: ['v2', 'v1'],
-      includeAssets: true,
-      includeBoard: false,
-    })
-    expect(enabled.projectScopes).toContainEqual({
-      projectId: p2.id,
-      selectedVersionIds: [],
-      includeAssets: false,
-      includeBoard: true,
-    })
-    expect(enabled.projectScopes?.some((scope) => scope.projectId === 'not-allowed')).toBe(false)
-
-    // A failed update leaves the previously enabled transactional config untouched.
-    await expect(
-      api.syncEnable('https://sync.example.com/v1', [p1.id], '   '),
-    ).rejects.toThrow()
-    const afterFailure = await api.syncConfigGet()
-    expect(afterFailure.enabled).toBe(true)
-    expect(afterFailure.projectIds).toEqual([p1.id, p2.id])
-    expect(afterFailure.projectScopes).toEqual(enabled.projectScopes)
-
-    await api.strictOfflineSet(true)
-    await expect(
-      api.syncConfirmRemoteDelete(p1.id, 'obj-1', true, 'forged-receipt'),
-    ).rejects.toThrow()
-    await api.strictOfflineSet(false)
-    const tombstone = await api.syncConfirmRemoteDelete(p1.id, 'obj-1', true, 'forged-receipt')
-    expect(tombstone.remoteConfirmed).toBe(true)
-    expect(tombstone.receiptId).not.toBe('forged-receipt')
-    expect(tombstone.receiptId).toContain('server-delete')
-
-    await api.syncDisableAndRevoke()
-    await expect(api.syncConfirmRemoteDelete(p1.id, 'obj-2', true, null)).rejects.toThrow()
   })
 })
 

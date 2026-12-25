@@ -10,16 +10,6 @@ import {
   buildBoardSelectionDraft,
   createBoardSelectionConversation,
 } from '@/features/projects/project-conversation'
-import {
-  FAVORITES_CHANGED_EVENT,
-  FAVORITES_STORAGE_KEY,
-  collectFavoriteConversationIds,
-  createFavoritesRefreshGate,
-  notifyFavoritesChanged,
-  runFavoritesRefresh,
-  subscribeFavoritesChanged,
-  type FavoritesChangedDetail,
-} from '@/features/sidebar/favorites-sync'
 import { escapeLayerTransition, resolveEscapeLayer } from '@/lib/escape-layers'
 import {
   buildMultiCompareScope,
@@ -28,17 +18,6 @@ import {
 } from '@/features/artifact/version-compare-helpers'
 
 const originalStorage = globalThis.localStorage
-const originalWindowDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'window')
-
-function deferred<T>() {
-  let resolve!: (value: T) => void
-  let reject!: (reason?: unknown) => void
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res
-    reject = rej
-  })
-  return { promise, resolve, reject }
-}
 
 function makeProjectSummary(projectId: string): ProjectSummary {
   return {
@@ -150,96 +129,6 @@ describe('F01 · board selection handoff uses the shared store', () => {
     })
     expect(result).toBeNull()
     expect(created).toBe(0)
-  })
-})
-
-describe('A09 · favorites refresh synchronization', () => {
-  afterEach(() => {
-    if (originalWindowDescriptor) {
-      Object.defineProperty(globalThis, 'window', originalWindowDescriptor)
-    } else {
-      delete (globalThis as { window?: unknown }).window
-    }
-  })
-
-  test('collects unique conversation ids from favorite messages', () => {
-    const ids = collectFavoriteConversationIds([
-      { conversationId: 'conv-1' },
-      { conversationId: 'conv-1' },
-      { conversationId: '' },
-      { conversationId: 'conv-2' },
-    ])
-    expect([...ids].sort()).toEqual(['conv-1', 'conv-2'])
-  })
-
-  test('applies only the latest favorites lookup and ignores stale or failed responses', async () => {
-    const gate = createFavoritesRefreshGate()
-    const first = deferred<Array<{ conversationId: string }>>()
-    const second = deferred<Array<{ conversationId: string }>>()
-    const applied: string[][] = []
-    const queue = [first, second]
-    let call = 0
-    const run = () =>
-      runFavoritesRefresh({
-        gate,
-        listFavorites: () => queue[call++]!.promise,
-        apply: (ids) => applied.push([...ids].sort()),
-      })
-
-    const p1 = run()
-    const p2 = run()
-    first.resolve([{ conversationId: 'stale-conv' }])
-    expect(await p1).toBe(false)
-    expect(applied).toEqual([])
-    second.resolve([
-      { conversationId: 'new-conv' },
-      { conversationId: 'new-conv' },
-      { conversationId: 'other-conv' },
-    ])
-    expect(await p2).toBe(true)
-    expect(applied).toEqual([['new-conv', 'other-conv']])
-
-    const failed = await runFavoritesRefresh({
-      gate,
-      listFavorites: () => Promise.reject(new Error('offline')),
-      apply: () => {
-        throw new Error('must not apply a failed lookup')
-      },
-    })
-    expect(failed).toBe(false)
-  })
-
-  test('notifyFavoritesChanged reaches subscribers immediately and cross-window storage events also refresh', () => {
-    const target = new EventTarget() as EventTarget & { localStorage?: Storage }
-    target.localStorage = createMemoryStorage()
-    Object.defineProperty(globalThis, 'window', {
-      value: target,
-      configurable: true,
-      writable: true,
-    })
-
-    const received: Array<FavoritesChangedDetail | undefined> = []
-    const unsubscribe = subscribeFavoritesChanged((detail) => received.push(detail))
-
-    notifyFavoritesChanged({ conversationId: 'conv-1', messageId: 'm1', favorite: true })
-    expect(received).toEqual([{ conversationId: 'conv-1', messageId: 'm1', favorite: true }])
-    expect(target.localStorage.getItem(FAVORITES_STORAGE_KEY)).not.toBeNull()
-
-    const storageFromOtherWindow = Object.assign(new Event('storage'), { key: FAVORITES_STORAGE_KEY })
-    target.dispatchEvent(storageFromOtherWindow)
-    expect(received.length).toBe(2)
-
-    const unrelatedStorage = Object.assign(new Event('storage'), { key: 'unrelated-key' })
-    target.dispatchEvent(unrelatedStorage)
-    expect(received.length).toBe(2)
-
-    const customEvent = new Event(FAVORITES_CHANGED_EVENT)
-    target.dispatchEvent(customEvent)
-    expect(received.length).toBe(3)
-
-    unsubscribe()
-    notifyFavoritesChanged({ conversationId: 'conv-2', favorite: true })
-    expect(received.length).toBe(3)
   })
 })
 

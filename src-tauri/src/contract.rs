@@ -413,35 +413,6 @@ text_enum!(FetchProviderKind {
     Crawl4ai => "crawl4ai",
 });
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum FetchCostTier {
-    FreeLocal,
-    FreeRemote,
-    ReusedQuota,
-    PaidApi,
-}
-text_enum!(FetchCostTier {
-    FreeLocal => "freeLocal",
-    FreeRemote => "freeRemote",
-    ReusedQuota => "reusedQuota",
-    PaidApi => "paidApi",
-});
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum FetchPaidFallbackPolicy {
-    #[default]
-    AskBeforePaid,
-    AutoFallback,
-    LocalOnly,
-}
-text_enum!(FetchPaidFallbackPolicy {
-    AskBeforePaid => "askBeforePaid",
-    AutoFallback => "autoFallback",
-    LocalOnly => "localOnly",
-});
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum FetchTestStatus {
@@ -500,15 +471,12 @@ pub struct FetchPipelineStep {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FetchPipelineConfig {
-    #[serde(default)]
-    pub paid_fallback_policy: FetchPaidFallbackPolicy,
     pub steps: Vec<FetchPipelineStep>,
 }
 
 impl Default for FetchPipelineConfig {
     fn default() -> Self {
         Self {
-            paid_fallback_policy: FetchPaidFallbackPolicy::AskBeforePaid,
             steps: vec![
                 FetchPipelineStep {
                     id: "local-http".to_owned(),
@@ -536,7 +504,6 @@ pub struct FetchProviderInfo {
     pub auth_optional: bool,
     pub revision: u32,
     pub has_key: bool,
-    pub cost_tier: FetchCostTier,
     pub last_test_at: Option<i64>,
     pub last_test_status: Option<FetchTestStatus>,
     pub last_test_error: Option<String>,
@@ -554,7 +521,6 @@ pub struct FetchReusableCandidate {
     pub has_key: bool,
     pub available: bool,
     pub unavailable_reason: Option<String>,
-    pub cost_tier: FetchCostTier,
     pub step_id: Option<String>,
     pub enabled_in_pipeline: bool,
 }
@@ -608,10 +574,8 @@ pub struct FetchProviderUpdateInput {
 pub struct FetchProviderTestPreview {
     pub provider_name: String,
     pub kind: FetchProviderKind,
-    pub cost_tier: FetchCostTier,
     pub endpoint: String,
     pub test_url: String,
-    pub potential_cost_note: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -729,18 +693,6 @@ pub struct ShortcutBinding {
     pub conflict_with: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SmartFilter {
-    pub id: String,
-    pub name: String,
-    #[serde(default)]
-    pub project_id: Option<String>,
-    pub filter_ast: serde_json::Value,
-    pub created_at: i64,
-    pub updated_at: i64,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationBatchInput {
@@ -793,16 +745,6 @@ pub struct WindowWorkspaceState {
     #[serde(default)]
     pub conversation_id: Option<String>,
     pub revision: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GlobalShortcutConfig {
-    pub enabled: bool,
-    pub chord: String,
-    pub registered: bool,
-    #[serde(default)]
-    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3472,30 +3414,7 @@ pub struct TaskResumeContext {
     pub resume_prompt: String,
 }
 
-// ---------------------------------------------------------------- Agent Routing, Parallel Compare & Evidence (D01-D05)
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TaskRoutingRule {
-    pub task_kind: String,
-    #[serde(default)]
-    pub primary_id: Option<String>,
-    #[serde(default)]
-    pub allowed_fallbacks: Vec<String>,
-    pub consent: bool,
-    #[serde(default)]
-    pub updated_at: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RoutingFallbackDecision {
-    #[serde(default)]
-    pub selected_model_id: Option<String>,
-    pub switched: bool,
-    pub reason: String,
-    pub requires_reauth: bool,
-}
+// ---------------------------------------------------------------- Parallel Compare & Evidence (D02-D05)
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -4009,76 +3928,6 @@ pub struct CustomArtifactTypeDefinition {
 
 fn default_true_bool() -> bool {
     true
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SyncConfig {
-    pub enabled: bool,
-    #[serde(default)]
-    pub endpoint: Option<String>,
-    #[serde(default)]
-    pub project_ids: Vec<String>,
-    #[serde(default)]
-    pub paired_device_id: Option<String>,
-    /// Persisted per-project sync scopes (version/assets/board selection) so reopening settings
-    /// can restore the exact selection instead of overwriting it with empty defaults.
-    #[serde(default)]
-    pub project_scopes: Vec<SyncProjectScope>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SyncProjectScope {
-    pub project_id: String,
-    #[serde(default)]
-    pub selected_version_ids: Vec<String>,
-    #[serde(default)]
-    pub include_assets: bool,
-    #[serde(default)]
-    pub include_board: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SyncScopePreview {
-    pub project_id: String,
-    pub included_versions: Vec<String>,
-    pub included_assets: Vec<String>,
-    pub included_board: bool,
-    pub excluded_categories: Vec<String>,
-    pub missing_dependencies: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SyncConflictEntry {
-    pub object_id: String,
-    pub local_version: String,
-    pub remote_version: String,
-    pub kept_both: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SyncTombstone {
-    pub id: String,
-    pub project_id: String,
-    pub object_id: String,
-    pub deleted_at: i64,
-    pub remote_confirmed: bool,
-    #[serde(default)]
-    pub receipt_id: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SyncState {
-    pub cursor: String,
-    pub tombstones: Vec<SyncTombstone>,
-    pub conflicts: Vec<SyncConflictEntry>,
-    pub paused_offline: bool,
-    pub synced_objects: u64,
 }
 
 // ---------------------------------------------------------------- credentials

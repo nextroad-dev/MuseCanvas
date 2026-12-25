@@ -135,6 +135,8 @@ export interface TitlebarProps {
   onToggleArchive?: () => void
   detachedMode?: boolean
   focusMode?: boolean
+  ephemeralMode?: boolean
+  onToggleEphemeral?: () => void
   onToggleFocus?: () => void
   onDetachConversation?: () => void
   onSummonMain?: () => void
@@ -161,6 +163,8 @@ export function Titlebar({
   onToggleArchive,
   detachedMode = false,
   focusMode = false,
+  ephemeralMode = false,
+  onToggleEphemeral,
   onToggleFocus,
   onDetachConversation,
   onSummonMain,
@@ -248,6 +252,11 @@ export function Titlebar({
             专注模式
           </Badge>
         )}
+        {ephemeralMode && (
+          <Badge variant="warning" className="shrink-0">
+            临时会话
+          </Badge>
+        )}
         {privacy.hidden && (
           <span className="inline-flex shrink-0 items-center" title="无痕会话，不读取或写入长期记忆">
             <DetectiveIcon aria-label="无痕会话" className={iconSize.sm} />
@@ -324,6 +333,37 @@ export function Titlebar({
                 </span>
               </button>
               {privacy.error && <p role="alert" className="px-2.5 py-1 text-xs text-danger">无痕设置未能保存，请重试</p>}
+              {onToggleEphemeral && (
+                <button
+                  type="button"
+                  role="menuitemcheckbox"
+                  aria-checked={ephemeralMode}
+                  title="开启后本会话仅内存留存，关闭后零落盘"
+                  onClick={() => onToggleEphemeral()}
+                  className={cn(MENU_OPTION_BASE, 'popover-menu-item justify-between rounded-popover px-2.5 py-2')}
+                >
+                  <span className="inline-flex min-w-0 items-center gap-2">
+                    <DetectiveIcon className={cn(iconSize.sm, 'shrink-0 text-muted-foreground')} aria-hidden="true" />
+                    <span className="truncate">临时会话</span>
+                  </span>
+                  <span
+                    aria-hidden="true"
+                    className={cn(
+                      'mini-switch-track inline-flex shrink-0 items-center rounded-pill border transition-colors',
+                      ephemeralMode
+                        ? 'justify-end border-primary bg-primary'
+                        : 'justify-start border-border-control/70 bg-tonal',
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        'mini-switch-thumb block rounded-pill shadow-soft',
+                        ephemeralMode ? 'bg-on-primary' : 'bg-surface',
+                      )}
+                    />
+                  </span>
+                </button>
+              )}
               <button
                 type="button"
                 role="menuitem"

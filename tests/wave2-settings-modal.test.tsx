@@ -123,7 +123,6 @@ const DEFAULT_PREFS: RuntimePreferences = {
 
 const EMPTY_OVERVIEW: FetchOverview = {
   config: {
-    paidFallbackPolicy: 'askBeforePaid',
     steps: [
       { id: 'local-http', target: { kind: 'localHttp' }, enabled: true },
       { id: 'local-browser', target: { kind: 'localBrowser' }, enabled: true },
@@ -187,7 +186,6 @@ function makeFetchProvider(overrides: Partial<FetchProviderInfo> = {}): FetchPro
     authOptional: false,
     revision: 1,
     hasKey: true,
-    costTier: 'paidApi',
     lastTestAt: null,
     lastTestStatus: null,
     lastTestError: null,
@@ -933,10 +931,8 @@ describe('SettingsModal models, tools, and provider flows', () => {
     const fetchPreview: FetchProviderTestPreview = {
       providerName: 'Firecrawl',
       kind: 'firecrawl',
-      costTier: 'paidApi',
       endpoint: 'api.firecrawl.dev',
       testUrl: 'https://example.com',
-      potentialCostNote: '',
     }
     let searchRefreshCalls = 0
     let fetchRefreshCalls = 0
@@ -1009,8 +1005,8 @@ describe('SettingsModal models, tools, and provider flows', () => {
       fetchProviderDelete: async (id: string) => {
         fetchProviders = fetchProviders.filter((f) => f.id !== id)
       },
-      fetchPipelineUpdate: async (input: { paidFallbackPolicy: FetchOverview['config']['paidFallbackPolicy']; steps: FetchOverview['config']['steps'] }) => {
-        fetchOverview = { ...fetchOverview, config: { paidFallbackPolicy: input.paidFallbackPolicy, steps: input.steps } }
+      fetchPipelineUpdate: async (input: { steps: FetchOverview['config']['steps'] }) => {
+        fetchOverview = { ...fetchOverview, config: { steps: input.steps } }
         return structuredClone(fetchOverview)
       },
     })

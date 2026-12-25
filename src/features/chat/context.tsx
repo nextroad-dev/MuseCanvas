@@ -8,9 +8,14 @@ import type { ContextPlan, Message } from '@/lib/contract'
 export interface ContextControlPanelProps {
   conversationId: string
   messages?: Message[]
+  embedded?: boolean
 }
 
-export function ContextControlPanel({ conversationId, messages = [] }: ContextControlPanelProps) {
+export function ContextControlPanel({
+  conversationId,
+  messages = [],
+  embedded = false,
+}: ContextControlPanelProps) {
   const [plan, setPlan] = useState<ContextPlan | null>(null)
   const [summaryDraft, setSummaryDraft] = useState('')
   const [saving, setSaving] = useState(false)
@@ -56,7 +61,13 @@ export function ContextControlPanel({ conversationId, messages = [] }: ContextCo
   }
 
   return (
-    <section className="flex flex-col gap-3 rounded-card border border-border bg-surface p-3 text-xs">
+    <section
+      className={
+        embedded
+          ? 'flex flex-col gap-3 text-xs'
+          : 'flex flex-col gap-3 rounded-card border border-border bg-surface p-3 text-xs'
+      }
+    >
       <div className="flex items-center justify-between gap-2">
         <span className="font-medium text-foreground">上下文用量与控制</span>
         {plan && (

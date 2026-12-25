@@ -32,7 +32,7 @@ describe('RB03 · @ 精确引用与权限重验（真实前端行为测试）', 
 
     try {
       const html = renderToStaticMarkup(createElement(ChatPane))
-      expect(html).toContain('@引用')
+      expect(html).toContain('chat-composer-input')
       expect(html).toContain('@[重名会话](conversation:conv-dup-1@ver-2)')
     } finally {
       store.updateDraftText(draftKey, '')

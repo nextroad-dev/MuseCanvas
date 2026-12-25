@@ -54,8 +54,6 @@ pub struct AppState {
     pub clock: Arc<dyn clock::Clock>,
     /// Platform headless WebView backend powering `web.browse` and `web.fetch` fallback.
     pub browser: Option<Arc<dyn tools::web_browser::BrowserBackend>>,
-    /// Process-scoped opt-in OS global hotkey manager (A12).
-    pub global_hotkey: Mutex<commands::window::GlobalHotkeyManager>,
 }
 
 impl AppState {
@@ -142,7 +140,6 @@ impl AppState {
             model_meta_cache: Arc::new(provider::capabilities::ModelMetaCache::new()),
             clock: Arc::new(clock::SystemClock),
             browser: None,
-            global_hotkey: Mutex::new(commands::window::GlobalHotkeyManager::new()),
         })
     }
 }
@@ -188,10 +185,6 @@ pub fn run() {
             app.manage(
                 AppState::new_with_data_dir(conn, creds, dir)?.with_browser(browser_backend),
             );
-            commands::window::restore_opt_in_global_hotkey_on_startup(
-                app.handle(),
-                &app.state::<AppState>(),
-            );
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -206,11 +199,7 @@ pub fn run() {
             commands::conversation::conversation_rename,
             commands::conversation::conversation_delete,
             commands::conversation::message_set_favorite,
-            commands::conversation::message_list_favorites,
             commands::conversation::conversation_pick_export_dir,
-            commands::conversation::smart_filter_list,
-            commands::conversation::smart_filter_save,
-            commands::conversation::smart_filter_delete,
             commands::conversation::conversation_batch_action,
             commands::conversation::conversation_list_trash,
             commands::conversation::conversation_trash,
@@ -362,8 +351,6 @@ pub fn run() {
             commands::window::window_detach_conversation,
             commands::window::window_reclaim_bounds,
             commands::window::window_summon_main,
-            commands::window::window_global_shortcut_get,
-            commands::window::window_global_shortcut_set,
             commands::attachment::capture_screen_region,
             commands::attachment::capture_commit_annotated,
             commands::attachment::capture_cancel_temp,
@@ -394,9 +381,6 @@ pub fn run() {
             commands::workspace_c::artifact_isolated_inspect_tree,
             commands::workspace_c::artifact_isolated_issue_nonce,
             commands::workspace_c::artifact_isolated_apply_edits,
-            commands::workspace_d::routing_rules_get,
-            commands::workspace_d::routing_rules_save,
-            commands::workspace_d::routing_resolve_fallback,
             commands::workspace_d::compare_run_start,
             commands::workspace_d::compare_run_get,
             commands::workspace_d::compare_run_list,
@@ -448,12 +432,6 @@ pub fn run() {
             commands::workspace_f::custom_artifact_type_register,
             commands::workspace_f::custom_artifact_type_list,
             commands::workspace_f::custom_artifact_type_unregister,
-            commands::sync::sync_config_get,
-            commands::sync::sync_preview_scope,
-            commands::sync::sync_enable,
-            commands::sync::sync_run_once,
-            commands::sync::sync_disable_and_revoke,
-            commands::sync::sync_confirm_remote_delete,
             commands::style::style_pack_list,
             commands::style::style_pack_create,
             commands::style::style_pack_update,

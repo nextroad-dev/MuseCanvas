@@ -39,9 +39,7 @@ import {
 import { AppearanceSettings } from './appearance-settings'
 import { BackupSettings } from './backup-settings'
 import { PrivacySettings } from './privacy'
-import { TaskRoutingPanel } from './routing'
 import { StorageSettingsPanel } from './storage'
-import { CrossDeviceSyncPanel } from './sync'
 import {
   McpConfigPage,
   McpCredentialsPage,
@@ -195,7 +193,6 @@ export function SettingsModal() {
   const open = useStore((s) => s.settingsOpen)
   const settingsTarget = useStore((s) => s.settingsTarget)
   const providers = useStore((s) => s.providers)
-  const models = useStore((s) => s.models)
   const [route, setRoute] = useState<SettingsRoute>({ top: 'appearance', page: 'overview' })
   const [navDirection, setNavDirection] = useState<-1 | 0 | 1>(0)
   const [mcpServers, setMcpServers] = useState<McpServerInfo[]>([])
@@ -649,13 +646,10 @@ export function SettingsModal() {
                 )}
 
                 {effectiveRoute.top === 'models' && effectiveRoute.page === 'overview' && (
-                  <>
-                    <ModelsOverview
-                      onAddModel={() => pushRoute({ top: 'models', page: 'add' })}
-                      onOpenProviders={() => pushRoute({ top: 'models', page: 'providers' })}
-                    />
-                    <TaskRoutingPanel models={Object.values(models).flat()} />
-                  </>
+                  <ModelsOverview
+                    onAddModel={() => pushRoute({ top: 'models', page: 'add' })}
+                    onOpenProviders={() => pushRoute({ top: 'models', page: 'providers' })}
+                  />
                 )}
                 {effectiveRoute.top === 'models' && effectiveRoute.page === 'providers' && (
                   <ProvidersListPage
@@ -840,7 +834,6 @@ export function SettingsModal() {
                       }}
                     />
                     <StorageSettingsPanel />
-                    <CrossDeviceSyncPanel />
                   </>
                 )}
                   </motion.div>

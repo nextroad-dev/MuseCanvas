@@ -10,8 +10,6 @@ import {
   deriveWebFetchOverviewStatus,
   deriveWebSearchOverviewStatus,
   featureStateTone,
-  fetchCostTierLabel,
-  fetchCostTierVariant,
 } from '@/features/settings/settings-status'
 import {
   buildPrivacyDisclosureSummary,
@@ -100,7 +98,6 @@ function makeFetchProvider(overrides: Partial<FetchProviderInfo> = {}): FetchPro
     authOptional: false,
     revision: 1,
     hasKey: true,
-    costTier: 'paidApi',
     lastTestAt: null,
     lastTestStatus: null,
     lastTestError: null,
@@ -135,7 +132,6 @@ function makeMcpServer(overrides: Partial<McpServerInfo> = {}): McpServerInfo {
 
 const baseOverview: FetchOverview = {
   config: {
-    paidFallbackPolicy: 'askBeforePaid',
     steps: [
       { id: 'local-http', target: { kind: 'localHttp' }, enabled: true },
       { id: 'local-browser', target: { kind: 'localBrowser' }, enabled: true },
@@ -286,14 +282,6 @@ describe('settings-status exhaustive helpers', () => {
   })
 
   it('labels and styles fetch cost tiers and derives fetch overview status', () => {
-    expect(fetchCostTierLabel('freeLocal')).toBe('免费 · 本地')
-    expect(fetchCostTierLabel('freeRemote')).toBe('免费 · 云端限额')
-    expect(fetchCostTierLabel('reusedQuota')).toBe('复用额度')
-    expect(fetchCostTierLabel('paidApi')).toBe('独立付费')
-    expect(fetchCostTierVariant('freeLocal')).toBe('success')
-    expect(fetchCostTierVariant('freeRemote')).toBe('info')
-    expect(fetchCostTierVariant('reusedQuota')).toBe('warning')
-    expect(fetchCostTierVariant('paidApi')).toBe('neutral')
 
     expect(deriveWebFetchOverviewStatus(null)).toEqual({ text: '本地优先', tone: 'neutral' })
     expect(
@@ -302,12 +290,6 @@ describe('settings-status exhaustive helpers', () => {
         config: { ...baseOverview.config, steps: baseOverview.config.steps.map((s) => ({ ...s, enabled: false })) },
       }),
     ).toEqual({ text: '已全部停用', tone: 'warning' })
-    expect(
-      deriveWebFetchOverviewStatus({
-        ...baseOverview,
-        config: { ...baseOverview.config, paidFallbackPolicy: 'localOnly' },
-      }),
-    ).toEqual({ text: '仅免费本地', tone: 'neutral' })
     expect(deriveWebFetchOverviewStatus(baseOverview)).toEqual({ text: '本地优先', tone: 'success' })
     const withRemote: FetchOverview = {
       ...baseOverview,
@@ -334,7 +316,6 @@ describe('settings-status exhaustive helpers', () => {
       hasKey: true,
       available: true,
       unavailableReason: null,
-      costTier: 'reusedQuota',
       stepId: null,
       enabledInPipeline: false,
     }

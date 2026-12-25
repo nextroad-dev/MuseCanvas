@@ -633,20 +633,6 @@ beforeEach(() => {
   }))
   apiMock.messageListPage = stubApi('messageListPage', async () => emptyPage)
   apiMock.messageListAround = stubApi('messageListAround', async () => emptyPage)
-  apiMock.messageListFavorites = stubApi('messageListFavorites', async () => [])
-  apiMock.smartFilterList = stubApi('smartFilterList', async () => [])
-  apiMock.smartFilterSave = stubApi(
-    'smartFilterSave',
-    async (name, filterAst, projectId) => ({
-      id: 'sf-1',
-      name: String(name),
-      filterAst: (filterAst ?? {}) as Record<string, unknown>,
-      projectId: projectId == null ? null : String(projectId),
-      createdAt: 1,
-      updatedAt: 1,
-    }),
-  )
-  apiMock.smartFilterDelete = stubApi('smartFilterDelete', async () => undefined)
   apiMock.conversationListTrash = stubApi('conversationListTrash', async () => [])
   apiMock.conversationTrash = stubApi('conversationTrash', async (id) =>
     makeConversation({ id: String(id) }),

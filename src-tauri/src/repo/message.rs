@@ -3,7 +3,7 @@
 use super::{expect_affected, json_col, map_constraint, new_id, now_ms, text_enum_col};
 use crate::contract::{
     AppError, AppResult, AttachedSearchSource, Message, MessageBlock, MessageCursor, MessagePage,
-    MessageRole, MessageStatus, SmartFilter, ToolCallSummary, Usage,
+    MessageRole, MessageStatus, ToolCallSummary, Usage,
 };
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
@@ -532,136 +532,6 @@ pub fn set_favorite(conn: &Connection, message_id: &str, favorite: bool) -> AppR
     get(conn, message_id)
 }
 
-pub fn list_favorites(conn: &Connection, project_id: Option<&str>) -> AppResult<Vec<Message>> {
-    let mut messages: Vec<Message> = match project_id {
-        Some(pid) => {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT m.id, m.conversation_id, m.role, m.content, m.reasoning_content, m.status, m.model_id,
-                        m.usage, m.error, m.tool_calls, m.blocks, m.sources,
-                        m.project_instruction_revision_id, m.project_instruction_revision,
-                        COALESCE(m.favorite, 0), m.parent_message_id, m.variant_id, m.created_at
-                 FROM messages m
-                 JOIN conversations c ON c.id = m.conversation_id
-                 WHERE COALESCE(m.favorite, 0) = 1
-                   AND c.deleted_at IS NULL
-                   AND c.project_id = ?1
-                 ORDER BY m.created_at DESC, m.id DESC"
-            ))?;
-            let rows = stmt.query_map([pid], from_row)?;
-            rows.collect::<rusqlite::Result<_>>()?
-        }
-        None => {
-            let mut stmt = conn.prepare(
-                "SELECT m.id, m.conversation_id, m.role, m.content, m.reasoning_content, m.status, m.model_id,
-                        m.usage, m.error, m.tool_calls, m.blocks, m.sources,
-                        m.project_instruction_revision_id, m.project_instruction_revision,
-                        COALESCE(m.favorite, 0), m.parent_message_id, m.variant_id, m.created_at
-                 FROM messages m
-                 JOIN conversations c ON c.id = m.conversation_id
-                 WHERE COALESCE(m.favorite, 0) = 1
-                   AND c.deleted_at IS NULL
-                 ORDER BY m.created_at DESC, m.id DESC",
-            )?;
-            let rows = stmt.query_map([], from_row)?;
-            rows.collect::<rusqlite::Result<_>>()?
-        }
-    };
-    hydrate_attachments(conn, &mut messages)?;
-    Ok(messages)
-}
-
-pub fn smart_filter_list(conn: &Connection, project_id: Option<&str>) -> AppResult<Vec<SmartFilter>> {
-    let mut out = Vec::new();
-    match project_id {
-        Some(pid) => {
-            let mut stmt = conn.prepare(
-                "SELECT id, name, project_id, filter_ast, created_at, updated_at
-                 FROM smart_filters
-                 WHERE project_id = ?1
-                 ORDER BY updated_at DESC, id DESC",
-            )?;
-            let rows = stmt.query_map([pid], |r| {
-                let raw: String = r.get(3)?;
-                let ast: serde_json::Value = serde_json::from_str(&raw).unwrap_or(serde_json::json!({}));
-                Ok(SmartFilter {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    project_id: r.get(2)?,
-                    filter_ast: ast,
-                    created_at: r.get(4)?,
-                    updated_at: r.get(5)?,
-                })
-            })?;
-            for item in rows {
-                out.push(item?);
-            }
-        }
-        None => {
-            let mut stmt = conn.prepare(
-                "SELECT id, name, project_id, filter_ast, created_at, updated_at
-                 FROM smart_filters
-                 ORDER BY updated_at DESC, id DESC",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                let raw: String = r.get(3)?;
-                let ast: serde_json::Value = serde_json::from_str(&raw).unwrap_or(serde_json::json!({}));
-                Ok(SmartFilter {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    project_id: r.get(2)?,
-                    filter_ast: ast,
-                    created_at: r.get(4)?,
-                    updated_at: r.get(5)?,
-                })
-            })?;
-            for item in rows {
-                out.push(item?);
-            }
-        }
-    }
-    Ok(out)
-}
-
-pub fn smart_filter_save(
-    conn: &Connection,
-    id: Option<&str>,
-    name: &str,
-    project_id: Option<&str>,
-    filter_ast: &serde_json::Value,
-) -> AppResult<SmartFilter> {
-    let clean_name = name.trim();
-    if clean_name.is_empty() || clean_name.chars().count() > 80 {
-        return Err(AppError::invalid("智能筛选名称须为 1–80 个字符"));
-    }
-    let now = now_ms();
-    let filter_id = id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(new_id);
-    let ast_json = serde_json::to_string(filter_ast)?;
-    conn.execute(
-        "INSERT INTO smart_filters (id, name, project_id, filter_ast, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?5)
-         ON CONFLICT(id) DO UPDATE SET name = excluded.name, project_id = excluded.project_id,
-                                       filter_ast = excluded.filter_ast, updated_at = excluded.updated_at",
-        params![filter_id, clean_name, project_id, ast_json, now],
-    )?;
-    Ok(SmartFilter {
-        id: filter_id,
-        name: clean_name.to_owned(),
-        project_id: project_id.map(ToOwned::to_owned),
-        filter_ast: filter_ast.clone(),
-        created_at: now,
-        updated_at: now,
-    })
-}
-
-pub fn smart_filter_delete(conn: &Connection, id: &str) -> AppResult<()> {
-    let n = conn.execute("DELETE FROM smart_filters WHERE id = ?1", [id])?;
-    expect_affected(n, "smart_filter", id)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1165,7 +1035,7 @@ mod a09 {
     }
 
     #[test]
-    fn gap_message_favorite_column_and_smart_filters_table() {
+    fn gap_message_favorite_column_preserved() {
         let conn = test_conn();
         let cols: Vec<String> = conn
             .prepare("PRAGMA table_info(messages)")
@@ -1176,18 +1046,7 @@ mod a09 {
             .unwrap();
         assert!(
             cols.iter().any(|c| c == "favorite"),
-            "RA09 gap: messages 表缺少 favorite 收藏列，实际列为 {cols:?}"
-        );
-        let filters_table: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='smart_filters')",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(
-            filters_table,
-            "RA09 gap: 缺少 smart_filters 表保存项目+标签+收藏交集 filterAst"
+            "RA09: messages 表缺少 favorite 收藏列，实际列为 {cols:?}"
         );
     }
 }
@@ -1216,11 +1075,10 @@ mod b02 {
 #[cfg(test)]
 mod coverage_message_tests {
     use super::*;
-    use crate::contract::ErrorKind;
     use crate::repo::{conversation, test_conn};
 
     #[test]
-    fn favorite_update_error_and_smart_filter_none_branch_are_covered() {
+    fn favorite_update_error_and_toggle_are_covered() {
         let conn = test_conn();
         let conv = conversation::create(&conn, "favorites").unwrap();
         let msg = insert(
@@ -1240,62 +1098,5 @@ mod coverage_message_tests {
         assert!(set_favorite(&conn, &msg.id, true).is_err());
         conn.execute_batch("DROP TRIGGER abort_favorite").unwrap();
         assert!(set_favorite(&conn, &msg.id, true).unwrap().favorite);
-
-        let conn2 = test_conn();
-        // Empty global smart filter list.
-        assert!(smart_filter_list(&conn2, None).unwrap().is_empty());
-
-        // Valid row in the None branch.
-        let saved = smart_filter_save(
-            &conn2,
-            None,
-            "全局筛选",
-            None,
-            &serde_json::json!({"any": ["alpha"]}),
-        )
-        .unwrap();
-        let listed = smart_filter_list(&conn2, None).unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].id, saved.id);
-        assert_eq!(listed[0].filter_ast, serde_json::json!({"any": ["alpha"]}));
-
-        // Malformed JSON falls back to an empty object.
-        conn2
-            .execute(
-                "UPDATE smart_filters SET filter_ast = '{bad' WHERE id = ?1",
-                [&saved.id],
-            )
-            .unwrap();
-        let fallback = smart_filter_list(&conn2, None).unwrap();
-        assert_eq!(fallback[0].filter_ast, serde_json::json!({}));
-
-        // Corrupt non-text column propagates a query/collect error.
-        conn2
-            .execute(
-                "UPDATE smart_filters SET filter_ast = X'ff' WHERE id = ?1",
-                [&saved.id],
-            )
-            .unwrap();
-        assert!(smart_filter_list(&conn2, None).is_err());
-
-        // Name validation bounds.
-        assert_eq!(
-            smart_filter_save(&conn2, None, "   ", None, &serde_json::json!({}))
-                .unwrap_err()
-                .kind,
-            ErrorKind::Invalid
-        );
-        assert_eq!(
-            smart_filter_save(
-                &conn2,
-                None,
-                &"a".repeat(81),
-                None,
-                &serde_json::json!({})
-            )
-            .unwrap_err()
-            .kind,
-            ErrorKind::Invalid
-        );
     }
 }

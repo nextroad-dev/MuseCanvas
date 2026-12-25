@@ -140,10 +140,6 @@ export type FetchProviderKind =
   | 'cloudflare'
   | 'crawl4ai'
 
-export type FetchCostTier = 'freeLocal' | 'freeRemote' | 'reusedQuota' | 'paidApi'
-
-export type FetchPaidFallbackPolicy = 'askBeforePaid' | 'autoFallback' | 'localOnly'
-
 export type FetchTestStatus = 'ok' | 'authFailed' | 'rateLimited' | 'error'
 
 export type FetchReuseSourceCategory = 'modelProvider' | 'searchProvider'
@@ -162,7 +158,6 @@ export interface FetchPipelineStep {
 }
 
 export interface FetchPipelineConfig {
-  paidFallbackPolicy: FetchPaidFallbackPolicy
   steps: FetchPipelineStep[]
 }
 
@@ -175,7 +170,6 @@ export interface FetchProviderInfo {
   authOptional: boolean
   revision: number
   hasKey: boolean
-  costTier: FetchCostTier
   lastTestAt: number | null
   lastTestStatus: FetchTestStatus | null
   lastTestError: string | null
@@ -191,7 +185,6 @@ export interface FetchReusableCandidate {
   hasKey: boolean
   available: boolean
   unavailableReason: string | null
-  costTier: FetchCostTier
   stepId: string | null
   enabledInPipeline: boolean
 }
@@ -226,10 +219,8 @@ export interface FetchProviderUpdateInput {
 export interface FetchProviderTestPreview {
   providerName: string
   kind: FetchProviderKind
-  costTier: FetchCostTier
   endpoint: string
   testUrl: string
-  potentialCostNote: string
 }
 
 export interface FetchProviderTestResult {
@@ -318,15 +309,6 @@ export interface ShortcutBinding {
   conflictWith?: string | null
 }
 
-export interface SmartFilter {
-  id: string
-  name: string
-  projectId?: string | null
-  filterAst: Record<string, unknown>
-  createdAt: number
-  updatedAt: number
-}
-
 export interface ConversationBatchInput {
   ids: string[]
   action: 'archive' | 'unarchive' | 'move' | 'tag' | 'untag' | 'export' | string
@@ -364,13 +346,6 @@ export interface WindowWorkspaceState {
   bounds: WindowBounds
   conversationId?: string | null
   revision: number
-}
-
-export interface GlobalShortcutConfig {
-  enabled: boolean
-  chord: string
-  registered: boolean
-  lastError?: string | null
 }
 
 export interface CaptureRegion {
@@ -2138,22 +2113,7 @@ export interface IsolatedVisualEditInput {
   operations: IsolatedEditOp[]
 }
 
-// ---------------------------------------------------------------- Agent Routing, Parallel Compare & Evidence (D01-D05)
-
-export interface TaskRoutingRule {
-  taskKind: string
-  primaryId?: string | null
-  allowedFallbacks: string[]
-  consent: boolean
-  updatedAt?: number
-}
-
-export interface RoutingFallbackDecision {
-  selectedModelId?: string | null
-  switched: boolean
-  reason: string
-  requiresReauth: boolean
-}
+// ---------------------------------------------------------------- Parallel Compare & Evidence (D02-D05)
 
 export interface ParallelCompareBranch {
   runId: string
@@ -2531,55 +2491,6 @@ export interface CustomArtifactTypeDefinition {
   renderer: Record<string, unknown>
   exportModes: string[]
   active?: boolean
-}
-
-export interface SyncConfig {
-  enabled: boolean
-  endpoint?: string | null
-  projectIds: string[]
-  pairedDeviceId?: string | null
-  /** Persisted per-project sync scopes (versions/assets/board) so reopening settings restores them. */
-  projectScopes?: SyncProjectScopeInput[]
-}
-
-export interface SyncProjectScopeInput {
-  projectId: string
-  selectedVersionIds: string[]
-  includeAssets: boolean
-  includeBoard: boolean
-}
-
-export interface SyncScopePreview {
-  projectId: string
-  includedVersions: string[]
-  includedAssets: string[]
-  includedBoard: boolean
-  excludedCategories: string[]
-  missingDependencies: string[]
-}
-
-export interface SyncConflictEntry {
-  objectId: string
-  localVersion: string
-  remoteVersion: string
-  keptBoth: boolean
-}
-
-export interface SyncTombstone {
-  id: string
-  projectId: string
-  objectId: string
-  deletedAt: number
-  remoteConfirmed: boolean
-  receiptId?: string | null
-}
-
-export interface SyncState {
-  cursor: string
-  tombstones: SyncTombstone[]
-  conflicts: SyncConflictEntry[]
-  pausedOffline: boolean
-  syncedObjects: number
 }
 
 export function isAppError(e: unknown): e is AppError {

@@ -4,9 +4,9 @@
 
 use super::{expect_affected, new_id, non_empty, now_ms, text_enum_col};
 use crate::contract::{
-    AppError, AppResult, AuthMode, FetchCostTier, FetchPaidFallbackPolicy, FetchPipelineConfig,
-    FetchPipelineStep, FetchProviderCreateInput, FetchProviderInfo, FetchProviderKind,
-    FetchProviderUpdateInput, FetchStepTarget, FetchTestStatus, ProviderRecord, SearchProviderKind,
+    AppError, AppResult, AuthMode, FetchPipelineConfig, FetchPipelineStep,
+    FetchProviderCreateInput, FetchProviderInfo, FetchProviderKind, FetchProviderUpdateInput,
+    FetchStepTarget, FetchTestStatus, ProviderRecord, SearchProviderKind,
 };
 use crate::repo::settings;
 use crate::tools::web_fetch_net::is_local_or_private_url;
@@ -41,12 +41,7 @@ pub struct FetchProviderRecord {
 }
 
 impl FetchProviderRecord {
-    pub fn cost_tier(&self, has_key: bool) -> FetchCostTier {
-        cost_tier_for_record(self, has_key)
-    }
-
     pub fn into_info(self, has_key: bool) -> FetchProviderInfo {
-        let cost_tier = self.cost_tier(has_key);
         FetchProviderInfo {
             id: self.id,
             kind: self.kind,
@@ -56,7 +51,6 @@ impl FetchProviderRecord {
             auth_optional: self.auth_optional,
             revision: self.revision,
             has_key,
-            cost_tier,
             last_test_at: self.last_test_at,
             last_test_status: self.last_test_status,
             last_test_error: self.last_test_error,
@@ -101,48 +95,6 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<FetchProviderRecord> {
 
 pub fn credential_ref_for(kind: FetchProviderKind, id: &str) -> String {
     format!("musecanvas:fetch:{}:{id}", kind.as_str())
-}
-
-pub fn cost_tier_for_record(rec: &FetchProviderRecord, has_key: bool) -> FetchCostTier {
-    match rec.kind {
-        FetchProviderKind::Firecrawl => {
-            if rec
-                .base_url
-                .as_deref()
-                .is_some_and(is_local_or_private_url)
-            {
-                FetchCostTier::FreeLocal
-            } else {
-                FetchCostTier::PaidApi
-            }
-        }
-        FetchProviderKind::Crawl4ai => {
-            if rec
-                .base_url
-                .as_deref()
-                .is_some_and(is_local_or_private_url)
-            {
-                FetchCostTier::FreeLocal
-            } else {
-                FetchCostTier::PaidApi
-            }
-        }
-        FetchProviderKind::Jina => {
-            if rec.auth_optional && !has_key {
-                FetchCostTier::FreeRemote
-            } else {
-                FetchCostTier::PaidApi
-            }
-        }
-        FetchProviderKind::Cloudflare
-        | FetchProviderKind::Tavily
-        | FetchProviderKind::Exa
-        | FetchProviderKind::Zhipu
-        | FetchProviderKind::Unifuncs
-        | FetchProviderKind::Spider
-        | FetchProviderKind::Olostep
-        | FetchProviderKind::Parallel => FetchCostTier::PaidApi,
-    }
 }
 
 pub fn kind_allows_custom_base_url(kind: FetchProviderKind) -> bool {
@@ -544,18 +496,12 @@ pub fn save_pipeline_config(
     Ok(normalized)
 }
 
-/// Appends a new target to the pipeline positioned right after all existing steps with
-/// equal or lower cost tier (keeping free-first ordering by default).
-pub fn append_step_by_cost_tier<F>(
+/// Appends a new target to the pipeline (or updates `enabled` if the target already exists).
+pub fn append_step_to_pipeline(
     conn: &Connection,
     target: FetchStepTarget,
-    new_tier: FetchCostTier,
     enabled: bool,
-    resolve_tier: F,
-) -> AppResult<FetchPipelineConfig>
-where
-    F: Fn(&FetchStepTarget) -> FetchCostTier,
-{
+) -> AppResult<FetchPipelineConfig> {
     let mut cfg = get_pipeline_config(conn)?;
     if let Some(existing) = cfg.steps.iter_mut().find(|s| s.target == target) {
         existing.enabled = enabled;
@@ -566,13 +512,7 @@ where
         target,
         enabled,
     };
-    let insert_idx = cfg
-        .steps
-        .iter()
-        .rposition(|s| resolve_tier(&s.target) <= new_tier)
-        .map(|i| i + 1)
-        .unwrap_or(cfg.steps.len());
-    cfg.steps.insert(insert_idx, step);
+    cfg.steps.push(step);
     save_pipeline_config(conn, cfg)
 }
 
@@ -625,20 +565,16 @@ pub fn remove_steps_for_fetch_provider(
     })
 }
 
-pub fn default_paid_fallback_policy() -> FetchPaidFallbackPolicy {
-    FetchPaidFallbackPolicy::AskBeforePaid
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::repo::test_conn;
 
     #[test]
-    fn crud_validation_and_cost_tier_classification() {
+    fn crud_validation_and_lifecycle() {
         let conn = test_conn();
 
-        // Crawl4AI requires base_url; local URL yields FreeLocal.
+        // Crawl4AI requires base_url.
         assert!(create(
             &conn,
             &FetchProviderCreateInput {
@@ -667,9 +603,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(local_c4.base_url.as_deref(), Some("http://localhost:11235"));
-        assert_eq!(local_c4.cost_tier(false), FetchCostTier::FreeLocal);
 
-        // Cloudflare requires safe account_id and conservatively classifies as PaidApi.
+        // Cloudflare requires safe account_id.
         assert!(create(
             &conn,
             &FetchProviderCreateInput {
@@ -684,7 +619,7 @@ mod tests {
         )
         .is_err());
 
-        let cf = create(
+        let _cf = create(
             &conn,
             &FetchProviderCreateInput {
                 kind: FetchProviderKind::Cloudflare,
@@ -694,13 +629,11 @@ mod tests {
                 account_id: Some("acct_12345".into()),
                 auth_optional: false,
                 add_to_pipeline: true,
-            }
+            },
         )
         .unwrap();
-        assert_eq!(cf.cost_tier(true), FetchCostTier::PaidApi);
 
-        // Jina keyless is FreeRemote; with key is PaidApi.
-        let jina = create(
+        let _jina = create(
             &conn,
             &FetchProviderCreateInput {
                 kind: FetchProviderKind::Jina,
@@ -713,8 +646,6 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(jina.cost_tier(false), FetchCostTier::FreeRemote);
-        assert_eq!(jina.cost_tier(true), FetchCostTier::PaidApi);
 
         // Official Firecrawl rejects auth_optional when no local base_url.
         assert!(create(
@@ -744,7 +675,6 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(fc.cost_tier(true), FetchCostTier::PaidApi);
 
         // Record test result and update.
         let tested = record_test_result(&conn, &fc.id, FetchTestStatus::Ok, None).unwrap();
@@ -771,75 +701,58 @@ mod tests {
     }
 
     #[test]
-    fn pipeline_defaults_cost_tier_insertion_and_cleanup() {
+    fn pipeline_defaults_insertion_and_cleanup() {
         let conn = test_conn();
         let def = get_pipeline_config(&conn).unwrap();
-        assert_eq!(def.paid_fallback_policy, FetchPaidFallbackPolicy::AskBeforePaid);
         assert_eq!(def.steps.len(), 2);
         assert_eq!(def.steps[0].target, FetchStepTarget::LocalHttp);
         assert_eq!(def.steps[1].target, FetchStepTarget::LocalBrowser);
 
-        // Append paid provider then reused provider; reused should land before paid!
-        let tier_of = |t: &FetchStepTarget| match t {
-            FetchStepTarget::LocalHttp | FetchStepTarget::LocalBrowser => FetchCostTier::FreeLocal,
-            FetchStepTarget::ReusedModelProvider { .. }
-            | FetchStepTarget::ReusedSearchProvider { .. } => FetchCostTier::ReusedQuota,
-            FetchStepTarget::FetchProvider { .. } => FetchCostTier::PaidApi,
-        };
-        let _ = append_step_by_cost_tier(
+        let _ = append_step_to_pipeline(
             &conn,
             FetchStepTarget::FetchProvider {
                 fetch_provider_id: "fp1".into(),
             },
-            FetchCostTier::PaidApi,
             true,
-            tier_of,
         )
         .unwrap();
-        let cfg = append_step_by_cost_tier(
+        let cfg = append_step_to_pipeline(
             &conn,
             FetchStepTarget::ReusedSearchProvider {
                 search_provider_id: "sp1".into(),
                 adapter_kind: FetchProviderKind::Tavily,
             },
-            FetchCostTier::ReusedQuota,
             true,
-            tier_of,
         )
         .unwrap();
         assert_eq!(cfg.steps.len(), 4);
         assert!(matches!(
             cfg.steps[2].target,
-            FetchStepTarget::ReusedSearchProvider { .. }
+            FetchStepTarget::FetchProvider { .. }
         ));
         assert!(matches!(
             cfg.steps[3].target,
-            FetchStepTarget::FetchProvider { .. }
+            FetchStepTarget::ReusedSearchProvider { .. }
         ));
 
-        // Appending again resolves tiers of existing steps (including reused search) and
-        // an existing duplicate target toggles enabled instead of inserting a new row.
-        let expanded = append_step_by_cost_tier(
+        // Appending an existing duplicate target toggles enabled instead of inserting a new row.
+        let expanded = append_step_to_pipeline(
             &conn,
             FetchStepTarget::ReusedModelProvider {
                 provider_id: "mp1".into(),
                 adapter_kind: FetchProviderKind::Zhipu,
             },
-            FetchCostTier::ReusedQuota,
             true,
-            tier_of,
         )
         .unwrap();
         assert_eq!(expanded.steps.len(), 5);
-        let toggled = append_step_by_cost_tier(
+        let toggled = append_step_to_pipeline(
             &conn,
             FetchStepTarget::ReusedModelProvider {
                 provider_id: "mp1".into(),
                 adapter_kind: FetchProviderKind::Zhipu,
             },
-            FetchCostTier::ReusedQuota,
             false,
-            tier_of,
         )
         .unwrap();
         assert_eq!(toggled.steps.len(), 5);
@@ -1038,8 +951,20 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(crawl_local.cost_tier(false), FetchCostTier::FreeLocal);
-        let crawl_remote = create(
+        let _crawl_local = create(
+            &conn,
+            &FetchProviderCreateInput {
+                kind: FetchProviderKind::Crawl4ai,
+                name: "Crawl local".into(),
+                api_key: None,
+                base_url: Some("http://localhost:11235".into()),
+                account_id: None,
+                auth_optional: true,
+                add_to_pipeline: true,
+            },
+        )
+        .unwrap();
+        let _crawl_remote = create(
             &conn,
             &FetchProviderCreateInput {
                 kind: FetchProviderKind::Crawl4ai,
@@ -1052,7 +977,6 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(crawl_remote.cost_tier(true), FetchCostTier::PaidApi);
         let firecrawl_local = create(
             &conn,
             &FetchProviderCreateInput {
@@ -1066,11 +990,9 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(firecrawl_local.cost_tier(false), FetchCostTier::FreeLocal);
         assert_eq!(firecrawl_local.revision, 1);
         let info = firecrawl_local.clone().into_info(true);
         assert!(info.has_key);
-        assert_eq!(info.cost_tier, FetchCostTier::FreeLocal);
 
         // find returns Some for existing and None for missing rows.
         assert_eq!(find(&conn, &firecrawl_local.id).unwrap(), Some(firecrawl_local.clone()));
@@ -1403,7 +1325,6 @@ mod tests {
             target,
             enabled,
         };
-        assert_eq!(default_paid_fallback_policy(), FetchPaidFallbackPolicy::AskBeforePaid);
         assert_eq!(
             default_step_id_for_target(&FetchStepTarget::LocalHttp),
             LOCAL_HTTP_STEP_ID
@@ -1434,9 +1355,18 @@ mod tests {
         );
 
         let conn = test_conn();
+        // Legacy JSON containing paidFallbackPolicy must still deserialize cleanly.
+        settings::set(
+            &conn,
+            settings::KEY_WEB_FETCH_PIPELINE,
+            r#"{"paidFallbackPolicy":"localOnly","steps":[{"id":"local-http","target":{"kind":"localHttp"},"enabled":true}]}"#,
+        )
+        .unwrap();
+        let legacy = get_pipeline_config(&conn).unwrap();
+        assert_eq!(legacy.steps.len(), 2);
+
         for bad_id in ["", "bad id", "bad/id"] {
             let cfg = FetchPipelineConfig {
-                paid_fallback_policy: FetchPaidFallbackPolicy::AskBeforePaid,
                 steps: vec![step(bad_id, FetchStepTarget::LocalHttp, true)],
             };
             assert_eq!(
@@ -1446,7 +1376,6 @@ mod tests {
         }
         let too_long_id = "x".repeat(MAX_STEP_ID_CHARS + 1);
         let cfg = FetchPipelineConfig {
-            paid_fallback_policy: FetchPaidFallbackPolicy::AskBeforePaid,
             steps: vec![step(&too_long_id, FetchStepTarget::LocalHttp, true)],
         };
         assert_eq!(
@@ -1461,7 +1390,6 @@ mod tests {
 
         // Duplicate targets are dropped; duplicate ids fall back to target default id.
         let cfg = FetchPipelineConfig {
-            paid_fallback_policy: FetchPaidFallbackPolicy::AskBeforePaid,
             steps: vec![
                 step("dup", FetchStepTarget::LocalHttp, true),
                 step("dup2", FetchStepTarget::LocalHttp, true),
@@ -1489,7 +1417,6 @@ mod tests {
 
         // When the fallback id is also taken, the step is skipped.
         let cfg = FetchPipelineConfig {
-            paid_fallback_policy: FetchPaidFallbackPolicy::AskBeforePaid,
             steps: vec![
                 step(
                     "fetch-fp1",
@@ -1519,7 +1446,6 @@ mod tests {
         let empty = save_pipeline_config(
             &conn,
             FetchPipelineConfig {
-                paid_fallback_policy: FetchPaidFallbackPolicy::AutoFallback,
                 steps: Vec::new(),
             },
         )
@@ -1532,7 +1458,6 @@ mod tests {
         let only_provider = save_pipeline_config(
             &conn,
             FetchPipelineConfig {
-                paid_fallback_policy: FetchPaidFallbackPolicy::AskBeforePaid,
                 steps: vec![step(
                     "custom",
                     FetchStepTarget::FetchProvider {
@@ -1556,7 +1481,6 @@ mod tests {
         let browser_first = save_pipeline_config(
             &conn,
             FetchPipelineConfig {
-                paid_fallback_policy: FetchPaidFallbackPolicy::AskBeforePaid,
                 steps: vec![
                     step(
                         "local-http",
@@ -1581,7 +1505,6 @@ mod tests {
         let all_targets = save_pipeline_config(
             &conn,
             FetchPipelineConfig {
-                paid_fallback_policy: FetchPaidFallbackPolicy::AskBeforePaid,
                 steps: vec![
                     step("local-http", FetchStepTarget::LocalHttp, true),
                     step("local-browser", FetchStepTarget::LocalBrowser, true),

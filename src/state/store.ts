@@ -3,7 +3,6 @@
 
 import { useSyncExternalStore } from 'react'
 import { requestEditorLeave } from '@/lib/editor-leave-guard'
-import { classifyChatTaskKind } from '@/features/chat/task-kind'
 import { api as defaultApi, type Api } from '@/lib/backend'
 
 let api: Api = defaultApi
@@ -2627,7 +2626,6 @@ export async function send(
       effectivePolicy,
       effectiveWebSearch,
       editTarget,
-      classifyChatTaskKind(text, { hasArtifactOrEdit: Boolean(activeArtifact || editTarget) }),
     )
     adopt(cid, ref, userTemp, r, lifecycle)
     markConversationActiveLocally(cid)
@@ -2669,15 +2667,6 @@ export async function retry(
     return
   }
   const conversationMessages = state.messages[conversationId] ?? []
-  const assistantIndex = conversationMessages.findIndex((m) => m.id === assistantId)
-  const precedingUser =
-    assistantIndex > 0
-      ? conversationMessages
-          .slice(0, assistantIndex)
-          .reverse()
-          .find((m) => m.role === 'user')
-      : undefined
-  const retryTaskKind = classifyChatTaskKind(precedingUser?.content ?? '')
   const lifecycle = getOrCreateLifecycle(conversationId)
   const previous = conversationMessages.find((m) => m.id === assistantId) ?? null
   const ref = { id: assistantId }
@@ -2706,7 +2695,6 @@ export async function retry(
       searchProviderId,
       effectivePolicy,
       effectiveWebSearch,
-      retryTaskKind,
     )
     adopt(conversationId, ref, null, r, lifecycle)
     markConversationActiveLocally(conversationId)
@@ -2915,7 +2903,6 @@ export async function editAndResendUserMessage(
       searchProviderId,
       effectivePolicy,
       effectiveWebSearch,
-      classifyChatTaskKind(text, { hasArtifactOrEdit: true }),
     )
     adopt(conversationId, ref, null, r, lifecycle)
     markConversationActiveLocally(conversationId)

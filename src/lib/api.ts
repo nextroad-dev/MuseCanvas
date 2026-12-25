@@ -68,7 +68,6 @@ import type {
   DependencyImpactPreview,
   DependencyUpdateInput,
   DependencyUpdateResult,
-  ErrorKind,
   EvidenceClaimCheck,
   EvidenceLocateScope,
   EvidenceRange,
@@ -81,7 +80,6 @@ import type {
   FetchProviderTestResult,
   FetchProviderUpdateInput,
   FetchStepTarget,
-  GlobalShortcutConfig,
   HtmlCaptureMetrics,
   ImageCapabilities,
   ImageEditInput,
@@ -137,7 +135,6 @@ import type {
   ResearchRun,
   ResearchRunDetail,
   ResearchStage,
-  RoutingFallbackDecision,
   RuntimePreferences,
   RuntimePreferencesPatch,
   ScreenCaptureAnnotation,
@@ -160,17 +157,10 @@ import type {
   SourceRefreshPreview,
   StorageBlobEntry,
   StorageCleanupPreview,
-  SyncConfig,
-  SyncProjectScopeInput,
-  SyncScopePreview,
-  SyncState,
-  SyncTombstone,
-  TaskRoutingRule,
   WorkflowParamDef,
   WorkflowRunInput,
   WorkflowRunState,
   WorkflowStepDef,
-  SmartFilter,
   SourceBindingView,
   StylePackDeleteImpact,
   StylePackDeleteResult,
@@ -676,7 +666,6 @@ export const chatSend = (
   toolApprovalPolicy: ToolApprovalPolicy | null = null,
   webSearchEnabled: boolean | null = null,
   editTarget: ArtifactEditTargetRef | null = null,
-  taskKind: string | null = null,
 ) =>
   invoke<ChatSendResult>('chat_send', {
     conversationId,
@@ -690,7 +679,6 @@ export const chatSend = (
     toolApprovalPolicy,
     webSearchEnabled,
     editTarget,
-    taskKind,
     onEvent: channel(onEvent),
   })
 
@@ -704,7 +692,6 @@ export const chatRetry = (
   searchProviderId: string | null = null,
   toolApprovalPolicy: ToolApprovalPolicy | null = null,
   webSearchEnabled: boolean | null = null,
-  taskKind: string | null = null,
 ) =>
   invoke<ChatSendResult>('chat_retry', {
     assistantMessageId,
@@ -714,7 +701,6 @@ export const chatRetry = (
     searchProviderId,
     toolApprovalPolicy,
     webSearchEnabled,
-    taskKind,
     onEvent: channel(onEvent),
   })
 
@@ -734,7 +720,6 @@ export const chatEditResend = (
   searchProviderId: string | null = null,
   toolApprovalPolicy: ToolApprovalPolicy | null = null,
   webSearchEnabled: boolean | null = null,
-  taskKind: string | null = null,
 ) =>
   invoke<ChatSendResult>('chat_edit_resend', {
     conversationId,
@@ -746,7 +731,6 @@ export const chatEditResend = (
     searchProviderId,
     toolApprovalPolicy,
     webSearchEnabled,
-    taskKind,
     onEvent: channel(onEvent),
   })
 
@@ -1253,23 +1237,6 @@ export const shortcutBindingsSet = (bindings: ShortcutBinding[]) =>
 export const messageSetFavorite = (messageId: string, favorite: boolean) =>
   invoke<Message>('message_set_favorite', { messageId, favorite })
 
-export const messageListFavorites = (projectId: string | null = null) =>
-  invoke<Message[]>('message_list_favorites', { projectId })
-
-export const smartFilterList = (projectId: string | null = null) =>
-  invoke<SmartFilter[]>('smart_filter_list', { projectId })
-
-export const smartFilterSave = (
-  name: string,
-  filterAst: Record<string, unknown>,
-  projectId: string | null = null,
-  id: string | null = null,
-) =>
-  invoke<SmartFilter>('smart_filter_save', { id, name, projectId, filterAst })
-
-export const smartFilterDelete = (id: string) =>
-  invoke<void>('smart_filter_delete', { id })
-
 export const conversationBatchAction = (input: ConversationBatchInput) =>
   invoke<ConversationBatchResult>('conversation_batch_action', { input })
 
@@ -1317,12 +1284,6 @@ export const windowReclaimBounds = (
 
 export const windowSummonMain = () =>
   invoke<WindowWorkspaceState>('window_summon_main')
-
-export const windowGlobalShortcutGet = () =>
-  invoke<GlobalShortcutConfig>('window_global_shortcut_get')
-
-export const windowGlobalShortcutSet = (enabled: boolean, chord: string) =>
-  invoke<GlobalShortcutConfig>('window_global_shortcut_set', { enabled, chord })
 
 export const captureScreenRegion = (request: ScreenCaptureRequest) =>
   invoke<ScreenCaptureStageResult>('capture_screen_region', { request })
@@ -1565,23 +1526,7 @@ export const artifactIsolatedIssueNonce = () =>
 export const artifactIsolatedApplyEdits = (input: IsolatedVisualEditInput) =>
   invoke<ArtifactDocument>('artifact_isolated_apply_edits', { input })
 
-// ---- agent routing, parallel compare, task control & evidence (D01-D05)
-
-export const routingRulesGet = () => invoke<TaskRoutingRule[]>('routing_rules_get')
-
-export const routingRulesSave = (rules: TaskRoutingRule[]) =>
-  invoke<TaskRoutingRule[]>('routing_rules_save', { rules })
-
-export const routingResolveFallback = (
-  taskKind: string,
-  errorKind: ErrorKind,
-  availableModelIds: string[],
-) =>
-  invoke<RoutingFallbackDecision>('routing_resolve_fallback', {
-    taskKind,
-    errorKind,
-    availableModelIds,
-  })
+// ---- parallel compare, task control & evidence (D02-D05)
 
 export const compareRunStart = (
   conversationId: string,
@@ -2033,58 +1978,3 @@ export const customArtifactTypeList = () =>
 
 export const customArtifactTypeUnregister = (typeKey: string) =>
   invoke<boolean>('custom_artifact_type_unregister', { typeKey: typeKey.trim() })
-
-export const syncConfigGet = () => invoke<SyncConfig>('sync_config_get')
-
-export const syncPreviewScope = (
-  projectId: string,
-  selectedVersionIds: string[],
-  includeBoard = false,
-  includeAssets = false,
-) =>
-  invoke<SyncScopePreview>('sync_preview_scope', {
-    projectId,
-    selectedVersionIds,
-    includeBoard,
-    includeAssets,
-  })
-
-export const syncEnable = (
-  endpoint: string,
-  projectIds: string[],
-  pairedDeviceId: string,
-  selectedVersionIds: string[] | null = null,
-  includeAssets = false,
-  includeBoard = false,
-  pairingSecret: string | null = null,
-  projectScopes: SyncProjectScopeInput[] | null = null,
-) =>
-  invoke<SyncConfig>('sync_enable', {
-    endpoint,
-    projectIds,
-    pairedDeviceId,
-    selectedVersionIds,
-    includeAssets,
-    includeBoard,
-    pairingSecret,
-    projectScopes,
-  })
-
-export const syncRunOnce = () =>
-  invoke<SyncState>('sync_run_once', {})
-
-export const syncDisableAndRevoke = () => invoke<SyncConfig>('sync_disable_and_revoke')
-
-export const syncConfirmRemoteDelete = (
-  projectId: string,
-  objectId: string,
-  confirmed: boolean,
-) =>
-  // Never forward a client-provided receipt: remote deletion is only "verified" when the
-  // backend's own DELETE request succeeds and it returns the server receipt id.
-  invoke<SyncTombstone>('sync_confirm_remote_delete', {
-    projectId,
-    objectId,
-    confirmed,
-    remoteReceiptId: null,
-  })

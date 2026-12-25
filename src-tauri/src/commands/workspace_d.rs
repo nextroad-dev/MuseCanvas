@@ -1,12 +1,11 @@
-//! Commands for D01-D05: task-based model routing with consented fallbacks, parallel compare
-//! runs with atomic budget reservation, fine-grained task progress control, evidence quote
-//! verification (contradiction & staleness), and source refresh diff/rebind with offline fallback.
+//! Commands for D02-D05: parallel compare runs with atomic budget reservation,
+//! fine-grained task progress control, evidence quote verification (contradiction & staleness),
+//! and source refresh diff/rebind with offline fallback.
 
 use super::conversation::lock_db;
 use crate::contract::{
     AppError, AppResult, ConversationTask, ErrorKind, EvidenceClaimCheck, EvidenceRange,
-    ParallelCompareBranch, ParallelCompareRun, RoutingFallbackDecision, SourceRefreshDiffLine,
-    SourceRefreshPreview, TaskRoutingRule,
+    ParallelCompareBranch, ParallelCompareRun, SourceRefreshDiffLine, SourceRefreshPreview,
 };
 use crate::repo;
 use crate::AppState;
@@ -30,146 +29,6 @@ impl Drop for InflightGuard<'_> {
             map.remove(&self.key);
         }
     }
-}
-
-// ---------------------------------------------------------------- D01: Task Routing & Fallback
-
-pub fn load_routing_rules(conn: &Connection) -> AppResult<Vec<TaskRoutingRule>> {
-    let mut stmt = conn.prepare(
-        "SELECT task_kind, primary_id, allowed_fallbacks_json, consent, updated_at
-         FROM task_routing_rules ORDER BY task_kind ASC",
-    )?;
-    let rows = stmt
-        .query_map([], |r| {
-            let fallbacks_raw: String = r.get(2)?;
-            let consent_i: i64 = r.get(3)?;
-            Ok(TaskRoutingRule {
-                task_kind: r.get(0)?,
-                primary_id: r.get(1)?,
-                allowed_fallbacks: serde_json::from_str(&fallbacks_raw).unwrap_or_default(),
-                consent: consent_i != 0,
-                updated_at: r.get(4)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
-}
-
-#[tauri::command]
-pub fn routing_rules_get(state: State<'_, AppState>) -> AppResult<Vec<TaskRoutingRule>> {
-    let conn = lock_db(&state)?;
-    load_routing_rules(&conn)
-}
-
-#[tauri::command]
-pub fn routing_rules_save(
-    state: State<'_, AppState>,
-    rules: Vec<TaskRoutingRule>,
-) -> AppResult<Vec<TaskRoutingRule>> {
-    let conn = lock_db(&state)?;
-    let now = repo::now_ms();
-    let tx = conn.unchecked_transaction()?;
-    for rule in &rules {
-        let kind = rule.task_kind.trim();
-        if kind.is_empty() {
-            return Err(AppError::invalid("taskKind 不能为空"));
-        }
-        tx.execute(
-            "INSERT INTO task_routing_rules (task_kind, primary_id, allowed_fallbacks_json, consent, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(task_kind) DO UPDATE SET
-               primary_id = excluded.primary_id,
-               allowed_fallbacks_json = excluded.allowed_fallbacks_json,
-               consent = excluded.consent,
-               updated_at = excluded.updated_at",
-            params![
-                kind,
-                rule.primary_id,
-                serde_json::to_string(&rule.allowed_fallbacks)?,
-                if rule.consent { 1i64 } else { 0i64 },
-                now,
-            ],
-        )?;
-    }
-    tx.commit()?;
-    load_routing_rules(&conn)
-}
-
-/// Resolves an error on a routed task WITHOUT ever mutating global `manualModelId`.
-/// - Auth errors stop immediately and prompt re-authentication (`requires_reauth = true`).
-/// - RateLimit (429) switches ONLY to the first consented, currently enabled compatible fallback.
-pub fn resolve_fallback_inner(
-    conn: &Connection,
-    task_kind: &str,
-    error_kind: ErrorKind,
-    available_model_ids: &[String],
-) -> AppResult<RoutingFallbackDecision> {
-    if error_kind == ErrorKind::Auth {
-        return Ok(RoutingFallbackDecision {
-            selected_model_id: None,
-            switched: false,
-            reason: "主模型认证失败，请重新配置凭据（不自动切换备用模型）".into(),
-            requires_reauth: true,
-        });
-    }
-    let rule = load_routing_rules(conn)?
-        .into_iter()
-        .find(|r| r.task_kind == task_kind);
-    let Some(rule) = rule else {
-        return Ok(RoutingFallbackDecision {
-            selected_model_id: None,
-            switched: false,
-            reason: "未配置任务路由规则，停止执行".into(),
-            requires_reauth: false,
-        });
-    };
-    if !rule.consent {
-        return Ok(RoutingFallbackDecision {
-            selected_model_id: None,
-            switched: false,
-            reason: "未授权自动切换备用模型，已停下等待用户确认".into(),
-            requires_reauth: false,
-        });
-    }
-    if error_kind != ErrorKind::RateLimit {
-        return Ok(RoutingFallbackDecision {
-            selected_model_id: None,
-            switched: false,
-            reason: "仅在主模型限流 (429) 时切换获准备用模型".into(),
-            requires_reauth: false,
-        });
-    }
-    let chosen = rule
-        .allowed_fallbacks
-        .iter()
-        .find(|id| available_model_ids.iter().any(|avail| avail == *id))
-        .cloned();
-    if let Some(model_id) = chosen {
-        Ok(RoutingFallbackDecision {
-            selected_model_id: Some(model_id),
-            switched: true,
-            reason: "主模型触发限流，已按授权切换至适配备用模型（不修改全局手选模型）".into(),
-            requires_reauth: false,
-        })
-    } else {
-        Ok(RoutingFallbackDecision {
-            selected_model_id: None,
-            switched: false,
-            reason: "没有当前可用且适配的获准备用模型".into(),
-            requires_reauth: false,
-        })
-    }
-}
-
-#[tauri::command]
-pub fn routing_resolve_fallback(
-    state: State<'_, AppState>,
-    task_kind: String,
-    error_kind: ErrorKind,
-    available_model_ids: Vec<String>,
-) -> AppResult<RoutingFallbackDecision> {
-    let conn = lock_db(&state)?;
-    resolve_fallback_inner(&conn, &task_kind, error_kind, &available_model_ids)
 }
 
 // ---------------------------------------------------------------- D02: Parallel Compare & Budget
@@ -2671,36 +2530,6 @@ mod tests {
         assert_eq!(checks[3].verdict, "stale", "Q02-09 D04: 超时效快照须标为 stale");
     }
 
-    #[test]
-    fn d01_fallback_respects_consent_auth_and_preserves_manual_model() {
-        let conn = test_conn();
-        repo::settings::set(&conn, "model.manual_id", "manual-alpha").unwrap();
-        let now = repo::now_ms();
-        conn.execute(
-            "INSERT INTO task_routing_rules (task_kind, primary_id, allowed_fallbacks_json, consent, updated_at)
-             VALUES ('code', 'm-primary', '[\"m-backup\"]', 1, ?1)",
-            [now],
-        )
-        .unwrap();
-
-        let rate_limited =
-            resolve_fallback_inner(&conn, "code", ErrorKind::RateLimit, &["m-backup".into()])
-                .unwrap();
-        assert!(rate_limited.switched);
-        assert_eq!(rate_limited.selected_model_id.as_deref(), Some("m-backup"));
-
-        let auth_failed =
-            resolve_fallback_inner(&conn, "code", ErrorKind::Auth, &["m-backup".into()]).unwrap();
-        assert!(!auth_failed.switched);
-        assert!(auth_failed.requires_reauth);
-
-        // Global manual model must remain untouched
-        assert_eq!(
-            repo::settings::get(&conn, "model.manual_id").unwrap().as_deref(),
-            Some("manual-alpha")
-        );
-    }
-
     #[tokio::test]
     async fn q02r2_07_d02_via_adapters_partial_failure_synthesis_and_cancel() {
         use crate::contract::CredentialStore;
@@ -3719,7 +3548,7 @@ mod q02r6_tests {
 mod coverage_d_extra_tests {
     use super::*;
     use crate::contract::{
-        AuthMode, InMemoryCredentialStore, Model, Protocol, TaskRoutingRule, TaskStepStatus,
+        AuthMode, InMemoryCredentialStore, Model, Protocol, TaskStepStatus,
     };
     use crate::repo::test_conn;
     use crate::runtime::ChatTarget;
@@ -3807,139 +3636,6 @@ mod coverage_d_extra_tests {
             let _ = axum::serve(listener, router).await;
         });
         (addr, handle)
-    }
-
-    #[test]
-    fn d01_routing_commands_and_fallback_resolution_cover_all_branches() {
-        let state = make_state();
-        assert!(routing_rules_get(state_arg(&state)).unwrap().is_empty());
-
-        let bad = routing_rules_save(
-            state_arg(&state),
-            vec![TaskRoutingRule {
-                task_kind: "   ".into(),
-                primary_id: None,
-                allowed_fallbacks: vec![],
-                consent: false,
-                updated_at: 0,
-            }],
-        )
-        .unwrap_err();
-        assert_eq!(bad.kind, ErrorKind::Invalid);
-
-        let saved = routing_rules_save(
-            state_arg(&state),
-            vec![
-                TaskRoutingRule {
-                    task_kind: " code ".into(),
-                    primary_id: Some("primary-a".into()),
-                    allowed_fallbacks: vec!["m-missing".into(), "m-backup".into()],
-                    consent: true,
-                    updated_at: 0,
-                },
-                TaskRoutingRule {
-                    task_kind: "write".into(),
-                    primary_id: None,
-                    allowed_fallbacks: vec![],
-                    consent: false,
-                    updated_at: 0,
-                },
-            ],
-        )
-        .unwrap();
-        assert_eq!(saved.len(), 2);
-        assert_eq!(saved[0].task_kind, "code");
-        assert_eq!(saved[0].primary_id.as_deref(), Some("primary-a"));
-        assert_eq!(saved[0].allowed_fallbacks, vec!["m-missing", "m-backup"]);
-        assert!(saved[0].consent);
-        assert_eq!(saved[1].task_kind, "write");
-        assert!(!saved[1].consent);
-
-        // Upsert + malformed stored JSON falls back to an empty fallback list.
-        let updated = routing_rules_save(
-            state_arg(&state),
-            vec![TaskRoutingRule {
-                task_kind: "code".into(),
-                primary_id: Some("primary-b".into()),
-                allowed_fallbacks: vec!["m-backup".into()],
-                consent: true,
-                updated_at: 0,
-            }],
-        )
-        .unwrap();
-        assert_eq!(updated.iter().find(|r| r.task_kind == "code").unwrap().primary_id.as_deref(), Some("primary-b"));
-        {
-            let conn = state.db.lock().unwrap();
-            conn.execute(
-                "INSERT INTO task_routing_rules (task_kind, primary_id, allowed_fallbacks_json, consent, updated_at)
-                 VALUES ('broken', NULL, 'not-json', 1, 1)",
-                [],
-            )
-            .unwrap();
-        }
-        let rules = routing_rules_get(state_arg(&state)).unwrap();
-        let broken = rules.iter().find(|r| r.task_kind == "broken").unwrap();
-        assert!(broken.allowed_fallbacks.is_empty());
-
-        let missing = resolve_fallback_inner(
-            &*state.db.lock().unwrap(),
-            "absent",
-            ErrorKind::RateLimit,
-            &["m-backup".into()],
-        )
-        .unwrap();
-        assert!(!missing.switched);
-        assert!(missing.reason.contains("未配置"));
-
-        let no_consent = resolve_fallback_inner(
-            &*state.db.lock().unwrap(),
-            "write",
-            ErrorKind::RateLimit,
-            &["m-backup".into()],
-        )
-        .unwrap();
-        assert!(!no_consent.switched);
-        assert!(no_consent.reason.contains("未授权"));
-
-        let non_rate = resolve_fallback_inner(
-            &*state.db.lock().unwrap(),
-            "code",
-            ErrorKind::Invalid,
-            &["m-backup".into()],
-        )
-        .unwrap();
-        assert!(!non_rate.switched);
-        assert!(non_rate.reason.contains("仅在主模型限流"));
-
-        let no_candidate = resolve_fallback_inner(
-            &*state.db.lock().unwrap(),
-            "code",
-            ErrorKind::RateLimit,
-            &["other".into()],
-        )
-        .unwrap();
-        assert!(!no_candidate.switched);
-        assert!(no_candidate.reason.contains("没有当前可用"));
-
-        let auth = resolve_fallback_inner(
-            &*state.db.lock().unwrap(),
-            "code",
-            ErrorKind::Auth,
-            &["m-backup".into()],
-        )
-        .unwrap();
-        assert!(auth.requires_reauth);
-        assert!(!auth.switched);
-
-        let resolved = routing_resolve_fallback(
-            state_arg(&state),
-            "code".into(),
-            ErrorKind::RateLimit,
-            vec!["m-backup".into()],
-        )
-        .unwrap();
-        assert!(resolved.switched);
-        assert_eq!(resolved.selected_model_id.as_deref(), Some("m-backup"));
     }
 
     #[test]

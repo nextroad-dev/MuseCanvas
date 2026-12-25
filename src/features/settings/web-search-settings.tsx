@@ -308,7 +308,6 @@ export function WebSearchDetailPage({
         checked,
       )
       const updated = await api.fetchPipelineUpdate({
-        paidFallbackPolicy: baseOverview.config.paidFallbackPolicy,
         steps: nextSteps,
       })
       onOverviewChange(updated)
@@ -564,7 +563,7 @@ export function WebSearchDetailPage({
         title="测试网页抓取连接？"
         description={
           fetchTestPreview
-            ? `将使用「${provider.name}」的共享密钥向 ${fetchTestPreview.endpoint} 发送 1 次 ${fetchTestPreview.testUrl} 提取测试。\n${fetchTestPreview.potentialCostNote}`
+            ? `将使用「${provider.name}」的共享密钥向 ${fetchTestPreview.endpoint} 发送 1 次 ${fetchTestPreview.testUrl} 提取测试。`
             : ''
         }
         confirmLabel="发送测试"

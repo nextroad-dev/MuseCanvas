@@ -230,7 +230,7 @@ function makeSearchProvider(id: string): SearchProviderInfo {
 
 function makeFetchOverview(): FetchOverview {
   return {
-    config: { paidFallbackPolicy: 'askBeforePaid', steps: [] },
+    config: { steps: [] },
     modelCandidates: [],
     searchCandidates: [],
     fetchProviders: [],
@@ -3597,7 +3597,7 @@ const providerPatch = { name: 'P2' }
 const stylePackInput = { name: 'S', description: 'd', config: makePrefs().styleProfile.config }
 const searchProviderCreate = { kind: 'brave', name: 'B', apiKey: 'k', setDefault: true }
 const searchProviderUpdate = { id: 'sp-1', name: 'B2' }
-const fetchConfig = { paidFallbackPolicy: 'askBeforePaid', steps: [] }
+const fetchConfig = { steps: [] }
 const fetchProviderCreate = { kind: 'jina', name: 'F' }
 const fetchProviderUpdate = { id: 'fp-1', name: 'F2' }
 const fetchTarget = { kind: 'localHttp' }
@@ -3663,7 +3663,6 @@ const workflowSteps = [{ id: 's1', title: 'S' }]
 const workflowParams = [{ key: 'k', label: 'K', required: true }]
 const workflowRunInput = { workflowId: 'w1', inputRefs: [], paramValues: {}, toolAuthorized: true }
 const customType = { typeKey: '  custom:x  ', schemaVersion: 1, renderer: {}, exportModes: [] }
-const projectScope = [{ projectId: 'p1', selectedVersionIds: [], includeAssets: false, includeBoard: false }]
 const claimInput = { claimId: 'cl1', claimText: 't', snapshotIds: ['s1'] }
 const imageInput = {
   conversationId: 'c1',
@@ -3962,13 +3961,6 @@ addCase('artifactExportZip', 'artifact_export_zip', ['c1', 'a1', '/tmp/z', 'v1',
 addCase('shortcutBindingsGet', 'shortcut_bindings_get', [], undefined)
 addCase('shortcutBindingsSet', 'shortcut_bindings_set', [bindingArray], { bindings: bindingArray })
 addCase('messageSetFavorite', 'message_set_favorite', ['m1', true], { messageId: 'm1', favorite: true })
-addCase('messageListFavorites', 'message_list_favorites', [], { projectId: null }, 'defaults')
-addCase('messageListFavorites', 'message_list_favorites', ['p1'], { projectId: 'p1' }, 'explicit')
-addCase('smartFilterList', 'smart_filter_list', [], { projectId: null }, 'defaults')
-addCase('smartFilterList', 'smart_filter_list', ['p1'], { projectId: 'p1' }, 'explicit')
-addCase('smartFilterSave', 'smart_filter_save', ['name', { a: 1 }], { id: null, name: 'name', projectId: null, filterAst: { a: 1 } }, 'defaults')
-addCase('smartFilterSave', 'smart_filter_save', ['name', { a: 1 }, 'p1', 'f1'], { id: 'f1', name: 'name', projectId: 'p1', filterAst: { a: 1 } }, 'explicit')
-addCase('smartFilterDelete', 'smart_filter_delete', ['f1'], { id: 'f1' })
 addCase('conversationBatchAction', 'conversation_batch_action', [batchInput], { input: batchInput })
 addCase('conversationPickExportDir', 'conversation_pick_export_dir', [], undefined)
 addCase('conversationListTrash', 'conversation_list_trash', [], undefined)
@@ -3981,8 +3973,6 @@ addCase('windowDetachConversation', 'window_detach_conversation', ['c1', 'normal
 addCase('windowReclaimBounds', 'window_reclaim_bounds', ['w1', bounds], { windowId: 'w1', bounds, screenWidth: null, screenHeight: null }, 'defaults')
 addCase('windowReclaimBounds', 'window_reclaim_bounds', ['w1', bounds, 1920, 1080], { windowId: 'w1', bounds, screenWidth: 1920, screenHeight: 1080 }, 'explicit')
 addCase('windowSummonMain', 'window_summon_main', [], undefined)
-addCase('windowGlobalShortcutGet', 'window_global_shortcut_get', [], undefined)
-addCase('windowGlobalShortcutSet', 'window_global_shortcut_set', [true, 'Mod+Shift+K'], { enabled: true, chord: 'Mod+Shift+K' })
 addCase('captureScreenRegion', 'capture_screen_region', [captureReq], { request: captureReq })
 addCase('captureCommitAnnotated', 'capture_commit_annotated', [annotation], { annotation, flattenedPngBase64: null }, 'defaults')
 addCase('captureCommitAnnotated', 'capture_commit_annotated', [annotation, 'base64'], { annotation, flattenedPngBase64: 'base64' }, 'explicit')
@@ -4022,9 +4012,6 @@ addCase('artifactIsolatedInspectTree', 'artifact_isolated_inspect_tree', ['c1', 
 addCase('artifactIsolatedInspectTree', 'artifact_isolated_inspect_tree', ['c1', 'a1', 'v1'], { conversationId: 'c1', artifactId: 'a1', versionId: 'v1' }, 'explicit')
 addCase('artifactIsolatedIssueNonce', 'artifact_isolated_issue_nonce', [], undefined)
 addCase('artifactIsolatedApplyEdits', 'artifact_isolated_apply_edits', [isolatedInput], { input: isolatedInput })
-addCase('routingRulesGet', 'routing_rules_get', [], undefined)
-addCase('routingRulesSave', 'routing_rules_save', [[{ taskKind: 'chat', allowedFallbacks: [], consent: false }]], { rules: [{ taskKind: 'chat', allowedFallbacks: [], consent: false }] })
-addCase('routingResolveFallback', 'routing_resolve_fallback', ['chat', 'network', ['m1']], { taskKind: 'chat', errorKind: 'network', availableModelIds: ['m1'] })
 addCase('compareRunStart', 'compare_run_start', ['c1', ['m1'], 1000], { conversationId: 'c1', modelIds: ['m1'], budgetTokens: 1000, perRunEstimate: null, synthesisReserve: null, projectId: null }, 'defaults')
 addCase('compareRunStart', 'compare_run_start', ['c1', ['m1'], 1000, 100, 50, 'p1'], { conversationId: 'c1', modelIds: ['m1'], budgetTokens: 1000, perRunEstimate: 100, synthesisReserve: 50, projectId: 'p1' }, 'explicit')
 addCase('compareRunGet', 'compare_run_get', ['cmp1'], { compareId: 'cmp1', conversationId: null, projectId: null }, 'defaults')
@@ -4095,14 +4082,6 @@ addCase('projectTransferImport', 'project_transfer_import', ['/tmp/t.zip'], { ar
 addCase('customArtifactTypeRegister', 'custom_artifact_type_register', [customType], { definition: { ...customType, typeKey: 'custom:x' } })
 addCase('customArtifactTypeList', 'custom_artifact_type_list', [], undefined)
 addCase('customArtifactTypeUnregister', 'custom_artifact_type_unregister', ['  custom:x  '], { typeKey: 'custom:x' })
-addCase('syncConfigGet', 'sync_config_get', [], undefined)
-addCase('syncPreviewScope', 'sync_preview_scope', ['p1', ['v1']], { projectId: 'p1', selectedVersionIds: ['v1'], includeBoard: false, includeAssets: false }, 'defaults')
-addCase('syncPreviewScope', 'sync_preview_scope', ['p1', ['v1'], true, true], { projectId: 'p1', selectedVersionIds: ['v1'], includeBoard: true, includeAssets: true }, 'explicit')
-addCase('syncEnable', 'sync_enable', ['https://sync', ['p1'], 'dev1'], { endpoint: 'https://sync', projectIds: ['p1'], pairedDeviceId: 'dev1', selectedVersionIds: null, includeAssets: false, includeBoard: false, pairingSecret: null, projectScopes: null }, 'defaults')
-addCase('syncEnable', 'sync_enable', ['https://sync', ['p1'], 'dev1', ['v1'], true, true, 'secret', projectScope], { endpoint: 'https://sync', projectIds: ['p1'], pairedDeviceId: 'dev1', selectedVersionIds: ['v1'], includeAssets: true, includeBoard: true, pairingSecret: 'secret', projectScopes: projectScope }, 'explicit')
-addCase('syncRunOnce', 'sync_run_once', [], {})
-addCase('syncDisableAndRevoke', 'sync_disable_and_revoke', [], undefined)
-addCase('syncConfirmRemoteDelete', 'sync_confirm_remote_delete', ['p1', 'obj1', true], { projectId: 'p1', objectId: 'obj1', confirmed: true, remoteReceiptId: null })
 
 describe('Tauri API: every exported IPC wrapper', () => {
   beforeEach(() => {
@@ -4160,7 +4139,6 @@ describe('Tauri API: streaming Channel wrappers, errors, and export completeness
         toolApprovalPolicy: null,
         webSearchEnabled: null,
         editTarget: null,
-        taskKind: null,
       },
     },
     {
@@ -4180,7 +4158,6 @@ describe('Tauri API: streaming Channel wrappers, errors, and export completeness
           'ask',
           true,
           editTargetRef,
-          'analysis',
         ),
       command: 'chat_send',
       expected: {
@@ -4195,7 +4172,6 @@ describe('Tauri API: streaming Channel wrappers, errors, and export completeness
         toolApprovalPolicy: 'ask',
         webSearchEnabled: true,
         editTarget: editTargetRef,
-        taskKind: 'analysis',
       },
     },
     {
@@ -4211,7 +4187,6 @@ describe('Tauri API: streaming Channel wrappers, errors, and export completeness
         searchProviderId: null,
         toolApprovalPolicy: null,
         webSearchEnabled: null,
-        taskKind: null,
       },
     },
     {
@@ -4227,7 +4202,6 @@ describe('Tauri API: streaming Channel wrappers, errors, and export completeness
           'sp1',
           'allow',
           false,
-          'coding',
         ),
       command: 'chat_retry',
       expected: {
@@ -4238,7 +4212,6 @@ describe('Tauri API: streaming Channel wrappers, errors, and export completeness
         searchProviderId: 'sp1',
         toolApprovalPolicy: 'allow',
         webSearchEnabled: false,
-        taskKind: 'coding',
       },
     },
     {
@@ -4256,7 +4229,6 @@ describe('Tauri API: streaming Channel wrappers, errors, and export completeness
         searchProviderId: null,
         toolApprovalPolicy: null,
         webSearchEnabled: null,
-        taskKind: null,
       },
     },
     {
@@ -4274,7 +4246,6 @@ describe('Tauri API: streaming Channel wrappers, errors, and export completeness
           'sp1',
           'deny',
           true,
-          'research',
         ),
       command: 'chat_edit_resend',
       expected: {
@@ -4287,7 +4258,6 @@ describe('Tauri API: streaming Channel wrappers, errors, and export completeness
         searchProviderId: 'sp1',
         toolApprovalPolicy: 'deny',
         webSearchEnabled: true,
-        taskKind: 'research',
       },
     },
     {

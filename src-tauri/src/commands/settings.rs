@@ -192,7 +192,7 @@ pub(crate) async fn apply_strict_offline_runtime(state: &AppState, strict_offlin
     crate::runtime::set_strict_offline_active(strict_offline);
     crate::artifact_preview::set_strict_offline(strict_offline);
     if strict_offline {
-        // Cancel all in-flight chat, research, sync, image, probe, fetch, MCP, OAuth, memory and
+        // Cancel all in-flight chat, research, image, probe, fetch, MCP, OAuth, memory and
         // parallel compare tasks immediately.
         if let Ok(mut inflight) = state.inflight.lock() {
             for (_, token) in inflight.drain() {

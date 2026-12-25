@@ -51,6 +51,9 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0029_new_artifacts_e01_e06.sql"),
     include_str!("../migrations/0030_project_platform_and_sync_f01_f08.sql"),
     include_str!("../migrations/0031_webapp_artifact.sql"),
+    include_str!("../migrations/0032_drop_task_routing_rules.sql"),
+    include_str!("../migrations/0033_remove_cross_device_sync.sql"),
+    include_str!("../migrations/0034_drop_smart_filters.sql"),
 ];
 
 pub fn open(path: &Path) -> Result<Connection, DbError> {
@@ -215,6 +218,52 @@ mod tests {
         migrate(&mut conn).unwrap();
         assert!(conn.execute("INSERT INTO artifacts(id,conversation_id,type,title,created_at,updated_at)
             VALUES('webapp-bad','webapp-c','arbitrary-executable','bad',2,2)", []).is_err());
+    }
+
+    #[test]
+    fn migration_0034_drops_smart_filters_and_preserves_message_favorites() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        for sql in MIGRATIONS.iter().take(33) {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.execute_batch(
+            "PRAGMA user_version = 33; PRAGMA foreign_keys = ON;
+            INSERT INTO conversations(id,title,created_at,updated_at) VALUES('c34','chat',1,1);
+            INSERT INTO messages(id,conversation_id,role,content,status,favorite,created_at)
+              VALUES('m34','c34','user','fav','done',1,1);
+            INSERT INTO smart_filters(id,name,project_id,filter_ast,created_at,updated_at)
+              VALUES('sf34','legacy',NULL,'{}',1,1);",
+        )
+        .unwrap();
+
+        migrate(&mut conn).unwrap();
+        assert_eq!(schema_version(&conn).unwrap(), latest_schema_version());
+
+        let sf_exists: i64 = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='smart_filters')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sf_exists, 0);
+
+        let fav: i64 = conn
+            .query_row("SELECT favorite FROM messages WHERE id='m34'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fav, 1);
+
+        let violations = conn
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .query_map([], |_| Ok(()))
+            .unwrap()
+            .count();
+        assert_eq!(violations, 0);
+
+        // Idempotent when re-run.
+        migrate(&mut conn).unwrap();
     }
 
     #[test]
@@ -1540,12 +1589,9 @@ mod tests {
 
             for tbl in [
                 "outbound_audit_logs",
-                "smart_filters",
                 "project_brands",
                 "project_boards",
                 "project_workflows",
-                "sync_projects",
-                "sync_tombstones",
             ] {
                 let exists: i64 = conn1
                     .query_row(
@@ -1555,6 +1601,16 @@ mod tests {
                     )
                     .unwrap();
                 assert_eq!(exists, 1, "expected migrated table {tbl} to exist");
+            }
+            for removed_tbl in ["smart_filters", "sync_projects", "sync_cursors", "sync_tombstones"] {
+                let exists: i64 = conn1
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                        [removed_tbl],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(exists, 0, "expected removed table {removed_tbl} to not exist");
             }
             drop(conn1);
 
@@ -1610,5 +1666,81 @@ mod tests {
             )
             .unwrap();
         assert_eq!(title, "不可损坏会话");
+    }
+
+    #[test]
+    fn migration_0033_removes_cross_device_sync_tables_and_settings() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        for (i, sql) in MIGRATIONS.iter().take(32).enumerate() {
+            let toggle = sql.contains("-- requires-foreign-keys-off");
+            if toggle {
+                conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+            }
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(sql).unwrap();
+            tx.pragma_update(None, "user_version", (i + 1) as i64)
+                .unwrap();
+            tx.commit().unwrap();
+            if toggle {
+                conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+            }
+        }
+        conn.execute(
+            "INSERT INTO projects (id, name, created_at, updated_at) VALUES ('p-sync', '项目', 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sync_projects (project_id, enabled, selected_versions_json, include_assets, include_board, updated_at)
+             VALUES ('p-sync', 1, '[]', 1, 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sync_cursors (endpoint, cursor, updated_at) VALUES ('https://sync.example', 'cur-1', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sync_tombstones (id, project_id, object_id, deleted_at, remote_confirmed, receipt_id)
+             VALUES ('t-1', 'p-sync', 'obj-1', 1, 1, 'rec-1')",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES
+             ('sync.enabled', 'true'),
+             ('sync.endpoint', 'https://sync.example'),
+             ('sync.paired_device_id', 'dev-1'),
+             ('theme', 'dark');",
+        )
+        .unwrap();
+
+        migrate(&mut conn).unwrap();
+        assert_eq!(schema_version(&conn).unwrap(), MIGRATIONS.len() as i64);
+
+        for tbl in ["sync_projects", "sync_cursors", "sync_tombstones"] {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                    [tbl],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(exists, 0, "table {tbl} should be dropped");
+        }
+        let sync_keys: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM settings WHERE key IN ('sync.enabled', 'sync.endpoint', 'sync.paired_device_id')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sync_keys, 0);
+        let theme: String = conn
+            .query_row("SELECT value FROM settings WHERE key = 'theme'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(theme, "dark");
     }
 }
